@@ -1,5 +1,5 @@
 CXX ?= clang++
-CXXFLAGS ?= -std=c++20 -O3 -Wall -Wextra -Wpedantic -pthread -Iinclude
+CXXFLAGS ?= -std=c++20 -O3 -Wall -Wextra -Wpedantic -MMD -MP -pthread -Iinclude
 
 UNAME_S := $(shell uname -s)
 LDFLAGS ?= -pthread
@@ -14,6 +14,7 @@ LIB_SRCS := src/json.cpp src/tensor.cpp src/tokenizer.cpp src/phuf.cpp src/photo
 LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 MAIN_OBJ := $(BUILD_DIR)/main.o
 TEST_OBJ := $(BUILD_DIR)/test_all.o
+DEPS := $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d)
 
 BIN := $(BUILD_DIR)/Phollama
 TEST_BIN := $(BUILD_DIR)/test_all
@@ -42,3 +43,5 @@ test: $(BIN) $(TEST_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include $(DEPS)

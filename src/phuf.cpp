@@ -101,6 +101,8 @@ JsonObject PhotonConfig::to_json() const {
         o["n_enc_layers"] = static_cast<int64_t>(lv.n_enc_layers);
         o["n_dec_layers"] = static_cast<int64_t>(lv.n_dec_layers);
         o["chunker_has_linear"] = lv.chunker_has_linear;
+        if (lv.rope_theta > 0.0f) o["rope_theta"] = static_cast<double>(lv.rope_theta);
+        if (lv.rope_scale != 1.0f) o["rope_scale"] = static_cast<double>(lv.rope_scale);
         lv_arr.emplace_back(std::move(o));
     }
     root["levels"] = std::move(lv_arr);
@@ -135,6 +137,8 @@ PhotonConfig PhotonConfig::from_json(const JsonValue& v) {
         lv.chunker_has_linear = item.contains("chunker_has_linear")
                                     ? item.at_or_null("chunker_has_linear").as_bool(true)
                                     : true;
+        lv.rope_theta = static_cast<float>(item.at_or_null("rope_theta").as_double(0.0));
+        lv.rope_scale = static_cast<float>(item.at_or_null("rope_scale").as_double(1.0));
         cfg.levels.push_back(lv);
     }
     return cfg;

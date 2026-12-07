@@ -308,10 +308,12 @@ void rmsnorm_forward(const float* x, const float* weight, size_t M, size_t D, fl
     }
 }
 
-void rope_inplace(float* x, size_t seq_len, size_t n_heads, size_t head_dim, size_t start_pos, float rope_theta) {
+void rope_inplace(float* x, size_t seq_len, size_t n_heads, size_t head_dim,
+                  size_t start_pos, float rope_theta, float rope_scale) {
     size_t half = head_dim / 2;
+    float inv_scale = (rope_scale > 0.0f) ? (1.0f / rope_scale) : 1.0f;
     for (size_t s = 0; s < seq_len; ++s) {
-        float pos = static_cast<float>(start_pos + s);
+        float pos = static_cast<float>(start_pos + s) * inv_scale;
         for (size_t i = 0; i < half; ++i) {
             float freq = 1.0f / std::pow(rope_theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
             float angle = pos * freq;

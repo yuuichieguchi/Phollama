@@ -62,9 +62,13 @@ void PhotonEngine::bind_weights() {
         uint32_t kv_dim = n_kv_heads * head_dim;
         b.attn_norm = model_file_.get_f32_1d(prefix + ".attn_norm.weight", d_model);
         b.wq = model_file_.get_weight_2d(prefix + ".wq.weight", q_dim, d_model);
+        b.bq = model_file_.get_optional_f32_1d(prefix + ".wq.bias", q_dim);
         b.wk = model_file_.get_weight_2d(prefix + ".wk.weight", kv_dim, d_model);
+        b.bk = model_file_.get_optional_f32_1d(prefix + ".wk.bias", kv_dim);
         b.wv = model_file_.get_weight_2d(prefix + ".wv.weight", kv_dim, d_model);
+        b.bv = model_file_.get_optional_f32_1d(prefix + ".wv.bias", kv_dim);
         b.wo = model_file_.get_weight_2d(prefix + ".wo.weight", d_model, q_dim);
+        b.bo = model_file_.get_optional_f32_1d(prefix + ".wo.bias", d_model);
         b.ffn_norm = model_file_.get_f32_1d(prefix + ".ffn_norm.weight", d_model);
         b.w_gate = model_file_.get_weight_2d(prefix + ".w_gate.weight", d_ff, d_model);
         b.w_up = model_file_.get_weight_2d(prefix + ".w_up.weight", d_ff, d_model);
@@ -82,6 +86,7 @@ void PhotonEngine::bind_weights() {
         if (lv.chunker_has_linear) {
             ew.chunker = model_file_.get_weight_2d(p + ".chunker.weight", lv.d_model,
                                                    static_cast<size_t>(lv.chunk_size) * d_prev);
+            ew.chunker_bias = model_file_.get_optional_f32_1d(p + ".chunker.bias", lv.d_model);
         } else if (lv.chunk_size * d_prev != lv.d_model) {
             throw std::runtime_error("Concatenate chunker at level " + std::to_string(idx + 1) +
                                      " requires chunk_size * d_prev == d_model");
@@ -102,9 +107,9 @@ void PhotonEngine::bind_weights() {
 
         DecoderLevelWeights& dw = decoders_[idx];
         dw.start_latent = model_file_.get_f32_1d(p + ".start_latent", lv.d_model);
-        dw.converter = model_file_.get_weight_2d(p + ".converter.weight",
-                                                 static_cast<size_t>(lv.converter_tokens) * d_target,
-                                                 lv.d_model);
+        size_t conv_out = static_cast<size_t>(lv.converter_tokens) * d_target;
+        dw.converter = model_file_.get_weight_2d(p + ".converter.weight", conv_out, lv.d_model);
+        dw.converter_bias = model_file_.get_optional_f32_1d(p + ".converter.bias", conv_out);
         if (idx == 0) {
             dw.token_embed = model_file_.get_weight_2d("dec.1.token_embed.weight", cfg_.vocab_size, d_target);
         } else {
@@ -160,6 +165,8 @@ void PhotonEngine::run_transformer_stack(const float* x_in,
                                          uint32_t n_heads,
                                          uint32_t n_kv_heads,
                                          uint32_t head_dim,
+                                         float rope_theta,
+                                         float rope_scale,
                                          const std::vector<TransformerLayerWeights>& layers,
                                          const float* final_norm,
                                          KVCache& kv_cache,
@@ -188,19 +195,18 @@ void PhotonEngine::run_transformer_stack(const float* x_in,
         const auto& lw = layers[l];
         rmsnorm_forward(cur.data(), lw.attn_norm, seq_len, d_model, cfg_.rms_norm_eps, normed.data());
 
-        linear_forward(normed.data(), seq_len, d_model, lw.wq, nullptr, q.data());
-        linear_forward(normed.data(), seq_len, d_model, lw.wk, nullptr, k.data());
-        linear_forward(normed.data(), seq_len, d_model, lw.wv, nullptr, v.data());
+        linear_forward(normed.data(), seq_len, d_model, lw.wq, lw.bq, q.data());
+        linear_forward(normed.data(), seq_len, d_model, lw.wk, lw.bk, k.data());
+        linear_forward(normed.data(), seq_len, d_model, lw.wv, lw.bv, v.data());
 
-        rope_inplace(q.data(), seq_len, n_heads, head_dim, start_pos, cfg_.rope_theta);
-        rope_inplace(k.data(), seq_len, n_kv_heads, head_dim, start_pos, cfg_.rope_theta);
+        rope_inplace(q.data(), seq_len, n_heads, head_dim, start_pos, rope_theta, rope_scale);
+        rope_inplace(k.data(), seq_len, n_kv_heads, head_dim, start_pos, rope_theta, rope_scale);
 
         auto& k_cache = kv_cache.keys[l];
         auto& v_cache = kv_cache.values[l];
         k_cache.insert(k_cache.end(), k.begin(), k.end());
         v_cache.insert(v_cache.end(), v.begin(), v.end());
 
-        // Causal Multi-Head / Grouped-Query Attention
         for (size_t s = 0; s < seq_len; ++s) {
             size_t causal_limit = start_pos + s + 1;
             for (uint32_t h = 0; h < n_heads; ++h) {
@@ -227,7 +233,7 @@ void PhotonEngine::run_transformer_stack(const float* x_in,
             }
         }
 
-        linear_forward(attn_out.data(), seq_len, q_dim, lw.wo, nullptr, proj_out.data());
+        linear_forward(attn_out.data(), seq_len, q_dim, lw.wo, lw.bo, proj_out.data());
         for (size_t i = 0; i < cur.size(); ++i) cur[i] += proj_out[i];
 
         rmsnorm_forward(cur.data(), lw.ffn_norm, seq_len, d_model, cfg_.rms_norm_eps, normed.data());
@@ -252,18 +258,102 @@ void PhotonEngine::apply_chunker(size_t level_idx, const float* chunk_inputs, si
         std::memcpy(out, chunk_inputs, num_chunks * concat_dim * sizeof(float));
         return;
     }
-    linear_forward(chunk_inputs, num_chunks, concat_dim, ew.chunker, nullptr, out);
+    linear_forward(chunk_inputs, num_chunks, concat_dim, ew.chunker, ew.chunker_bias, out);
+}
+
+void PhotonEngine::prefill_multi_resolution(const std::vector<uint32_t>& prompt_tokens,
+                                            std::vector<KVCache>& enc_caches,
+                                            std::vector<std::vector<float>>& prev_latents,
+                                            std::vector<std::vector<float>>& tail_chunks) const {
+    const size_t L = cfg_.levels.size();
+    prev_latents.resize(L);
+    tail_chunks.assign(L, {});
+    for (size_t idx = 0; idx < L; ++idx) {
+        prev_latents[idx].assign(decoders_[idx].start_latent,
+                                 decoders_[idx].start_latent + cfg_.levels[idx].d_model);
+    }
+
+    if (prompt_tokens.empty()) return;
+
+    // Level 0 embeddings X^{(0)}_{0..T-1}
+    size_t cur_units = prompt_tokens.size();
+    std::vector<float> cur_stream(cur_units * cfg_.d_embed_0);
+    for (size_t i = 0; i < cur_units; ++i) {
+        uint32_t tid = prompt_tokens[i] < cfg_.vocab_size ? prompt_tokens[i] : 0;
+        decode_weight_row(embed_0_, tid, cur_stream.data() + i * cfg_.d_embed_0);
+    }
+
+    // Store all computed encoder streams X^{(1)}, ..., X^{(L)} so we can extract exact boundary & tail latents
+    std::vector<std::vector<float>> level_streams(L);
+    std::vector<size_t> level_counts(L, 0);
+
+    for (size_t idx = 0; idx < L; ++idx) {
+        const auto& lv = cfg_.levels[idx];
+        const auto& ew = encoders_[idx];
+        size_t n_chunks = cur_units / lv.chunk_size;
+        level_counts[idx] = n_chunks;
+        if (n_chunks == 0) break;
+
+        std::vector<float> chunked(n_chunks * lv.d_model);
+        apply_chunker(idx, cur_stream.data(), n_chunks, chunked.data());
+
+        std::vector<float> contextualized(n_chunks * lv.d_model);
+        run_transformer_stack(chunked.data(),
+                              n_chunks,
+                              lv.d_model,
+                              lv.d_ff,
+                              lv.n_heads,
+                              lv.n_kv_heads,
+                              lv.head_dim,
+                              effective_rope_theta(idx),
+                              effective_rope_scale(idx),
+                              ew.layers,
+                              ew.norm,
+                              enc_caches[idx],
+                              contextualized.data());
+
+        level_streams[idx] = contextualized;
+        cur_stream = std::move(contextualized);
+        cur_units = n_chunks;
+    }
+
+    // Populate causal conditioning state right at the start of the active (incomplete or next) meta-context:
+    // Let M_L = level_counts[L - 1] be the number of completed top-level meta-contexts.
+    // At the start of meta-context g_L = M_L (token offset M_L * B):
+    //   For each level `idx`: the chunk index at meta-context start is start_g = M_L * (B / C_{\le idx+1}).
+    //   If start_g > 0, `prev_latents[idx]` is X^{(idx+1)}_{start_g - 1}; else `start_latent`.
+    //   Any additional completed encoder chunks X^{(idx+1)}_{start_g .. M_{idx+1}-1} inside this active
+    //   meta-context are stored in `tail_chunks[idx]` so the top-down pass uses the TRUE bottom-up encoder
+    //   states for all already-completed prompt sub-chunks!
+    const size_t full_metas = level_counts[L - 1];
+    const size_t B = cfg_.meta_context_size();
+
+    for (size_t idx = 0; idx < L; ++idx) {
+        const uint32_t d = cfg_.levels[idx].d_model;
+        const size_t stride = cfg_.cumulative_chunk_size(idx + 1);
+        const size_t start_g = (full_metas * B) / stride;
+        const size_t total_g = level_counts[idx];
+
+        if (start_g > 0 && start_g <= total_g) {
+            const float* p = level_streams[idx].data() + (start_g - 1) * d;
+            prev_latents[idx].assign(p, p + d);
+        }
+        if (total_g > start_g) {
+            size_t tail_cnt = total_g - start_g;
+            const float* p = level_streams[idx].data() + start_g * d;
+            tail_chunks[idx].assign(p, p + tail_cnt * d);
+        }
+    }
 }
 
 void PhotonEngine::encode_meta_contexts(const uint32_t* tokens,
                                         size_t num_meta,
                                         std::vector<KVCache>& enc_caches,
-                                        std::vector<float>& top_states_out) const {
+                                        std::vector<std::vector<float>>& prev_latents) const {
     if (num_meta == 0) return;
     const size_t B = cfg_.meta_context_size();
     const size_t total_tokens = num_meta * B;
 
-    // Level 0 token embeddings X^{(0)} \in R^{total_tokens * d_embed_0}
     std::vector<float> cur_stream(total_tokens * cfg_.d_embed_0);
     for (size_t i = 0; i < total_tokens; ++i) {
         uint32_t tid = tokens[i] < cfg_.vocab_size ? tokens[i] : 0;
@@ -287,15 +377,19 @@ void PhotonEngine::encode_meta_contexts(const uint32_t* tokens,
                               lv.n_heads,
                               lv.n_kv_heads,
                               lv.head_dim,
+                              effective_rope_theta(idx),
+                              effective_rope_scale(idx),
                               ew.layers,
                               ew.norm,
                               enc_caches[idx],
                               contextualized.data());
+
+        const float* last_vec = contextualized.data() + (next_units - 1) * lv.d_model;
+        prev_latents[idx].assign(last_vec, last_vec + lv.d_model);
+
         cur_stream = std::move(contextualized);
         cur_units = next_units;
     }
-
-    top_states_out = std::move(cur_stream); // [num_meta, D_L]
 }
 
 namespace {
@@ -381,14 +475,12 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     const size_t L = cfg_.levels.size();
     const size_t B = cfg_.meta_context_size();
 
-    // Initialize encoder KV caches
     std::vector<KVCache> enc_caches(L);
     for (size_t idx = 0; idx < L; ++idx) {
         const auto& lv = cfg_.levels[idx];
         enc_caches[idx].init(lv.n_enc_layers, lv.n_kv_heads, lv.head_dim);
     }
 
-    // Reusable bounded local decoder KV caches (max window R_l + C_l)
     std::vector<KVCache> dec_caches(L);
     for (size_t idx = 0; idx < L; ++idx) {
         const auto& lv = cfg_.levels[idx];
@@ -397,22 +489,15 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
         dec_caches[idx].init(lv.n_dec_layers, lv.n_kv_heads, dec_head_dim, lv.converter_tokens + lv.chunk_size);
     }
 
-    // 1. Hierarchical Prefill on all complete meta-contexts in the prompt
+    // 1. Exact Multi-Resolution Prefill across ALL levels (zero blind tail sub-chunks!)
+    std::vector<std::vector<float>> prev_latents;
+    std::vector<std::vector<float>> tail_chunks;
+    prefill_multi_resolution(prompt, enc_caches, prev_latents, tail_chunks);
+
     const size_t full_metas = prompt.size() / B;
     const size_t rem_tokens = prompt.size() % B;
 
-    // Current conditioning top-level latent X_g^{(L)} (uses learned start_latent when g == 0)
-    std::vector<float> cur_top_latent(decoders_[L - 1].start_latent,
-                                      decoders_[L - 1].start_latent + cfg_.levels[L - 1].d_model);
-
-    if (full_metas > 0) {
-        std::vector<float> all_top_states;
-        encode_meta_contexts(prompt.data(), full_metas, enc_caches, all_top_states);
-        const float* last_state = all_top_states.data() + (full_metas - 1) * cfg_.levels[L - 1].d_model;
-        cur_top_latent.assign(last_state, last_state + cfg_.levels[L - 1].d_model);
-    }
-
-    // Section 2.3.3 (RecGen): Discard lower-level encoder KV caches 1..L-1 right after prefill!
+    // In RecGen, discard lower-level encoder KV caches 1..L-1 AFTER extracting all multi-resolution tail states!
     if (params.mode == InferenceMode::RecGen) {
         for (size_t idx = 0; idx + 1 < L; ++idx) {
             enc_caches[idx].clear();
@@ -430,34 +515,38 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     bool stop_triggered = false;
     size_t peak_local_kv_bytes = 0;
 
-    // Recursive helper for top-down decoding of a single level-`level_idx` chunk.
-    // For l == L, returns bottleneck reconstruction \widehat{X}^{(L-1)} [C_L, D_{L-1}] when L >= 2.
     std::vector<uint32_t> current_meta_tokens;
     current_meta_tokens.reserve(B);
-    size_t meta_pos_in_first = 0; // Tracks teacher-forced remainder positions [0..rem_tokens)
+    size_t meta_token_cursor = 0; // Position [0..B) inside the current meta-context
     bool in_initial_partial_meta = (rem_tokens > 0);
-    uint32_t pending_first_token_from_prompt = 0;
-    bool has_pending_prompt_last = false;
+    std::vector<size_t> tail_consumed(L, 0);
 
-    // Note on causal next-token prediction:
-    // If prompt has exact multiple of B (rem_tokens == 0), `cur_top_latent` X_g^{(L)} summarizes t_{1:gB}
-    // and directly conditions generation of t_{gB+1 : (g+1)B}!
-    // If prompt has partial tail `rem_tokens` > 0 in meta-context g+1, positions 0..(rem_tokens-1) inside
-    // meta-context g+1 are teacher-forced with prompt[full_metas*B + pos], and generation begins at `rem_tokens`!
-
-    std::function<void(size_t, const float*, float*)> decode_level_chunk;
-    decode_level_chunk = [&](size_t level_idx, const float* parent_latent, float* recon_out) {
+    // Top-down recursive chunk decoder enforcing:
+    //  (a) Exact causal conditioning U_{g-1}^{(l)} = U^{(l)}(prev_latents[l]) (Section 2.1.2 Eq. 5-6)
+    //  (b) Local RoPE reset 0..(R_l + C_l - 1) per chunk (bounded attention span)
+    //  (c) Exact encoder state injection for any sub-chunks already completed in the prompt tail!
+    std::function<void(size_t, float*)> decode_level_chunk;
+    decode_level_chunk = [&](size_t level_idx, float* recon_out) {
         const auto& lv = cfg_.levels[level_idx];
         const auto& dw = decoders_[level_idx];
         uint32_t d_target = (level_idx == 0) ? lv.d_model : cfg_.levels[level_idx - 1].d_model;
         uint32_t dec_head_dim = d_target / lv.n_heads;
 
-        // Converter U^{(l)}(parent_latent) -> [R_l, d_target]
+        // Condition on exact preceding level-(level_idx+1) latent X_{g-1}^{(l)}
         std::vector<float> u_prefix(static_cast<size_t>(lv.converter_tokens) * d_target);
-        linear_forward(parent_latent, 1, lv.d_model, dw.converter, nullptr, u_prefix.data());
+        linear_forward(prev_latents[level_idx].data(), 1, lv.d_model, dw.converter, dw.converter_bias, u_prefix.data());
 
         if (level_idx == 0) {
-            // Token-level local causal decoder G^{(1)} with bounded window R_1 + C_1
+            // Fast-path: if this entire C_1 token chunk lies inside the prompt tail, its exact encoder state
+            // was already computed during prefill_multi_resolution — advance cursor without blind guessing!
+            if (in_initial_partial_meta && (meta_token_cursor + lv.chunk_size <= rem_tokens)) {
+                for (uint32_t j = 0; j < lv.chunk_size; ++j) {
+                    uint32_t tok = prompt[full_metas * B + meta_token_cursor++];
+                    current_meta_tokens.push_back(tok);
+                }
+                return;
+            }
+
             KVCache& local_kv = dec_caches[0];
             local_kv.clear();
 
@@ -469,12 +558,13 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                   lv.n_heads,
                                   lv.n_kv_heads,
                                   dec_head_dim,
+                                  effective_rope_theta(0),
+                                  1.0f, // Local bounded window never needs global position scaling
                                   dw.layers,
                                   dw.norm,
                                   local_kv,
                                   prefix_out.data());
 
-            // Last prefix state predicts j=1 token in this chunk
             std::vector<float> last_hidden(
                 prefix_out.data() + static_cast<size_t>(lv.converter_tokens - 1) * d_target,
                 prefix_out.data() + static_cast<size_t>(lv.converter_tokens) * d_target);
@@ -483,14 +573,14 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
 
             for (uint32_t j = 0; j < lv.chunk_size; ++j) {
                 uint32_t chosen_token = 0;
-                bool is_teacher_forced = in_initial_partial_meta && (meta_pos_in_first < rem_tokens);
+                bool is_teacher_forced = in_initial_partial_meta && (meta_token_cursor < rem_tokens);
 
                 if (is_teacher_forced) {
-                    chosen_token = prompt[full_metas * B + meta_pos_in_first];
-                    ++meta_pos_in_first;
+                    chosen_token = prompt[full_metas * B + meta_token_cursor];
+                    ++meta_token_cursor;
                 } else if (!stop_triggered && generated_count < params.max_tokens) {
+                    ++meta_token_cursor;
                     linear_forward(last_hidden.data(), 1, d_target, lm_head_, nullptr, logits.data());
-                    // Mask pad/bos during normal sampling
                     if (tokenizer().pad_id() < cfg_.vocab_size) logits[tokenizer().pad_id()] = -1e9f;
                     chosen_token = sample_logits(logits.data(), cfg_.vocab_size, params, rng);
 
@@ -503,7 +593,6 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         result.text += piece;
                         ++generated_count;
 
-                        // Check user stop sequences
                         for (const auto& stop_seq : params.stop_sequences) {
                             if (!stop_seq.empty() && result.text.size() >= stop_seq.size() &&
                                 result.text.compare(result.text.size() - stop_seq.size(),
@@ -527,6 +616,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         }
                     }
                 } else {
+                    ++meta_token_cursor;
                     chosen_token = tokenizer().pad_id();
                 }
 
@@ -535,7 +625,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                     std::memcpy(recon_out + j * d_target, last_hidden.data(), d_target * sizeof(float));
                 }
 
-                if (j + 1 < lv.chunk_size && (!stop_triggered || (in_initial_partial_meta && meta_pos_in_first < rem_tokens))) {
+                if (j + 1 < lv.chunk_size && (!stop_triggered || (in_initial_partial_meta && meta_token_cursor < rem_tokens))) {
                     uint32_t safe_id = chosen_token < cfg_.vocab_size ? chosen_token : 0;
                     decode_weight_row(dw.token_embed, safe_id, tok_emb.data());
                     run_transformer_stack(tok_emb.data(),
@@ -545,6 +635,8 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                           lv.n_heads,
                                           lv.n_kv_heads,
                                           dec_head_dim,
+                                          effective_rope_theta(0),
+                                          1.0f,
                                           dw.layers,
                                           dw.norm,
                                           local_kv,
@@ -558,8 +650,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
             return;
         }
 
-        // Higher-level continuous latent decoder G^{(l)} (l >= 2, Eq. 6):
-        // Autoregressively produces C_l lower-level conditioning latents \widehat{X}^{(l-1)}_{I_g^{(l)}, 1..C_l}
+        // Higher-level continuous latent decoder G^{(l)} (level_idx >= 1, i.e., l >= 2)
         KVCache& local_kv = dec_caches[level_idx];
         local_kv.clear();
 
@@ -571,6 +662,8 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                               lv.n_heads,
                               lv.n_kv_heads,
                               dec_head_dim,
+                              effective_rope_theta(level_idx),
+                              1.0f,
                               dw.layers,
                               dw.norm,
                               local_kv,
@@ -585,14 +678,24 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         d_target * sizeof(float));
         }
 
+        const size_t child_idx = level_idx - 1;
+        const size_t avail_true_child_chunks =
+            in_initial_partial_meta ? (tail_chunks[child_idx].size() / d_target) : 0;
+
         std::vector<float> lower_latents(static_cast<size_t>(lv.chunk_size) * d_target);
         for (uint32_t j = 0; j < lv.chunk_size; ++j) {
             float* out_j = lower_latents.data() + static_cast<size_t>(j) * d_target;
+
+            // If child chunk j was completely inside the prompt tail, teacher-force the local latent
+            // stream with the TRUE bottom-up encoder state X^{(l-1)} instead of a blind prediction!
+            bool has_true_encoder_latent =
+                in_initial_partial_meta && (tail_consumed[child_idx] < avail_true_child_chunks);
+
+            const float* q_in = (j == 0) ? step_query.data()
+                                         : (lower_latents.data() + static_cast<size_t>(j - 1) * d_target);
             if (j == 0 && dw.step_seed == nullptr) {
                 std::memcpy(out_j, step_query.data(), d_target * sizeof(float));
             } else {
-                const float* q_in = (j == 0) ? step_query.data()
-                                             : (lower_latents.data() + static_cast<size_t>(j - 1) * d_target);
                 run_transformer_stack(q_in,
                                       1,
                                       d_target,
@@ -600,10 +703,18 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                       lv.n_heads,
                                       lv.n_kv_heads,
                                       dec_head_dim,
+                                      effective_rope_theta(level_idx),
+                                      1.0f,
                                       dw.layers,
                                       dw.norm,
                                       local_kv,
                                       out_j);
+            }
+
+            if (has_true_encoder_latent) {
+                const float* true_vec = tail_chunks[child_idx].data() + tail_consumed[child_idx] * d_target;
+                std::memcpy(out_j, true_vec, d_target * sizeof(float));
+                ++tail_consumed[child_idx];
             }
         }
 
@@ -615,37 +726,32 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
         for (const auto& dc : dec_caches) cur_local += dc.memory_bytes();
         peak_local_kv_bytes = std::max(peak_local_kv_bytes, cur_local);
 
-        // Descend top-down into level_idx - 1 for each sub-chunk j = 1..C_l
-        // Note: To preserve causal conditioning U_{g'-1}^{(l-1)} (Section 2.1.2), sub-chunk j=0 uses
-        // either the previous sub-chunk latent or start_latent at the start of the sequence, and here
-        // each generated \widehat{X}^{(l-1)}_j directly conditions its child chunk!
+        // Descend into child level with STRICT causal shift:
+        // Child sub-chunk j uses `prev_latents[child_idx]` (which holds X_{g'-1}), and AFTER decoding
+        // sub-chunk j, `prev_latents[child_idx]` advances to `lower_latents[j]` (which holds X_{g'} or \widehat{X}_{g'})!
         for (uint32_t j = 0; j < lv.chunk_size; ++j) {
-            if (stop_triggered && !(in_initial_partial_meta && meta_pos_in_first < rem_tokens)) break;
-            const float* child_cond = lower_latents.data() + static_cast<size_t>(j) * d_target;
-            decode_level_chunk(level_idx - 1, child_cond, nullptr);
+            if (stop_triggered && !(in_initial_partial_meta && meta_token_cursor < rem_tokens)) break;
+            decode_level_chunk(child_idx, nullptr);
+            const float* finished_chunk_latent = lower_latents.data() + static_cast<size_t>(j) * d_target;
+            prev_latents[child_idx].assign(finished_chunk_latent, finished_chunk_latent + d_target);
         }
     };
 
-    (void)pending_first_token_from_prompt;
-    (void)has_pending_prompt_last;
-
-    // 2. Meta-context decoding loop
     const uint32_t top_d = cfg_.levels[L - 1].d_model;
     const uint32_t bottleneck_d = (L >= 2) ? cfg_.levels[L - 2].d_model : cfg_.levels[0].d_model;
     std::vector<float> bottleneck_recon(static_cast<size_t>(cfg_.levels[L - 1].chunk_size) * bottleneck_d);
 
     while (!stop_triggered && generated_count < params.max_tokens) {
         current_meta_tokens.clear();
-        decode_level_chunk(L - 1, cur_top_latent.data(), bottleneck_recon.data());
+        meta_token_cursor = 0;
+        decode_level_chunk(L - 1, bottleneck_recon.data());
         in_initial_partial_meta = false;
 
         if (stop_triggered || generated_count >= params.max_tokens) {
             break;
         }
 
-        // Advance global state to step g + 1 for the next meta-context!
         if (params.mode == InferenceMode::RecGen && L >= 2) {
-            // Equation (13): \widehat{A}_{g+1}^{(L)} = C^{(L)}(\widehat{X}^{(L-1)}_{I_{g+1}^{(L)}})
             std::vector<float> a_hat(top_d);
             apply_chunker(L - 1, bottleneck_recon.data(), 1, a_hat.data());
             const auto& top_lv = cfg_.levels[L - 1];
@@ -657,18 +763,31 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                   top_lv.n_heads,
                                   top_lv.n_kv_heads,
                                   top_lv.head_dim,
+                                  effective_rope_theta(L - 1),
+                                  effective_rope_scale(L - 1),
                                   top_ew.layers,
                                   top_ew.norm,
                                   enc_caches[L - 1],
-                                  cur_top_latent.data());
+                                  prev_latents[L - 1].data());
         } else {
-            // HierGen (or single-level L==1): Re-encode the newly generated B tokens bottom-up
             while (current_meta_tokens.size() < B) {
                 current_meta_tokens.push_back(tokenizer().pad_id());
             }
-            std::vector<float> next_top;
-            encode_meta_contexts(current_meta_tokens.data(), 1, enc_caches, next_top);
-            cur_top_latent = std::move(next_top);
+            // Note: if this was the partial initial meta-context in HierGen, enc_caches[0..L-2] already
+            // encoded the completed tail sub-chunks; rebuild clean bottom-up step on remaining chunks:
+            if (enc_caches[0].length * cfg_.levels[0].chunk_size > full_metas * B &&
+                enc_caches[L - 1].length == full_metas) {
+                // Realign lower encoder caches to meta boundary before encoding full meta-context
+                for (size_t idx = 0; idx + 1 < L; ++idx) {
+                    size_t stride = cfg_.cumulative_chunk_size(idx + 1);
+                    size_t target_len = (full_metas * B) / stride;
+                    size_t kv_row = static_cast<size_t>(cfg_.levels[idx].n_kv_heads) * cfg_.levels[idx].head_dim;
+                    enc_caches[idx].length = target_len;
+                    for (auto& k : enc_caches[idx].keys) k.resize(target_len * kv_row);
+                    for (auto& v : enc_caches[idx].values) v.resize(target_len * kv_row);
+                }
+            }
+            encode_meta_contexts(current_meta_tokens.data(), 1, enc_caches, prev_latents);
         }
     }
 
@@ -718,45 +837,45 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
         dec_caches[idx].init(lv.n_dec_layers, lv.n_kv_heads, d_target / lv.n_heads);
     }
 
-    std::vector<float> prefill_top;
-    encode_meta_contexts(aligned_prompt.data(), aligned_prompt.size() / B, enc_caches, prefill_top);
-
-    uint32_t top_d = cfg_.levels[L - 1].d_model;
-    std::vector<float> cur_top(prefill_top.end() - top_d, prefill_top.end());
+    std::vector<std::vector<float>> prev_latents;
+    std::vector<std::vector<float>> tail_chunks;
+    prefill_multi_resolution(aligned_prompt, enc_caches, prev_latents, tail_chunks);
 
     if (mode == InferenceMode::RecGen) {
         for (size_t idx = 0; idx + 1 < L; ++idx) enc_caches[idx].clear();
     }
 
     std::vector<std::vector<float>> traced;
-    traced.push_back(cur_top);
+    traced.push_back(prev_latents[L - 1]);
 
     SamplingParams sp;
-    sp.temperature = 0.0f; // Deterministic argmax coupling (Theorem A.6)
+    sp.temperature = 0.0f;
     sp.top_k = 1;
     sp.seed = seed;
     std::mt19937_64 rng(seed);
 
+    uint32_t top_d = cfg_.levels[L - 1].d_model;
     uint32_t bottleneck_d = (L >= 2) ? cfg_.levels[L - 2].d_model : cfg_.levels[0].d_model;
     std::vector<float> bottleneck_recon(static_cast<size_t>(cfg_.levels[L - 1].chunk_size) * bottleneck_d);
     std::vector<uint32_t> meta_tokens;
 
-    std::function<void(size_t, const float*, float*)> decode_step;
-    decode_step = [&](size_t level_idx, const float* parent_latent, float* recon_out) {
+    std::function<void(size_t, float*)> decode_step;
+    decode_step = [&](size_t level_idx, float* recon_out) {
         const auto& lv = cfg_.levels[level_idx];
         const auto& dw = decoders_[level_idx];
         uint32_t d_target = (level_idx == 0) ? lv.d_model : cfg_.levels[level_idx - 1].d_model;
         uint32_t dec_head_dim = d_target / lv.n_heads;
 
         std::vector<float> u_prefix(static_cast<size_t>(lv.converter_tokens) * d_target);
-        linear_forward(parent_latent, 1, lv.d_model, dw.converter, nullptr, u_prefix.data());
+        linear_forward(prev_latents[level_idx].data(), 1, lv.d_model, dw.converter, dw.converter_bias, u_prefix.data());
 
         KVCache& local_kv = dec_caches[level_idx];
         local_kv.clear();
         std::vector<float> prefix_out(u_prefix.size());
         run_transformer_stack(u_prefix.data(), lv.converter_tokens, d_target, lv.d_ff,
-                              lv.n_heads, lv.n_kv_heads, dec_head_dim, dw.layers, dw.norm,
-                              local_kv, prefix_out.data());
+                              lv.n_heads, lv.n_kv_heads, dec_head_dim,
+                              effective_rope_theta(level_idx), 1.0f,
+                              dw.layers, dw.norm, local_kv, prefix_out.data());
 
         if (level_idx == 0) {
             std::vector<float> last_h(prefix_out.end() - d_target, prefix_out.end());
@@ -770,7 +889,8 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
                 if (j + 1 < lv.chunk_size) {
                     decode_weight_row(dw.token_embed, tok, emb.data());
                     run_transformer_stack(emb.data(), 1, d_target, lv.d_ff, lv.n_heads, lv.n_kv_heads,
-                                          dec_head_dim, dw.layers, dw.norm, local_kv, last_h.data());
+                                          dec_head_dim, effective_rope_theta(0), 1.0f,
+                                          dw.layers, dw.norm, local_kv, last_h.data());
                 }
             }
             return;
@@ -783,17 +903,20 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
                                                     : (prefix_out.data() + (lv.converter_tokens - 1) * d_target))
                                     : (lower.data() + (j - 1) * d_target);
             run_transformer_stack(q_in, 1, d_target, lv.d_ff, lv.n_heads, lv.n_kv_heads,
-                                  dec_head_dim, dw.layers, dw.norm, local_kv, lower.data() + j * d_target);
+                                  dec_head_dim, effective_rope_theta(level_idx), 1.0f,
+                                  dw.layers, dw.norm, local_kv, lower.data() + j * d_target);
         }
         if (recon_out) std::memcpy(recon_out, lower.data(), lower.size() * sizeof(float));
+        const size_t child_idx = level_idx - 1;
         for (uint32_t j = 0; j < lv.chunk_size; ++j) {
-            decode_step(level_idx - 1, lower.data() + j * d_target, nullptr);
+            decode_step(child_idx, nullptr);
+            prev_latents[child_idx].assign(lower.data() + j * d_target, lower.data() + (j + 1) * d_target);
         }
     };
 
     for (size_t step = 0; step < num_meta_steps; ++step) {
         meta_tokens.clear();
-        decode_step(L - 1, cur_top.data(), bottleneck_recon.data());
+        decode_step(L - 1, bottleneck_recon.data());
 
         if (mode == InferenceMode::RecGen && L >= 2) {
             std::vector<float> a_hat(top_d);
@@ -802,13 +925,12 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
             const auto& top_ew = encoders_[L - 1];
             run_transformer_stack(a_hat.data(), 1, top_lv.d_model, top_lv.d_ff,
                                   top_lv.n_heads, top_lv.n_kv_heads, top_lv.head_dim,
-                                  top_ew.layers, top_ew.norm, enc_caches[L - 1], cur_top.data());
+                                  effective_rope_theta(L - 1), effective_rope_scale(L - 1),
+                                  top_ew.layers, top_ew.norm, enc_caches[L - 1], prev_latents[L - 1].data());
         } else {
-            std::vector<float> next_top;
-            encode_meta_contexts(meta_tokens.data(), 1, enc_caches, next_top);
-            cur_top = std::move(next_top);
+            encode_meta_contexts(meta_tokens.data(), 1, enc_caches, prev_latents);
         }
-        traced.push_back(cur_top);
+        traced.push_back(prev_latents[L - 1]);
     }
 
     return traced;

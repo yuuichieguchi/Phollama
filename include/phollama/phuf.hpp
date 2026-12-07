@@ -23,6 +23,8 @@ struct PhotonLevelConfig {
     uint32_t n_enc_layers = 2;      // Context Encoder F^{(l)} layers
     uint32_t n_dec_layers = 2;      // Context Decoder G^{(l)} layers
     bool chunker_has_linear = true; // false => pure concatenation (requires C_l * D_{l-1} == D_l)
+    float rope_theta = 0.0f;        // 0 => inherit global PhotonConfig::rope_theta
+    float rope_scale = 1.0f;        // Linear position scaling factor (>= 1.0 extends long-context horizon)
 };
 
 struct PhotonConfig {
@@ -116,13 +118,11 @@ void write_phuf_file(const std::string& out_path,
                      const std::vector<RawTensorInput>& tensors,
                      DType weight_dtype);
 
-// Create a small runnable PHOTON model (.phuf) for smoke testing, benchmarks, and CI
 void create_toy_phuf_model(const std::string& out_path,
                            DType weight_dtype = DType::F32,
                            uint32_t seed = 42,
                            bool enforce_exact_bottleneck_identity = false);
 
-// Convert a directory containing config.json + model.safetensors (+ optional tokenizer.json) into .phuf
 void convert_safetensors_dir_to_phuf(const std::string& in_dir,
                                      const std::string& out_path,
                                      DType target_dtype);

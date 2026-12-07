@@ -57,8 +57,9 @@ void linear_forward(const float* x, size_t M, size_t K, const WeightView& w, con
 void rmsnorm_forward(const float* x, const float* weight, size_t M, size_t D, float eps, float* y);
 
 // Apply Rotary Position Embedding (RoPE) in-place on [seq_len, n_heads, head_dim]
-// `start_pos` is the starting causal position for row 0
-void rope_inplace(float* x, size_t seq_len, size_t n_heads, size_t head_dim, size_t start_pos, float rope_theta);
+// `start_pos` is the starting causal position for row 0; effective position is (start_pos + s) / rope_scale.
+void rope_inplace(float* x, size_t seq_len, size_t n_heads, size_t head_dim,
+                  size_t start_pos, float rope_theta, float rope_scale = 1.0f);
 
 // SwiGLU: out[i] = silu(gate[i]) * up[i]
 void swiglu_forward(const float* gate, const float* up, size_t count, float* out);

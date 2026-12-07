@@ -420,6 +420,43 @@ void test_cli_binary_subprocess_e2e(const std::string& bin_path, const std::stri
     CHECK(combined_resp.find("\"completion_tokens\":6") != std::string::npos);
 }
 
+void test_long_context_tail_and_needle_sensitivity(const std::string& tmp_dir) {
+    std::cout << "[8/8] Testing long-context multi-resolution tail prefill & needle sensitivity...\n";
+    std::string mpath = tmp_dir + "/long_ctx.phuf";
+    phollama::create_toy_phuf_model(mpath, phollama::DType::F32, 2026, false);
+
+    phollama::PhufFile pf;
+    pf.open(mpath);
+    phollama::PhotonEngine eng(pf);
+
+    // Prompt length T = 71 = 4 * 16 (0..63) + 4 (completed l=1 tail chunk: 64..67) + 3 (68..70)
+    std::vector<uint32_t> base_prompt(71);
+    for (size_t i = 0; i < base_prompt.size(); ++i) {
+        base_prompt[i] = static_cast<uint32_t>(10 + (i % 200));
+    }
+
+    phollama::SamplingParams sp;
+    sp.mode = phollama::InferenceMode::RecGen;
+    sp.temperature = 0.0f;
+    sp.top_k = 1;
+    sp.max_tokens = 32;
+
+    auto base_res = eng.generate(base_prompt, sp);
+    CHECK(base_res.token_ids.size() == 32);
+
+    // Perturb ONLY token 65 inside the completed tail sub-chunk [64..67]
+    std::vector<uint32_t> tail_perturbed = base_prompt;
+    tail_perturbed[65] = 310;
+    auto tail_res = eng.generate(tail_perturbed, sp);
+    CHECK(tail_res.token_ids != base_res.token_ids);
+
+    // Perturb ONLY early needle region [2..12] in the very first meta-context [0..15]
+    std::vector<uint32_t> early_perturbed = base_prompt;
+    for (size_t i = 2; i <= 12; ++i) early_perturbed[i] = 315;
+    auto early_res = eng.generate(early_perturbed, sp);
+    CHECK(early_res.token_ids != base_res.token_ids);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -438,6 +475,7 @@ int main(int argc, char** argv) {
     if (argc >= 2) {
         test_cli_binary_subprocess_e2e(argv[1], tmp_dir);
     }
+    test_long_context_tail_and_needle_sensitivity(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
