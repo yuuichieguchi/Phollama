@@ -10,6 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(PHOLLAMA_ENABLE_LLAMACPP "Enable standard GGUF models via statically linked llama.cpp" ON)
+option(PHOLLAMA_ENABLE_CURL "Enable native HuggingFace/HTTP model pull via system libcurl" ON)
 
 find_package(Threads REQUIRED)
 
@@ -19,8 +20,10 @@ add_library(phollama_core STATIC
     src/tokenizer.cpp
     src/phuf.cpp
     src/photon.cpp
+    src/grammar.cpp
     src/engine.cpp
     src/llama_engine.cpp
+    src/pull.cpp
     src/registry.cpp
     src/server.cpp
 )
@@ -32,6 +35,16 @@ target_compile_options(phollama_core PRIVATE -Wall -Wextra -Wpedantic)
 if(APPLE)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
     target_link_libraries(phollama_core PUBLIC "-framework Accelerate")
+endif()
+
+if(PHOLLAMA_ENABLE_CURL)
+    find_package(CURL)
+    if(CURL_FOUND)
+        target_link_libraries(phollama_core PUBLIC CURL::libcurl)
+        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_CURL=1)
+    else()
+        message(WARNING "PHOLLAMA_ENABLE_CURL=ON, but libcurl was not found; building without pull support.")
+    endif()
 endif()
 
 if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")

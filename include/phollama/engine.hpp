@@ -30,6 +30,9 @@ struct SamplingParams {
     uint64_t seed = 12345;
     std::vector<std::string> stop_sequences;
     InferenceMode mode = InferenceMode::RecGen;
+    std::string grammar;
+    std::string grammar_root = "root";
+    std::vector<std::string> grammar_trigger_patterns;
 };
 
 struct GenerationStats {
@@ -74,6 +77,7 @@ struct EngineLoadOptions {
     bool enable_prefix_cache = true;
     bool use_mmap = true;
     bool verbose = false;
+    uint32_t n_parallel = 4;         // Concurrent continuous-batching slots for LlamaEngine
     std::string model_alias;
 };
 

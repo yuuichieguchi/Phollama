@@ -384,22 +384,65 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
 
 ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
     ParsedAssistantReply reply;
+
+    std::string visible;
+    visible.reserve(raw_text.size());
+    bool extracted_think = false;
+    size_t tpos = 0;
+    while (tpos < raw_text.size()) {
+        size_t tstart = raw_text.find("<think>", tpos);
+        if (tstart == std::string_view::npos) {
+            visible += raw_text.substr(tpos);
+            break;
+        }
+        visible += raw_text.substr(tpos, tstart - tpos);
+        size_t tbody = tstart + 7;
+        size_t tend = raw_text.find("</think>", tbody);
+        std::string_view thought;
+        if (tend == std::string_view::npos) {
+            thought = raw_text.substr(tbody);
+            tpos = raw_text.size();
+        } else {
+            thought = raw_text.substr(tbody, tend - tbody);
+            tpos = tend + 8;
+        }
+        while (!thought.empty() && (thought.front() == '\n' || thought.front() == '\r')) {
+            thought.remove_prefix(1);
+        }
+        while (!thought.empty() && (thought.back() == '\n' || thought.back() == '\r' ||
+                                    thought.back() == ' ' || thought.back() == '\t')) {
+            thought.remove_suffix(1);
+        }
+        if (!thought.empty()) {
+            if (!reply.reasoning_content.empty()) reply.reasoning_content += "\n";
+            reply.reasoning_content.append(thought);
+        }
+        extracted_think = true;
+    }
+
+    std::string_view rem = visible;
+    if (extracted_think) {
+        while (!rem.empty() && (rem.front() == '\n' || rem.front() == '\r')) {
+            rem.remove_prefix(1);
+        }
+    }
+
     size_t pos = 0;
     int call_idx = 0;
-    while (pos < raw_text.size()) {
-        size_t start = raw_text.find("<tool_call>", pos);
+    while (pos < rem.size()) {
+        size_t start = rem.find("<tool_call>", pos);
         if (start == std::string_view::npos) {
-            reply.content += raw_text.substr(pos);
+            reply.content += rem.substr(pos);
             break;
         }
-        reply.content += raw_text.substr(pos, start - pos);
+        reply.content += rem.substr(pos, start - pos);
         size_t body_start = start + 11;
-        size_t end = raw_text.find("</tool_call>", body_start);
+        size_t end = rem.find("</tool_call>", body_start);
         if (end == std::string_view::npos) {
-            reply.content += raw_text.substr(start);
+            reply.content += rem.substr(start);
             break;
         }
-        std::string_view payload = raw_text.substr(body_start, end - body_start);
+        std::string_view payload = rem.substr(body_start, end - body_start);
         while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t' ||
                                     payload.front() == '\n' || payload.front() == '\r')) {
             payload.remove_prefix(1);
@@ -422,10 +465,10 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
                 tc["function"] = JsonValue(std::move(fn));
                 reply.tool_calls.emplace_back(std::move(tc));
             } else {
-                reply.content += raw_text.substr(start, (end + 12) - start);
+                reply.content += rem.substr(start, (end + 12) - start);
             }
         } catch (...) {
-            reply.content += raw_text.substr(start, (end + 12) - start);
+            reply.content += rem.substr(start, (end + 12) - start);
         }
         pos = end + 12;
     }

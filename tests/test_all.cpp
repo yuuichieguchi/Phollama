@@ -1,7 +1,9 @@
 #include "phollama/engine.hpp"
+#include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
+#include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/server.hpp"
 #include "phollama/tensor.hpp"
@@ -176,7 +178,7 @@ private:
 };
 
 void test_json() {
-    std::cout << "[1/11] Testing JSON parser & serializer...\n";
+    std::cout << "[1/15] Testing JSON parser & serializer...\n";
     std::string src = R"({"name":"photon","levels":[4,4],"unicode":"\u65e5\u672c\u8a9e","ok":true})";
     auto v = phollama::JsonValue::parse(src);
     CHECK(v.at_or_null("name").as_string() == "photon");
@@ -189,7 +191,7 @@ void test_json() {
 }
 
 void test_tensor_and_quantization() {
-    std::cout << "[2/11] Testing F32 / F16 / Q8_0 tensor kernels...\n";
+    std::cout << "[2/15] Testing F32 / F16 / Q8_0 tensor kernels...\n";
     const size_t M = 3, K = 64, N = 16;
     std::vector<float> x(M * K);
     std::vector<float> w(N * K);
@@ -212,7 +214,7 @@ void test_tensor_and_quantization() {
 }
 
 void test_tokenizer() {
-    std::cout << "[3/11] Testing UTF-8 Byte-level BPE Tokenizer...\n";
+    std::cout << "[3/15] Testing UTF-8 Byte-level BPE Tokenizer...\n";
     phollama::Tokenizer tok;
     std::string text = "Hello PHOTON! 階層型モデル推論テスト {\"x\": 42}";
     auto ids = tok.encode(text, true);
@@ -230,7 +232,7 @@ void test_tokenizer() {
 }
 
 void test_safetensors_converter(const std::string& tmp_dir) {
-    std::cout << "[4/11] Testing SafeTensors -> PHUF converter...\n";
+    std::cout << "[4/15] Testing SafeTensors -> PHUF converter...\n";
     std::string st_dir = tmp_dir + "/st_in";
     ::mkdir(st_dir.c_str(), 0755);
 
@@ -307,7 +309,7 @@ void test_safetensors_converter(const std::string& tmp_dir) {
 }
 
 void test_theorem_a6_and_arbitrary_prompt_lengths(const std::string& tmp_dir) {
-    std::cout << "[5/11] Testing PHOTON Theorem A.6 (RecGen == HierGen under bottleneck consistency) & arbitrary prompt lengths...\n";
+    std::cout << "[5/15] Testing PHOTON Theorem A.6 (RecGen == HierGen under bottleneck consistency) & arbitrary prompt lengths...\n";
 
     std::string eq_model_path = tmp_dir + "/eq_theorem_a6.phuf";
     phollama::create_toy_phuf_model(eq_model_path, phollama::DType::F32, 777, /*enforce_exact_bottleneck_identity=*/true);
@@ -410,7 +412,7 @@ void verify_all_http_endpoints(const std::function<std::string(const std::string
 }
 
 void test_http_server(const std::string& tmp_dir) {
-    std::cout << "[6/11] Testing HTTP/1.1 Server (/health, /v1/models, /v1/chat/completions non-stream & SSE, /api/chat)...\n";
+    std::cout << "[6/15] Testing HTTP/1.1 Server (/health, /v1/models, /v1/chat/completions non-stream & SSE, /api/chat)...\n";
     std::string mpath = tmp_dir + "/srv.phuf";
     phollama::create_toy_phuf_model(mpath, phollama::DType::F16, 101);
 
@@ -463,7 +465,7 @@ void test_http_server(const std::string& tmp_dir) {
 }
 
 void test_cli_binary_subprocess_e2e(const std::string& bin_path, const std::string& tmp_dir) {
-    std::cout << "[7/11] Testing real CLI binary subprocess (`serve --stdio` keep-alive & `count-tokens`)...\n";
+    std::cout << "[7/15] Testing real CLI binary subprocess (`serve --stdio` keep-alive & `count-tokens`)...\n";
     std::string mpath = tmp_dir + "/cli_q8.phuf";
     std::string init_cmd = "\"" + bin_path + "\" init-toy --out \"" + mpath + "\" --quant q8_0 >/dev/null";
     CHECK(std::system(init_cmd.c_str()) == 0);
@@ -523,7 +525,7 @@ void test_cli_binary_subprocess_e2e(const std::string& bin_path, const std::stri
 }
 
 void test_long_context_tail_and_needle_sensitivity(const std::string& tmp_dir) {
-    std::cout << "[8/11] Testing long-context multi-resolution tail prefill & needle sensitivity...\n";
+    std::cout << "[8/15] Testing long-context multi-resolution tail prefill & needle sensitivity...\n";
     std::string mpath = tmp_dir + "/long_ctx.phuf";
     phollama::create_toy_phuf_model(mpath, phollama::DType::F32, 2026, false);
 
@@ -569,7 +571,7 @@ void create_toy_gguf_llama_model(const std::string& out_path, uint32_t seed = 42
     const uint32_t n_head = 4;
     const uint32_t n_head_kv = 2;
     const uint32_t head_dim = n_embd / n_head;
-    const uint32_t n_ctx = 256;
+    const uint32_t n_ctx = 1024;
 
     gguf_context* gf = gguf_init_empty();
     CHECK(gf != nullptr);
@@ -676,7 +678,7 @@ void create_toy_gguf_llama_model(const std::string& out_path, uint32_t seed = 42
 }
 
 void test_gguf_llama_engine_and_prefix_cache(const std::string& tmp_dir) {
-    std::cout << "[9/11] Testing GGUF LlamaEngine (format probe, tokenize, chat template, Metal/CPU generate, Prefix KV Cache)...\n";
+    std::cout << "[9/15] Testing GGUF LlamaEngine (format probe, tokenize, chat template, Metal/CPU generate, Prefix KV Cache)...\n";
     std::string gguf_path = tmp_dir + "/toy-llama.gguf";
     create_toy_gguf_llama_model(gguf_path, 77);
 
@@ -685,7 +687,7 @@ void test_gguf_llama_engine_and_prefix_cache(const std::string& tmp_dir) {
     CHECK(probed.architecture == "llama");
     CHECK(probed.model_name == "toy-llama-gguf");
     CHECK(probed.format == "gguf");
-    CHECK(probed.max_context_tokens == 256);
+    CHECK(probed.max_context_tokens == 1024);
     CHECK(probed.vocab_size == 261);
 
     phollama::EngineLoadOptions opts;
@@ -734,7 +736,7 @@ void test_gguf_llama_engine_and_prefix_cache(const std::string& tmp_dir) {
 }
 
 void test_hybrid_registry_and_http_server(const std::string& tmp_dir) {
-    std::cout << "[10/11] Testing Multi-Model ModelRegistry (PHUF + GGUF hybrid, LRU eviction) & unified HTTP endpoints...\n";
+    std::cout << "[10/15] Testing Multi-Model ModelRegistry (PHUF + GGUF hybrid, LRU eviction) & unified HTTP endpoints...\n";
     std::string mix_dir = tmp_dir + "/mixed_models";
     ::mkdir(mix_dir.c_str(), 0755);
 
@@ -840,7 +842,7 @@ void test_hybrid_registry_and_http_server(const std::string& tmp_dir) {
 }
 
 void test_gguf_cli_subprocess_e2e(const std::string& bin_path, const std::string& tmp_dir) {
-    std::cout << "[11/11] Testing real CLI binary with GGUF & mixed `--models-dir --stdio`...\n";
+    std::cout << "[11/15] Testing real CLI binary with GGUF & mixed `--models-dir --stdio`...\n";
     std::string mix_dir = tmp_dir + "/cli_mixed";
     ::mkdir(mix_dir.c_str(), 0755);
 
@@ -908,7 +910,349 @@ void test_gguf_cli_subprocess_e2e(const std::string& bin_path, const std::string
     CHECK(resp.find("\"llama.cpp\"") != std::string::npos);
 }
 
+void test_gbnf_grammar_and_tool_enforcement(const std::string& tmp_dir) {
+    std::cout << "[12/15] Testing GBNF Grammar Compiler + strict response_format & tool_choice enforcement on LlamaEngine...\n";
+
+    auto schema = phollama::JsonValue::parse(R"({
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["ok", "err"]},
+            "retry": {"type": "boolean"}
+        },
+        "required": ["status", "retry"]
+    })");
+    std::string gbnf = phollama::json_schema_to_gbnf(schema);
+    CHECK(gbnf.find("root ::=") != std::string::npos);
+    CHECK(gbnf.find("\"\\\"ok\\\"\"") != std::string::npos);
+
+    std::string gguf_path = tmp_dir + "/toy-gbnf.gguf";
+    create_toy_gguf_llama_model(gguf_path, 314);
+
+    phollama::EngineLoadOptions lopts;
+    lopts.context_size = 512;
+    lopts.n_parallel = 2;
+    auto reg = std::make_shared<phollama::ModelRegistry>(lopts, 2);
+    reg->register_model(gguf_path, "toy-gbnf", true);
+
+    phollama::ServerConfig scfg;
+    phollama::HttpServer srv(*reg, scfg);
+
+    // 1. response_format json_schema strict enforcement
+    {
+        std::string body = R"({
+            "model": "toy-gbnf",
+            "messages": [{"role": "user", "content": "Return status"}],
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string", "enum": ["ok", "err"]},
+                            "retry": {"type": "boolean"}
+                        },
+                        "required": ["status", "retry"]
+                    }
+                }
+            }
+        })";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto resp_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, req)));
+        std::string content = resp_j.at_or_null("choices").as_array()[0].at_or_null("message").at_or_null("content").as_string();
+        auto parsed_content = phollama::JsonValue::parse(content);
+        std::string st = parsed_content.at_or_null("status").as_string();
+        CHECK(st == "ok" || st == "err");
+        CHECK(parsed_content.at_or_null("retry").is_bool());
+    }
+
+    // 2. tools + tool_choice="required" strict GBNF enforcement
+    {
+        std::string body = R"({
+            "model": "toy-gbnf",
+            "messages": [{"role": "user", "content": "Call tool"}],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "check_flag",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "flag": {"type": "boolean"}
+                        },
+                        "required": ["flag"]
+                    }
+                }
+            }],
+            "tool_choice": "required"
+        })";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto resp_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, req)));
+        const auto& choice = resp_j.at_or_null("choices").as_array()[0];
+        CHECK(choice.at_or_null("finish_reason").as_string() == "tool_calls");
+        const auto& tcs = choice.at_or_null("message").at_or_null("tool_calls").as_array();
+        CHECK(!tcs.empty());
+        CHECK(tcs[0].at_or_null("function").at_or_null("name").as_string() == "check_flag");
+        auto args = phollama::JsonValue::parse(tcs[0].at_or_null("function").at_or_null("arguments").as_string());
+        CHECK(args.at_or_null("flag").is_bool());
+    }
+}
+
+void test_continuous_batching_multislot(const std::string& tmp_dir) {
+    std::cout << "[14/15] Testing Continuous Batching Multi-Slot concurrent inference (`n_parallel=4`)...\n";
+    std::string gguf_path = tmp_dir + "/toy-cb.gguf";
+    create_toy_gguf_llama_model(gguf_path, 512);
+
+    phollama::EngineLoadOptions lopts;
+    lopts.context_size = 128;
+    lopts.n_parallel = 4;
+    lopts.enable_prefix_cache = true;
+    auto eng = phollama::load_engine(gguf_path, lopts);
+
+    std::vector<std::string> prompts = {
+        "Alpha prompt for slot zero",
+        "Beta prompt for slot one",
+        "Gamma prompt for slot two",
+        "Delta prompt for slot three"
+    };
+    std::vector<std::vector<uint32_t>> tok_prompts(4);
+    std::vector<std::vector<uint32_t>> ref_outputs(4);
+
+    phollama::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 12;
+
+    for (size_t i = 0; i < 4; ++i) {
+        tok_prompts[i] = eng->tokenize(prompts[i], true);
+        ref_outputs[i] = eng->generate(tok_prompts[i], sp).token_ids;
+        CHECK(ref_outputs[i].size() == 12);
+    }
+
+    // Now launch 4 concurrent threads hammering the engine simultaneously
+    std::vector<phollama::GenerationResult> concurrent_res(4);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < 4; ++i) {
+        threads.emplace_back([&, i]() {
+            concurrent_res[i] = eng->generate(tok_prompts[i], sp);
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(concurrent_res[i].token_ids == ref_outputs[i]);
+    }
+
+    // Second concurrent wave extending each prompt verifies per-slot Prefix-Affinity KV Cache!
+    std::vector<phollama::GenerationResult> wave2(4);
+    std::vector<std::thread> threads2;
+    for (size_t i = 0; i < 4; ++i) {
+        threads2.emplace_back([&, i]() {
+            auto p2 = tok_prompts[i];
+            p2.insert(p2.end(), ref_outputs[i].begin(), ref_outputs[i].begin() + 3);
+            wave2[i] = eng->generate(p2, sp);
+        });
+    }
+    for (auto& th : threads2) th.join();
+
+    size_t cache_hits = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(wave2[i].token_ids.size() == 12);
+        if (wave2[i].stats.cached_prompt_tokens > 0) ++cache_hits;
+    }
+    CHECK(cache_hits == 4);
+}
+
 #endif // PHOLLAMA_HAS_LLAMACPP
+
+class MockReasoningToolEngine final : public phollama::InferenceEngine {
+public:
+    MockReasoningToolEngine() {
+        meta_.model_name = "mock-reasoner";
+        meta_.architecture = "qwen3";
+        meta_.format = "gguf";
+        meta_.quantization = "Q4_K_M";
+        meta_.vocab_size = 1000;
+        meta_.max_context_tokens = 2048;
+        meta_.is_photon = false;
+        meta_.supports_prefix_cache = true;
+    }
+
+    const phollama::ModelMetadata& metadata() const override { return meta_; }
+    std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+        return std::vector<uint32_t>(std::max<size_t>(1, text.size() / 4), 1);
+    }
+    std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+        return "prompt";
+    }
+    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+        return phollama::parse_assistant_output_text(raw_text);
+    }
+    std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+    std::string inspect_report() const override { return "MockReasoningToolEngine\n"; }
+
+    phollama::GenerationResult generate(
+        const std::vector<uint32_t>& prompt_tokens,
+        const phollama::SamplingParams&,
+        const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+        std::vector<std::string> pieces = {
+            "<thi",
+            "nk>Step 1: inspect file.\n",
+            "Step 2: call tool.</th",
+            "ink>\n\nCalling now.<to",
+            "ol_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.cpp\"}}</tool_",
+            "call>Done."
+        };
+        phollama::GenerationResult res;
+        res.stats.prompt_tokens = prompt_tokens.size();
+        res.stats.completion_tokens = pieces.size();
+        res.stats.is_photon = false;
+        res.stats.backend = "mock";
+        res.stats.architecture = "qwen3";
+        res.finish_reason = "stop";
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            res.token_ids.push_back(static_cast<uint32_t>(20 + i));
+            res.text += pieces[i];
+            if (on_token && !on_token(static_cast<uint32_t>(20 + i), pieces[i])) {
+                break;
+            }
+        }
+        return res;
+    }
+
+private:
+    phollama::ModelMetadata meta_;
+};
+
+void test_reasoning_content_separation() {
+    std::cout << "[13/15] Testing `<think>...</think>` reasoning_content separation (non-stream & SSE streaming)...\n";
+
+    auto p1 = phollama::parse_assistant_output_text(
+        "<think>Let me think.\nLine 2</think>\n\nHello!<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call>");
+    CHECK(p1.reasoning_content == "Let me think.\nLine 2");
+    CHECK(p1.content == "Hello!");
+    CHECK(p1.tool_calls.size() == 1);
+
+    auto p2 = phollama::parse_assistant_output_text("<think>Truncated thought");
+    CHECK(p2.reasoning_content == "Truncated thought");
+    CHECK(p2.content.empty());
+
+    phollama::ModelRegistry reg;
+    reg.register_external_engine(std::make_shared<MockReasoningToolEngine>());
+    phollama::ServerConfig scfg;
+    phollama::HttpServer srv(reg, scfg);
+
+    // Non-streaming JSON
+    {
+        std::string body = R"({"model":"mock-reasoner","messages":[{"role":"user","content":"Check"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],"stream":false})";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, req)));
+        const auto& msg = j.at_or_null("choices").as_array()[0].at_or_null("message");
+        CHECK(msg.at_or_null("reasoning_content").as_string() == "Step 1: inspect file.\nStep 2: call tool.");
+        CHECK(msg.at_or_null("content").as_string() == "Calling now.Done.");
+        CHECK(msg.at_or_null("tool_calls").as_array().size() == 1);
+        CHECK(j.at_or_null("choices").as_array()[0].at_or_null("finish_reason").as_string() == "tool_calls");
+    }
+
+    // SSE Streaming
+    {
+        std::string body = R"({"model":"mock-reasoner","messages":[{"role":"user","content":"Check"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],"stream":true})";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::string raw = http_request_socketpair(srv, req);
+        CHECK(raw.find("\"reasoning_content\"") != std::string::npos);
+        CHECK(raw.find("\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("<think>") == std::string::npos);
+        CHECK(raw.find("</think>") == std::string::npos);
+        CHECK(raw.find("<tool_call>") == std::string::npos);
+        CHECK(raw.find("</tool_call>") == std::string::npos);
+    }
+}
+
+void test_native_pull_and_live_registration(const std::string& bin_path, const std::string& tmp_dir) {
+    std::cout << "[15/15] Testing native model pull (`parse_pull_spec`, `.part` resume, CLI `pull`, `/api/pull` live registration)...\n";
+
+    auto s1 = phollama::parse_pull_spec("hf://Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M");
+    CHECK(!s1.is_direct_url && s1.hf_repo == "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF" && s1.quant_hint == "Q4_K_M");
+
+    auto s2 = phollama::parse_pull_spec("bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q8_0.gguf");
+    CHECK(!s2.is_direct_url && s2.hf_repo == "bartowski/Llama-3.2-1B-Instruct-GGUF" &&
+          s2.hf_filename == "Llama-3.2-1B-Instruct-Q8_0.gguf");
+
+    auto s3 = phollama::parse_pull_spec("https://example.com/model.gguf?download=true");
+    CHECK(s3.is_direct_url && s3.direct_url == "https://example.com/model.gguf?download=true");
+
+    if (!phollama::has_pull_support()) {
+        std::cout << "  (libcurl disabled; skipping transfer tests)\n";
+        return;
+    }
+
+    // Create source model (use PHUF so test works in both full and PHOTON-only builds!)
+    std::string src_model = tmp_dir + "/source-pull.phuf";
+    phollama::create_toy_phuf_model(src_model, phollama::DType::Q8_0, 888);
+    std::string file_url = "file://" + src_model;
+
+    // 1. CLI `Phollama pull`
+    std::string cli_models_dir = tmp_dir + "/cli_pulled";
+    if (!bin_path.empty()) {
+        std::string cmd = "\"" + bin_path + "\" pull \"" + file_url + "\" --models-dir \"" + cli_models_dir + "\" >/dev/null 2>&1";
+        CHECK(std::system(cmd.c_str()) == 0);
+        CHECK(phollama::detect_model_format(cli_models_dir + "/source-pull.phuf") == phollama::ModelFormat::Phuf);
+    }
+
+    // 2. Partial `.part` resume verification
+    std::string resume_dest = tmp_dir + "/resumed.phuf";
+    std::string part_file = resume_dest + ".part";
+    std::string orig_bytes;
+    {
+        std::ifstream ifs(src_model, std::ios::binary);
+        orig_bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::ofstream ofs(part_file, std::ios::binary);
+        ofs.write(orig_bytes.data(), static_cast<std::streamsize>(orig_bytes.size() / 2));
+    }
+    phollama::PullOptions r_opts;
+    r_opts.output_path = resume_dest;
+    r_opts.allow_resume = true;
+    auto r_res = phollama::pull_model(file_url, r_opts);
+    CHECK(r_res.total_bytes == orig_bytes.size());
+    {
+        std::ifstream ifs(resume_dest, std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(got == orig_bytes);
+    }
+
+    // 3. HTTP POST /api/pull (NDJSON) -> live registration in ModelRegistry -> immediate inference!
+    std::string srv_models_dir = tmp_dir + "/srv_pulled";
+    phollama::ModelRegistry reg;
+    phollama::ServerConfig scfg;
+    scfg.ollama_compat = true;
+    scfg.models_dir = srv_models_dir;
+    phollama::HttpServer srv(reg, scfg);
+
+    std::string pull_body = "{\"name\":\"" + file_url + "\",\"stream\":true}";
+    std::string pull_req = "POST /api/pull HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(pull_body.size()) + "\r\n\r\n" + pull_body;
+    std::string pull_resp = http_request_socketpair(srv, pull_req);
+    CHECK(pull_resp.find("\"status\":\"success\"") != std::string::npos);
+    CHECK(reg.model_count() == 1);
+
+    auto models_j = phollama::JsonValue::parse(extract_http_body(
+        http_request_socketpair(srv, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
+    CHECK(models_j.at_or_null("data").as_array().size() == 1);
+
+    std::string chat_body = R"({"model":"photon-toy-2level","messages":[{"role":"user","content":"Hello pulled model"}],"max_tokens":4,"temperature":0.0})";
+    std::string chat_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body;
+    auto chat_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, chat_req)));
+    CHECK(chat_j.at_or_null("usage").at_or_null("completion_tokens").as_int() == 4);
+}
 
 } // namespace
 
@@ -936,9 +1280,20 @@ int main(int argc, char** argv) {
     if (argc >= 2) {
         test_gguf_cli_subprocess_e2e(argv[1], tmp_dir);
     }
+    test_gbnf_grammar_and_tool_enforcement(tmp_dir);
 #else
-    std::cout << "[9-11/11] Skipping GGUF llama.cpp tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+    std::cout << "[9-12/15] Skipping GGUF llama.cpp tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
 #endif
+
+    test_reasoning_content_separation();
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    test_continuous_batching_multislot(tmp_dir);
+#else
+    std::cout << "[14/15] Skipping Continuous Batching test (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+#endif
+
+    test_native_pull_and_live_registration(argc >= 2 ? argv[1] : "", tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

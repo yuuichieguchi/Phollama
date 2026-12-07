@@ -20,6 +20,7 @@ struct ChatMessage {
 
 struct ParsedAssistantReply {
     std::string content;
+    std::string reasoning_content;
     JsonArray tool_calls;
 };
 

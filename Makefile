@@ -6,8 +6,8 @@ UNAME_S := $(shell uname -s)
 LDFLAGS ?= -pthread
 
 ifeq ($(UNAME_S),Darwin)
-	CXXFLAGS += -DPHOLLAMA_USE_ACCELERATE -DACCELERATE_NEW_LAPACK
-	LDFLAGS += -framework Accelerate
+	CXXFLAGS += -DPHOLLAMA_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -DPHOLLAMA_HAS_CURL=1
+	LDFLAGS += -framework Accelerate -lcurl
 endif
 
 BUILD_DIR := build
@@ -16,7 +16,7 @@ NINJA_BIN := $(shell command -v ninja 2>/dev/null)
 HAS_LLAMACPP := $(wildcard third_party/llama.cpp/CMakeLists.txt)
 
 LIB_SRCS := src/json.cpp src/tensor.cpp src/tokenizer.cpp src/phuf.cpp src/photon.cpp \
-            src/engine.cpp src/llama_engine.cpp src/registry.cpp src/server.cpp
+            src/grammar.cpp src/engine.cpp src/llama_engine.cpp src/pull.cpp src/registry.cpp src/server.cpp
 LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 MAIN_OBJ := $(BUILD_DIR)/main.o
 TEST_OBJ := $(BUILD_DIR)/test_all.o
@@ -34,7 +34,7 @@ endif
 
 ifneq ($(and $(CMAKE_BIN),$(HAS_LLAMACPP)),)
 all:
-	$(CMAKE_BIN) -B $(BUILD_DIR) $(CMAKE_GEN) -DCMAKE_BUILD_TYPE=Release -DPHOLLAMA_ENABLE_LLAMACPP=ON
+	$(CMAKE_BIN) -B $(BUILD_DIR) $(CMAKE_GEN) -DCMAKE_BUILD_TYPE=Release -DPHOLLAMA_ENABLE_LLAMACPP=ON -DPHOLLAMA_ENABLE_CURL=ON
 	$(CMAKE_BIN) --build $(BUILD_DIR) -j
 
 test: all

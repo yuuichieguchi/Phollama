@@ -2,6 +2,7 @@
 #include "phollama/json.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
+#include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/server.hpp"
 
@@ -46,24 +47,32 @@ Usage:
   Phollama serve (--model <path> [--model <path> ...] | --models-dir <dir>)
                  [--host 127.0.0.1] [--port 11435] [--socket <uds.sock>] [--stdio] [--ollama-compat]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
-                 [--batch-size <n>] [--max-loaded-models <n>] [--no-prefix-cache] [--no-flash-attn] [--verbose]
+                 [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
+                 [--no-prefix-cache] [--no-flash-attn] [--verbose]
   Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>]
                [--repeat-penalty <f>] [--seed <n>] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>] [--verbose]
+  Phollama pull <spec> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model>
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
-  Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
+  Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>] [--parallel <n>]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
+
+Pull Specs:
+  hf://org/repo[:Q4_K_M]       Download matching GGUF/PHUF file from HuggingFace Hub
+  hf://org/repo/model.gguf     Download specific file from HuggingFace Hub
+  https://... / file://...     Download directly from URL with resume support
 
 Endpoints served by `Phollama serve`:
   GET  /health               Readiness, active backends & loaded model counts
   GET  /v1/models            OpenAI-compatible model list (PHUF & GGUF)
-  POST /v1/chat/completions  OpenAI-compatible chat completions (SSE streaming, tool calls, prefix cache)
+  POST /v1/models/pull       Download & live-register a model into the running server
+  POST /v1/chat/completions  OpenAI-compatible chat (SSE streaming, reasoning_content, GBNF response_format & tool_choice, prefix cache)
   POST /v1/completions       OpenAI-compatible text completions
   POST /v1/tokenize          Token count & token IDs
-  (+ with --ollama-compat: /api/tags, /api/ps, /api/show, /api/chat, /api/generate)
+  (+ with --ollama-compat: /api/tags, /api/ps, /api/show, /api/chat, /api/generate, /api/pull)
 )";
 }
 
@@ -118,9 +127,49 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (cmd == "pull") {
+            std::string spec;
+            phollama::PullOptions popts;
+            for (int i = 2; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--models-dir" && i + 1 < argc) popts.models_dir = argv[++i];
+                else if (arg == "--out" && i + 1 < argc) popts.output_path = argv[++i];
+                else if (arg == "--token" && i + 1 < argc) popts.hf_token = argv[++i];
+                else if (arg == "--no-resume") popts.allow_resume = false;
+                else if (spec.empty() && arg[0] != '-') spec = arg;
+                else throw std::runtime_error("Unknown argument for pull: " + arg);
+            }
+            if (spec.empty()) {
+                throw std::runtime_error("Usage: Phollama pull <spec> [--models-dir <dir>] [--out <path>]");
+            }
+
+            uint64_t last_pct = 999;
+            auto res = phollama::pull_model(spec, popts, [&](const phollama::PullProgress& p) {
+                if (p.status == "resolving") {
+                    std::cerr << "Resolving " << p.filename << "...\n";
+                } else if (p.status == "downloading" && p.total_bytes > 0) {
+                    uint64_t pct = (p.completed_bytes * 100ULL) / p.total_bytes;
+                    if (pct != last_pct && (pct % 10 == 0 || pct == 100)) {
+                        last_pct = pct;
+                        std::cerr << "Downloading " << p.filename << ": " << pct << "% ("
+                                  << phollama::format_bytes_human(p.completed_bytes) << " / "
+                                  << phollama::format_bytes_human(p.total_bytes) << ")\n";
+                    }
+                } else if (p.status == "verifying") {
+                    std::cerr << "Verifying " << p.filename << "...\n";
+                }
+                return true;
+            });
+
+            std::cout << "Pulled " << res.filename << " (" << phollama::format_bytes_human(res.total_bytes)
+                      << ") -> " << res.saved_path << "\n";
+            return 0;
+        }
+
         if (cmd == "inspect") {
             if (argc < 3) throw std::runtime_error("Usage: Phollama inspect <model>");
             phollama::EngineLoadOptions lopts;
+            lopts.n_parallel = 1;
             std::string model_path;
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
@@ -175,7 +224,8 @@ int main(int argc, char** argv) {
         if (cmd == "count-tokens") {
             std::string model_path;
             phollama::EngineLoadOptions lopts;
-            lopts.n_gpu_layers = 0; // Fast vocab load without GPU allocation
+            lopts.n_gpu_layers = 0;
+            lopts.n_parallel = 1;
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -202,7 +252,10 @@ int main(int argc, char** argv) {
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
-                else if (arg == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
+                else if (arg == "--models-dir" && i + 1 < argc) {
+                    models_dir = argv[++i];
+                    scfg.models_dir = models_dir;
+                }
                 else if (arg == "--host" && i + 1 < argc) scfg.host = argv[++i];
                 else if (arg == "--port" && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
                 else if (arg == "--socket" && i + 1 < argc) scfg.unix_socket_path = argv[++i];
@@ -213,6 +266,7 @@ int main(int argc, char** argv) {
                 else if (arg == "--gpu-layers" && i + 1 < argc) lopts.n_gpu_layers = std::stoi(argv[++i]);
                 else if (arg == "--threads" && i + 1 < argc) lopts.n_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
                 else if (arg == "--batch-size" && i + 1 < argc) lopts.n_batch = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--parallel" && i + 1 < argc) lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
                 else if (arg == "--max-loaded-models" && i + 1 < argc) max_loaded = std::max<size_t>(1, std::stoull(argv[++i]));
                 else if (arg == "--no-prefix-cache") lopts.enable_prefix_cache = false;
                 else if (arg == "--no-flash-attn") lopts.flash_attn = false;
@@ -226,7 +280,6 @@ int main(int argc, char** argv) {
 
             phollama::ModelRegistry registry(lopts, max_loaded);
             for (size_t i = 0; i < model_paths.size(); ++i) {
-                // Preload single explicit model immediately for fast-fail diagnostics
                 bool preload = (model_paths.size() == 1 && models_dir.empty());
                 registry.register_model(model_paths[i], "", preload);
             }
@@ -250,7 +303,7 @@ int main(int argc, char** argv) {
                                                 ? ("unix:" + scfg.unix_socket_path)
                                                 : ("http://" + scfg.host + ":" + std::to_string(server.bound_port()));
                 std::cerr << "Phollama serving " << registry.model_count() << " model(s) (default='" << def_id
-                          << "') on " << endpoint_desc
+                          << "', parallel=" << lopts.n_parallel << ") on " << endpoint_desc
                           << " [backends: ";
                 auto backends = phollama::supported_backends();
                 for (size_t i = 0; i < backends.size(); ++i) {
@@ -272,6 +325,7 @@ int main(int argc, char** argv) {
             phollama::SamplingParams sp;
             sp.max_tokens = 64;
             phollama::EngineLoadOptions lopts;
+            lopts.n_parallel = 1;
 
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
@@ -335,6 +389,7 @@ int main(int argc, char** argv) {
             size_t prompt_len = 64;
             uint32_t gen_len = 64;
             phollama::EngineLoadOptions lopts;
+            lopts.n_parallel = 1;
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -343,6 +398,7 @@ int main(int argc, char** argv) {
                 else if (arg == "--ctx-size" && i + 1 < argc) lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
                 else if (arg == "--gpu-layers" && i + 1 < argc) lopts.n_gpu_layers = std::stoi(argv[++i]);
                 else if (arg == "--threads" && i + 1 < argc) lopts.n_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--parallel" && i + 1 < argc) lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
                 else if (model_path.empty() && arg[0] != '-') model_path = arg;
                 else throw std::runtime_error("Unknown argument for bench: " + arg);
             }
