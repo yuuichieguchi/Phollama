@@ -1,54 +1,18 @@
 #pragma once
 
+#include "phollama/engine.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/tensor.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace phollama {
-
-enum class InferenceMode {
-    RecGen,  // Section 2.3.3: Retains ONLY top-level KV^{(L)} after full multi-resolution prefill
-    HierGen, // Section 2.3.2: Retains all encoder KV^{(1..L)} and re-encodes generated chunks bottom-up
-};
-
-struct SamplingParams {
-    float temperature = 0.7f;
-    float top_p = 0.9f;
-    uint32_t top_k = 40;
-    uint32_t max_tokens = 256;
-    uint64_t seed = 12345;
-    std::vector<std::string> stop_sequences;
-    InferenceMode mode = InferenceMode::RecGen;
-};
-
-struct GenerationStats {
-    InferenceMode mode = InferenceMode::RecGen;
-    size_t prompt_tokens = 0;
-    size_t completion_tokens = 0;
-    double prefill_ms = 0.0;
-    double decode_ms = 0.0;
-    size_t global_kv_bytes = 0;
-    size_t local_kv_bytes = 0;
-    size_t vanilla_equivalent_kv_bytes = 0;
-    double kv_reduction_ratio = 1.0;
-
-    double tokens_per_sec() const {
-        return (decode_ms > 0.0) ? (static_cast<double>(completion_tokens) * 1000.0 / decode_ms) : 0.0;
-    }
-};
-
-struct GenerationResult {
-    std::string text;
-    std::vector<uint32_t> token_ids;
-    std::string finish_reason = "stop";
-    GenerationStats stats;
-};
 
 struct TransformerLayerWeights {
     const float* attn_norm = nullptr;
@@ -106,19 +70,48 @@ struct MemoryEstimate {
     size_t vanilla_transformer_kv_bytes = 0;
 };
 
-class PhotonEngine {
+class PhotonEngine final : public InferenceEngine {
 public:
     explicit PhotonEngine(const PhufFile& model_file);
+    explicit PhotonEngine(std::unique_ptr<PhufFile> owned_file,
+                          uint32_t context_override = 0,
+                          std::string alias = "");
 
     const PhotonConfig& config() const { return cfg_; }
     const Tokenizer& tokenizer() const { return model_file_.tokenizer(); }
     const PhufFile& model_file() const { return model_file_; }
 
+    const ModelMetadata& metadata() const override { return metadata_; }
+
+    std::vector<uint32_t> tokenize(std::string_view text, bool add_bos = false) const override {
+        return model_file_.tokenizer().encode(text, add_bos);
+    }
+
+    std::string detokenize(const std::vector<uint32_t>& ids, bool skip_special = true) const override {
+        return model_file_.tokenizer().decode(ids, skip_special);
+    }
+
+    std::string format_chat(const std::vector<ChatMessage>& messages,
+                            const JsonArray& tools = {},
+                            bool add_generation_prompt = true) const override {
+        return model_file_.tokenizer().format_chat(messages, tools, add_generation_prompt);
+    }
+
+    ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+        return model_file_.tokenizer().parse_assistant_output(raw_text);
+    }
+
+    std::vector<std::string> default_stop_sequences() const override {
+        return {"<|im_end|>"};
+    }
+
     MemoryEstimate estimate_kv_memory(size_t context_tokens) const;
 
     GenerationResult generate(const std::vector<uint32_t>& prompt_tokens,
                               const SamplingParams& params,
-                              const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const;
+                              const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const override;
+
+    std::string inspect_report() const override;
 
     std::vector<std::vector<float>> trace_top_level_states(const std::vector<uint32_t>& prompt_tokens,
                                                            size_t num_meta_steps,
@@ -126,14 +119,17 @@ public:
                                                            uint64_t seed = 42) const;
 
 private:
+    std::unique_ptr<PhufFile> owned_file_;
     const PhufFile& model_file_;
     PhotonConfig cfg_;
+    ModelMetadata metadata_;
 
     WeightView embed_0_;
     std::vector<EncoderLevelWeights> encoders_;
     std::vector<DecoderLevelWeights> decoders_;
     WeightView lm_head_;
 
+    void init_metadata(uint32_t context_override, const std::string& alias);
     void bind_weights();
 
     float effective_rope_theta(size_t level_idx) const {
@@ -162,11 +158,6 @@ private:
 
     void apply_chunker(size_t level_idx, const float* chunk_inputs, size_t num_chunks, float* out) const;
 
-    // Multi-resolution full-prompt prefill: encodes ALL floor(T / C_{\le l}) completed chunks at EVERY level l!
-    // Populates:
-    //  - enc_caches[0..L-1]
-    //  - prev_latents[l] = exact preceding encoder state X^{(l+1)}_{M_{l+1}-1} (or start_latent if M_{l+1} == 0)
-    //  - tail_chunks[l] = completed level-(l+1) encoder states inside the incomplete parent chunk [rem_chunks, D_{l+1}]
     void prefill_multi_resolution(const std::vector<uint32_t>& prompt_tokens,
                                   std::vector<KVCache>& enc_caches,
                                   std::vector<std::vector<float>>& prev_latents,

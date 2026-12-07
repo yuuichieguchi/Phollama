@@ -4,8 +4,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 
 namespace phollama {
@@ -46,6 +48,88 @@ PhotonEngine::PhotonEngine(const PhufFile& model_file)
         throw std::runtime_error("PhotonEngine requires at least 1 hierarchy level");
     }
     bind_weights();
+    init_metadata(0, "");
+}
+
+PhotonEngine::PhotonEngine(std::unique_ptr<PhufFile> owned_file,
+                           uint32_t context_override,
+                           std::string alias)
+    : owned_file_(std::move(owned_file)), model_file_(*owned_file_), cfg_(model_file_.config()) {
+    if (!owned_file_) {
+        throw std::runtime_error("PhotonEngine null owned PhufFile");
+    }
+    if (cfg_.levels.empty()) {
+        throw std::runtime_error("PhotonEngine requires at least 1 hierarchy level");
+    }
+    bind_weights();
+    init_metadata(context_override, alias);
+}
+
+void PhotonEngine::init_metadata(uint32_t context_override, const std::string& alias) {
+    if (context_override > 0) {
+        cfg_.max_context_tokens = context_override;
+    }
+    metadata_.model_name = alias.empty() ? cfg_.model_name : alias;
+    metadata_.architecture = "photon";
+    metadata_.format = "phuf";
+    metadata_.quantization = dtype_name(model_file_.primary_dtype());
+    metadata_.path = model_file_.path();
+    metadata_.vocab_size = cfg_.vocab_size;
+    metadata_.max_context_tokens = cfg_.max_context_tokens;
+    metadata_.parameter_count = model_file_.total_parameter_count();
+    metadata_.weight_bytes = model_file_.total_weight_bytes();
+    metadata_.is_photon = true;
+    metadata_.supports_prefix_cache = false;
+
+    JsonObject extra;
+    extra["levels"] = static_cast<int64_t>(cfg_.num_levels());
+    extra["meta_context_size"] = static_cast<int64_t>(cfg_.meta_context_size());
+    extra["dtype"] = metadata_.quantization;
+    extra["d_embed_0"] = static_cast<int64_t>(cfg_.d_embed_0);
+    metadata_.extra_details = std::move(extra);
+}
+
+std::string PhotonEngine::inspect_report() const {
+    std::ostringstream oss;
+    oss << "Model Name         : " << metadata_.model_name << "\n"
+        << "Backend            : photon (native)\n"
+        << "Architecture       : photon\n"
+        << "Format             : phuf\n"
+        << "Primary DType      : " << metadata_.quantization << "\n"
+        << "Parameters         : " << metadata_.parameter_count << "\n"
+        << "Weight Size        : " << format_bytes_human(metadata_.weight_bytes) << "\n"
+        << "Vocab Size         : " << cfg_.vocab_size << "\n"
+        << "Context Window     : " << cfg_.max_context_tokens << " tokens\n"
+        << "Base Embed Dim D_0 : " << cfg_.d_embed_0 << "\n"
+        << "Hierarchy Levels L : " << cfg_.num_levels()
+        << " (Meta-context B = " << cfg_.meta_context_size() << " tokens)\n\n";
+
+    for (size_t i = 0; i < cfg_.levels.size(); ++i) {
+        const auto& lv = cfg_.levels[i];
+        oss << "  Level l=" << (i + 1)
+            << ": C_" << (i + 1) << "=" << lv.chunk_size
+            << ", R_" << (i + 1) << "=" << lv.converter_tokens
+            << ", D_" << (i + 1) << "=" << lv.d_model
+            << ", FFN=" << lv.d_ff
+            << ", Heads=" << lv.n_heads << " (KV=" << lv.n_kv_heads << ")"
+            << ", EncLayers=" << lv.n_enc_layers
+            << ", DecLayers=" << lv.n_dec_layers
+            << ", Chunker=" << (lv.chunker_has_linear ? "concat+linear" : "concat") << "\n";
+    }
+
+    oss << "\nKV-Cache Footprint Comparison (RecGen vs HierGen vs Vanilla Transformer):\n";
+    for (size_t ctx : {2048ULL, 32768ULL, 131072ULL, 1048576ULL}) {
+        auto est = estimate_kv_memory(ctx);
+        size_t rec_total = est.recgen_global_kv_bytes + est.local_decoder_kv_bytes;
+        size_t hier_total = est.hiergen_global_kv_bytes + est.local_decoder_kv_bytes;
+        double ratio = static_cast<double>(est.vanilla_transformer_kv_bytes) / static_cast<double>(rec_total);
+        oss << "  Context " << std::setw(7) << ctx << " tok | "
+            << "RecGen: " << std::setw(10) << format_bytes_human(rec_total) << " | "
+            << "HierGen: " << std::setw(10) << format_bytes_human(hier_total) << " | "
+            << "Vanilla: " << std::setw(10) << format_bytes_human(est.vanilla_transformer_kv_bytes)
+            << " (" << std::fixed << std::setprecision(1) << ratio << "x smaller in RecGen)\n";
+    }
+    return oss.str();
 }
 
 void PhotonEngine::bind_weights() {
@@ -465,6 +549,9 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
 
     GenerationResult result;
     result.stats.mode = params.mode;
+    result.stats.is_photon = true;
+    result.stats.backend = "photon";
+    result.stats.architecture = "photon";
 
     std::vector<uint32_t> prompt = prompt_tokens;
     if (prompt.empty()) {

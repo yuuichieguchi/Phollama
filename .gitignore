@@ -1,6 +1,10 @@
 build/
+build_photon_only/
 models/
 *.phuf
+*.gguf
 *.sock
+*.o
+*.d
 .DS_Store
 compile_commands.json

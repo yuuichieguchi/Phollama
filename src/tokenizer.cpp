@@ -382,7 +382,7 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
     return out;
 }
 
-ParsedAssistantReply Tokenizer::parse_assistant_output(std::string_view raw_text) const {
+ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
     ParsedAssistantReply reply;
     size_t pos = 0;
     int call_idx = 0;
@@ -400,6 +400,14 @@ ParsedAssistantReply Tokenizer::parse_assistant_output(std::string_view raw_text
             break;
         }
         std::string_view payload = raw_text.substr(body_start, end - body_start);
+        while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t' ||
+                                    payload.front() == '\n' || payload.front() == '\r')) {
+            payload.remove_prefix(1);
+        }
+        while (!payload.empty() && (payload.back() == ' ' || payload.back() == '\t' ||
+                                    payload.back() == '\n' || payload.back() == '\r')) {
+            payload.remove_suffix(1);
+        }
         try {
             JsonValue parsed = JsonValue::parse(payload);
             if (parsed.is_object() && parsed.contains("name")) {
@@ -422,6 +430,10 @@ ParsedAssistantReply Tokenizer::parse_assistant_output(std::string_view raw_text
         pos = end + 12;
     }
     return reply;
+}
+
+ParsedAssistantReply Tokenizer::parse_assistant_output(std::string_view raw_text) const {
+    return parse_assistant_output_text(raw_text);
 }
 
 } // namespace phollama

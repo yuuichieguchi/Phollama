@@ -1,0 +1,71 @@
+#pragma once
+
+#include "phollama/engine.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace phollama {
+
+struct RegisteredModelInfo {
+    std::string id;
+    std::string path;
+    ModelMetadata meta;
+    bool loaded = false;
+    bool evictable = true;
+    uint64_t last_used_tick = 0;
+};
+
+class ModelRegistry {
+public:
+    explicit ModelRegistry(EngineLoadOptions default_opts = {}, size_t max_loaded_models = 2);
+
+    std::string register_model(const std::string& path,
+                               const std::string& alias = "",
+                               bool preload = false);
+
+    std::string register_external_engine(std::shared_ptr<InferenceEngine> engine,
+                                         const std::string& alias = "");
+
+    size_t scan_directory(const std::string& dir_path, bool recursive = true);
+
+    std::shared_ptr<InferenceEngine> acquire(const std::string& requested_model = "");
+
+    bool get_model_info(const std::string& requested_model, RegisteredModelInfo& out) const;
+    std::vector<RegisteredModelInfo> list_models() const;
+    std::vector<RegisteredModelInfo> list_loaded_models() const;
+
+    std::string default_model_id() const;
+    bool has_model(const std::string& requested_model) const;
+    size_t model_count() const;
+    size_t loaded_count() const;
+
+    const EngineLoadOptions& default_load_options() const { return default_opts_; }
+
+private:
+    struct Entry {
+        std::string id;
+        std::string path;
+        std::string stem;
+        ModelMetadata meta;
+        std::shared_ptr<InferenceEngine> engine;
+        bool evictable = true;
+        uint64_t last_used_tick = 0;
+    };
+
+    EngineLoadOptions default_opts_;
+    size_t max_loaded_models_ = 2;
+    mutable std::mutex mutex_;
+    std::vector<Entry> entries_;
+    uint64_t tick_ = 0;
+
+    int resolve_index_locked(const std::string& requested_model) const;
+    std::string make_unique_id_locked(const std::string& desired) const;
+    void evict_if_needed_locked(int protected_idx);
+};
+
+} // namespace phollama

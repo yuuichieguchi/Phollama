@@ -1,0 +1,428 @@
+#include "phollama/engine.hpp"
+#include "phollama/json.hpp"
+#include "phollama/llama_engine.hpp"
+#include "phollama/photon.hpp"
+#include "phollama/phuf.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <sys/stat.h>
+
+namespace phollama {
+
+namespace {
+
+std::string filename_stem(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) {
+        return base.substr(0, dot);
+    }
+    return base;
+}
+
+uint64_t get_file_size(const std::string& path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0;
+    }
+    return static_cast<uint64_t>(st.st_size);
+}
+
+template <typename T>
+bool read_val(std::ifstream& ifs, T& out) {
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(&out), sizeof(T)));
+}
+
+bool read_phuf_str(std::ifstream& ifs, std::string& out) {
+    uint32_t len = 0;
+    if (!read_val(ifs, len) || len > 64 * 1024 * 1024) return false;
+    out.resize(len);
+    if (len > 0 && !ifs.read(out.data(), len)) return false;
+    return true;
+}
+
+bool read_gguf_str(std::ifstream& ifs, std::string& out) {
+    uint64_t len = 0;
+    if (!read_val(ifs, len) || len > 64 * 1024 * 1024) return false;
+    out.resize(static_cast<size_t>(len));
+    if (len > 0 && !ifs.read(out.data(), static_cast<std::streamsize>(len))) return false;
+    return true;
+}
+
+size_t gguf_scalar_size(uint32_t t) {
+    switch (t) {
+        case 0: // UINT8
+        case 1: // INT8
+        case 7: // BOOL
+            return 1;
+        case 2: // UINT16
+        case 3: // INT16
+            return 2;
+        case 4: // UINT32
+        case 5: // INT32
+        case 6: // FLOAT32
+            return 4;
+        case 10: // UINT64
+        case 11: // INT64
+        case 12: // FLOAT64
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+bool skip_gguf_value(std::ifstream& ifs, uint32_t vtype) {
+    if (vtype == 8) {
+        uint64_t len = 0;
+        if (!read_val(ifs, len) || len > 256 * 1024 * 1024) return false;
+        ifs.seekg(static_cast<std::streamoff>(len), std::ios::cur);
+        return static_cast<bool>(ifs);
+    }
+    if (vtype == 9) {
+        uint32_t elem_type = 0;
+        uint64_t arr_len = 0;
+        if (!read_val(ifs, elem_type) || !read_val(ifs, arr_len)) return false;
+        size_t ssz = gguf_scalar_size(elem_type);
+        if (ssz > 0) {
+            ifs.seekg(static_cast<std::streamoff>(arr_len * ssz), std::ios::cur);
+            return static_cast<bool>(ifs);
+        }
+        for (uint64_t i = 0; i < arr_len; ++i) {
+            if (!skip_gguf_value(ifs, elem_type)) return false;
+        }
+        return true;
+    }
+    size_t ssz = gguf_scalar_size(vtype);
+    if (ssz == 0) return false;
+    ifs.seekg(static_cast<std::streamoff>(ssz), std::ios::cur);
+    return static_cast<bool>(ifs);
+}
+
+std::string gguf_ftype_string(uint32_t ftype) {
+    switch (ftype) {
+        case 0: return "F32";
+        case 1: return "F16";
+        case 2: return "Q4_0";
+        case 3: return "Q4_1";
+        case 7: return "Q8_0";
+        case 8: return "Q5_0";
+        case 9: return "Q5_1";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K_S";
+        case 12: return "Q3_K_M";
+        case 13: return "Q3_K_L";
+        case 14: return "Q4_K_S";
+        case 15: return "Q4_K_M";
+        case 16: return "Q5_K_S";
+        case 17: return "Q5_K_M";
+        case 18: return "Q6_K";
+        case 19: return "IQ2_XXS";
+        case 20: return "IQ2_XS";
+        case 21: return "Q2_K_S";
+        case 22: return "IQ3_XS";
+        case 23: return "IQ3_XXS";
+        case 24: return "IQ1_S";
+        case 25: return "IQ4_NL";
+        case 26: return "IQ3_S";
+        case 27: return "IQ3_M";
+        case 28: return "IQ2_S";
+        case 29: return "IQ2_M";
+        case 30: return "IQ4_XS";
+        case 31: return "IQ1_M";
+        case 32: return "BF16";
+        case 36: return "TQ1_0";
+        case 37: return "TQ2_0";
+        default: return "GGUF";
+    }
+}
+
+ModelMetadata probe_phuf_header(const std::string& path, const std::string& alias) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open PHUF file: " + path);
+
+    char magic[4]{};
+    uint32_t ver = 0;
+    uint32_t dtype_u32 = 0;
+    if (!ifs.read(magic, 4) || std::memcmp(magic, "PHUF", 4) != 0 ||
+        !read_val(ifs, ver) || ver != 1 || !read_val(ifs, dtype_u32)) {
+        throw std::runtime_error("Invalid PHUF header: " + path);
+    }
+
+    std::string cfg_json;
+    if (!read_phuf_str(ifs, cfg_json)) {
+        throw std::runtime_error("Corrupt PHUF config in: " + path);
+    }
+    PhotonConfig cfg = PhotonConfig::from_json(JsonValue::parse(cfg_json));
+
+    uint32_t bos = 0, eos = 0, pad = 0, vocab_len = 0;
+    if (!read_val(ifs, bos) || !read_val(ifs, eos) || !read_val(ifs, pad) || !read_val(ifs, vocab_len)) {
+        throw std::runtime_error("Corrupt PHUF vocab header in: " + path);
+    }
+    (void)bos;
+    (void)eos;
+    (void)pad;
+    for (uint32_t i = 0; i < vocab_len; ++i) {
+        uint32_t slen = 0;
+        if (!read_val(ifs, slen)) throw std::runtime_error("Corrupt PHUF vocab entry in: " + path);
+        ifs.seekg(static_cast<std::streamoff>(slen), std::ios::cur);
+    }
+    uint32_t merges_len = 0;
+    if (!read_val(ifs, merges_len)) throw std::runtime_error("Corrupt PHUF merges header in: " + path);
+    ifs.seekg(static_cast<std::streamoff>(merges_len) * 8, std::ios::cur);
+
+    uint32_t n_tensors = 0;
+    if (!read_val(ifs, n_tensors)) throw std::runtime_error("Corrupt PHUF tensor count in: " + path);
+
+    uint64_t total_params = 0;
+    uint64_t total_bytes = 0;
+    for (uint32_t i = 0; i < n_tensors; ++i) {
+        std::string tname;
+        uint32_t t_dt = 0;
+        uint32_t ndim = 0;
+        if (!read_phuf_str(ifs, tname) || !read_val(ifs, t_dt) || !read_val(ifs, ndim)) {
+            throw std::runtime_error("Corrupt PHUF tensor header in: " + path);
+        }
+        (void)t_dt;
+        uint64_t elems = 1;
+        for (uint32_t d = 0; d < ndim; ++d) {
+            uint64_t dim = 0;
+            if (!read_val(ifs, dim)) throw std::runtime_error("Corrupt PHUF tensor shape in: " + path);
+            elems *= dim;
+        }
+        uint64_t off = 0, blen = 0;
+        if (!read_val(ifs, off) || !read_val(ifs, blen)) {
+            throw std::runtime_error("Corrupt PHUF tensor bounds in: " + path);
+        }
+        (void)off;
+        total_params += elems;
+        total_bytes += blen;
+    }
+
+    ModelMetadata meta;
+    meta.model_name = alias.empty() ? cfg.model_name : alias;
+    meta.architecture = "photon";
+    meta.format = "phuf";
+    meta.quantization = dtype_name(static_cast<DType>(dtype_u32));
+    meta.path = path;
+    meta.vocab_size = cfg.vocab_size;
+    meta.max_context_tokens = cfg.max_context_tokens;
+    meta.parameter_count = total_params;
+    meta.weight_bytes = (total_bytes > 0) ? total_bytes : get_file_size(path);
+    meta.is_photon = true;
+    meta.supports_prefix_cache = false;
+    meta.extra_details["levels"] = static_cast<int64_t>(cfg.num_levels());
+    meta.extra_details["meta_context_size"] = static_cast<int64_t>(cfg.meta_context_size());
+    meta.extra_details["dtype"] = meta.quantization;
+    return meta;
+}
+
+ModelMetadata probe_gguf_header(const std::string& path, const std::string& alias) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open GGUF file: " + path);
+
+    char magic[4]{};
+    uint32_t version = 0;
+    uint64_t tensor_count = 0;
+    uint64_t kv_count = 0;
+    if (!ifs.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
+        !read_val(ifs, version) || version < 2 || version > 3 ||
+        !read_val(ifs, tensor_count) || !read_val(ifs, kv_count)) {
+        throw std::runtime_error("Invalid GGUF header: " + path);
+    }
+
+    std::string arch = "llama";
+    std::string gname;
+    uint32_t ftype = 1024;
+    uint32_t ctx_len = 0;
+    uint32_t vocab_size = 0;
+
+    auto read_u32_like = [&](uint32_t vtype, uint32_t& out) -> bool {
+        if (vtype == 4) return read_val(ifs, out);
+        if (vtype == 5) {
+            int32_t v = 0;
+            if (!read_val(ifs, v)) return false;
+            out = (v >= 0) ? static_cast<uint32_t>(v) : 0;
+            return true;
+        }
+        if (vtype == 10) {
+            uint64_t v = 0;
+            if (!read_val(ifs, v)) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+        if (vtype == 11) {
+            int64_t v = 0;
+            if (!read_val(ifs, v)) return false;
+            out = (v >= 0) ? static_cast<uint32_t>(v) : 0;
+            return true;
+        }
+        return false;
+    };
+
+    for (uint64_t i = 0; i < kv_count; ++i) {
+        std::string key;
+        uint32_t vtype = 0;
+        if (!read_gguf_str(ifs, key) || !read_val(ifs, vtype)) {
+            throw std::runtime_error("Corrupt GGUF KV entry in: " + path);
+        }
+
+        if (key == "general.architecture" && vtype == 8) {
+            if (!read_gguf_str(ifs, arch)) throw std::runtime_error("Corrupt GGUF arch string");
+        } else if (key == "general.name" && vtype == 8) {
+            if (!read_gguf_str(ifs, gname)) throw std::runtime_error("Corrupt GGUF name string");
+        } else if (key == "general.file_type") {
+            if (!read_u32_like(vtype, ftype) && !skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF file_type");
+            }
+        } else if (key.size() > 15 &&
+                   key.compare(key.size() - 15, 15, ".context_length") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                ctx_len = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF context_length");
+            }
+        } else if (key == "tokenizer.ggml.tokens" && vtype == 9) {
+            uint32_t elem_type = 0;
+            uint64_t arr_len = 0;
+            if (!read_val(ifs, elem_type) || !read_val(ifs, arr_len)) {
+                throw std::runtime_error("Corrupt GGUF tokens array");
+            }
+            vocab_size = static_cast<uint32_t>(arr_len);
+            for (uint64_t j = 0; j < arr_len; ++j) {
+                if (!skip_gguf_value(ifs, elem_type)) {
+                    throw std::runtime_error("Corrupt GGUF token entry");
+                }
+            }
+        } else {
+            if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF KV value for key: " + key);
+            }
+        }
+    }
+
+    uint64_t total_params = 0;
+    for (uint64_t t = 0; t < tensor_count; ++t) {
+        std::string tname;
+        uint32_t ndim = 0;
+        if (!read_gguf_str(ifs, tname) || !read_val(ifs, ndim) || ndim > 8) break;
+        uint64_t elems = 1;
+        bool ok = true;
+        for (uint32_t d = 0; d < ndim; ++d) {
+            uint64_t dim = 0;
+            if (!read_val(ifs, dim)) {
+                ok = false;
+                break;
+            }
+            elems *= dim;
+        }
+        uint32_t ggml_type = 0;
+        uint64_t offset = 0;
+        if (!ok || !read_val(ifs, ggml_type) || !read_val(ifs, offset)) break;
+        (void)ggml_type;
+        (void)offset;
+        total_params += elems;
+    }
+
+    ModelMetadata meta;
+    meta.model_name = !alias.empty() ? alias : (!gname.empty() ? gname : filename_stem(path));
+    meta.architecture = arch;
+    meta.format = "gguf";
+    meta.quantization = (ftype != 1024) ? gguf_ftype_string(ftype) : "GGUF";
+    meta.path = path;
+    meta.vocab_size = vocab_size;
+    meta.max_context_tokens = (ctx_len > 0) ? ctx_len : 4096;
+    meta.parameter_count = total_params;
+    meta.weight_bytes = get_file_size(path);
+    meta.is_photon = false;
+    meta.supports_prefix_cache = true;
+    meta.extra_details["backend"] = "llama.cpp";
+    meta.extra_details["gguf_version"] = static_cast<int64_t>(version);
+    return meta;
+}
+
+} // namespace
+
+ModelFormat detect_model_format(const std::string& path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return ModelFormat::Unknown;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return ModelFormat::Unknown;
+    char magic[4]{};
+    if (!ifs.read(magic, 4)) return ModelFormat::Unknown;
+    if (std::memcmp(magic, "PHUF", 4) == 0) return ModelFormat::Phuf;
+    if (std::memcmp(magic, "GGUF", 4) == 0) return ModelFormat::Gguf;
+    return ModelFormat::Unknown;
+}
+
+ModelMetadata probe_model_metadata(const std::string& path, const std::string& alias) {
+    ModelFormat fmt = detect_model_format(path);
+    switch (fmt) {
+        case ModelFormat::Phuf:
+            return probe_phuf_header(path, alias);
+        case ModelFormat::Gguf:
+            return probe_gguf_header(path, alias);
+        case ModelFormat::Unknown:
+        default:
+            throw std::runtime_error("Unknown or unsupported model file format (expected PHUF or GGUF): " + path);
+    }
+}
+
+std::unique_ptr<InferenceEngine> load_engine(const std::string& path, const EngineLoadOptions& opts) {
+    ModelFormat fmt = detect_model_format(path);
+    if (fmt == ModelFormat::Phuf) {
+        auto pf = std::make_unique<PhufFile>();
+        pf->open(path);
+        return std::make_unique<PhotonEngine>(std::move(pf), opts.context_size, opts.model_alias);
+    }
+    if (fmt == ModelFormat::Gguf) {
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        return std::make_unique<LlamaEngine>(path, opts);
+#else
+        throw std::runtime_error(
+            "Model '" + path + "' is GGUF, but this Phollama binary was built without llama.cpp support "
+            "(rebuild with CMake -DPHOLLAMA_ENABLE_LLAMACPP=ON).");
+#endif
+    }
+    throw std::runtime_error("Unsupported model file (expected PHUF or GGUF magic): " + path);
+}
+
+bool has_llamacpp_backend() {
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::vector<std::string> supported_backends() {
+    std::vector<std::string> out;
+    out.emplace_back("photon");
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    out.emplace_back("llama.cpp");
+#endif
+    return out;
+}
+
+std::string format_bytes_human(size_t bytes) {
+    char buf[64];
+    if (bytes >= 1024ULL * 1024 * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.2f MiB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.2f KiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%zu B", bytes);
+    }
+    return std::string(buf);
+}
+
+} // namespace phollama

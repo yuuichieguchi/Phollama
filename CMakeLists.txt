@@ -1,9 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(Phollama VERSION 0.1.0 LANGUAGES CXX)
+project(Phollama VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(PHOLLAMA_ENABLE_LLAMACPP "Enable standard GGUF models via statically linked llama.cpp" ON)
 
 find_package(Threads REQUIRED)
 
@@ -13,21 +19,63 @@ add_library(phollama_core STATIC
     src/tokenizer.cpp
     src/phuf.cpp
     src/photon.cpp
+    src/engine.cpp
+    src/llama_engine.cpp
+    src/registry.cpp
     src/server.cpp
 )
 
 target_include_directories(phollama_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(phollama_core PUBLIC Threads::Threads)
+target_compile_options(phollama_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(APPLE)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
     target_link_libraries(phollama_core PUBLIC "-framework Accelerate")
 endif()
 
+if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
+    message(STATUS "Phollama: enabling statically linked llama.cpp backend")
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+    set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
+    if(APPLE)
+        set(GGML_METAL ON CACHE BOOL "" FORCE)
+        set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+        set(GGML_ACCELERATE ON CACHE BOOL "" FORCE)
+        set(GGML_BLAS ON CACHE BOOL "" FORCE)
+        set(GGML_BLAS_VENDOR "Apple" CACHE STRING "" FORCE)
+    endif()
+
+    add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+    target_link_libraries(phollama_core PUBLIC llama)
+    target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_LLAMACPP=1)
+elseif(PHOLLAMA_ENABLE_LLAMACPP)
+    message(WARNING "PHOLLAMA_ENABLE_LLAMACPP=ON, but third_party/llama.cpp not found; building PHOTON-only.")
+endif()
+
 add_executable(Phollama src/main.cpp)
 target_link_libraries(Phollama PRIVATE phollama_core)
+set_target_properties(Phollama PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 enable_testing()
 add_executable(phollama_tests tests/test_all.cpp)
 target_link_libraries(phollama_tests PRIVATE phollama_core)
+set_target_properties(phollama_tests PROPERTIES
+    OUTPUT_NAME test_all
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
 add_test(NAME phollama_tests COMMAND phollama_tests $<TARGET_FILE:Phollama>)

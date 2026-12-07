@@ -1,0 +1,322 @@
+#include "phollama/registry.hpp"
+
+#include <algorithm>
+#include <dirent.h>
+#include <limits>
+#include <stdexcept>
+#include <sys/stat.h>
+
+namespace phollama {
+
+namespace {
+
+std::string strip_latest_tag(const std::string& s) {
+    const std::string suffix = ":latest";
+    if (s.size() > suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        return s.substr(0, s.size() - suffix.size());
+    }
+    return s;
+}
+
+std::string path_stem(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) return base.substr(0, dot);
+    return base;
+}
+
+std::string path_basename(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+void collect_model_files(const std::string& dir_path, bool recursive, std::vector<std::string>& out) {
+    DIR* dir = ::opendir(dir_path.c_str());
+    if (!dir) return;
+
+    std::vector<std::string> subdirs;
+    std::vector<std::string> files;
+
+    while (dirent* ent = ::readdir(dir)) {
+        std::string name = ent->d_name;
+        if (name == "." || name == ".." || (!name.empty() && name[0] == '.')) continue;
+        std::string full = dir_path;
+        if (!full.empty() && full.back() != '/') full.push_back('/');
+        full += name;
+
+        struct stat st {};
+        if (::stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (recursive) subdirs.push_back(full);
+        } else if (S_ISREG(st.st_mode)) {
+            if (detect_model_format(full) != ModelFormat::Unknown) {
+                files.push_back(full);
+            }
+        }
+    }
+    ::closedir(dir);
+
+    std::sort(files.begin(), files.end());
+    std::sort(subdirs.begin(), subdirs.end());
+    for (auto& f : files) out.push_back(std::move(f));
+    for (const auto& sd : subdirs) collect_model_files(sd, true, out);
+}
+
+} // namespace
+
+ModelRegistry::ModelRegistry(EngineLoadOptions default_opts, size_t max_loaded_models)
+    : default_opts_(std::move(default_opts)),
+      max_loaded_models_(std::max<size_t>(1, max_loaded_models)) {}
+
+std::string ModelRegistry::make_unique_id_locked(const std::string& desired) const {
+    std::string base = desired.empty() ? "model" : desired;
+    auto exists = [&](const std::string& cand) {
+        for (const auto& e : entries_) {
+            if (e.id == cand) return true;
+        }
+        return false;
+    };
+    if (!exists(base)) return base;
+    for (size_t n = 2; n < 10000; ++n) {
+        std::string cand = base + "-" + std::to_string(n);
+        if (!exists(cand)) return cand;
+    }
+    return base;
+}
+
+int ModelRegistry::resolve_index_locked(const std::string& requested_model) const {
+    if (entries_.empty()) return -1;
+    if (requested_model.empty()) return 0;
+
+    std::string stripped = strip_latest_tag(requested_model);
+
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].id == requested_model || entries_[i].id == stripped) {
+            return static_cast<int>(i);
+        }
+    }
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (!entries_[i].stem.empty() &&
+            (entries_[i].stem == requested_model || entries_[i].stem == stripped)) {
+            return static_cast<int>(i);
+        }
+    }
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (!entries_[i].path.empty() &&
+            (entries_[i].path == requested_model || path_basename(entries_[i].path) == requested_model)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void ModelRegistry::evict_if_needed_locked(int protected_idx) {
+    auto count_loaded = [&]() {
+        size_t c = 0;
+        for (const auto& e : entries_) {
+            if (e.engine) ++c;
+        }
+        return c;
+    };
+
+    while (count_loaded() >= max_loaded_models_) {
+        int victim = -1;
+        uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (static_cast<int>(i) == protected_idx) continue;
+            if (!entries_[i].engine || !entries_[i].evictable) continue;
+            if (entries_[i].last_used_tick < oldest_tick) {
+                oldest_tick = entries_[i].last_used_tick;
+                victim = static_cast<int>(i);
+            }
+        }
+        if (victim < 0) break;
+        entries_[static_cast<size_t>(victim)].engine.reset();
+    }
+}
+
+std::string ModelRegistry::register_model(const std::string& path,
+                                          const std::string& alias,
+                                          bool preload) {
+    ModelMetadata probed = probe_model_metadata(path, alias);
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    for (const auto& e : entries_) {
+        if (e.path == path) {
+            return e.id;
+        }
+    }
+
+    Entry entry;
+    entry.path = path;
+    entry.stem = path_stem(path);
+    entry.id = make_unique_id_locked(probed.model_name);
+    probed.model_name = entry.id;
+    entry.meta = std::move(probed);
+    entry.evictable = true;
+
+    if (preload) {
+        evict_if_needed_locked(-1);
+        EngineLoadOptions opts = default_opts_;
+        opts.model_alias = entry.id;
+        std::shared_ptr<InferenceEngine> eng(load_engine(path, opts).release());
+        entry.meta = eng->metadata();
+        entry.engine = std::move(eng);
+        entry.last_used_tick = ++tick_;
+    }
+
+    entries_.push_back(std::move(entry));
+    return entries_.back().id;
+}
+
+std::string ModelRegistry::register_external_engine(std::shared_ptr<InferenceEngine> engine,
+                                                    const std::string& alias) {
+    if (!engine) throw std::runtime_error("Cannot register null InferenceEngine");
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    Entry entry;
+    entry.meta = engine->metadata();
+    if (!alias.empty()) {
+        entry.meta.model_name = alias;
+    }
+    entry.id = make_unique_id_locked(entry.meta.model_name);
+    entry.meta.model_name = entry.id;
+    entry.path = entry.meta.path;
+    entry.stem = entry.path.empty() ? entry.id : path_stem(entry.path);
+    entry.engine = std::move(engine);
+    entry.evictable = false;
+    entry.last_used_tick = ++tick_;
+    entries_.push_back(std::move(entry));
+    return entries_.back().id;
+}
+
+size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive) {
+    struct stat st {};
+    if (::stat(dir_path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        throw std::runtime_error("Models directory does not exist: " + dir_path);
+    }
+
+    std::vector<std::string> files;
+    collect_model_files(dir_path, recursive, files);
+
+    size_t added = 0;
+    for (const auto& f : files) {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            bool dup = false;
+            for (const auto& e : entries_) {
+                if (e.path == f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+        } catch (...) {
+        }
+        try {
+            register_model(f, "", false);
+            ++added;
+        } catch (...) {
+            // Skip unreadable/corrupt candidate files during directory scan
+        }
+    }
+    return added;
+}
+
+std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& requested_model) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int idx = resolve_index_locked(requested_model);
+    if (idx < 0) {
+        throw std::runtime_error("Model not found: " +
+                                 (requested_model.empty() ? "<default>" : requested_model));
+    }
+
+    Entry& entry = entries_[static_cast<size_t>(idx)];
+    if (!entry.engine) {
+        evict_if_needed_locked(idx);
+        EngineLoadOptions opts = default_opts_;
+        opts.model_alias = entry.id;
+        std::shared_ptr<InferenceEngine> loaded(load_engine(entry.path, opts).release());
+        entry.meta = loaded->metadata();
+        entry.meta.model_name = entry.id;
+        entry.engine = std::move(loaded);
+    }
+    entry.last_used_tick = ++tick_;
+    return entry.engine;
+}
+
+bool ModelRegistry::get_model_info(const std::string& requested_model, RegisteredModelInfo& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int idx = resolve_index_locked(requested_model);
+    if (idx < 0) return false;
+    const Entry& e = entries_[static_cast<size_t>(idx)];
+    out.id = e.id;
+    out.path = e.path;
+    out.meta = e.meta;
+    out.loaded = static_cast<bool>(e.engine);
+    out.evictable = e.evictable;
+    out.last_used_tick = e.last_used_tick;
+    return true;
+}
+
+std::vector<RegisteredModelInfo> ModelRegistry::list_models() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<RegisteredModelInfo> out;
+    out.reserve(entries_.size());
+    for (const auto& e : entries_) {
+        RegisteredModelInfo info;
+        info.id = e.id;
+        info.path = e.path;
+        info.meta = e.meta;
+        info.loaded = static_cast<bool>(e.engine);
+        info.evictable = e.evictable;
+        info.last_used_tick = e.last_used_tick;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+std::vector<RegisteredModelInfo> ModelRegistry::list_loaded_models() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<RegisteredModelInfo> out;
+    for (const auto& e : entries_) {
+        if (!e.engine) continue;
+        RegisteredModelInfo info;
+        info.id = e.id;
+        info.path = e.path;
+        info.meta = e.meta;
+        info.loaded = true;
+        info.evictable = e.evictable;
+        info.last_used_tick = e.last_used_tick;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+std::string ModelRegistry::default_model_id() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (entries_.empty()) return "";
+    return entries_.front().id;
+}
+
+bool ModelRegistry::has_model(const std::string& requested_model) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resolve_index_locked(requested_model) >= 0;
+}
+
+size_t ModelRegistry::model_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.size();
+}
+
+size_t ModelRegistry::loaded_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t c = 0;
+    for (const auto& e : entries_) {
+        if (e.engine) ++c;
+    }
+    return c;
+}
+
+} // namespace phollama

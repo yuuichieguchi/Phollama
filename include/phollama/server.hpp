@@ -1,9 +1,12 @@
 #pragma once
 
+#include "phollama/engine.hpp"
 #include "phollama/photon.hpp"
+#include "phollama/registry.hpp"
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace phollama {
@@ -13,13 +16,14 @@ struct ServerConfig {
     uint16_t port = 11435;
     std::string unix_socket_path; // If non-empty, listens on Unix domain socket instead of TCP
     bool stdio_mode = false;      // If true, serves HTTP/1.1 requests sequentially over stdin/stdout pipes
-    bool ollama_compat = false;   // If true, also exposes /api/tags, /api/show, /api/chat
+    bool ollama_compat = false;   // If true, also exposes /api/tags, /api/ps, /api/show, /api/chat, /api/generate
     InferenceMode default_mode = InferenceMode::RecGen;
     uint32_t max_concurrency = 8;
 };
 
 class HttpServer {
 public:
+    HttpServer(ModelRegistry& registry, ServerConfig cfg);
     HttpServer(const PhotonEngine& engine, ServerConfig cfg);
     ~HttpServer();
 
@@ -35,7 +39,8 @@ public:
     const std::string& unix_socket_path() const { return cfg_.unix_socket_path; }
 
 private:
-    const PhotonEngine& engine_;
+    std::unique_ptr<ModelRegistry> owned_registry_;
+    ModelRegistry& registry_;
     ServerConfig cfg_;
     int listen_fd_ = -1;
     uint16_t bound_port_ = 0;

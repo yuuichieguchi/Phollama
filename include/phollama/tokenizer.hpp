@@ -83,4 +83,7 @@ private:
     std::vector<uint32_t> encode_segment(std::string_view seg) const;
 };
 
+// Shared tool-call parser for `<tool_call>{...}</tool_call>` blocks across all backends
+ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text);
+
 } // namespace phollama
