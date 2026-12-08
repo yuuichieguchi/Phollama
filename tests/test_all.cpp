@@ -1,6 +1,7 @@
 #include "phollama/engine.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
+#include "phollama/llama_engine.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/pull.hpp"
@@ -1254,6 +1255,670 @@ void test_native_pull_and_live_registration(const std::string& bin_path, const s
     CHECK(chat_j.at_or_null("usage").at_or_null("completion_tokens").as_int() == 4);
 }
 
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+
+void create_toy_gguf_custom_model(const std::string& out_path,
+                                  uint32_t seed,
+                                  uint32_t n_embd,
+                                  uint32_t n_head,
+                                  uint32_t n_head_kv,
+                                  uint32_t n_expert = 0,
+                                  uint32_t n_expert_used = 0) {
+    const uint32_t n_vocab = 261;
+    const uint32_t n_layer = 2;
+    const uint32_t n_ff = 128;
+    const uint32_t head_dim = n_embd / n_head;
+    const uint32_t n_ctx = 1024;
+
+    gguf_context* gf = gguf_init_empty();
+    CHECK(gf != nullptr);
+
+    gguf_set_val_str(gf, "general.architecture", "llama");
+    gguf_set_val_str(gf, "general.name", n_expert > 0 ? "toy-moe-gguf" : "toy-hd64-gguf");
+    gguf_set_val_u32(gf, "general.file_type", 0);
+    gguf_set_val_u32(gf, "llama.vocab_size", n_vocab);
+    gguf_set_val_u32(gf, "llama.context_length", n_ctx);
+    gguf_set_val_u32(gf, "llama.embedding_length", n_embd);
+    gguf_set_val_u32(gf, "llama.block_count", n_layer);
+    gguf_set_val_u32(gf, "llama.feed_forward_length", n_ff);
+    gguf_set_val_u32(gf, "llama.attention.head_count", n_head);
+    gguf_set_val_u32(gf, "llama.attention.head_count_kv", n_head_kv);
+    gguf_set_val_f32(gf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gf, "llama.rope.dimension_count", head_dim);
+    gguf_set_val_f32(gf, "llama.rope.freq_base", 10000.0f);
+    if (n_expert > 0) {
+        gguf_set_val_u32(gf, "llama.expert_count", n_expert);
+        gguf_set_val_u32(gf, "llama.expert_used_count", n_expert_used);
+    }
+
+    std::vector<std::string> tok_strs(n_vocab);
+    std::vector<const char*> tok_ptrs(n_vocab);
+    std::vector<float> scores(n_vocab, 0.0f);
+    std::vector<int32_t> tok_types(n_vocab, 6);
+
+    tok_strs[0] = "<unk>"; tok_types[0] = 2;
+    tok_strs[1] = "<s>"; tok_types[1] = 3;
+    tok_strs[2] = "</s>"; tok_types[2] = 3;
+    tok_strs[3] = "<|im_end|>"; tok_types[3] = 3;
+    tok_strs[4] = "\xE2\x96\x81"; tok_types[4] = 1;
+    for (uint32_t b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        tok_strs[5 + b] = buf;
+        tok_types[5 + b] = 6;
+    }
+    for (uint32_t i = 0; i < n_vocab; ++i) tok_ptrs[i] = tok_strs[i].c_str();
+
+    gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+    gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
+    gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), n_vocab);
+    gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_bool(gf, "tokenizer.ggml.add_space_prefix", false);
+    gguf_set_val_str(gf, "tokenizer.chat_template",
+                     "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}");
+
+    const size_t n_tensors = 3 + n_layer * 12;
+    const size_t meta_mem = ggml_tensor_overhead() * (n_tensors + 8) + 8192;
+    ggml_init_params gparams{meta_mem, nullptr, true};
+    ggml_context* gctx = ggml_init(gparams);
+    CHECK(gctx != nullptr);
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.04f);
+    std::vector<std::vector<float>> storage;
+    storage.reserve(n_tensors);
+
+    auto add_1d_ones = [&](const std::string& name, int64_t n0) {
+        ggml_tensor* t = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, n0);
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(static_cast<size_t>(n0), 1.0f);
+        gguf_add_tensor(gf, t);
+        gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+    };
+
+    auto add_2d_rand = [&](const std::string& name, int64_t n0, int64_t n1) {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n0, n1);
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(static_cast<size_t>(n0 * n1));
+        for (float& v : storage.back()) v = dist(rng);
+        gguf_add_tensor(gf, t);
+        gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+    };
+
+    auto add_3d_rand = [&](const std::string& name, int64_t n0, int64_t n1, int64_t n2) {
+        ggml_tensor* t = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n0, n1, n2);
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(static_cast<size_t>(n0 * n1 * n2));
+        for (float& v : storage.back()) v = dist(rng);
+        gguf_add_tensor(gf, t);
+        gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+    };
+
+    add_2d_rand("token_embd.weight", n_embd, n_vocab);
+    add_1d_ones("output_norm.weight", n_embd);
+    add_2d_rand("output.weight", n_embd, n_vocab);
+
+    int64_t kv_dim = static_cast<int64_t>(n_head_kv * head_dim);
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        std::string p = "blk." + std::to_string(i) + ".";
+        add_1d_ones(p + "attn_norm.weight", n_embd);
+        add_2d_rand(p + "attn_q.weight", n_embd, n_embd);
+        add_2d_rand(p + "attn_k.weight", n_embd, kv_dim);
+        add_2d_rand(p + "attn_v.weight", n_embd, kv_dim);
+        add_2d_rand(p + "attn_output.weight", n_embd, n_embd);
+        add_1d_ones(p + "ffn_norm.weight", n_embd);
+        if (n_expert == 0) {
+            add_2d_rand(p + "ffn_gate.weight", n_embd, n_ff);
+            add_2d_rand(p + "ffn_up.weight", n_embd, n_ff);
+            add_2d_rand(p + "ffn_down.weight", n_ff, n_embd);
+        } else {
+            add_2d_rand(p + "ffn_gate_inp.weight", n_embd, n_expert);
+            add_3d_rand(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
+            add_3d_rand(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
+            add_3d_rand(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
+        }
+    }
+
+    CHECK(gguf_write_to_file(gf, out_path.c_str(), false));
+    ggml_free(gctx);
+    gguf_free(gf);
+}
+
+void test_cross_slot_radix_kv_and_quantized_kv(const std::string& tmp_dir) {
+    std::cout << "[16/20] Testing Cross-Slot Shared Radix Prefix KV Cache & Quantized KV Cache (q8_0 / q4_0)...\n";
+    std::string gguf_hd64 = tmp_dir + "/toy-hd64.gguf";
+    // n_embd=128, n_head=2 => head_dim=64 (divisible by Q8_0 / Q4_0 block size 32)
+    create_toy_gguf_custom_model(gguf_hd64, 2026, 128, 2, 2, 0, 0);
+
+    // Reference uncached engine for bit-exact equivalence verification
+    phollama::EngineLoadOptions ref_opts;
+    ref_opts.context_size = 256;
+    ref_opts.n_parallel = 1;
+    ref_opts.enable_prefix_cache = false;
+    phollama::LlamaEngine ref_eng(gguf_hd64, ref_opts);
+
+    // 1. Virtual Radix Snapshot survival across complete active-slot eviction (n_parallel=2, radix_seqs=6)
+    {
+        phollama::EngineLoadOptions r_opts;
+        r_opts.context_size = 256;
+        r_opts.n_parallel = 2;
+        r_opts.radix_cache_sequences = 6;
+        r_opts.enable_prefix_cache = true;
+        phollama::LlamaEngine radix_eng(gguf_hd64, r_opts);
+
+        std::string shared_prefix =
+            "Shared coding agent instructions: inspect all headers, preserve invariants, and verify types. ";
+        auto pA = radix_eng.tokenize(shared_prefix + "Task Alpha", true);
+        auto pB = radix_eng.tokenize(shared_prefix + "Task Beta", true);
+
+        phollama::SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 10;
+
+        auto rA = radix_eng.generate(pA, sp);
+        CHECK(rA.stats.cached_prompt_tokens == 0);
+        CHECK(radix_eng.radix_cache_entry_count() >= 1);
+
+        // Overwrite BOTH active slots (0 and 1) concurrently with unrelated prompts so pA only lives in virtual Radix pool
+        auto u1 = radix_eng.tokenize("Completely unrelated prompt number one XYZ", true);
+        auto u2 = radix_eng.tokenize("Another unrelated prompt number two UVW", true);
+        std::thread t1([&]() { (void)radix_eng.generate(u1, sp); });
+        std::thread t2([&]() { (void)radix_eng.generate(u2, sp); });
+        t1.join();
+        t2.join();
+
+        // Now run pB: must fork zero-copy from virtual Radix snapshot!
+        auto rB = radix_eng.generate(pB, sp);
+        auto rB_ref = ref_eng.generate(pB, sp);
+        CHECK(rB.stats.radix_cache_hit == true);
+        CHECK(rB.stats.cached_prompt_tokens >= 60);
+        CHECK(rB.token_ids == rB_ref.token_ids);
+
+        // Cold-start concurrent shared-prefix coalescing across parallel threads
+        radix_eng.clear_prefix_cache();
+        CHECK(radix_eng.radix_cache_entry_count() == 0);
+        auto c1 = radix_eng.tokenize(shared_prefix + "Branch 1", true);
+        auto c2 = radix_eng.tokenize(shared_prefix + "Branch 2", true);
+        phollama::GenerationResult cr1, cr2;
+        std::thread ct1([&]() { cr1 = radix_eng.generate(c1, sp); });
+        std::thread ct2([&]() { cr2 = radix_eng.generate(c2, sp); });
+        ct1.join();
+        ct2.join();
+        CHECK(cr1.stats.radix_cache_hit || cr2.stats.radix_cache_hit);
+        CHECK(cr1.stats.cached_prompt_tokens >= 60 || cr2.stats.cached_prompt_tokens >= 60);
+        CHECK(cr1.token_ids == ref_eng.generate(c1, sp).token_ids);
+        CHECK(cr2.token_ids == ref_eng.generate(c2, sp).token_ids);
+    }
+
+    // 2. Native Quantized KV Cache (K=q8_0, V=q4_0)
+    {
+        phollama::EngineLoadOptions q_opts;
+        q_opts.context_size = 256;
+        q_opts.n_parallel = 2;
+        q_opts.cache_type_k = "q8_0";
+        q_opts.cache_type_v = "q4_0";
+        q_opts.flash_attn = true;
+        auto q_eng = phollama::load_engine(gguf_hd64, q_opts);
+
+        phollama::SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 8;
+        auto qr = q_eng->generate(q_eng->tokenize("Quantized KV cache test", true), sp);
+        CHECK(qr.token_ids.size() == 8);
+        CHECK(qr.stats.kv_cache_type_k == "q8_0");
+        CHECK(qr.stats.kv_cache_type_v == "q4_0");
+        CHECK(qr.stats.kv_reduction_ratio > 2.4);
+    }
+}
+
+void test_speculative_decoding_ngram_and_draft_model(const std::string& tmp_dir) {
+    std::cout << "[17/20] Testing Speculative Decoding (Zero-Weight N-gram Prompt Lookup & Companion Draft GGUF)...\n";
+    std::string target_path = tmp_dir + "/spec-target.gguf";
+    std::string mismatch_draft_path = tmp_dir + "/spec-draft-mismatch.gguf";
+    create_toy_gguf_llama_model(target_path, 601);
+    create_toy_gguf_llama_model(mismatch_draft_path, 909);
+
+    phollama::EngineLoadOptions base_opts;
+    base_opts.context_size = 512;
+    base_opts.n_parallel = 1;
+    base_opts.enable_prefix_cache = false;
+    auto base_eng = phollama::load_engine(target_path, base_opts);
+
+    phollama::SamplingParams greedy_sp;
+    greedy_sp.temperature = 0.0f;
+    greedy_sp.max_tokens = 16;
+
+    // 1. Zero-Weight N-gram Prompt Lookup: seed prompt with target's greedy continuation to test hits + rejections
+    {
+        auto probe_prompt = base_eng->tokenize("REPEAT_KEY:", true);
+        auto probe_out = base_eng->generate(probe_prompt, greedy_sp);
+        std::vector<uint32_t> seeded_prompt = probe_prompt;
+        seeded_prompt.insert(seeded_prompt.end(), probe_out.token_ids.begin(), probe_out.token_ids.end());
+        auto suffix = base_eng->tokenize("\nAgain REPEAT_KEY:", false);
+        seeded_prompt.insert(seeded_prompt.end(), suffix.begin(), suffix.end());
+
+        auto ref_res = base_eng->generate(seeded_prompt, greedy_sp);
+
+        phollama::EngineLoadOptions ng_opts = base_opts;
+        ng_opts.spec_ngram = true;
+        ng_opts.spec_draft_max = 5;
+        ng_opts.spec_ngram_min = 2;
+        ng_opts.spec_ngram_max = 4;
+        auto ng_eng = phollama::load_engine(target_path, ng_opts);
+
+        auto ng_res = ng_eng->generate(seeded_prompt, greedy_sp);
+        CHECK(ng_res.stats.drafted_tokens > 0);
+        CHECK(ng_res.token_ids == ref_res.token_ids);
+    }
+
+    // 2. Companion Draft GGUF Model: matched draft (100% acceptance) AND mismatched draft (rejection + KV rollback)
+    {
+        auto test_prompt = base_eng->tokenize("Speculative companion draft verification test", true);
+        auto ref_res = base_eng->generate(test_prompt, greedy_sp);
+
+        // 2a. Matched draft == target -> 100% acceptance rate + bit-exact match
+        phollama::EngineLoadOptions match_opts = base_opts;
+        match_opts.draft_model_path = target_path;
+        match_opts.spec_draft_max = 4;
+        auto match_eng = phollama::load_engine(target_path, match_opts);
+        auto match_res = match_eng->generate(test_prompt, greedy_sp);
+        CHECK(match_res.stats.drafted_tokens > 0);
+        CHECK(match_res.stats.accepted_draft_tokens == match_res.stats.drafted_tokens);
+        CHECK(match_res.token_ids == ref_res.token_ids);
+
+        // 2b. Mismatched draft != target -> forces rejections & KV rollbacks, MUST STILL be bit-exact!
+        phollama::EngineLoadOptions mis_opts = base_opts;
+        mis_opts.draft_model_path = mismatch_draft_path;
+        mis_opts.spec_draft_max = 5;
+        auto mis_eng = phollama::load_engine(target_path, mis_opts);
+        auto mis_res = mis_eng->generate(test_prompt, greedy_sp);
+        CHECK(mis_res.stats.drafted_tokens > 0);
+        CHECK(mis_res.token_ids == ref_res.token_ids);
+
+        // 2c. GBNF grammar + Speculative Decoding
+        phollama::SamplingParams gbnf_sp = greedy_sp;
+        gbnf_sp.max_tokens = 64;
+        gbnf_sp.grammar = phollama::json_schema_to_gbnf(phollama::JsonValue::parse(
+            R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})"));
+        auto gbnf_res = mis_eng->generate(test_prompt, gbnf_sp);
+        auto parsed_j = phollama::JsonValue::parse(gbnf_res.text);
+        CHECK(parsed_j.at_or_null("ok").is_bool());
+
+        // 2d. Stochastic Speculative Rejection Sampling (temperature > 0)
+        phollama::SamplingParams stoch_sp;
+        stoch_sp.temperature = 0.8f;
+        stoch_sp.top_k = 16;
+        stoch_sp.top_p = 0.9f;
+        stoch_sp.max_tokens = 14;
+        stoch_sp.seed = 4242;
+        auto stoch_res = mis_eng->generate(test_prompt, stoch_sp);
+        CHECK(stoch_res.token_ids.size() == 14);
+        CHECK(stoch_res.stats.drafted_tokens > 0);
+    }
+}
+
+void test_strata_moe_gguf_offloading(const std::string& tmp_dir) {
+    std::cout << "[18/20] Testing Strata-Style MoE GGUF Tensor Offloading (--cpu-moe, --n-cpu-moe, --moe-cache-mib, --warmup)...\n";
+    std::string moe_path = tmp_dir + "/toy-moe.gguf";
+    // 4-expert Top-2 Mixtral/Llama MoE GGUF model
+    create_toy_gguf_custom_model(moe_path, 707, 64, 4, 2, /*n_expert=*/4, /*n_expert_used=*/2);
+
+    phollama::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 12;
+
+    phollama::EngineLoadOptions std_opts;
+    std_opts.context_size = 256;
+    std_opts.n_parallel = 1;
+    auto std_eng = phollama::load_engine(moe_path, std_opts);
+    auto prompt = std_eng->tokenize("Route tokens across 4 experts", true);
+    auto std_res = std_eng->generate(prompt, sp);
+    CHECK(std_res.token_ids.size() == 12);
+
+    // Load with Strata-style CPU MoE expert pinning + MoE cache + warmup
+    phollama::EngineLoadOptions strata_opts;
+    strata_opts.context_size = 256;
+    strata_opts.n_parallel = 2;
+    strata_opts.cpu_moe = true;
+    strata_opts.moe_cache_mib = 8;
+    strata_opts.moe_cache_cpu_share = 0.5f;
+    strata_opts.load_mode = "mmap";
+    strata_opts.lazy_mode = "auto";
+    strata_opts.warmup = true;
+    auto strata_eng = phollama::load_engine(moe_path, strata_opts);
+
+    CHECK(strata_eng->metadata().extra_details.at("moe_cpu_offload").as_bool() == true);
+    CHECK(strata_eng->inspect_report().find("CPU/RAM expert tiering active") != std::string::npos);
+    auto strata_res = strata_eng->generate(prompt, sp);
+    CHECK(strata_res.token_ids == std_res.token_ids);
+
+    // Partial layer offload (--n-cpu-moe 1)
+    phollama::EngineLoadOptions partial_opts;
+    partial_opts.context_size = 256;
+    partial_opts.n_parallel = 1;
+    partial_opts.n_cpu_moe = 1;
+    auto partial_eng = phollama::load_engine(moe_path, partial_opts);
+    CHECK(partial_eng->metadata().extra_details.at("moe_cpu_offload").as_bool() == true);
+    auto partial_res = partial_eng->generate(prompt, sp);
+    CHECK(partial_res.token_ids == std_res.token_ids);
+}
+
+#endif // PHOLLAMA_HAS_LLAMACPP
+
+// Mock engine that thinks endlessly unless `</think>` appears in the prompt, used to test budget guard.
+class MockEndlessThinkEngine final : public phollama::InferenceEngine {
+public:
+    MockEndlessThinkEngine() {
+        meta_.model_name = "mock-endless-think";
+        meta_.architecture = "qwen3";
+        meta_.format = "gguf";
+        meta_.quantization = "Q4_K_M";
+        meta_.vocab_size = 256;
+        meta_.max_context_tokens = 2048;
+        meta_.is_photon = false;
+        meta_.supports_prefix_cache = true;
+    }
+
+    const phollama::ModelMetadata& metadata() const override { return meta_; }
+    std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+        std::vector<uint32_t> out;
+        out.reserve(text.size());
+        for (unsigned char c : text) out.push_back(static_cast<uint32_t>(c));
+        return out;
+    }
+    std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+        std::string s;
+        s.reserve(ids.size());
+        for (uint32_t id : ids) s.push_back(static_cast<char>(id & 0xFF));
+        return s;
+    }
+    std::string format_chat(const std::vector<phollama::ChatMessage>& msgs,
+                            const phollama::JsonArray&,
+                            bool) const override {
+        std::string out;
+        for (const auto& m : msgs) out += m.role + ":" + m.content + "\n";
+        out += "assistant:";
+        return out;
+    }
+    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+        return phollama::parse_assistant_output_text(raw_text);
+    }
+    std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+    std::string inspect_report() const override { return "MockEndlessThinkEngine\n"; }
+
+    phollama::GenerationResult generate(
+        const std::vector<uint32_t>& prompt_tokens,
+        const phollama::SamplingParams& params,
+        const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+        std::string p_str = detokenize(prompt_tokens, true);
+        phollama::GenerationResult res;
+        res.stats.prompt_tokens = prompt_tokens.size();
+        res.stats.is_photon = false;
+        res.stats.backend = "mock";
+        res.stats.architecture = "qwen3";
+        res.finish_reason = "stop";
+
+        std::vector<std::string> pieces;
+        if (p_str.find("</think>") != std::string::npos) {
+            pieces = {"Final ", "answer: ", "42"};
+        } else {
+            pieces.push_back("<think>");
+            for (uint32_t i = 0; i < params.max_tokens; ++i) {
+                pieces.push_back("hmm ");
+            }
+        }
+
+        for (size_t i = 0; i < pieces.size() && res.token_ids.size() < params.max_tokens; ++i) {
+            res.token_ids.push_back(65u);
+            res.text += pieces[i];
+            if (on_token && !on_token(65u, pieces[i])) {
+                break;
+            }
+        }
+        res.stats.completion_tokens = res.token_ids.size();
+        if (res.token_ids.size() >= params.max_tokens) res.finish_reason = "length";
+        return res;
+    }
+
+private:
+    phollama::ModelMetadata meta_;
+};
+
+void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir) {
+    std::cout << "[19/20] Testing Enforced Thinking Budget & Answer Room (PhotonEngine, LlamaEngine & HTTP Server)...\n";
+
+    // 1. Native PhotonEngine KV-loop ForcedWrapup
+    {
+        std::string phuf_path = tmp_dir + "/think-photon.phuf";
+        phollama::create_toy_phuf_model(phuf_path, phollama::DType::F32, 303);
+        phollama::PhufFile pf;
+        pf.open(phuf_path);
+        phollama::PhotonEngine peng(pf);
+
+        phollama::SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 24;
+        sp.prompt_opens_think = true;
+        sp.reasoning_budget_tokens = 3;
+        sp.reasoning_budget_message = "wrap-now";
+
+        auto pres = peng.generate({1, 20, 30, 40}, sp);
+        CHECK(pres.stats.thinking_budget_forced_close == true);
+        CHECK(pres.stats.thinking_tokens == 3);
+        CHECK(pres.text.find("wrap-now\n</think>\n\n") != std::string::npos);
+        CHECK(pres.token_ids.size() == 24);
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    // 2. Native LlamaEngine KV-loop ForcedWrapup (single pass, zero re-prefill)
+    {
+        std::string gguf_path = tmp_dir + "/think-llama.gguf";
+        create_toy_gguf_llama_model(gguf_path, 404);
+        phollama::EngineLoadOptions lopts;
+        lopts.context_size = 256;
+        lopts.n_parallel = 1;
+        auto leng = phollama::load_engine(gguf_path, lopts);
+
+        phollama::SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 28;
+        sp.prompt_opens_think = true;
+        sp.reasoning_budget_tokens = 4;
+        sp.reasoning_budget_message = "stop-think";
+
+        auto lres = leng->generate(leng->tokenize("Solve:<think>", true), sp);
+        CHECK(lres.stats.thinking_budget_forced_close == true);
+        CHECK(lres.stats.thinking_tokens == 4);
+        CHECK(lres.text.find("stop-think\n</think>\n\n") != std::string::npos);
+        CHECK(lres.token_ids.size() == 28);
+    }
+#endif
+
+    // 3. HTTP Server Thinking Budget + Answer Room (non-streaming & SSE streaming)
+    {
+        phollama::ModelRegistry reg;
+        reg.register_external_engine(std::make_shared<MockEndlessThinkEngine>());
+        phollama::ServerConfig scfg;
+        phollama::HttpServer srv(reg, scfg);
+
+        // Non-streaming with reasoning_budget_tokens = 4 -> wraps up thinking and emits "Final answer: 42"
+        std::string body = R"({"model":"mock-endless-think","messages":[{"role":"user","content":"What is 6*7?"}],"max_tokens":32,"reasoning_budget_tokens":4})";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, req)));
+        const auto& msg = j.at_or_null("choices").as_array()[0].at_or_null("message");
+        CHECK(msg.at_or_null("content").as_string() == "Final answer: 42");
+        CHECK(!msg.at_or_null("reasoning_content").as_string().empty());
+        CHECK(j.at_or_null("x_phollama_metrics").at_or_null("thinking_budget_forced_close").as_bool() == true);
+        CHECK(j.at_or_null("usage").at_or_null("completion_tokens_details").at_or_null("reasoning_tokens").as_int() == 4);
+
+        // SSE streaming with answer_room_tokens = 6 on tight max_tokens = 24
+        std::string sbody = R"({"model":"mock-endless-think","messages":[{"role":"user","content":"Stream answer room"}],"max_tokens":24,"answer_room_tokens":6,"stream":true})";
+        std::string sreq = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(sbody.size()) + "\r\n\r\n" + sbody;
+        std::string sraw = http_request_socketpair(srv, sreq);
+        CHECK(sraw.find("\"reasoning_content\"") != std::string::npos);
+        CHECK(sraw.find("Final ") != std::string::npos);
+        CHECK(sraw.find("42") != std::string::npos);
+    }
+}
+
+void test_anthropic_messages_and_openai_responses_apis(const std::string& tmp_dir) {
+    std::cout << "[20/20] Testing Anthropic `/v1/messages` (+ `count_tokens`) & OpenAI `/v1/responses` APIs...\n";
+
+    phollama::ModelRegistry reg;
+    reg.register_external_engine(std::make_shared<MockReasoningToolEngine>());
+    phollama::ServerConfig scfg;
+    scfg.api_key = "phollama-test-token";
+    phollama::HttpServer srv(reg, scfg);
+
+    // 1. Verify API key auth enforcement (401 without key, 200 with x-api-key or Bearer)
+    {
+        std::string body = R"({"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Hi"}]})";
+        std::string unauth_req = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::string unauth_raw = http_request_socketpair(srv, unauth_req);
+        CHECK(unauth_raw.rfind("HTTP/1.1 401", 0) == 0);
+
+        std::string auth_req = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nx-api-key: phollama-test-token\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto cj = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, auth_req)));
+        CHECK(cj.at_or_null("input_tokens").as_int() > 0);
+    }
+
+    // 2. Anthropic POST /v1/messages non-streaming (claude-* fallback, thinking + text + tool_use + tool_result)
+    {
+        std::string body = R"({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "You are Claude Code running on Phollama."}],
+            "thinking": {"type": "enabled", "budget_tokens": 128},
+            "tools": [{
+                "name": "read_file",
+                "description": "Read file contents",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }],
+            "messages": [
+                {"role": "user", "content": "Inspect b.cpp"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_prev", "name": "read_file", "input": {"path": "a.cpp"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_prev", "content": "int a = 1;"}, {"type": "text", "text": "Now read b.cpp"}]}
+            ]
+        })";
+        std::string req = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: phollama-test-token\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, req)));
+        CHECK(j.at_or_null("type").as_string() == "message");
+        CHECK(j.at_or_null("stop_reason").as_string() == "tool_use");
+        const auto& content = j.at_or_null("content").as_array();
+        CHECK(content.size() == 3);
+        CHECK(content[0].at_or_null("type").as_string() == "thinking");
+        CHECK(content[0].at_or_null("thinking").as_string().find("Step 1") != std::string::npos);
+        CHECK(content[1].at_or_null("type").as_string() == "text");
+        CHECK(content[2].at_or_null("type").as_string() == "tool_use");
+        CHECK(content[2].at_or_null("name").as_string() == "read_file");
+        CHECK(content[2].at_or_null("input").at_or_null("path").as_string() == "b.cpp");
+    }
+
+    // 3. Anthropic POST /v1/messages SSE streaming
+    {
+        std::string body = R"({"model":"claude-3-7-sonnet-latest","max_tokens":256,"stream":true,"tools":[{"name":"read_file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Stream"}]})";
+        std::string req = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: phollama-test-token\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::string raw = http_request_socketpair(srv, req);
+        CHECK(raw.find("event: message_start") != std::string::npos);
+        CHECK(raw.find("\"thinking_delta\"") != std::string::npos);
+        CHECK(raw.find("\"signature_delta\"") != std::string::npos);
+        CHECK(raw.find("\"text_delta\"") != std::string::npos);
+        CHECK(raw.find("\"input_json_delta\"") != std::string::npos);
+        CHECK(raw.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+        CHECK(raw.find("event: message_stop") != std::string::npos);
+        CHECK(raw.find("<think>") == std::string::npos);
+        CHECK(raw.find("<tool_call>") == std::string::npos);
+    }
+
+    // 4. OpenAI POST /v1/responses non-streaming & SSE streaming
+    {
+        std::string body = R"({
+            "model": "mock-reasoner",
+            "instructions": "You are Codex CLI.",
+            "tools": [{"type": "function", "name": "read_file", "parameters": {"type": "object"}}],
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Read b.cpp"}]},
+                {"type": "function_call", "call_id": "call_prev", "name": "read_file", "arguments": "{\"path\":\"a.cpp\"}"},
+                {"type": "function_call_output", "call_id": "call_prev", "output": "ok"}
+            ]
+        })";
+        std::string req = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer phollama-test-token\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        auto j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, req)));
+        CHECK(j.at_or_null("object").as_string() == "response");
+        CHECK(j.at_or_null("status").as_string() == "completed");
+        const auto& out_items = j.at_or_null("output").as_array();
+        CHECK(out_items.size() == 3);
+        CHECK(out_items[0].at_or_null("type").as_string() == "reasoning");
+        CHECK(out_items[1].at_or_null("type").as_string() == "message");
+        CHECK(out_items[2].at_or_null("type").as_string() == "function_call");
+        CHECK(out_items[2].at_or_null("name").as_string() == "read_file");
+
+        std::string sbody = R"({"model":"mock-reasoner","stream":true,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":"Stream Codex"})";
+        std::string sreq = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer phollama-test-token\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(sbody.size()) + "\r\n\r\n" + sbody;
+        std::string sraw = http_request_socketpair(srv, sreq);
+        CHECK(sraw.find("event: response.created") != std::string::npos);
+        CHECK(sraw.find("event: response.reasoning_summary_text.delta") != std::string::npos);
+        CHECK(sraw.find("event: response.output_text.delta") != std::string::npos);
+        CHECK(sraw.find("event: response.function_call_arguments.done") != std::string::npos);
+        CHECK(sraw.find("event: response.completed") != std::string::npos);
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    // 5. Real LlamaEngine GBNF enforcement on `/v1/messages` (`tool_choice: any`) & `/v1/responses` (`text.format`)
+    {
+        std::string gguf_path = tmp_dir + "/api-gbnf.gguf";
+        create_toy_gguf_llama_model(gguf_path, 818);
+        phollama::EngineLoadOptions lopts;
+        lopts.context_size = 512;
+        lopts.n_parallel = 1;
+        phollama::ModelRegistry lreg(lopts, 1);
+        lreg.register_model(gguf_path, "api-gbnf", true);
+        phollama::ServerConfig lscfg;
+        phollama::HttpServer lsrv(lreg, lscfg);
+
+        std::string abody = R"({
+            "model": "claude-opus-4-20250514",
+            "max_tokens": 160,
+            "temperature": 0.0,
+            "tools": [{"name": "ping_host", "input_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}],
+            "tool_choice": {"type": "any"},
+            "messages": [{"role": "user", "content": "Ping"}]
+        })";
+        std::string areq = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(abody.size()) + "\r\n\r\n" + abody;
+        auto aj = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(lsrv, areq)));
+        CHECK(aj.at_or_null("stop_reason").as_string() == "tool_use");
+        const auto& acontent = aj.at_or_null("content").as_array();
+        CHECK(!acontent.empty() && acontent.back().at_or_null("name").as_string() == "ping_host");
+        CHECK(acontent.back().at_or_null("input").at_or_null("ok").is_bool());
+
+        std::string rbody = R"({
+            "model": "api-gbnf",
+            "max_output_tokens": 160,
+            "temperature": 0.0,
+            "input": "Return JSON",
+            "text": {"format": {"type": "json_schema", "name": "res", "schema": {"type": "object", "properties": {"ready": {"type": "boolean"}}, "required": ["ready"]}}}
+        })";
+        std::string rreq = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(rbody.size()) + "\r\n\r\n" + rbody;
+        auto rj = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(lsrv, rreq)));
+        auto out_parsed = phollama::JsonValue::parse(rj.at_or_null("output_text").as_string());
+        CHECK(out_parsed.at_or_null("ready").is_bool());
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1282,7 +1947,7 @@ int main(int argc, char** argv) {
     }
     test_gbnf_grammar_and_tool_enforcement(tmp_dir);
 #else
-    std::cout << "[9-12/15] Skipping GGUF llama.cpp tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+    std::cout << "[9-12/20] Skipping GGUF llama.cpp tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
 #endif
 
     test_reasoning_content_separation();
@@ -1290,10 +1955,21 @@ int main(int argc, char** argv) {
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     test_continuous_batching_multislot(tmp_dir);
 #else
-    std::cout << "[14/15] Skipping Continuous Batching test (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+    std::cout << "[14/20] Skipping Continuous Batching test (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
 #endif
 
     test_native_pull_and_live_registration(argc >= 2 ? argv[1] : "", tmp_dir);
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    test_cross_slot_radix_kv_and_quantized_kv(tmp_dir);
+    test_speculative_decoding_ngram_and_draft_model(tmp_dir);
+    test_strata_moe_gguf_offloading(tmp_dir);
+#else
+    std::cout << "[16-18/20] Skipping GGUF Radix/Speculative/MoE tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+#endif
+
+    test_thinking_budget_and_answer_room_enforcement(tmp_dir);
+    test_anthropic_messages_and_openai_responses_apis(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

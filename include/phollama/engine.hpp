@@ -33,6 +33,18 @@ struct SamplingParams {
     std::string grammar;
     std::string grammar_root = "root";
     std::vector<std::string> grammar_trigger_patterns;
+
+    // Thinking Budget & Answer Room controls
+    int32_t reasoning_budget_tokens = -1; // -1 = unrestricted, 0 = disabled/immediate close, >0 = max thinking tokens
+    bool enable_answer_room = false;      // When true, reserves answer_room_tokens (or 25% of max_tokens) for post-think output
+    uint32_t answer_room_tokens = 0;      // Explicit answer room token reserve (0 = auto max(4, max_tokens / 4) when enabled)
+    std::string reasoning_budget_message; // Optional wrap-up note injected right before </think>
+    bool prompt_opens_think = false;      // True if the formatted prompt ends inside an unclosed <think> block
+
+    // Per-request Speculative Decoding overrides
+    bool enable_speculative = true;       // Set false to bypass speculative decoding for this request
+    int32_t spec_n_draft = -1;            // -1 = use engine default, 0 = disabled, >0 = max drafted tokens per step
+    bool spec_ngram_override = false;     // If true, enables N-gram Prompt Lookup for this request even if off globally
 };
 
 struct GenerationStats {
@@ -50,8 +62,24 @@ struct GenerationStats {
     std::string backend = "photon";
     std::string architecture = "photon";
 
+    // Radix KV, Quantized KV, Speculative Decoding & Thinking Budget telemetry
+    bool radix_cache_hit = false;
+    std::string kv_cache_type_k = "f16";
+    std::string kv_cache_type_v = "f16";
+    size_t drafted_tokens = 0;
+    size_t accepted_draft_tokens = 0;
+    size_t draft_steps = 0;
+    size_t thinking_tokens = 0;
+    bool thinking_budget_forced_close = false;
+
     double tokens_per_sec() const {
         return (decode_ms > 0.0) ? (static_cast<double>(completion_tokens) * 1000.0 / decode_ms) : 0.0;
+    }
+
+    double draft_acceptance_rate() const {
+        return (drafted_tokens > 0)
+                   ? (static_cast<double>(accepted_draft_tokens) / static_cast<double>(drafted_tokens))
+                   : 0.0;
     }
 };
 
@@ -79,6 +107,29 @@ struct EngineLoadOptions {
     bool verbose = false;
     uint32_t n_parallel = 4;         // Concurrent continuous-batching slots for LlamaEngine
     std::string model_alias;
+
+    // Cross-Slot Radix Prefix KV Cache & KV Cache Quantization
+    std::string cache_type_k = "f16"; // f32, f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, f8_e4m3
+    std::string cache_type_v = "f16";
+    uint32_t radix_cache_sequences = 16; // Virtual Radix snapshot sequence slots in unified KV pool (0 = active/idle slots only)
+
+    // Speculative Decoding (Draft GGUF Model & Zero-Weight N-gram Prompt Lookup)
+    std::string draft_model_path;     // Companion draft GGUF model path (empty = none)
+    int32_t draft_gpu_layers = -1;    // GPU layers for draft model (-1 = follow main model)
+    bool spec_ngram = false;          // Enable zero-weight N-gram Prompt Lookup speculative decoding
+    uint32_t spec_draft_max = 6;      // Maximum tokens drafted per verification step
+    uint32_t spec_ngram_min = 2;      // Minimum n-gram suffix length for Prompt Lookup
+    uint32_t spec_ngram_max = 4;      // Maximum n-gram suffix length for Prompt Lookup
+
+    // Strata-Style Heterogeneous MoE Offloading & Memory Tiering
+    bool cpu_moe = false;             // Keep all MoE routed expert FFN tensors on CPU / System RAM
+    int32_t n_cpu_moe = 0;            // Keep first N layers' MoE routed experts on CPU (0 = off)
+    size_t moe_cache_mib = 0;         // Adaptive GPU VRAM hot-expert cache size in MiB (0 = off)
+    float moe_cache_cpu_share = 0.5f; // Fraction [0..1] of MoE cache misses computed in-place on CPU in parallel
+    std::vector<std::string> tensor_buft_overrides; // Custom <regex>=<buft> tensor placement overrides
+    std::string load_mode = "auto";   // auto, mmap, mlock, mmap+mlock, dio, none
+    std::string lazy_mode = "auto";   // auto, on, off (on-demand SSD row reads for large lookup tensors)
+    bool warmup = false;              // Run 1-token warmup pass on load
 };
 
 struct ModelMetadata {

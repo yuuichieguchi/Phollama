@@ -39,39 +39,154 @@ phollama::InferenceMode parse_mode(const std::string& s) {
     throw std::runtime_error("Unsupported mode '" + s + "' (expected recgen or hiergen)");
 }
 
+bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOptions& lopts) {
+    std::string arg = argv[i];
+    if (arg == "--ctx-size" && i + 1 < argc) {
+        lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--gpu-layers" && i + 1 < argc) {
+        lopts.n_gpu_layers = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--threads" && i + 1 < argc) {
+        lopts.n_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--batch-size" && i + 1 < argc) {
+        lopts.n_batch = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--parallel" && i + 1 < argc) {
+        lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
+        return true;
+    }
+    if (arg == "--no-prefix-cache") {
+        lopts.enable_prefix_cache = false;
+        return true;
+    }
+    if (arg == "--no-flash-attn") {
+        lopts.flash_attn = false;
+        return true;
+    }
+    if (arg == "--no-mmap") {
+        lopts.use_mmap = false;
+        return true;
+    }
+    if (arg == "--cache-type-k" && i + 1 < argc) {
+        lopts.cache_type_k = argv[++i];
+        return true;
+    }
+    if (arg == "--cache-type-v" && i + 1 < argc) {
+        lopts.cache_type_v = argv[++i];
+        return true;
+    }
+    if (arg == "--radix-seqs" && i + 1 < argc) {
+        lopts.radix_cache_sequences = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--spec-ngram") {
+        lopts.spec_ngram = true;
+        return true;
+    }
+    if (arg == "--spec-draft-max" && i + 1 < argc) {
+        lopts.spec_draft_max = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--spec-ngram-min" && i + 1 < argc) {
+        lopts.spec_ngram_min = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--spec-ngram-max" && i + 1 < argc) {
+        lopts.spec_ngram_max = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--draft-model" && i + 1 < argc) {
+        lopts.draft_model_path = argv[++i];
+        return true;
+    }
+    if (arg == "--draft-gpu-layers" && i + 1 < argc) {
+        lopts.draft_gpu_layers = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--cpu-moe") {
+        lopts.cpu_moe = true;
+        return true;
+    }
+    if (arg == "--n-cpu-moe" && i + 1 < argc) {
+        lopts.n_cpu_moe = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--moe-cache-mib" && i + 1 < argc) {
+        lopts.moe_cache_mib = static_cast<size_t>(std::stoull(argv[++i]));
+        return true;
+    }
+    if (arg == "--moe-cache-cpu-share" && i + 1 < argc) {
+        lopts.moe_cache_cpu_share = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--override-tensor" && i + 1 < argc) {
+        lopts.tensor_buft_overrides.emplace_back(argv[++i]);
+        return true;
+    }
+    if (arg == "--load-mode" && i + 1 < argc) {
+        lopts.load_mode = argv[++i];
+        return true;
+    }
+    if (arg == "--lazy-mode" && i + 1 < argc) {
+        lopts.lazy_mode = argv[++i];
+        return true;
+    }
+    if (arg == "--warmup") {
+        lopts.warmup = true;
+        return true;
+    }
+    if (arg == "--verbose") {
+        lopts.verbose = true;
+        return true;
+    }
+    return false;
+}
+
 void print_usage() {
-    std::cout << R"(Phollama - Unified Local LLM Runtime (Native PHOTON + llama.cpp GGUF)
-Supports both PHOTON hierarchical models (.phuf) and standard GGUF LLMs (Llama, Qwen, Mistral, Gemma, DeepSeek, etc.).
+    std::cout << R"(Phollama - Unified Next-Gen Local LLM Runtime (Native PHOTON + llama.cpp GGUF)
+Supports both PHOTON hierarchical models (.phuf) and standard/MoE GGUF LLMs (Llama, Qwen, Mistral, Gemma, DeepSeek, etc.).
 
 Usage:
   Phollama serve (--model <path> [--model <path> ...] | --models-dir <dir>)
                  [--host 127.0.0.1] [--port 11435] [--socket <uds.sock>] [--stdio] [--ollama-compat]
+                 [--api-key <token>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
-                 [--no-prefix-cache] [--no-flash-attn] [--verbose]
+                 [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--radix-seqs <n>]
+                 [--spec-ngram] [--draft-model <gguf>] [--spec-draft-max <n>]
+                 [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-cpu-share <0..1>]
+                 [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
+                 [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
   Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
-               [--max-tokens <n>] [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>]
-               [--repeat-penalty <f>] [--seed <n>] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>] [--verbose]
+               [--max-tokens <n>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
+               [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
+               [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--draft-model <gguf>]
+               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--ctx-size <n>] [--gpu-layers <n>]
   Phollama pull <spec> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
-  Phollama inspect <model>
+  Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
-  Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>] [--parallel <n>]
+  Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--cache-type-k <dtype>]
+                 [--cache-type-v <dtype>] [--spec-ngram] [--draft-model <gguf>] [--cpu-moe]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
 
-Pull Specs:
-  hf://org/repo[:Q4_K_M]       Download matching GGUF/PHUF file from HuggingFace Hub
-  hf://org/repo/model.gguf     Download specific file from HuggingFace Hub
-  https://... / file://...     Download directly from URL with resume support
-
 Endpoints served by `Phollama serve`:
-  GET  /health               Readiness, active backends & loaded model counts
-  GET  /v1/models            OpenAI-compatible model list (PHUF & GGUF)
-  POST /v1/models/pull       Download & live-register a model into the running server
-  POST /v1/chat/completions  OpenAI-compatible chat (SSE streaming, reasoning_content, GBNF response_format & tool_choice, prefix cache)
-  POST /v1/completions       OpenAI-compatible text completions
-  POST /v1/tokenize          Token count & token IDs
+  GET  /health                     Readiness, active backends, supported APIs & loaded model counts
+  GET  /v1/models                  OpenAI-compatible model list (PHUF & GGUF)
+  POST /v1/models/pull             Download & live-register a model into the running server
+  POST /v1/chat/completions        OpenAI Chat Completions (SSE, reasoning_content, GBNF tools, Radix KV, Speculative)
+  POST /v1/responses               OpenAI Responses API (Codex CLI compatible: instructions, function_call, SSE)
+  POST /v1/messages                Anthropic Messages API (Claude Code compatible: thinking, tool_use, SSE)
+  POST /v1/messages/count_tokens   Anthropic Messages token counting endpoint
+  POST /v1/completions             OpenAI-compatible text completions
+  POST /v1/tokenize                Token count & token IDs
   (+ with --ollama-compat: /api/tags, /api/ps, /api/show, /api/chat, /api/generate, /api/pull)
 )";
 }
@@ -172,11 +287,9 @@ int main(int argc, char** argv) {
             lopts.n_parallel = 1;
             std::string model_path;
             for (int i = 2; i < argc; ++i) {
+                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
                 std::string arg = argv[i];
-                if (arg == "--ctx-size" && i + 1 < argc) lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--gpu-layers" && i + 1 < argc) lopts.n_gpu_layers = std::stoi(argv[++i]);
-                else if (arg == "--verbose") lopts.verbose = true;
-                else if (model_path.empty() && arg[0] != '-') model_path = arg;
+                if (model_path.empty() && arg[0] != '-') model_path = arg;
                 else throw std::runtime_error("Unknown argument for inspect: " + arg);
             }
             if (model_path.empty()) throw std::runtime_error("Usage: Phollama inspect <model>");
@@ -250,6 +363,7 @@ int main(int argc, char** argv) {
             size_t max_loaded = 2;
 
             for (int i = 2; i < argc; ++i) {
+                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
                 else if (arg == "--models-dir" && i + 1 < argc) {
@@ -262,15 +376,15 @@ int main(int argc, char** argv) {
                 else if (arg == "--stdio") scfg.stdio_mode = true;
                 else if (arg == "--ollama-compat") scfg.ollama_compat = true;
                 else if (arg == "--mode" && i + 1 < argc) scfg.default_mode = parse_mode(argv[++i]);
-                else if (arg == "--ctx-size" && i + 1 < argc) lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--gpu-layers" && i + 1 < argc) lopts.n_gpu_layers = std::stoi(argv[++i]);
-                else if (arg == "--threads" && i + 1 < argc) lopts.n_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--batch-size" && i + 1 < argc) lopts.n_batch = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--parallel" && i + 1 < argc) lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
                 else if (arg == "--max-loaded-models" && i + 1 < argc) max_loaded = std::max<size_t>(1, std::stoull(argv[++i]));
-                else if (arg == "--no-prefix-cache") lopts.enable_prefix_cache = false;
-                else if (arg == "--no-flash-attn") lopts.flash_attn = false;
-                else if (arg == "--verbose") lopts.verbose = true;
+                else if (arg == "--reasoning-budget" && i + 1 < argc) scfg.default_reasoning_budget = std::stoi(argv[++i]);
+                else if (arg == "--answer-room") scfg.default_answer_room = true;
+                else if (arg == "--answer-room-tokens" && i + 1 < argc) {
+                    scfg.default_answer_room = true;
+                    scfg.default_answer_room_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+                }
+                else if (arg == "--api-key" && i + 1 < argc) scfg.api_key = argv[++i];
+                else if (arg == "--no-claude-fallback") scfg.anthropic_model_fallback = false;
                 else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for serve: " + arg);
             }
@@ -303,8 +417,9 @@ int main(int argc, char** argv) {
                                                 ? ("unix:" + scfg.unix_socket_path)
                                                 : ("http://" + scfg.host + ":" + std::to_string(server.bound_port()));
                 std::cerr << "Phollama serving " << registry.model_count() << " model(s) (default='" << def_id
-                          << "', parallel=" << lopts.n_parallel << ") on " << endpoint_desc
-                          << " [backends: ";
+                          << "', parallel=" << lopts.n_parallel
+                          << ", kv=" << lopts.cache_type_k << "/" << lopts.cache_type_v
+                          << ") on " << endpoint_desc << " [backends: ";
                 auto backends = phollama::supported_backends();
                 for (size_t i = 0; i < backends.size(); ++i) {
                     if (i > 0) std::cerr << ", ";
@@ -328,22 +443,25 @@ int main(int argc, char** argv) {
             lopts.n_parallel = 1;
 
             for (int i = 2; i < argc; ++i) {
+                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
                 std::string arg = argv[i];
                 if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) prompt = argv[++i];
                 else if (arg == "--chat") chat_mode = true;
                 else if (arg == "--system" && i + 1 < argc) system_prompt = argv[++i];
                 else if (arg == "--mode" && i + 1 < argc) sp.mode = parse_mode(argv[++i]);
                 else if (arg == "--max-tokens" && i + 1 < argc) sp.max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--reasoning-budget" && i + 1 < argc) sp.reasoning_budget_tokens = std::stoi(argv[++i]);
+                else if (arg == "--answer-room") sp.enable_answer_room = true;
+                else if (arg == "--answer-room-tokens" && i + 1 < argc) {
+                    sp.enable_answer_room = true;
+                    sp.answer_room_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+                }
                 else if (arg == "--temp" && i + 1 < argc) sp.temperature = std::stof(argv[++i]);
                 else if (arg == "--top-p" && i + 1 < argc) sp.top_p = std::stof(argv[++i]);
                 else if (arg == "--top-k" && i + 1 < argc) sp.top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
                 else if (arg == "--min-p" && i + 1 < argc) sp.min_p = std::stof(argv[++i]);
                 else if (arg == "--repeat-penalty" && i + 1 < argc) sp.repeat_penalty = std::stof(argv[++i]);
                 else if (arg == "--seed" && i + 1 < argc) sp.seed = std::stoull(argv[++i]);
-                else if (arg == "--ctx-size" && i + 1 < argc) lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--gpu-layers" && i + 1 < argc) lopts.n_gpu_layers = std::stoi(argv[++i]);
-                else if (arg == "--threads" && i + 1 < argc) lopts.n_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--verbose") lopts.verbose = true;
                 else if (model_path.empty() && arg[0] != '-') model_path = arg;
                 else throw std::runtime_error("Unknown argument for run: " + arg);
             }
@@ -358,6 +476,17 @@ int main(int argc, char** argv) {
                 formatted = eng->format_chat(msgs, {}, true);
                 for (const auto& ds : eng->default_stop_sequences()) {
                     sp.stop_sequences.push_back(ds);
+                }
+            }
+
+            size_t last_open = formatted.rfind("<think>");
+            size_t last_close = formatted.rfind("</think>");
+            if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
+                if (sp.reasoning_budget_tokens == 0) {
+                    formatted += "</think>\n\n";
+                    sp.prompt_opens_think = false;
+                } else {
+                    sp.prompt_opens_think = true;
                 }
             }
 
@@ -379,7 +508,17 @@ int main(int argc, char** argv) {
                           << " | prefill " << std::fixed << std::setprecision(2) << res.stats.prefill_ms << " ms"
                           << " | cached " << res.stats.cached_prompt_tokens << "/" << res.stats.prompt_tokens << " tok"
                           << " | decode " << res.stats.tokens_per_sec() << " tok/s"
-                          << " | KV " << phollama::format_bytes_human(res.stats.global_kv_bytes) << "]\n";
+                          << " | KV(" << res.stats.kv_cache_type_k << "/" << res.stats.kv_cache_type_v << ") "
+                          << phollama::format_bytes_human(res.stats.global_kv_bytes);
+                if (res.stats.drafted_tokens > 0) {
+                    std::cout << " | spec " << res.stats.accepted_draft_tokens << "/" << res.stats.drafted_tokens
+                              << " (" << std::setprecision(1) << (res.stats.draft_acceptance_rate() * 100.0) << "%)";
+                }
+                if (res.stats.thinking_tokens > 0 || res.stats.thinking_budget_forced_close) {
+                    std::cout << " | think " << res.stats.thinking_tokens << " tok"
+                              << (res.stats.thinking_budget_forced_close ? " (budget-closed)" : "");
+                }
+                std::cout << "]\n";
             }
             return 0;
         }
@@ -391,21 +530,21 @@ int main(int argc, char** argv) {
             phollama::EngineLoadOptions lopts;
             lopts.n_parallel = 1;
             for (int i = 2; i < argc; ++i) {
+                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
                 else if (arg == "--prompt-tokens" && i + 1 < argc) prompt_len = std::stoull(argv[++i]);
                 else if (arg == "--gen-tokens" && i + 1 < argc) gen_len = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--ctx-size" && i + 1 < argc) lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--gpu-layers" && i + 1 < argc) lopts.n_gpu_layers = std::stoi(argv[++i]);
-                else if (arg == "--threads" && i + 1 < argc) lopts.n_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--parallel" && i + 1 < argc) lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
                 else if (model_path.empty() && arg[0] != '-') model_path = arg;
                 else throw std::runtime_error("Unknown argument for bench: " + arg);
             }
             if (model_path.empty()) throw std::runtime_error("Usage: Phollama bench --model <model>");
 
             auto eng = phollama::load_engine(model_path, lopts);
-            std::vector<uint32_t> prompt(prompt_len, 40);
+            std::vector<uint32_t> prompt(prompt_len);
+            for (size_t idx = 0; idx < prompt_len; ++idx) {
+                prompt[idx] = static_cast<uint32_t>(40 + (idx % 8));
+            }
 
             if (eng->metadata().is_photon) {
                 for (auto mode : {phollama::InferenceMode::HierGen, phollama::InferenceMode::RecGen}) {
@@ -429,7 +568,12 @@ int main(int argc, char** argv) {
                 std::cout << "Cold Prefill   | Prefill: " << std::fixed << std::setprecision(2) << cold.stats.prefill_ms << " ms"
                           << " (cached " << cold.stats.cached_prompt_tokens << "/" << cold.stats.prompt_tokens << ")"
                           << " | Decode: " << cold.stats.decode_ms << " ms (" << cold.stats.tokens_per_sec() << " tok/s)"
-                          << " | KV: " << phollama::format_bytes_human(cold.stats.global_kv_bytes) << "\n";
+                          << " | KV(" << cold.stats.kv_cache_type_k << "/" << cold.stats.kv_cache_type_v << "): "
+                          << phollama::format_bytes_human(cold.stats.global_kv_bytes);
+                if (cold.stats.drafted_tokens > 0) {
+                    std::cout << " | Spec Accepted: " << cold.stats.accepted_draft_tokens << "/" << cold.stats.drafted_tokens;
+                }
+                std::cout << "\n";
 
                 std::vector<uint32_t> prompt2 = prompt;
                 prompt2.insert(prompt2.end(), 4, 41);
@@ -437,7 +581,12 @@ int main(int argc, char** argv) {
                 std::cout << "Prefix Cached  | Prefill: " << std::fixed << std::setprecision(2) << warm.stats.prefill_ms << " ms"
                           << " (cached " << warm.stats.cached_prompt_tokens << "/" << warm.stats.prompt_tokens << ")"
                           << " | Decode: " << warm.stats.decode_ms << " ms (" << warm.stats.tokens_per_sec() << " tok/s)"
-                          << " | KV: " << phollama::format_bytes_human(warm.stats.global_kv_bytes) << "\n";
+                          << " | KV(" << warm.stats.kv_cache_type_k << "/" << warm.stats.kv_cache_type_v << "): "
+                          << phollama::format_bytes_human(warm.stats.global_kv_bytes);
+                if (warm.stats.drafted_tokens > 0) {
+                    std::cout << " | Spec Accepted: " << warm.stats.accepted_draft_tokens << "/" << warm.stats.drafted_tokens;
+                }
+                std::cout << "\n";
             }
             return 0;
         }

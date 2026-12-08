@@ -20,6 +20,13 @@ struct ServerConfig {
     bool ollama_compat = false;   // If true, also exposes /api/tags, /api/ps, /api/show, /api/chat, /api/generate, /api/pull
     InferenceMode default_mode = InferenceMode::RecGen;
     uint32_t max_concurrency = 8;
+
+    // Thinking Budget, Anthropic/OpenAI Agent Compatibility & Optional Auth
+    int32_t default_reasoning_budget = -1; // -1 = unrestricted, 0 = disabled, >0 = default max thinking tokens
+    bool default_answer_room = false;      // Default answer-room reservation on reasoning requests
+    uint32_t default_answer_room_tokens = 0;
+    bool anthropic_model_fallback = true;  // Route unregistered claude-* model names to default registered model
+    std::string api_key;                   // Optional Bearer / x-api-key authentication token (empty = disabled)
 };
 
 class HttpServer {

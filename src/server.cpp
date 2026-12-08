@@ -23,6 +23,9 @@ namespace phollama {
 
 namespace {
 
+constexpr const char* kCorsAllowHeaders =
+    "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, OpenAI-Beta";
+
 bool write_all(int fd, std::string_view data) {
     size_t written = 0;
     while (written < data.size()) {
@@ -41,6 +44,16 @@ std::string to_lower(std::string_view sv) {
     std::string out(sv);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
+}
+
+std::string trim_ws(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' || sv.front() == '\r')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' || sv.back() == '\r')) {
+        sv.remove_suffix(1);
+    }
+    return std::string(sv);
 }
 
 struct HttpRequest {
@@ -121,7 +134,7 @@ void send_json_response(int fd, int status, std::string_view status_text,
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
         << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
         << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
         << "Content-Length: " << body.size() << "\r\n\r\n"
@@ -141,13 +154,66 @@ void send_openai_error(int fd, int status, std::string_view status_text,
     send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive);
 }
 
+void send_anthropic_error(int fd, int status, std::string_view status_text,
+                          std::string_view message, std::string_view err_type,
+                          bool keep_alive) {
+    JsonObject err;
+    err["type"] = std::string(err_type);
+    err["message"] = std::string(message);
+    JsonObject root;
+    root["type"] = "error";
+    root["error"] = std::move(err);
+    send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive);
+}
+
+bool check_api_key_authorized(const HttpRequest& req, const ServerConfig& cfg) {
+    if (cfg.api_key.empty()) return true;
+    auto xit = req.headers.find("x-api-key");
+    if (xit != req.headers.end() && trim_ws(xit->second) == cfg.api_key) {
+        return true;
+    }
+    auto ait = req.headers.find("authorization");
+    if (ait != req.headers.end()) {
+        std::string val = trim_ws(ait->second);
+        if (val == cfg.api_key) return true;
+        if (val.size() > 7 && to_lower(val.substr(0, 7)) == "bearer ") {
+            if (trim_ws(std::string_view(val).substr(7)) == cfg.api_key) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<InferenceEngine> acquire_engine_with_fallback(ModelRegistry& registry,
+                                                              const std::string& req_model,
+                                                              bool allow_claude_fallback,
+                                                              const ServerConfig& cfg) {
+    try {
+        return registry.acquire(req_model);
+    } catch (...) {
+        if (allow_claude_fallback && cfg.anthropic_model_fallback) {
+            std::string low = to_lower(req_model);
+            if (low.empty() || low == "default" || low.rfind("claude", 0) == 0 || low.rfind("anthropic/", 0) == 0) {
+                return registry.acquire("");
+            }
+        }
+        throw;
+    }
+}
+
 std::string extract_message_text(const JsonValue& content_val) {
     if (content_val.is_string()) return content_val.as_string();
     if (content_val.is_array()) {
         std::string out;
         for (const auto& part : content_val.as_array()) {
-            if (part.is_object() && part.at_or_null("type").as_string() == "text") {
-                out += part.at_or_null("text").as_string();
+            if (part.is_string()) {
+                out += part.as_string();
+            } else if (part.is_object()) {
+                std::string ptype = part.at_or_null("type").as_string();
+                if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
+                    out += part.at_or_null("text").as_string();
+                }
             }
         }
         return out;
@@ -177,9 +243,18 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     m["decode_ms"] = st.decode_ms;
     m["tokens_per_sec"] = st.tokens_per_sec();
     m["cached_prompt_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
+    m["radix_cache_hit"] = st.radix_cache_hit;
+    m["kv_cache_type_k"] = st.kv_cache_type_k;
+    m["kv_cache_type_v"] = st.kv_cache_type_v;
     m["global_kv_bytes"] = static_cast<int64_t>(st.global_kv_bytes);
     m["local_kv_bytes"] = static_cast<int64_t>(st.local_kv_bytes);
     m["kv_reduction_ratio"] = st.kv_reduction_ratio;
+    m["drafted_tokens"] = static_cast<int64_t>(st.drafted_tokens);
+    m["accepted_draft_tokens"] = static_cast<int64_t>(st.accepted_draft_tokens);
+    m["draft_steps"] = static_cast<int64_t>(st.draft_steps);
+    m["draft_acceptance_rate"] = st.draft_acceptance_rate();
+    m["thinking_tokens"] = static_cast<int64_t>(st.thinking_tokens);
+    m["thinking_budget_forced_close"] = st.thinking_budget_forced_close;
     return m;
 }
 
@@ -203,23 +278,41 @@ JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
 }
 
 JsonObject make_usage_json(const GenerationStats& st) {
-    JsonObject details;
-    details["cached_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
+    JsonObject p_details;
+    p_details["cached_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
+
+    JsonObject c_details;
+    c_details["reasoning_tokens"] = static_cast<int64_t>(st.thinking_tokens);
 
     JsonObject usage;
     usage["prompt_tokens"] = static_cast<int64_t>(st.prompt_tokens);
     usage["completion_tokens"] = static_cast<int64_t>(st.completion_tokens);
     usage["total_tokens"] = static_cast<int64_t>(st.prompt_tokens + st.completion_tokens);
-    usage["prompt_tokens_details"] = std::move(details);
+    usage["prompt_tokens_details"] = std::move(p_details);
+    usage["completion_tokens_details"] = std::move(c_details);
     return usage;
+}
+
+int32_t effort_to_budget_tokens(std::string_view raw_effort) {
+    std::string e = to_lower(trim_ws(raw_effort));
+    if (e == "none" || e == "minimal" || e == "disabled" || e == "off") return 0;
+    if (e == "low") return 1024;
+    if (e == "medium") return 4096;
+    if (e == "high" || e == "max") return 16384;
+    return -1;
 }
 
 SamplingParams parse_sampling_params(const JsonValue& body_json,
                                      const JsonValue& opts,
                                      const ServerConfig& cfg,
-                                     const InferenceEngine& engine) {
+                                     const InferenceEngine& engine,
+                                     uint32_t default_max_tokens = 128) {
     SamplingParams sp;
     sp.mode = cfg.default_mode;
+    sp.reasoning_budget_tokens = cfg.default_reasoning_budget;
+    sp.enable_answer_room = cfg.default_answer_room;
+    sp.answer_room_tokens = cfg.default_answer_room_tokens;
+
     if (body_json.contains("x_photon_mode")) {
         std::string mstr = to_lower(body_json.at_or_null("x_photon_mode").as_string());
         if (mstr == "hiergen") sp.mode = InferenceMode::HierGen;
@@ -234,14 +327,16 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
     if (opts.contains("presence_penalty")) sp.presence_penalty = static_cast<float>(opts.at_or_null("presence_penalty").as_double(0.0));
     if (opts.contains("frequency_penalty")) sp.frequency_penalty = static_cast<float>(opts.at_or_null("frequency_penalty").as_double(0.0));
 
-    if (body_json.contains("max_completion_tokens")) {
-        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body_json.at_or_null("max_completion_tokens").as_int(128)));
+    if (body_json.contains("max_output_tokens")) {
+        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body_json.at_or_null("max_output_tokens").as_int(default_max_tokens)));
+    } else if (body_json.contains("max_completion_tokens")) {
+        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body_json.at_or_null("max_completion_tokens").as_int(default_max_tokens)));
     } else if (body_json.contains("max_tokens")) {
-        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body_json.at_or_null("max_tokens").as_int(128)));
+        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body_json.at_or_null("max_tokens").as_int(default_max_tokens)));
     } else if (opts.contains("num_predict")) {
-        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, opts.at_or_null("num_predict").as_int(128)));
+        sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, opts.at_or_null("num_predict").as_int(default_max_tokens)));
     } else {
-        sp.max_tokens = 128;
+        sp.max_tokens = default_max_tokens;
     }
 
     if (opts.contains("seed")) {
@@ -252,22 +347,112 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
         sp.grammar = body_json.at_or_null("grammar").as_string();
     }
 
-    const JsonValue& stop_val = body_json.at_or_null("stop");
-    if (stop_val.is_string()) {
-        sp.stop_sequences.push_back(stop_val.as_string());
-    } else if (stop_val.is_array()) {
-        for (const auto& s : stop_val.as_array()) {
-            if (s.is_string()) sp.stop_sequences.push_back(s.as_string());
+    // Reasoning / Thinking Budget controls (OpenAI, Anthropic, vLLM/SGLang, and Phollama formats)
+    if (body_json.at_or_null("reasoning_effort").is_string()) {
+        int32_t eb = effort_to_budget_tokens(body_json.at_or_null("reasoning_effort").as_string());
+        if (eb >= 0) sp.reasoning_budget_tokens = eb;
+    }
+    const JsonValue& out_cfg = body_json.at_or_null("output_config");
+    if (out_cfg.is_object() && out_cfg.at_or_null("effort").is_string()) {
+        int32_t eb = effort_to_budget_tokens(out_cfg.at_or_null("effort").as_string());
+        if (eb >= 0) sp.reasoning_budget_tokens = eb;
+    }
+    const JsonValue& reasoning_obj = body_json.at_or_null("reasoning");
+    if (reasoning_obj.is_object()) {
+        if (reasoning_obj.at_or_null("effort").is_string()) {
+            int32_t eb = effort_to_budget_tokens(reasoning_obj.at_or_null("effort").as_string());
+            if (eb >= 0) sp.reasoning_budget_tokens = eb;
+        }
+        if (reasoning_obj.contains("budget_tokens")) {
+            sp.reasoning_budget_tokens = static_cast<int32_t>(
+                std::max<int64_t>(-1, reasoning_obj.at_or_null("budget_tokens").as_int(-1)));
         }
     }
-    const JsonValue& opt_stop = opts.at_or_null("stop");
-    if (&opt_stop != &stop_val) {
-        if (opt_stop.is_string()) sp.stop_sequences.push_back(opt_stop.as_string());
-        else if (opt_stop.is_array()) {
-            for (const auto& s : opt_stop.as_array()) {
+    const JsonValue& chat_kw = body_json.at_or_null("chat_template_kwargs");
+    if (chat_kw.is_object() && chat_kw.contains("enable_thinking") &&
+        chat_kw.at_or_null("enable_thinking").is_bool() &&
+        !chat_kw.at_or_null("enable_thinking").as_bool(true)) {
+        sp.reasoning_budget_tokens = 0;
+    }
+    const JsonValue& thinking_obj = body_json.at_or_null("thinking");
+    if (thinking_obj.is_object()) {
+        std::string ttype = to_lower(thinking_obj.at_or_null("type").as_string());
+        if (ttype == "disabled" || ttype == "none") {
+            sp.reasoning_budget_tokens = 0;
+        } else if (ttype == "enabled" || ttype == "adaptive") {
+            if (thinking_obj.contains("budget_tokens")) {
+                sp.reasoning_budget_tokens = static_cast<int32_t>(
+                    std::max<int64_t>(0, thinking_obj.at_or_null("budget_tokens").as_int(1024)));
+            }
+            if (!body_json.contains("answer_room") && !body_json.contains("answer_room_tokens")) {
+                sp.enable_answer_room = true;
+            }
+        }
+    }
+    if (body_json.contains("thinking_budget_tokens")) {
+        sp.reasoning_budget_tokens = static_cast<int32_t>(
+            std::max<int64_t>(-1, body_json.at_or_null("thinking_budget_tokens").as_int(-1)));
+    }
+    if (body_json.contains("reasoning_budget_tokens")) {
+        sp.reasoning_budget_tokens = static_cast<int32_t>(
+            std::max<int64_t>(-1, body_json.at_or_null("reasoning_budget_tokens").as_int(-1)));
+    }
+    if (body_json.at_or_null("reasoning_budget_message").is_string()) {
+        sp.reasoning_budget_message = body_json.at_or_null("reasoning_budget_message").as_string();
+    }
+
+    // Answer Room reservation controls
+    if (body_json.contains("answer_room")) {
+        const JsonValue& ar = body_json.at_or_null("answer_room");
+        if (ar.is_bool()) {
+            sp.enable_answer_room = ar.as_bool(false);
+            if (!sp.enable_answer_room) sp.answer_room_tokens = 0;
+        } else if (ar.is_number()) {
+            int64_t n = ar.as_int(0);
+            sp.enable_answer_room = (n > 0);
+            sp.answer_room_tokens = (n > 0) ? static_cast<uint32_t>(n) : 0u;
+        }
+    }
+    if (body_json.contains("answer_room_tokens")) {
+        int64_t n = body_json.at_or_null("answer_room_tokens").as_int(0);
+        sp.enable_answer_room = (n > 0);
+        sp.answer_room_tokens = (n > 0) ? static_cast<uint32_t>(n) : 0u;
+    }
+
+    // Per-request Speculative Decoding overrides
+    const JsonValue& spec_val = body_json.contains("speculative")
+                                    ? body_json.at_or_null("speculative")
+                                    : body_json.at_or_null("x_speculative");
+    if (spec_val.is_bool()) {
+        bool en = spec_val.as_bool(true);
+        sp.enable_speculative = en;
+        if (en) sp.spec_ngram_override = true;
+        else sp.spec_n_draft = 0;
+    } else if (spec_val.is_object()) {
+        if (spec_val.contains("enabled")) {
+            sp.enable_speculative = spec_val.at_or_null("enabled").as_bool(true);
+        }
+        if (spec_val.contains("ngram")) {
+            sp.spec_ngram_override = spec_val.at_or_null("ngram").as_bool(false);
+        }
+        if (spec_val.contains("n_draft")) {
+            sp.spec_n_draft = static_cast<int32_t>(spec_val.at_or_null("n_draft").as_int(-1));
+        }
+    }
+
+    auto add_stops_from = [&](const JsonValue& sval) {
+        if (sval.is_string()) {
+            sp.stop_sequences.push_back(sval.as_string());
+        } else if (sval.is_array()) {
+            for (const auto& s : sval.as_array()) {
                 if (s.is_string()) sp.stop_sequences.push_back(s.as_string());
             }
         }
+    };
+    add_stops_from(body_json.at_or_null("stop"));
+    add_stops_from(body_json.at_or_null("stop_sequences"));
+    if (&opts != &body_json) {
+        add_stops_from(opts.at_or_null("stop"));
     }
     for (const auto& ds : engine.default_stop_sequences()) {
         if (std::find(sp.stop_sequences.begin(), sp.stop_sequences.end(), ds) == sp.stop_sequences.end()) {
@@ -277,10 +462,51 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
     return sp;
 }
 
+// Normalize tools array across OpenAI Chat, OpenAI Responses, and Anthropic Messages schemas
+JsonArray normalize_tools_array(const JsonValue& tools_val) {
+    JsonArray out;
+    if (!tools_val.is_array()) return out;
+    for (const auto& t : tools_val.as_array()) {
+        if (!t.is_object()) continue;
+        if (t.at_or_null("function").is_object()) {
+            out.push_back(t);
+            continue;
+        }
+        std::string name = t.at_or_null("name").as_string();
+        if (name.empty()) continue;
+        JsonObject fn;
+        fn["name"] = std::move(name);
+        if (t.at_or_null("description").is_string()) {
+            fn["description"] = t.at_or_null("description").as_string();
+        }
+        if (t.at_or_null("parameters").is_object()) {
+            fn["parameters"] = t.at_or_null("parameters");
+        } else if (t.at_or_null("input_schema").is_object()) {
+            fn["parameters"] = t.at_or_null("input_schema");
+        } else {
+            JsonObject empty_obj;
+            empty_obj["type"] = "object";
+            fn["parameters"] = std::move(empty_obj);
+        }
+        JsonObject wrapped;
+        wrapped["type"] = "function";
+        wrapped["function"] = std::move(fn);
+        out.emplace_back(std::move(wrapped));
+    }
+    return out;
+}
+
 void apply_response_format_and_tools_grammar(const JsonValue& body_json,
                                              JsonArray& tools,
                                              SamplingParams& sp) {
-    const JsonValue& rf = body_json.at_or_null("response_format");
+    // Support both OpenAI Chat `response_format` and OpenAI Responses `text.format`
+    JsonValue rf = body_json.at_or_null("response_format");
+    if (!rf.is_object()) {
+        const JsonValue& text_obj = body_json.at_or_null("text");
+        if (text_obj.is_object() && text_obj.at_or_null("format").is_object()) {
+            rf = text_obj.at_or_null("format");
+        }
+    }
     if (rf.is_object() && sp.grammar.empty()) {
         std::string rtype = rf.at_or_null("type").as_string();
         if (rtype == "json_object") {
@@ -307,10 +533,19 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
     if (tc_val.is_string()) {
         mode = to_lower(tc_val.as_string());
     } else if (tc_val.is_object()) {
-        mode = "function";
-        forced_fn = tc_val.at_or_null("function").at_or_null("name").as_string();
-        if (forced_fn.empty()) {
-            forced_fn = tc_val.at_or_null("name").as_string();
+        std::string tctype = to_lower(tc_val.at_or_null("type").as_string());
+        if (tctype == "auto") {
+            mode = "auto";
+        } else if (tctype == "any" || tctype == "required") {
+            mode = "required";
+        } else if (tctype == "none") {
+            mode = "none";
+        } else if (tctype == "tool" || tctype == "function" || tctype.empty()) {
+            mode = "function";
+            forced_fn = tc_val.at_or_null("function").at_or_null("name").as_string();
+            if (forced_fn.empty()) {
+                forced_fn = tc_val.at_or_null("name").as_string();
+            }
         }
     }
 
@@ -330,7 +565,371 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
     }
 }
 
+void prepare_prompt_for_thinking(std::string& prompt_str, SamplingParams& sp) {
+    size_t last_open = prompt_str.rfind("<think>");
+    size_t last_close = prompt_str.rfind("</think>");
+    bool ends_in_open_think =
+        (last_open != std::string::npos) &&
+        (last_close == std::string::npos || last_open > last_close);
+
+    if (!ends_in_open_think) {
+        sp.prompt_opens_think = false;
+        return;
+    }
+
+    bool has_strict_nonlazy_grammar = !sp.grammar.empty() && sp.grammar_trigger_patterns.empty();
+    if (sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) {
+        prompt_str += "</think>\n\n";
+        sp.prompt_opens_think = false;
+    } else {
+        sp.prompt_opens_think = true;
+    }
+}
+
+// Executes generation while providing a universal Thinking Budget & Answer Room safety guard:
+// - Native engines (LlamaEngine, PhotonEngine) inject forced wrap-up tokens inside their own KV loop
+//   at exact `thinking_tokens == budget` with zero re-prefill.
+// - Any external/custom InferenceEngine implementation that ignores `sp.reasoning_budget_tokens`
+//   is seamlessly intercepted on token `budget + 1`, closed with `</think>`, and continued for the answer!
+GenerationResult run_engine_with_budget_guard(
+    const InferenceEngine& engine,
+    const std::vector<uint32_t>& prompt_ids,
+    const SamplingParams& sp,
+    const std::function<bool(uint32_t, std::string_view)>& downstream_cb = nullptr) {
+
+    bool guard_active =
+        (sp.reasoning_budget_tokens >= 0 || sp.enable_answer_room || sp.answer_room_tokens > 0);
+    if (!guard_active) {
+        return engine.generate(prompt_ids, sp, downstream_cb);
+    }
+
+    std::string wrap_str = sp.reasoning_budget_message.empty()
+                               ? "\n</think>\n\n"
+                               : ("\n" + sp.reasoning_budget_message + "\n</think>\n\n");
+    std::vector<uint32_t> wrap_toks = engine.tokenize(wrap_str, false);
+    size_t wrap_len = std::max<size_t>(1, wrap_toks.size());
+
+    size_t desired_room = 0;
+    if (sp.answer_room_tokens > 0) {
+        desired_room = sp.answer_room_tokens;
+    } else if (sp.enable_answer_room && sp.max_tokens >= 16) {
+        desired_room = std::max<size_t>(4u, sp.max_tokens / 4u);
+    }
+    size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
+
+    bool saw_open = sp.prompt_opens_think;
+    bool in_think = sp.prompt_opens_think;
+    bool closed = false;
+    size_t open_end_offset = 0;
+    size_t observed_think_toks = 0;
+    size_t observed_total_toks = 0;
+    bool guard_intervened = false;
+    bool downstream_aborted = false;
+    std::string accumulated;
+    std::vector<uint32_t> kept_toks;
+
+    GenerationResult gen1 = engine.generate(prompt_ids, sp, [&](uint32_t tid, std::string_view piece) {
+        std::string next_acc = accumulated;
+        next_acc.append(piece.data(), piece.size());
+
+        bool next_saw_open = saw_open;
+        bool next_in_think = in_think;
+        bool next_closed = closed;
+        size_t next_open_end = open_end_offset;
+
+        if (!next_closed) {
+            if (!next_saw_open) {
+                size_t op = next_acc.find("<think>");
+                if (op != std::string::npos) {
+                    next_saw_open = true;
+                    next_in_think = true;
+                    next_open_end = op + 7;
+                }
+            }
+            if (next_in_think) {
+                size_t cp = next_acc.find("</think>", next_open_end);
+                if (cp != std::string::npos) {
+                    next_in_think = false;
+                    next_closed = true;
+                }
+            }
+        }
+
+        size_t next_think_cnt = observed_think_toks;
+        if (next_in_think && !next_closed && (next_acc.size() > next_open_end || sp.prompt_opens_think)) {
+            ++next_think_cnt;
+        }
+        size_t next_total_cnt = observed_total_toks + 1;
+
+        // Native engines inject wrap-up after token `budget`, so token `budget + 1` is already `</think>`
+        // or inside `wrap_str`. Only an engine that ignored `reasoning_budget_tokens` exceeds `budget`
+        // while still `next_in_think && !next_closed` without starting `</`!
+        bool over_budget =
+            next_in_think && !next_closed &&
+            (sp.reasoning_budget_tokens >= 0) &&
+            (next_think_cnt > static_cast<size_t>(sp.reasoning_budget_tokens)) &&
+            (piece.find('<') == std::string::npos) &&
+            (piece.find('/') == std::string::npos);
+
+        bool over_room =
+            next_in_think && !next_closed &&
+            (effective_reserve > 0 && sp.max_tokens > effective_reserve) &&
+            (next_total_cnt + effective_reserve > sp.max_tokens) &&
+            (piece.find('<') == std::string::npos) &&
+            (piece.find('/') == std::string::npos);
+
+        if (over_budget || over_room) {
+            guard_intervened = true;
+            return false; // Stop first pass and run continuation with injected `</think>`!
+        }
+
+        accumulated = std::move(next_acc);
+        saw_open = next_saw_open;
+        in_think = next_in_think;
+        closed = next_closed;
+        open_end_offset = next_open_end;
+        observed_think_toks = next_think_cnt;
+        observed_total_toks = next_total_cnt;
+        kept_toks.push_back(tid);
+
+        if (downstream_cb) {
+            if (!downstream_cb(tid, piece)) {
+                downstream_aborted = true;
+                return false;
+            }
+        }
+        return true;
+    });
+
+    if (!guard_intervened) {
+        if (gen1.stats.thinking_tokens == 0 && observed_think_toks > 0) {
+            gen1.stats.thinking_tokens = observed_think_toks;
+        }
+        return gen1;
+    }
+
+    // Fallback continuation path for custom/mock InferenceEngine subclasses
+    if (!downstream_aborted && downstream_cb) {
+        uint32_t w_tid = wrap_toks.empty() ? 0u : wrap_toks.back();
+        if (!downstream_cb(w_tid, wrap_str)) {
+            downstream_aborted = true;
+        }
+    }
+
+    std::string prefix_text = accumulated + wrap_str;
+    std::vector<uint32_t> cont_prompt = prompt_ids;
+    cont_prompt.insert(cont_prompt.end(), kept_toks.begin(), kept_toks.end());
+    cont_prompt.insert(cont_prompt.end(), wrap_toks.begin(), wrap_toks.end());
+
+    size_t used = kept_toks.size() + wrap_toks.size();
+    GenerationResult combined = std::move(gen1);
+    combined.text = prefix_text;
+    combined.token_ids = std::move(kept_toks);
+    combined.token_ids.insert(combined.token_ids.end(), wrap_toks.begin(), wrap_toks.end());
+    combined.stats.thinking_tokens = observed_think_toks;
+    combined.stats.thinking_budget_forced_close = true;
+
+    if (!downstream_aborted && used < sp.max_tokens &&
+        cont_prompt.size() < engine.metadata().max_context_tokens) {
+        SamplingParams sp2 = sp;
+        sp2.max_tokens = static_cast<uint32_t>(sp.max_tokens - used);
+        sp2.reasoning_budget_tokens = -1;
+        sp2.enable_answer_room = false;
+        sp2.answer_room_tokens = 0;
+        sp2.prompt_opens_think = false;
+
+        GenerationResult gen2 = engine.generate(cont_prompt, sp2, downstream_cb);
+        combined.text += gen2.text;
+        combined.token_ids.insert(combined.token_ids.end(), gen2.token_ids.begin(), gen2.token_ids.end());
+        combined.finish_reason = gen2.finish_reason;
+        combined.stats.decode_ms += gen2.stats.decode_ms;
+    } else if (used >= sp.max_tokens) {
+        combined.finish_reason = "length";
+    }
+    combined.stats.completion_tokens = combined.token_ids.size();
+    return combined;
+}
+
+void parse_anthropic_request_payload(const JsonValue& body_json,
+                                     std::vector<ChatMessage>& messages_out,
+                                     JsonArray& tools_out) {
+    messages_out.clear();
+    tools_out = normalize_tools_array(body_json.at_or_null("tools"));
+
+    // 1. Top-level `system` (string or array of content blocks)
+    const JsonValue& sys_val = body_json.at_or_null("system");
+    std::string sys_text = extract_message_text(sys_val);
+    if (!sys_text.empty()) {
+        messages_out.push_back({"system", std::move(sys_text), "", {}});
+    }
+
+    // 2. `messages` array (`user` and `assistant` turns with rich blocks)
+    const JsonValue& msgs_val = body_json.at_or_null("messages");
+    if (!msgs_val.is_array() || msgs_val.as_array().empty()) {
+        throw std::runtime_error("'messages' must be a non-empty array");
+    }
+
+    for (const auto& item : msgs_val.as_array()) {
+        if (!item.is_object()) continue;
+        std::string role = item.at_or_null("role").as_string_or("user");
+        const JsonValue& content = item.at_or_null("content");
+
+        if (content.is_string()) {
+            messages_out.push_back({role, content.as_string(), "", {}});
+            continue;
+        }
+        if (!content.is_array()) {
+            messages_out.push_back({role, "", "", {}});
+            continue;
+        }
+
+        if (role == "assistant") {
+            ChatMessage cm;
+            cm.role = "assistant";
+            std::string thinking_acc;
+            std::string text_acc;
+
+            for (const auto& blk : content.as_array()) {
+                if (!blk.is_object()) continue;
+                std::string btype = blk.at_or_null("type").as_string();
+                if (btype == "thinking") {
+                    std::string th = blk.at_or_null("thinking").as_string();
+                    if (!th.empty()) {
+                        thinking_acc += th;
+                    }
+                } else if (btype == "text") {
+                    text_acc += blk.at_or_null("text").as_string();
+                } else if (btype == "tool_use") {
+                    JsonObject fn;
+                    fn["name"] = blk.at_or_null("name").as_string();
+                    const JsonValue& inp = blk.at_or_null("input");
+                    fn["arguments"] = inp.is_string() ? inp.as_string() : (inp.is_object() ? inp.dump() : "{}");
+
+                    JsonObject tc;
+                    tc["id"] = blk.at_or_null("id").as_string_or("toolu_0");
+                    tc["type"] = "function";
+                    tc["function"] = std::move(fn);
+                    cm.tool_calls.emplace_back(std::move(tc));
+                }
+            }
+            if (!thinking_acc.empty()) {
+                cm.content = "<think>" + thinking_acc + "</think>\n" + text_acc;
+            } else {
+                cm.content = std::move(text_acc);
+            }
+            messages_out.push_back(std::move(cm));
+        } else {
+            // `user` turn: interleave text blocks and `tool_result` blocks cleanly
+            std::string pending_user_text;
+            bool emitted_any_for_turn = false;
+
+            auto flush_user_text = [&]() {
+                if (!pending_user_text.empty()) {
+                    messages_out.push_back({"user", std::move(pending_user_text), "", {}});
+                    pending_user_text.clear();
+                    emitted_any_for_turn = true;
+                }
+            };
+
+            for (const auto& blk : content.as_array()) {
+                if (blk.is_string()) {
+                    pending_user_text += blk.as_string();
+                    continue;
+                }
+                if (!blk.is_object()) continue;
+                std::string btype = blk.at_or_null("type").as_string();
+                if (btype == "text") {
+                    pending_user_text += blk.at_or_null("text").as_string();
+                } else if (btype == "tool_result") {
+                    flush_user_text();
+                    std::string tool_use_id = blk.at_or_null("tool_use_id").as_string();
+                    const JsonValue& tr_content = blk.at_or_null("content");
+                    std::string tr_text = tr_content.is_null() ? "" : extract_message_text(tr_content);
+                    if (tr_text.empty() && tr_content.is_object()) {
+                        tr_text = tr_content.dump();
+                    }
+                    messages_out.push_back({"tool", std::move(tr_text), std::move(tool_use_id), {}});
+                    emitted_any_for_turn = true;
+                }
+            }
+            flush_user_text();
+            if (!emitted_any_for_turn) {
+                messages_out.push_back({"user", "", "", {}});
+            }
+        }
+    }
+}
+
+void parse_openai_responses_payload(const JsonValue& body_json,
+                                    std::vector<ChatMessage>& messages_out,
+                                    JsonArray& tools_out) {
+    messages_out.clear();
+    tools_out = normalize_tools_array(body_json.at_or_null("tools"));
+
+    if (body_json.at_or_null("instructions").is_string()) {
+        std::string inst = body_json.at_or_null("instructions").as_string();
+        if (!inst.empty()) {
+            messages_out.push_back({"system", std::move(inst), "", {}});
+        }
+    }
+
+    const JsonValue& input_val = body_json.at_or_null("input");
+    if (input_val.is_string()) {
+        messages_out.push_back({"user", input_val.as_string(), "", {}});
+    } else if (input_val.is_array()) {
+        for (const auto& item : input_val.as_array()) {
+            if (item.is_string()) {
+                messages_out.push_back({"user", item.as_string(), "", {}});
+                continue;
+            }
+            if (!item.is_object()) continue;
+            std::string itype = item.at_or_null("type").as_string();
+
+            if (itype == "function_call") {
+                JsonObject fn;
+                fn["name"] = item.at_or_null("name").as_string();
+                const JsonValue& args = item.at_or_null("arguments");
+                fn["arguments"] = args.is_string() ? args.as_string() : (args.is_object() ? args.dump() : "{}");
+
+                JsonObject tc;
+                tc["id"] = item.at_or_null("call_id").as_string_or(item.at_or_null("id").as_string_or("call_0"));
+                tc["type"] = "function";
+                tc["function"] = std::move(fn);
+
+                ChatMessage cm;
+                cm.role = "assistant";
+                cm.tool_calls.emplace_back(std::move(tc));
+                messages_out.push_back(std::move(cm));
+            } else if (itype == "function_call_output") {
+                std::string call_id = item.at_or_null("call_id").as_string();
+                const JsonValue& out_v = item.at_or_null("output");
+                std::string out_txt = out_v.is_string() ? out_v.as_string() : out_v.dump();
+                messages_out.push_back({"tool", std::move(out_txt), std::move(call_id), {}});
+            } else if (itype == "message" || item.contains("role")) {
+                std::string role = item.at_or_null("role").as_string_or("user");
+                if (role == "developer") role = "system";
+                std::string txt = extract_message_text(item.at_or_null("content"));
+                messages_out.push_back({std::move(role), std::move(txt), "", {}});
+            } else if (itype == "input_text" || itype == "text") {
+                messages_out.push_back({"user", item.at_or_null("text").as_string(), "", {}});
+            }
+        }
+    } else if (body_json.at_or_null("messages").is_array()) {
+        for (const auto& item : body_json.at_or_null("messages").as_array()) {
+            if (!item.is_object()) continue;
+            std::string role = item.at_or_null("role").as_string_or("user");
+            if (role == "developer") role = "system";
+            messages_out.push_back({role, extract_message_text(item.at_or_null("content")), "", {}});
+        }
+    }
+
+    if (messages_out.empty()) {
+        throw std::runtime_error("Responses API request requires non-empty 'input' or 'instructions'");
+    }
+}
+
 size_t longest_suffix_prefix_len(std::string_view text, std::string_view target) {
+    if (target.size() <= 1 || text.empty()) return 0;
     size_t max_check = std::min(text.size(), target.size() - 1);
     for (size_t k = max_check; k > 0; --k) {
         if (text.compare(text.size() - k, k, target.substr(0, k)) == 0) {
@@ -338,16 +937,6 @@ size_t longest_suffix_prefix_len(std::string_view text, std::string_view target)
         }
     }
     return 0;
-}
-
-std::string trim_ws(std::string_view sv) {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' || sv.front() == '\r')) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' || sv.back() == '\r')) {
-        sv.remove_suffix(1);
-    }
-    return std::string(sv);
 }
 
 } // namespace
@@ -489,13 +1078,13 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
         bool stay_alive = keep_alive && !req_wants_close;
 
         if (req.method == "OPTIONS") {
-            std::string resp =
-                "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Connection: close\r\n\r\n";
-            write_all(out_fd, resp);
+            std::ostringstream oss;
+            oss << "HTTP/1.1 204 No Content\r\n"
+                << "Access-Control-Allow-Origin: *\r\n"
+                << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                << "Connection: close\r\n\r\n";
+            write_all(out_fd, oss.str());
             if (!stay_alive) break;
             continue;
         }
@@ -511,10 +1100,17 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 def_arch = def_info.meta.architecture;
             }
 
+            JsonArray apis;
+            apis.emplace_back("openai_chat_completions");
+            apis.emplace_back("openai_responses");
+            apis.emplace_back("anthropic_messages");
+            if (cfg_.ollama_compat) apis.emplace_back("ollama");
+
             JsonObject h;
             h["status"] = "ok";
             h["engine"] = "Phollama";
             h["backends"] = std::move(backends);
+            h["apis"] = std::move(apis);
             h["architecture"] = def_arch;
             h["model"] = def_id;
             h["default_mode"] = (cfg_.default_mode == InferenceMode::RecGen) ? "recgen" : "hiergen";
@@ -522,6 +1118,19 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             h["models_loaded"] = static_cast<int64_t>(registry_.loaded_count());
             h["pull_supported"] = has_pull_support();
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(h)), stay_alive);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (!check_api_key_authorized(req, cfg_)) {
+            if (req.path.rfind("/v1/messages", 0) == 0) {
+                send_anthropic_error(out_fd, 401, "Unauthorized",
+                                     "Invalid or missing API key", "authentication_error", stay_alive);
+            } else {
+                send_openai_error(out_fd, 401, "Unauthorized",
+                                  "Invalid or missing API key",
+                                  "authentication_error", "invalid_api_key", stay_alive);
+            }
             if (!stay_alive) break;
             continue;
         }
@@ -617,7 +1226,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                         return true;
                     }
                     last_reported = p.completed_bytes;
-                    if (p.status == "success") return true; // Emit final success with registered model ID below
+                    if (p.status == "success") return true;
                     JsonObject ev;
                     ev["status"] = p.status;
                     ev["digest"] = p.filename;
@@ -710,6 +1319,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             JsonArray caps;
             caps.emplace_back("completion");
             caps.emplace_back("tools");
+            caps.emplace_back("thinking");
 
             JsonObject root;
             root["model_info"] = std::move(info_obj);
@@ -757,6 +1367,973 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             continue;
         }
 
+        // =========================================================================
+        // Anthropic Messages Token Counting: POST /v1/messages/count_tokens
+        // =========================================================================
+        if (req.method == "POST" && req.path == "/v1/messages/count_tokens") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!body_json.is_object()) {
+                send_anthropic_error(out_fd, 400, "Bad Request", "Request body must be a JSON object",
+                                     "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            std::string req_model = body_json.at_or_null("model").as_string();
+            std::shared_ptr<InferenceEngine> engine;
+            try {
+                engine = acquire_engine_with_fallback(registry_, req_model, true, cfg_);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 404, "Not Found", e.what(), "not_found_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            std::vector<ChatMessage> messages;
+            JsonArray tools;
+            try {
+                parse_anthropic_request_payload(body_json, messages, tools);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            std::string prompt_str = engine->format_chat(messages, tools, true);
+            auto prompt_ids = engine->tokenize(prompt_str, true);
+
+            JsonObject root;
+            root["input_tokens"] = static_cast<int64_t>(prompt_ids.size());
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // =========================================================================
+        // Anthropic Messages API: POST /v1/messages (Claude Code & Anthropic SDKs)
+        // =========================================================================
+        if (req.method == "POST" && req.path == "/v1/messages") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!body_json.is_object()) {
+                send_anthropic_error(out_fd, 400, "Bad Request", "Request body must be a JSON object",
+                                     "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            std::string req_model = body_json.at_or_null("model").as_string();
+            std::shared_ptr<InferenceEngine> engine;
+            try {
+                engine = acquire_engine_with_fallback(registry_, req_model, true, cfg_);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 404, "Not Found", e.what(), "not_found_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+            const ModelMetadata& mmeta = engine->metadata();
+            std::string echoed_model = req_model.empty() ? mmeta.model_name : req_model;
+
+            std::vector<ChatMessage> messages;
+            JsonArray tools;
+            try {
+                parse_anthropic_request_payload(body_json, messages, tools);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/1024);
+            try {
+                apply_response_format_and_tools_grammar(body_json, tools, sp);
+            } catch (const std::exception& e) {
+                send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            bool stream = body_json.at_or_null("stream").as_bool(false);
+            std::string prompt_str = engine->format_chat(messages, tools, true);
+            prepare_prompt_for_thinking(prompt_str, sp);
+            std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
+
+            if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                send_anthropic_error(out_fd, 400, "Bad Request",
+                                     "Prompt length (" + std::to_string(prompt_ids.size()) +
+                                         ") exceeds context window (" +
+                                         std::to_string(mmeta.max_context_tokens) + ").",
+                                     "invalid_request_error", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+            std::string msg_id = "msg_phollama_" + std::to_string(now_ms);
+
+            if (!stream) {
+                GenerationResult gen;
+                try {
+                    gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                } catch (const std::exception& e) {
+                    send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+
+                std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
+                ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
+
+                JsonArray content_blocks;
+                if (!parsed.reasoning_content.empty()) {
+                    JsonObject tb;
+                    tb["type"] = "thinking";
+                    tb["thinking"] = parsed.reasoning_content;
+                    tb["signature"] = "phollama-thinking-v1";
+                    content_blocks.emplace_back(std::move(tb));
+                }
+                if (!parsed.content.empty() || (parsed.tool_calls.empty() && content_blocks.empty())) {
+                    JsonObject txtb;
+                    txtb["type"] = "text";
+                    txtb["text"] = parsed.content;
+                    content_blocks.emplace_back(std::move(txtb));
+                }
+                for (size_t ti = 0; ti < parsed.tool_calls.size(); ++ti) {
+                    const JsonValue& tc = parsed.tool_calls[ti];
+                    const JsonValue& fn = tc.at_or_null("function");
+                    std::string args_str = fn.at_or_null("arguments").as_string();
+                    JsonValue input_json;
+                    try {
+                        input_json = JsonValue::parse(args_str);
+                    } catch (...) {
+                        input_json = JsonObject{};
+                    }
+                    if (!input_json.is_object()) {
+                        JsonObject wrap;
+                        wrap["value"] = std::move(input_json);
+                        input_json = std::move(wrap);
+                    }
+
+                    JsonObject tub;
+                    tub["type"] = "tool_use";
+                    tub["id"] = "toolu_phollama_" + std::to_string(ti);
+                    tub["name"] = fn.at_or_null("name").as_string();
+                    tub["input"] = std::move(input_json);
+                    content_blocks.emplace_back(std::move(tub));
+                }
+
+                std::string stop_reason = "end_turn";
+                if (!parsed.tool_calls.empty()) {
+                    stop_reason = "tool_use";
+                } else if (gen.finish_reason == "length") {
+                    stop_reason = "max_tokens";
+                }
+
+                JsonObject usage;
+                usage["input_tokens"] = static_cast<int64_t>(gen.stats.prompt_tokens);
+                usage["cache_creation_input_tokens"] = static_cast<int64_t>(0);
+                usage["cache_read_input_tokens"] = static_cast<int64_t>(gen.stats.cached_prompt_tokens);
+                usage["output_tokens"] = static_cast<int64_t>(gen.stats.completion_tokens);
+
+                JsonObject metrics = make_phollama_metrics_json(gen.stats);
+                metrics["resolved_model"] = mmeta.model_name;
+
+                JsonObject root;
+                root["id"] = msg_id;
+                root["type"] = "message";
+                root["role"] = "assistant";
+                root["model"] = echoed_model;
+                root["content"] = std::move(content_blocks);
+                root["stop_reason"] = stop_reason;
+                root["stop_sequence"] = nullptr;
+                root["usage"] = std::move(usage);
+                root["x_phollama_metrics"] = std::move(metrics);
+
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            // Anthropic Messages SSE stream
+            std::ostringstream hdr_oss;
+            hdr_oss << "HTTP/1.1 200 OK\r\n"
+                    << "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    << "Cache-Control: no-cache\r\n"
+                    << "Access-Control-Allow-Origin: *\r\n"
+                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                    << "Connection: close\r\n\r\n";
+            if (!write_all(out_fd, hdr_oss.str())) break;
+
+            auto send_anth_sse = [&](std::string_view ev_name, JsonObject data_obj) -> bool {
+                std::string wire = "event: " + std::string(ev_name) + "\ndata: " +
+                                   JsonValue(std::move(data_obj)).dump() + "\n\n";
+                return write_all(out_fd, wire);
+            };
+
+            {
+                JsonObject init_usage;
+                init_usage["input_tokens"] = static_cast<int64_t>(prompt_ids.size());
+                init_usage["cache_creation_input_tokens"] = static_cast<int64_t>(0);
+                init_usage["cache_read_input_tokens"] = static_cast<int64_t>(0);
+                init_usage["output_tokens"] = static_cast<int64_t>(0);
+
+                JsonObject init_msg;
+                init_msg["id"] = msg_id;
+                init_msg["type"] = "message";
+                init_msg["role"] = "assistant";
+                init_msg["model"] = echoed_model;
+                init_msg["content"] = JsonArray{};
+                init_msg["stop_reason"] = nullptr;
+                init_msg["stop_sequence"] = nullptr;
+                init_msg["usage"] = std::move(init_usage);
+
+                JsonObject ev;
+                ev["type"] = "message_start";
+                ev["message"] = std::move(init_msg);
+                if (!send_anth_sse("message_start", std::move(ev))) break;
+            }
+
+            enum class AnthBlockKind { None, Thinking, Text };
+            AnthBlockKind open_block = AnthBlockKind::None;
+            int next_block_idx = 0;
+            int current_block_idx = -1;
+            int emitted_blocks_total = 0;
+            int tool_idx = 0;
+            bool emitted_tool_use = false;
+
+            auto close_open_block = [&]() -> bool {
+                if (open_block == AnthBlockKind::None) return true;
+                if (open_block == AnthBlockKind::Thinking) {
+                    JsonObject sig_delta;
+                    sig_delta["type"] = "signature_delta";
+                    sig_delta["signature"] = "phollama-thinking-v1";
+                    JsonObject sig_ev;
+                    sig_ev["type"] = "content_block_delta";
+                    sig_ev["index"] = current_block_idx;
+                    sig_ev["delta"] = std::move(sig_delta);
+                    if (!send_anth_sse("content_block_delta", std::move(sig_ev))) return false;
+                }
+                JsonObject stop_ev;
+                stop_ev["type"] = "content_block_stop";
+                stop_ev["index"] = current_block_idx;
+                open_block = AnthBlockKind::None;
+                current_block_idx = -1;
+                return send_anth_sse("content_block_stop", std::move(stop_ev));
+            };
+
+            auto ensure_open_block = [&](AnthBlockKind kind) -> bool {
+                if (open_block == kind) return true;
+                if (!close_open_block()) return false;
+                current_block_idx = next_block_idx++;
+                ++emitted_blocks_total;
+                open_block = kind;
+
+                JsonObject cb;
+                if (kind == AnthBlockKind::Thinking) {
+                    cb["type"] = "thinking";
+                    cb["thinking"] = "";
+                } else {
+                    cb["type"] = "text";
+                    cb["text"] = "";
+                }
+                JsonObject start_ev;
+                start_ev["type"] = "content_block_start";
+                start_ev["index"] = current_block_idx;
+                start_ev["content_block"] = std::move(cb);
+                return send_anth_sse("content_block_start", std::move(start_ev));
+            };
+
+            enum class StreamSection { Normal, InThink, InToolCall };
+            StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+            bool has_tools = !tools.empty();
+            bool just_exited_think = false;
+            std::string stream_buf;
+
+            auto emit_anth_text = [&](std::string txt) -> bool {
+                if (just_exited_think) {
+                    size_t i = 0;
+                    while (i < txt.size() && (txt[i] == '\n' || txt[i] == '\r')) ++i;
+                    if (i > 0) txt.erase(0, i);
+                    if (!txt.empty()) just_exited_think = false;
+                }
+                if (txt.empty()) return true;
+                if (!ensure_open_block(AnthBlockKind::Text)) return false;
+                JsonObject delta;
+                delta["type"] = "text_delta";
+                delta["text"] = std::move(txt);
+                JsonObject ev;
+                ev["type"] = "content_block_delta";
+                ev["index"] = current_block_idx;
+                ev["delta"] = std::move(delta);
+                return send_anth_sse("content_block_delta", std::move(ev));
+            };
+
+            auto emit_anth_thinking = [&](std::string txt) -> bool {
+                if (txt.empty()) return true;
+                if (!ensure_open_block(AnthBlockKind::Thinking)) return false;
+                JsonObject delta;
+                delta["type"] = "thinking_delta";
+                delta["thinking"] = std::move(txt);
+                JsonObject ev;
+                ev["type"] = "content_block_delta";
+                ev["index"] = current_block_idx;
+                ev["delta"] = std::move(delta);
+                return send_anth_sse("content_block_delta", std::move(ev));
+            };
+
+            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+                if (piece.empty()) return true;
+                stream_buf += piece;
+
+                while (!stream_buf.empty()) {
+                    if (state == StreamSection::Normal) {
+                        size_t t_pos = stream_buf.find("<think>");
+                        size_t tc_pos = has_tools ? stream_buf.find("<tool_call>") : std::string::npos;
+
+                        if (t_pos != std::string::npos && (tc_pos == std::string::npos || t_pos < tc_pos)) {
+                            if (!emit_anth_text(stream_buf.substr(0, t_pos))) return false;
+                            stream_buf.erase(0, t_pos + 7);
+                            state = StreamSection::InThink;
+                        } else if (tc_pos != std::string::npos) {
+                            if (!emit_anth_text(stream_buf.substr(0, tc_pos))) return false;
+                            stream_buf.erase(0, tc_pos + 11);
+                            state = StreamSection::InToolCall;
+                        } else {
+                            size_t hold = longest_suffix_prefix_len(stream_buf, "<think>");
+                            if (has_tools) {
+                                hold = std::max(hold, longest_suffix_prefix_len(stream_buf, "<tool_call>"));
+                            }
+                            size_t emit_len = stream_buf.size() - hold;
+                            if (emit_len > 0) {
+                                std::string safe = stream_buf.substr(0, emit_len);
+                                stream_buf.erase(0, emit_len);
+                                if (!emit_anth_text(std::move(safe))) return false;
+                            }
+                            break;
+                        }
+                    } else if (state == StreamSection::InThink) {
+                        size_t end_pos = stream_buf.find("</think>");
+                        if (end_pos != std::string::npos) {
+                            if (!emit_anth_thinking(stream_buf.substr(0, end_pos))) return false;
+                            if (!close_open_block()) return false;
+                            stream_buf.erase(0, end_pos + 8);
+                            just_exited_think = true;
+                            state = StreamSection::Normal;
+                        } else {
+                            size_t hold = longest_suffix_prefix_len(stream_buf, "</think>");
+                            size_t emit_len = stream_buf.size() - hold;
+                            if (emit_len > 0) {
+                                std::string safe = stream_buf.substr(0, emit_len);
+                                stream_buf.erase(0, emit_len);
+                                if (!emit_anth_thinking(std::move(safe))) return false;
+                            }
+                            break;
+                        }
+                    } else {
+                        size_t end_pos = stream_buf.find("</tool_call>");
+                        if (end_pos == std::string::npos) break;
+
+                        std::string payload = trim_ws(std::string_view(stream_buf).substr(0, end_pos));
+                        bool parsed_ok = false;
+                        try {
+                            JsonValue parsed = JsonValue::parse(payload);
+                            if (parsed.is_object() && parsed.contains("name")) {
+                                if (!close_open_block()) return false;
+                                int bidx = next_block_idx++;
+                                ++emitted_blocks_total;
+                                std::string tname = parsed.at_or_null("name").as_string();
+                                const JsonValue& args = parsed.at_or_null("arguments");
+                                std::string args_json = args.is_string() ? args.as_string()
+                                                                         : (args.is_object() ? args.dump() : "{}");
+
+                                JsonObject cb;
+                                cb["type"] = "tool_use";
+                                cb["id"] = "toolu_phollama_" + std::to_string(tool_idx++);
+                                cb["name"] = tname;
+                                cb["input"] = JsonObject{};
+
+                                JsonObject start_ev;
+                                start_ev["type"] = "content_block_start";
+                                start_ev["index"] = bidx;
+                                start_ev["content_block"] = std::move(cb);
+                                if (!send_anth_sse("content_block_start", std::move(start_ev))) return false;
+
+                                JsonObject delta;
+                                delta["type"] = "input_json_delta";
+                                delta["partial_json"] = std::move(args_json);
+                                JsonObject delta_ev;
+                                delta_ev["type"] = "content_block_delta";
+                                delta_ev["index"] = bidx;
+                                delta_ev["delta"] = std::move(delta);
+                                if (!send_anth_sse("content_block_delta", std::move(delta_ev))) return false;
+
+                                JsonObject stop_ev;
+                                stop_ev["type"] = "content_block_stop";
+                                stop_ev["index"] = bidx;
+                                if (!send_anth_sse("content_block_stop", std::move(stop_ev))) return false;
+
+                                emitted_tool_use = true;
+                                parsed_ok = true;
+                            }
+                        } catch (...) {
+                        }
+                        if (!parsed_ok) {
+                            if (!emit_anth_text("<tool_call>" + stream_buf.substr(0, end_pos) + "</tool_call>")) {
+                                return false;
+                            }
+                        }
+                        stream_buf.erase(0, end_pos + 12);
+                        state = StreamSection::Normal;
+                    }
+                }
+                return true;
+            });
+
+            if (!stream_buf.empty()) {
+                if (state == StreamSection::InThink) {
+                    emit_anth_thinking(std::move(stream_buf));
+                } else if (state == StreamSection::InToolCall) {
+                    emit_anth_text("<tool_call>" + stream_buf);
+                } else {
+                    emit_anth_text(std::move(stream_buf));
+                }
+                stream_buf.clear();
+            }
+
+            if (emitted_blocks_total == 0) {
+                ensure_open_block(AnthBlockKind::Text);
+            }
+            close_open_block();
+
+            std::string stop_reason = "end_turn";
+            if (emitted_tool_use) stop_reason = "tool_use";
+            else if (gen.finish_reason == "length") stop_reason = "max_tokens";
+
+            {
+                JsonObject mdelta;
+                mdelta["stop_reason"] = stop_reason;
+                mdelta["stop_sequence"] = nullptr;
+
+                JsonObject udelta;
+                udelta["output_tokens"] = static_cast<int64_t>(gen.stats.completion_tokens);
+                udelta["cache_read_input_tokens"] = static_cast<int64_t>(gen.stats.cached_prompt_tokens);
+
+                JsonObject ev;
+                ev["type"] = "message_delta";
+                ev["delta"] = std::move(mdelta);
+                ev["usage"] = std::move(udelta);
+                send_anth_sse("message_delta", std::move(ev));
+            }
+            {
+                JsonObject ev;
+                ev["type"] = "message_stop";
+                send_anth_sse("message_stop", std::move(ev));
+            }
+            break;
+        }
+
+        // =========================================================================
+        // OpenAI Responses API: POST /v1/responses (Codex CLI & OpenAI Responses SDK)
+        // =========================================================================
+        if (req.method == "POST" && req.path == "/v1/responses") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!body_json.is_object()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Request body must be a JSON object",
+                                  "invalid_request_error", "invalid_request", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            std::string req_model = body_json.at_or_null("model").as_string();
+            std::shared_ptr<InferenceEngine> engine;
+            try {
+                engine = registry_.acquire(req_model);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 404, "Not Found", e.what(),
+                                  "invalid_request_error", "model_not_found", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+            const ModelMetadata& mmeta = engine->metadata();
+
+            std::vector<ChatMessage> messages;
+            JsonArray tools;
+            try {
+                parse_openai_responses_payload(body_json, messages, tools);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_input", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/512);
+            try {
+                apply_response_format_and_tools_grammar(body_json, tools, sp);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_schema_or_tools", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            bool stream = body_json.at_or_null("stream").as_bool(false);
+            std::string prompt_str = engine->format_chat(messages, tools, true);
+            prepare_prompt_for_thinking(prompt_str, sp);
+            std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
+
+            if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                send_openai_error(out_fd, 400, "Bad Request",
+                                  "Prompt length (" + std::to_string(prompt_ids.size()) +
+                                      ") exceeds context window (" +
+                                      std::to_string(mmeta.max_context_tokens) + ").",
+                                  "invalid_request_error", "context_length_exceeded", stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+            auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+            std::string resp_id = "resp_phollama_" + std::to_string(now_ms);
+            std::string msg_item_id = "msg_phollama_" + std::to_string(now_ms);
+            std::string rs_item_id = "rs_phollama_" + std::to_string(now_ms);
+
+            auto build_responses_usage = [](const GenerationStats& st) {
+                JsonObject in_det;
+                in_det["cached_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
+                JsonObject out_det;
+                out_det["reasoning_tokens"] = static_cast<int64_t>(st.thinking_tokens);
+
+                JsonObject u;
+                u["input_tokens"] = static_cast<int64_t>(st.prompt_tokens);
+                u["input_tokens_details"] = std::move(in_det);
+                u["output_tokens"] = static_cast<int64_t>(st.completion_tokens);
+                u["output_tokens_details"] = std::move(out_det);
+                u["total_tokens"] = static_cast<int64_t>(st.prompt_tokens + st.completion_tokens);
+                return u;
+            };
+
+            auto build_response_object = [&](const GenerationResult& gen,
+                                             const ParsedAssistantReply& parsed,
+                                             std::string_view status_str) {
+                JsonArray output_arr;
+                if (!parsed.reasoning_content.empty()) {
+                    JsonObject sum_part;
+                    sum_part["type"] = "summary_text";
+                    sum_part["text"] = parsed.reasoning_content;
+                    JsonArray sum_arr;
+                    sum_arr.emplace_back(std::move(sum_part));
+
+                    JsonObject rs_item;
+                    rs_item["id"] = rs_item_id;
+                    rs_item["type"] = "reasoning";
+                    rs_item["summary"] = std::move(sum_arr);
+                    output_arr.emplace_back(std::move(rs_item));
+                }
+
+                if (!parsed.content.empty() || parsed.tool_calls.empty()) {
+                    JsonObject out_txt;
+                    out_txt["type"] = "output_text";
+                    out_txt["text"] = parsed.content;
+                    out_txt["annotations"] = JsonArray{};
+                    JsonArray content_arr;
+                    content_arr.emplace_back(std::move(out_txt));
+
+                    JsonObject msg_item;
+                    msg_item["id"] = msg_item_id;
+                    msg_item["type"] = "message";
+                    msg_item["status"] = "completed";
+                    msg_item["role"] = "assistant";
+                    msg_item["content"] = std::move(content_arr);
+                    output_arr.emplace_back(std::move(msg_item));
+                }
+
+                for (size_t ti = 0; ti < parsed.tool_calls.size(); ++ti) {
+                    const JsonValue& tc = parsed.tool_calls[ti];
+                    const JsonValue& fn = tc.at_or_null("function");
+                    JsonObject fc_item;
+                    fc_item["id"] = "fc_phollama_" + std::to_string(ti);
+                    fc_item["type"] = "function_call";
+                    fc_item["status"] = "completed";
+                    fc_item["call_id"] = "call_phollama_" + std::to_string(ti);
+                    fc_item["name"] = fn.at_or_null("name").as_string();
+                    fc_item["arguments"] = fn.at_or_null("arguments").as_string();
+                    output_arr.emplace_back(std::move(fc_item));
+                }
+
+                JsonObject root;
+                root["id"] = resp_id;
+                root["object"] = "response";
+                root["created_at"] = created_ts;
+                root["status"] = std::string(status_str);
+                root["model"] = mmeta.model_name;
+                root["output"] = std::move(output_arr);
+                root["output_text"] = parsed.content;
+                root["usage"] = build_responses_usage(gen.stats);
+                root["x_phollama_metrics"] = make_phollama_metrics_json(gen.stats);
+                return root;
+            };
+
+            if (!stream) {
+                GenerationResult gen;
+                try {
+                    gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                } catch (const std::exception& e) {
+                    send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                      "invalid_request_error", "generation_failed", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+
+                std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
+                ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
+                JsonObject root = build_response_object(gen, parsed, "completed");
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            // OpenAI Responses SSE streaming
+            std::ostringstream hdr_oss;
+            hdr_oss << "HTTP/1.1 200 OK\r\n"
+                    << "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    << "Cache-Control: no-cache\r\n"
+                    << "Access-Control-Allow-Origin: *\r\n"
+                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                    << "Connection: close\r\n\r\n";
+            if (!write_all(out_fd, hdr_oss.str())) break;
+
+            int seq_num = 0;
+            auto send_resp_sse = [&](std::string_view ev_type, JsonObject payload) -> bool {
+                payload["type"] = std::string(ev_type);
+                payload["sequence_number"] = seq_num++;
+                std::string wire = "event: " + std::string(ev_type) + "\ndata: " +
+                                   JsonValue(std::move(payload)).dump() + "\n\n";
+                return write_all(out_fd, wire);
+            };
+
+            {
+                JsonObject init_resp;
+                init_resp["id"] = resp_id;
+                init_resp["object"] = "response";
+                init_resp["created_at"] = created_ts;
+                init_resp["status"] = "in_progress";
+                init_resp["model"] = mmeta.model_name;
+                init_resp["output"] = JsonArray{};
+
+                JsonObject ev1;
+                ev1["response"] = init_resp;
+                if (!send_resp_sse("response.created", std::move(ev1))) break;
+
+                JsonObject ev2;
+                ev2["response"] = std::move(init_resp);
+                if (!send_resp_sse("response.in_progress", std::move(ev2))) break;
+            }
+
+            enum class StreamSection { Normal, InThink, InToolCall };
+            StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+            bool has_tools = !tools.empty();
+            bool just_exited_think = false;
+            std::string stream_buf;
+
+            int next_out_idx = 0;
+            int rs_out_idx = -1;
+            int msg_out_idx = -1;
+            int fc_count = 0;
+            std::string full_reasoning;
+            std::string full_text;
+
+            auto ensure_reasoning_item = [&]() -> bool {
+                if (rs_out_idx >= 0) return true;
+                rs_out_idx = next_out_idx++;
+                JsonObject item;
+                item["id"] = rs_item_id;
+                item["type"] = "reasoning";
+                item["summary"] = JsonArray{};
+                JsonObject ev;
+                ev["output_index"] = rs_out_idx;
+                ev["item"] = std::move(item);
+                return send_resp_sse("response.output_item.added", std::move(ev));
+            };
+
+            auto ensure_message_item = [&]() -> bool {
+                if (msg_out_idx >= 0) return true;
+                msg_out_idx = next_out_idx++;
+                JsonObject item;
+                item["id"] = msg_item_id;
+                item["type"] = "message";
+                item["status"] = "in_progress";
+                item["role"] = "assistant";
+                item["content"] = JsonArray{};
+                JsonObject ev;
+                ev["output_index"] = msg_out_idx;
+                ev["item"] = std::move(item);
+                if (!send_resp_sse("response.output_item.added", std::move(ev))) return false;
+
+                JsonObject part;
+                part["type"] = "output_text";
+                part["text"] = "";
+                part["annotations"] = JsonArray{};
+                JsonObject pev;
+                pev["item_id"] = msg_item_id;
+                pev["output_index"] = msg_out_idx;
+                pev["content_index"] = 0;
+                pev["part"] = std::move(part);
+                return send_resp_sse("response.content_part.added", std::move(pev));
+            };
+
+            auto emit_resp_text = [&](std::string txt) -> bool {
+                if (just_exited_think) {
+                    size_t i = 0;
+                    while (i < txt.size() && (txt[i] == '\n' || txt[i] == '\r')) ++i;
+                    if (i > 0) txt.erase(0, i);
+                    if (!txt.empty()) just_exited_think = false;
+                }
+                if (txt.empty()) return true;
+                if (!ensure_message_item()) return false;
+                full_text += txt;
+                JsonObject ev;
+                ev["item_id"] = msg_item_id;
+                ev["output_index"] = msg_out_idx;
+                ev["content_index"] = 0;
+                ev["delta"] = std::move(txt);
+                return send_resp_sse("response.output_text.delta", std::move(ev));
+            };
+
+            auto emit_resp_reasoning = [&](std::string txt) -> bool {
+                if (txt.empty()) return true;
+                if (!ensure_reasoning_item()) return false;
+                full_reasoning += txt;
+                JsonObject ev;
+                ev["item_id"] = rs_item_id;
+                ev["output_index"] = rs_out_idx;
+                ev["summary_index"] = 0;
+                ev["delta"] = std::move(txt);
+                return send_resp_sse("response.reasoning_summary_text.delta", std::move(ev));
+            };
+
+            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+                if (piece.empty()) return true;
+                stream_buf += piece;
+
+                while (!stream_buf.empty()) {
+                    if (state == StreamSection::Normal) {
+                        size_t t_pos = stream_buf.find("<think>");
+                        size_t tc_pos = has_tools ? stream_buf.find("<tool_call>") : std::string::npos;
+
+                        if (t_pos != std::string::npos && (tc_pos == std::string::npos || t_pos < tc_pos)) {
+                            if (!emit_resp_text(stream_buf.substr(0, t_pos))) return false;
+                            stream_buf.erase(0, t_pos + 7);
+                            state = StreamSection::InThink;
+                        } else if (tc_pos != std::string::npos) {
+                            if (!emit_resp_text(stream_buf.substr(0, tc_pos))) return false;
+                            stream_buf.erase(0, tc_pos + 11);
+                            state = StreamSection::InToolCall;
+                        } else {
+                            size_t hold = longest_suffix_prefix_len(stream_buf, "<think>");
+                            if (has_tools) {
+                                hold = std::max(hold, longest_suffix_prefix_len(stream_buf, "<tool_call>"));
+                            }
+                            size_t emit_len = stream_buf.size() - hold;
+                            if (emit_len > 0) {
+                                std::string safe = stream_buf.substr(0, emit_len);
+                                stream_buf.erase(0, emit_len);
+                                if (!emit_resp_text(std::move(safe))) return false;
+                            }
+                            break;
+                        }
+                    } else if (state == StreamSection::InThink) {
+                        size_t end_pos = stream_buf.find("</think>");
+                        if (end_pos != std::string::npos) {
+                            if (!emit_resp_reasoning(stream_buf.substr(0, end_pos))) return false;
+                            stream_buf.erase(0, end_pos + 8);
+                            just_exited_think = true;
+                            state = StreamSection::Normal;
+                        } else {
+                            size_t hold = longest_suffix_prefix_len(stream_buf, "</think>");
+                            size_t emit_len = stream_buf.size() - hold;
+                            if (emit_len > 0) {
+                                std::string safe = stream_buf.substr(0, emit_len);
+                                stream_buf.erase(0, emit_len);
+                                if (!emit_resp_reasoning(std::move(safe))) return false;
+                            }
+                            break;
+                        }
+                    } else {
+                        size_t end_pos = stream_buf.find("</tool_call>");
+                        if (end_pos == std::string::npos) break;
+
+                        std::string payload = trim_ws(std::string_view(stream_buf).substr(0, end_pos));
+                        bool parsed_ok = false;
+                        try {
+                            JsonValue parsed = JsonValue::parse(payload);
+                            if (parsed.is_object() && parsed.contains("name")) {
+                                int fc_idx = next_out_idx++;
+                                std::string fc_id = "fc_phollama_" + std::to_string(fc_count);
+                                std::string call_id = "call_phollama_" + std::to_string(fc_count);
+                                ++fc_count;
+                                std::string fn_name = parsed.at_or_null("name").as_string();
+                                const JsonValue& args = parsed.at_or_null("arguments");
+                                std::string args_str = args.is_string() ? args.as_string()
+                                                                        : (args.is_object() ? args.dump() : "{}");
+
+                                JsonObject added_item;
+                                added_item["id"] = fc_id;
+                                added_item["type"] = "function_call";
+                                added_item["status"] = "in_progress";
+                                added_item["call_id"] = call_id;
+                                added_item["name"] = fn_name;
+                                added_item["arguments"] = "";
+
+                                JsonObject aev;
+                                aev["output_index"] = fc_idx;
+                                aev["item"] = std::move(added_item);
+                                if (!send_resp_sse("response.output_item.added", std::move(aev))) return false;
+
+                                JsonObject dev;
+                                dev["item_id"] = fc_id;
+                                dev["output_index"] = fc_idx;
+                                dev["delta"] = args_str;
+                                if (!send_resp_sse("response.function_call_arguments.delta", std::move(dev))) return false;
+
+                                JsonObject done_arg_ev;
+                                done_arg_ev["item_id"] = fc_id;
+                                done_arg_ev["output_index"] = fc_idx;
+                                done_arg_ev["arguments"] = args_str;
+                                if (!send_resp_sse("response.function_call_arguments.done", std::move(done_arg_ev))) return false;
+
+                                JsonObject done_item;
+                                done_item["id"] = fc_id;
+                                done_item["type"] = "function_call";
+                                done_item["status"] = "completed";
+                                done_item["call_id"] = call_id;
+                                done_item["name"] = fn_name;
+                                done_item["arguments"] = args_str;
+
+                                JsonObject diev;
+                                diev["output_index"] = fc_idx;
+                                diev["item"] = std::move(done_item);
+                                if (!send_resp_sse("response.output_item.done", std::move(diev))) return false;
+
+                                parsed_ok = true;
+                            }
+                        } catch (...) {
+                        }
+                        if (!parsed_ok) {
+                            if (!emit_resp_text("<tool_call>" + stream_buf.substr(0, end_pos) + "</tool_call>")) {
+                                return false;
+                            }
+                        }
+                        stream_buf.erase(0, end_pos + 12);
+                        state = StreamSection::Normal;
+                    }
+                }
+                return true;
+            });
+
+            if (!stream_buf.empty()) {
+                if (state == StreamSection::InThink) {
+                    emit_resp_reasoning(std::move(stream_buf));
+                } else if (state == StreamSection::InToolCall) {
+                    emit_resp_text("<tool_call>" + stream_buf);
+                } else {
+                    emit_resp_text(std::move(stream_buf));
+                }
+                stream_buf.clear();
+            }
+
+            if (rs_out_idx >= 0) {
+                JsonObject rdone;
+                rdone["item_id"] = rs_item_id;
+                rdone["output_index"] = rs_out_idx;
+                rdone["summary_index"] = 0;
+                rdone["text"] = full_reasoning;
+                send_resp_sse("response.reasoning_summary_text.done", std::move(rdone));
+
+                JsonObject sum_part;
+                sum_part["type"] = "summary_text";
+                sum_part["text"] = full_reasoning;
+                JsonArray sum_arr;
+                sum_arr.emplace_back(std::move(sum_part));
+                JsonObject rs_item;
+                rs_item["id"] = rs_item_id;
+                rs_item["type"] = "reasoning";
+                rs_item["summary"] = std::move(sum_arr);
+                JsonObject idone;
+                idone["output_index"] = rs_out_idx;
+                idone["item"] = std::move(rs_item);
+                send_resp_sse("response.output_item.done", std::move(idone));
+            }
+
+            if (msg_out_idx >= 0) {
+                JsonObject tdone;
+                tdone["item_id"] = msg_item_id;
+                tdone["output_index"] = msg_out_idx;
+                tdone["content_index"] = 0;
+                tdone["text"] = full_text;
+                send_resp_sse("response.output_text.done", std::move(tdone));
+
+                JsonObject out_txt;
+                out_txt["type"] = "output_text";
+                out_txt["text"] = full_text;
+                out_txt["annotations"] = JsonArray{};
+
+                JsonObject pdone;
+                pdone["item_id"] = msg_item_id;
+                pdone["output_index"] = msg_out_idx;
+                pdone["content_index"] = 0;
+                pdone["part"] = out_txt;
+                send_resp_sse("response.content_part.done", std::move(pdone));
+
+                JsonArray content_arr;
+                content_arr.emplace_back(std::move(out_txt));
+                JsonObject msg_item;
+                msg_item["id"] = msg_item_id;
+                msg_item["type"] = "message";
+                msg_item["status"] = "completed";
+                msg_item["role"] = "assistant";
+                msg_item["content"] = std::move(content_arr);
+
+                JsonObject idone;
+                idone["output_index"] = msg_out_idx;
+                idone["item"] = std::move(msg_item);
+                send_resp_sse("response.output_item.done", std::move(idone));
+            }
+
+            std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
+            ParsedAssistantReply final_parsed = engine->parse_assistant_output(parse_input);
+            JsonObject final_resp = build_response_object(gen, final_parsed, "completed");
+            JsonObject comp_ev;
+            comp_ev["response"] = std::move(final_resp);
+            send_resp_sse("response.completed", std::move(comp_ev));
+            break;
+        }
+
         if (req.method == "POST" &&
             (req.path == "/v1/completions" || (cfg_.ollama_compat && req.path == "/api/generate"))) {
             bool is_ollama_gen = (req.path == "/api/generate");
@@ -791,6 +2368,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             std::string prompt = body_json.at_or_null("prompt").as_string();
             const JsonValue& opts = is_ollama_gen ? body_json.at_or_null("options") : body_json;
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
+            prepare_prompt_for_thinking(prompt, sp);
             bool stream = body_json.at_or_null("stream").as_bool(is_ollama_gen);
 
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt, true);
@@ -809,7 +2387,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (is_ollama_gen) {
                 if (!stream) {
-                    GenerationResult gen = engine->generate(prompt_ids, sp);
+                    GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
                     JsonObject resp;
                     resp["model"] = mmeta.model_name;
                     resp["response"] = gen.text;
@@ -826,7 +2404,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     "Content-Type: application/x-ndjson\r\n"
                     "Connection: close\r\n\r\n";
                 if (!write_all(out_fd, hdr)) break;
-                GenerationResult gen = engine->generate(prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+                GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
                     JsonObject chunk;
                     chunk["model"] = mmeta.model_name;
                     chunk["response"] = std::string(piece);
@@ -844,7 +2422,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             }
 
             if (!stream) {
-                GenerationResult gen = engine->generate(prompt_ids, sp);
+                GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
                 JsonObject choice;
                 choice["index"] = 0;
                 choice["text"] = gen.text;
@@ -868,13 +2446,14 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 continue;
             }
 
-            std::string sse_hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream; charset=utf-8\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Connection: close\r\n\r\n";
-            if (!write_all(out_fd, sse_hdr)) break;
+            std::ostringstream sse_hdr;
+            sse_hdr << "HTTP/1.1 200 OK\r\n"
+                    << "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    << "Cache-Control: no-cache\r\n"
+                    << "Access-Control-Allow-Origin: *\r\n"
+                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                    << "Connection: close\r\n\r\n";
+            if (!write_all(out_fd, sse_hdr.str())) break;
 
             auto send_cmpl_chunk = [&](const std::string& text, const JsonValue& finish_reason,
                                        const JsonValue& usage_val = JsonValue(nullptr)) -> bool {
@@ -896,7 +2475,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 return write_all(out_fd, "data: " + JsonValue(std::move(ev)).dump() + "\n\n");
             };
 
-            GenerationResult gen = engine->generate(prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
                 return send_cmpl_chunk(std::string(piece), JsonValue(nullptr));
             });
@@ -948,7 +2527,14 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 if (!item.is_object()) continue;
                 ChatMessage cm;
                 cm.role = item.at_or_null("role").as_string_or("user");
+                if (cm.role == "developer") cm.role = "system";
                 cm.content = extract_message_text(item.at_or_null("content"));
+                if (cm.role == "assistant" && item.at_or_null("reasoning_content").is_string()) {
+                    std::string rc = item.at_or_null("reasoning_content").as_string();
+                    if (!rc.empty()) {
+                        cm.content = "<think>" + rc + "</think>\n" + cm.content;
+                    }
+                }
                 cm.tool_call_id = item.at_or_null("tool_call_id").as_string();
                 if (item.at_or_null("tool_calls").is_array()) {
                     cm.tool_calls = item.at_or_null("tool_calls").as_array();
@@ -956,10 +2542,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 messages.push_back(std::move(cm));
             }
 
-            JsonArray tools;
-            if (body_json.at_or_null("tools").is_array()) {
-                tools = body_json.at_or_null("tools").as_array();
-            }
+            JsonArray tools = normalize_tools_array(body_json.at_or_null("tools"));
 
             const JsonValue& opts = is_ollama_chat ? body_json.at_or_null("options") : body_json;
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
@@ -979,6 +2562,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                                            .as_bool(true);
 
             std::string prompt_str = engine->format_chat(messages, tools, true);
+            prepare_prompt_for_thinking(prompt_str, sp);
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
 
             if (prompt_ids.size() >= mmeta.max_context_tokens) {
@@ -996,7 +2580,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (is_ollama_chat) {
                 if (!stream) {
-                    GenerationResult gen = engine->generate(prompt_ids, sp);
+                    GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
                     JsonObject msg;
                     msg["role"] = "assistant";
                     msg["content"] = gen.text;
@@ -1017,7 +2601,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     "Connection: close\r\n\r\n";
                 if (!write_all(out_fd, hdr)) break;
 
-                GenerationResult gen = engine->generate(prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+                GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
                     JsonObject msg;
                     msg["role"] = "assistant";
                     msg["content"] = std::string(piece);
@@ -1044,14 +2628,15 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             if (!stream) {
                 GenerationResult gen;
                 try {
-                    gen = engine->generate(prompt_ids, sp);
+                    gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
                 } catch (const std::exception& e) {
                     send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                       "invalid_request_error", "generation_failed", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
-                ParsedAssistantReply parsed = engine->parse_assistant_output(gen.text);
+                std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
+                ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
 
                 JsonObject message_obj;
                 message_obj["role"] = "assistant";
@@ -1091,13 +2676,14 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 continue;
             }
 
-            std::string sse_hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream; charset=utf-8\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Connection: close\r\n\r\n";
-            if (!write_all(out_fd, sse_hdr)) break;
+            std::ostringstream sse_hdr;
+            sse_hdr << "HTTP/1.1 200 OK\r\n"
+                    << "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    << "Cache-Control: no-cache\r\n"
+                    << "Access-Control-Allow-Origin: *\r\n"
+                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                    << "Connection: close\r\n\r\n";
+            if (!write_all(out_fd, sse_hdr.str())) break;
 
             auto send_sse_chunk = [&](JsonObject delta, const JsonValue& finish_reason,
                                       const JsonValue& usage_val = JsonValue(nullptr),
@@ -1133,7 +2719,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             }
 
             enum class StreamSection { Normal, InThink, InToolCall };
-            StreamSection state = StreamSection::Normal;
+            StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
             std::string stream_buf;
@@ -1160,7 +2746,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 return send_sse_chunk(std::move(delta), JsonValue(nullptr));
             };
 
-            GenerationResult gen = engine->generate(prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
                 stream_buf += piece;
 
