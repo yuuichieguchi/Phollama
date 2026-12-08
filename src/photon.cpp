@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <numeric>
 #include <random>
@@ -602,6 +603,31 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     bool stop_triggered = false;
     size_t peak_local_kv_bytes = 0;
 
+    // Thinking Budget & Answer Room live enforcement state
+    bool saw_think_open = params.prompt_opens_think;
+    bool in_think = params.prompt_opens_think;
+    bool think_closed = false;
+    bool budget_wrapup_injected = false;
+    size_t think_open_end_offset = 0;
+    size_t thinking_tokens = 0;
+    std::deque<uint32_t> forced_wrapup_tokens;
+    std::vector<uint32_t> wrapup_tokens_pretokenized;
+    if (params.reasoning_budget_tokens >= 0 || params.enable_answer_room || params.answer_room_tokens > 0) {
+        std::string wrap_str = params.reasoning_budget_message.empty()
+                                   ? "\n</think>\n\n"
+                                   : ("\n" + params.reasoning_budget_message + "\n</think>\n\n");
+        wrapup_tokens_pretokenized = tokenize(wrap_str, false);
+        if (params.prompt_opens_think && params.reasoning_budget_tokens == 0) {
+            budget_wrapup_injected = true;
+            in_think = false;
+            think_closed = true;
+            result.stats.thinking_budget_forced_close = true;
+            for (uint32_t wt : wrapup_tokens_pretokenized) {
+                forced_wrapup_tokens.push_back(wt);
+            }
+        }
+    }
+
     std::vector<uint32_t> current_meta_tokens;
     current_meta_tokens.reserve(B);
     size_t meta_token_cursor = 0; // Position [0..B) inside the current meta-context
@@ -667,11 +693,18 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                     ++meta_token_cursor;
                 } else if (!stop_triggered && generated_count < params.max_tokens) {
                     ++meta_token_cursor;
-                    linear_forward(last_hidden.data(), 1, d_target, lm_head_, nullptr, logits.data());
-                    if (tokenizer().pad_id() < cfg_.vocab_size) logits[tokenizer().pad_id()] = -1e9f;
-                    chosen_token = sample_logits(logits.data(), cfg_.vocab_size, params, rng);
+                    bool is_forced_wrapup = false;
+                    if (!forced_wrapup_tokens.empty()) {
+                        chosen_token = forced_wrapup_tokens.front();
+                        forced_wrapup_tokens.pop_front();
+                        is_forced_wrapup = true;
+                    } else {
+                        linear_forward(last_hidden.data(), 1, d_target, lm_head_, nullptr, logits.data());
+                        if (tokenizer().pad_id() < cfg_.vocab_size) logits[tokenizer().pad_id()] = -1e9f;
+                        chosen_token = sample_logits(logits.data(), cfg_.vocab_size, params, rng);
+                    }
 
-                    if (chosen_token == tokenizer().eos_id() || chosen_token == tokenizer().im_end_id()) {
+                    if (!is_forced_wrapup && (chosen_token == tokenizer().eos_id() || chosen_token == tokenizer().im_end_id())) {
                         stop_triggered = true;
                         result.finish_reason = "stop";
                     } else {
@@ -679,6 +712,27 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         result.token_ids.push_back(chosen_token);
                         result.text += piece;
                         ++generated_count;
+
+                        if (!is_forced_wrapup && !think_closed && !budget_wrapup_injected) {
+                            if (!saw_think_open) {
+                                size_t open_pos = result.text.find("<think>");
+                                if (open_pos != std::string::npos) {
+                                    saw_think_open = true;
+                                    in_think = true;
+                                    think_open_end_offset = open_pos + 7;
+                                }
+                            }
+                            if (in_think) {
+                                size_t close_pos = result.text.find("</think>", think_open_end_offset);
+                                if (close_pos != std::string::npos) {
+                                    in_think = false;
+                                    think_closed = true;
+                                } else if (result.text.size() > think_open_end_offset || params.prompt_opens_think) {
+                                    ++thinking_tokens;
+                                    ++result.stats.thinking_tokens;
+                                }
+                            }
+                        }
 
                         for (const auto& stop_seq : params.stop_sequences) {
                             if (!stop_seq.empty() && result.text.size() >= stop_seq.size() &&
@@ -697,6 +751,35 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                 result.finish_reason = "stop";
                             }
                         }
+
+                        if (!stop_triggered && !is_forced_wrapup && in_think &&
+                            !budget_wrapup_injected && !wrapup_tokens_pretokenized.empty()) {
+                            bool hit_budget =
+                                (params.reasoning_budget_tokens >= 0 &&
+                                 thinking_tokens >= static_cast<size_t>(params.reasoning_budget_tokens));
+                            size_t wrap_len = wrapup_tokens_pretokenized.size();
+                            size_t desired_room = 0;
+                            if (params.answer_room_tokens > 0) {
+                                desired_room = params.answer_room_tokens;
+                            } else if (params.enable_answer_room && params.max_tokens >= 16) {
+                                desired_room = std::max<size_t>(4u, params.max_tokens / 4u);
+                            }
+                            size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
+                            bool hit_answer_room =
+                                (effective_reserve > 0 &&
+                                 params.max_tokens > effective_reserve &&
+                                 generated_count + effective_reserve >= params.max_tokens);
+                            if (hit_budget || hit_answer_room) {
+                                budget_wrapup_injected = true;
+                                in_think = false;
+                                think_closed = true;
+                                result.stats.thinking_budget_forced_close = true;
+                                for (uint32_t wt : wrapup_tokens_pretokenized) {
+                                    forced_wrapup_tokens.push_back(wt);
+                                }
+                            }
+                        }
+
                         if (generated_count >= params.max_tokens && !stop_triggered) {
                             stop_triggered = true;
                             result.finish_reason = "length";

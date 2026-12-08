@@ -2,10 +2,13 @@
 
 #include "phollama/engine.hpp"
 
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -15,6 +18,7 @@ struct llama_model;
 struct llama_context;
 struct llama_vocab;
 struct llama_sampler;
+struct llama_batch_ext;
 #endif
 
 namespace phollama {
@@ -46,8 +50,11 @@ public:
 
     std::string inspect_report() const override;
 
-    // Clears cached prefix KV states across all slots
+    // Clears cached prefix KV states across all active/idle slots and virtual Radix cache nodes
     void clear_prefix_cache() const;
+
+    // Returns number of resident virtual Radix KV cache snapshots
+    size_t radix_cache_entry_count() const;
 
 private:
     EngineLoadOptions opts_;
@@ -56,9 +63,23 @@ private:
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     struct ActiveRequest;
 
+    struct DraftProposal {
+        int32_t token = 0;
+        bool is_point_mass = true;
+        float q_selected = 1.0f;
+        std::vector<float> q_probs; // Populated only for stochastic draft-model rejection sampling
+    };
+
+    struct RadixEntry {
+        int32_t seq_id = -1;
+        std::vector<uint32_t> tokens;
+        uint64_t last_used_tick = 0;
+    };
+
     struct Slot {
         int32_t seq_id = 0;
         std::vector<uint32_t> cached_tokens;
+        std::vector<uint32_t> draft_cached_tokens;
         std::shared_ptr<ActiveRequest> req;
         size_t prompt_cursor = 0;
         size_t n_pos = 0;
@@ -66,12 +87,26 @@ private:
         bool has_next_token = false;
         int32_t next_token = 0;
         llama_sampler* sampler = nullptr;
+        llama_sampler* filter_sampler = nullptr; // Pre-selector filter chain for exact stochastic speculative verification
+        std::mt19937_64 spec_rng{12345};
         size_t max_stop_len = 0;
         std::string pending;
         std::string emitted_text;
+        std::string raw_generated;
         uint32_t generated_count = 0;
         int32_t last_emitted_tok = 0;
         bool stop_triggered = false;
+
+        // Thinking budget state
+        bool in_think = false;
+        bool saw_think_open = false;
+        bool think_closed = false;
+        bool budget_wrapup_injected = false;
+        size_t think_open_end_offset = 0;
+        size_t thinking_tokens = 0;
+        std::deque<int32_t> forced_tokens;
+        std::vector<uint32_t> wrapup_tokens_pretokenized;
+
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_after_prefill;
     };
@@ -79,6 +114,17 @@ private:
     llama_model* model_ = nullptr;
     mutable llama_context* ctx_ = nullptr;
     const llama_vocab* vocab_ = nullptr;
+
+    // Optional companion draft GGUF model for speculative decoding
+    llama_model* draft_model_ = nullptr;
+    mutable llama_context* draft_ctx_ = nullptr;
+    const llama_vocab* draft_vocab_ = nullptr;
+    uint32_t draft_n_batch_ = 256;
+    uint32_t draft_n_ctx_per_slot_ = 0;
+
+    // Persistent storage for tensor_buft_overrides regex patterns (must outlive model load)
+    std::vector<std::string> owned_override_patterns_;
+
     std::string chat_template_;
     uint32_t n_slots_ = 1;
     uint32_t n_ctx_total_ = 0;
@@ -90,17 +136,30 @@ private:
     int32_t n_head_kv_ = 0;
     uint32_t n_ctx_train_ = 0;
     int32_t effective_gpu_layers_ = 0;
+    int32_t effective_type_k_ = 1; // GGML_TYPE_F16
+    int32_t effective_type_v_ = 1; // GGML_TYPE_F16
+    std::string effective_cache_type_k_str_ = "f16";
+    std::string effective_cache_type_v_str_ = "f16";
+    bool supports_partial_seq_rm_ = true;
+    bool moe_offload_active_ = false;
+    size_t effective_moe_cache_bytes_ = 0;
 
     mutable std::mutex sched_mutex_;
     mutable std::condition_variable sched_cv_;
     mutable std::condition_variable cache_cv_;
     mutable std::deque<std::shared_ptr<ActiveRequest>> pending_queue_;
     mutable std::vector<Slot> slots_;
+    mutable std::vector<int32_t> free_radix_seq_ids_;
+    mutable std::vector<RadixEntry> radix_entries_;
+    mutable uint64_t radix_tick_ = 0;
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
     std::thread scheduler_thread_;
 
     void scheduler_loop() const;
+    std::vector<DraftProposal> propose_draft_tokens(Slot& sl,
+                                                    llama_batch_ext* draft_batch,
+                                                    uint32_t max_draft) const;
 #endif
 };
 
