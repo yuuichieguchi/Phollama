@@ -21,6 +21,7 @@ add_library(phollama_core STATIC
     src/phuf.cpp
     src/photon.cpp
     src/grammar.cpp
+    src/safetensors_gguf.cpp
     src/engine.cpp
     src/llama_engine.cpp
     src/pull.cpp

@@ -94,6 +94,8 @@ enum class ModelFormat {
     Unknown,
     Phuf,
     Gguf,
+    SafeTensors,
+    OllamaManifest,
 };
 
 struct EngineLoadOptions {

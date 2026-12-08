@@ -1,0 +1,2726 @@
+#include "phollama/safetensors_gguf.hpp"
+#include "phollama/json.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <unordered_map>
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+#include "ggml.h"
+#endif
+
+namespace phollama {
+
+namespace {
+
+// GGUF & GGML wire constants (verified against third_party/llama.cpp)
+constexpr uint32_t kGgufMagic = 0x46554747u; // "GGUF" LE
+constexpr uint32_t kGgufVersion = 3;
+constexpr size_t kGgufAlignment = 32;
+
+enum GgufTypeCode : uint32_t {
+    kGgufTypeUint8   = 0,
+    kGgufTypeInt8    = 1,
+    kGgufTypeUint16  = 2,
+    kGgufTypeInt16   = 3,
+    kGgufTypeUint32  = 4,
+    kGgufTypeInt32   = 5,
+    kGgufTypeFloat32 = 6,
+    kGgufTypeBool    = 7,
+    kGgufTypeString  = 8,
+    kGgufTypeArray   = 9,
+    kGgufTypeUint64  = 10,
+    kGgufTypeInt64   = 11,
+    kGgufTypeFloat64 = 12,
+};
+
+enum GgmlTypeCode : uint32_t {
+    kGgmlTypeF32  = 0,
+    kGgmlTypeF16  = 1,
+    kGgmlTypeQ4_0 = 2,
+    kGgmlTypeQ8_0 = 8,
+    kGgmlTypeI64  = 27,
+    kGgmlTypeBF16 = 30,
+    kGgmlTypeNVFP4 = 40,
+};
+
+enum GgufTokenType : int32_t {
+    kTokenNormal      = 1,
+    kTokenUnknown     = 2,
+    kTokenControl     = 3,
+    kTokenUserDefined = 4,
+    kTokenUnused      = 5,
+    kTokenByte        = 6,
+};
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+static_assert(kGgmlTypeF32   == static_cast<uint32_t>(GGML_TYPE_F32), "GGML_TYPE_F32 mismatch");
+static_assert(kGgmlTypeF16   == static_cast<uint32_t>(GGML_TYPE_F16), "GGML_TYPE_F16 mismatch");
+static_assert(kGgmlTypeQ4_0  == static_cast<uint32_t>(GGML_TYPE_Q4_0), "GGML_TYPE_Q4_0 mismatch");
+static_assert(kGgmlTypeQ8_0  == static_cast<uint32_t>(GGML_TYPE_Q8_0), "GGML_TYPE_Q8_0 mismatch");
+static_assert(kGgmlTypeBF16  == static_cast<uint32_t>(GGML_TYPE_BF16), "GGML_TYPE_BF16 mismatch");
+static_assert(kGgmlTypeNVFP4 == static_cast<uint32_t>(GGML_TYPE_NVFP4), "GGML_TYPE_NVFP4 mismatch");
+#endif
+
+constexpr float kE2M1Lut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+inline float ue4m3_to_f32(uint8_t u) {
+    if (u == 0 || u == 0x7F) return 0.0f;
+    const int e = (u >> 3) & 0xF;
+    const int m = u & 0x7;
+    if (e == 0) {
+        return std::ldexp(static_cast<float>(m), -9); // (m / 8) * 2^-6
+    }
+    return std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+}
+
+inline float f8_e4m3_to_f32(uint8_t b) {
+    const uint8_t ax = b & 0x7F;
+    if (ax == 0x7F) return 0.0f;
+    const float v = ue4m3_to_f32(ax);
+    return (b & 0x80) ? -v : v;
+}
+
+inline float ue8m0_to_f32(uint8_t e) {
+    if (e == 255) return 0.0f;
+    return std::ldexp(1.0f, static_cast<int>(e) - 127);
+}
+
+inline float bf16_to_f32(uint16_t b) {
+    uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline uint16_t f32_to_bf16(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+    uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+inline float f16_to_f32(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline uint16_t f32_to_f16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = static_cast<int>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+std::string ascii_lower(std::string_view sv) {
+    std::string out(sv);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool is_regular_file(const std::string& path, uint64_t* size_out = nullptr) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (size_out) *size_out = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+
+bool is_dir(const std::string& path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+std::string join_path(const std::string& a, const std::string& b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+
+std::string parent_path(const std::string& p) {
+    std::string s = p;
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    size_t slash = s.find_last_of('/');
+    if (slash == std::string::npos) return "";
+    if (slash == 0) return "/";
+    return s.substr(0, slash);
+}
+
+std::string base_name(const std::string& p) {
+    std::string s = p;
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    size_t slash = s.find_last_of('/');
+    return (slash == std::string::npos) ? s : s.substr(slash + 1);
+}
+
+std::string read_text_file(const std::string& path, size_t max_bytes = 256 * 1024 * 1024) {
+    uint64_t sz = 0;
+    if (!is_regular_file(path, &sz)) {
+        throw std::runtime_error("File does not exist: " + path);
+    }
+    if (sz > max_bytes) {
+        throw std::runtime_error("File too large to read into memory: " + path);
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open file: " + path);
+    std::string out(static_cast<size_t>(sz), '\0');
+    if (sz > 0 && !ifs.read(out.data(), static_cast<std::streamsize>(sz))) {
+        throw std::runtime_error("Failed reading file: " + path);
+    }
+    return out;
+}
+
+void read_file_slice(const std::string& path, uint64_t offset, void* dst, size_t nbytes) {
+    if (nbytes == 0) return;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open file for reading slice: " + path);
+    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!ifs || !ifs.read(static_cast<char*>(dst), static_cast<std::streamsize>(nbytes))) {
+        throw std::runtime_error("Failed reading slice from: " + path);
+    }
+}
+
+std::string digest_to_blob_name(const std::string& digest) {
+    std::string out = digest;
+    for (char& c : out) {
+        if (c == ':') c = '-';
+    }
+    return out;
+}
+
+std::string find_ollama_store_root(const std::string& manifest_path) {
+    std::string cur = parent_path(manifest_path);
+    for (int depth = 0; depth < 12 && !cur.empty(); ++depth) {
+        if (is_ollama_models_root(cur)) return cur;
+        std::string next = parent_path(cur);
+        if (next == cur) break;
+        cur = next;
+    }
+    return "";
+}
+
+std::string derive_ollama_model_id(const std::string& manifest_path, const std::string& store_root) {
+    if (store_root.empty() || !starts_with(manifest_path, store_root)) {
+        return base_name(manifest_path);
+    }
+    std::string rel = manifest_path.substr(store_root.size());
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        size_t next = rel.find('/', pos);
+        if (next == std::string::npos) {
+            parts.push_back(rel.substr(pos));
+            break;
+        }
+        if (next > pos) parts.push_back(rel.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    // Expected: [manifests|manifests-v2, registry, namespace, model, tag]
+    if (parts.size() >= 5 && (parts[0] == "manifests" || parts[0] == "manifests-v2")) {
+        const std::string& ns = parts[2];
+        std::string model = parts[3];
+        for (size_t i = 4; i + 1 < parts.size(); ++i) {
+            model += "/" + parts[i];
+        }
+        const std::string& tag = parts.back();
+        if (ns == "library") {
+            return model + ":" + tag;
+        }
+        return ns + "/" + model + ":" + tag;
+    }
+    if (parts.size() >= 2) {
+        return parts[parts.size() - 2] + ":" + parts.back();
+    }
+    return base_name(manifest_path);
+}
+
+void collect_files_recursive(const std::string& dir, std::vector<std::string>& out) {
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> subdirs;
+    std::vector<std::string> files;
+    while (dirent* ent = ::readdir(d)) {
+        std::string name = ent->d_name;
+        if (name == "." || name == ".." || (!name.empty() && name[0] == '.')) continue;
+        std::string full = join_path(dir, name);
+        if (is_dir(full)) subdirs.push_back(std::move(full));
+        else if (is_regular_file(full)) files.push_back(std::move(full));
+    }
+    ::closedir(d);
+    std::sort(files.begin(), files.end());
+    std::sort(subdirs.begin(), subdirs.end());
+    for (auto& f : files) out.push_back(std::move(f));
+    for (const auto& sd : subdirs) collect_files_recursive(sd, out);
+}
+
+bool parse_v2_manifest_object(const JsonValue& root,
+                              const std::string& store_root,
+                              const std::string& model_id,
+                              OllamaManifestInfo& out,
+                              std::string* err) {
+    if (!root.is_object()) {
+        if (err) *err = "Manifest is not a JSON object";
+        return false;
+    }
+    const JsonValue& layers = root.at_or_null("layers");
+    if (!layers.is_array() || layers.as_array().empty()) {
+        if (err) *err = "Manifest has no layers";
+        return false;
+    }
+
+    out = OllamaManifestInfo{};
+    out.store_root = store_root;
+    out.model_id = model_id;
+
+    std::string blobs_dir = join_path(store_root, "blobs");
+    const JsonValue& cfg_obj = root.at_or_null("config");
+    if (cfg_obj.is_object()) {
+        std::string cfg_digest = cfg_obj.at_or_null("digest").as_string();
+        if (!cfg_digest.empty()) {
+            std::string cfg_path = join_path(blobs_dir, digest_to_blob_name(cfg_digest));
+            if (is_regular_file(cfg_path)) {
+                out.config_blob_path = cfg_path;
+                try {
+                    JsonValue cfg = JsonValue::parse(read_text_file(cfg_path, 4 * 1024 * 1024));
+                    out.file_type = cfg.at_or_null("file_type").as_string();
+                } catch (...) {
+                }
+            }
+        }
+    }
+
+    for (const auto& layer : layers.as_array()) {
+        if (!layer.is_object()) continue;
+        std::string mt = layer.at_or_null("mediaType").as_string();
+        std::string digest = layer.at_or_null("digest").as_string();
+        std::string lname = layer.at_or_null("name").as_string();
+        uint64_t lsize = static_cast<uint64_t>(std::max<int64_t>(0, layer.at_or_null("size").as_int(0)));
+        if (digest.empty()) continue;
+        std::string bpath = join_path(blobs_dir, digest_to_blob_name(digest));
+
+        if (mt == "application/vnd.ollama.image.model") {
+            out.is_gguf = true;
+            out.gguf_blob_path = bpath;
+            out.total_weight_bytes += lsize;
+        } else if (mt == "application/vnd.ollama.image.tensor") {
+            out.tensor_blobs.emplace_back(lname, bpath);
+            out.total_weight_bytes += lsize;
+        } else if (mt == "application/vnd.ollama.image.json") {
+            if (!lname.empty()) out.json_blobs[lname] = bpath;
+        } else if (mt == "application/vnd.ollama.image.template") {
+            out.template_blob_path = bpath;
+        } else if (mt == "application/vnd.ollama.image.params") {
+            out.params_blob_path = bpath;
+        } else if (mt == "application/vnd.ollama.image.system") {
+            out.system_blob_path = bpath;
+        }
+    }
+
+    if (out.is_gguf) {
+        if (!is_regular_file(out.gguf_blob_path)) {
+            if (err) *err = "GGUF blob missing on disk: " + out.gguf_blob_path;
+            return false;
+        }
+        return true;
+    }
+
+    if (out.tensor_blobs.empty() || !out.json_blobs.count("config.json")) {
+        if (err) *err = "Manifest is neither GGUF nor SafeTensors with config.json";
+        return false;
+    }
+    if (!is_regular_file(out.json_blobs.at("config.json")) ||
+        !is_regular_file(out.tensor_blobs.front().second)) {
+        if (err) *err = "Referenced SafeTensors/config blobs missing on disk";
+        return false;
+    }
+    return true;
+}
+
+// Pure C++ Q8_0 / Q4_0 row quantizers (for photon-only fallback or ggml parity)
+void quantize_row_q8_0_cpp(const float* src, uint8_t* dst, size_t k) {
+    const size_t nb = k / 32;
+    for (size_t i = 0; i < nb; ++i) {
+        const float* x = src + i * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        uint16_t d16 = f32_to_f16(d);
+        uint8_t* blk = dst + i * 34;
+        std::memcpy(blk, &d16, 2);
+        for (int j = 0; j < 32; ++j) {
+            int v = static_cast<int>(std::roundf(x[j] * id));
+            v = std::max(-127, std::min(127, v));
+            blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(v));
+        }
+    }
+}
+
+void quantize_row_q4_0_cpp(const float* src, uint8_t* dst, size_t k) {
+    const size_t nb = k / 32;
+    for (size_t i = 0; i < nb; ++i) {
+        const float* x = src + i * 32;
+        float amax = 0.0f;
+        float max_v = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float av = std::fabs(x[j]);
+            if (av > amax) {
+                amax = av;
+                max_v = x[j];
+            }
+        }
+        const float d = max_v / -8.0f;
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        uint16_t d16 = f32_to_f16(d);
+        uint8_t* blk = dst + i * 18;
+        std::memcpy(blk, &d16, 2);
+        for (int j = 0; j < 16; ++j) {
+            const float x0 = x[j] * id;
+            const float x1 = x[j + 16] * id;
+            const int xi0 = std::min(15, std::max(0, static_cast<int>(x0 + 8.5f)));
+            const int xi1 = std::min(15, std::max(0, static_cast<int>(x1 + 8.5f)));
+            blk[2 + j] = static_cast<uint8_t>(xi0 | (xi1 << 4));
+        }
+    }
+}
+
+void quantize_f32_rows(uint32_t ggml_type, const float* src, uint8_t* dst, size_t nrows, size_t ncols) {
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    if (ggml_type == kGgmlTypeQ8_0) {
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, src, dst, 0, static_cast<int64_t>(nrows),
+                            static_cast<int64_t>(ncols), nullptr);
+        return;
+    }
+    if (ggml_type == kGgmlTypeQ4_0) {
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, src, dst, 0, static_cast<int64_t>(nrows),
+                            static_cast<int64_t>(ncols), nullptr);
+        return;
+    }
+#endif
+    if (ggml_type == kGgmlTypeQ8_0) {
+        const size_t row_bytes = (ncols / 32) * 34;
+        for (size_t r = 0; r < nrows; ++r) {
+            quantize_row_q8_0_cpp(src + r * ncols, dst + r * row_bytes, ncols);
+        }
+        return;
+    }
+    if (ggml_type == kGgmlTypeQ4_0) {
+        const size_t row_bytes = (ncols / 32) * 18;
+        for (size_t r = 0; r < nrows; ++r) {
+            quantize_row_q4_0_cpp(src + r * ncols, dst + r * row_bytes, ncols);
+        }
+        return;
+    }
+    throw std::runtime_error("Unsupported target quantization type");
+}
+
+size_t ggml_row_bytes(uint32_t ggml_type, size_t n_cols) {
+    switch (ggml_type) {
+        case kGgmlTypeF32:   return n_cols * 4;
+        case kGgmlTypeF16:   return n_cols * 2;
+        case kGgmlTypeBF16:  return n_cols * 2;
+        case kGgmlTypeQ4_0:  return (n_cols / 32) * 18;
+        case kGgmlTypeQ8_0:  return (n_cols / 32) * 34;
+        case kGgmlTypeNVFP4: return (n_cols / 64) * 36;
+        default: throw std::runtime_error("Unsupported GGML type code: " + std::to_string(ggml_type));
+    }
+}
+
+// SafeTensors file / blob metadata structures
+struct StTensorEntry {
+    std::string file_path;
+    uint64_t data_start = 0;
+    uint64_t offset_begin = 0;
+    uint64_t offset_end = 0;
+    std::string dtype; // BF16, F16, F32, I64, U32, U8, F8_E4M3
+    std::vector<int64_t> shape;
+};
+
+struct StQuantBundle {
+    std::string quant_type; // "", "nvfp4", "mxfp8", "mxfp4"
+    StTensorEntry weight;
+    bool has_scale = false;
+    StTensorEntry scale;
+    bool has_global_scale = false;
+    StTensorEntry global_scale;
+};
+
+void parse_safetensors_header(const std::string& file_path,
+                              std::map<std::string, StTensorEntry>& raw_tensors,
+                              std::map<std::string, std::string>& file_meta) {
+    uint64_t fsize = 0;
+    if (!is_regular_file(file_path, &fsize) || fsize < 8) {
+        throw std::runtime_error("Invalid SafeTensors file: " + file_path);
+    }
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open SafeTensors file: " + file_path);
+
+    uint64_t hdr_len = 0;
+    if (!ifs.read(reinterpret_cast<char*>(&hdr_len), 8) || hdr_len == 0 ||
+        hdr_len > 128ULL * 1024ULL * 1024ULL || 8 + hdr_len > fsize) {
+        throw std::runtime_error("Invalid SafeTensors header length in: " + file_path);
+    }
+    std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
+    if (!ifs.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len))) {
+        throw std::runtime_error("Failed reading SafeTensors header: " + file_path);
+    }
+    JsonValue hdr = JsonValue::parse(hdr_str);
+    if (!hdr.is_object()) {
+        throw std::runtime_error("SafeTensors header is not a JSON object: " + file_path);
+    }
+    uint64_t data_start = 8 + hdr_len;
+
+    for (const auto& [k, v] : hdr.as_object()) {
+        if (k == "__metadata__") {
+            if (v.is_object()) {
+                for (const auto& [mk, mv] : v.as_object()) {
+                    if (mv.is_string()) file_meta[mk] = mv.as_string();
+                }
+            }
+            continue;
+        }
+        if (!v.is_object()) continue;
+        const JsonValue& offs = v.at_or_null("data_offsets");
+        const JsonValue& shp = v.at_or_null("shape");
+        if (!offs.is_array() || offs.as_array().size() != 2 || !shp.is_array()) continue;
+
+        StTensorEntry ent;
+        ent.file_path = file_path;
+        ent.data_start = data_start;
+        ent.offset_begin = static_cast<uint64_t>(offs.as_array()[0].as_int(0));
+        ent.offset_end = static_cast<uint64_t>(offs.as_array()[1].as_int(0));
+        ent.dtype = v.at_or_null("dtype").as_string();
+        for (const auto& d : shp.as_array()) {
+            ent.shape.push_back(d.as_int(1));
+        }
+        raw_tensors[k] = std::move(ent);
+    }
+}
+
+void add_bundle_from_entries(const std::string& base_name_hint,
+                             const std::map<std::string, StTensorEntry>& raw,
+                             const std::map<std::string, std::string>& meta,
+                             std::map<std::string, StQuantBundle>& bundles) {
+    std::string qt = ascii_lower(meta.count("quant_type") ? meta.at("quant_type") : "");
+    for (const auto& [tname, ent] : raw) {
+        if (ends_with(tname, ".global_scale") || ends_with(tname, ".weight_scale_2") ||
+            ends_with(tname, ".scale") || ends_with(tname, ".weight_scale") ||
+            ends_with(tname, ".input_scale")) {
+            continue;
+        }
+        StQuantBundle b;
+        b.quant_type = qt;
+        b.weight = ent;
+
+        auto attach_scale = [&](const std::string& cand) -> bool {
+            auto it = raw.find(cand);
+            if (it != raw.end()) {
+                b.has_scale = true;
+                b.scale = it->second;
+                return true;
+            }
+            return false;
+        };
+        auto attach_gscale = [&](const std::string& cand) -> bool {
+            auto it = raw.find(cand);
+            if (it != raw.end()) {
+                b.has_global_scale = true;
+                b.global_scale = it->second;
+                return true;
+            }
+            return false;
+        };
+
+        if (!attach_scale(tname + ".scale")) {
+            if (ends_with(tname, ".weight")) {
+                std::string stem = tname.substr(0, tname.size() - 7);
+                attach_scale(stem + ".weight_scale");
+            }
+        }
+        if (!attach_gscale(tname + ".global_scale")) {
+            if (ends_with(tname, ".weight")) {
+                std::string stem = tname.substr(0, tname.size() - 7);
+                attach_gscale(stem + ".weight_scale_2");
+            }
+        }
+        if (b.quant_type.empty() && b.has_scale && ent.dtype == "U32") {
+            b.quant_type = b.has_global_scale ? "nvfp4" : "mxfp8";
+        }
+        std::string key = tname.empty() ? base_name_hint : tname;
+        bundles[key] = std::move(b);
+    }
+}
+
+// GGUF v3 binary serializer
+class GgufHeaderWriter {
+public:
+    void reserve_header_placeholder() {
+        buf_.assign(24, 0); // magic(4) + ver(4) + tensor_count(8) + kv_count(8)
+    }
+
+    void write_u8(uint8_t v) { buf_.push_back(v); }
+    void write_i8(int8_t v) { buf_.push_back(static_cast<uint8_t>(v)); }
+    void write_bool(bool v) { buf_.push_back(v ? 1 : 0); }
+
+    template <typename T>
+    void write_pod(T v) {
+        size_t pos = buf_.size();
+        buf_.resize(pos + sizeof(T));
+        std::memcpy(buf_.data() + pos, &v, sizeof(T));
+    }
+
+    void write_str_raw(std::string_view s) {
+        write_pod<uint64_t>(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) {
+            size_t pos = buf_.size();
+            buf_.resize(pos + s.size());
+            std::memcpy(buf_.data() + pos, s.data(), s.size());
+        }
+    }
+
+    void add_kv_string(std::string_view k, std::string_view v) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeString);
+        write_str_raw(v);
+        ++kv_count_;
+    }
+
+    void add_kv_u32(std::string_view k, uint32_t v) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeUint32);
+        write_pod<uint32_t>(v);
+        ++kv_count_;
+    }
+
+    void add_kv_i32(std::string_view k, int32_t v) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeInt32);
+        write_pod<int32_t>(v);
+        ++kv_count_;
+    }
+
+    void add_kv_f32(std::string_view k, float v) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeFloat32);
+        write_pod<float>(v);
+        ++kv_count_;
+    }
+
+    void add_kv_bool(std::string_view k, bool v) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeBool);
+        write_bool(v);
+        ++kv_count_;
+    }
+
+    void add_kv_array_str(std::string_view k, const std::vector<std::string>& vals) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeArray);
+        write_pod<uint32_t>(kGgufTypeString);
+        write_pod<uint64_t>(vals.size());
+        for (const auto& s : vals) write_str_raw(s);
+        ++kv_count_;
+    }
+
+    void add_kv_array_f32(std::string_view k, const std::vector<float>& vals) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeArray);
+        write_pod<uint32_t>(kGgufTypeFloat32);
+        write_pod<uint64_t>(vals.size());
+        for (float f : vals) write_pod<float>(f);
+        ++kv_count_;
+    }
+
+    void add_kv_array_i32(std::string_view k, const std::vector<int32_t>& vals) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeArray);
+        write_pod<uint32_t>(kGgufTypeInt32);
+        write_pod<uint64_t>(vals.size());
+        for (int32_t v : vals) write_pod<int32_t>(v);
+        ++kv_count_;
+    }
+
+    void add_kv_array_u32(std::string_view k, const std::vector<uint32_t>& vals) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeArray);
+        write_pod<uint32_t>(kGgufTypeUint32);
+        write_pod<uint64_t>(vals.size());
+        for (uint32_t v : vals) write_pod<uint32_t>(v);
+        ++kv_count_;
+    }
+
+    void add_kv_array_u64(std::string_view k, const std::vector<uint64_t>& vals) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeArray);
+        write_pod<uint32_t>(kGgufTypeUint64);
+        write_pod<uint64_t>(vals.size());
+        for (uint64_t v : vals) write_pod<uint64_t>(v);
+        ++kv_count_;
+    }
+
+    void add_kv_array_bool(std::string_view k, const std::vector<uint8_t>& vals) {
+        write_str_raw(k);
+        write_pod<uint32_t>(kGgufTypeArray);
+        write_pod<uint32_t>(kGgufTypeBool);
+        write_pod<uint64_t>(vals.size());
+        for (uint8_t v : vals) write_u8(v ? 1 : 0);
+        ++kv_count_;
+    }
+
+    void add_tensor_info(std::string_view name,
+                         const std::vector<uint64_t>& gguf_dims,
+                         uint32_t ggml_type,
+                         uint64_t data_offset) {
+        write_str_raw(name);
+        write_pod<uint32_t>(static_cast<uint32_t>(gguf_dims.size()));
+        for (uint64_t d : gguf_dims) write_pod<uint64_t>(d);
+        write_pod<uint32_t>(ggml_type);
+        write_pod<uint64_t>(data_offset);
+        ++tensor_count_;
+    }
+
+    void finalize() {
+        while (buf_.size() % kGgufAlignment != 0) buf_.push_back(0);
+        std::memcpy(buf_.data() + 0, &kGgufMagic, 4);
+        std::memcpy(buf_.data() + 4, &kGgufVersion, 4);
+        std::memcpy(buf_.data() + 8, &tensor_count_, 8);
+        std::memcpy(buf_.data() + 16, &kv_count_, 8);
+    }
+
+    std::vector<uint8_t>& bytes() { return buf_; }
+    const std::vector<uint8_t>& bytes() const { return buf_; }
+
+private:
+    std::vector<uint8_t> buf_;
+    uint64_t tensor_count_ = 0;
+    uint64_t kv_count_ = 0;
+};
+
+// Planned tensor descriptor for streaming
+enum class TensorTransform {
+    None,
+    NormPlusOne,
+    NegExp,
+    SqueezeTo2D,
+    VHeadRowReorderFull,    // all rows reordered with head_dim
+    VHeadRowReorderTailV,   // rows [2*key_dim ..) reordered with head_v_dim
+    VHeadColReorder,        // columns reordered with head_v_dim
+    SplitRowRange,          // slice rows [row_begin, row_begin + row_count)
+    SyntheticF32,           // constant float vector (rope_freqs or global_scale)
+    MlxScaleTensor,         // read global_scale from F32 blob (or fallback 1.0f)
+    ConcatShardsQ4_0,       // multi-shard PLE table streamed one shard at a time
+};
+
+struct VirtualTensorPlan {
+    std::string gguf_name;
+    std::vector<uint64_t> gguf_dims; // GGUF order: {ne0, ne1, ...}
+    uint32_t ggml_type = kGgmlTypeF32;
+    uint64_t rel_offset = 0;         // relative to data_start_offset
+    uint64_t byte_size = 0;
+
+    TensorTransform xform = TensorTransform::None;
+    StQuantBundle bundle;
+
+    // Extra parameters for transforms
+    size_t split_row_begin = 0;
+    size_t split_row_count = 0;
+    uint32_t v_num_k_heads = 0;
+    uint32_t v_num_v_heads = 0;
+    uint32_t v_head_dim = 0;
+    size_t v_row_offset = 0;
+
+    std::vector<float> synthetic_f32;
+    std::vector<StQuantBundle> shards; // for ConcatShardsQ4_0
+};
+
+// Read raw tensor payload into F32 (handles BF16, F16, F32, NVFP4, MXFP8)
+std::vector<float> load_bundle_as_f32(const StQuantBundle& b, size_t n_rows, size_t n_cols) {
+    const size_t total = n_rows * n_cols;
+    std::vector<float> out(total, 0.0f);
+
+    if (b.quant_type == "nvfp4") {
+        std::vector<uint8_t> pk(b.weight.offset_end - b.weight.offset_begin);
+        read_file_slice(b.weight.file_path, b.weight.data_start + b.weight.offset_begin, pk.data(), pk.size());
+        std::vector<uint8_t> sc(b.scale.offset_end - b.scale.offset_begin);
+        read_file_slice(b.scale.file_path, b.scale.data_start + b.scale.offset_begin, sc.data(), sc.size());
+
+        std::vector<float> gs(1, 1.0f);
+        if (b.has_global_scale) {
+            size_t gs_n = (b.global_scale.offset_end - b.global_scale.offset_begin) / 4;
+            gs.resize(std::max<size_t>(1, gs_n), 1.0f);
+            read_file_slice(b.global_scale.file_path,
+                            b.global_scale.data_start + b.global_scale.offset_begin,
+                            gs.data(), gs_n * 4);
+        }
+        const size_t pk_row = n_cols / 2;
+        const size_t sc_row = n_cols / 16;
+        const size_t n_experts = (b.weight.shape.size() == 3) ? static_cast<size_t>(b.weight.shape[0]) : 1;
+        const size_t rows_per_exp = (n_experts > 0) ? (n_rows / n_experts) : n_rows;
+        for (size_t r = 0; r < n_rows; ++r) {
+            size_t exp_idx = (gs.size() > 1) ? (r / std::max<size_t>(1, rows_per_exp)) : 0;
+            float g = (exp_idx < gs.size()) ? gs[exp_idx] : gs[0];
+            dequant_mlx_nvfp4_row(pk.data() + r * pk_row, sc.data() + r * sc_row, g,
+                                  out.data() + r * n_cols, n_cols);
+        }
+        return out;
+    }
+
+    if (b.quant_type == "mxfp8") {
+        std::vector<uint8_t> pk(b.weight.offset_end - b.weight.offset_begin);
+        read_file_slice(b.weight.file_path, b.weight.data_start + b.weight.offset_begin, pk.data(), pk.size());
+        std::vector<uint8_t> sc(b.scale.offset_end - b.scale.offset_begin);
+        read_file_slice(b.scale.file_path, b.scale.data_start + b.scale.offset_begin, sc.data(), sc.size());
+        const size_t pk_row = n_cols;
+        const size_t sc_row = n_cols / 32;
+        for (size_t r = 0; r < n_rows; ++r) {
+            dequant_mlx_mxfp8_row(pk.data() + r * pk_row, sc.data() + r * sc_row,
+                                  out.data() + r * n_cols, n_cols);
+        }
+        return out;
+    }
+
+    const size_t raw_bytes = static_cast<size_t>(b.weight.offset_end - b.weight.offset_begin);
+    std::vector<uint8_t> raw(raw_bytes);
+    read_file_slice(b.weight.file_path, b.weight.data_start + b.weight.offset_begin, raw.data(), raw_bytes);
+
+    if (b.weight.dtype == "F32") {
+        std::memcpy(out.data(), raw.data(), std::min(raw_bytes, total * 4));
+    } else if (b.weight.dtype == "BF16") {
+        const auto* p = reinterpret_cast<const uint16_t*>(raw.data());
+        for (size_t i = 0; i < total; ++i) out[i] = bf16_to_f32(p[i]);
+    } else if (b.weight.dtype == "F16") {
+        const auto* p = reinterpret_cast<const uint16_t*>(raw.data());
+        for (size_t i = 0; i < total; ++i) out[i] = f16_to_f32(p[i]);
+    } else {
+        throw std::runtime_error("Unsupported SafeTensors float dtype: " + b.weight.dtype);
+    }
+    return out;
+}
+
+void build_vhead_perm(uint32_t num_k_heads, uint32_t num_v_heads, uint32_t head_dim, std::vector<size_t>& dst_to_src) {
+    const size_t num_v_per_k = num_v_heads / num_k_heads;
+    const size_t total = static_cast<size_t>(num_v_heads) * head_dim;
+    dst_to_src.resize(total);
+    for (size_t k = 0; k < num_k_heads; ++k) {
+        for (size_t vl = 0; vl < num_v_per_k; ++vl) {
+            for (size_t d = 0; d < head_dim; ++d) {
+                size_t old_idx = (k * num_v_per_k + vl) * head_dim + d;
+                size_t new_idx = (vl * num_k_heads + k) * head_dim + d;
+                dst_to_src[new_idx] = old_idx;
+            }
+        }
+    }
+}
+
+std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
+    std::vector<uint8_t> out(plan.byte_size, 0);
+
+    if (plan.xform == TensorTransform::SyntheticF32) {
+        std::memcpy(out.data(), plan.synthetic_f32.data(),
+                    std::min<size_t>(out.size(), plan.synthetic_f32.size() * sizeof(float)));
+        return out;
+    }
+
+    if (plan.xform == TensorTransform::MlxScaleTensor) {
+        if (plan.bundle.has_global_scale) {
+            size_t gs_bytes = static_cast<size_t>(
+                plan.bundle.global_scale.offset_end - plan.bundle.global_scale.offset_begin);
+            read_file_slice(plan.bundle.global_scale.file_path,
+                            plan.bundle.global_scale.data_start + plan.bundle.global_scale.offset_begin,
+                            out.data(), std::min(out.size(), gs_bytes));
+        } else {
+            float one = 1.0f;
+            for (size_t off = 0; off + 4 <= out.size(); off += 4) {
+                std::memcpy(out.data() + off, &one, 4);
+            }
+        }
+        return out;
+    }
+
+    // Determine logical row/col dims
+    size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
+    size_t n_rows = 1;
+    for (size_t i = 1; i < plan.gguf_dims.size(); ++i) {
+        n_rows *= static_cast<size_t>(plan.gguf_dims[i]);
+    }
+
+    // Fast path: native NVFP4 repacking (preserving block_nvfp4 + optional V-head reorder!)
+    if (plan.ggml_type == kGgmlTypeNVFP4 && plan.bundle.quant_type == "nvfp4") {
+        std::vector<uint8_t> pk(plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
+        read_file_slice(plan.bundle.weight.file_path,
+                        plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                        pk.data(), pk.size());
+        std::vector<uint8_t> sc(plan.bundle.scale.offset_end - plan.bundle.scale.offset_begin);
+        read_file_slice(plan.bundle.scale.file_path,
+                        plan.bundle.scale.data_start + plan.bundle.scale.offset_begin,
+                        sc.data(), sc.size());
+
+        const size_t pk_row = n_cols / 2;
+        const size_t sc_row = n_cols / 16;
+
+        if (plan.xform == TensorTransform::VHeadRowReorderFull ||
+            plan.xform == TensorTransform::VHeadRowReorderTailV) {
+            std::vector<size_t> perm;
+            build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
+            std::vector<uint8_t> pk2 = pk;
+            std::vector<uint8_t> sc2 = sc;
+            for (size_t i = 0; i < perm.size(); ++i) {
+                size_t dst_r = plan.v_row_offset + i;
+                size_t src_r = plan.v_row_offset + perm[i];
+                std::memcpy(pk2.data() + dst_r * pk_row, pk.data() + src_r * pk_row, pk_row);
+                std::memcpy(sc2.data() + dst_r * sc_row, sc.data() + src_r * sc_row, sc_row);
+            }
+            repack_mlx_nvfp4_to_ggml(pk2.data(), sc2.data(), out.data(), n_rows, n_cols);
+            return out;
+        }
+
+        repack_mlx_nvfp4_to_ggml(pk.data(), sc.data(), out.data(), n_rows, n_cols);
+
+        if (plan.xform == TensorTransform::VHeadColReorder) {
+            // head_v_dim is 128 (= 2 superblocks of 64 = 72 bytes per head)
+            std::vector<size_t> perm;
+            build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, 1, perm);
+            const size_t head_bytes = (plan.v_head_dim / 64) * 36;
+            const size_t row_bytes = (n_cols / 64) * 36;
+            std::vector<uint8_t> row_tmp(row_bytes);
+            for (size_t r = 0; r < n_rows; ++r) {
+                uint8_t* dst_r = out.data() + r * row_bytes;
+                std::memcpy(row_tmp.data(), dst_r, row_bytes);
+                for (size_t h = 0; h < perm.size(); ++h) {
+                    std::memcpy(dst_r + h * head_bytes, row_tmp.data() + perm[h] * head_bytes, head_bytes);
+                }
+            }
+        }
+        return out;
+    }
+
+    // General F32/BF16/Q8_0/Q4_0 path (supports MXFP8, NVFP4->Q8_0/Q4_0, BF16, F16, F32)
+    size_t src_rows = n_rows;
+    if (plan.xform == TensorTransform::SplitRowRange && !plan.bundle.weight.shape.empty()) {
+        src_rows = static_cast<size_t>(plan.bundle.weight.shape[0]);
+    }
+
+    // Fast path for unquantized BF16/F16/F32 without F32-only transforms
+    if (plan.bundle.quant_type.empty() &&
+        plan.xform == TensorTransform::None &&
+        ((plan.ggml_type == kGgmlTypeBF16 && plan.bundle.weight.dtype == "BF16") ||
+         (plan.ggml_type == kGgmlTypeF16  && plan.bundle.weight.dtype == "F16")  ||
+         (plan.ggml_type == kGgmlTypeF32  && plan.bundle.weight.dtype == "F32"))) {
+        read_file_slice(plan.bundle.weight.file_path,
+                        plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                        out.data(), out.size());
+        return out;
+    }
+
+    std::vector<float> f32 = load_bundle_as_f32(plan.bundle, src_rows, n_cols);
+
+    if (plan.xform == TensorTransform::SplitRowRange) {
+        std::vector<float> sliced(n_rows * n_cols);
+        std::memcpy(sliced.data(), f32.data() + plan.split_row_begin * n_cols, sliced.size() * sizeof(float));
+        f32 = std::move(sliced);
+    } else if (plan.xform == TensorTransform::NormPlusOne) {
+        for (float& v : f32) v += 1.0f;
+    } else if (plan.xform == TensorTransform::NegExp) {
+        for (float& v : f32) v = -std::exp(v);
+    }
+
+    if (plan.xform == TensorTransform::VHeadRowReorderFull ||
+        plan.xform == TensorTransform::VHeadRowReorderTailV) {
+        std::vector<size_t> perm;
+        build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
+        std::vector<float> f32_copy = f32;
+        for (size_t i = 0; i < perm.size(); ++i) {
+            size_t dst_r = plan.v_row_offset + i;
+            size_t src_r = plan.v_row_offset + perm[i];
+            std::memcpy(f32.data() + dst_r * n_cols, f32_copy.data() + src_r * n_cols, n_cols * sizeof(float));
+        }
+    } else if (plan.xform == TensorTransform::VHeadColReorder) {
+        std::vector<size_t> perm;
+        build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
+        std::vector<float> row_tmp(n_cols);
+        for (size_t r = 0; r < n_rows; ++r) {
+            float* row_p = f32.data() + r * n_cols;
+            std::memcpy(row_tmp.data(), row_p, n_cols * sizeof(float));
+            for (size_t c = 0; c < n_cols; ++c) {
+                row_p[c] = row_tmp[perm[c]];
+            }
+        }
+    }
+
+    if (plan.ggml_type == kGgmlTypeF32) {
+        std::memcpy(out.data(), f32.data(), out.size());
+    } else if (plan.ggml_type == kGgmlTypeBF16) {
+        auto* dst = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < f32.size(); ++i) dst[i] = f32_to_bf16(f32[i]);
+    } else if (plan.ggml_type == kGgmlTypeF16) {
+        auto* dst = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < f32.size(); ++i) dst[i] = f32_to_f16(f32[i]);
+    } else if (plan.ggml_type == kGgmlTypeQ8_0 || plan.ggml_type == kGgmlTypeQ4_0) {
+        quantize_f32_rows(plan.ggml_type, f32.data(), out.data(), n_rows, n_cols);
+    } else {
+        throw std::runtime_error("Unsupported output GGML type during materialization");
+    }
+
+    return out;
+}
+
+std::vector<uint8_t> materialize_ple_shard_bytes(const StQuantBundle& shard, size_t n_cols, uint32_t ggml_type) {
+    size_t n_rows = static_cast<size_t>(shard.weight.shape[0]);
+    std::vector<float> f32 = load_bundle_as_f32(shard, n_rows, n_cols);
+    std::vector<uint8_t> out(n_rows * ggml_row_bytes(ggml_type, n_cols));
+    if (ggml_type == kGgmlTypeBF16) {
+        auto* dst = reinterpret_cast<uint16_t*>(out.data());
+        for (size_t i = 0; i < f32.size(); ++i) dst[i] = f32_to_bf16(f32[i]);
+    } else if (ggml_type == kGgmlTypeF32) {
+        std::memcpy(out.data(), f32.data(), out.size());
+    } else {
+        quantize_f32_rows(ggml_type, f32.data(), out.data(), n_rows, n_cols);
+    }
+    return out;
+}
+
+} // namespace
+
+// Virtual stream state shared between funopen/fopencookie callbacks and VirtualGgufHandle
+class VirtualGgufStreamState {
+public:
+    std::vector<uint8_t> header_bytes;
+    uint64_t data_start_offset = 0;
+    uint64_t total_size = 0;
+    uint64_t pos = 0;
+
+    std::vector<VirtualTensorPlan> plans;
+
+    // 1-tensor / 1-shard active cache
+    int cached_tensor_idx = -1;
+    int cached_shard_idx = -1;
+    std::vector<uint8_t> cached_bytes;
+
+    int find_plan_for_rel(uint64_t rel) const {
+        if (plans.empty()) return -1;
+        size_t lo = 0, hi = plans.size();
+        while (lo + 1 < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (plans[mid].rel_offset <= rel) lo = mid;
+            else hi = mid;
+        }
+        return static_cast<int>(lo);
+    }
+
+    int read(char* dst, int len) {
+        if (len <= 0 || pos >= total_size) return 0;
+        size_t remaining = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(len), total_size - pos));
+        size_t total_read = 0;
+
+        while (total_read < remaining) {
+            if (pos < data_start_offset) {
+                size_t avail = static_cast<size_t>(data_start_offset - pos);
+                size_t take = std::min(avail, remaining - total_read);
+                if (pos < header_bytes.size()) {
+                    size_t h_take = std::min(take, header_bytes.size() - static_cast<size_t>(pos));
+                    std::memcpy(dst + total_read, header_bytes.data() + pos, h_take);
+                    if (h_take < take) {
+                        std::memset(dst + total_read + h_take, 0, take - h_take);
+                    }
+                } else {
+                    std::memset(dst + total_read, 0, take);
+                }
+                pos += take;
+                total_read += take;
+                continue;
+            }
+
+            uint64_t rel = pos - data_start_offset;
+            int idx = find_plan_for_rel(rel);
+            if (idx < 0) {
+                size_t z = remaining - total_read;
+                std::memset(dst + total_read, 0, z);
+                pos += z;
+                total_read += z;
+                break;
+            }
+
+            const auto& plan = plans[static_cast<size_t>(idx)];
+            uint64_t tensor_end = plan.rel_offset + plan.byte_size;
+
+            if (rel >= tensor_end) {
+                // Alignment padding between tensors
+                uint64_t next_off = (static_cast<size_t>(idx + 1) < plans.size())
+                                        ? plans[static_cast<size_t>(idx + 1)].rel_offset
+                                        : (total_size - data_start_offset);
+                size_t z = static_cast<size_t>(std::min<uint64_t>(next_off - rel, remaining - total_read));
+                if (z == 0) z = remaining - total_read;
+                std::memset(dst + total_read, 0, z);
+                pos += z;
+                total_read += z;
+                continue;
+            }
+
+            uint64_t in_tensor = rel - plan.rel_offset;
+
+            if (plan.xform == TensorTransform::ConcatShardsQ4_0) {
+                size_t n_cols = static_cast<size_t>(plan.gguf_dims[0]);
+                size_t rbytes = ggml_row_bytes(plan.ggml_type, n_cols);
+                uint64_t shard_base = 0;
+                int target_shard = -1;
+                uint64_t shard_bytes = 0;
+                for (size_t s = 0; s < plan.shards.size(); ++s) {
+                    uint64_t sb = static_cast<uint64_t>(plan.shards[s].weight.shape[0]) * rbytes;
+                    if (in_tensor < shard_base + sb) {
+                        target_shard = static_cast<int>(s);
+                        shard_bytes = sb;
+                        break;
+                    }
+                    shard_base += sb;
+                }
+                if (target_shard < 0) break;
+                if (cached_tensor_idx != idx || cached_shard_idx != target_shard) {
+                    cached_bytes = materialize_ple_shard_bytes(
+                        plan.shards[static_cast<size_t>(target_shard)], n_cols, plan.ggml_type);
+                    cached_tensor_idx = idx;
+                    cached_shard_idx = target_shard;
+                }
+                uint64_t in_shard = in_tensor - shard_base;
+                size_t take = static_cast<size_t>(std::min<uint64_t>(shard_bytes - in_shard, remaining - total_read));
+                std::memcpy(dst + total_read, cached_bytes.data() + in_shard, take);
+                pos += take;
+                total_read += take;
+            } else {
+                if (cached_tensor_idx != idx) {
+                    cached_bytes = materialize_tensor_bytes(plan);
+                    cached_tensor_idx = idx;
+                    cached_shard_idx = -1;
+                }
+                size_t take = static_cast<size_t>(std::min<uint64_t>(tensor_end - rel, remaining - total_read));
+                std::memcpy(dst + total_read, cached_bytes.data() + in_tensor, take);
+                pos += take;
+                total_read += take;
+            }
+        }
+        return static_cast<int>(total_read);
+    }
+
+    int64_t seek(int64_t offset, int whence) {
+        int64_t target = 0;
+        if (whence == SEEK_SET) target = offset;
+        else if (whence == SEEK_CUR) target = static_cast<int64_t>(pos) + offset;
+        else if (whence == SEEK_END) target = static_cast<int64_t>(total_size) + offset;
+        else return -1;
+        if (target < 0 || static_cast<uint64_t>(target) > total_size) return -1;
+        pos = static_cast<uint64_t>(target);
+        return target;
+    }
+};
+
+namespace {
+
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+int vgguf_read_fn(void* cookie, char* buf, int len) {
+    auto* st = static_cast<VirtualGgufStreamState*>(cookie);
+    try {
+        return st ? st->read(buf, len) : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+fpos_t vgguf_seek_fn(void* cookie, fpos_t offset, int whence) {
+    auto* st = static_cast<VirtualGgufStreamState*>(cookie);
+    if (!st) return -1;
+    return static_cast<fpos_t>(st->seek(static_cast<int64_t>(offset), whence));
+}
+
+FILE* make_virtual_file(VirtualGgufStreamState* st) {
+    return ::funopen(st, vgguf_read_fn, nullptr, vgguf_seek_fn, nullptr);
+}
+#elif defined(__linux__)
+ssize_t vgguf_read_cookie(void* cookie, char* buf, size_t len) {
+    auto* st = static_cast<VirtualGgufStreamState*>(cookie);
+    try {
+        int clamped = static_cast<int>(std::min<size_t>(len, static_cast<size_t>(INT_MAX)));
+        return st ? st->read(buf, clamped) : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int vgguf_seek_cookie(void* cookie, off64_t* offset, int whence) {
+    auto* st = static_cast<VirtualGgufStreamState*>(cookie);
+    if (!st || !offset) return -1;
+    int64_t res = st->seek(static_cast<int64_t>(*offset), whence);
+    if (res < 0) return -1;
+    *offset = static_cast<off64_t>(res);
+    return 0;
+}
+
+FILE* make_virtual_file(VirtualGgufStreamState* st) {
+    cookie_io_functions_t funcs{};
+    funcs.read = vgguf_read_cookie;
+    funcs.seek = vgguf_seek_cookie;
+    return ::fopencookie(st, "rb", funcs);
+}
+#else
+FILE* make_virtual_file(VirtualGgufStreamState*) { return nullptr; }
+#endif
+
+// Helper to parse config.json + tokenizer + tensor bundles for both HF dirs & Ollama manifests
+struct LoadedSourceModel {
+    std::string display_name;
+    JsonValue config;
+    JsonValue text_config;
+    JsonValue tokenizer_json;
+    bool has_tokenizer_json = false;
+    JsonValue tokenizer_config;
+    bool has_tokenizer_config = false;
+    JsonValue generation_config;
+    bool has_generation_config = false;
+    std::string chat_template;
+    std::string ollama_params_json;
+    std::string ollama_system_prompt;
+    uint64_t total_weight_bytes = 0;
+
+    std::map<std::string, StQuantBundle> bundles;
+    std::vector<std::pair<int, StQuantBundle>> ple_shards_indexed;
+    std::vector<StQuantBundle> ple_shards;
+    std::vector<uint64_t> ple_layer_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+};
+
+std::vector<uint64_t> read_i64_tensor_values(const StTensorEntry& ent) {
+    size_t n = static_cast<size_t>(ent.offset_end - ent.offset_begin) / 8;
+    std::vector<int64_t> tmp(n);
+    read_file_slice(ent.file_path, ent.data_start + ent.offset_begin, tmp.data(), n * 8);
+    std::vector<uint64_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint64_t>(tmp[i]);
+    return out;
+}
+
+std::string strip_model_prefixes(const std::string& raw, bool& is_skipped) {
+    is_skipped = false;
+    std::string s = raw;
+    if (starts_with(s, "visual.") || starts_with(s, "vision_tower.") || starts_with(s, "vision_model.") ||
+        starts_with(s, "model.visual.") || starts_with(s, "model.vision_tower.") ||
+        starts_with(s, "audio_tower.") || starts_with(s, "model.audio_tower.") ||
+        starts_with(s, "model.embed_vision.") || starts_with(s, "model.embed_audio.") ||
+        starts_with(s, "draft.") || starts_with(s, "mtp.") || starts_with(s, "model.mtp.")) {
+        is_skipped = true;
+        return s;
+    }
+    if (starts_with(s, "language_model.model.")) s = s.substr(21);
+    else if (starts_with(s, "model.language_model.")) s = s.substr(21);
+    else if (starts_with(s, "language_model.")) s = s.substr(15);
+    else if (starts_with(s, "model.")) s = s.substr(6);
+    return s;
+}
+
+int extract_layer_index(const std::string& s, std::string& after_layer) {
+    if (!starts_with(s, "layers.")) return -1;
+    size_t dot = s.find('.', 7);
+    if (dot == std::string::npos) return -1;
+    std::string num = s.substr(7, dot - 7);
+    for (char c : num) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return -1;
+    }
+    after_layer = s.substr(dot + 1);
+    return std::stoi(num);
+}
+
+std::string resolve_arch_name(const JsonValue& cfg, const JsonValue& tcfg) {
+    std::vector<std::string> archs;
+    const JsonValue& a = cfg.at_or_null("architectures");
+    if (a.is_array()) {
+        for (const auto& it : a.as_array()) archs.push_back(it.as_string());
+    }
+    std::string mt = ascii_lower(tcfg.at_or_null("model_type").as_string());
+    if (mt.empty()) mt = ascii_lower(cfg.at_or_null("model_type").as_string());
+
+    for (const auto& ar : archs) {
+        if (ar.find("Qwen4") != std::string::npos) return "qwen4exp";
+        if (ar.find("Qwen3_5Moe") != std::string::npos) return "qwen35moe";
+        if (ar.find("Qwen3_5") != std::string::npos) return "qwen35";
+        if (ar.find("Gemma4") != std::string::npos) return "gemma4";
+        if (ar.find("Gemma3") != std::string::npos) return "gemma3";
+        if (ar.find("Gemma2") != std::string::npos) return "gemma2";
+        if (ar.find("Qwen3Moe") != std::string::npos) return "qwen3moe";
+        if (ar.find("Qwen3") != std::string::npos) return "qwen3";
+        if (ar.find("Qwen2") != std::string::npos) return "qwen2";
+        if (ar.find("Phi3") != std::string::npos) return "phi3";
+        if (ar.find("Mistral") != std::string::npos || ar.find("Llama") != std::string::npos) return "llama";
+    }
+    if (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" || mt == "qwen4exp") return "qwen4exp";
+    if (mt == "qwen3_5_moe" || mt == "qwen3_5_moe_text") return "qwen35moe";
+    if (mt == "qwen3_5" || mt == "qwen3_5_text") return "qwen35";
+    if (mt == "gemma4" || mt == "gemma4_unified" || mt == "gemma4_unified_text" || mt == "gemma4_text") return "gemma4";
+    if (mt == "gemma3" || mt == "gemma3_text") return "gemma3";
+    if (mt == "gemma2") return "gemma2";
+    if (mt == "qwen3_moe") return "qwen3moe";
+    if (mt == "qwen3") return "qwen3";
+    if (mt == "qwen2") return "qwen2";
+    if (mt == "phi3") return "phi3";
+    if (mt == "llama" || mt == "mistral") return "llama";
+    return mt.empty() ? "llama" : mt;
+}
+
+LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool load_tensor_headers) {
+    LoadedSourceModel src;
+    if (is_regular_file(path_or_manifest) && !ends_with(path_or_manifest, ".safetensors")) {
+        OllamaManifestInfo mi;
+        std::string err;
+        if (!parse_ollama_manifest(path_or_manifest, mi, &err)) {
+            throw std::runtime_error("Invalid Ollama manifest '" + path_or_manifest + "': " + err);
+        }
+        if (mi.is_gguf) {
+            throw std::runtime_error("Manifest points to a GGUF blob, not SafeTensors: " + path_or_manifest);
+        }
+        src.display_name = mi.model_id;
+        src.total_weight_bytes = mi.total_weight_bytes;
+        src.config = JsonValue::parse(read_text_file(mi.json_blobs.at("config.json"), 8 * 1024 * 1024));
+
+        if (mi.json_blobs.count("tokenizer.json")) {
+            src.tokenizer_json = JsonValue::parse(read_text_file(mi.json_blobs.at("tokenizer.json"), 128 * 1024 * 1024));
+            src.has_tokenizer_json = true;
+        } else if (mi.json_blobs.count("tokenizer-compat/tokenizer.json")) {
+            src.tokenizer_json = JsonValue::parse(read_text_file(mi.json_blobs.at("tokenizer-compat/tokenizer.json"), 128 * 1024 * 1024));
+            src.has_tokenizer_json = true;
+        }
+        if (mi.json_blobs.count("tokenizer_config.json")) {
+            src.tokenizer_config = JsonValue::parse(read_text_file(mi.json_blobs.at("tokenizer_config.json"), 8 * 1024 * 1024));
+            src.has_tokenizer_config = true;
+        }
+        if (mi.json_blobs.count("generation_config.json")) {
+            src.generation_config = JsonValue::parse(read_text_file(mi.json_blobs.at("generation_config.json"), 4 * 1024 * 1024));
+            src.has_generation_config = true;
+        }
+        if (!mi.template_blob_path.empty() && is_regular_file(mi.template_blob_path)) {
+            src.chat_template = read_text_file(mi.template_blob_path, 1024 * 1024);
+        }
+
+        if (load_tensor_headers) {
+            for (const auto& [lname, bpath] : mi.tensor_blobs) {
+                bool skipped = false;
+                strip_model_prefixes(lname, skipped);
+                if (skipped) continue;
+
+                std::map<std::string, StTensorEntry> raw;
+                std::map<std::string, std::string> meta;
+                parse_safetensors_header(bpath, raw, meta);
+
+                if (lname.find(".ngram_embedding.shard_") != std::string::npos) {
+                    int sidx = 0;
+                    size_t pos = lname.rfind("shard_");
+                    if (pos != std::string::npos) sidx = std::atoi(lname.c_str() + pos + 6);
+                    std::map<std::string, StQuantBundle> shard_map;
+                    add_bundle_from_entries(lname, raw, meta, shard_map);
+                    for (auto& [sname, sb] : shard_map) {
+                        src.ple_shards_indexed.emplace_back(sidx, std::move(sb));
+                    }
+                    continue;
+                }
+                if (ends_with(lname, "ple_embedding.layer_multipliers")) {
+                    if (!raw.empty()) src.ple_layer_multipliers = read_i64_tensor_values(raw.begin()->second);
+                    continue;
+                }
+                if (ends_with(lname, "ple_embedding.ngram_heads_offsets")) {
+                    if (!raw.empty()) src.ple_head_offsets = read_i64_tensor_values(raw.begin()->second);
+                    continue;
+                }
+                if (ends_with(lname, "ple_embedding.ngram_heads_vocab_sizes")) {
+                    if (!raw.empty()) src.ple_head_vocab_sizes = read_i64_tensor_values(raw.begin()->second);
+                    continue;
+                }
+
+                add_bundle_from_entries(lname, raw, meta, src.bundles);
+            }
+        }
+    } else {
+        // Standard HuggingFace SafeTensors directory (or single .safetensors file inside one)
+        std::string dir = is_dir(path_or_manifest) ? path_or_manifest : parent_path(path_or_manifest);
+        src.display_name = base_name(dir);
+        std::string cfg_path = join_path(dir, "config.json");
+        src.config = JsonValue::parse(read_text_file(cfg_path, 8 * 1024 * 1024));
+
+        std::string tok_path = join_path(dir, "tokenizer.json");
+        if (!is_regular_file(tok_path)) {
+            std::string compat = join_path(dir, "tokenizer-compat/tokenizer.json");
+            if (is_regular_file(compat)) tok_path = compat;
+        }
+        if (is_regular_file(tok_path)) {
+            src.tokenizer_json = JsonValue::parse(read_text_file(tok_path, 128 * 1024 * 1024));
+            src.has_tokenizer_json = true;
+        }
+        std::string tcfg_path = join_path(dir, "tokenizer_config.json");
+        if (is_regular_file(tcfg_path)) {
+            src.tokenizer_config = JsonValue::parse(read_text_file(tcfg_path, 8 * 1024 * 1024));
+            src.has_tokenizer_config = true;
+        }
+        std::string gcfg_path = join_path(dir, "generation_config.json");
+        if (is_regular_file(gcfg_path)) {
+            src.generation_config = JsonValue::parse(read_text_file(gcfg_path, 4 * 1024 * 1024));
+            src.has_generation_config = true;
+        }
+
+        DIR* d = ::opendir(dir.c_str());
+        std::vector<std::string> st_files;
+        if (d) {
+            while (dirent* ent = ::readdir(d)) {
+                std::string nm = ent->d_name;
+                if (!nm.empty() && nm[0] != '.' && ends_with(nm, ".safetensors")) {
+                    std::string fp = join_path(dir, nm);
+                    uint64_t fsz = 0;
+                    if (is_regular_file(fp, &fsz)) {
+                        src.total_weight_bytes += fsz;
+                        st_files.push_back(std::move(fp));
+                    }
+                }
+            }
+            ::closedir(d);
+        }
+        std::sort(st_files.begin(), st_files.end());
+
+        if (load_tensor_headers) {
+            std::map<std::string, StTensorEntry> all_raw;
+            std::map<std::string, std::string> last_meta;
+            for (const auto& sf : st_files) {
+                parse_safetensors_header(sf, all_raw, last_meta);
+            }
+            add_bundle_from_entries("", all_raw, last_meta, src.bundles);
+            // Pull out PLE shard / hash constants if present in HF layout
+            std::vector<std::string> to_erase;
+            for (auto& [k, b] : src.bundles) {
+                if (k.find(".ngram_embedding.shard_") != std::string::npos) {
+                    int sidx = 0;
+                    size_t pos = k.rfind("shard_");
+                    if (pos != std::string::npos) sidx = std::atoi(k.c_str() + pos + 6);
+                    src.ple_shards_indexed.emplace_back(sidx, b);
+                    to_erase.push_back(k);
+                } else if (ends_with(k, "ple_embedding.layer_multipliers")) {
+                    src.ple_layer_multipliers = read_i64_tensor_values(b.weight);
+                    to_erase.push_back(k);
+                } else if (ends_with(k, "ple_embedding.ngram_heads_offsets")) {
+                    src.ple_head_offsets = read_i64_tensor_values(b.weight);
+                    to_erase.push_back(k);
+                } else if (ends_with(k, "ple_embedding.ngram_heads_vocab_sizes")) {
+                    src.ple_head_vocab_sizes = read_i64_tensor_values(b.weight);
+                    to_erase.push_back(k);
+                }
+            }
+            for (const auto& k : to_erase) src.bundles.erase(k);
+        }
+    }
+
+    // Sort PLE shards numerically by shard_N index
+    if (!src.ple_shards_indexed.empty()) {
+        std::sort(src.ple_shards_indexed.begin(), src.ple_shards_indexed.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        src.ple_shards.reserve(src.ple_shards_indexed.size());
+        for (auto& [idx, sb] : src.ple_shards_indexed) {
+            (void)idx;
+            src.ple_shards.push_back(std::move(sb));
+        }
+    }
+
+    if (src.config.contains("text_config") && src.config.at_or_null("text_config").is_object()) {
+        src.text_config = src.config.at_or_null("text_config");
+    } else {
+        src.text_config = src.config;
+    }
+    return src;
+}
+
+int64_t get_hparam_int(const LoadedSourceModel& src, std::initializer_list<const char*> keys, int64_t def = 0) {
+    for (const char* k : keys) {
+        if (src.text_config.contains(k) && src.text_config.at_or_null(k).is_number()) {
+            return src.text_config.at_or_null(k).as_int(def);
+        }
+        if (src.config.contains(k) && src.config.at_or_null(k).is_number()) {
+            return src.config.at_or_null(k).as_int(def);
+        }
+    }
+    return def;
+}
+
+double get_hparam_double(const LoadedSourceModel& src, std::initializer_list<const char*> keys, double def = 0.0) {
+    for (const char* k : keys) {
+        if (src.text_config.contains(k) && src.text_config.at_or_null(k).is_number()) {
+            return src.text_config.at_or_null(k).as_double(def);
+        }
+        if (src.config.contains(k) && src.config.at_or_null(k).is_number()) {
+            return src.config.at_or_null(k).as_double(def);
+        }
+    }
+    return def;
+}
+
+bool get_hparam_bool(const LoadedSourceModel& src, std::initializer_list<const char*> keys, bool def = false) {
+    for (const char* k : keys) {
+        if (src.text_config.contains(k) && src.text_config.at_or_null(k).is_bool()) {
+            return src.text_config.at_or_null(k).as_bool(def);
+        }
+        if (src.config.contains(k) && src.config.at_or_null(k).is_bool()) {
+            return src.config.at_or_null(k).as_bool(def);
+        }
+    }
+    return def;
+}
+
+std::string encode_spaces_for_gguf_merge(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == ' ') {
+            // U+0120 ('Ġ') in UTF-8: 0xC4 0xA0 (matches llama.cpp SpecialVocab)
+            out.push_back(static_cast<char>(0xC4));
+            out.push_back(static_cast<char>(0xA0));
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+int32_t find_token_id_by_value(const JsonValue& tok_json,
+                                const JsonValue& val,
+                                const std::map<std::string, int32_t>& tok_to_id) {
+    if (val.is_int()) return static_cast<int32_t>(val.as_int(-1));
+    std::string s;
+    if (val.is_string()) s = val.as_string();
+    else if (val.is_object()) s = val.at_or_null("content").as_string();
+    if (!s.empty()) {
+        auto it = tok_to_id.find(s);
+        if (it != tok_to_id.end()) return it->second;
+    }
+    (void)tok_json;
+    return -1;
+}
+
+void write_tokenizer_kv(GgufHeaderWriter& gw,
+                        const LoadedSourceModel& src,
+                        const std::string& arch,
+                        uint32_t config_vocab_size) {
+    if (!src.has_tokenizer_json) {
+        throw std::runtime_error("Model is missing tokenizer.json");
+    }
+    const JsonValue& mod = src.tokenizer_json.at_or_null("model");
+    std::string mod_type = ascii_lower(mod.at_or_null("type").as_string_or("BPE"));
+
+    int32_t max_id = static_cast<int32_t>(config_vocab_size) - 1;
+    std::map<int32_t, std::string> id_to_tok;
+    std::map<std::string, int32_t> tok_to_id;
+    std::map<int32_t, float> id_to_score;
+    std::set<int32_t> special_ids;
+
+    const JsonValue& vocab_val = mod.at_or_null("vocab");
+    if (vocab_val.is_object()) {
+        for (const auto& [t, idv] : vocab_val.as_object()) {
+            int32_t id = static_cast<int32_t>(idv.as_int(0));
+            id_to_tok[id] = t;
+            tok_to_id[t] = id;
+            max_id = std::max(max_id, id);
+        }
+    } else if (vocab_val.is_array()) {
+        int32_t idx = 0;
+        for (const auto& entry : vocab_val.as_array()) {
+            if (entry.is_array() && !entry.as_array().empty()) {
+                std::string t = entry.as_array()[0].as_string();
+                float sc = (entry.as_array().size() > 1) ? static_cast<float>(entry.as_array()[1].as_double(0.0)) : 0.0f;
+                id_to_tok[idx] = t;
+                tok_to_id[t] = idx;
+                id_to_score[idx] = sc;
+                max_id = std::max(max_id, idx);
+            }
+            ++idx;
+        }
+    }
+
+    const JsonValue& added_arr = src.tokenizer_json.at_or_null("added_tokens");
+    std::set<int32_t> added_user_defined;
+    if (added_arr.is_array()) {
+        for (const auto& at : added_arr.as_array()) {
+            if (!at.is_object()) continue;
+            int32_t id = static_cast<int32_t>(at.at_or_null("id").as_int(-1));
+            std::string content = at.at_or_null("content").as_string();
+            bool is_spec = at.at_or_null("special").as_bool(false);
+            if (id >= 0 && !content.empty()) {
+                id_to_tok[id] = content;
+                tok_to_id[content] = id;
+                max_id = std::max(max_id, id);
+                if (is_spec) special_ids.insert(id);
+                else added_user_defined.insert(id);
+            }
+        }
+    }
+
+    const size_t n_vocab = static_cast<size_t>(std::max<int32_t>(1, max_id + 1));
+    std::vector<std::string> tokens(n_vocab);
+    std::vector<float> scores(n_vocab, -1000.0f);
+    std::vector<int32_t> toktypes(n_vocab, kTokenNormal);
+
+    static const std::set<std::string> kGemma4VisibleTokens = {
+        "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
+        "<|tool_response>", "<tool_response|>", "<|\"|>"
+    };
+
+    for (size_t i = 0; i < n_vocab; ++i) {
+        int32_t id = static_cast<int32_t>(i);
+        auto it = id_to_tok.find(id);
+        if (it == id_to_tok.end()) {
+            tokens[i] = "[PAD" + std::to_string(i) + "]";
+            toktypes[i] = kTokenUnused;
+            continue;
+        }
+        tokens[i] = it->second;
+        if (id_to_score.count(id)) scores[i] = id_to_score[id];
+
+        const std::string& t = tokens[i];
+        if (arch == "gemma4" && kGemma4VisibleTokens.count(t)) {
+            toktypes[i] = kTokenUserDefined;
+        } else if (t.size() == 6 && starts_with(t, "<0x") && t.back() == '>') {
+            toktypes[i] = kTokenByte;
+        } else if (special_ids.count(id)) {
+            toktypes[i] = kTokenControl;
+        } else if (added_user_defined.count(id)) {
+            toktypes[i] = kTokenUserDefined;
+        } else {
+            toktypes[i] = kTokenNormal;
+        }
+    }
+
+    std::string gguf_tok_model = "gpt2";
+    if (arch == "gemma4") gguf_tok_model = "gemma4";
+    else if (mod_type == "unigram") gguf_tok_model = "llama";
+
+    gw.add_kv_string("tokenizer.ggml.model", gguf_tok_model);
+    gw.add_kv_array_str("tokenizer.ggml.tokens", tokens);
+    gw.add_kv_array_f32("tokenizer.ggml.scores", scores);
+    gw.add_kv_array_i32("tokenizer.ggml.token_type", toktypes);
+
+    if (mod_type == "bpe") {
+        const JsonValue& merges_val = mod.at_or_null("merges");
+        if (merges_val.is_array() && !merges_val.as_array().empty()) {
+            std::vector<std::string> merges;
+            merges.reserve(merges_val.as_array().size());
+            for (const auto& m : merges_val.as_array()) {
+                if (m.is_string()) {
+                    merges.push_back(m.as_string());
+                } else if (m.is_array() && m.as_array().size() == 2) {
+                    std::string p0 = encode_spaces_for_gguf_merge(m.as_array()[0].as_string());
+                    std::string p1 = encode_spaces_for_gguf_merge(m.as_array()[1].as_string());
+                    merges.push_back(std::move(p0) + " " + std::move(p1));
+                }
+            }
+            if (!merges.empty()) {
+                gw.add_kv_array_str("tokenizer.ggml.merges", merges);
+            }
+        }
+    }
+
+    std::string tok_pre;
+    if (arch == "gemma4") {
+        tok_pre = "gemma4";
+    } else if (arch == "qwen4exp") {
+        tok_pre = mod.at_or_null("ignore_merges").as_bool(false) ? "qwen4" : "qwen35";
+    } else if (arch == "qwen35" || arch == "qwen35moe") {
+        tok_pre = "qwen35";
+    } else if (arch == "qwen2" || arch == "qwen3" || arch == "qwen3moe") {
+        tok_pre = "qwen2";
+    } else if (arch == "llama") {
+        tok_pre = "llama-bpe";
+    } else {
+        tok_pre = "default";
+    }
+    if (gguf_tok_model != "llama") {
+        gw.add_kv_string("tokenizer.ggml.pre", tok_pre);
+    }
+
+    int32_t bos_id = -1;
+    int32_t eos_id = -1;
+    int32_t pad_id = -1;
+    if (src.has_tokenizer_config) {
+        bos_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("bos_token"), tok_to_id);
+        eos_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("eos_token"), tok_to_id);
+        pad_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("pad_token"), tok_to_id);
+    }
+    if (bos_id < 0 && src.has_generation_config) {
+        bos_id = static_cast<int32_t>(src.generation_config.at_or_null("bos_token_id").as_int(-1));
+    }
+    if (bos_id < 0) {
+        int64_t c_bos = get_hparam_int(src, {"bos_token_id"}, -1);
+        if (c_bos >= 0) bos_id = static_cast<int32_t>(c_bos);
+    }
+    if (eos_id < 0 && src.has_generation_config) {
+        const JsonValue& ev = src.generation_config.at_or_null("eos_token_id");
+        if (ev.is_int()) eos_id = static_cast<int32_t>(ev.as_int(-1));
+        else if (ev.is_array() && !ev.as_array().empty()) eos_id = static_cast<int32_t>(ev.as_array()[0].as_int(-1));
+    }
+    if (eos_id < 0) {
+        int64_t c_eos = get_hparam_int(src, {"eos_token_id"}, -1);
+        if (c_eos >= 0) eos_id = static_cast<int32_t>(c_eos);
+    }
+    if (pad_id < 0 && src.has_generation_config) {
+        pad_id = static_cast<int32_t>(src.generation_config.at_or_null("pad_token_id").as_int(-1));
+    }
+
+    if (bos_id >= 0) gw.add_kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(bos_id));
+    if (eos_id >= 0) gw.add_kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(eos_id));
+    if (pad_id >= 0) gw.add_kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(pad_id));
+
+    if (arch == "gemma4") {
+        gw.add_kv_bool("tokenizer.ggml.add_space_prefix", false);
+        gw.add_kv_bool("tokenizer.ggml.add_bos_token", true);
+    } else if (src.has_tokenizer_config && src.tokenizer_config.contains("add_bos_token")) {
+        gw.add_kv_bool("tokenizer.ggml.add_bos_token",
+                       src.tokenizer_config.at_or_null("add_bos_token").as_bool(false));
+    }
+
+    if (src.has_generation_config && src.generation_config.contains("suppress_tokens")) {
+        const JsonValue& sup = src.generation_config.at_or_null("suppress_tokens");
+        if (sup.is_array() && !sup.as_array().empty()) {
+            std::vector<int32_t> sup_ids;
+            for (const auto& sv : sup.as_array()) sup_ids.push_back(static_cast<int32_t>(sv.as_int(0)));
+            gw.add_kv_array_i32("tokenizer.ggml.suppress_tokens", sup_ids);
+        }
+    }
+
+    if (src.has_tokenizer_config && src.tokenizer_config.contains("chat_template") &&
+        src.tokenizer_config.at_or_null("chat_template").is_string()) {
+        gw.add_kv_string("tokenizer.chat_template", src.tokenizer_config.at_or_null("chat_template").as_string());
+    }
+}
+
+std::vector<uint64_t> gguf_dims_for_bundle(const StQuantBundle& b, bool squeeze_1d = false) {
+    const auto& shp = b.weight.shape;
+    std::vector<uint64_t> out;
+    if (shp.empty()) {
+        out.push_back(1);
+        return out;
+    }
+    // Reverse SafeTensors dims into GGUF dims, unpacking packed U32 cols
+    for (size_t i = shp.size(); i-- > 0;) {
+        uint64_t d = static_cast<uint64_t>(shp[i]);
+        if (i + 1 == shp.size()) {
+            if (b.quant_type == "nvfp4") d *= 8;
+            else if (b.quant_type == "mxfp8") d *= 4;
+        }
+        if (squeeze_1d && d == 1 && shp.size() > 1) continue;
+        out.push_back(d);
+    }
+    if (out.empty()) out.push_back(1);
+    return out;
+}
+
+uint32_t choose_ggml_type(const StQuantBundle& b, bool is_norm_or_1d, bool is_embed, bool is_gate_router) {
+    if (is_norm_or_1d) return kGgmlTypeF32;
+    if (is_embed) {
+        if (b.quant_type == "nvfp4") return kGgmlTypeQ8_0;
+        if (b.quant_type == "mxfp8") return kGgmlTypeQ8_0;
+        if (b.weight.dtype == "F32") return kGgmlTypeF32;
+        if (b.weight.dtype == "F16") return kGgmlTypeF16;
+        return kGgmlTypeBF16;
+    }
+    if (is_gate_router) {
+        if (b.quant_type == "nvfp4" || b.quant_type == "mxfp8") return kGgmlTypeQ8_0;
+        if (b.weight.dtype == "F32") return kGgmlTypeF32;
+        return kGgmlTypeF32;
+    }
+    if (b.quant_type == "nvfp4") {
+        uint64_t ncols = static_cast<uint64_t>(b.weight.shape.back()) * 8;
+        if (ncols % 64 == 0) return kGgmlTypeNVFP4;
+        return kGgmlTypeQ8_0;
+    }
+    if (b.quant_type == "mxfp8") {
+        uint64_t ncols = static_cast<uint64_t>(b.weight.shape.back()) * 4;
+        if (ncols % 32 == 0) return kGgmlTypeQ8_0;
+        return kGgmlTypeBF16;
+    }
+    if (b.weight.dtype == "F32") return kGgmlTypeF32;
+    if (b.weight.dtype == "F16") return kGgmlTypeF16;
+    return kGgmlTypeBF16;
+}
+
+} // namespace
+
+bool is_huggingface_safetensors_dir(const std::string& path) {
+    if (!is_dir(path)) return false;
+    if (!is_regular_file(join_path(path, "config.json"))) return false;
+    DIR* d = ::opendir(path.c_str());
+    if (!d) return false;
+    bool found_st = false;
+    while (dirent* ent = ::readdir(d)) {
+        std::string nm = ent->d_name;
+        if (!nm.empty() && nm[0] != '.' && ends_with(nm, ".safetensors") &&
+            is_regular_file(join_path(path, nm))) {
+            found_st = true;
+            break;
+        }
+    }
+    ::closedir(d);
+    return found_st;
+}
+
+bool is_ollama_models_root(const std::string& dir_path) {
+    if (!is_dir(dir_path)) return false;
+    return is_dir(join_path(dir_path, "blobs")) &&
+           (is_dir(join_path(dir_path, "manifests")) || is_dir(join_path(dir_path, "manifests-v2")));
+}
+
+bool parse_ollama_manifest(const std::string& manifest_path,
+                           OllamaManifestInfo& out,
+                           std::string* err) {
+    uint64_t sz = 0;
+    if (!is_regular_file(manifest_path, &sz) || sz == 0 || sz > 16ULL * 1024ULL * 1024ULL) {
+        if (err) *err = "Not a valid manifest file size";
+        return false;
+    }
+    std::string store_root = find_ollama_store_root(manifest_path);
+    if (store_root.empty()) {
+        if (err) *err = "Could not locate Ollama blobs/ directory for manifest";
+        return false;
+    }
+    std::string text;
+    try {
+        text = read_text_file(manifest_path, 16 * 1024 * 1024);
+    } catch (const std::exception& e) {
+        if (err) *err = e.what();
+        return false;
+    }
+    size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos || text[first] != '{') {
+        if (err) *err = "Manifest does not start with JSON object";
+        return false;
+    }
+
+    JsonValue root;
+    try {
+        root = JsonValue::parse(text);
+    } catch (const std::exception& e) {
+        if (err) *err = e.what();
+        return false;
+    }
+
+    std::string model_id = derive_ollama_model_id(manifest_path, store_root);
+    std::string mt = root.at_or_null("mediaType").as_string();
+    if (mt == "application/vnd.ollama.manifest.list.v2+json" || root.contains("manifests")) {
+        const JsonValue& list = root.at_or_null("manifests");
+        if (!list.is_array()) {
+            if (err) *err = "Manifest list missing 'manifests' array";
+            return false;
+        }
+        // Check gguf variants first if blobs exist locally, otherwise safetensors variants
+        std::vector<std::string> ordered_digests;
+        for (const auto& item : list.as_array()) {
+            if (item.at_or_null("format").as_string() == "gguf") {
+                std::string d = item.at_or_null("digest").as_string();
+                if (!d.empty()) ordered_digests.push_back(d);
+            }
+        }
+        for (const auto& item : list.as_array()) {
+            if (item.at_or_null("format").as_string() != "gguf") {
+                std::string d = item.at_or_null("digest").as_string();
+                if (!d.empty()) ordered_digests.push_back(d);
+            }
+        }
+        std::string blobs_dir = join_path(store_root, "blobs");
+        for (const auto& dig : ordered_digests) {
+            std::string cand_path = join_path(blobs_dir, digest_to_blob_name(dig));
+            if (!is_regular_file(cand_path)) continue;
+            try {
+                JsonValue sub = JsonValue::parse(read_text_file(cand_path, 16 * 1024 * 1024));
+                if (parse_v2_manifest_object(sub, store_root, model_id, out, err)) {
+                    return true;
+                }
+            } catch (...) {
+            }
+        }
+        if (err && err->empty()) *err = "No locally available variant in manifest list";
+        return false;
+    }
+
+    return parse_v2_manifest_object(root, store_root, model_id, out, err);
+}
+
+std::vector<DiscoveredOllamaModel> discover_ollama_models(const std::string& store_root) {
+    std::vector<DiscoveredOllamaModel> result;
+    std::set<std::string> seen_ids;
+    std::vector<std::string> candidates;
+
+    for (const char* sub : {"manifests", "manifests-v2"}) {
+        std::string p = join_path(store_root, sub);
+        if (is_dir(p)) collect_files_recursive(p, candidates);
+    }
+
+    for (const auto& mf : candidates) {
+        OllamaManifestInfo mi;
+        if (!parse_ollama_manifest(mf, mi, nullptr)) continue;
+        if (seen_ids.count(mi.model_id)) continue;
+        seen_ids.insert(mi.model_id);
+        result.push_back({mi.model_id, mf});
+    }
+    return result;
+}
+
+ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias) {
+    LoadedSourceModel src = load_source_model(path, false);
+    std::string arch = resolve_arch_name(src.config, src.text_config);
+
+    uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
+    uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
+
+    ModelMetadata meta;
+    meta.model_name = alias.empty() ? src.display_name : alias;
+    meta.architecture = arch;
+    meta.format = "safetensors";
+    meta.quantization = "SafeTensors";
+    meta.path = path;
+    meta.vocab_size = vocab_size;
+    meta.max_context_tokens = ctx_len;
+    meta.weight_bytes = src.total_weight_bytes;
+    meta.is_photon = false;
+    meta.supports_prefix_cache = true;
+    meta.extra_details["backend"] = "llama.cpp";
+    return meta;
+}
+
+ModelMetadata probe_ollama_manifest_metadata(const std::string& manifest_path, const std::string& alias) {
+    OllamaManifestInfo mi;
+    std::string err;
+    if (!parse_ollama_manifest(manifest_path, mi, &err)) {
+        throw std::runtime_error("Invalid Ollama manifest '" + manifest_path + "': " + err);
+    }
+    if (mi.is_gguf) {
+        ModelMetadata meta = probe_model_metadata(mi.gguf_blob_path, alias.empty() ? mi.model_id : alias);
+        meta.path = manifest_path;
+        meta.extra_details["ollama_blob"] = mi.gguf_blob_path;
+        return meta;
+    }
+
+    ModelMetadata meta = probe_safetensors_metadata(manifest_path, alias.empty() ? mi.model_id : alias);
+    if (!mi.file_type.empty()) {
+        meta.quantization = mi.file_type;
+    } else if (mi.config_blob_path.size() > 0) {
+        try {
+            JsonValue cfg = JsonValue::parse(read_text_file(mi.config_blob_path, 4 * 1024 * 1024));
+            std::string ft = cfg.at_or_null("file_type").as_string();
+            if (!ft.empty()) meta.quantization = ft;
+        } catch (...) {
+        }
+    }
+    if (meta.quantization == "SafeTensors" && !mi.tensor_blobs.empty()) {
+        try {
+            std::map<std::string, StTensorEntry> raw;
+            std::map<std::string, std::string> fmeta;
+            // Inspect first non-tiny tensor blob or any quant_type hint
+            for (size_t i = 0; i < std::min<size_t>(mi.tensor_blobs.size(), 8); ++i) {
+                parse_safetensors_header(mi.tensor_blobs[i].second, raw, fmeta);
+                if (fmeta.count("quant_type")) {
+                    meta.quantization = ascii_lower(fmeta.at("quant_type"));
+                    break;
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return meta;
+}
+
+VirtualGgufHandle::~VirtualGgufHandle() {
+    close();
+}
+
+VirtualGgufHandle::VirtualGgufHandle(VirtualGgufHandle&& other) noexcept
+    : fp(other.fp),
+      state(std::move(other.state)),
+      chat_template_override(std::move(other.chat_template_override)),
+      resolved_arch(std::move(other.resolved_arch)),
+      resolved_name(std::move(other.resolved_name)),
+      total_weight_bytes(other.total_weight_bytes) {
+    other.fp = nullptr;
+}
+
+VirtualGgufHandle& VirtualGgufHandle::operator=(VirtualGgufHandle&& other) noexcept {
+    if (this != &other) {
+        close();
+        fp = other.fp;
+        state = std::move(other.state);
+        chat_template_override = std::move(other.chat_template_override);
+        resolved_arch = std::move(other.resolved_arch);
+        resolved_name = std::move(other.resolved_name);
+        total_weight_bytes = other.total_weight_bytes;
+        other.fp = nullptr;
+    }
+    return *this;
+}
+
+void VirtualGgufHandle::rewind() {
+    if (fp) {
+        std::rewind(fp);
+    }
+    if (state) {
+        state->pos = 0;
+        state->cached_tensor_idx = -1;
+        state->cached_shard_idx = -1;
+        state->cached_bytes.clear();
+    }
+}
+
+void VirtualGgufHandle::close() {
+    if (fp) {
+        std::fclose(fp);
+        fp = nullptr;
+    }
+    state.reset();
+}
+
+VirtualGgufHandle open_safetensors_as_virtual_gguf(const std::string& path_or_manifest, bool verbose) {
+    (void)verbose;
+    LoadedSourceModel src = load_source_model(path_or_manifest, true);
+    std::string arch = resolve_arch_name(src.config, src.text_config);
+
+    uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
+    uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
+    uint32_t n_layers = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers"}, 0));
+    uint32_t n_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_attention_heads"}, 0));
+    uint32_t n_kv_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_key_value_heads"}, n_heads));
+    uint32_t n_ff = static_cast<uint32_t>(get_hparam_int(src, {"intermediate_size"}, 0));
+    uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
+    float rms_eps = static_cast<float>(get_hparam_double(src, {"rms_norm_eps"}, 1e-6));
+    uint32_t head_dim = static_cast<uint32_t>(get_hparam_int(src, {"head_dim"}, n_heads > 0 ? (n_embd / n_heads) : 128));
+
+    double rope_theta = get_hparam_double(src, {"rope_theta"}, 10000.0);
+    double partial_rot = get_hparam_double(src, {"partial_rotary_factor"}, 1.0);
+    const JsonValue& rope_params = src.text_config.at_or_null("rope_parameters");
+    if (rope_params.is_object()) {
+        if (rope_params.contains("rope_theta")) rope_theta = rope_params.at_or_null("rope_theta").as_double(rope_theta);
+        if (rope_params.contains("partial_rotary_factor")) {
+            partial_rot = rope_params.at_or_null("partial_rotary_factor").as_double(partial_rot);
+        }
+    }
+
+    GgufHeaderWriter gw;
+    gw.reserve_header_placeholder();
+
+    gw.add_kv_string("general.architecture", arch);
+    gw.add_kv_string("general.name", src.display_name);
+    gw.add_kv_u32(arch + ".context_length", ctx_len);
+    gw.add_kv_u32(arch + ".embedding_length", n_embd);
+    gw.add_kv_u32(arch + ".block_count", n_layers);
+    gw.add_kv_u32(arch + ".attention.head_count", n_heads);
+    gw.add_kv_f32(arch + ".attention.layer_norm_rms_epsilon", rms_eps);
+
+    uint32_t lin_k_heads = static_cast<uint32_t>(get_hparam_int(src, {"linear_num_key_heads"}, 0));
+    uint32_t lin_v_heads = static_cast<uint32_t>(get_hparam_int(src, {"linear_num_value_heads"}, 0));
+    uint32_t lin_v_hdim = static_cast<uint32_t>(get_hparam_int(src, {"linear_value_head_dim"}, 128));
+
+    if (arch == "gemma4") {
+        uint32_t global_hdim = static_cast<uint32_t>(get_hparam_int(src, {"global_head_dim"}, head_dim));
+        uint32_t kv_global = static_cast<uint32_t>(get_hparam_int(src, {"num_global_key_value_heads"}, n_kv_heads));
+        uint32_t shared_kv = static_cast<uint32_t>(get_hparam_int(src, {"num_kv_shared_layers"}, 0));
+        uint32_t swa = static_cast<uint32_t>(get_hparam_int(src, {"sliding_window"}, 1024));
+        uint32_t pl_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size_per_layer_input"}, 0));
+        float softcap = static_cast<float>(get_hparam_double(src, {"final_logit_softcapping"}, 30.0));
+        bool double_wide = get_hparam_bool(src, {"use_double_wide_mlp"}, false);
+
+        std::vector<uint8_t> swa_pattern;
+        std::vector<uint32_t> kv_heads_arr;
+        const JsonValue& lt = src.text_config.at_or_null("layer_types");
+        if (lt.is_array() && !lt.as_array().empty()) {
+            for (const auto& t : lt.as_array()) {
+                bool is_swa = (t.as_string() == "sliding_attention");
+                swa_pattern.push_back(is_swa ? 1 : 0);
+                kv_heads_arr.push_back(is_swa ? n_kv_heads : kv_global);
+            }
+        } else {
+            for (uint32_t i = 0; i < n_layers; ++i) {
+                swa_pattern.push_back(1);
+                kv_heads_arr.push_back(n_kv_heads);
+            }
+        }
+
+        if (double_wide && shared_kv > 0 && n_layers > shared_kv) {
+            std::vector<uint32_t> nff_arr(n_layers, n_ff);
+            for (uint32_t i = n_layers - shared_kv; i < n_layers; ++i) nff_arr[i] = n_ff * 2;
+            gw.add_kv_array_u32(arch + ".feed_forward_length", nff_arr);
+        } else {
+            gw.add_kv_u32(arch + ".feed_forward_length", n_ff);
+        }
+
+        gw.add_kv_array_u32(arch + ".attention.head_count_kv", kv_heads_arr);
+        gw.add_kv_u32(arch + ".attention.key_length", global_hdim);
+        gw.add_kv_u32(arch + ".attention.value_length", global_hdim);
+        gw.add_kv_u32(arch + ".attention.key_length_swa", head_dim);
+        gw.add_kv_u32(arch + ".attention.value_length_swa", head_dim);
+        gw.add_kv_u32(arch + ".attention.sliding_window", swa);
+        gw.add_kv_array_bool(arch + ".attention.sliding_window_pattern", swa_pattern);
+        gw.add_kv_u32(arch + ".attention.shared_kv_layers", shared_kv);
+        gw.add_kv_u32(arch + ".embedding_length_per_layer_input", pl_embd);
+        gw.add_kv_f32(arch + ".final_logit_softcapping", softcap);
+
+        double full_theta = 1000000.0;
+        double swa_theta = 10000.0;
+        double full_partial = 0.25;
+        double swa_partial = 1.0;
+        if (rope_params.is_object()) {
+            const JsonValue& fa = rope_params.at_or_null("full_attention");
+            const JsonValue& sa = rope_params.at_or_null("sliding_attention");
+            if (fa.is_object()) {
+                full_theta = fa.at_or_null("rope_theta").as_double(full_theta);
+                full_partial = fa.at_or_null("partial_rotary_factor").as_double(full_partial);
+            }
+            if (sa.is_object()) {
+                swa_theta = sa.at_or_null("rope_theta").as_double(swa_theta);
+                swa_partial = sa.at_or_null("partial_rotary_factor").as_double(swa_partial);
+            }
+        }
+        gw.add_kv_f32(arch + ".rope.freq_base", static_cast<float>(full_theta));
+        gw.add_kv_f32(arch + ".rope.freq_base_swa", static_cast<float>(swa_theta));
+        gw.add_kv_u32(arch + ".rope.dimension_count", global_hdim);
+        gw.add_kv_u32(arch + ".rope.dimension_count_swa",
+                      static_cast<uint32_t>(std::round(static_cast<double>(head_dim) * swa_partial)));
+        (void)full_partial;
+    } else {
+        gw.add_kv_u32(arch + ".feed_forward_length", n_ff);
+        gw.add_kv_u32(arch + ".attention.head_count_kv", n_kv_heads);
+        gw.add_kv_u32(arch + ".attention.key_length", head_dim);
+        gw.add_kv_u32(arch + ".attention.value_length", head_dim);
+        gw.add_kv_f32(arch + ".rope.freq_base", static_cast<float>(rope_theta));
+        gw.add_kv_u32(arch + ".rope.dimension_count",
+                      static_cast<uint32_t>(std::round(static_cast<double>(head_dim) * partial_rot)));
+    }
+
+    if (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp") {
+        std::vector<int32_t> mrope = {11, 11, 10, 0};
+        if (rope_params.is_object() && rope_params.at_or_null("mrope_section").is_array()) {
+            const auto& ms = rope_params.at_or_null("mrope_section").as_array();
+            for (size_t i = 0; i < std::min<size_t>(4, ms.size()); ++i) {
+                mrope[i] = static_cast<int32_t>(ms[i].as_int(0));
+            }
+        }
+        gw.add_kv_array_i32(arch + ".rope.dimension_sections", mrope);
+
+        uint32_t conv_k = static_cast<uint32_t>(get_hparam_int(src, {"linear_conv_kernel_dim"}, 4));
+        uint32_t k_hdim = static_cast<uint32_t>(get_hparam_int(src, {"linear_key_head_dim"}, 128));
+        gw.add_kv_u32(arch + ".ssm.conv_kernel", conv_k);
+        gw.add_kv_u32(arch + ".ssm.state_size", k_hdim);
+        gw.add_kv_u32(arch + ".ssm.group_count", lin_k_heads);
+        gw.add_kv_u32(arch + ".ssm.time_step_rank", lin_v_heads);
+        gw.add_kv_u32(arch + ".ssm.inner_size", lin_v_heads * lin_v_hdim);
+        gw.add_kv_u32(arch + ".full_attention_interval",
+                      static_cast<uint32_t>(get_hparam_int(src, {"full_attention_interval"}, 4)));
+
+        const JsonValue& lt = src.text_config.at_or_null("layer_types");
+        if (lt.is_array() && lt.as_array().size() == n_layers) {
+            std::vector<uint8_t> recr;
+            recr.reserve(n_layers);
+            for (const auto& t : lt.as_array()) recr.push_back(t.as_string() == "linear_attention" ? 1 : 0);
+            gw.add_kv_array_bool(arch + ".attention.recurrent_layers", recr);
+        }
+    }
+
+    if (arch == "qwen35moe" || arch == "qwen3moe" || arch == "qwen4exp") {
+        uint32_t n_exp = static_cast<uint32_t>(get_hparam_int(src, {"num_experts", "num_local_experts"}, 0));
+        uint32_t n_exp_used = static_cast<uint32_t>(get_hparam_int(src, {"num_experts_per_tok"}, 0));
+        uint32_t exp_ff = static_cast<uint32_t>(get_hparam_int(src, {"moe_intermediate_size"}, 0));
+        uint32_t shexp_ff = static_cast<uint32_t>(get_hparam_int(src, {"shared_expert_intermediate_size"}, 0));
+        if (n_exp > 0) gw.add_kv_u32(arch + ".expert_count", n_exp);
+        if (n_exp_used > 0) gw.add_kv_u32(arch + ".expert_used_count", n_exp_used);
+        if (exp_ff > 0) gw.add_kv_u32(arch + ".expert_feed_forward_length", exp_ff);
+        if (shexp_ff > 0) gw.add_kv_u32(arch + ".expert_shared_feed_forward_length", shexp_ff);
+    }
+
+    uint32_t q4_idx_n_head = 0;
+    uint32_t q4_idx_hdim = 0;
+    if (arch == "qwen4exp") {
+        uint32_t hc_cnt = static_cast<uint32_t>(get_hparam_int(src, {"hc_count"}, 4));
+        uint32_t hc_lr = static_cast<uint32_t>(get_hparam_int(src, {"hc_lowrank"}, 256));
+        q4_idx_n_head = static_cast<uint32_t>(get_hparam_int(src, {"indexer_n_heads"}, 4));
+        q4_idx_hdim = static_cast<uint32_t>(get_hparam_int(src, {"indexer_head_dim"}, 128));
+        uint32_t idx_budget = static_cast<uint32_t>(get_hparam_int(src, {"indexer_budget"}, 2048));
+        uint32_t idx_ratio = static_cast<uint32_t>(get_hparam_int(src, {"indexer_compress_ratio"}, 4));
+
+        gw.add_kv_u32(arch + ".hyper_connection.count", hc_cnt);
+        gw.add_kv_u32(arch + ".hyper_connection.low_rank", hc_lr);
+        gw.add_kv_u32(arch + ".attention.indexer.head_count", q4_idx_n_head);
+        gw.add_kv_u32(arch + ".attention.indexer.key_length", q4_idx_hdim);
+        gw.add_kv_u32(arch + ".attention.indexer.top_k", idx_budget);
+
+        std::vector<uint32_t> cratios(n_layers, 0);
+        const JsonValue& lt = src.text_config.at_or_null("layer_types");
+        if (lt.is_array() && lt.as_array().size() == n_layers) {
+            for (uint32_t i = 0; i < n_layers; ++i) {
+                cratios[i] = (lt.as_array()[i].as_string() == "linear_attention") ? 0 : idx_ratio;
+            }
+        }
+        gw.add_kv_array_u32(arch + ".attention.compress_ratios", cratios);
+
+        const JsonValue& ple_ids_val = src.text_config.at_or_null("ple_layer_ids");
+        if (ple_ids_val.is_array() && !ple_ids_val.as_array().empty()) {
+            std::vector<uint32_t> ple_layers;
+            for (const auto& pid : ple_ids_val.as_array()) {
+                ple_layers.push_back(static_cast<uint32_t>(std::max<int64_t>(0, pid.as_int(1) - 1)));
+            }
+            gw.add_kv_array_u32(arch + ".ple.layers", ple_layers);
+            gw.add_kv_u32(arch + ".ple.ngram_size", static_cast<uint32_t>(get_hparam_int(src, {"ngram_size"}, 3)));
+            gw.add_kv_u32(arch + ".ple.heads_per_ngram", static_cast<uint32_t>(get_hparam_int(src, {"heads_per_ngram"}, 8)));
+            gw.add_kv_u32(arch + ".ple.conv_kernel", static_cast<uint32_t>(get_hparam_int(src, {"ple_conv_kernel_size"}, 4)));
+
+            int64_t eos = get_hparam_int(src, {"eos_token_id"}, 248044);
+            gw.add_kv_u32(arch + ".ple.eos_token_id", static_cast<uint32_t>(eos));
+            int64_t img = get_hparam_int(src, {"image_token_id"}, 0);
+            if (img > 0) gw.add_kv_u32(arch + ".ple.image_token_id", static_cast<uint32_t>(img));
+
+            uint32_t ple_dim = static_cast<uint32_t>(get_hparam_int(src, {"ple_embed_dim"}, 128));
+            if (!src.ple_shards.empty() && src.ple_shards[0].weight.shape.size() == 2) {
+                uint64_t cols = static_cast<uint64_t>(src.ple_shards[0].weight.shape[1]);
+                if (src.ple_shards[0].quant_type == "nvfp4") cols *= 8;
+                else if (src.ple_shards[0].quant_type == "mxfp8") cols *= 4;
+                ple_dim = static_cast<uint32_t>(cols);
+            }
+            gw.add_kv_u32(arch + ".embedding_length_per_layer_input", ple_dim);
+
+            if (!src.ple_layer_multipliers.empty()) {
+                gw.add_kv_array_u64(arch + ".ple.layer_multipliers", src.ple_layer_multipliers);
+            }
+            if (!src.ple_head_offsets.empty()) {
+                gw.add_kv_array_u64(arch + ".ple.head_offsets", src.ple_head_offsets);
+            }
+            if (!src.ple_head_vocab_sizes.empty()) {
+                gw.add_kv_array_u64(arch + ".ple.head_vocab_sizes", src.ple_head_vocab_sizes);
+            }
+        }
+    }
+
+    write_tokenizer_kv(gw, src, arch, vocab_size);
+
+    // Build tensor plans
+    std::vector<VirtualTensorPlan> plans;
+    auto push_plan = [&](VirtualTensorPlan p) {
+        size_t n_cols = static_cast<size_t>(p.gguf_dims.empty() ? 1 : p.gguf_dims[0]);
+        size_t n_rows = 1;
+        for (size_t i = 1; i < p.gguf_dims.size(); ++i) n_rows *= static_cast<size_t>(p.gguf_dims[i]);
+        p.byte_size = static_cast<uint64_t>(n_rows) * ggml_row_bytes(p.ggml_type, n_cols);
+        plans.push_back(std::move(p));
+    };
+
+    auto detect_needs_norm_plus1 = [&]() -> bool {
+        if (arch == "qwen4exp" || arch == "gemma2" || arch == "gemma3") return true;
+        if (arch != "qwen35" && arch != "qwen35moe") return false;
+        for (const auto& [raw_name, b] : src.bundles) {
+            bool skipped = false;
+            std::string s = strip_model_prefixes(raw_name, skipped);
+            if (skipped) continue;
+            if (s == "layers.0.input_layernorm.weight" ||
+                s == "layers.0.post_attention_layernorm.weight") {
+                if (b.weight.shape.empty() || b.weight.shape[0] <= 0) continue;
+                std::vector<float> vals = load_bundle_as_f32(b, 1, static_cast<size_t>(b.weight.shape[0]));
+                if (vals.empty()) continue;
+                double sum = 0.0;
+                size_t neg = 0;
+                for (float v : vals) {
+                    sum += static_cast<double>(v);
+                    if (v < 0.0f) ++neg;
+                }
+                double mean = sum / static_cast<double>(vals.size());
+                double neg_frac = static_cast<double>(neg) / static_cast<double>(vals.size());
+                if (mean > 0.6 && neg_frac < 0.05) {
+                    return false;
+                }
+                return true;
+            }
+        }
+        return true;
+    };
+    const bool qwen_norm_plus1 = detect_needs_norm_plus1();
+    const bool need_vhead_reorder = (lin_k_heads > 0 && lin_v_heads > 0 && lin_k_heads != lin_v_heads);
+
+    auto add_nvfp4_scale_if_needed = [&](const std::string& gguf_weight_name,
+                                         const StQuantBundle& b,
+                                         uint32_t weight_ggml_type,
+                                         const std::vector<uint64_t>& weight_dims) {
+        if (weight_ggml_type != kGgmlTypeNVFP4) return;
+        std::string scale_name = gguf_weight_name;
+        if (ends_with(scale_name, ".weight")) {
+            scale_name = scale_name.substr(0, scale_name.size() - 7) + ".scale";
+        } else {
+            scale_name += ".scale";
+        }
+        VirtualTensorPlan sp;
+        sp.gguf_name = scale_name;
+        uint64_t n_sc = (weight_dims.size() >= 3) ? weight_dims[2] : 1;
+        sp.gguf_dims = {n_sc};
+        sp.ggml_type = kGgmlTypeF32;
+        sp.xform = TensorTransform::MlxScaleTensor;
+        sp.bundle = b;
+        push_plan(std::move(sp));
+    };
+
+    // Synthetic Gemma4 rope_freqs.weight
+    if (arch == "gemma4") {
+        uint32_t global_hdim = static_cast<uint32_t>(get_hparam_int(src, {"global_head_dim"}, head_dim));
+        double full_partial = 0.25;
+        if (rope_params.is_object() && rope_params.at_or_null("full_attention").is_object()) {
+            full_partial = rope_params.at_or_null("full_attention").at_or_null("partial_rotary_factor").as_double(0.25);
+        }
+        size_t n_rot = static_cast<size_t>(std::round(static_cast<double>(global_hdim) * full_partial / 2.0));
+        size_t half = global_hdim / 2;
+        VirtualTensorPlan rp;
+        rp.gguf_name = "rope_freqs.weight";
+        rp.gguf_dims = {static_cast<uint64_t>(half)};
+        rp.ggml_type = kGgmlTypeF32;
+        rp.xform = TensorTransform::SyntheticF32;
+        rp.synthetic_f32.resize(half, 1e30f);
+        for (size_t i = 0; i < std::min(n_rot, half); ++i) rp.synthetic_f32[i] = 1.0f;
+        push_plan(std::move(rp));
+    }
+
+    // Qwen4 PLE concatenated sharded table
+    if (arch == "qwen4exp" && !src.ple_shards.empty()) {
+        // Ensure shards are sorted by shard_<N> using the original Ollama/HF names if needed;
+        // note in Ollama manifest layers, shard_0..shard_127 are already ordered, or let's verify shape
+        uint64_t total_rows = 0;
+        uint64_t ncols = static_cast<uint64_t>(src.ple_shards[0].weight.shape[1]);
+        if (src.ple_shards[0].quant_type == "nvfp4") ncols *= 8;
+        else if (src.ple_shards[0].quant_type == "mxfp8") ncols *= 4;
+
+        for (const auto& sh : src.ple_shards) {
+            total_rows += static_cast<uint64_t>(sh.weight.shape[0]);
+        }
+        VirtualTensorPlan plep;
+        plep.gguf_name = "per_layer_token_embd.weight";
+        plep.gguf_dims = {ncols, total_rows};
+        plep.ggml_type = (ncols % 32 == 0) ? kGgmlTypeQ4_0 : kGgmlTypeBF16;
+        plep.xform = TensorTransform::ConcatShardsQ4_0;
+        plep.shards = src.ple_shards;
+        push_plan(std::move(plep));
+    }
+
+    for (const auto& [raw_name, b] : src.bundles) {
+        bool skipped = false;
+        std::string s = strip_model_prefixes(raw_name, skipped);
+        if (skipped) continue;
+
+        auto make_std = [&](const std::string& gname,
+                            TensorTransform xf = TensorTransform::None,
+                            bool is_norm = false,
+                            bool is_embd = false,
+                            bool is_gate = false,
+                            bool squeeze1d = false) {
+            VirtualTensorPlan p;
+            p.gguf_name = gname;
+            p.gguf_dims = gguf_dims_for_bundle(b, squeeze1d);
+            p.ggml_type = choose_ggml_type(b, is_norm || xf == TensorTransform::NormPlusOne ||
+                                                  xf == TensorTransform::NegExp ||
+                                                  xf == TensorTransform::SqueezeTo2D,
+                                           is_embd, is_gate);
+            p.xform = xf;
+            p.bundle = b;
+            if (xf == TensorTransform::VHeadRowReorderFull ||
+                xf == TensorTransform::VHeadRowReorderTailV ||
+                xf == TensorTransform::VHeadColReorder) {
+                p.v_num_k_heads = lin_k_heads;
+                p.v_num_v_heads = lin_v_heads;
+                p.v_head_dim = lin_v_hdim;
+                if (xf == TensorTransform::VHeadRowReorderTailV) {
+                    uint32_t k_hdim = static_cast<uint32_t>(get_hparam_int(src, {"linear_key_head_dim"}, 128));
+                    p.v_row_offset = static_cast<size_t>(lin_k_heads) * k_hdim * 2;
+                }
+            }
+            std::vector<uint64_t> wdims = p.gguf_dims;
+            uint32_t wtype = p.ggml_type;
+            push_plan(std::move(p));
+            add_nvfp4_scale_if_needed(gname, b, wtype, wdims);
+        };
+
+        if (s == "embed_tokens.weight") {
+            make_std("token_embd.weight", TensorTransform::None, false, true);
+            continue;
+        }
+        if (s == "lm_head.weight") {
+            make_std("output.weight", TensorTransform::None, false, false);
+            continue;
+        }
+        if (s == "norm.weight") {
+            make_std("output_norm.weight",
+                     qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+            continue;
+        }
+        if (s == "hyper_connection_mixer.hc_norm.weight") {
+            make_std("output_hc_norm.weight", TensorTransform::NormPlusOne, true);
+            continue;
+        }
+        if (s == "hyper_connection_mixer.input_mix_weight_down.weight") {
+            make_std("output_hc_down.weight");
+            continue;
+        }
+        if (s == "hyper_connection_mixer.input_mix_weight_up.weight") {
+            make_std("output_hc_up.weight");
+            continue;
+        }
+
+        std::string tail;
+        int il = extract_layer_index(s, tail);
+        if (il < 0) continue;
+        std::string pfx = "blk." + std::to_string(il) + ".";
+
+        // Norms
+        if (tail == "input_layernorm.weight") {
+            make_std(pfx + "attn_norm.weight", qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+        } else if (tail == "post_attention_layernorm.weight") {
+            const bool post_attn_norm_style =
+                (arch == "qwen35" || arch == "qwen35moe" || arch == "gemma2" || arch == "gemma3" || arch == "gemma4");
+            std::string gname = post_attn_norm_style ? (pfx + "post_attention_norm.weight") : (pfx + "ffn_norm.weight");
+            make_std(gname, qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+        } else if (tail == "pre_feedforward_layernorm.weight") {
+            make_std(pfx + "ffn_norm.weight", (arch == "gemma2" || arch == "gemma3") ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+        } else if (tail == "post_feedforward_layernorm.weight") {
+            make_std(pfx + "post_ffw_norm.weight", (arch == "gemma2" || arch == "gemma3") ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+        } else if (tail == "layer_scalar") {
+            make_std(pfx + "layer_output_scale.weight", TensorTransform::None, true);
+        } else if (tail == "self_attn.q_proj.weight") {
+            make_std(pfx + "attn_q.weight");
+        } else if (tail == "self_attn.k_proj.weight") {
+            make_std(pfx + "attn_k.weight");
+        } else if (tail == "self_attn.v_proj.weight") {
+            make_std(pfx + "attn_v.weight");
+        } else if (tail == "self_attn.o_proj.weight") {
+            make_std(pfx + "attn_output.weight");
+        } else if (tail == "self_attn.q_proj.bias") {
+            make_std(pfx + "attn_q.bias", TensorTransform::None, true);
+        } else if (tail == "self_attn.k_proj.bias") {
+            make_std(pfx + "attn_k.bias", TensorTransform::None, true);
+        } else if (tail == "self_attn.v_proj.bias") {
+            make_std(pfx + "attn_v.bias", TensorTransform::None, true);
+        } else if (tail == "self_attn.o_proj.bias") {
+            make_std(pfx + "attn_output.bias", TensorTransform::None, true);
+        } else if (tail == "self_attn.q_norm.weight") {
+            make_std(pfx + "attn_q_norm.weight", qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+        } else if (tail == "self_attn.k_norm.weight") {
+            make_std(pfx + "attn_k_norm.weight", qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+        } else if (tail == "mlp.gate_proj.weight") {
+            make_std(pfx + "ffn_gate.weight");
+        } else if (tail == "mlp.up_proj.weight") {
+            make_std(pfx + "ffn_up.weight");
+        } else if (tail == "mlp.down_proj.weight") {
+            make_std(pfx + "ffn_down.weight");
+        }
+        // Linear attention (Gated Delta Net)
+        else if (tail == "linear_attn.in_proj_qkv.weight") {
+            make_std(pfx + "attn_qkv.weight", need_vhead_reorder ? TensorTransform::VHeadRowReorderTailV : TensorTransform::None);
+        } else if (tail == "linear_attn.in_proj_z.weight") {
+            make_std(pfx + "attn_gate.weight", need_vhead_reorder ? TensorTransform::VHeadRowReorderFull : TensorTransform::None);
+        } else if (tail == "linear_attn.in_proj_a.weight") {
+            VirtualTensorPlan p;
+            p.gguf_name = pfx + "ssm_alpha.weight";
+            p.gguf_dims = gguf_dims_for_bundle(b);
+            p.ggml_type = choose_ggml_type(b, false, false, false);
+            p.xform = need_vhead_reorder ? TensorTransform::VHeadRowReorderFull : TensorTransform::None;
+            p.bundle = b;
+            p.v_num_k_heads = lin_k_heads;
+            p.v_num_v_heads = lin_v_heads;
+            p.v_head_dim = 1;
+            auto wdims = p.gguf_dims;
+            auto wtype = p.ggml_type;
+            push_plan(std::move(p));
+            add_nvfp4_scale_if_needed(pfx + "ssm_alpha.weight", b, wtype, wdims);
+        } else if (tail == "linear_attn.in_proj_b.weight") {
+            VirtualTensorPlan p;
+            p.gguf_name = pfx + "ssm_beta.weight";
+            p.gguf_dims = gguf_dims_for_bundle(b);
+            p.ggml_type = choose_ggml_type(b, false, false, false);
+            p.xform = need_vhead_reorder ? TensorTransform::VHeadRowReorderFull : TensorTransform::None;
+            p.bundle = b;
+            p.v_num_k_heads = lin_k_heads;
+            p.v_num_v_heads = lin_v_heads;
+            p.v_head_dim = 1;
+            auto wdims = p.gguf_dims;
+            auto wtype = p.ggml_type;
+            push_plan(std::move(p));
+            add_nvfp4_scale_if_needed(pfx + "ssm_beta.weight", b, wtype, wdims);
+        } else if (tail == "linear_attn.conv1d.weight") {
+            make_std(pfx + "ssm_conv1d.weight",
+                     need_vhead_reorder ? TensorTransform::VHeadRowReorderTailV : TensorTransform::SqueezeTo2D,
+                     true, false, false, true);
+        } else if (tail == "linear_attn.A_log") {
+            VirtualTensorPlan p;
+            p.gguf_name = pfx + "ssm_a";
+            p.gguf_dims = gguf_dims_for_bundle(b);
+            p.ggml_type = kGgmlTypeF32;
+            p.xform = TensorTransform::NegExp;
+            p.bundle = b;
+            // Note: A_log reorder if needed happens via VHeadRowReorderFull? Wait: NegExp + reorder!
+            // Handle A_log reorder directly in synthetic F32 if lin_k_heads != lin_v_heads
+            if (need_vhead_reorder) {
+                size_t n = static_cast<size_t>(b.weight.shape[0]);
+                std::vector<float> vals = load_bundle_as_f32(b, 1, n);
+                for (float& v : vals) v = -std::exp(v);
+                std::vector<size_t> perm;
+                build_vhead_perm(lin_k_heads, lin_v_heads, 1, perm);
+                p.synthetic_f32.resize(n);
+                for (size_t i = 0; i < n; ++i) p.synthetic_f32[i] = vals[perm[i]];
+                p.xform = TensorTransform::SyntheticF32;
+            }
+            push_plan(std::move(p));
+        } else if (tail == "linear_attn.dt_bias") {
+            VirtualTensorPlan p;
+            p.gguf_name = pfx + "ssm_dt.bias";
+            p.gguf_dims = gguf_dims_for_bundle(b);
+            p.ggml_type = kGgmlTypeF32;
+            p.xform = TensorTransform::None;
+            p.bundle = b;
+            if (need_vhead_reorder) {
+                size_t n = static_cast<size_t>(b.weight.shape[0]);
+                std::vector<float> vals = load_bundle_as_f32(b, 1, n);
+                std::vector<size_t> perm;
+                build_vhead_perm(lin_k_heads, lin_v_heads, 1, perm);
+                p.synthetic_f32.resize(n);
+                for (size_t i = 0; i < n; ++i) p.synthetic_f32[i] = vals[perm[i]];
+                p.xform = TensorTransform::SyntheticF32;
+            }
+            push_plan(std::move(p));
+        } else if (tail == "linear_attn.norm.weight") {
+            make_std(pfx + "ssm_norm.weight", TensorTransform::None, true);
+        } else if (tail == "linear_attn.out_proj.weight") {
+            make_std(pfx + "ssm_out.weight", need_vhead_reorder ? TensorTransform::VHeadColReorder : TensorTransform::None);
+        }
+        // Qwen4Exp Hyper-Connections, Indexer, PLE, MoE
+        else if (tail == "attn_hyper_connection.hc_norm.weight") {
+            make_std(pfx + "hc_attn_norm.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "attn_hyper_connection.input_mix_weight_down.weight") {
+            make_std(pfx + "hc_attn_down.weight");
+        } else if (tail == "attn_hyper_connection.input_mix_weight_up.weight") {
+            make_std(pfx + "hc_attn_up.weight");
+        } else if (tail == "attn_hyper_connection.block_inject_weight.weight") {
+            make_std(pfx + "hc_attn_inject.weight");
+        } else if (tail == "mlp_hyper_connection.hc_norm.weight") {
+            make_std(pfx + "hc_ffn_norm.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "mlp_hyper_connection.input_mix_weight_down.weight") {
+            make_std(pfx + "hc_ffn_down.weight");
+        } else if (tail == "mlp_hyper_connection.input_mix_weight_up.weight") {
+            make_std(pfx + "hc_ffn_up.weight");
+        } else if (tail == "mlp_hyper_connection.block_inject_weight.weight") {
+            make_std(pfx + "hc_ffn_inject.weight");
+        } else if (tail == "self_attn.indexer.index_qk_proj.weight") {
+            size_t n_q = static_cast<size_t>(q4_idx_n_head) * q4_idx_hdim;
+            auto base_dims = gguf_dims_for_bundle(b);
+            size_t total_rows = static_cast<size_t>(base_dims[1]);
+            if (n_q > 0 && n_q < total_rows) {
+                VirtualTensorPlan pq;
+                pq.gguf_name = pfx + "indexer.q_proj.weight";
+                pq.gguf_dims = {base_dims[0], n_q};
+                pq.ggml_type = choose_ggml_type(b, false, false, false);
+                pq.xform = TensorTransform::SplitRowRange;
+                pq.split_row_begin = 0;
+                pq.split_row_count = n_q;
+                pq.bundle = b;
+                push_plan(std::move(pq));
+
+                VirtualTensorPlan pk;
+                pk.gguf_name = pfx + "indexer.k_proj.weight";
+                pk.gguf_dims = {base_dims[0], total_rows - n_q};
+                pk.ggml_type = choose_ggml_type(b, false, false, false);
+                pk.xform = TensorTransform::SplitRowRange;
+                pk.split_row_begin = n_q;
+                pk.split_row_count = total_rows - n_q;
+                pk.bundle = b;
+                push_plan(std::move(pk));
+            }
+        } else if (tail == "self_attn.indexer.q_layernorm.weight") {
+            make_std(pfx + "indexer.q_norm.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "self_attn.indexer.k_layernorm.weight") {
+            make_std(pfx + "indexer.k_norm.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "ple.key_proj.weight") {
+            make_std(pfx + "ple_key.weight");
+        } else if (tail == "ple.value_proj.weight") {
+            make_std(pfx + "ple_value.weight");
+        } else if (tail == "ple.norm_key.weight") {
+            make_std(pfx + "ple_norm_key.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "ple.norm_query.weight") {
+            make_std(pfx + "ple_norm_query.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "ple.norm_conv.weight") {
+            make_std(pfx + "ple_norm_conv.weight", TensorTransform::NormPlusOne, true);
+        } else if (tail == "ple.conv1d.weight") {
+            make_std(pfx + "ple_conv1d.weight", TensorTransform::SqueezeTo2D, true, false, false, true);
+        } else if (tail == "mlp.gate.weight") {
+            make_std(pfx + "ffn_gate_inp.weight", TensorTransform::None, false, false, true);
+        } else if (tail == "mlp.experts.gate_up_proj.weight" || tail == "mlp.experts.gate_up_proj") {
+            make_std(pfx + "ffn_gate_up_exps.weight");
+        } else if (tail == "mlp.experts.down_proj.weight" || tail == "mlp.experts.down_proj") {
+            make_std(pfx + "ffn_down_exps.weight");
+        } else if (tail == "mlp.shared_expert.gate_proj.weight") {
+            make_std(pfx + "ffn_gate_shexp.weight");
+        } else if (tail == "mlp.shared_expert.up_proj.weight") {
+            make_std(pfx + "ffn_up_shexp.weight");
+        } else if (tail == "mlp.shared_expert.down_proj.weight") {
+            make_std(pfx + "ffn_down_shexp.weight");
+        } else if (tail == "mlp.shared_expert_gate.weight") {
+            make_std(pfx + "ffn_gate_inp_shexp.weight", TensorTransform::None, true, false, true, true);
+        }
+    }
+
+    // Assign 32-byte aligned offsets and serialize GGUF tensor descriptors
+    uint64_t cur_rel = 0;
+    for (auto& p : plans) {
+        cur_rel = (cur_rel + kGgufAlignment - 1) & ~(static_cast<uint64_t>(kGgufAlignment) - 1);
+        p.rel_offset = cur_rel;
+        gw.add_tensor_info(p.gguf_name, p.gguf_dims, p.ggml_type, p.rel_offset);
+        cur_rel += p.byte_size;
+    }
+    cur_rel = (cur_rel + kGgufAlignment - 1) & ~(static_cast<uint64_t>(kGgufAlignment) - 1);
+    gw.finalize();
+
+    auto st = std::make_shared<VirtualGgufStreamState>();
+    st->header_bytes = std::move(gw.bytes());
+    st->data_start_offset = st->header_bytes.size();
+    st->total_size = st->data_start_offset + cur_rel;
+    st->plans = std::move(plans);
+
+    VirtualGgufHandle handle;
+    handle.state = std::move(st);
+    handle.fp = make_virtual_file(handle.state.get());
+    if (!handle.fp) {
+        throw std::runtime_error("Virtual GGUF FILE* (funopen/fopencookie) is unsupported on this platform");
+    }
+    std::setvbuf(handle.fp, nullptr, _IONBF, 0);
+    handle.resolved_arch = arch;
+    handle.resolved_name = src.display_name;
+    handle.total_weight_bytes = src.total_weight_bytes;
+    return handle;
+}
+
+void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
+                              const uint8_t* scales_u8,
+                              uint8_t* out_blocks,
+                              size_t n_rows,
+                              size_t n_cols) {
+    if (n_cols % 64 != 0) {
+        throw std::runtime_error("NVFP4 repack requires n_cols divisible by 64");
+    }
+    const size_t n_super = n_cols / 64;
+    const size_t pk_row_bytes = n_cols / 2;
+    const size_t sc_row_bytes = n_cols / 16;
+    const size_t out_row_bytes = n_super * 36;
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        const uint8_t* pk = packed_u8 + r * pk_row_bytes;
+        const uint8_t* sc = scales_u8 + r * sc_row_bytes;
+        uint8_t* dst = out_blocks + r * out_row_bytes;
+
+        for (size_t s = 0; s < n_super; ++s) {
+            uint8_t* blk = dst + s * 36;
+            std::memcpy(blk, sc + s * 4, 4);
+            for (size_t sub = 0; sub < 4; ++sub) {
+                const uint8_t* p = pk + (s * 4 + sub) * 8;
+                uint8_t nib[16];
+                for (size_t k = 0; k < 8; ++k) {
+                    nib[2 * k] = p[k] & 0x0Fu;
+                    nib[2 * k + 1] = p[k] >> 4;
+                }
+                for (size_t j = 0; j < 8; ++j) {
+                    blk[4 + sub * 8 + j] = static_cast<uint8_t>(nib[j] | (nib[j + 8] << 4));
+                }
+            }
+        }
+    }
+}
+
+void dequant_mlx_nvfp4_row(const uint8_t* packed_u8,
+                           const uint8_t* scales_u8,
+                           float global_scale,
+                           float* out_f32,
+                           size_t n_cols) {
+    if (n_cols % 16 != 0) {
+        throw std::runtime_error("NVFP4 dequant requires n_cols divisible by 16");
+    }
+    const size_t n_blocks = n_cols / 16;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const float d = ue4m3_to_f32(scales_u8[b]) * global_scale;
+        const uint8_t* p = packed_u8 + b * 8;
+        float* y = out_f32 + b * 16;
+        for (size_t k = 0; k < 8; ++k) {
+            y[2 * k]     = kE2M1Lut[p[k] & 0x0Fu] * d;
+            y[2 * k + 1] = kE2M1Lut[p[k] >> 4] * d;
+        }
+    }
+}
+
+void dequant_mlx_mxfp8_row(const uint8_t* packed_u8,
+                           const uint8_t* scales_u8,
+                           float* out_f32,
+                           size_t n_cols) {
+    if (n_cols % 32 != 0) {
+        throw std::runtime_error("MXFP8 dequant requires n_cols divisible by 32");
+    }
+    const size_t n_blocks = n_cols / 32;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const float d = ue8m0_to_f32(scales_u8[b]);
+        const uint8_t* p = packed_u8 + b * 32;
+        float* y = out_f32 + b * 32;
+        for (size_t j = 0; j < 32; ++j) {
+            y[j] = f8_e4m3_to_f32(p[j]) * d;
+        }
+    }
+}
+
+} // namespace phollama

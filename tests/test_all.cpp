@@ -6,6 +6,7 @@
 #include "phollama/phuf.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
+#include "phollama/safetensors_gguf.hpp"
 #include "phollama/server.hpp"
 #include "phollama/tensor.hpp"
 #include "phollama/tokenizer.hpp"
@@ -1920,6 +1921,389 @@ void test_anthropic_messages_and_openai_responses_apis(const std::string& tmp_di
 #endif
 }
 
+void test_safetensors_quant_repack_math() {
+    std::cout << "[21/22] Testing MLX NVFP4 repack & MXFP8/NVFP4 dequant math...\n";
+    // 1 superblock = 64 elements = 32 packed bytes + 4 UE4M3 scale bytes
+    std::vector<uint8_t> packed(32, 0);
+    std::vector<uint8_t> scales(4, 0x38); // UE4M3 0x38 -> exp=7 (bias 7 => 2^0), man=0 => scale = 1.0
+    // Subblock 0 (bytes 0..7): set element 0 = nibble 0x2 (1.0), element 8 = nibble 0x4 (2.0), element 1 = nibble 0x3 (1.5)
+    packed[0] = 0x32; // elem 0 = 0x2 (1.0), elem 1 = 0x3 (1.5)
+    packed[4] = 0x04; // elem 8 = 0x4 (2.0), elem 9 = 0x0 (0.0)
+
+    std::vector<float> deq(64, 0.0f);
+    phollama::dequant_mlx_nvfp4_row(packed.data(), scales.data(), 0.5f, deq.data(), 64);
+    CHECK(std::fabs(deq[0] - 0.5f) < 1e-6f);
+    CHECK(std::fabs(deq[1] - 0.75f) < 1e-6f);
+    CHECK(std::fabs(deq[8] - 1.0f) < 1e-6f);
+
+    std::vector<uint8_t> ggml_blk(36, 0);
+    phollama::repack_mlx_nvfp4_to_ggml(packed.data(), scales.data(), ggml_blk.data(), 1, 64);
+    CHECK(ggml_blk[0] == 0x38 && ggml_blk[1] == 0x38 && ggml_blk[2] == 0x38 && ggml_blk[3] == 0x38);
+    // In block_nvfp4 sub-block 0 (qs[0..7]), byte 0 packs elem 0 (low) and elem 8 (high): 0x42
+    CHECK(ggml_blk[4] == 0x42);
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    CHECK(traits && traits->to_float != nullptr);
+    std::vector<float> ggml_deq(64, 0.0f);
+    traits->to_float(ggml_blk.data(), ggml_deq.data(), 64);
+    CHECK(std::fabs(ggml_deq[0] - 1.0f) < 1e-6f);
+    CHECK(std::fabs(ggml_deq[1] - 1.5f) < 1e-6f);
+    CHECK(std::fabs(ggml_deq[8] - 2.0f) < 1e-6f);
+#endif
+
+    // MXFP8: 32 elements, scale 127 => 2^(127-127)=1.0, fp8 e4m3 0x38 => 1.0, 0xB8 => -1.0
+    std::vector<uint8_t> fp8_pk(32, 0x38);
+    fp8_pk[5] = 0xB8;
+    std::vector<uint8_t> fp8_sc(1, 127);
+    std::vector<float> fp8_deq(32, 0.0f);
+    phollama::dequant_mlx_mxfp8_row(fp8_pk.data(), fp8_sc.data(), fp8_deq.data(), 32);
+    CHECK(std::fabs(fp8_deq[0] - 1.0f) < 1e-6f);
+    CHECK(std::fabs(fp8_deq[5] + 1.0f) < 1e-6f);
+}
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+static void write_safetensors_single(const std::string& path,
+                                     const std::string& quant_type,
+                                     const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& tensors) {
+    phollama::JsonObject hdr;
+    if (!quant_type.empty()) {
+        phollama::JsonObject meta;
+        meta["quant_type"] = quant_type;
+        hdr["__metadata__"] = std::move(meta);
+    }
+    uint64_t off = 0;
+    for (const auto& [name, dtype, shape, bytes] : tensors) {
+        phollama::JsonObject t;
+        t["dtype"] = dtype;
+        phollama::JsonArray shp;
+        for (int64_t d : shape) shp.emplace_back(d);
+        t["shape"] = std::move(shp);
+        phollama::JsonArray offs;
+        offs.emplace_back(static_cast<int64_t>(off));
+        off += bytes.size();
+        offs.emplace_back(static_cast<int64_t>(off));
+        t["data_offsets"] = std::move(offs);
+        hdr[name] = std::move(t);
+    }
+    std::string hstr = phollama::JsonValue(std::move(hdr)).dump();
+    uint64_t hlen = hstr.size();
+    std::ofstream ofs(path, std::ios::binary);
+    CHECK(static_cast<bool>(ofs));
+    ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+    ofs.write(hstr.data(), static_cast<std::streamsize>(hlen));
+    for (const auto& [name, dtype, shape, bytes] : tensors) {
+        (void)name; (void)dtype; (void)shape;
+        if (!bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+    }
+}
+
+void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir) {
+    std::cout << "[22/22] Testing HF SafeTensors directory & Ollama SafeTensors/GGUF manifest store...\n";
+
+    const uint32_t n_embd = 64;
+    const uint32_t n_ff = 128;
+    const uint32_t n_head = 2;
+    const uint32_t n_kv = 2;
+    const uint32_t head_dim = 32;
+    const uint32_t n_vocab = 261;
+
+    // Build shared tokenizer.json (GPT2 byte-level BPE with 261 tokens)
+    phollama::JsonObject vocab_obj;
+    vocab_obj["<unk>"] = 0;
+    vocab_obj["<s>"] = 1;
+    vocab_obj["</s>"] = 2;
+    vocab_obj["<|im_end|>"] = 3;
+    vocab_obj[" "] = 4;
+    for (uint32_t b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        vocab_obj[std::string(buf)] = static_cast<int64_t>(5 + b);
+    }
+    phollama::JsonArray added_toks;
+    {
+        phollama::JsonObject a;
+        a["id"] = 3;
+        a["content"] = "<|im_end|>";
+        a["special"] = true;
+        added_toks.emplace_back(std::move(a));
+    }
+    phollama::JsonArray merges_arr;
+    merges_arr.emplace_back(phollama::JsonArray{"<0x48>", "<0x69>"});
+    phollama::JsonObject mod_obj;
+    mod_obj["type"] = "BPE";
+    mod_obj["vocab"] = std::move(vocab_obj);
+    mod_obj["merges"] = std::move(merges_arr);
+    phollama::JsonObject tok_root;
+    tok_root["version"] = "1.0";
+    tok_root["model"] = std::move(mod_obj);
+    tok_root["added_tokens"] = std::move(added_toks);
+    std::string tok_json_str = phollama::JsonValue(std::move(tok_root)).dump();
+
+    std::string cfg_json_str = R"({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": 261,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "max_position_embeddings": 512,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "bos_token_id": 1,
+        "eos_token_id": 2
+    })";
+    std::string tcfg_json_str = R"({
+        "bos_token": "<s>",
+        "eos_token": "</s>",
+        "chat_template": "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+    })";
+
+    // 1. HF SafeTensors directory
+    std::string hf_dir = tmp_dir + "/hf_toy_llama";
+    ::mkdir(hf_dir.c_str(), 0755);
+    {
+        std::ofstream(hf_dir + "/config.json") << cfg_json_str;
+        std::ofstream(hf_dir + "/tokenizer.json") << tok_json_str;
+        std::ofstream(hf_dir + "/tokenizer_config.json") << tcfg_json_str;
+
+        std::mt19937 rng(123);
+        std::normal_distribution<float> dist(0.0f, 0.04f);
+        auto make_f32 = [&](size_t n, bool ones) {
+            std::vector<uint8_t> b(n * 4);
+            std::vector<float> f(n, 1.0f);
+            if (!ones) for (float& v : f) v = dist(rng);
+            std::memcpy(b.data(), f.data(), b.size());
+            return b;
+        };
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        ts.emplace_back("model.embed_tokens.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32(n_vocab * n_embd, false));
+        ts.emplace_back("model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, true));
+        ts.emplace_back("lm_head.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32(n_vocab * n_embd, false));
+        ts.emplace_back("model.layers.0.input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, true));
+        ts.emplace_back("model.layers.0.self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_embd, n_embd}, make_f32(n_embd * n_embd, false));
+        ts.emplace_back("model.layers.0.self_attn.k_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, false));
+        ts.emplace_back("model.layers.0.self_attn.v_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, false));
+        ts.emplace_back("model.layers.0.self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_embd}, make_f32(n_embd * n_embd, false));
+        ts.emplace_back("model.layers.0.post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, true));
+        ts.emplace_back("model.layers.0.mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, false));
+        ts.emplace_back("model.layers.0.mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, false));
+        ts.emplace_back("model.layers.0.mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32(n_embd * n_ff, false));
+        write_safetensors_single(hf_dir + "/model.safetensors", "", ts);
+    }
+
+    CHECK(phollama::detect_model_format(hf_dir) == phollama::ModelFormat::SafeTensors);
+    auto hf_meta = phollama::probe_model_metadata(hf_dir);
+    CHECK(hf_meta.architecture == "llama");
+    CHECK(hf_meta.format == "safetensors");
+    {
+        phollama::EngineLoadOptions lopts;
+        lopts.n_gpu_layers = 0;
+        lopts.n_parallel = 1;
+        lopts.context_size = 128;
+        auto eng = phollama::load_engine(hf_dir, lopts);
+        CHECK(eng->metadata().format == "safetensors");
+        auto toks = eng->tokenize("Hi", true);
+        CHECK(!toks.empty());
+        phollama::SamplingParams sp;
+        sp.max_tokens = 8;
+        sp.temperature = 0.0f;
+        auto gen = eng->generate(toks, sp);
+        CHECK(gen.token_ids.size() > 0 && gen.token_ids.size() <= 8);
+    }
+
+    // 2. Synthetic Ollama store with BOTH GGUF manifest + SafeTensors (nvfp4 + mxfp8) manifest
+    std::string ol_root = tmp_dir + "/ollama_store";
+    std::string ol_blobs = ol_root + "/blobs";
+    std::string ol_mf_v1 = ol_root + "/manifests/registry.ollama.ai/qwen/toy-st";
+    std::string ol_mf_v2_st = ol_root + "/manifests-v2/ollama.com/qwen/toy-st";
+    std::string ol_mf_v2_gguf = ol_root + "/manifests-v2/ollama.com/yuu1ch13/musasabi";
+    for (const auto& d : {ol_root, ol_blobs,
+                          ol_root + "/manifests", ol_root + "/manifests/registry.ollama.ai",
+                          ol_root + "/manifests/registry.ollama.ai/qwen", ol_mf_v1,
+                          ol_root + "/manifests-v2", ol_root + "/manifests-v2/ollama.com",
+                          ol_root + "/manifests-v2/ollama.com/qwen", ol_mf_v2_st,
+                          ol_root + "/manifests-v2/ollama.com/yuu1ch13", ol_mf_v2_gguf}) {
+        ::mkdir(d.c_str(), 0755);
+    }
+
+    // GGUF blob + manifest
+    std::string gguf_blob_dig = "sha256:1111111111111111";
+    create_toy_gguf_llama_model(ol_blobs + "/sha256-1111111111111111", 88);
+    std::string gguf_cfg_dig = "sha256:2222222222222222";
+    std::ofstream(ol_blobs + "/sha256-2222222222222222") << R"({"model_format":"gguf"})";
+    {
+        phollama::JsonObject mf;
+        mf["schemaVersion"] = 2;
+        mf["mediaType"] = "application/vnd.docker.distribution.manifest.v2+json";
+        phollama::JsonObject cfg;
+        cfg["digest"] = gguf_cfg_dig;
+        mf["config"] = std::move(cfg);
+        phollama::JsonArray layers;
+        phollama::JsonObject l;
+        l["mediaType"] = "application/vnd.ollama.image.model";
+        l["digest"] = gguf_blob_dig;
+        l["size"] = 1024;
+        layers.emplace_back(std::move(l));
+        mf["layers"] = std::move(layers);
+        std::ofstream(ol_mf_v2_gguf + "/latest") << phollama::JsonValue(std::move(mf)).dump();
+    }
+
+    // SafeTensors Ollama manifest (nvfp4 with global_scale + mxfp8 + F32)
+    auto write_json_blob = [&](const std::string& hex_id, const std::string& body) -> std::string {
+        std::ofstream(ol_blobs + "/sha256-" + hex_id) << body;
+        return "sha256:" + hex_id;
+    };
+    std::string st_cfg_dig = write_json_blob("300001", R"({"model_format":"safetensors","file_type":"nvfp4"})");
+    std::string j_cfg_dig = write_json_blob("300002", cfg_json_str);
+    std::string j_tok_dig = write_json_blob("300003", tok_json_str);
+    std::string j_tcfg_dig = write_json_blob("300004", tcfg_json_str);
+
+    phollama::JsonArray st_layers;
+    auto add_json_layer = [&](const std::string& lname, const std::string& dig) {
+        phollama::JsonObject l;
+        l["mediaType"] = "application/vnd.ollama.image.json";
+        l["digest"] = dig;
+        l["name"] = lname;
+        st_layers.emplace_back(std::move(l));
+    };
+    add_json_layer("config.json", j_cfg_dig);
+    add_json_layer("tokenizer.json", j_tok_dig);
+    add_json_layer("tokenizer_config.json", j_tcfg_dig);
+
+    int blob_seq = 400001;
+    auto add_st_blob = [&](const std::string& tname,
+                           const std::string& qtype,
+                           const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& ts) {
+        std::string hex = std::to_string(blob_seq++);
+        std::string bp = ol_blobs + "/sha256-" + hex;
+        write_safetensors_single(bp, qtype, ts);
+        struct stat bst {};
+        ::stat(bp.c_str(), &bst);
+        phollama::JsonObject l;
+        l["mediaType"] = "application/vnd.ollama.image.tensor";
+        l["digest"] = "sha256:" + hex;
+        l["name"] = tname;
+        l["size"] = static_cast<int64_t>(bst.st_size);
+        st_layers.emplace_back(std::move(l));
+    };
+
+    auto make_f32_bytes = [](size_t n, float val) {
+        std::vector<uint8_t> b(n * 4);
+        std::vector<float> f(n, val);
+        std::memcpy(b.data(), f.data(), b.size());
+        return b;
+    };
+    auto add_nvfp4_blob = [&](const std::string& tname, int64_t rows, int64_t cols) {
+        std::vector<uint8_t> pk(static_cast<size_t>(rows * cols / 2), 0x22);
+        std::vector<uint8_t> sc(static_cast<size_t>(rows * cols / 16), 0x38);
+        std::vector<uint8_t> gs(4);
+        float g = 0.01f;
+        std::memcpy(gs.data(), &g, 4);
+        add_st_blob(tname, "nvfp4", {
+            {tname, "U32", {rows, cols / 8}, pk},
+            {tname + ".scale", "U8", {rows, cols / 16}, sc},
+            {tname + ".global_scale", "F32", {}, gs},
+        });
+    };
+    auto add_mxfp8_blob = [&](const std::string& tname, int64_t rows, int64_t cols) {
+        std::vector<uint8_t> pk(static_cast<size_t>(rows * cols), 0x38);
+        std::vector<uint8_t> sc(static_cast<size_t>(rows * cols / 32), 126);
+        add_st_blob(tname, "mxfp8", {
+            {tname, "U32", {rows, cols / 4}, pk},
+            {tname + ".scale", "U8", {rows, cols / 32}, sc},
+        });
+    };
+
+    add_nvfp4_blob("model.embed_tokens.weight", n_vocab, n_embd);
+    add_st_blob("model.norm.weight", "", {{"model.norm.weight", "F32", {n_embd}, make_f32_bytes(n_embd, 1.0f)}});
+    add_st_blob("lm_head.weight", "", {{"lm_head.weight", "F32", {n_vocab, n_embd}, make_f32_bytes(n_vocab * n_embd, 0.02f)}});
+    add_st_blob("model.layers.0.input_layernorm.weight", "", {{"model.layers.0.input_layernorm.weight", "F32", {n_embd}, make_f32_bytes(n_embd, 1.0f)}});
+    add_mxfp8_blob("model.layers.0.self_attn.q_proj.weight", n_embd, n_embd);
+    add_mxfp8_blob("model.layers.0.self_attn.k_proj.weight", n_kv * head_dim, n_embd);
+    add_mxfp8_blob("model.layers.0.self_attn.v_proj.weight", n_kv * head_dim, n_embd);
+    add_mxfp8_blob("model.layers.0.self_attn.o_proj.weight", n_embd, n_embd);
+    add_st_blob("model.layers.0.post_attention_layernorm.weight", "", {{"model.layers.0.post_attention_layernorm.weight", "F32", {n_embd}, make_f32_bytes(n_embd, 1.0f)}});
+    add_nvfp4_blob("model.layers.0.mlp.gate_proj.weight", n_ff, n_embd);
+    add_nvfp4_blob("model.layers.0.mlp.up_proj.weight", n_ff, n_embd);
+    add_nvfp4_blob("model.layers.0.mlp.down_proj.weight", n_embd, n_ff);
+
+    phollama::JsonObject st_mf;
+    st_mf["schemaVersion"] = 2;
+    st_mf["mediaType"] = "application/vnd.docker.distribution.manifest.v2+json";
+    {
+        phollama::JsonObject cfg;
+        cfg["digest"] = st_cfg_dig;
+        st_mf["config"] = std::move(cfg);
+    }
+    st_mf["layers"] = std::move(st_layers);
+    std::string st_mf_str = phollama::JsonValue(std::move(st_mf)).dump();
+    std::ofstream(ol_mf_v1 + "/4b") << st_mf_str;
+
+    // Also place a v2 manifest list pointing to an unpulled GGUF + pulled SafeTensors (mirrors real Ollama 0.40!)
+    std::string st_mf_dig = write_json_blob("300099", st_mf_str);
+    {
+        phollama::JsonObject v2list;
+        v2list["schemaVersion"] = 2;
+        v2list["mediaType"] = "application/vnd.ollama.manifest.list.v2+json";
+        phollama::JsonArray ms;
+        phollama::JsonObject g_item;
+        g_item["digest"] = "sha256:deadbeefdeadbeef"; // not present locally
+        g_item["format"] = "gguf";
+        ms.emplace_back(std::move(g_item));
+        phollama::JsonObject s_item;
+        s_item["digest"] = st_mf_dig;
+        s_item["format"] = "safetensors";
+        ms.emplace_back(std::move(s_item));
+        v2list["manifests"] = std::move(ms);
+        std::ofstream(ol_mf_v2_st + "/4b") << phollama::JsonValue(std::move(v2list)).dump();
+    }
+
+    phollama::EngineLoadOptions ol_opts;
+    ol_opts.n_gpu_layers = 0;
+    ol_opts.n_parallel = 1;
+    ol_opts.context_size = 128;
+    phollama::ModelRegistry reg(ol_opts, 2);
+    size_t added = reg.scan_directory(ol_root, true);
+    CHECK(added == 2);
+    CHECK(reg.has_model("yuu1ch13/musasabi:latest"));
+    CHECK(reg.has_model("qwen/toy-st:4b"));
+    CHECK(reg.has_model("ollama/qwen/toy-st:4b"));
+
+    auto st_eng = reg.acquire("ollama/qwen/toy-st:4b");
+    CHECK(st_eng != nullptr);
+    CHECK(st_eng->metadata().format == "safetensors");
+    auto st_toks = st_eng->tokenize("Hi", true);
+    phollama::SamplingParams sp;
+    sp.max_tokens = 6;
+    sp.temperature = 0.0f;
+    auto st_res = st_eng->generate(st_toks, sp);
+    CHECK(!st_res.token_ids.empty());
+
+    // Check /api/tags does not double-append :latest
+    phollama::ServerConfig scfg;
+    scfg.ollama_compat = true;
+    phollama::HttpServer srv(reg, scfg);
+    auto tags = phollama::JsonValue::parse(extract_http_body(
+        http_request_socketpair(srv, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
+    const auto& mlist = tags.at_or_null("models").as_array();
+    CHECK(mlist.size() == 2);
+    bool saw_toy_st = false;
+    for (const auto& m : mlist) {
+        std::string nm = m.at_or_null("name").as_string();
+        CHECK(nm.find(":4b:latest") == std::string::npos);
+        CHECK(nm.find(":latest:latest") == std::string::npos);
+        if (nm == "qwen/toy-st:4b") saw_toy_st = true;
+    }
+    CHECK(saw_toy_st);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1971,6 +2355,12 @@ int main(int argc, char** argv) {
 
     test_thinking_budget_and_answer_room_enforcement(tmp_dir);
     test_anthropic_messages_and_openai_responses_apis(tmp_dir);
+    test_safetensors_quant_repack_math();
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    test_hf_safetensors_and_ollama_manifest_loading(tmp_dir);
+#else
+    std::cout << "[22/22] Skipping HF SafeTensors & Ollama manifest load test (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+#endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

@@ -1,0 +1,89 @@
+#pragma once
+
+#include "phollama/engine.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace phollama {
+
+struct OllamaManifestInfo {
+    bool is_gguf = false;
+    std::string gguf_blob_path;
+    std::string store_root;
+    std::string model_id;
+    std::string config_blob_path;
+    std::string template_blob_path;
+    std::string params_blob_path;
+    std::string system_blob_path;
+    std::string file_type;
+    uint64_t total_weight_bytes = 0;
+    std::map<std::string, std::string> json_blobs; // logical name -> blob path
+    std::vector<std::pair<std::string, std::string>> tensor_blobs; // tensor/shard name -> blob path
+};
+
+struct DiscoveredOllamaModel {
+    std::string id;
+    std::string manifest_path;
+};
+
+bool is_huggingface_safetensors_dir(const std::string& path);
+bool is_ollama_models_root(const std::string& dir_path);
+bool parse_ollama_manifest(const std::string& manifest_path,
+                           OllamaManifestInfo& out,
+                           std::string* err = nullptr);
+std::vector<DiscoveredOllamaModel> discover_ollama_models(const std::string& store_root);
+
+ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias = "");
+ModelMetadata probe_ollama_manifest_metadata(const std::string& manifest_path, const std::string& alias = "");
+
+class VirtualGgufStreamState;
+
+struct VirtualGgufHandle {
+    FILE* fp = nullptr;
+    std::shared_ptr<VirtualGgufStreamState> state;
+    std::string chat_template_override;
+    std::string resolved_arch;
+    std::string resolved_name;
+    uint64_t total_weight_bytes = 0;
+
+    VirtualGgufHandle() = default;
+    ~VirtualGgufHandle();
+    VirtualGgufHandle(VirtualGgufHandle&& other) noexcept;
+    VirtualGgufHandle& operator=(VirtualGgufHandle&& other) noexcept;
+    VirtualGgufHandle(const VirtualGgufHandle&) = delete;
+    VirtualGgufHandle& operator=(const VirtualGgufHandle&) = delete;
+
+    bool valid() const { return fp != nullptr; }
+    FILE* file() const { return fp; }
+    void rewind();
+    void close();
+};
+
+VirtualGgufHandle open_safetensors_as_virtual_gguf(const std::string& path_or_manifest,
+                                                   bool verbose = false);
+
+// Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)
+void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
+                              const uint8_t* scales_u8,
+                              uint8_t* out_blocks,
+                              size_t n_rows,
+                              size_t n_cols);
+
+void dequant_mlx_nvfp4_row(const uint8_t* packed_u8,
+                           const uint8_t* scales_u8,
+                           float global_scale,
+                           float* out_f32,
+                           size_t n_cols);
+
+void dequant_mlx_mxfp8_row(const uint8_t* packed_u8,
+                           const uint8_t* scales_u8,
+                           float* out_f32,
+                           size_t n_cols);
+
+} // namespace phollama
