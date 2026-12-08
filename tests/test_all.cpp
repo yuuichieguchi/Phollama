@@ -1767,6 +1767,7 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
 }
 
 void test_anthropic_messages_and_openai_responses_apis(const std::string& tmp_dir) {
+    (void)tmp_dir;
     std::cout << "[20/20] Testing Anthropic `/v1/messages` (+ `count_tokens`) & OpenAI `/v1/responses` APIs...\n";
 
     phollama::ModelRegistry reg;
