@@ -96,6 +96,7 @@ private:
         uint32_t generated_count = 0;
         int32_t last_emitted_tok = 0;
         bool stop_triggered = false;
+        uint32_t adaptive_draft_cap = 0;
 
         // Thinking budget state
         bool in_think = false;
@@ -135,6 +136,7 @@ private:
     int32_t n_head_ = 0;
     int32_t n_head_kv_ = 0;
     uint32_t n_ctx_train_ = 0;
+    uint32_t effective_threads_ = 0;
     int32_t effective_gpu_layers_ = 0;
     int32_t effective_type_k_ = 1; // GGML_TYPE_F16
     int32_t effective_type_v_ = 1; // GGML_TYPE_F16

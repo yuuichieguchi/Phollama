@@ -17,6 +17,10 @@
 #include <sys/stat.h>
 #include <thread>
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -30,14 +34,27 @@ namespace phollama {
 namespace {
 
 std::atomic<bool> g_llama_verbose{false};
+std::atomic<bool> g_gpu_backend_unavailable{false};
 std::once_flag g_llama_backend_once;
 
 constexpr const char* kMoeExpsRegex = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
 
 void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*user_data*/) {
     if (!text) return;
+    const bool verbose = g_llama_verbose.load(std::memory_order_relaxed);
+    if (!verbose) {
+        if (std::strstr(text, "failed to create command queue") != nullptr) {
+            g_gpu_backend_unavailable.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (g_gpu_backend_unavailable.load(std::memory_order_relaxed) &&
+            (std::strstr(text, "ggml_backend_metal_device_init_backend") != nullptr ||
+             std::strstr(text, "failed to initialize the context: failed to initialize") != nullptr)) {
+            return;
+        }
+    }
     // Never write to stdout (breaks `--stdio` HTTP transport).
-    if (level == GGML_LOG_LEVEL_ERROR || g_llama_verbose.load(std::memory_order_relaxed)) {
+    if (level == GGML_LOG_LEVEL_ERROR || verbose) {
         std::fputs(text, stderr);
     }
 }
@@ -50,6 +67,29 @@ void ensure_llama_backend(bool verbose) {
         llama_log_set(phollama_llama_log_cb, nullptr);
         llama_backend_init();
     });
+}
+
+uint32_t detect_optimal_cpu_threads() {
+#if defined(__APPLE__)
+    int32_t p_cores = 0;
+    size_t sz = sizeof(p_cores);
+    if (::sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) == 0 && p_cores > 0) {
+        // Keep threads strictly on Apple Silicon Performance cores and leave 2 P-cores
+        // headroom on >=6 P-core chips to eliminate Efficiency-core barrier stalls.
+        if (p_cores >= 6) {
+            return static_cast<uint32_t>(p_cores - 2);
+        }
+        return static_cast<uint32_t>(p_cores);
+    }
+    int32_t phys_cores = 0;
+    sz = sizeof(phys_cores);
+    if (::sysctlbyname("hw.physicalcpu", &phys_cores, &sz, nullptr, 0) == 0 && phys_cores > 0) {
+        return std::max<uint32_t>(1u, std::min<uint32_t>(8u, static_cast<uint32_t>(phys_cores)));
+    }
+#endif
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 4;
+    return std::max<uint32_t>(1u, std::min<uint32_t>(8u, hw));
 }
 
 std::string ascii_lower(std::string_view sv) {
@@ -431,12 +471,16 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         moe_offload_active_ = true;
     }
 
-    ggml_backend_dev_t no_gpu_devs[1] = {nullptr};
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t no_gpu_devs[2] = {cpu_dev, nullptr};
 
     llama_model_params mparams = llama_model_default_params();
     int32_t req_gpu_layers = (opts_.n_gpu_layers < 0) ? 999 : opts_.n_gpu_layers;
+    if (g_gpu_backend_unavailable.load(std::memory_order_relaxed)) {
+        req_gpu_layers = 0;
+    }
     mparams.n_gpu_layers = req_gpu_layers;
-    if (req_gpu_layers == 0) {
+    if (req_gpu_layers == 0 && cpu_dev != nullptr) {
         mparams.devices = no_gpu_devs;
     }
     if (!tbo_list.empty()) {
@@ -484,10 +528,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     uint32_t target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
     if (target_batch < n_slots_) target_batch = n_slots_;
 
-    uint32_t hw = std::thread::hardware_concurrency();
-    if (hw == 0) hw = 4;
-    uint32_t n_thr = (opts_.n_threads > 0) ? opts_.n_threads : std::max<uint32_t>(1u, std::min<uint32_t>(8u, hw));
-    uint32_t n_thr_batch = (opts_.n_threads > 0) ? opts_.n_threads : hw;
+    uint32_t optimal_thr = detect_optimal_cpu_threads();
+    uint32_t n_thr = (opts_.n_threads > 0) ? opts_.n_threads : optimal_thr;
+    // Use P-core optimal count for batch/prefill/speculative verification too so multi-token
+    // ubatches never spill onto slow Efficiency cores.
+    uint32_t n_thr_batch = (opts_.n_threads > 0) ? opts_.n_threads : optimal_thr;
+    effective_threads_ = n_thr;
 
     size_t req_moe_cache_bytes = opts_.moe_cache_mib * 1024ULL * 1024ULL;
     float clamped_moe_cpu_share = std::clamp(opts_.moe_cache_cpu_share, 0.0f, 1.0f);
@@ -555,6 +601,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     if (!ctx_ && req_gpu_layers > 0) {
+        g_gpu_backend_unavailable.store(true, std::memory_order_relaxed);
         llama_model_free(model_);
         model_ = nullptr;
         req_gpu_layers = 0;
@@ -606,6 +653,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!opts_.draft_model_path.empty()) {
         llama_model_params dmparams = llama_model_default_params();
         int32_t d_gpu = (opts_.draft_gpu_layers < 0) ? req_gpu_layers : opts_.draft_gpu_layers;
+        if (g_gpu_backend_unavailable.load(std::memory_order_relaxed)) {
+            d_gpu = 0;
+        }
         dmparams.n_gpu_layers = d_gpu;
         if (d_gpu == 0) dmparams.devices = no_gpu_devs;
         dmparams.load_mode = opts_.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
@@ -745,6 +795,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["n_head"] = static_cast<int64_t>(n_head_);
     extra["n_head_kv"] = static_cast<int64_t>(n_head_kv_);
     extra["n_ctx_train"] = static_cast<int64_t>(n_ctx_train_);
+    extra["n_threads"] = static_cast<int64_t>(effective_threads_);
     extra["n_parallel"] = static_cast<int64_t>(n_slots_);
     extra["n_gpu_layers"] = static_cast<int64_t>(effective_gpu_layers_);
     extra["flash_attn"] = opts_.flash_attn;
@@ -1688,6 +1739,12 @@ void LlamaEngine::scheduler_loop() const {
                 sl.generated_count = 0;
                 sl.last_emitted_tok = 0;
                 sl.stop_triggered = false;
+                uint32_t req_wanted_draft = (req->params.spec_n_draft >= 0)
+                                                ? static_cast<uint32_t>(req->params.spec_n_draft)
+                                                : opts_.spec_draft_max;
+                sl.adaptive_draft_cap = (effective_gpu_layers_ > 0)
+                                            ? req_wanted_draft
+                                            : std::min<uint32_t>(req_wanted_draft, 4u);
                 sl.pending.clear();
                 sl.emitted_text.clear();
                 sl.raw_generated.clear();
@@ -1823,10 +1880,13 @@ void LlamaEngine::scheduler_loop() const {
                 uint32_t wanted = (sl.req->params.spec_n_draft >= 0)
                                       ? static_cast<uint32_t>(sl.req->params.spec_n_draft)
                                       : opts_.spec_draft_max;
+                uint32_t active_window = (wanted == 0)
+                                             ? 0u
+                                             : std::clamp<uint32_t>(sl.adaptive_draft_cap, 1u, wanted);
                 size_t rem_gen = sl.req->params.max_tokens - sl.generated_count - 1;
                 size_t rem_ctx = (sl.n_pos + 2 < n_ctx_per_slot_) ? (n_ctx_per_slot_ - sl.n_pos - 2) : 0;
                 size_t rem_batch = (batch_count + 1 < n_batch_) ? (n_batch_ - batch_count - 1) : 0;
-                size_t cap = std::min({static_cast<size_t>(wanted), rem_gen, rem_ctx, rem_batch});
+                size_t cap = std::min({static_cast<size_t>(active_window), rem_gen, rem_ctx, rem_batch});
 
                 // Never speculate past an active Thinking Budget or Answer Room boundary
                 if (sl.in_think && !sl.budget_wrapup_injected) {
@@ -2088,6 +2148,7 @@ void LlamaEngine::scheduler_loop() const {
 
             // StepKind::DecodeVerify (handles both m == 0 single-token decode and m > 0 speculative verification)
             const size_t m = plan.drafts.size();
+            size_t accepted_in_step = 0;
             {
                 // `plan.submitted_tokens[0]` (`sl.next_token`) is unconditionally committed at `sl.n_pos`
                 std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -2124,6 +2185,7 @@ void LlamaEngine::scheduler_loop() const {
                     // Exact Greedy + Penalties + GBNF Verification
                     llama_token target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
                     if (target_tok == draft_tok) {
+                        ++accepted_in_step;
                         bool alive = false;
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -2180,6 +2242,7 @@ void LlamaEngine::scheduler_loop() const {
                     if (accept) {
                         llama_sampler_accept(sl.sampler, draft_tok);
                         llama_sampler_accept(sl.filter_sampler, draft_tok);
+                        ++accepted_in_step;
                         bool alive = false;
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -2237,6 +2300,26 @@ void LlamaEngine::scheduler_loop() const {
                     }
                 }
             }
+
+            if (m > 0 && sl.req) {
+                uint32_t wanted = (req->params.spec_n_draft >= 0)
+                                      ? static_cast<uint32_t>(req->params.spec_n_draft)
+                                      : opts_.spec_draft_max;
+                if (wanted > 0) {
+                    if (accepted_in_step == m) {
+                        sl.adaptive_draft_cap =
+                            std::min<uint32_t>(wanted, std::max<uint32_t>(2u, sl.adaptive_draft_cap * 2u));
+                    } else if (accepted_in_step > 0) {
+                        sl.adaptive_draft_cap =
+                            std::clamp<uint32_t>(static_cast<uint32_t>(accepted_in_step + 1), 2u, wanted);
+                    } else {
+                        sl.adaptive_draft_cap =
+                            (effective_gpu_layers_ > 0)
+                                ? std::max<uint32_t>(2u, sl.adaptive_draft_cap / 2u)
+                                : 1u;
+                    }
+                }
+            }
         }
     }
 }
@@ -2263,6 +2346,7 @@ std::string LlamaEngine::inspect_report() const {
         << ", heads=" << n_head_ << " (KV=" << n_head_kv_ << ")\n"
         << "Context Window     : " << n_ctx_per_slot_ << " tok/slot x " << n_slots_
         << " parallel slots (total=" << n_ctx_total_ << ", trained=" << n_ctx_train_ << ")\n"
+        << "CPU Threads        : " << effective_threads_ << " threads\n"
         << "GPU Offload Layers : " << effective_gpu_layers_
         << (llama_supports_gpu_offload() ? " (Metal/GPU enabled)" : " (CPU only)") << "\n"
         << "MoE Offload        : " << (moe_offload_active_ ? "CPU/RAM expert tiering active" : "standard")

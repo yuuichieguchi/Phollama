@@ -313,8 +313,12 @@ int main(int argc, char** argv) {
                 std::cout << "No PHUF or GGUF models found in '" << dir_path << "'.\n";
                 return 0;
             }
+            size_t id_col_w = 28;
+            for (const auto& m : models) {
+                id_col_w = std::max<size_t>(id_col_w, m.id.size() + 2);
+            }
             std::cout << std::left
-                      << std::setw(28) << "MODEL ID"
+                      << std::setw(static_cast<int>(id_col_w)) << "MODEL ID"
                       << std::setw(14) << "ARCH"
                       << std::setw(8) << "FORMAT"
                       << std::setw(12) << "QUANT"
@@ -323,7 +327,7 @@ int main(int argc, char** argv) {
                       << "PATH\n";
             for (const auto& m : models) {
                 std::cout << std::left
-                          << std::setw(28) << m.id
+                          << std::setw(static_cast<int>(id_col_w)) << m.id
                           << std::setw(14) << m.meta.architecture
                           << std::setw(8) << m.meta.format
                           << std::setw(12) << m.meta.quantization
@@ -541,12 +545,12 @@ int main(int argc, char** argv) {
             if (model_path.empty()) throw std::runtime_error("Usage: Phollama bench --model <model>");
 
             auto eng = phollama::load_engine(model_path, lopts);
-            std::vector<uint32_t> prompt(prompt_len);
-            for (size_t idx = 0; idx < prompt_len; ++idx) {
-                prompt[idx] = static_cast<uint32_t>(40 + (idx % 8));
-            }
 
             if (eng->metadata().is_photon) {
+                std::vector<uint32_t> prompt(prompt_len);
+                for (size_t idx = 0; idx < prompt_len; ++idx) {
+                    prompt[idx] = static_cast<uint32_t>(40 + (idx % 8));
+                }
                 for (auto mode : {phollama::InferenceMode::HierGen, phollama::InferenceMode::RecGen}) {
                     phollama::SamplingParams sp;
                     sp.mode = mode;
@@ -561,32 +565,84 @@ int main(int argc, char** argv) {
                               << " | KV Reduction: " << std::setprecision(1) << res.stats.kv_reduction_ratio << "x\n";
                 }
             } else {
+                // Build a realistic structured C++20 code-refactoring prompt of exact length `prompt_len` tokens
+                const std::string kCodeCorpus =
+                    "Rewrite the following C++20 struct in-place, adding `bool active = true;` and keeping all "
+                    "existing field names, types, defaults, and methods verbatim:\n"
+                    "```cpp\n"
+                    "struct InferenceSlotConfig {\n"
+                    "    uint32_t slot_id = 0;\n"
+                    "    uint32_t max_context_tokens = 8192;\n"
+                    "    uint32_t radix_prefix_branches = 16;\n"
+                    "    float temperature = 0.0f;\n"
+                    "    bool enable_flash_attention = true;\n"
+                    "    bool enable_speculative_decode = true;\n"
+                    "    constexpr bool valid() const noexcept { return max_context_tokens >= 32; }\n"
+                    "};\n"
+                    "```\n"
+                    "Updated C++20 code:\n```cpp\n";
+                std::vector<uint32_t> seed_toks = eng->tokenize(kCodeCorpus, true);
+                if (seed_toks.empty()) {
+                    seed_toks = {1u};
+                }
+                std::vector<uint32_t> prompt;
+                prompt.reserve(prompt_len);
+                while (prompt.size() < prompt_len) {
+                    size_t take = std::min<size_t>(prompt_len - prompt.size(), seed_toks.size());
+                    prompt.insert(prompt.end(), seed_toks.begin(), seed_toks.begin() + static_cast<ptrdiff_t>(take));
+                }
+
+                const bool spec_configured = lopts.spec_ngram || !lopts.draft_model_path.empty();
+
                 phollama::SamplingParams sp;
                 sp.temperature = 0.0f;
                 sp.max_tokens = gen_len;
+                sp.enable_speculative = spec_configured;
                 auto cold = eng->generate(prompt, sp);
                 std::cout << "Cold Prefill   | Prefill: " << std::fixed << std::setprecision(2) << cold.stats.prefill_ms << " ms"
                           << " (cached " << cold.stats.cached_prompt_tokens << "/" << cold.stats.prompt_tokens << ")"
                           << " | Decode: " << cold.stats.decode_ms << " ms (" << cold.stats.tokens_per_sec() << " tok/s)"
                           << " | KV(" << cold.stats.kv_cache_type_k << "/" << cold.stats.kv_cache_type_v << "): "
-                          << phollama::format_bytes_human(cold.stats.global_kv_bytes);
+                          << phollama::format_bytes_human(cold.stats.global_kv_bytes)
+                          << " (" << std::setprecision(2) << cold.stats.kv_reduction_ratio << "x vs F16)";
                 if (cold.stats.drafted_tokens > 0) {
-                    std::cout << " | Spec Accepted: " << cold.stats.accepted_draft_tokens << "/" << cold.stats.drafted_tokens;
+                    std::cout << " | Spec Accepted: " << cold.stats.accepted_draft_tokens << "/" << cold.stats.drafted_tokens
+                              << " (" << std::setprecision(1) << (cold.stats.draft_acceptance_rate() * 100.0) << "%)";
                 }
                 std::cout << "\n";
 
+                std::vector<uint32_t> suffix = eng->tokenize("struct InferenceSlotConfig {\n", false);
+                if (suffix.empty()) suffix = {prompt.back()};
                 std::vector<uint32_t> prompt2 = prompt;
-                prompt2.insert(prompt2.end(), 4, 41);
+                prompt2.insert(prompt2.end(), suffix.begin(), suffix.end());
                 auto warm = eng->generate(prompt2, sp);
+                double prefill_speedup = (warm.stats.prefill_ms > 0.01)
+                                             ? (cold.stats.prefill_ms / warm.stats.prefill_ms)
+                                             : 1.0;
                 std::cout << "Prefix Cached  | Prefill: " << std::fixed << std::setprecision(2) << warm.stats.prefill_ms << " ms"
-                          << " (cached " << warm.stats.cached_prompt_tokens << "/" << warm.stats.prompt_tokens << ")"
-                          << " | Decode: " << warm.stats.decode_ms << " ms (" << warm.stats.tokens_per_sec() << " tok/s)"
+                          << " (cached " << warm.stats.cached_prompt_tokens << "/" << warm.stats.prompt_tokens
+                          << ", " << std::setprecision(1) << prefill_speedup << "x faster)"
+                          << " | Decode: " << std::setprecision(2) << warm.stats.decode_ms << " ms (" << warm.stats.tokens_per_sec() << " tok/s)"
                           << " | KV(" << warm.stats.kv_cache_type_k << "/" << warm.stats.kv_cache_type_v << "): "
                           << phollama::format_bytes_human(warm.stats.global_kv_bytes);
                 if (warm.stats.drafted_tokens > 0) {
-                    std::cout << " | Spec Accepted: " << warm.stats.accepted_draft_tokens << "/" << warm.stats.drafted_tokens;
+                    std::cout << " | Spec Accepted: " << warm.stats.accepted_draft_tokens << "/" << warm.stats.drafted_tokens
+                              << " (" << std::setprecision(1) << (warm.stats.draft_acceptance_rate() * 100.0) << "%)";
                 }
                 std::cout << "\n";
+
+                if (spec_configured && gen_len > 0) {
+                    phollama::SamplingParams sp_base = sp;
+                    sp_base.enable_speculative = false;
+                    auto base_warm = eng->generate(prompt2, sp_base);
+                    double base_tps = base_warm.stats.tokens_per_sec();
+                    double spec_tps = warm.stats.tokens_per_sec();
+                    double spec_speedup = (base_tps > 0.01) ? (spec_tps / base_tps) : 1.0;
+                    std::cout << "No-Spec Base   | Prefill: " << std::fixed << std::setprecision(2) << base_warm.stats.prefill_ms << " ms"
+                              << " (cached " << base_warm.stats.cached_prompt_tokens << "/" << base_warm.stats.prompt_tokens << ")"
+                              << " | Decode: " << base_warm.stats.decode_ms << " ms (" << base_tps << " tok/s)"
+                              << " | Spec Speedup: " << std::setprecision(2) << spec_speedup << "x\n";
+                }
             }
             return 0;
         }
