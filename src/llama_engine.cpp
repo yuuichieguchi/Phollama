@@ -1,4 +1,5 @@
 #include "phollama/llama_engine.hpp"
+#include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -474,6 +475,44 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_dev_t no_gpu_devs[2] = {cpu_dev, nullptr};
 
+    const ModelFormat input_fmt = detect_model_format(model_path);
+    std::string actual_gguf_path = model_path;
+    std::string resolved_ollama_id;
+    bool use_virtual_gguf = false;
+    uint64_t virtual_weight_bytes = 0;
+    VirtualGgufHandle vhandle;
+
+    if (input_fmt == ModelFormat::OllamaManifest) {
+        OllamaManifestInfo mi;
+        std::string merr;
+        if (!parse_ollama_manifest(model_path, mi, &merr)) {
+            throw std::runtime_error("Invalid Ollama manifest '" + model_path + "': " + merr);
+        }
+        resolved_ollama_id = mi.model_id;
+        if (mi.is_gguf) {
+            actual_gguf_path = mi.gguf_blob_path;
+        } else {
+            use_virtual_gguf = true;
+            vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
+            virtual_weight_bytes = vhandle.total_weight_bytes;
+        }
+    } else if (input_fmt == ModelFormat::SafeTensors) {
+        use_virtual_gguf = true;
+        vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
+        virtual_weight_bytes = vhandle.total_weight_bytes;
+    }
+
+    auto load_model_with_params = [&](const llama_model_params& mp) -> llama_model* {
+        if (use_virtual_gguf) {
+            vhandle.rewind();
+            llama_model_params mp_virt = mp;
+            mp_virt.load_mode = LLAMA_LOAD_MODE_NONE;
+            mp_virt.lazy_mode = LLAMA_LAZY_MODE_OFF;
+            return llama_model_load_from_file_ptr(vhandle.file(), mp_virt);
+        }
+        return llama_model_load_from_file(actual_gguf_path.c_str(), mp);
+    };
+
     llama_model_params mparams = llama_model_default_params();
     int32_t req_gpu_layers = (opts_.n_gpu_layers < 0) ? 999 : opts_.n_gpu_layers;
     if (g_gpu_backend_unavailable.load(std::memory_order_relaxed)) {
@@ -486,27 +525,27 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
     }
-    mparams.load_mode = resolved_load_mode;
-    mparams.lazy_mode = resolved_lazy_mode;
+    mparams.load_mode = use_virtual_gguf ? LLAMA_LOAD_MODE_NONE : resolved_load_mode;
+    mparams.lazy_mode = use_virtual_gguf ? LLAMA_LAZY_MODE_OFF : resolved_lazy_mode;
     if (!opts_.verbose) {
         mparams.progress_callback = [](float, void*) { return true; };
     }
 
-    model_ = llama_model_load_from_file(model_path.c_str(), mparams);
-    if (!model_ && resolved_load_mode != LLAMA_LOAD_MODE_NONE) {
+    model_ = load_model_with_params(mparams);
+    if (!model_ && !use_virtual_gguf && resolved_load_mode != LLAMA_LOAD_MODE_NONE) {
         // Fallback if Direct I/O or mlock was denied by OS limits
         mparams.load_mode = opts_.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
         mparams.lazy_mode = LLAMA_LAZY_MODE_OFF;
-        model_ = llama_model_load_from_file(model_path.c_str(), mparams);
+        model_ = load_model_with_params(mparams);
     }
     if (!model_ && req_gpu_layers > 0) {
         req_gpu_layers = 0;
         mparams.n_gpu_layers = 0;
         mparams.devices = no_gpu_devs;
-        model_ = llama_model_load_from_file(model_path.c_str(), mparams);
+        model_ = load_model_with_params(mparams);
     }
     if (!model_) {
-        throw std::runtime_error("Failed to load GGUF model via llama.cpp: " + model_path);
+        throw std::runtime_error("Failed to load model via llama.cpp: " + model_path);
     }
 
     vocab_ = llama_model_get_vocab(model_);
@@ -610,7 +649,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         active_tv = req_type_v;
         mparams.n_gpu_layers = 0;
         mparams.devices = no_gpu_devs;
-        model_ = llama_model_load_from_file(model_path.c_str(), mparams);
+        model_ = load_model_with_params(mparams);
         if (model_) {
             vocab_ = llama_model_get_vocab(model_);
             ctx_ = llama_init_from_model(
@@ -638,6 +677,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         model_ = nullptr;
         throw std::runtime_error("Failed to create llama_context for model: " + model_path);
     }
+    vhandle.close();
 
     effective_type_k_ = static_cast<int32_t>(active_tk);
     effective_type_v_ = static_cast<int32_t>(active_tv);
@@ -771,16 +811,18 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
     metadata_.model_name = !opts_.model_alias.empty()
                                ? opts_.model_alias
-                               : (!gname.empty() ? gname : filename_stem(model_path));
+                               : (!resolved_ollama_id.empty()
+                                      ? resolved_ollama_id
+                                      : (!gname.empty() ? gname : filename_stem(model_path)));
     metadata_.architecture = arch;
-    metadata_.format = "gguf";
-    metadata_.quantization = (ftype_str && ftype_str[0] != '\0') ? ftype_str : "GGUF";
+    metadata_.format = use_virtual_gguf ? "safetensors" : "gguf";
+    metadata_.quantization = (ftype_str && ftype_str[0] != '\0') ? ftype_str : (use_virtual_gguf ? "SafeTensors" : "GGUF");
     metadata_.path = model_path;
     metadata_.vocab_size = static_cast<uint32_t>(std::max<int32_t>(0, llama_vocab_n_tokens(vocab_)));
     metadata_.max_context_tokens = n_ctx_per_slot_;
     metadata_.parameter_count = llama_model_n_params(model_);
     uint64_t msize = llama_model_size(model_);
-    metadata_.weight_bytes = (msize > 0) ? msize : get_file_size_bytes(model_path);
+    metadata_.weight_bytes = (msize > 0) ? msize : (use_virtual_gguf ? virtual_weight_bytes : get_file_size_bytes(actual_gguf_path));
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
 
@@ -1004,6 +1046,19 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     }
 
     std::string out;
+    if (metadata_.architecture == "gemma4") {
+        for (const auto& om : owned) {
+            std::string r = om.role;
+            if (r == "assistant") r = "model";
+            else if (r == "tool") r = "user";
+            out += "<|turn>" + r + "\n" + om.content + "<turn|>\n";
+        }
+        if (add_generation_prompt) {
+            out += "<|turn>model\n";
+        }
+        return out;
+    }
+
     for (const auto& om : owned) {
         out += "<|im_start|>" + om.role + "\n" + om.content + "<|im_end|>\n";
     }
@@ -1018,7 +1073,7 @@ ParsedAssistantReply LlamaEngine::parse_assistant_output(std::string_view raw_te
 }
 
 std::vector<std::string> LlamaEngine::default_stop_sequences() const {
-    return {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "</s>"};
+    return {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>", "</s>"};
 }
 
 GenerationResult LlamaEngine::generate(

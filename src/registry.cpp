@@ -1,4 +1,5 @@
 #include "phollama/registry.hpp"
+#include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
 #include <dirent.h>
@@ -32,6 +33,17 @@ std::string path_basename(const std::string& path) {
 }
 
 void collect_model_files(const std::string& dir_path, bool recursive, std::vector<std::string>& out) {
+    if (is_ollama_models_root(dir_path)) {
+        for (const auto& m : discover_ollama_models(dir_path)) {
+            out.push_back(m.manifest_path);
+        }
+        return;
+    }
+    if (is_huggingface_safetensors_dir(dir_path)) {
+        out.push_back(dir_path);
+        return;
+    }
+
     DIR* dir = ::opendir(dir_path.c_str());
     if (!dir) return;
 
@@ -48,9 +60,14 @@ void collect_model_files(const std::string& dir_path, bool recursive, std::vecto
         struct stat st {};
         if (::stat(full.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (recursive) subdirs.push_back(full);
+            if (is_ollama_models_root(full) || is_huggingface_safetensors_dir(full)) {
+                subdirs.push_back(full);
+            } else if (recursive) {
+                subdirs.push_back(full);
+            }
         } else if (S_ISREG(st.st_mode)) {
-            if (detect_model_format(full) != ModelFormat::Unknown) {
+            ModelFormat fmt = detect_model_format(full);
+            if (fmt == ModelFormat::Phuf || fmt == ModelFormat::Gguf) {
                 files.push_back(full);
             }
         }
@@ -60,7 +77,7 @@ void collect_model_files(const std::string& dir_path, bool recursive, std::vecto
     std::sort(files.begin(), files.end());
     std::sort(subdirs.begin(), subdirs.end());
     for (auto& f : files) out.push_back(std::move(f));
-    for (const auto& sd : subdirs) collect_model_files(sd, true, out);
+    for (const auto& sd : subdirs) collect_model_files(sd, recursive, out);
 }
 
 } // namespace
@@ -89,16 +106,24 @@ int ModelRegistry::resolve_index_locked(const std::string& requested_model) cons
     if (entries_.empty()) return -1;
     if (requested_model.empty()) return 0;
 
+    std::string req_no_ollama = requested_model;
+    if (req_no_ollama.rfind("ollama/", 0) == 0) {
+        req_no_ollama = req_no_ollama.substr(7);
+    }
     std::string stripped = strip_latest_tag(requested_model);
+    std::string stripped_no_ollama = strip_latest_tag(req_no_ollama);
 
     for (size_t i = 0; i < entries_.size(); ++i) {
-        if (entries_[i].id == requested_model || entries_[i].id == stripped) {
+        const std::string& id = entries_[i].id;
+        if (id == requested_model || id == stripped ||
+            id == req_no_ollama || id == stripped_no_ollama) {
             return static_cast<int>(i);
         }
     }
     for (size_t i = 0; i < entries_.size(); ++i) {
         if (!entries_[i].stem.empty() &&
-            (entries_[i].stem == requested_model || entries_[i].stem == stripped)) {
+            (entries_[i].stem == requested_model || entries_[i].stem == stripped ||
+             entries_[i].stem == req_no_ollama || entries_[i].stem == stripped_no_ollama)) {
             return static_cast<int>(i);
         }
     }

@@ -1258,9 +1258,10 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 details["format"] = info.meta.format;
                 details["quantization_level"] = info.meta.quantization;
 
+                std::string tag_name = (info.id.find(':') == std::string::npos) ? (info.id + ":latest") : info.id;
                 JsonObject m;
-                m["name"] = info.id + ":latest";
-                m["model"] = info.id + ":latest";
+                m["name"] = tag_name;
+                m["model"] = tag_name;
                 m["size"] = static_cast<int64_t>(info.meta.weight_bytes);
                 m["details"] = std::move(details);
                 arr.emplace_back(std::move(m));
@@ -1280,9 +1281,10 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 details["format"] = info.meta.format;
                 details["quantization_level"] = info.meta.quantization;
 
+                std::string tag_name = (info.id.find(':') == std::string::npos) ? (info.id + ":latest") : info.id;
                 JsonObject m;
-                m["name"] = info.id + ":latest";
-                m["model"] = info.id + ":latest";
+                m["name"] = tag_name;
+                m["model"] = tag_name;
                 m["size"] = static_cast<int64_t>(info.meta.weight_bytes);
                 m["details"] = std::move(details);
                 arr.emplace_back(std::move(m));

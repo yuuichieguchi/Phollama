@@ -3,6 +3,7 @@
 #include "phollama/llama_engine.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
+#include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -350,8 +351,20 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
 
 ModelFormat detect_model_format(const std::string& path) {
     struct stat st {};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::stat(path.c_str(), &st) != 0) {
         return ModelFormat::Unknown;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (is_huggingface_safetensors_dir(path)) {
+            return ModelFormat::SafeTensors;
+        }
+        return ModelFormat::Unknown;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return ModelFormat::Unknown;
+    }
+    if (path.size() > 12 && path.compare(path.size() - 12, 12, ".safetensors") == 0) {
+        return ModelFormat::SafeTensors;
     }
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return ModelFormat::Unknown;
@@ -359,6 +372,11 @@ ModelFormat detect_model_format(const std::string& path) {
     if (!ifs.read(magic, 4)) return ModelFormat::Unknown;
     if (std::memcmp(magic, "PHUF", 4) == 0) return ModelFormat::Phuf;
     if (std::memcmp(magic, "GGUF", 4) == 0) return ModelFormat::Gguf;
+
+    OllamaManifestInfo mi;
+    if (parse_ollama_manifest(path, mi, nullptr)) {
+        return ModelFormat::OllamaManifest;
+    }
     return ModelFormat::Unknown;
 }
 
@@ -369,9 +387,13 @@ ModelMetadata probe_model_metadata(const std::string& path, const std::string& a
             return probe_phuf_header(path, alias);
         case ModelFormat::Gguf:
             return probe_gguf_header(path, alias);
+        case ModelFormat::SafeTensors:
+            return probe_safetensors_metadata(path, alias);
+        case ModelFormat::OllamaManifest:
+            return probe_ollama_manifest_metadata(path, alias);
         case ModelFormat::Unknown:
         default:
-            throw std::runtime_error("Unknown or unsupported model file format (expected PHUF or GGUF): " + path);
+            throw std::runtime_error("Unknown or unsupported model format (expected PHUF, GGUF, SafeTensors, or Ollama manifest): " + path);
     }
 }
 
@@ -382,16 +404,16 @@ std::unique_ptr<InferenceEngine> load_engine(const std::string& path, const Engi
         pf->open(path);
         return std::make_unique<PhotonEngine>(std::move(pf), opts.context_size, opts.model_alias);
     }
-    if (fmt == ModelFormat::Gguf) {
+    if (fmt == ModelFormat::Gguf || fmt == ModelFormat::SafeTensors || fmt == ModelFormat::OllamaManifest) {
 #if defined(PHOLLAMA_HAS_LLAMACPP)
         return std::make_unique<LlamaEngine>(path, opts);
 #else
         throw std::runtime_error(
-            "Model '" + path + "' is GGUF, but this Phollama binary was built without llama.cpp support "
+            "Model '" + path + "' requires the llama.cpp backend, but this Phollama binary was built without llama.cpp support "
             "(rebuild with CMake -DPHOLLAMA_ENABLE_LLAMACPP=ON).");
 #endif
     }
-    throw std::runtime_error("Unsupported model file (expected PHUF or GGUF magic): " + path);
+    throw std::runtime_error("Unsupported model path (expected PHUF, GGUF, SafeTensors, or Ollama manifest): " + path);
 }
 
 bool has_llamacpp_backend() {

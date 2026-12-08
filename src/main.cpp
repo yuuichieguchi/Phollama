@@ -149,8 +149,8 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
 }
 
 void print_usage() {
-    std::cout << R"(Phollama - Unified Next-Gen Local LLM Runtime (Native PHOTON + llama.cpp GGUF)
-Supports both PHOTON hierarchical models (.phuf) and standard/MoE GGUF LLMs (Llama, Qwen, Mistral, Gemma, DeepSeek, etc.).
+    std::cout << R"(Phollama - Unified Next-Gen Local LLM Runtime (Native PHOTON + llama.cpp GGUF/SafeTensors)
+Supports PHOTON (.phuf), GGUF, HuggingFace SafeTensors directories, and Ollama manifests (GGUF & SafeTensors/MLX).
 
 Usage:
   Phollama serve (--model <path> [--model <path> ...] | --models-dir <dir>)
@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
             reg.scan_directory(dir_path, true);
             auto models = reg.list_models();
             if (models.empty()) {
-                std::cout << "No PHUF or GGUF models found in '" << dir_path << "'.\n";
+                std::cout << "No PHUF, GGUF, SafeTensors, or Ollama models found in '" << dir_path << "'.\n";
                 return 0;
             }
             size_t id_col_w = 28;
@@ -320,7 +320,7 @@ int main(int argc, char** argv) {
             std::cout << std::left
                       << std::setw(static_cast<int>(id_col_w)) << "MODEL ID"
                       << std::setw(14) << "ARCH"
-                      << std::setw(8) << "FORMAT"
+                      << std::setw(14) << "FORMAT"
                       << std::setw(12) << "QUANT"
                       << std::setw(10) << "CTX"
                       << std::setw(12) << "SIZE"
@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
                 std::cout << std::left
                           << std::setw(static_cast<int>(id_col_w)) << m.id
                           << std::setw(14) << m.meta.architecture
-                          << std::setw(8) << m.meta.format
+                          << std::setw(14) << m.meta.format
                           << std::setw(12) << m.meta.quantization
                           << std::setw(10) << m.meta.max_context_tokens
                           << std::setw(12) << phollama::format_bytes_human(m.meta.weight_bytes)
@@ -405,7 +405,7 @@ int main(int argc, char** argv) {
                 registry.scan_directory(models_dir, true);
             }
             if (registry.model_count() == 0) {
-                throw std::runtime_error("No valid PHUF or GGUF models registered");
+                throw std::runtime_error("No valid PHUF, GGUF, SafeTensors, or Ollama models registered");
             }
 
             phollama::HttpServer server(registry, scfg);
