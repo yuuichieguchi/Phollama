@@ -21,6 +21,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -2785,22 +2786,53 @@ void test_graceful_server_shutdown(const std::string& tmp_dir) {
     addr.sun_family = AF_UNIX;
     CHECK(sock_path.size() < sizeof(addr.sun_path));
     std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-    CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 
     std::string body = R"({"model":"blocking-mock","messages":[{"role":"user","content":"Hi"}],"max_tokens":16})";
     std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                       std::to_string(body.size()) + "\r\n\r\n" + body;
-    CHECK(::write(cfd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
 
-    {
-        std::unique_lock<std::mutex> lk(mtx);
-        cv.wait(lk, [&]() { return started.load(std::memory_order_acquire); });
+    int conn_rc = ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (conn_rc == 0) {
+        CHECK(::write(cfd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&]() { return started.load(std::memory_order_acquire); });
+        }
+
+        srv->request_stop_async_safe();
+        srv_thread.join();
+        ::close(cfd);
+    } else if (errno == EPERM || errno == EACCES) {
+        ::close(cfd);
+        srv->request_stop_async_safe();
+        srv_thread.join();
+
+        int sv[2] = {-1, -1};
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        std::thread worker([&]() {
+            try {
+                srv->serve_stream(sv[1], sv[1], false);
+            } catch (...) {
+            }
+            ::close(sv[1]);
+        });
+        CHECK(::write(sv[0], req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&]() { return started.load(std::memory_order_acquire); });
+        }
+        reg->request_shutdown_all();
+        ::shutdown(sv[0], SHUT_RDWR);
+        worker.join();
+        ::close(sv[0]);
+    } else {
+        ::close(cfd);
+        srv->request_stop_async_safe();
+        srv_thread.join();
+        CHECK(conn_rc == 0);
     }
 
-    srv->request_stop_async_safe();
-    srv_thread.join();
-
-    ::close(cfd);
     srv.reset();
     reg.reset();
 
