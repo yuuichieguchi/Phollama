@@ -44,6 +44,8 @@ public:
     size_t model_count() const;
     size_t loaded_count() const;
 
+    void request_shutdown_all();
+
     const EngineLoadOptions& default_load_options() const { return default_opts_; }
 
 private:

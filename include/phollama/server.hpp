@@ -7,7 +7,10 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace phollama {
 
@@ -43,16 +46,40 @@ public:
     bool serve_stream(int in_fd, int out_fd, bool keep_alive = false) const;
     void stop();
 
+    // Async-signal-safe: safe to call from a POSIX signal handler (SIGINT/SIGTERM).
+    void request_stop_async_safe() noexcept;
+
     uint16_t bound_port() const { return bound_port_; }
     const std::string& unix_socket_path() const { return cfg_.unix_socket_path; }
 
 private:
+    struct WorkerEntry {
+        int client_fd = -1;
+        std::atomic<bool> finished{false};
+        std::thread thread;
+    };
+
+    void init_wake_pipe();
+    void close_wake_pipe();
+    void close_listener();
+    void reap_finished_workers();
+    void shutdown_active_clients();
+    void join_all_workers();
+
     std::unique_ptr<ModelRegistry> owned_registry_;
     ModelRegistry& registry_;
     ServerConfig cfg_;
+    std::mutex listener_mutex_;
     int listen_fd_ = -1;
+    bool unix_socket_bound_ = false;
     uint16_t bound_port_ = 0;
+    std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> ever_ran_{false};
+    int wake_read_fd_ = -1;
+    std::atomic<int> wake_write_fd_{-1};
+    mutable std::mutex workers_mutex_;
+    std::vector<std::unique_ptr<WorkerEntry>> workers_;
 };
 
 } // namespace phollama

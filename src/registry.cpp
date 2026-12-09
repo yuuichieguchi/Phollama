@@ -344,4 +344,19 @@ size_t ModelRegistry::loaded_count() const {
     return c;
 }
 
+void ModelRegistry::request_shutdown_all() {
+    std::vector<std::shared_ptr<InferenceEngine>> active;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& e : entries_) {
+            if (e.engine) {
+                active.push_back(e.engine);
+            }
+        }
+    }
+    for (const auto& eng : active) {
+        eng->request_shutdown();
+    }
+}
+
 } // namespace phollama

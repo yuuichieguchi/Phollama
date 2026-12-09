@@ -2,6 +2,7 @@
 
 #include "phollama/engine.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -49,6 +50,9 @@ public:
         const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const override;
 
     std::string inspect_report() const override;
+
+    void request_abort_async_safe() noexcept override;
+    void request_shutdown() override;
 
     // Clears cached prefix KV states across all active/idle slots and virtual Radix cache nodes
     void clear_prefix_cache() const;
@@ -160,6 +164,7 @@ private:
     mutable uint64_t radix_tick_ = 0;
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
+    mutable std::atomic<bool> abort_requested_{false};
     std::thread scheduler_thread_;
 
     void scheduler_loop() const;

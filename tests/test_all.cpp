@@ -19,8 +19,10 @@
 #endif
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2695,6 +2697,117 @@ void test_ggml_mlx_native_ops() {
 }
 #endif
 
+void test_graceful_server_shutdown(const std::string& tmp_dir) {
+    std::cout << "[24/24] Testing graceful HttpServer shutdown with in-flight request...\n";
+
+    struct BlockingMockEngine final : public phollama::InferenceEngine {
+        explicit BlockingMockEngine(std::atomic<bool>& started_flag,
+                                      std::atomic<bool>& shutdown_flag,
+                                      std::mutex& mtx,
+                                      std::condition_variable& cv)
+            : started_(started_flag), shutdown_(shutdown_flag), mtx_(mtx), cv_(cv) {
+            meta_.model_name = "blocking-mock";
+            meta_.architecture = "qwen2";
+            meta_.format = "gguf";
+            meta_.vocab_size = 1000;
+            meta_.max_context_tokens = 2048;
+            meta_.is_photon = false;
+        }
+
+        const phollama::ModelMetadata& metadata() const override { return meta_; }
+        std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1, 2, 3}; }
+        std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+        std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+            return "prompt";
+        }
+        phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+            return phollama::parse_assistant_output_text(raw_text);
+        }
+        std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+        std::string inspect_report() const override { return "BlockingMockEngine\n"; }
+
+        void request_shutdown() override {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                shutdown_.store(true, std::memory_order_release);
+            }
+            cv_.notify_all();
+        }
+
+        phollama::GenerationResult generate(
+            const std::vector<uint32_t>& prompt_tokens,
+            const phollama::SamplingParams&,
+            const std::function<bool(uint32_t, std::string_view)>&) const override {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                started_.store(true, std::memory_order_release);
+            }
+            cv_.notify_all();
+
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_.wait(lk, [this]() { return shutdown_.load(std::memory_order_acquire); });
+
+            throw std::runtime_error("BlockingMockEngine shutting down");
+            phollama::GenerationResult unused;
+            unused.stats.prompt_tokens = prompt_tokens.size();
+            return unused;
+        }
+
+        phollama::ModelMetadata meta_;
+        std::atomic<bool>& started_;
+        std::atomic<bool>& shutdown_;
+        std::mutex& mtx_;
+        std::condition_variable& cv_;
+    };
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> shutdown_called{false};
+    std::mutex mtx;
+    std::condition_variable cv;
+
+    auto reg = std::make_unique<phollama::ModelRegistry>();
+    auto eng = std::make_shared<BlockingMockEngine>(started, shutdown_called, mtx, cv);
+    std::weak_ptr<BlockingMockEngine> weak_eng = eng;
+    reg->register_external_engine(eng);
+    eng.reset();
+
+    std::string sock_path = tmp_dir + "/graceful.sock";
+    phollama::ServerConfig cfg;
+    cfg.unix_socket_path = sock_path;
+    auto srv = std::make_unique<phollama::HttpServer>(*reg, cfg);
+    srv->bind_listener();
+
+    std::thread srv_thread([&]() { srv->run(); });
+
+    int cfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(cfd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    CHECK(sock_path.size() < sizeof(addr.sun_path));
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    std::string body = R"({"model":"blocking-mock","messages":[{"role":"user","content":"Hi"}],"max_tokens":16})";
+    std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    CHECK(::write(cfd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() { return started.load(std::memory_order_acquire); });
+    }
+
+    srv->request_stop_async_safe();
+    srv_thread.join();
+
+    ::close(cfd);
+    srv.reset();
+    reg.reset();
+
+    CHECK(shutdown_called.load(std::memory_order_acquire) == true);
+    CHECK(weak_eng.expired());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2753,6 +2866,7 @@ int main(int argc, char** argv) {
 #else
     std::cout << "[22-23/23] Skipping HF SafeTensors & native MLX ggml tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
 #endif
+    test_graceful_server_shutdown(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
