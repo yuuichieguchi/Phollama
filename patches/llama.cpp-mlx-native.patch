@@ -7349,7 +7349,7 @@ index 973aa9a..5f5e59f 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -1418,7 +2248,7 @@ struct llama_moe_cache::impl {
+@@ -1418,19 +2248,198 @@ struct llama_moe_cache::impl {
          }
  
          if (!uploads.empty()) {
@@ -7358,7 +7358,13 @@ index 973aa9a..5f5e59f 100644
              uploads.clear();
          }
  
-@@ -1431,6 +2261,185 @@ struct llama_moe_cache::impl {
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+-        st.misses += fills.size() + cpu.size();
++        st.misses += use_gpu_scratch ? fills.size() : (fills.size() + cpu.size());
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
+ 
          // the next copy synchronizes the backend before it changes the slot map again
          ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
  
@@ -7371,7 +7377,7 @@ index 973aa9a..5f5e59f 100644
 +                const char * env_pred = std::getenv("PHOLLAMA_MOE_PRED_PREFETCH");
 +                const size_t max_pre = env_pred != nullptr
 +                    ? (size_t) std::max(0, std::min(12, std::atoi(env_pred)))
-+                    : std::min<size_t>(10u, 2u * (size_t) n_tokens);
++                    : 1u;
 +                const size_t pre_k = (n_tokens > 0 && pred_ids_local.size() % (size_t) n_tokens == 0)
 +                    ? (pred_ids_local.size() / (size_t) n_tokens)
 +                    : pred_ids_local.size();
