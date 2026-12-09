@@ -2536,7 +2536,7 @@ index f46bb65..677cb49 100644
  };
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..14054b2 100644
+index 4485e44..3ff8aae 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -11,6 +11,10 @@
@@ -2800,7 +2800,7 @@ index 4485e44..14054b2 100644
      }
  
      return true;
-@@ -4154,6 +4278,494 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
+@@ -4154,6 +4278,553 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
      return io.n_bytes();
  }
  
@@ -2904,11 +2904,12 @@ index 4485e44..14054b2 100644
 +        return 0;
 +    }
 +
-+    ggml_backend_buffer_ptr stationary_buf;
-+    ggml_context_ptr stationary_ctx;
++    size_t n_stat = 0;
++    ggml_backend_buffer_ptr stationary_buf[2];
++    ggml_context_ptr stationary_ctx[2];
 +    if (max_layer_bytes > 0 && gpu_backend != nullptr && gpu_buft != nullptr) {
-+        stationary_buf.reset(ggml_backend_buft_alloc_buffer(gpu_buft, max_layer_bytes + align));
-+        if (!stationary_buf) {
++        stationary_buf[0].reset(ggml_backend_buft_alloc_buffer(gpu_buft, max_layer_bytes + align));
++        if (!stationary_buf[0]) {
 +            if (!force_lm && !want_ckpt) {
 +                return 0;
 +            }
@@ -2919,7 +2920,13 @@ index 4485e44..14054b2 100644
 +                /*.mem_buffer =*/ nullptr,
 +                /*.no_alloc   =*/ true,
 +            };
-+            stationary_ctx.reset(ggml_init(sp));
++            stationary_ctx[0].reset(ggml_init(sp));
++            n_stat = 1;
++            stationary_buf[1].reset(ggml_backend_buft_alloc_buffer(gpu_buft, max_layer_bytes + align));
++            if (stationary_buf[1]) {
++                stationary_ctx[1].reset(ggml_init(sp));
++                n_stat = 2;
++            }
 +        }
 +    } else {
 +        max_layer_bytes = 0;
@@ -2954,8 +2961,14 @@ index 4485e44..14054b2 100644
 +    }
 +
 +    auto rollback_on_error = [&](size_t u_applied_end, ggml_status status) -> int {
++        if (moe_cache != nullptr && gpu_backend != nullptr) {
++            moe_cache->wait_upload_layer_weights_async(gpu_backend);
++        }
 +        gf_res_prev_active = nullptr;
-+        stationary_buf.reset();
++        stationary_buf[0].reset();
++        stationary_buf[1].reset();
++        stationary_ctx[0].reset();
++        stationary_ctx[1].reset();
 +        if (u_applied_end > 0) {
 +            mctx->apply_ubatch_index(u_applied_end - 1, false);
 +        }
@@ -3114,77 +3127,116 @@ index 4485e44..14054b2 100644
 +        recr_snaps.resize(n_layer);
 +    }
 +
-+    // 2. LAYER-MAJOR COMPUTATION: upload layer il weights ONCE, replay all U ubatches
++    // 2. LAYER-MAJOR COMPUTATION: upload layer il weights ONCE, overlap layer il+1 async upload with U ubatch compute
++    auto prepare_layer = [&](int il,
++                             size_t slot,
++                             std::unordered_map<const ggml_tensor *, ggml_tensor *> & out_map,
++                             std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & out_pairs) {
++        out_map.clear();
++        out_pairs.clear();
++        if (max_layer_bytes == 0 || slot >= n_stat || !stationary_buf[slot] || !stationary_ctx[slot]) {
++            return;
++        }
++        const auto layer_ws = collect_layer_host_weights(il);
++        if (layer_ws.empty()) {
++            return;
++        }
++        ggml_reset(stationary_ctx[slot].get());
++        out_pairs.reserve(layer_ws.size());
++        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(stationary_buf[slot].get());
++        size_t cur_off = 0;
++
++        for (const ggml_tensor * w_host : layer_ws) {
++            cur_off = GGML_PAD(cur_off, align);
++            ggml_tensor * w_dev = ggml_dup_tensor(stationary_ctx[slot].get(), w_host);
++            ggml_set_name(w_dev, w_host->name);
++            w_dev->buffer           = stationary_buf[slot].get();
++            w_dev->data             = base + cur_off;
++            w_dev->mlx_global_scale = w_host->mlx_global_scale;
++            cur_off += GGML_PAD(ggml_nbytes(w_host), align);
++
++            if (w_host->mlx_scales != nullptr && w_host->mlx_scales->data != nullptr) {
++                cur_off = GGML_PAD(cur_off, align);
++                ggml_tensor * ms_dev = ggml_dup_tensor(stationary_ctx[slot].get(), w_host->mlx_scales);
++                ggml_set_name(ms_dev, w_host->mlx_scales->name);
++                ms_dev->buffer = stationary_buf[slot].get();
++                ms_dev->data   = base + cur_off;
++                cur_off += GGML_PAD(ggml_nbytes(ms_dev), align);
++                w_dev->mlx_scales = ms_dev;
++            }
++
++            out_map.emplace(w_host, w_dev);
++            out_pairs.emplace_back(w_host, w_dev);
++        }
++    };
++
++    auto upload_sync = [&](const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & upload_pairs) -> bool {
++        if (upload_pairs.empty()) {
++            return true;
++        }
++        if (moe_cache) {
++            moe_cache->upload_layer_weights(gpu_backend, upload_pairs, abort_callback, abort_callback_data);
++            return !(abort_callback && abort_callback(abort_callback_data));
++        }
++        constexpr size_t kMaxChunk = 4 * 1024 * 1024;
++        for (const auto & [src_w, dst_w] : upload_pairs) {
++            auto upload_chunked = [&](ggml_tensor * dst_t, const ggml_tensor * src_t) -> bool {
++                const size_t nbytes = ggml_nbytes(src_t);
++                size_t done = 0;
++                while (done < nbytes) {
++                    if (abort_callback && abort_callback(abort_callback_data)) {
++                        return false;
++                    }
++                    const size_t chunk = std::min(kMaxChunk, nbytes - done);
++                    ggml_backend_tensor_set_async(gpu_backend, dst_t, (const uint8_t *) src_t->data + done, done, chunk);
++                    done += chunk;
++                }
++                return true;
++            };
++            if (!upload_chunked(dst_w, src_w)) {
++                return false;
++            }
++            if (src_w->mlx_scales != nullptr && dst_w->mlx_scales != nullptr) {
++                if (!upload_chunked(dst_w->mlx_scales, src_w->mlx_scales)) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    };
++
 +    std::unordered_map<const ggml_tensor *, ggml_tensor *> stationary_map;
++    std::unordered_map<const ggml_tensor *, ggml_tensor *> next_stationary_map;
++    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> upload_pairs;
++    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> next_pairs;
++    bool next_async_active = false;
++
 +    for (int il = 0; il < n_layer; ++il) {
 +        if (abort_callback && abort_callback(abort_callback_data)) {
 +            return rollback_on_error(U, GGML_STATUS_ABORTED);
 +        }
 +
-+        stationary_map.clear();
-+        if (max_layer_bytes > 0 && stationary_buf && stationary_ctx) {
-+            const auto layer_ws = collect_layer_host_weights(il);
-+            if (!layer_ws.empty()) {
-+                ggml_reset(stationary_ctx.get());
-+                std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> upload_pairs;
-+                upload_pairs.reserve(layer_ws.size());
-+                uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(stationary_buf.get());
-+                size_t cur_off = 0;
++        if (next_async_active && moe_cache != nullptr) {
++            moe_cache->wait_upload_layer_weights_async(gpu_backend, abort_callback, abort_callback_data);
++            next_async_active = false;
++            if (abort_callback && abort_callback(abort_callback_data)) {
++                return rollback_on_error(U, GGML_STATUS_ABORTED);
++            }
++            stationary_map = std::move(next_stationary_map);
++            next_stationary_map.clear();
++        } else {
++            prepare_layer(il, n_stat > 0 ? ((size_t) il % n_stat) : 0, stationary_map, upload_pairs);
++            if (!upload_sync(upload_pairs)) {
++                return rollback_on_error(U, GGML_STATUS_ABORTED);
++            }
++        }
 +
-+                for (const ggml_tensor * w_host : layer_ws) {
-+                    cur_off = GGML_PAD(cur_off, align);
-+                    ggml_tensor * w_dev = ggml_dup_tensor(stationary_ctx.get(), w_host);
-+                    ggml_set_name(w_dev, w_host->name);
-+                    w_dev->buffer           = stationary_buf.get();
-+                    w_dev->data             = base + cur_off;
-+                    w_dev->mlx_global_scale = w_host->mlx_global_scale;
-+                    cur_off += GGML_PAD(ggml_nbytes(w_host), align);
-+
-+                    if (w_host->mlx_scales != nullptr && w_host->mlx_scales->data != nullptr) {
-+                        cur_off = GGML_PAD(cur_off, align);
-+                        ggml_tensor * ms_dev = ggml_dup_tensor(stationary_ctx.get(), w_host->mlx_scales);
-+                        ggml_set_name(ms_dev, w_host->mlx_scales->name);
-+                        ms_dev->buffer = stationary_buf.get();
-+                        ms_dev->data   = base + cur_off;
-+                        cur_off += GGML_PAD(ggml_nbytes(ms_dev), align);
-+                        w_dev->mlx_scales = ms_dev;
-+                    }
-+
-+                    stationary_map.emplace(w_host, w_dev);
-+                    upload_pairs.emplace_back(w_host, w_dev);
-+                }
-+
-+                if (moe_cache) {
-+                    moe_cache->upload_layer_weights(gpu_backend, upload_pairs, abort_callback, abort_callback_data);
-+                    if (abort_callback && abort_callback(abort_callback_data)) {
-+                        return rollback_on_error(U, GGML_STATUS_ABORTED);
-+                    }
-+                } else {
-+                    constexpr size_t kMaxChunk = 4 * 1024 * 1024;
-+                    for (const auto & [src_w, dst_w] : upload_pairs) {
-+                        auto upload_chunked = [&](ggml_tensor * dst_t, const ggml_tensor * src_t) -> bool {
-+                            const size_t nbytes = ggml_nbytes(src_t);
-+                            size_t done = 0;
-+                            while (done < nbytes) {
-+                                if (abort_callback && abort_callback(abort_callback_data)) {
-+                                    return false;
-+                                }
-+                                const size_t chunk = std::min(kMaxChunk, nbytes - done);
-+                                ggml_backend_tensor_set_async(gpu_backend, dst_t, (const uint8_t *) src_t->data + done, done, chunk);
-+                                done += chunk;
-+                            }
-+                            return true;
-+                        };
-+                        if (!upload_chunked(dst_w, src_w)) {
-+                            return rollback_on_error(U, GGML_STATUS_ABORTED);
-+                        }
-+                        if (src_w->mlx_scales != nullptr && dst_w->mlx_scales != nullptr) {
-+                            if (!upload_chunked(dst_w->mlx_scales, src_w->mlx_scales)) {
-+                                return rollback_on_error(U, GGML_STATUS_ABORTED);
-+                            }
-+                        }
-+                    }
-+                }
++        bool started_double_buf_next = false;
++        if (il + 1 < n_layer && n_stat == 2 && max_layer_bytes > 0 && moe_cache != nullptr) {
++            prepare_layer(il + 1, (size_t) (il + 1) % 2, next_stationary_map, next_pairs);
++            if (!next_pairs.empty()) {
++                next_async_active = moe_cache->start_upload_layer_weights_async(gpu_backend, next_pairs);
++                started_double_buf_next = next_async_active;
 +            }
 +        }
 +
@@ -3198,7 +3250,7 @@ index 4485e44..14054b2 100644
 +            n_outputs = u_n_outputs[u];
 +
 +            std::function<void()> prefetch_cb;
-+            if (u + 1 == U && il + 1 < n_layer && max_layer_bytes > 0 && moe_cache && moe_cache->has_direct_io()) {
++            if (!started_double_buf_next && u + 1 == U && il + 1 < n_layer && max_layer_bytes > 0 && moe_cache && moe_cache->has_direct_io()) {
 +                const auto next_ws = collect_layer_host_weights(il + 1);
 +                if (!next_ws.empty()) {
 +                    prefetch_cb = [&, next_ws]() {
@@ -3208,10 +3260,11 @@ index 4485e44..14054b2 100644
 +            }
 +
 +            ggml_status st = GGML_STATUS_SUCCESS;
-+            if (!run_stage(ubatches_copy[u], LLM_LAYER_STAGE_SINGLE, il,
-+                           stationary_map.empty() ? nullptr : &stationary_map,
-+                           &H_host[u], PLE_host[u].empty() ? nullptr : &PLE_host[u],
-+                           &H_host[u], nullptr, prefetch_cb, st)) {
++            auto * res = run_stage(ubatches_copy[u], LLM_LAYER_STAGE_SINGLE, il,
++                                   stationary_map.empty() ? nullptr : &stationary_map,
++                                   &H_host[u], PLE_host[u].empty() ? nullptr : &PLE_host[u],
++                                   &H_host[u], nullptr, prefetch_cb, st);
++            if (!res) {
 +                return rollback_on_error(U, st);
 +            }
 +
@@ -3221,9 +3274,15 @@ index 4485e44..14054b2 100644
 +        }
 +    }
 +
++    if (moe_cache != nullptr && gpu_backend != nullptr) {
++        moe_cache->wait_upload_layer_weights_async(gpu_backend);
++    }
 +    stationary_map.clear();
-+    stationary_buf.reset();
-+    stationary_ctx.reset();
++    next_stationary_map.clear();
++    stationary_buf[0].reset();
++    stationary_buf[1].reset();
++    stationary_ctx[0].reset();
++    stationary_ctx[1].reset();
 +    PLE_host.clear();
 +
 +    // Ensure final ubatch replay state is active
@@ -3295,7 +3354,7 @@ index 4485e44..14054b2 100644
  //
  // perf
  //
-@@ -4711,6 +5323,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
+@@ -4711,6 +5382,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
      ctx->set_abort_callback(abort_callback, abort_callback_data);
  }
  
@@ -5240,7 +5299,7 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..9daa8f9 100644
+index 973aa9a..4b91d75 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -26,6 +26,11 @@
@@ -5255,7 +5314,61 @@ index 973aa9a..9daa8f9 100644
  #elif defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
  #ifndef NOMINMAX
-@@ -398,6 +403,16 @@ static size_t llama_moe_cache_mem_available() {
+@@ -304,6 +309,53 @@ struct moe_cache_lru {
+         clock[il] += n_tokens;
+         return true;
+     }
++
++    // seed a sorted list of hot experts for layer il into unused/victim slots without evicting each other
++    void seed_plan(int32_t il, const std::vector<int32_t> & hot_experts, std::vector<fill> & fills) {
++        fills.clear();
++        if (hot_experts.empty() || n_slots <= 0) {
++            return;
++        }
++        if (++seen_gen == 0) {
++            std::fill(seen.begin(), seen.end(), 0);
++            seen_gen = 1;
++        }
++        const size_t limit = std::min(hot_experts.size(), (size_t) n_slots);
++        std::vector<int32_t> selected;
++        selected.reserve(limit);
++        for (size_t i = 0; i < hot_experts.size() && selected.size() < limit; ++i) {
++            const int32_t e = hot_experts[i];
++            if (e >= 0 && e < n_expert && seen[e] != seen_gen) {
++                seen[e] = seen_gen;
++                selected.push_back(e);
++            }
++        }
++        int32_t * slots = slot_map[il];
++        misses.clear();
++        for (int32_t e : selected) {
++            const int32_t key = make_key(il, e);
++            use(il, key);
++            if (slots[e] < n_slots) {
++                move(slots[e], class_of(key));
++            } else {
++                misses.push_back(e);
++            }
++        }
++        for (int32_t e : misses) {
++            const int32_t s = victim(il);
++            if (key_of[s] >= 0) {
++                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++            } else {
++                n_filled++;
++            }
++            const int32_t key = make_key(il, e);
++            key_of[s] = key;
++            slots[e]  = s;
++            move(s, class_of(key));
++            fills.push_back({ e, s });
++        }
++        clock[il] += 1;
++    }
+ };
+ 
+ using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
+@@ -398,6 +450,16 @@ static size_t llama_moe_cache_mem_available() {
          cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
      }
      return avail;
@@ -5272,7 +5385,7 @@ index 973aa9a..9daa8f9 100644
  #elif defined(_WIN32)
      MEMORYSTATUSEX st;
      st.dwLength = sizeof(st);
-@@ -431,13 +446,74 @@ struct moe_cache_reader {
+@@ -431,13 +493,74 @@ struct moe_cache_reader {
          const uint8_t * addr;
          size_t size;
          size_t align;
@@ -5347,7 +5460,7 @@ index 973aa9a..9daa8f9 100644
          size_t          offs;   // aligned
          size_t          size;   // aligned
          size_t          n_need; // bytes that must be read, less than size at the end of the file
-@@ -456,8 +532,12 @@ struct moe_cache_reader {
+@@ -456,8 +579,12 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -5360,19 +5473,24 @@ index 973aa9a..9daa8f9 100644
          std::vector<slot> slots;
          size_t next = 0; // slot of the next piece
      };
-@@ -467,6 +547,11 @@ struct moe_cache_reader {
+@@ -467,6 +594,16 @@ struct moe_cache_reader {
      bool   ok    = true; // false after a failed read, then the uploads read through mmap
      size_t bytes = 0;    // read with direct I/O
  
 +    // prefetch tracking for overlapping layer L compute with layer L+1 reads
-+    bool           has_prefetch       = false;
-+    ggml_backend_t prefetched_backend = nullptr;
-+    size_t         prefetched_count   = 0;
++    bool                has_prefetch       = false;
++    ggml_backend_t      prefetched_backend = nullptr;
++    size_t              prefetched_count   = 0;
++
++    // async direct-UMA upload tracking (for double-buffered stationary layer buffers)
++    bool                uma_async_active   = false;
++    ggml_backend_t      uma_async_backend  = nullptr;
++    std::vector<range>  uma_async_fallback;
 +
      // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
      std::vector<std::thread> workers;
      std::mutex mutex;
-@@ -479,9 +564,25 @@ struct moe_cache_reader {
+@@ -479,9 +616,25 @@ struct moe_cache_reader {
      bool   stop    = false;
  
      moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
@@ -5399,7 +5517,7 @@ index 973aa9a..9daa8f9 100644
              auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
              const size_t align = f->read_alignment();
              if (!f->has_direct_io() || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
-@@ -498,31 +599,61 @@ struct moe_cache_reader {
+@@ -498,31 +651,61 @@ struct moe_cache_reader {
              const int fd = f->file_id();
  #endif
              align_max = std::max(align_max, align);
@@ -5466,7 +5584,7 @@ index 973aa9a..9daa8f9 100644
  #else
          GGML_UNUSED(model);
          GGML_UNUSED(backends);
-@@ -550,26 +681,58 @@ struct moe_cache_reader {
+@@ -550,26 +733,58 @@ struct moe_cache_reader {
                      ggml_backend_event_free(s.event);
                  }
              }
@@ -5508,12 +5626,12 @@ index 973aa9a..9daa8f9 100644
 +        });
 +        if (it == files.begin()) {
 +            return -1;
-         }
--        return nullptr;
++        }
 +        --it;
 +        if (p >= it->addr && (size_t) (p - it->addr) <= it->size && size <= it->size - (size_t) (p - it->addr)) {
 +            return (ssize_t) (it - files.begin());
-+        }
+         }
+-        return nullptr;
 +        return -1;
      }
  
@@ -5534,7 +5652,7 @@ index 973aa9a..9daa8f9 100644
          size_t done = 0;
          while (done < p.n_need) {
  #ifdef _WIN32
-@@ -579,34 +742,41 @@ struct moe_cache_reader {
+@@ -579,34 +794,41 @@ struct moe_cache_reader {
              ov.OffsetHigh = (DWORD) (offs >> 32);
              ov.hEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
              if (ov.hEvent == nullptr) {
@@ -5585,11 +5703,20 @@ index 973aa9a..9daa8f9 100644
  #else
          GGML_UNUSED(p);
          return false;
-@@ -630,36 +800,239 @@ struct moe_cache_reader {
+@@ -630,36 +852,319 @@ struct moe_cache_reader {
          }
      }
  
 +    void drain_prefetch() {
++        if (uma_async_active) {
++            std::unique_lock<std::mutex> lock(mutex);
++            for (size_t i = 0; i < pieces.size(); ++i) {
++                cv_done.wait(lock, [&] { return state[i] != 0; });
++            }
++            uma_async_active  = false;
++            uma_async_backend = nullptr;
++            uma_async_fallback.clear();
++        }
 +        if (!has_prefetch) {
 +            return;
 +        }
@@ -5601,6 +5728,124 @@ index 973aa9a..9daa8f9 100644
 +        prefetched_backend = nullptr;
 +        prefetched_count   = 0;
 +    }
++
++#if defined(__APPLE__)
++    bool prepare_uma_pieces(const stage & st, const std::vector<range> & ranges,
++                            std::vector<piece> & uma_pieces, std::vector<range> & fallback_ranges,
++                            ggml_abort_callback abort_cb = nullptr, void * abort_ud = nullptr) const {
++        if (!ok || st.shared_ptr_fn == nullptr) {
++            return false;
++        }
++        uma_pieces.clear();
++        fallback_ranges.clear();
++        for (const range & r : ranges) {
++            if (abort_cb && abort_cb(abort_ud)) {
++                return false;
++            }
++            if (r.size == 0) {
++                continue;
++            }
++            const ssize_t fidx = find_idx(r.src, r.size);
++            if (fidx < 0) {
++                fallback_ranges.push_back(r);
++                continue;
++            }
++            uint8_t * dst_uma = (uint8_t *) st.shared_ptr_fn(r.dst, r.offs, r.size);
++            if (dst_uma == nullptr) {
++                return false;
++            }
++            const file & f = files[(size_t) fidx];
++            const size_t base_offs = (size_t) (r.src - f.addr);
++            for (size_t done = 0; done < r.size; ) {
++                const size_t n = std::min(r.size - done, slot_size);
++                uma_pieces.push_back({
++                    f.fd, (size_t) fidx, base_offs + done, n, n, 1,
++                    dst_uma + done, r.dst, r.offs + done, r.src + done, 0, n
++                });
++                done += n;
++            }
++        }
++        return true;
++    }
++
++    void finish_uma_pieces(ggml_backend_t backend, const std::vector<range> & fallback_ranges,
++                           ggml_abort_callback abort_cb, void * abort_ud) {
++        for (size_t i = 0; i < pieces.size(); ++i) {
++            if (abort_cb && abort_cb(abort_ud)) {
++                std::unique_lock<std::mutex> lock(mutex);
++                const size_t n_stop = std::max(i, n_taken);
++                if (n_ready > n_stop) {
++                    n_ready = n_stop;
++                }
++                for (size_t j = 0; j < n_stop; ++j) {
++                    cv_done.wait(lock, [&] { return state[j] != 0; });
++                }
++                return;
++            }
++            {
++                std::unique_lock<std::mutex> lock(mutex);
++                cv_done.wait(lock, [&] { return state[i] != 0; });
++            }
++            const piece & p = pieces[i];
++            if (state[i] == 1) {
++                bytes += p.n;
++            } else {
++                if (ok) {
++                    LLAMA_LOG_WARN("%s: direct I/O UMA read failed, reading the experts through mmap from now on\n", __func__);
++                    ok = false;
++                }
++                ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
++            }
++        }
++        for (const range & r : fallback_ranges) {
++            if (abort_cb && abort_cb(abort_ud)) {
++                return;
++            }
++            ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++        }
++    }
++
++    bool start_uma_async(ggml_backend_t backend, const std::vector<range> & ranges) {
++        if (!ok) {
++            return false;
++        }
++        const auto it = stages.find(backend);
++        if (it == stages.end()) {
++            return false;
++        }
++        drain_prefetch();
++
++        std::vector<piece> uma_pieces;
++        std::vector<range> fallback_ranges;
++        if (!prepare_uma_pieces(it->second, ranges, uma_pieces, fallback_ranges)) {
++            return false;
++        }
++        uma_async_backend  = backend;
++        uma_async_fallback = std::move(fallback_ranges);
++        pieces             = std::move(uma_pieces);
++        if (!pieces.empty()) {
++            std::lock_guard<std::mutex> lock(mutex);
++            state.assign(pieces.size(), 0);
++            n_ready = pieces.size();
++            n_taken = 0;
++        }
++        uma_async_active = true;
++        if (!pieces.empty()) {
++            cv_work.notify_all();
++        }
++        return true;
++    }
++
++    void wait_uma_async(ggml_backend_t backend, ggml_abort_callback abort_cb = nullptr, void * abort_ud = nullptr) {
++        if (!uma_async_active) {
++            return;
++        }
++        finish_uma_pieces(backend != nullptr ? backend : uma_async_backend, uma_async_fallback, abort_cb, abort_ud);
++        uma_async_active  = false;
++        uma_async_backend = nullptr;
++        uma_async_fallback.clear();
++    }
++#endif
 +
 +    // start non-blocking background reads for leading slots of raw (src, size) ranges
 +    void prefetch(ggml_backend_t backend, const std::vector<std::pair<const uint8_t *, size_t>> & raw_ranges) {
@@ -5685,40 +5930,16 @@ index 973aa9a..9daa8f9 100644
 -        // the workers are idle between uploads
 -        pieces.clear();
 +#if defined(__APPLE__)
++        if (uma_async_active) {
++            wait_uma_async(uma_async_backend, abort_cb, abort_ud);
++            if (abort_cb && abort_cb(abort_ud)) {
++                return;
++            }
++        }
 +        if (!has_prefetch && st.shared_ptr_fn != nullptr) {
 +            std::vector<piece> uma_pieces;
 +            std::vector<range> fallback_ranges;
-+            bool all_mapped_have_uma = true;
-+            for (const range & r : ranges) {
-+                if (abort_cb && abort_cb(abort_ud)) {
-+                    return;
-+                }
-+                if (r.size == 0) {
-+                    continue;
-+                }
-+                const ssize_t fidx = find_idx(r.src, r.size);
-+                if (fidx < 0) {
-+                    fallback_ranges.push_back(r);
-+                    continue;
-+                }
-+                uint8_t * dst_uma = (uint8_t *) st.shared_ptr_fn(r.dst, r.offs, r.size);
-+                if (dst_uma == nullptr) {
-+                    all_mapped_have_uma = false;
-+                    break;
-+                }
-+                const file & f = files[(size_t) fidx];
-+                const size_t base_offs = (size_t) (r.src - f.addr);
-+                for (size_t done = 0; done < r.size; ) {
-+                    const size_t n = std::min(r.size - done, slot_size);
-+                    uma_pieces.push_back({
-+                        f.fd, (size_t) fidx, base_offs + done, n, n, 1,
-+                        dst_uma + done, r.dst, r.offs + done, r.src + done, 0, n
-+                    });
-+                    done += n;
-+                }
-+            }
-+
-+            if (all_mapped_have_uma) {
++            if (prepare_uma_pieces(st, ranges, uma_pieces, fallback_ranges, abort_cb, abort_ud)) {
 +                if (!uma_pieces.empty()) {
 +                    // Ensure all prior GPU work/blits touching destination tensors finished before CPU pread writes UMA memory
 +                    ggml_backend_synchronize(backend);
@@ -5730,41 +5951,18 @@ index 973aa9a..9daa8f9 100644
 +                        n_taken = 0;
 +                    }
 +                    cv_work.notify_all();
-+
-+                    for (size_t i = 0; i < pieces.size(); ++i) {
++                    finish_uma_pieces(backend, fallback_ranges, abort_cb, abort_ud);
++                } else {
++                    for (const range & r : fallback_ranges) {
 +                        if (abort_cb && abort_cb(abort_ud)) {
-+                            std::unique_lock<std::mutex> lock(mutex);
-+                            const size_t n_stop = std::max(i, n_taken);
-+                            if (n_ready > n_stop) {
-+                                n_ready = n_stop;
-+                            }
-+                            for (size_t j = 0; j < n_stop; ++j) {
-+                                cv_done.wait(lock, [&] { return state[j] != 0; });
-+                            }
 +                            return;
 +                        }
-+                        {
-+                            std::unique_lock<std::mutex> lock(mutex);
-+                            cv_done.wait(lock, [&] { return state[i] != 0; });
-+                        }
-+                        const piece & p = pieces[i];
-+                        if (state[i] == 1) {
-+                            bytes += p.n;
-+                        } else {
-+                            if (ok) {
-+                                LLAMA_LOG_WARN("%s: direct I/O UMA read failed, reading the experts through mmap from now on\n", __func__);
-+                                ok = false;
-+                            }
-+                            ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
-+                        }
++                        ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
 +                    }
 +                }
-+                for (const range & r : fallback_ranges) {
-+                    if (abort_cb && abort_cb(abort_ud)) {
-+                        return;
-+                    }
-+                    ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
-+                }
++                return;
++            }
++            if (abort_cb && abort_cb(abort_ud)) {
 +                return;
 +            }
 +        }
@@ -5835,7 +6033,7 @@ index 973aa9a..9daa8f9 100644
              std::lock_guard<std::mutex> lock(mutex);
              state.assign(pieces.size(), 0);
              n_ready = 0;
-@@ -667,8 +1040,16 @@ struct moe_cache_reader {
+@@ -667,8 +1172,16 @@ struct moe_cache_reader {
          }
  
          // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
@@ -5853,7 +6051,7 @@ index 973aa9a..9daa8f9 100644
              while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
                  slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
                  if (s.busy) {
-@@ -709,7 +1090,9 @@ struct moe_cache_reader {
+@@ -709,7 +1222,9 @@ struct moe_cache_reader {
              }
          }
  
@@ -5864,7 +6062,7 @@ index 973aa9a..9daa8f9 100644
      }
  };
  
-@@ -735,6 +1118,7 @@ struct llama_moe_cache::impl {
+@@ -735,6 +1250,7 @@ struct llama_moe_cache::impl {
          std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
          std::vector<int32_t> layers;
          std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
@@ -5872,7 +6070,7 @@ index 973aa9a..9daa8f9 100644
          std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
          std::vector<llama_moe_cache_scales> scale_banks;
          size_t n_scalar = 0; // per-tensor scales of all layers
-@@ -865,7 +1249,10 @@ struct llama_moe_cache::impl {
+@@ -865,7 +1381,10 @@ struct llama_moe_cache::impl {
              it->layers.push_back(il);
              it->n_scalar += n_scalar;
              for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -5884,7 +6082,7 @@ index 973aa9a..9daa8f9 100644
                  it->host_bytes         += bytes;
                  devices[id].host_bytes += bytes;
              }
-@@ -883,6 +1270,10 @@ struct llama_moe_cache::impl {
+@@ -883,6 +1402,10 @@ struct llama_moe_cache::impl {
              size_t res = 0;
              for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                  res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
@@ -5895,7 +6093,7 @@ index 973aa9a..9daa8f9 100644
                  for (int64_t rows : g.scale_rows[ip]) {
                      if (rows > 0) {
                          res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
-@@ -952,7 +1343,13 @@ struct llama_moe_cache::impl {
+@@ -952,7 +1475,13 @@ struct llama_moe_cache::impl {
              for (const auto & rows : g.scale_rows) {
                  n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
              }
@@ -5910,7 +6108,7 @@ index 973aa9a..9daa8f9 100644
              n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
          }
          if (n_tensors_host == 0) {
-@@ -977,7 +1374,7 @@ struct llama_moe_cache::impl {
+@@ -977,7 +1506,7 @@ struct llama_moe_cache::impl {
              }
          }
          ctx_host  = init_ctx(n_tensors_host);
@@ -5919,7 +6117,7 @@ index 973aa9a..9daa8f9 100644
  
          std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
  
-@@ -995,6 +1392,13 @@ struct llama_moe_cache::impl {
+@@ -995,6 +1524,13 @@ struct llama_moe_cache::impl {
                  ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
                  GGML_ASSERT(bank->nb[2] == t->nb[2]);
                  ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
@@ -5933,7 +6131,7 @@ index 973aa9a..9daa8f9 100644
                  g.banks.push_back(bank);
                  llama_moe_cache_scales scale_banks = {};
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-@@ -1126,7 +1530,12 @@ struct llama_moe_cache::impl {
+@@ -1126,7 +1662,12 @@ struct llama_moe_cache::impl {
          }
          const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
          const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
@@ -5947,7 +6145,7 @@ index 973aa9a..9daa8f9 100644
          if (env_direct_io != nullptr && *env_direct_io != '\0') {
              direct_io = atoi(env_direct_io) != 0;
          }
-@@ -1303,6 +1712,7 @@ struct llama_moe_cache::impl {
+@@ -1303,6 +1844,7 @@ struct llama_moe_cache::impl {
          }
  
          ggml_tensor * bank = g.banks[b.ip];
@@ -5955,7 +6153,7 @@ index 973aa9a..9daa8f9 100644
          ggml_reset(ctx_views.get());
          ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
          ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
-@@ -1313,14 +1723,28 @@ struct llama_moe_cache::impl {
+@@ -1313,14 +1855,28 @@ struct llama_moe_cache::impl {
          stats_copy.hits  += n;
          stats_copy.bytes += ggml_nbytes(src_view);
  
@@ -5985,7 +6183,7 @@ index 973aa9a..9daa8f9 100644
          const int32_t il      = it->second.first;
          const bool    has_cpu = it->second.second;
          layer & l = layers[il];
-@@ -1390,21 +1814,55 @@ struct llama_moe_cache::impl {
+@@ -1390,21 +1946,55 @@ struct llama_moe_cache::impl {
          // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
          size_t bytes = 0;
          for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -6043,7 +6241,7 @@ index 973aa9a..9daa8f9 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -1418,7 +1876,7 @@ struct llama_moe_cache::impl {
+@@ -1418,7 +2008,7 @@ struct llama_moe_cache::impl {
          }
  
          if (!uploads.empty()) {
@@ -6052,7 +6250,144 @@ index 973aa9a..9daa8f9 100644
              uploads.clear();
          }
  
-@@ -1546,8 +2004,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -1434,6 +2024,136 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
++    bool seed_layer_from_stationary(ggml_backend_t backend,
++                                    int32_t il,
++                                    const std::unordered_map<const ggml_tensor *, ggml_tensor *> & stationary_map,
++                                    const std::vector<uint32_t> & expert_counts) {
++        if (il < 0 || il >= (int32_t) layers.size()) {
++            return false;
++        }
++        layer & l = layers[il];
++        if (l.ig < 0) {
++            return false;
++        }
++        group & g = groups[l.ig];
++        if (backend != devices[g.id].backend || g.n_slots <= 0 || g.layers.empty() || l.experts.empty()) {
++            return false;
++        }
++
++        // Verify all expert tensors of this layer have stationary device copies
++        std::vector<ggml_tensor *> dev_ws(l.experts.size(), nullptr);
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            auto it = stationary_map.find(l.experts[ip]);
++            if (it == stationary_map.end() || it->second == nullptr) {
++                return false;
++            }
++            dev_ws[ip] = it->second;
++        }
++
++        const int32_t n_expert = g.lru.n_expert;
++        const size_t quota = std::max<size_t>(1u, (size_t) g.n_slots / g.layers.size());
++        std::vector<std::pair<uint32_t, int32_t>> ranked;
++        ranked.reserve((size_t) n_expert);
++        const int32_t count_limit = std::min<int32_t>(n_expert, (int32_t) expert_counts.size());
++        for (int32_t e = 0; e < count_limit; ++e) {
++            if (expert_counts[(size_t) e] > 0) {
++                ranked.emplace_back(expert_counts[(size_t) e], e);
++            }
++        }
++        if (ranked.empty()) {
++            return false;
++        }
++        const size_t top_n = std::min(quota, ranked.size());
++        std::partial_sort(ranked.begin(), ranked.begin() + (ptrdiff_t) top_n, ranked.end(),
++            [](const auto & a, const auto & b) {
++                return a.first != b.first ? a.first > b.first : a.second < b.second;
++            });
++        std::vector<int32_t> hot(top_n);
++        for (size_t i = 0; i < top_n; ++i) {
++            hot[i] = ranked[i].second;
++        }
++
++        g.lru.seed_plan(il, hot, fills);
++        if (fills.empty()) {
++            return true;
++        }
++        if (l.cpu_map != nullptr) {
++            int32_t * cpu_map = (int32_t *) l.cpu_map->data;
++            for (const auto & f : fills) {
++                cpu_map[f.expert] = -1;
++            }
++        }
++
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        auto shared_ptr_fn = reg
++            ? (moe_cache_reader::tensor_shared_ptr_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tensor_shared_ptr")
++            : nullptr;
++
++        bool synced = false;
++        bool used_gpu_copy = false;
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            ggml_tensor * src_w = dev_ws[ip];
++            ggml_tensor * bank  = g.banks[ip];
++            const size_t expert_size = src_w->nb[2];
++            for (const auto & f : fills) {
++                const uint8_t * s_uma = shared_ptr_fn ? (const uint8_t *) shared_ptr_fn(src_w, (size_t) f.expert * expert_size, expert_size) : nullptr;
++                uint8_t * d_uma       = shared_ptr_fn ? (uint8_t *)       shared_ptr_fn(bank,  (size_t) f.slot   * expert_size, expert_size) : nullptr;
++                if (s_uma != nullptr && d_uma != nullptr) {
++                    if (!synced) {
++                        ggml_backend_synchronize(backend);
++                        synced = true;
++                    }
++                    std::memcpy(d_uma, s_uma, expert_size);
++                } else {
++                    ggml_reset(ctx_views.get());
++                    ggml_tensor * sv = ggml_view_3d(ctx_views.get(), src_w, src_w->ne[0], src_w->ne[1], 1, src_w->nb[1], src_w->nb[2], (size_t) f.expert * expert_size);
++                    ggml_tensor * dv = ggml_view_3d(ctx_views.get(), bank,  bank->ne[0],  bank->ne[1],  1, bank->nb[1],  bank->nb[2],  (size_t) f.slot   * expert_size);
++                    ggml_backend_view_init(sv);
++                    ggml_backend_view_init(dv);
++                    ggml_backend_tensor_copy_async(backend, backend, sv, dv);
++                    used_gpu_copy = true;
++                }
++
++                if (ggml_tensor * msb = g.mlx_scale_banks[ip]) {
++                    const ggml_tensor * src_ms = src_w->mlx_scales;
++                    if (src_ms != nullptr) {
++                        const size_t s_exp = src_ms->nb[2];
++                        const uint8_t * sms_uma = shared_ptr_fn ? (const uint8_t *) shared_ptr_fn(src_ms, (size_t) f.expert * s_exp, s_exp) : nullptr;
++                        uint8_t * dms_uma       = shared_ptr_fn ? (uint8_t *)       shared_ptr_fn(msb,    (size_t) f.slot   * s_exp, s_exp) : nullptr;
++                        if (sms_uma != nullptr && dms_uma != nullptr) {
++                            if (!synced) {
++                                ggml_backend_synchronize(backend);
++                                synced = true;
++                            }
++                            std::memcpy(dms_uma, sms_uma, s_exp);
++                        } else {
++                            ggml_reset(ctx_views.get());
++                            ggml_tensor * sv = ggml_view_3d(ctx_views.get(), (ggml_tensor *) src_ms, src_ms->ne[0], src_ms->ne[1], 1, src_ms->nb[1], src_ms->nb[2], (size_t) f.expert * s_exp);
++                            ggml_tensor * dv = ggml_view_3d(ctx_views.get(), msb, msb->ne[0], msb->ne[1], 1, msb->nb[1], msb->nb[2], (size_t) f.slot * s_exp);
++                            ggml_backend_view_init(sv);
++                            ggml_backend_view_init(dv);
++                            ggml_backend_tensor_copy_async(backend, backend, sv, dv);
++                            used_gpu_copy = true;
++                        }
++                    }
++                }
++                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
++                        const int64_t rows = g.scale_rows[ip][k];
++                        const size_t scale_size = (size_t) rows * sizeof(float);
++                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + (size_t) f.expert * rows, (size_t) f.slot * scale_size, scale_size);
++                        used_gpu_copy = true;
++                    }
++                }
++            }
++        }
++        if (used_gpu_copy) {
++            ggml_backend_synchronize(backend);
++        }
++        return true;
++    }
++
+     void log_stats() const {
+         auto log = [](const char * name, const stats & st) {
+             const size_t n = st.hits + st.misses;
+@@ -1546,8 +2266,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -6064,7 +6399,7 @@ index 973aa9a..9daa8f9 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-@@ -1562,13 +2021,67 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -1562,13 +2283,110 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
      return true;
  }
  
@@ -6081,9 +6416,8 @@ index 973aa9a..9daa8f9 100644
 +    return pimpl->reader && pimpl->reader->ok && !pimpl->reader->stages.empty();
 +}
 +
-+void llama_moe_cache::upload_layer_weights(ggml_backend_t backend,
-+                                           const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs,
-+                                           ggml_abort_callback abort_cb, void * abort_ud) {
++static std::vector<moe_cache_reader::range> collect_layer_ranges(
++        const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs) {
 +    std::vector<moe_cache_reader::range> ranges;
 +    ranges.reserve(tensor_pairs.size() * 2);
 +    for (const auto & [src_w, dst_w] : tensor_pairs) {
@@ -6095,6 +6429,13 @@ index 973aa9a..9daa8f9 100644
 +            ranges.push_back({ dst_w->mlx_scales, 0, (const uint8_t *) src_w->mlx_scales->data, ggml_nbytes(src_w->mlx_scales) });
 +        }
 +    }
++    return ranges;
++}
++
++void llama_moe_cache::upload_layer_weights(ggml_backend_t backend,
++                                           const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs,
++                                           ggml_abort_callback abort_cb, void * abort_ud) {
++    const auto ranges = collect_layer_ranges(tensor_pairs);
 +    if (pimpl->reader) {
 +        pimpl->reader->upload(backend, ranges, abort_cb, abort_ud);
 +    } else {
@@ -6111,6 +6452,43 @@ index 973aa9a..9daa8f9 100644
 +            }
 +        }
 +    }
++}
++
++bool llama_moe_cache::start_upload_layer_weights_async(
++        ggml_backend_t backend,
++        const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs) {
++#if defined(__APPLE__)
++    if (!pimpl->reader) {
++        return false;
++    }
++    const auto ranges = collect_layer_ranges(tensor_pairs);
++    return pimpl->reader->start_uma_async(backend, ranges);
++#else
++    GGML_UNUSED(backend);
++    GGML_UNUSED(tensor_pairs);
++    return false;
++#endif
++}
++
++void llama_moe_cache::wait_upload_layer_weights_async(ggml_backend_t backend,
++                                                      ggml_abort_callback abort_cb, void * abort_ud) {
++#if defined(__APPLE__)
++    if (pimpl->reader) {
++        pimpl->reader->wait_uma_async(backend, abort_cb, abort_ud);
++    }
++#else
++    GGML_UNUSED(backend);
++    GGML_UNUSED(abort_cb);
++    GGML_UNUSED(abort_ud);
++#endif
++}
++
++bool llama_moe_cache::seed_layer_from_stationary(
++        ggml_backend_t backend,
++        int32_t il,
++        const std::unordered_map<const ggml_tensor *, ggml_tensor *> & stationary_map,
++        const std::vector<uint32_t> & expert_counts) {
++    return pimpl->seed_layer_from_stationary(backend, il, stationary_map, expert_counts);
 +}
 +
 +void llama_moe_cache::prefetch_layer_weights(ggml_backend_t backend, const std::vector<const ggml_tensor *> & host_weights) {
@@ -6135,18 +6513,22 @@ index 973aa9a..9daa8f9 100644
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 85e49d4..68f78cc 100644
+index 85e49d4..f116f2d 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
-@@ -4,6 +4,7 @@
+@@ -2,8 +2,11 @@
  
+ #include "ggml-backend.h"
+ 
++#include <cstdint>
  #include <map>
  #include <memory>
++#include <unordered_map>
 +#include <utility>
  #include <vector>
  
  struct llama_model;
-@@ -64,7 +65,8 @@ public:
+@@ -64,7 +67,8 @@ public:
      ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
  
      // ggml_backend_sched copy callback, returns false if src is not a slot map
@@ -6156,7 +6538,7 @@ index 85e49d4..68f78cc 100644
  
      // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
      // returns the number of experts copied, 0 if expert e is not in the cache
-@@ -75,7 +77,18 @@ public:
+@@ -75,7 +79,30 @@ public:
      bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
  
      // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
@@ -6173,6 +6555,18 @@ index 85e49d4..68f78cc 100644
 +
 +    // start background SSD prefetch for the next layer's host weight tensors (plus mlx_scales)
 +    void prefetch_layer_weights(ggml_backend_t backend, const std::vector<const ggml_tensor *> & host_weights);
++
++    // start / wait async direct-UMA upload of an idle layer buffer (for double-buffered layer-major prefill)
++    bool start_upload_layer_weights_async(ggml_backend_t backend,
++                                          const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs);
++    void wait_upload_layer_weights_async(ggml_backend_t backend,
++                                         ggml_abort_callback abort_cb = nullptr, void * abort_ud = nullptr);
++
++    // seed the top-frequency experts of layer il directly from already-resident stationary UMA weights (zero extra SSD I/O)
++    bool seed_layer_from_stationary(ggml_backend_t backend,
++                                    int32_t il,
++                                    const std::unordered_map<const ggml_tensor *, ggml_tensor *> & stationary_map,
++                                    const std::vector<uint32_t> & expert_counts);
  
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
  
