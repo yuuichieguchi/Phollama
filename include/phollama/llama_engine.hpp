@@ -1,6 +1,7 @@
 #pragma once
 
 #include "phollama/engine.hpp"
+#include "phollama/kv_disk_cache.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -166,6 +167,27 @@ private:
     mutable bool clear_cache_requested_ = false;
     mutable std::atomic<bool> abort_requested_{false};
     std::thread scheduler_thread_;
+
+    struct KvSaveJob {
+        std::vector<uint32_t> tokens;
+        std::vector<uint8_t> payload;
+        bool is_hybrid_recurrent = false;
+    };
+    mutable std::unique_ptr<KvDiskCache> kv_disk_cache_;
+    mutable std::mutex kv_writer_mutex_;
+    mutable std::condition_variable kv_writer_cv_;
+    mutable std::deque<KvSaveJob> kv_writer_queue_;
+    mutable bool stop_kv_writer_ = false;
+    std::thread kv_writer_thread_;
+    std::vector<int32_t> turn_end_token_ids_;
+    int32_t newline_token_id_ = -1;
+    uint64_t model_fingerprint_ = 0;
+
+    void kv_writer_loop() const;
+    void enqueue_kv_disk_save(std::vector<uint32_t> tokens,
+                              std::vector<uint8_t> payload,
+                              bool is_hybrid_recurrent) const;
+    size_t find_prefill_checkpoint_pos(const std::vector<uint32_t>& prompt) const;
 
     void scheduler_loop() const;
     std::vector<DraftProposal> propose_draft_tokens(Slot& sl,

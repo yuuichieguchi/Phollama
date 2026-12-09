@@ -23,6 +23,7 @@ add_library(phollama_core STATIC
     src/grammar.cpp
     src/safetensors_gguf.cpp
     src/engine.cpp
+    src/kv_disk_cache.cpp
     src/llama_engine.cpp
     src/pull.cpp
     src/registry.cpp

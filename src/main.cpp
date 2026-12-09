@@ -210,6 +210,18 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
         lopts.use_gguf_cache = false;
         return true;
     }
+    if (arg == "--kv-cache-dir" && i + 1 < argc) {
+        lopts.kv_cache_dir = argv[++i];
+        return true;
+    }
+    if (arg == "--kv-cache-max-mib" && i + 1 < argc) {
+        lopts.kv_cache_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
+        return true;
+    }
+    if (arg == "--no-persist-kv") {
+        lopts.persist_kv_cache = false;
+        return true;
+    }
     if (arg == "--warmup") {
         lopts.warmup = true;
         return true;
@@ -236,12 +248,14 @@ Usage:
                  [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-cpu-share <0..1>]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
+                 [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
   Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--draft-model <gguf>]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--gguf-cache-dir <dir>] [--no-gguf-cache]
+               [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--ctx-size <n>] [--gpu-layers <n>]
   Phollama pull <spec> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe]
@@ -602,6 +616,7 @@ int main(int argc, char** argv) {
                 std::cout << "\n\n[" << eng->metadata().architecture << " / " << res.stats.backend
                           << " | prefill " << std::fixed << std::setprecision(2) << res.stats.prefill_ms << " ms"
                           << " | cached " << res.stats.cached_prompt_tokens << "/" << res.stats.prompt_tokens << " tok"
+                          << (res.stats.disk_kv_cache_hit ? " (disk)" : "")
                           << " | decode " << res.stats.tokens_per_sec() << " tok/s"
                           << " | KV(" << res.stats.kv_cache_type_k << "/" << res.stats.kv_cache_type_v << ") "
                           << phollama::format_bytes_human(res.stats.global_kv_bytes);
