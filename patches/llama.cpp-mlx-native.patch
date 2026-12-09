@@ -658,7 +658,7 @@ index 587ff56..f30e7ff 100644
  
  if (GGML_METAL_EMBED_LIBRARY)
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b350677..cf378d5 100644
+index b350677..281307b 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
 @@ -82,8 +82,54 @@
@@ -888,16 +888,40 @@ index b350677..cf378d5 100644
          id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
          id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
                                                            length:size
-@@ -417,6 +531,8 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+@@ -424,6 +538,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+             return false;
+         }
  
- bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
-     @autoreleasepool {
++        const size_t nbytes = ggml_nbytes(src);
++        if (ctx_src == ctx_dst) {
++            if (nbytes == 0) {
++                return true;
++            }
++            if (ctx_src->blit_cmd_buf == nil) {
++                id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
++                ctx_src->blit_cmd_buf = [[queue commandBuffer] retain];
++                ctx_src->blit_encoder = [[ctx_src->blit_cmd_buf blitCommandEncoder] retain];
++                ctx_src->blit_bytes   = 0;
++            }
++            [ctx_src->blit_encoder copyFromBuffer:bid_src.metal
++                                     sourceOffset:bid_src.offs
++                                         toBuffer:bid_dst.metal
++                                destinationOffset:bid_dst.offs
++                                             size:nbytes];
++            ctx_src->blit_bytes += nbytes;
++            if (ctx_src->blit_bytes >= 16 * 1024 * 1024) {
++                ggml_metal_flush_blit(ctx_src);
++            }
++            return true;
++        }
++
 +        ggml_metal_flush_blit(ctx_src);
 +        ggml_metal_flush_blit(ctx_dst);
-         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
-         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
++
+         id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
+         id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
  
-@@ -481,6 +597,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -481,6 +621,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          return GGML_STATUS_SUCCESS;
      }
  
@@ -910,7 +934,7 @@ index b350677..cf378d5 100644
      // number of nodes encoded by the main thread (empirically determined)
      const int n_main = MAX(64, 0.1*gf->n_nodes);
  
-@@ -566,10 +688,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -566,10 +712,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
          // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
          // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
@@ -931,7 +955,7 @@ index b350677..cf378d5 100644
                  // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                  int i1 = i0;
                  while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-@@ -601,6 +732,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -601,6 +756,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                  [ctx->cmd_bufs_ext addObject:cmd_buf];
  
                  ctx->cmd_buf_last = cmd_buf;
@@ -940,7 +964,7 @@ index b350677..cf378d5 100644
  
                  i0 = i1;
              }
-@@ -738,6 +871,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+@@ -738,6 +895,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
  
  void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -957,7 +981,7 @@ index b350677..cf378d5 100644
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
-@@ -754,6 +897,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+@@ -754,6 +921,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
  
  void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -1605,7 +1629,7 @@ index a5010b9..2c58e53 100644
          auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
  
          const int nr0 = pipeline.nr0;
-diff --git a/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
+diff --git b/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
 new file mode 100644
 index 0000000..a5708a5
 --- /dev/null
@@ -2412,7 +2436,7 @@ index f46bb65..677cb49 100644
  };
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..fed06b9 100644
+index 4485e44..14054b2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -11,6 +11,10 @@
@@ -2536,7 +2560,7 @@ index 4485e44..fed06b9 100644
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
  
-@@ -3192,8 +3240,26 @@ ggml_status llama_context::graph_compute(
+@@ -3192,19 +3240,65 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -2564,7 +2588,50 @@ index 4485e44..fed06b9 100644
          return true;
      }
  
-@@ -3241,6 +3307,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     auto & st = lctx->copy_experts;
+ 
+-    // the ids must be computed before the split starts, so only the first node of the split is considered
+-    if (ggml_graph_n_nodes(graph) == 0) {
++    // the ids must be computed before the split starts
++    const int n_nodes = ggml_graph_n_nodes(graph);
++    if (n_nodes == 0) {
+         return false;
+     }
+-    const ggml_tensor * node = ggml_graph_node(graph, 0);
+-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
++    const ggml_tensor * node = nullptr;
++    for (int i = 0; i < n_nodes; ++i) {
++        const ggml_tensor * cand = ggml_graph_node(graph, i);
++        if (cand->op != GGML_OP_MUL_MAT_ID || cand->src[0] != dst) {
++            continue;
++        }
++        const ggml_tensor * cand_ids  = cand->src[2];
++        const ggml_tensor * cand_base = cand_ids;
++        while (cand_base != nullptr && cand_base->view_src != nullptr) {
++            cand_base = cand_base->view_src;
++        }
++        bool produced_in_split = false;
++        for (int j = 0; j < i; ++j) {
++            const ggml_tensor * prev = ggml_graph_node(graph, j);
++            if (prev == cand_ids || (cand_base != nullptr && prev == cand_base)) {
++                produced_in_split = true;
++                break;
++            }
++        }
++        if (produced_in_split) {
++            return false;
++        }
++        if (node == nullptr) {
++            node = cand;
++        } else if (cand->src[2] != node->src[2]) {
++            return false;
++        }
++    }
++    if (node == nullptr) {
+         return false;
+     }
+ 
+@@ -3241,6 +3335,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  
      // group consecutive experts and copy them together
      for (int64_t first = 0; first < n_expert; ) {
@@ -2574,7 +2641,7 @@ index 4485e44..fed06b9 100644
          if (!st.used[first]) {
              first++;
              continue;
-@@ -3253,13 +3322,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3253,13 +3350,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          // the experts in the MoE cache are copied from device memory, the others are uploaded
          int64_t next = first;
          for (int64_t e = first; e <= last && lctx->moe_cache; ) {
@@ -2604,7 +2671,7 @@ index 4485e44..fed06b9 100644
              }
              e   += n;
              next = e;
-@@ -3270,14 +3354,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3270,14 +3382,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
          const size_t size    = (last + 1 - next)*expert_size + padding;
          if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
@@ -2633,7 +2700,7 @@ index 4485e44..fed06b9 100644
      }
  
      return true;
-@@ -4154,6 +4250,487 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
+@@ -4154,6 +4278,494 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
      return io.n_bytes();
  }
  
@@ -2669,6 +2736,14 @@ index 4485e44..fed06b9 100644
 +
 +    const char * env_lm = std::getenv("PHOLLAMA_LAYER_MAJOR_PREFILL");
 +    if (env_lm != nullptr && std::strcmp(env_lm, "0") == 0) {
++        return 0;
++    }
++
++    // Avoid reading all 17+ GiB of expert weights in decode_layer_major when the batch is small
++    // enough (e.g. multi-turn warm prefill split by a checkpoint boundary) that moe_cache is faster.
++    const uint32_t total_tokens = balloc ? (uint32_t) balloc->get_n_tokens() : 0;
++    const bool force_lm = (env_lm != nullptr && std::strcmp(env_lm, "1") == 0);
++    if (!force_lm && moe_cache != nullptr && total_tokens > 0 && total_tokens <= 256) {
 +        return 0;
 +    }
 +
@@ -2724,7 +2799,6 @@ index 4485e44..fed06b9 100644
 +        max_layer_bytes = std::max(max_layer_bytes, layer_bytes);
 +    }
 +
-+    const bool force_lm = (env_lm != nullptr && std::strcmp(env_lm, "1") == 0);
 +    const bool want_ckpt = (prefill_ckpt_pos > 0 && prefill_ckpt_seq >= 0);
 +    if (!force_lm && max_layer_bytes == 0 && !want_ckpt) {
 +        return 0;
@@ -3121,7 +3195,7 @@ index 4485e44..fed06b9 100644
  //
  // perf
  //
-@@ -4711,6 +5288,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
+@@ -4711,6 +5323,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
      ctx->set_abort_callback(abort_callback, abort_callback_data);
  }
  
