@@ -68,6 +68,20 @@ struct VirtualGgufHandle {
 VirtualGgufHandle open_safetensors_as_virtual_gguf(const std::string& path_or_manifest,
                                                    bool verbose = false);
 
+struct CachedGgufInfo {
+    std::string gguf_path;
+    std::string resolved_arch;
+    std::string resolved_name;
+    std::string chat_template_override;
+    uint64_t total_weight_bytes = 0;
+    bool cache_hit = false;
+};
+
+CachedGgufInfo materialize_safetensors_gguf_cache(
+    const std::string& path_or_manifest,
+    const std::string& cache_dir_override = "",
+    bool verbose = false);
+
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)
 void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
                               const uint8_t* scales_u8,

@@ -137,6 +137,14 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
         lopts.lazy_mode = argv[++i];
         return true;
     }
+    if (arg == "--gguf-cache-dir" && i + 1 < argc) {
+        lopts.gguf_cache_dir = argv[++i];
+        return true;
+    }
+    if (arg == "--no-gguf-cache") {
+        lopts.use_gguf_cache = false;
+        return true;
+    }
     if (arg == "--warmup") {
         lopts.warmup = true;
         return true;
@@ -162,12 +170,14 @@ Usage:
                  [--spec-ngram] [--draft-model <gguf>] [--spec-draft-max <n>]
                  [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-cpu-share <0..1>]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
+                 [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
   Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--draft-model <gguf>]
-               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--ctx-size <n>] [--gpu-layers <n>]
+               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--gguf-cache-dir <dir>] [--no-gguf-cache]
+               [--ctx-size <n>] [--gpu-layers <n>]
   Phollama pull <spec> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe]
   Phollama models [--models-dir <dir>] [<dir>]

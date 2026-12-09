@@ -2106,8 +2106,14 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         lopts.n_gpu_layers = 0;
         lopts.n_parallel = 1;
         lopts.context_size = 128;
+        lopts.gguf_cache_dir = tmp_dir + "/hf_cache";
         auto eng = phollama::load_engine(hf_dir, lopts);
         CHECK(eng->metadata().format == "safetensors");
+        CHECK(eng->metadata().extra_details.count("mmap_cache_hit"));
+        CHECK(eng->metadata().extra_details.at("mmap_cache_hit").as_bool(true) == false);
+        std::string cpath = eng->metadata().extra_details.at("mmap_cache_path").as_string();
+        struct stat cst {};
+        CHECK(!cpath.empty() && ::stat(cpath.c_str(), &cst) == 0 && cst.st_size > 24);
         auto toks = eng->tokenize("Hi", true);
         CHECK(!toks.empty());
         phollama::SamplingParams sp;
@@ -2115,6 +2121,12 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         sp.temperature = 0.0f;
         auto gen = eng->generate(toks, sp);
         CHECK(gen.token_ids.size() > 0 && gen.token_ids.size() <= 8);
+
+        // Second load must hit the cached GGUF cleanly
+        auto eng2 = phollama::load_engine(hf_dir, lopts);
+        CHECK(eng2->metadata().extra_details.at("mmap_cache_hit").as_bool(false) == true);
+        auto gen2 = eng2->generate(toks, sp);
+        CHECK(gen2.token_ids == gen.token_ids);
     }
 
     // 2. Synthetic Ollama store with BOTH GGUF manifest + SafeTensors (nvfp4 + mxfp8) manifest
@@ -2268,6 +2280,7 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
     ol_opts.n_gpu_layers = 0;
     ol_opts.n_parallel = 1;
     ol_opts.context_size = 128;
+    ol_opts.gguf_cache_dir = tmp_dir + "/ol_cache";
     phollama::ModelRegistry reg(ol_opts, 2);
     size_t added = reg.scan_directory(ol_root, true);
     CHECK(added == 2);
@@ -2284,6 +2297,47 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
     sp.temperature = 0.0f;
     auto st_res = st_eng->generate(st_toks, sp);
     CHECK(!st_res.token_ids.empty());
+
+    // Compare zero-disk virtual stream vs cached mmap + lazy + cpu_moe execution
+    {
+        std::string st_mf_path = ol_mf_v2_st + "/4b";
+        phollama::EngineLoadOptions vopts;
+        vopts.n_gpu_layers = 0;
+        vopts.n_parallel = 1;
+        vopts.context_size = 128;
+        vopts.use_gguf_cache = false;
+        auto veng = phollama::load_engine(st_mf_path, vopts);
+        CHECK(veng->metadata().format == "safetensors");
+        CHECK(veng->metadata().extra_details.at("load_mode").as_string() == "none");
+        CHECK(!veng->metadata().extra_details.count("mmap_cache_path"));
+        auto vres = veng->generate(st_toks, sp);
+        CHECK(!vres.token_ids.empty());
+
+        phollama::EngineLoadOptions copts;
+        copts.n_gpu_layers = 0;
+        copts.n_parallel = 1;
+        copts.context_size = 128;
+        copts.use_gguf_cache = true;
+        copts.gguf_cache_dir = tmp_dir + "/st_gguf_cache";
+        copts.load_mode = "mmap";
+        copts.lazy_mode = "on";
+        copts.cpu_moe = true;
+        auto ceng1 = phollama::load_engine(st_mf_path, copts);
+        CHECK(ceng1->metadata().format == "safetensors");
+        CHECK(ceng1->metadata().extra_details.at("mmap_cache_hit").as_bool(true) == false);
+        CHECK(ceng1->metadata().extra_details.at("load_mode").as_string() == "mmap");
+        CHECK(ceng1->metadata().extra_details.at("lazy_mode").as_string() == "on");
+        std::string cache_file = ceng1->metadata().extra_details.at("mmap_cache_path").as_string();
+        struct stat cst {};
+        CHECK(::stat(cache_file.c_str(), &cst) == 0 && cst.st_size > 24);
+        auto cres1 = ceng1->generate(st_toks, sp);
+        CHECK(cres1.token_ids == vres.token_ids);
+
+        auto ceng2 = phollama::load_engine(st_mf_path, copts);
+        CHECK(ceng2->metadata().extra_details.at("mmap_cache_hit").as_bool(false) == true);
+        auto cres2 = ceng2->generate(st_toks, sp);
+        CHECK(cres2.token_ids == vres.token_ids);
+    }
 
     // Check /api/tags does not double-append :latest
     phollama::ServerConfig scfg;

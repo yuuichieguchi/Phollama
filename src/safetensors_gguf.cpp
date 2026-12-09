@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -12,12 +13,16 @@
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <thread>
+#include <unistd.h>
 #include <unordered_map>
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -400,6 +405,7 @@ bool parse_v2_manifest_object(const JsonValue& root,
 }
 
 // Pure C++ Q8_0 / Q4_0 row quantizers (for photon-only fallback or ggml parity)
+#if !defined(PHOLLAMA_HAS_LLAMACPP)
 void quantize_row_q8_0_cpp(const float* src, uint8_t* dst, size_t k) {
     const size_t nb = k / 32;
     for (size_t i = 0; i < nb; ++i) {
@@ -446,35 +452,67 @@ void quantize_row_q4_0_cpp(const float* src, uint8_t* dst, size_t k) {
         }
     }
 }
+#endif
+
+template <typename Fn>
+void parallel_for_rows(size_t total_rows, size_t min_rows_per_thread, Fn&& fn) {
+    unsigned int hw = std::thread::hardware_concurrency();
+    size_t max_threads = std::min<size_t>(8, hw > 0 ? static_cast<size_t>(hw) : 1);
+    if (max_threads <= 1 || total_rows < min_rows_per_thread * 2) {
+        fn(0, total_rows);
+        return;
+    }
+    size_t n_threads = std::min(max_threads, total_rows / min_rows_per_thread);
+    if (n_threads <= 1) {
+        fn(0, total_rows);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads - 1);
+    size_t chunk = (total_rows + n_threads - 1) / n_threads;
+    for (size_t t = 1; t < n_threads; ++t) {
+        size_t r0 = t * chunk;
+        size_t r1 = std::min(total_rows, r0 + chunk);
+        if (r0 >= r1) break;
+        workers.emplace_back([&, r0, r1]() { fn(r0, r1); });
+    }
+    fn(0, std::min(total_rows, chunk));
+    for (auto& w : workers) w.join();
+}
 
 void quantize_f32_rows(uint32_t ggml_type, const float* src, uint8_t* dst, size_t nrows, size_t ncols) {
+    if (nrows == 0 || ncols == 0) return;
+    if (ggml_type != kGgmlTypeQ8_0 && ggml_type != kGgmlTypeQ4_0) {
+        throw std::runtime_error("Unsupported target quantization type");
+    }
+    const size_t row_bytes = (ggml_type == kGgmlTypeQ8_0) ? ((ncols / 32) * 34) : ((ncols / 32) * 18);
 #if defined(PHOLLAMA_HAS_LLAMACPP)
-    if (ggml_type == kGgmlTypeQ8_0) {
-        ggml_quantize_chunk(GGML_TYPE_Q8_0, src, dst, 0, static_cast<int64_t>(nrows),
-                            static_cast<int64_t>(ncols), nullptr);
-        return;
-    }
-    if (ggml_type == kGgmlTypeQ4_0) {
-        ggml_quantize_chunk(GGML_TYPE_Q4_0, src, dst, 0, static_cast<int64_t>(nrows),
-                            static_cast<int64_t>(ncols), nullptr);
-        return;
-    }
+    const enum ggml_type gtype = (ggml_type == kGgmlTypeQ8_0) ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
+    ggml_quantize_init(gtype);
 #endif
-    if (ggml_type == kGgmlTypeQ8_0) {
-        const size_t row_bytes = (ncols / 32) * 34;
-        for (size_t r = 0; r < nrows; ++r) {
-            quantize_row_q8_0_cpp(src + r * ncols, dst + r * row_bytes, ncols);
+    auto run_range = [&](size_t r0, size_t r1) {
+        if (r0 >= r1) return;
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        ggml_quantize_chunk(gtype, src + r0 * ncols, dst + r0 * row_bytes, 0,
+                            static_cast<int64_t>(r1 - r0), static_cast<int64_t>(ncols), nullptr);
+#else
+        if (ggml_type == kGgmlTypeQ8_0) {
+            for (size_t r = r0; r < r1; ++r) {
+                quantize_row_q8_0_cpp(src + r * ncols, dst + r * row_bytes, ncols);
+            }
+        } else {
+            for (size_t r = r0; r < r1; ++r) {
+                quantize_row_q4_0_cpp(src + r * ncols, dst + r * row_bytes, ncols);
+            }
         }
-        return;
+#endif
+    };
+
+    if (nrows >= 2048 && nrows * ncols >= 262144) {
+        parallel_for_rows(nrows, 256, run_range);
+    } else {
+        run_range(0, nrows);
     }
-    if (ggml_type == kGgmlTypeQ4_0) {
-        const size_t row_bytes = (ncols / 32) * 18;
-        for (size_t r = 0; r < nrows; ++r) {
-            quantize_row_q4_0_cpp(src + r * ncols, dst + r * row_bytes, ncols);
-        }
-        return;
-    }
-    throw std::runtime_error("Unsupported target quantization type");
 }
 
 size_t ggml_row_bytes(uint32_t ggml_type, size_t n_cols) {
@@ -1040,6 +1078,258 @@ std::vector<uint8_t> materialize_ple_shard_bytes(const StQuantBundle& shard, siz
         quantize_f32_rows(ggml_type, f32.data(), out.data(), n_rows, n_cols);
     }
     return out;
+}
+
+void write_bytes_checked(FILE* fp, const void* data, size_t nbytes, const std::string& path) {
+    if (nbytes == 0) return;
+    if (std::fwrite(data, 1, nbytes, fp) != nbytes) {
+        throw std::runtime_error("Failed writing GGUF cache file '" + path + "': " + std::strerror(errno));
+    }
+}
+
+void write_zero_padding(FILE* fp, uint64_t nbytes, const std::string& path) {
+    static constexpr size_t kZeroChunk = 65536;
+    static const std::array<uint8_t, kZeroChunk> kZeros{};
+    while (nbytes > 0) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(nbytes, kZeroChunk));
+        write_bytes_checked(fp, kZeros.data(), chunk, path);
+        nbytes -= chunk;
+    }
+}
+
+void write_ple_shard_streaming(FILE* out_fp,
+                               const std::string& out_path,
+                               const StQuantBundle& shard,
+                               size_t n_cols,
+                               uint32_t ggml_type) {
+    const size_t total_rows = static_cast<size_t>(shard.weight.shape[0]);
+    if (total_rows == 0 || n_cols == 0) return;
+
+    std::vector<uint8_t> pk;
+    std::vector<uint8_t> sc;
+    std::vector<uint8_t> raw;
+    std::vector<float> gs(1, 1.0f);
+
+    if (shard.quant_type == "nvfp4") {
+        pk.resize(shard.weight.offset_end - shard.weight.offset_begin);
+        read_file_slice(shard.weight.file_path, shard.weight.data_start + shard.weight.offset_begin,
+                        pk.data(), pk.size());
+        sc.resize(shard.scale.offset_end - shard.scale.offset_begin);
+        read_file_slice(shard.scale.file_path, shard.scale.data_start + shard.scale.offset_begin,
+                        sc.data(), sc.size());
+        if (shard.has_global_scale) {
+            size_t gs_n = (shard.global_scale.offset_end - shard.global_scale.offset_begin) / 4;
+            gs.assign(std::max<size_t>(1, gs_n), 1.0f);
+            read_file_slice(shard.global_scale.file_path,
+                            shard.global_scale.data_start + shard.global_scale.offset_begin,
+                            gs.data(), gs_n * 4);
+        }
+    } else if (shard.quant_type == "mxfp8") {
+        pk.resize(shard.weight.offset_end - shard.weight.offset_begin);
+        read_file_slice(shard.weight.file_path, shard.weight.data_start + shard.weight.offset_begin,
+                        pk.data(), pk.size());
+        sc.resize(shard.scale.offset_end - shard.scale.offset_begin);
+        read_file_slice(shard.scale.file_path, shard.scale.data_start + shard.scale.offset_begin,
+                        sc.data(), sc.size());
+    } else {
+        const size_t raw_bytes = static_cast<size_t>(shard.weight.offset_end - shard.weight.offset_begin);
+        raw.resize(raw_bytes);
+        read_file_slice(shard.weight.file_path, shard.weight.data_start + shard.weight.offset_begin,
+                        raw.data(), raw_bytes);
+    }
+
+    constexpr size_t kChunkRows = 65536;
+    const size_t buf_rows = std::min(total_rows, kChunkRows);
+    const size_t out_row_bytes = ggml_row_bytes(ggml_type, n_cols);
+    std::vector<float> f32_chunk(buf_rows * n_cols);
+    std::vector<uint8_t> out_chunk(buf_rows * out_row_bytes);
+
+    const size_t n_experts = (shard.weight.shape.size() == 3) ? static_cast<size_t>(shard.weight.shape[0]) : 1;
+    const size_t rows_per_exp = (n_experts > 0) ? (total_rows / n_experts) : total_rows;
+
+    for (size_t r_base = 0; r_base < total_rows; r_base += kChunkRows) {
+        const size_t cnt = std::min(kChunkRows, total_rows - r_base);
+        parallel_for_rows(cnt, 4096, [&](size_t r0, size_t r1) {
+            if (shard.quant_type == "nvfp4") {
+                const size_t pk_row = n_cols / 2;
+                const size_t sc_row = n_cols / 16;
+                for (size_t r = r0; r < r1; ++r) {
+                    size_t gr = r_base + r;
+                    size_t exp_idx = (gs.size() > 1) ? (gr / std::max<size_t>(1, rows_per_exp)) : 0;
+                    float g = (exp_idx < gs.size()) ? gs[exp_idx] : gs[0];
+                    dequant_mlx_nvfp4_row(pk.data() + gr * pk_row, sc.data() + gr * sc_row, g,
+                                          f32_chunk.data() + r * n_cols, n_cols);
+                }
+            } else if (shard.quant_type == "mxfp8") {
+                const size_t pk_row = n_cols;
+                const size_t sc_row = n_cols / 32;
+                for (size_t r = r0; r < r1; ++r) {
+                    size_t gr = r_base + r;
+                    dequant_mlx_mxfp8_row(pk.data() + gr * pk_row, sc.data() + gr * sc_row,
+                                          f32_chunk.data() + r * n_cols, n_cols);
+                }
+            } else if (shard.weight.dtype == "F32") {
+                std::memcpy(f32_chunk.data() + r0 * n_cols,
+                            raw.data() + (r_base + r0) * n_cols * 4,
+                            (r1 - r0) * n_cols * 4);
+            } else if (shard.weight.dtype == "BF16") {
+                const auto* p = reinterpret_cast<const uint16_t*>(raw.data()) + (r_base + r0) * n_cols;
+                float* dst = f32_chunk.data() + r0 * n_cols;
+                size_t elems = (r1 - r0) * n_cols;
+                for (size_t i = 0; i < elems; ++i) dst[i] = bf16_to_f32(p[i]);
+            } else if (shard.weight.dtype == "F16") {
+                const auto* p = reinterpret_cast<const uint16_t*>(raw.data()) + (r_base + r0) * n_cols;
+                float* dst = f32_chunk.data() + r0 * n_cols;
+                size_t elems = (r1 - r0) * n_cols;
+                for (size_t i = 0; i < elems; ++i) dst[i] = f16_to_f32(p[i]);
+            } else {
+                throw std::runtime_error("Unsupported SafeTensors float dtype: " + shard.weight.dtype);
+            }
+        });
+
+        if (ggml_type == kGgmlTypeF32) {
+            write_bytes_checked(out_fp, f32_chunk.data(), cnt * n_cols * 4, out_path);
+        } else if (ggml_type == kGgmlTypeBF16) {
+            auto* dst = reinterpret_cast<uint16_t*>(out_chunk.data());
+            const size_t elems = cnt * n_cols;
+            for (size_t i = 0; i < elems; ++i) dst[i] = f32_to_bf16(f32_chunk[i]);
+            write_bytes_checked(out_fp, out_chunk.data(), cnt * out_row_bytes, out_path);
+        } else if (ggml_type == kGgmlTypeF16) {
+            auto* dst = reinterpret_cast<uint16_t*>(out_chunk.data());
+            const size_t elems = cnt * n_cols;
+            for (size_t i = 0; i < elems; ++i) dst[i] = f32_to_f16(f32_chunk[i]);
+            write_bytes_checked(out_fp, out_chunk.data(), cnt * out_row_bytes, out_path);
+        } else {
+            quantize_f32_rows(ggml_type, f32_chunk.data(), out_chunk.data(), cnt, n_cols);
+            write_bytes_checked(out_fp, out_chunk.data(), cnt * out_row_bytes, out_path);
+        }
+    }
+}
+
+class CacheKeyHasher {
+public:
+    void feed(const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h1_ = (h1_ ^ p[i]) * 0x100000001b3ULL;
+            h2_ = (h2_ ^ static_cast<uint8_t>(p[i] ^ 0x5Au)) * 0x100000001b3ULL;
+        }
+    }
+
+    void feed_str(std::string_view s) {
+        uint64_t len = static_cast<uint64_t>(s.size());
+        feed(&len, sizeof(len));
+        if (!s.empty()) feed(s.data(), s.size());
+    }
+
+    void feed_u64(uint64_t v) { feed(&v, sizeof(v)); }
+
+    std::string hex() const {
+        char buf[33];
+        std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                      static_cast<unsigned long long>(h1_),
+                      static_cast<unsigned long long>(h2_));
+        return std::string(buf);
+    }
+
+private:
+    uint64_t h1_ = 0xcbf29ce484222325ULL;
+    uint64_t h2_ = 0xaf63bd4c8601b7dfULL;
+};
+
+std::string sanitize_cache_name(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc) || c == '.' || c == '_' || c == '-') {
+            out.push_back(c);
+        } else if (c == '/' || c == ':') {
+            out.push_back('_');
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty()) out = "model";
+    return out;
+}
+
+bool mkdir_p(const std::string& dir) {
+    if (dir.empty()) return false;
+    if (is_dir(dir)) return true;
+    std::string cur;
+    cur.reserve(dir.size());
+    size_t i = 0;
+    if (dir[0] == '/') {
+        cur.push_back('/');
+        i = 1;
+    }
+    while (i < dir.size()) {
+        size_t next = dir.find('/', i);
+        std::string part = (next == std::string::npos) ? dir.substr(i) : dir.substr(i, next - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            if (!is_dir(cur)) {
+                if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+                    return false;
+                }
+            }
+        }
+        if (next == std::string::npos) break;
+        i = next + 1;
+    }
+    return is_dir(dir);
+}
+
+uint64_t dir_free_bytes(const std::string& dir) {
+    std::string cur = dir;
+    while (!cur.empty() && !is_dir(cur)) {
+        std::string p = parent_path(cur);
+        if (p == cur) break;
+        cur = std::move(p);
+    }
+    struct statvfs sv {};
+    if (cur.empty() || ::statvfs(cur.c_str(), &sv) != 0) return 0;
+    return static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+}
+
+bool is_valid_gguf_cache_file(const std::string& path) {
+    uint64_t sz = 0;
+    if (!is_regular_file(path, &sz) || sz < 24) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    uint32_t magic = 0;
+    if (!ifs.read(reinterpret_cast<char*>(&magic), 4)) return false;
+    return magic == kGgufMagic;
+}
+
+std::vector<std::string> build_cache_dir_candidates(const std::string& cache_dir_override,
+                                                    const std::string& source_cache_anchor) {
+    std::vector<std::string> dirs;
+    if (!cache_dir_override.empty()) {
+        dirs.push_back(cache_dir_override);
+        return dirs;
+    }
+    if (const char* env = std::getenv("PHOLLAMA_GGUF_CACHE_DIR")) {
+        if (env[0] != '\0') {
+            dirs.emplace_back(env);
+            return dirs;
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') {
+            dirs.push_back(join_path(home, ".cache/phollama/gguf"));
+        }
+    }
+    if (!source_cache_anchor.empty()) {
+        std::string local_cache = join_path(source_cache_anchor, ".phollama-cache/gguf");
+        if (std::find(dirs.begin(), dirs.end(), local_cache) == dirs.end()) {
+            dirs.push_back(std::move(local_cache));
+        }
+    }
+    dirs.emplace_back("/tmp/phollama-gguf-cache");
+    return dirs;
 }
 
 } // namespace
@@ -1623,6 +1913,11 @@ void write_tokenizer_kv(GgufHeaderWriter& gw,
         "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
         "<|tool_response>", "<tool_response|>", "<|\"|>"
     };
+    static const std::set<std::string> kVisibleStructuralTokens = {
+        "<think>", "</think>",
+        "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>"
+    };
 
     for (size_t i = 0; i < n_vocab; ++i) {
         int32_t id = static_cast<int32_t>(i);
@@ -1636,7 +1931,7 @@ void write_tokenizer_kv(GgufHeaderWriter& gw,
         if (id_to_score.count(id)) scores[i] = id_to_score[id];
 
         const std::string& t = tokens[i];
-        if (arch == "gemma4" && kGemma4VisibleTokens.count(t)) {
+        if ((arch == "gemma4" && kGemma4VisibleTokens.count(t)) || kVisibleStructuralTokens.count(t)) {
             toktypes[i] = kTokenUserDefined;
         } else if (t.size() == 6 && starts_with(t, "<0x") && t.back() == '>') {
             toktypes[i] = kTokenByte;
@@ -2034,8 +2329,17 @@ void VirtualGgufHandle::close() {
     state.reset();
 }
 
-VirtualGgufHandle open_safetensors_as_virtual_gguf(const std::string& path_or_manifest, bool verbose) {
-    (void)verbose;
+namespace {
+
+struct BuiltVirtualGguf {
+    std::shared_ptr<VirtualGgufStreamState> state;
+    std::string resolved_arch;
+    std::string resolved_name;
+    std::string chat_template_override;
+    uint64_t total_weight_bytes = 0;
+};
+
+BuiltVirtualGguf build_virtual_gguf(const std::string& path_or_manifest) {
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
     std::string arch = resolve_arch_name(src.config, src.text_config);
 
@@ -2636,17 +2940,256 @@ VirtualGgufHandle open_safetensors_as_virtual_gguf(const std::string& path_or_ma
     st->total_size = st->data_start_offset + cur_rel;
     st->plans = std::move(plans);
 
+    BuiltVirtualGguf built;
+    built.state = std::move(st);
+    built.resolved_arch = arch;
+    built.resolved_name = src.display_name;
+    built.chat_template_override = src.chat_template;
+    built.total_weight_bytes = src.total_weight_bytes;
+    return built;
+}
+
+} // namespace
+
+VirtualGgufHandle open_safetensors_as_virtual_gguf(const std::string& path_or_manifest, bool verbose) {
+    (void)verbose;
+    BuiltVirtualGguf built = build_virtual_gguf(path_or_manifest);
+
     VirtualGgufHandle handle;
-    handle.state = std::move(st);
+    handle.state = std::move(built.state);
     handle.fp = make_virtual_file(handle.state.get());
     if (!handle.fp) {
         throw std::runtime_error("Virtual GGUF FILE* (funopen/fopencookie) is unsupported on this platform");
     }
     std::setvbuf(handle.fp, nullptr, _IONBF, 0);
-    handle.resolved_arch = arch;
-    handle.resolved_name = src.display_name;
-    handle.total_weight_bytes = src.total_weight_bytes;
+    handle.resolved_arch = std::move(built.resolved_arch);
+    handle.resolved_name = std::move(built.resolved_name);
+    handle.chat_template_override = std::move(built.chat_template_override);
+    handle.total_weight_bytes = built.total_weight_bytes;
     return handle;
+}
+
+CachedGgufInfo materialize_safetensors_gguf_cache(
+    const std::string& path_or_manifest,
+    const std::string& cache_dir_override,
+    bool verbose) {
+    CacheKeyHasher hasher;
+    hasher.feed_str("phollama-st-gguf-v3");
+
+    ModelMetadata probed;
+    std::string source_cache_anchor;
+
+    if (is_regular_file(path_or_manifest) && !ends_with(path_or_manifest, ".safetensors")) {
+        OllamaManifestInfo mi;
+        std::string err;
+        if (!parse_ollama_manifest(path_or_manifest, mi, &err)) {
+            throw std::runtime_error("Invalid Ollama manifest '" + path_or_manifest + "': " + err);
+        }
+        if (mi.is_gguf) {
+            throw std::runtime_error("Manifest points to a GGUF blob, not SafeTensors: " + path_or_manifest);
+        }
+        probed = probe_ollama_manifest_metadata(path_or_manifest);
+        source_cache_anchor = mi.store_root;
+
+        hasher.feed_str("ollama");
+        hasher.feed_str(mi.model_id);
+        hasher.feed_str(mi.file_type);
+        hasher.feed_str(base_name(mi.config_blob_path));
+        hasher.feed_str(base_name(mi.template_blob_path));
+        for (const auto& [name, bpath] : mi.json_blobs) {
+            hasher.feed_str(name);
+            hasher.feed_str(base_name(bpath));
+        }
+        for (const auto& [name, bpath] : mi.tensor_blobs) {
+            hasher.feed_str(name);
+            hasher.feed_str(base_name(bpath));
+        }
+    } else {
+        std::string dir = is_dir(path_or_manifest) ? path_or_manifest : parent_path(path_or_manifest);
+        probed = probe_safetensors_metadata(path_or_manifest);
+        source_cache_anchor = dir;
+
+        hasher.feed_str("hf");
+        hasher.feed_str(read_text_file(join_path(dir, "config.json"), 8 * 1024 * 1024));
+        std::string tcfg = join_path(dir, "tokenizer_config.json");
+        if (is_regular_file(tcfg)) {
+            hasher.feed_str(read_text_file(tcfg, 8 * 1024 * 1024));
+        }
+        std::string tok = join_path(dir, "tokenizer.json");
+        if (!is_regular_file(tok)) {
+            std::string compat = join_path(dir, "tokenizer-compat/tokenizer.json");
+            if (is_regular_file(compat)) tok = compat;
+        }
+        struct stat st {};
+        if (is_regular_file(tok) && ::stat(tok.c_str(), &st) == 0) {
+            hasher.feed_str("tokenizer");
+            hasher.feed_u64(static_cast<uint64_t>(st.st_size));
+            hasher.feed_u64(static_cast<uint64_t>(st.st_mtime));
+        }
+        std::vector<std::string> st_files;
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (dirent* ent = ::readdir(d)) {
+                std::string nm = ent->d_name;
+                if (!nm.empty() && nm[0] != '.' && ends_with(nm, ".safetensors") &&
+                    is_regular_file(join_path(dir, nm))) {
+                    st_files.push_back(std::move(nm));
+                }
+            }
+            ::closedir(d);
+        }
+        std::sort(st_files.begin(), st_files.end());
+        for (const auto& nm : st_files) {
+            std::string fp = join_path(dir, nm);
+            if (::stat(fp.c_str(), &st) == 0) {
+                hasher.feed_str(nm);
+                hasher.feed_u64(static_cast<uint64_t>(st.st_size));
+                hasher.feed_u64(static_cast<uint64_t>(st.st_mtime));
+            }
+        }
+    }
+
+    const std::string fname = sanitize_cache_name(probed.model_name) + "-" + hasher.hex() + ".gguf";
+    const std::vector<std::string> candidates = build_cache_dir_candidates(cache_dir_override, source_cache_anchor);
+
+    for (const auto& dir : candidates) {
+        std::string cand = join_path(dir, fname);
+        if (is_valid_gguf_cache_file(cand)) {
+            CachedGgufInfo hit;
+            hit.gguf_path = std::move(cand);
+            hit.resolved_arch = probed.architecture;
+            hit.resolved_name = probed.model_name;
+            hit.total_weight_bytes = probed.weight_bytes;
+            hit.cache_hit = true;
+            return hit;
+        }
+    }
+
+    BuiltVirtualGguf built = build_virtual_gguf(path_or_manifest);
+    const uint64_t total_size = built.state->total_size;
+    const uint64_t margin = std::min<uint64_t>(512ULL << 20, total_size / 8 + (16ULL << 20));
+    const uint64_t required_bytes = total_size + margin;
+
+    std::string chosen_dir;
+    uint64_t best_avail = 0;
+    for (const auto& dir : candidates) {
+        if (!mkdir_p(dir)) continue;
+        if (::access(dir.c_str(), W_OK | X_OK) != 0) continue;
+        uint64_t avail = dir_free_bytes(dir);
+        best_avail = std::max(best_avail, avail);
+        if (avail >= required_bytes) {
+            chosen_dir = dir;
+            break;
+        }
+    }
+    if (chosen_dir.empty()) {
+        throw std::runtime_error(
+            "Insufficient writable disk space for SafeTensors mmap GGUF cache '" + fname +
+            "' (required ~" + std::to_string(required_bytes / (1024ULL * 1024ULL)) +
+            " MiB, max available " + std::to_string(best_avail / (1024ULL * 1024ULL)) +
+            " MiB). Specify --gguf-cache-dir <dir> or disable caching with --no-gguf-cache.");
+    }
+
+    const std::string cache_path = join_path(chosen_dir, fname);
+    const std::string part_path = cache_path + ".part." + std::to_string(static_cast<long>(::getpid()));
+
+    struct PartFileGuard {
+        FILE* fp = nullptr;
+        std::string part;
+        bool committed = false;
+        ~PartFileGuard() {
+            if (fp) {
+                std::fclose(fp);
+                fp = nullptr;
+            }
+            if (!committed && !part.empty()) {
+                ::unlink(part.c_str());
+            }
+        }
+    } guard;
+    guard.part = part_path;
+
+    guard.fp = std::fopen(part_path.c_str(), "wb");
+    if (!guard.fp) {
+        throw std::runtime_error("Cannot open GGUF cache staging file '" + part_path + "': " + std::strerror(errno));
+    }
+    std::vector<char> io_buf(4ULL << 20);
+    std::setvbuf(guard.fp, io_buf.data(), _IOFBF, io_buf.size());
+
+    write_bytes_checked(guard.fp, built.state->header_bytes.data(), built.state->header_bytes.size(), part_path);
+    if (built.state->data_start_offset > built.state->header_bytes.size()) {
+        write_zero_padding(guard.fp, built.state->data_start_offset - built.state->header_bytes.size(), part_path);
+    }
+
+    const bool log_progress = verbose || (total_size >= (256ULL << 20));
+    int last_pct = -5;
+    uint64_t written_rel = 0;
+    auto maybe_log_progress = [&](uint64_t cur_rel) {
+        if (!log_progress || total_size == 0) return;
+        uint64_t done_bytes = built.state->data_start_offset + cur_rel;
+        int pct = static_cast<int>((done_bytes * 100ULL) / total_size);
+        if (pct >= last_pct + 5 || pct == 100) {
+            last_pct = pct;
+            std::cerr << "[Phollama] Preparing mmap GGUF cache for " << built.resolved_name
+                      << " (" << cache_path << "): " << pct << "% ("
+                      << (done_bytes / (1024ULL * 1024ULL)) << " / "
+                      << (total_size / (1024ULL * 1024ULL)) << " MiB)...\n";
+        }
+    };
+
+    if (log_progress) maybe_log_progress(0);
+
+    for (const auto& plan : built.state->plans) {
+        if (plan.rel_offset > written_rel) {
+            write_zero_padding(guard.fp, plan.rel_offset - written_rel, part_path);
+            written_rel = plan.rel_offset;
+        }
+        if (plan.xform == TensorTransform::ConcatShardsQ4_0) {
+            size_t n_cols = static_cast<size_t>(plan.gguf_dims[0]);
+            size_t rbytes = ggml_row_bytes(plan.ggml_type, n_cols);
+            for (const auto& shard : plan.shards) {
+                write_ple_shard_streaming(guard.fp, part_path, shard, n_cols, plan.ggml_type);
+                written_rel += static_cast<uint64_t>(shard.weight.shape[0]) * rbytes;
+                maybe_log_progress(written_rel);
+            }
+        } else {
+            std::vector<uint8_t> bytes = materialize_tensor_bytes(plan);
+            write_bytes_checked(guard.fp, bytes.data(), bytes.size(), part_path);
+            written_rel += bytes.size();
+            maybe_log_progress(written_rel);
+        }
+    }
+
+    const uint64_t expected_rel = total_size - built.state->data_start_offset;
+    if (expected_rel > written_rel) {
+        write_zero_padding(guard.fp, expected_rel - written_rel, part_path);
+        written_rel = expected_rel;
+    }
+
+    if (std::fflush(guard.fp) != 0) {
+        throw std::runtime_error("Failed flushing GGUF cache file '" + part_path + "': " + std::strerror(errno));
+    }
+    ::fsync(fileno(guard.fp));
+    std::fclose(guard.fp);
+    guard.fp = nullptr;
+
+    if (::rename(part_path.c_str(), cache_path.c_str()) != 0) {
+        throw std::runtime_error("Failed renaming GGUF cache file '" + part_path + "' -> '" + cache_path + "': " + std::strerror(errno));
+    }
+    guard.committed = true;
+
+    if (log_progress) {
+        std::cerr << "[Phollama] mmap GGUF cache ready: " << cache_path
+                  << " (" << (total_size / (1024ULL * 1024ULL)) << " MiB)\n";
+    }
+
+    CachedGgufInfo info;
+    info.gguf_path = cache_path;
+    info.resolved_arch = std::move(built.resolved_arch);
+    info.resolved_name = std::move(built.resolved_name);
+    info.chat_template_override = std::move(built.chat_template_override);
+    info.total_weight_bytes = built.total_weight_bytes;
+    info.cache_hit = false;
+    return info;
 }
 
 void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
@@ -2662,26 +3205,34 @@ void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
     const size_t sc_row_bytes = n_cols / 16;
     const size_t out_row_bytes = n_super * 36;
 
-    for (size_t r = 0; r < n_rows; ++r) {
-        const uint8_t* pk = packed_u8 + r * pk_row_bytes;
-        const uint8_t* sc = scales_u8 + r * sc_row_bytes;
-        uint8_t* dst = out_blocks + r * out_row_bytes;
+    auto repack_range = [&](size_t r0, size_t r1) {
+        for (size_t r = r0; r < r1; ++r) {
+            const uint8_t* pk = packed_u8 + r * pk_row_bytes;
+            const uint8_t* sc = scales_u8 + r * sc_row_bytes;
+            uint8_t* dst = out_blocks + r * out_row_bytes;
 
-        for (size_t s = 0; s < n_super; ++s) {
-            uint8_t* blk = dst + s * 36;
-            std::memcpy(blk, sc + s * 4, 4);
-            for (size_t sub = 0; sub < 4; ++sub) {
-                const uint8_t* p = pk + (s * 4 + sub) * 8;
-                uint8_t nib[16];
-                for (size_t k = 0; k < 8; ++k) {
-                    nib[2 * k] = p[k] & 0x0Fu;
-                    nib[2 * k + 1] = p[k] >> 4;
-                }
-                for (size_t j = 0; j < 8; ++j) {
-                    blk[4 + sub * 8 + j] = static_cast<uint8_t>(nib[j] | (nib[j + 8] << 4));
+            for (size_t s = 0; s < n_super; ++s) {
+                uint8_t* blk = dst + s * 36;
+                std::memcpy(blk, sc + s * 4, 4);
+                for (size_t sub = 0; sub < 4; ++sub) {
+                    const uint8_t* p = pk + (s * 4 + sub) * 8;
+                    uint8_t nib[16];
+                    for (size_t k = 0; k < 8; ++k) {
+                        nib[2 * k] = p[k] & 0x0Fu;
+                        nib[2 * k + 1] = p[k] >> 4;
+                    }
+                    for (size_t j = 0; j < 8; ++j) {
+                        blk[4 + sub * 8 + j] = static_cast<uint8_t>(nib[j] | (nib[j + 8] << 4));
+                    }
                 }
             }
         }
+    };
+
+    if (n_rows >= 4096) {
+        parallel_for_rows(n_rows, 512, repack_range);
+    } else {
+        repack_range(0, n_rows);
     }
 }
 

@@ -145,6 +145,10 @@ private:
     bool supports_partial_seq_rm_ = true;
     bool moe_offload_active_ = false;
     size_t effective_moe_cache_bytes_ = 0;
+    std::string load_mode_str_ = "auto";
+    std::string lazy_mode_str_ = "auto";
+    std::string mmap_cache_path_;
+    bool mmap_cache_hit_ = false;
 
     mutable std::mutex sched_mutex_;
     mutable std::condition_variable sched_cv_;
