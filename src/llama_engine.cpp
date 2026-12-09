@@ -479,8 +479,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     std::string actual_gguf_path = model_path;
     std::string resolved_ollama_id;
     bool use_virtual_gguf = false;
+    bool is_safetensors_origin = false;
+    std::string cached_gguf_path;
+    bool cached_gguf_hit = false;
     uint64_t virtual_weight_bytes = 0;
     VirtualGgufHandle vhandle;
+
+    const bool want_mmap_or_lazy =
+        (resolved_load_mode != LLAMA_LOAD_MODE_NONE) ||
+        (resolved_lazy_mode != LLAMA_LAZY_MODE_OFF);
 
     if (input_fmt == ModelFormat::OllamaManifest) {
         OllamaManifestInfo mi;
@@ -492,14 +499,34 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (mi.is_gguf) {
             actual_gguf_path = mi.gguf_blob_path;
         } else {
+            is_safetensors_origin = true;
+            if (opts_.use_gguf_cache && want_mmap_or_lazy) {
+                CachedGgufInfo cinfo = materialize_safetensors_gguf_cache(
+                    model_path, opts_.gguf_cache_dir, opts_.verbose);
+                actual_gguf_path = cinfo.gguf_path;
+                cached_gguf_path = cinfo.gguf_path;
+                cached_gguf_hit = cinfo.cache_hit;
+                virtual_weight_bytes = cinfo.total_weight_bytes;
+            } else {
+                use_virtual_gguf = true;
+                vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
+                virtual_weight_bytes = vhandle.total_weight_bytes;
+            }
+        }
+    } else if (input_fmt == ModelFormat::SafeTensors) {
+        is_safetensors_origin = true;
+        if (opts_.use_gguf_cache && want_mmap_or_lazy) {
+            CachedGgufInfo cinfo = materialize_safetensors_gguf_cache(
+                model_path, opts_.gguf_cache_dir, opts_.verbose);
+            actual_gguf_path = cinfo.gguf_path;
+            cached_gguf_path = cinfo.gguf_path;
+            cached_gguf_hit = cinfo.cache_hit;
+            virtual_weight_bytes = cinfo.total_weight_bytes;
+        } else {
             use_virtual_gguf = true;
             vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
             virtual_weight_bytes = vhandle.total_weight_bytes;
         }
-    } else if (input_fmt == ModelFormat::SafeTensors) {
-        use_virtual_gguf = true;
-        vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
-        virtual_weight_bytes = vhandle.total_weight_bytes;
     }
 
     auto load_model_with_params = [&](const llama_model_params& mp) -> llama_model* {
@@ -535,7 +562,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!model_ && !use_virtual_gguf && resolved_load_mode != LLAMA_LOAD_MODE_NONE) {
         // Fallback if Direct I/O or mlock was denied by OS limits
         mparams.load_mode = opts_.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-        mparams.lazy_mode = LLAMA_LAZY_MODE_OFF;
+        mparams.lazy_mode = opts_.use_mmap ? resolved_lazy_mode : LLAMA_LAZY_MODE_OFF;
         model_ = load_model_with_params(mparams);
     }
     if (!model_ && req_gpu_layers > 0) {
@@ -815,16 +842,21 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                       ? resolved_ollama_id
                                       : (!gname.empty() ? gname : filename_stem(model_path)));
     metadata_.architecture = arch;
-    metadata_.format = use_virtual_gguf ? "safetensors" : "gguf";
-    metadata_.quantization = (ftype_str && ftype_str[0] != '\0') ? ftype_str : (use_virtual_gguf ? "SafeTensors" : "GGUF");
+    metadata_.format = is_safetensors_origin ? "safetensors" : "gguf";
+    metadata_.quantization = (ftype_str && ftype_str[0] != '\0') ? ftype_str : (is_safetensors_origin ? "SafeTensors" : "GGUF");
     metadata_.path = model_path;
     metadata_.vocab_size = static_cast<uint32_t>(std::max<int32_t>(0, llama_vocab_n_tokens(vocab_)));
     metadata_.max_context_tokens = n_ctx_per_slot_;
     metadata_.parameter_count = llama_model_n_params(model_);
     uint64_t msize = llama_model_size(model_);
-    metadata_.weight_bytes = (msize > 0) ? msize : (use_virtual_gguf ? virtual_weight_bytes : get_file_size_bytes(actual_gguf_path));
+    metadata_.weight_bytes = (msize > 0) ? msize : (is_safetensors_origin ? virtual_weight_bytes : get_file_size_bytes(actual_gguf_path));
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
+
+    load_mode_str_ = use_virtual_gguf ? "none" : opts_.load_mode;
+    lazy_mode_str_ = use_virtual_gguf ? "off" : opts_.lazy_mode;
+    mmap_cache_path_ = cached_gguf_path;
+    mmap_cache_hit_ = cached_gguf_hit;
 
     char desc_buf[256]{};
     llama_model_desc(model_, desc_buf, sizeof(desc_buf));
@@ -853,6 +885,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["moe_cpu_offload"] = moe_offload_active_;
     extra["moe_cache_mib"] = static_cast<int64_t>(effective_moe_cache_bytes_ / (1024ULL * 1024ULL));
     extra["moe_cache_cpu_share"] = static_cast<double>(clamped_moe_cpu_share);
+    extra["load_mode"] = load_mode_str_;
+    extra["lazy_mode"] = lazy_mode_str_;
+    if (!mmap_cache_path_.empty()) {
+        extra["mmap_cache_path"] = mmap_cache_path_;
+        extra["mmap_cache_hit"] = mmap_cache_hit_;
+    }
     metadata_.extra_details = std::move(extra);
 
     scheduler_thread_ = std::thread(&LlamaEngine::scheduler_loop, this);
@@ -2407,6 +2445,11 @@ std::string LlamaEngine::inspect_report() const {
         << "MoE Offload        : " << (moe_offload_active_ ? "CPU/RAM expert tiering active" : "standard")
         << (effective_moe_cache_bytes_ > 0
                 ? (" + " + format_bytes_human(effective_moe_cache_bytes_) + " GPU hot-expert cache")
+                : "")
+        << "\n"
+        << "MMap / Lazy        : load_mode=" << load_mode_str_ << ", lazy_mode=" << lazy_mode_str_
+        << (!mmap_cache_path_.empty()
+                ? (std::string(" (cache=") + (mmap_cache_hit_ ? "hit" : "built") + " -> " + mmap_cache_path_ + ")")
                 : "")
         << "\n"
         << "Flash Attention    : " << (opts_.flash_attn ? "enabled" : "auto/disabled") << "\n"

@@ -131,6 +131,8 @@ struct EngineLoadOptions {
     std::vector<std::string> tensor_buft_overrides; // Custom <regex>=<buft> tensor placement overrides
     std::string load_mode = "auto";   // auto, mmap, mlock, mmap+mlock, dio, none
     std::string lazy_mode = "auto";   // auto, on, off (on-demand SSD row reads for large lookup tensors)
+    bool use_gguf_cache = true;       // Materialize SafeTensors to a content-addressed GGUF cache for mmap/lazy loading
+    std::string gguf_cache_dir;       // Custom directory for SafeTensors->GGUF mmap cache (empty = auto)
     bool warmup = false;              // Run 1-token warmup pass on load
 };
 
