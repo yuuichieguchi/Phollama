@@ -50,6 +50,17 @@ endif()
 
 if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
     message(STATUS "Phollama: enabling statically linked llama.cpp backend")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/apply_llama_patches.sh" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/llama.cpp-mlx-native.patch")
+        execute_process(
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/apply_llama_patches.sh"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/patches/llama.cpp-mlx-native.patch"
+            RESULT_VARIABLE PHOLLAMA_PATCH_RES
+        )
+        if(NOT PHOLLAMA_PATCH_RES EQUAL 0)
+            message(FATAL_ERROR "Failed to apply patches/llama.cpp-mlx-native.patch")
+        endif()
+    endif()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)

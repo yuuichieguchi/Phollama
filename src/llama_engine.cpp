@@ -478,16 +478,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     const ModelFormat input_fmt = detect_model_format(model_path);
     std::string actual_gguf_path = model_path;
     std::string resolved_ollama_id;
-    bool use_virtual_gguf = false;
+    bool use_native_safetensors = false;
     bool is_safetensors_origin = false;
-    std::string cached_gguf_path;
-    bool cached_gguf_hit = false;
     uint64_t virtual_weight_bytes = 0;
-    VirtualGgufHandle vhandle;
-
-    const bool want_mmap_or_lazy =
-        (resolved_load_mode != LLAMA_LOAD_MODE_NONE) ||
-        (resolved_lazy_mode != LLAMA_LAZY_MODE_OFF);
 
     if (input_fmt == ModelFormat::OllamaManifest) {
         OllamaManifestInfo mi;
@@ -499,43 +492,20 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (mi.is_gguf) {
             actual_gguf_path = mi.gguf_blob_path;
         } else {
+            use_native_safetensors = true;
             is_safetensors_origin = true;
-            if (opts_.use_gguf_cache && want_mmap_or_lazy) {
-                CachedGgufInfo cinfo = materialize_safetensors_gguf_cache(
-                    model_path, opts_.gguf_cache_dir, opts_.verbose);
-                actual_gguf_path = cinfo.gguf_path;
-                cached_gguf_path = cinfo.gguf_path;
-                cached_gguf_hit = cinfo.cache_hit;
-                virtual_weight_bytes = cinfo.total_weight_bytes;
-            } else {
-                use_virtual_gguf = true;
-                vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
-                virtual_weight_bytes = vhandle.total_weight_bytes;
-            }
         }
     } else if (input_fmt == ModelFormat::SafeTensors) {
+        use_native_safetensors = true;
         is_safetensors_origin = true;
-        if (opts_.use_gguf_cache && want_mmap_or_lazy) {
-            CachedGgufInfo cinfo = materialize_safetensors_gguf_cache(
-                model_path, opts_.gguf_cache_dir, opts_.verbose);
-            actual_gguf_path = cinfo.gguf_path;
-            cached_gguf_path = cinfo.gguf_path;
-            cached_gguf_hit = cinfo.cache_hit;
-            virtual_weight_bytes = cinfo.total_weight_bytes;
-        } else {
-            use_virtual_gguf = true;
-            vhandle = open_safetensors_as_virtual_gguf(model_path, opts_.verbose);
-            virtual_weight_bytes = vhandle.total_weight_bytes;
-        }
     }
 
     auto load_model_with_params = [&](const llama_model_params& mp) -> llama_model* {
-        if (use_virtual_gguf) {
-            vhandle.rewind();
-            llama_model_params mp_virt = mp;
-            mp_virt.load_mode = LLAMA_LOAD_MODE_NONE;
-            mp_virt.lazy_mode = LLAMA_LAZY_MODE_OFF;
-            return llama_model_load_from_file_ptr(vhandle.file(), mp_virt);
+        if (use_native_safetensors) {
+            NativeSafeTensorsLoadResult res = load_safetensors_model_native(
+                model_path, mp, opts_.verbose);
+            virtual_weight_bytes = res.total_weight_bytes;
+            return res.model;
         }
         return llama_model_load_from_file(actual_gguf_path.c_str(), mp);
     };
@@ -552,14 +522,14 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
     }
-    mparams.load_mode = use_virtual_gguf ? LLAMA_LOAD_MODE_NONE : resolved_load_mode;
-    mparams.lazy_mode = use_virtual_gguf ? LLAMA_LAZY_MODE_OFF : resolved_lazy_mode;
+    mparams.load_mode = resolved_load_mode;
+    mparams.lazy_mode = resolved_lazy_mode;
     if (!opts_.verbose) {
         mparams.progress_callback = [](float, void*) { return true; };
     }
 
     model_ = load_model_with_params(mparams);
-    if (!model_ && !use_virtual_gguf && resolved_load_mode != LLAMA_LOAD_MODE_NONE) {
+    if (!model_ && resolved_load_mode != LLAMA_LOAD_MODE_NONE) {
         // Fallback if Direct I/O or mlock was denied by OS limits
         mparams.load_mode = opts_.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
         mparams.lazy_mode = opts_.use_mmap ? resolved_lazy_mode : LLAMA_LAZY_MODE_OFF;
@@ -704,7 +674,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         model_ = nullptr;
         throw std::runtime_error("Failed to create llama_context for model: " + model_path);
     }
-    vhandle.close();
 
     effective_type_k_ = static_cast<int32_t>(active_tk);
     effective_type_v_ = static_cast<int32_t>(active_tv);
@@ -853,10 +822,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
 
-    load_mode_str_ = use_virtual_gguf ? "none" : opts_.load_mode;
-    lazy_mode_str_ = use_virtual_gguf ? "off" : opts_.lazy_mode;
-    mmap_cache_path_ = cached_gguf_path;
-    mmap_cache_hit_ = cached_gguf_hit;
+    load_mode_str_ = opts_.load_mode;
+    lazy_mode_str_ = opts_.lazy_mode;
+    mmap_cache_path_.clear();
+    mmap_cache_hit_ = false;
 
     char desc_buf[256]{};
     llama_model_desc(model_, desc_buf, sizeof(desc_buf));

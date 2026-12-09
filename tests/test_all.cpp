@@ -13,7 +13,9 @@
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "gguf.h"
+#include <dirent.h>
 #endif
 
 #include <arpa/inet.h>
@@ -2097,6 +2099,18 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         write_safetensors_single(hf_dir + "/model.safetensors", "", ts);
     }
 
+    auto count_gguf_files_in_dir = [](const std::string& d) -> size_t {
+        size_t cnt = 0;
+        if (DIR* dp = ::opendir(d.c_str())) {
+            while (dirent* ent = ::readdir(dp)) {
+                std::string nm = ent->d_name;
+                if (nm.size() > 5 && nm.compare(nm.size() - 5, 5, ".gguf") == 0) ++cnt;
+            }
+            ::closedir(dp);
+        }
+        return cnt;
+    };
+
     CHECK(phollama::detect_model_format(hf_dir) == phollama::ModelFormat::SafeTensors);
     auto hf_meta = phollama::probe_model_metadata(hf_dir);
     CHECK(hf_meta.architecture == "llama");
@@ -2109,11 +2123,8 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         lopts.gguf_cache_dir = tmp_dir + "/hf_cache";
         auto eng = phollama::load_engine(hf_dir, lopts);
         CHECK(eng->metadata().format == "safetensors");
-        CHECK(eng->metadata().extra_details.count("mmap_cache_hit"));
-        CHECK(eng->metadata().extra_details.at("mmap_cache_hit").as_bool(true) == false);
-        std::string cpath = eng->metadata().extra_details.at("mmap_cache_path").as_string();
-        struct stat cst {};
-        CHECK(!cpath.empty() && ::stat(cpath.c_str(), &cst) == 0 && cst.st_size > 24);
+        CHECK(!eng->metadata().extra_details.count("mmap_cache_path"));
+        CHECK(count_gguf_files_in_dir(lopts.gguf_cache_dir) == 0);
         auto toks = eng->tokenize("Hi", true);
         CHECK(!toks.empty());
         phollama::SamplingParams sp;
@@ -2122,9 +2133,10 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         auto gen = eng->generate(toks, sp);
         CHECK(gen.token_ids.size() > 0 && gen.token_ids.size() <= 8);
 
-        // Second load must hit the cached GGUF cleanly
+        // Second native load produces identical deterministic output with zero GGUF cache writes
         auto eng2 = phollama::load_engine(hf_dir, lopts);
-        CHECK(eng2->metadata().extra_details.at("mmap_cache_hit").as_bool(false) == true);
+        CHECK(!eng2->metadata().extra_details.count("mmap_cache_path"));
+        CHECK(count_gguf_files_in_dir(lopts.gguf_cache_dir) == 0);
         auto gen2 = eng2->generate(toks, sp);
         CHECK(gen2.token_ids == gen.token_ids);
     }
@@ -2298,14 +2310,15 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
     auto st_res = st_eng->generate(st_toks, sp);
     CHECK(!st_res.token_ids.empty());
 
-    // Compare zero-disk virtual stream vs cached mmap + lazy + cpu_moe execution
+    // Compare native zero-copy load_mode=none vs load_mode=mmap + lazy + cpu_moe execution (zero GGUF cache files)
     {
         std::string st_mf_path = ol_mf_v2_st + "/4b";
         phollama::EngineLoadOptions vopts;
         vopts.n_gpu_layers = 0;
         vopts.n_parallel = 1;
         vopts.context_size = 128;
-        vopts.use_gguf_cache = false;
+        vopts.load_mode = "none";
+        vopts.lazy_mode = "off";
         auto veng = phollama::load_engine(st_mf_path, vopts);
         CHECK(veng->metadata().format == "safetensors");
         CHECK(veng->metadata().extra_details.at("load_mode").as_string() == "none");
@@ -2317,26 +2330,18 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         copts.n_gpu_layers = 0;
         copts.n_parallel = 1;
         copts.context_size = 128;
-        copts.use_gguf_cache = true;
         copts.gguf_cache_dir = tmp_dir + "/st_gguf_cache";
         copts.load_mode = "mmap";
         copts.lazy_mode = "on";
         copts.cpu_moe = true;
         auto ceng1 = phollama::load_engine(st_mf_path, copts);
         CHECK(ceng1->metadata().format == "safetensors");
-        CHECK(ceng1->metadata().extra_details.at("mmap_cache_hit").as_bool(true) == false);
         CHECK(ceng1->metadata().extra_details.at("load_mode").as_string() == "mmap");
         CHECK(ceng1->metadata().extra_details.at("lazy_mode").as_string() == "on");
-        std::string cache_file = ceng1->metadata().extra_details.at("mmap_cache_path").as_string();
-        struct stat cst {};
-        CHECK(::stat(cache_file.c_str(), &cst) == 0 && cst.st_size > 24);
+        CHECK(!ceng1->metadata().extra_details.count("mmap_cache_path"));
+        CHECK(count_gguf_files_in_dir(copts.gguf_cache_dir) == 0);
         auto cres1 = ceng1->generate(st_toks, sp);
         CHECK(cres1.token_ids == vres.token_ids);
-
-        auto ceng2 = phollama::load_engine(st_mf_path, copts);
-        CHECK(ceng2->metadata().extra_details.at("mmap_cache_hit").as_bool(false) == true);
-        auto cres2 = ceng2->generate(st_toks, sp);
-        CHECK(cres2.token_ids == vres.token_ids);
     }
 
     // Check /api/tags does not double-append :latest
@@ -2355,6 +2360,338 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         if (nm == "qwen/toy-st:4b") saw_toy_st = true;
     }
     CHECK(saw_toy_st);
+}
+
+void test_ggml_mlx_native_ops() {
+    std::cout << "[23/23] Testing native ggml MLX_NVFP4 & MLX_MXFP8 ops (CPU + Metal GPU)...\n";
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    CHECK(cpu_dev != nullptr);
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+
+    std::vector<ggml_backend_dev_t> devs = {cpu_dev};
+    if (gpu_dev != nullptr) {
+        devs.push_back(gpu_dev);
+    }
+
+    auto fill_nvfp4 = [](uint32_t seed, size_t n_rows, size_t n_cols,
+                         std::vector<uint8_t>& pk, std::vector<uint8_t>& sc) {
+        const size_t w_row = n_cols / 2;
+        const size_t s_row = n_cols / 16;
+        pk.resize(n_rows * w_row);
+        sc.resize(n_rows * s_row);
+        std::mt19937 rng(seed);
+        for (size_t i = 0; i < pk.size(); ++i) {
+            pk[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        }
+        // Keep UE4M3 scales well-behaved (exponents 5..8 -> 0.25..2.0, mantissa 0..7)
+        for (size_t i = 0; i < sc.size(); ++i) {
+            int e = 5 + static_cast<int>(rng() % 4);
+            int m = static_cast<int>(rng() & 7);
+            sc[i] = static_cast<uint8_t>((e << 3) | m);
+        }
+    };
+
+    auto fill_mxfp8 = [](uint32_t seed, size_t n_rows, size_t n_cols,
+                         std::vector<uint8_t>& pk, std::vector<uint8_t>& sc) {
+        const size_t w_row = n_cols;
+        const size_t s_row = n_cols / 32;
+        pk.resize(n_rows * w_row);
+        sc.resize(n_rows * s_row);
+        std::mt19937 rng(seed);
+        for (size_t i = 0; i < pk.size(); ++i) {
+            uint8_t sign = (rng() & 1u) ? 0x80u : 0x00u;
+            int e = 5 + static_cast<int>(rng() % 4);
+            int m = static_cast<int>(rng() & 7);
+            pk[i] = static_cast<uint8_t>(sign | (e << 3) | m);
+        }
+        for (size_t i = 0; i < sc.size(); ++i) {
+            sc[i] = static_cast<uint8_t>(125 + (rng() % 5)); // 2^-2 .. 2^2
+        }
+    };
+
+    for (ggml_backend_dev_t dev : devs) {
+        const bool is_cpu = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (!is_cpu && backend == nullptr) {
+            std::cout << "  (Metal GPU backend unavailable in current environment; skipping GPU MLX kernel checks)\n";
+            continue;
+        }
+        CHECK(backend != nullptr);
+
+        // 1. MUL_MAT (n=1 and n=16) + ggml_view_2d slicing for MLX_NVFP4 and MLX_MXFP8
+        for (ggml_type wtype : {GGML_TYPE_MLX_NVFP4, GGML_TYPE_MLX_MXFP8}) {
+            const int64_t K = 64;
+            const int64_t N = 12;
+            const int ratio = ggml_type_is_mlx(wtype) ? ((wtype == GGML_TYPE_MLX_NVFP4) ? 16 : 32) : 1;
+            const size_t w_row = ggml_row_size(wtype, K);
+            const size_t s_row = K / ratio;
+
+            std::vector<uint8_t> pk, sc;
+            if (wtype == GGML_TYPE_MLX_NVFP4) fill_nvfp4(101, N, K, pk, sc);
+            else fill_mxfp8(202, N, K, pk, sc);
+
+            std::vector<float> ref_w(N * K);
+            for (int64_t r = 0; r < N; ++r) {
+                if (wtype == GGML_TYPE_MLX_NVFP4) {
+                    phollama::dequant_mlx_nvfp4_row(pk.data() + r * w_row, sc.data() + r * s_row, 0.75f,
+                                                    ref_w.data() + r * K, K);
+                } else {
+                    phollama::dequant_mlx_mxfp8_row(pk.data() + r * w_row, sc.data() + r * s_row,
+                                                    ref_w.data() + r * K, K);
+                }
+            }
+
+            for (int64_t M : {1, 16}) {
+                std::vector<float> x_data(M * K);
+                for (size_t i = 0; i < x_data.size(); ++i) {
+                    x_data[i] = std::sin(static_cast<float>(i) * 0.13f);
+                }
+
+                ggml_init_params gp = { ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* wctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_2d(wctx, wtype, K, N);
+                ggml_tensor* MS = ggml_new_tensor_2d(wctx, GGML_TYPE_I8, s_row, N);
+                W->mlx_scales = MS;
+                ggml_tensor* S = (wtype == GGML_TYPE_MLX_NVFP4) ? ggml_new_tensor_1d(wctx, GGML_TYPE_F32, 1) : nullptr;
+                ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+                CHECK(wbuf != nullptr);
+                ggml_backend_tensor_set(W, pk.data(), 0, pk.size());
+                ggml_backend_tensor_set(MS, sc.data(), 0, sc.size());
+                if (S) {
+                    float gs = 0.75f;
+                    ggml_backend_tensor_set(S, &gs, 0, sizeof(gs));
+                }
+
+                // Compute context
+                ggml_context* cctx = ggml_init(gp);
+                ggml_tensor* X = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, K, M);
+                ggml_tensor* Y = S ? ggml_mul_mat_ext(cctx, W, X, S, nullptr) : ggml_mul_mat(cctx, W, X);
+                // Sliced view starting at row 3
+                ggml_tensor* Wv = ggml_view_2d(cctx, W, K, 4, W->nb[1], 3 * W->nb[1]);
+                CHECK(Wv->mlx_scales != nullptr);
+                ggml_tensor* Yv = S ? ggml_mul_mat_ext(cctx, Wv, X, S, nullptr) : ggml_mul_mat(cctx, Wv, X);
+
+                ggml_cgraph* gf = ggml_new_graph_custom(cctx, 1024, false);
+                ggml_build_forward_expand(gf, Y);
+                ggml_build_forward_expand(gf, Yv);
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, backend);
+                CHECK(cbuf != nullptr);
+                ggml_backend_tensor_set(X, x_data.data(), 0, x_data.size() * sizeof(float));
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> y_out(M * N), yv_out(M * 4);
+                ggml_backend_tensor_get(Y, y_out.data(), 0, ggml_nbytes(Y));
+                ggml_backend_tensor_get(Yv, yv_out.data(), 0, ggml_nbytes(Yv));
+
+                for (int64_t m = 0; m < M; ++m) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int64_t k = 0; k < K; ++k) {
+                            acc += static_cast<double>(ref_w[n * K + k]) * x_data[m * K + k];
+                        }
+                        CHECK(std::fabs(y_out[m * N + n] - static_cast<float>(acc)) < 5e-3f);
+                        if (n >= 3 && n < 7) {
+                            CHECK(std::fabs(yv_out[m * 4 + (n - 3)] - static_cast<float>(acc)) < 5e-3f);
+                        }
+                    }
+                }
+
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(cctx);
+                ggml_backend_buffer_free(wbuf);
+                ggml_free(wctx);
+            }
+
+            // 2. GET_ROWS (contiguous)
+            {
+                ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* ctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_2d(ctx, wtype, K, N);
+                ggml_tensor* MS = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, s_row, N);
+                W->mlx_scales = MS;
+                if (wtype == GGML_TYPE_MLX_NVFP4) {
+                    W->mlx_global_scale = 0.75f;
+                }
+                std::vector<int32_t> row_ids = {9, 0, 5, 2};
+                ggml_tensor* IDS = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(row_ids.size()));
+                ggml_tensor* OUT = ggml_get_rows(ctx, W, IDS);
+
+                ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+                ggml_build_forward_expand(gf, OUT);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                CHECK(buf != nullptr);
+                ggml_backend_tensor_set(W, pk.data(), 0, pk.size());
+                ggml_backend_tensor_set(MS, sc.data(), 0, sc.size());
+                ggml_backend_tensor_set(IDS, row_ids.data(), 0, ggml_nbytes(IDS));
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> got(row_ids.size() * K);
+                ggml_backend_tensor_get(OUT, got.data(), 0, ggml_nbytes(OUT));
+                std::vector<float> row_ref(K);
+                for (size_t ri = 0; ri < row_ids.size(); ++ri) {
+                    int r = row_ids[ri];
+                    if (wtype == GGML_TYPE_MLX_NVFP4) {
+                        phollama::dequant_mlx_nvfp4_row(pk.data() + r * w_row, sc.data() + r * s_row, 0.75f,
+                                                        row_ref.data(), K);
+                    } else {
+                        phollama::dequant_mlx_mxfp8_row(pk.data() + r * w_row, sc.data() + r * s_row,
+                                                        row_ref.data(), K);
+                    }
+                    for (int64_t k = 0; k < K; ++k) {
+                        CHECK(std::fabs(got[ri * K + k] - row_ref[k]) < 1e-4f);
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+            }
+
+            // 3. MUL_MAT_ID (n_tokens = 1 and n_tokens = 8, including -1 skipped slot)
+            for (int64_t n_tok : {1, 8}) {
+                const int64_t n_exp = 4;
+                const int64_t n_used = 2;
+                const int64_t N_exp = 8;
+                std::vector<uint8_t> pk3, sc3;
+                if (wtype == GGML_TYPE_MLX_NVFP4) fill_nvfp4(303 + static_cast<uint32_t>(n_tok), n_exp * N_exp, K, pk3, sc3);
+                else fill_mxfp8(404 + static_cast<uint32_t>(n_tok), n_exp * N_exp, K, pk3, sc3);
+
+                std::vector<float> exp_gs = {0.5f, 1.25f, 0.75f, 2.0f};
+                std::vector<float> ref3(n_exp * N_exp * K);
+                for (int64_t e = 0; e < n_exp; ++e) {
+                    for (int64_t r = 0; r < N_exp; ++r) {
+                        size_t gr = static_cast<size_t>(e * N_exp + r);
+                        if (wtype == GGML_TYPE_MLX_NVFP4) {
+                            phollama::dequant_mlx_nvfp4_row(pk3.data() + gr * w_row, sc3.data() + gr * s_row, exp_gs[e],
+                                                            ref3.data() + gr * K, K);
+                        } else {
+                            phollama::dequant_mlx_mxfp8_row(pk3.data() + gr * w_row, sc3.data() + gr * s_row,
+                                                            ref3.data() + gr * K, K);
+                        }
+                    }
+                }
+
+                ggml_init_params gp = { ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* ctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_3d(ctx, wtype, K, N_exp, n_exp);
+                ggml_tensor* MS = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, s_row, N_exp, n_exp);
+                W->mlx_scales = MS;
+                ggml_tensor* S = (wtype == GGML_TYPE_MLX_NVFP4) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_exp) : nullptr;
+                ggml_tensor* B = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_used, n_tok);
+                ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor* OUT = S ? ggml_mul_mat_id_ext(ctx, W, B, IDS, S, nullptr) : ggml_mul_mat_id(ctx, W, B, IDS);
+
+                ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+                ggml_build_forward_expand(gf, OUT);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                CHECK(buf != nullptr);
+
+                ggml_backend_tensor_set(W, pk3.data(), 0, pk3.size());
+                ggml_backend_tensor_set(MS, sc3.data(), 0, sc3.size());
+                if (S) ggml_backend_tensor_set(S, exp_gs.data(), 0, exp_gs.size() * sizeof(float));
+
+                std::vector<float> b_data(n_tok * n_used * K);
+                for (size_t i = 0; i < b_data.size(); ++i) b_data[i] = std::cos(static_cast<float>(i) * 0.17f);
+                ggml_backend_tensor_set(B, b_data.data(), 0, b_data.size() * sizeof(float));
+
+                std::vector<int32_t> id_data(n_tok * n_used);
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    id_data[t * n_used + 0] = static_cast<int32_t>(t % n_exp);
+                    id_data[t * n_used + 1] = (t == 0) ? -1 : static_cast<int32_t>((t + 2) % n_exp);
+                }
+                ggml_backend_tensor_set(IDS, id_data.data(), 0, id_data.size() * sizeof(int32_t));
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> out_id(n_tok * n_used * N_exp);
+                ggml_backend_tensor_get(OUT, out_id.data(), 0, ggml_nbytes(OUT));
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int64_t u = 0; u < n_used; ++u) {
+                        int32_t ex = id_data[t * n_used + u];
+                        if (ex < 0) continue; // skipped slot is undefined or untouched
+                        for (int64_t n = 0; n < N_exp; ++n) {
+                            double acc = 0.0;
+                            const float* wrow = ref3.data() + (ex * N_exp + n) * K;
+                            const float* brow = b_data.data() + (t * n_used + u) * K;
+                            for (int64_t k = 0; k < K; ++k) acc += static_cast<double>(wrow[k]) * brow[k];
+                            CHECK(std::fabs(out_id[(t * n_used + u) * N_exp + n] - static_cast<float>(acc)) < 5e-3f);
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+            }
+        }
+
+        // 4. CPU sharded PLE table lookup (mixed MLX_NVFP4 + MLX_MXFP8 + BF16 shards with distinct global_scale)
+        if (is_cpu) {
+            const int64_t K = 64;
+            const int64_t total_rows = 10;
+            std::vector<uint8_t> pk0, sc0, pk1, sc1;
+            fill_nvfp4(777, 4, K, pk0, sc0); // rows 0..3
+            fill_mxfp8(888, 3, K, pk1, sc1); // rows 4..6
+            std::vector<uint16_t> bf2(3 * K); // rows 7..9
+            for (size_t i = 0; i < bf2.size(); ++i) {
+                float v = std::sin(static_cast<float>(i) * 0.3f);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v, 4);
+                bf2[i] = static_cast<uint16_t>(bits >> 16);
+            }
+
+            ggml_mlx_shard_entry entries[3]{};
+            entries[0] = { 0, 4, GGML_TYPE_MLX_NVFP4, pk0.data(), sc0.data(), 0.5f };
+            entries[1] = { 4, 3, GGML_TYPE_MLX_MXFP8, pk1.data(), sc1.data(), 1.0f };
+            entries[2] = { 7, 3, GGML_TYPE_BF16,      reinterpret_cast<const uint8_t*>(bf2.data()), nullptr, 1.0f };
+            ggml_mlx_sharded_table tbl = { K, total_rows, 3, entries };
+
+            ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+            ggml_context* ctx = ggml_init(gp);
+            ggml_tensor* W = ggml_new_tensor_2d(ctx, GGML_TYPE_MLX_NVFP4, K, total_rows);
+            std::vector<int32_t> look_ids = {8, 1, 5, 0, 9};
+            ggml_tensor* IDS = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(look_ids.size()));
+            ggml_tensor* OUT = ggml_get_rows(ctx, W, IDS);
+
+            ggml_cgraph* gf = ggml_new_graph_custom(ctx, 128, false);
+            ggml_build_forward_expand(gf, OUT);
+
+            // Bind W to a sentinel host buffer and IDS/OUT via standard CPU allocator
+            alignas(64) uint8_t sentinel[64]{};
+            ggml_backend_buffer_t wbuf = ggml_backend_cpu_buffer_from_ptr(sentinel, sizeof(sentinel));
+            W->buffer = wbuf;
+            W->data = sentinel;
+            W->mlx_shards = &tbl;
+
+            std::vector<ggml_tensor*> dyn_tensors = {IDS, OUT};
+            ggml_backend_buffer_t cbuf = ggml_backend_buft_alloc_buffer_n(
+                ggml_backend_cpu_buffer_type(), dyn_tensors.data(), 2);
+            CHECK(cbuf != nullptr);
+            std::memcpy(IDS->data, look_ids.data(), look_ids.size() * sizeof(int32_t));
+            ggml_backend_graph_compute(backend, gf);
+
+            const float* got = static_cast<const float*>(OUT->data);
+            std::vector<float> ref(K);
+            for (size_t ri = 0; ri < look_ids.size(); ++ri) {
+                int r = look_ids[ri];
+                if (r < 4) {
+                    phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref.data(), K);
+                } else if (r < 7) {
+                    phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref.data(), K);
+                } else {
+                    for (int64_t k = 0; k < K; ++k) {
+                        uint32_t bits = static_cast<uint32_t>(bf2[(r - 7) * K + k]) << 16;
+                        std::memcpy(&ref[k], &bits, 4);
+                    }
+                }
+                for (int64_t k = 0; k < K; ++k) {
+                    CHECK(std::fabs(got[ri * K + k] - ref[k]) < 1e-4f);
+                }
+            }
+
+            ggml_backend_buffer_free(cbuf);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(ctx);
+        }
+
+        ggml_backend_free(backend);
+    }
 }
 #endif
 
@@ -2412,8 +2749,9 @@ int main(int argc, char** argv) {
     test_safetensors_quant_repack_math();
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     test_hf_safetensors_and_ollama_manifest_loading(tmp_dir);
+    test_ggml_mlx_native_ops();
 #else
-    std::cout << "[22/22] Skipping HF SafeTensors & Ollama manifest load test (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
+    std::cout << "[22-23/23] Skipping HF SafeTensors & native MLX ggml tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
 #endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";

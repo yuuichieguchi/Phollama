@@ -1,0 +1,3187 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..c011843 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -260,7 +260,9 @@ extern "C" {
+         GGML_TYPE_Q1_0    = 41,
+         GGML_TYPE_Q2_0    = 42,
+         GGML_TYPE_F8_E4M3 = 43,
+-        GGML_TYPE_COUNT   = 44,
++        GGML_TYPE_MLX_NVFP4 = 44, // MLX SafeTensors NVFP4 (split weights [16/blk, 8B] + external UE4M3 scales)
++        GGML_TYPE_MLX_MXFP8 = 45, // MLX SafeTensors MXFP8 (split weights [32/blk, 32B] + external UE8M0 scales)
++        GGML_TYPE_COUNT     = 46,
+     };
+ 
+     // [TAG_GGML_PREC]
+@@ -515,6 +517,34 @@ extern "C" {
+         bool   no_alloc;   // don't allocate memory for the tensor data
+     };
+ 
++    struct ggml_mlx_shard_entry {
++        int64_t         row_start;
++        int64_t         row_count;
++        enum ggml_type  type;         // GGML_TYPE_MLX_NVFP4, GGML_TYPE_MLX_MXFP8, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32
++        const uint8_t * weight_data;
++        const uint8_t * scale_data;
++        float           global_scale;
++    };
++
++    struct ggml_mlx_sharded_table {
++        int64_t                       n_cols;
++        int64_t                       n_rows;
++        int32_t                       n_shards;
++        struct ggml_mlx_shard_entry * shards; // sorted ascending by row_start
++    };
++
++    static inline bool ggml_type_is_mlx(enum ggml_type t) {
++        return t == GGML_TYPE_MLX_NVFP4 || t == GGML_TYPE_MLX_MXFP8;
++    }
++
++    static inline int ggml_mlx_elem_per_scale_shift(enum ggml_type t) {
++        return t == GGML_TYPE_MLX_NVFP4 ? 4 : 5;
++    }
++
++    static inline int ggml_mlx_scale_ratio_shift(enum ggml_type t) {
++        return t == GGML_TYPE_MLX_NVFP4 ? 3 : 5;
++    }
++
+     // n-dimensional tensor
+     struct ggml_tensor {
+         enum ggml_type type;
+@@ -547,7 +577,11 @@ extern "C" {
+ 
+         void * extra; // extra things e.g. for ggml-cuda.cu
+ 
+-        char padding[8];
++        struct ggml_tensor * mlx_scales;
++        const struct ggml_mlx_sharded_table * mlx_shards;
++
++        float mlx_global_scale;
++        char padding[4];
+     };
+ 
+     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
+@@ -651,6 +685,9 @@ extern "C" {
+ 
+     GGML_API bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes);
+ 
++    GGML_API void ggml_dequantize_row_mlx_nvfp4(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k);
++    GGML_API void ggml_dequantize_row_mlx_mxfp8(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k);
++
+     // main
+ 
+     GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 88def15..542eb40 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1813,6 +1813,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                         for (int c = 0; c < sched->n_copies; c++) {
+                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
++                            if (src->mlx_scales != NULL) {
++                                struct ggml_tensor * scale_copy = ggml_dup_tensor_layout(sched->ctx, src->mlx_scales);
++                                ggml_format_name(scale_copy, "%s#%s.mlx_sc#%d", ggml_backend_name(backend), src->name, c);
++                                if (sched->n_copies > 1) {
++                                    ggml_set_input(scale_copy);
++                                    ggml_set_output(scale_copy);
++                                }
++                                tensor_copy->mlx_scales = scale_copy;
++                            }
+                             if (sched->n_copies > 1) {
+                                 ggml_set_input(tensor_copy);
+                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+@@ -1935,6 +1944,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+     }
+ 
++    // keep split-copied mlx_scales alive until the last node in their split that uses the copied weight
++    for (int i = 0; i < sched->n_splits; i++) {
++        struct ggml_backend_sched_split * split = &sched->splits[i];
++        for (int j = 0; j < split->n_inputs; j++) {
++            struct ggml_tensor * input = split->inputs[j];
++            const size_t input_id = hash_id(input);
++            struct ggml_tensor * input_cpy = tensor_id_copy(input_id, split->backend_id, sched->cur_copy);
++            if (input_cpy && input_cpy->mlx_scales && (sched->n_copies == 1)) {
++                ggml_tensor * last_user = nullptr;
++                for (int ni = split->i_start; ni < split->i_end; ni++) {
++                    ggml_tensor * n = graph->nodes[ni];
++                    for (int s = 0; s < GGML_MAX_SRC; s++) {
++                        if (n->src[s] == input_cpy) {
++                            last_user = n;
++                        }
++                    }
++                }
++                if (last_user != nullptr) {
++                    opt_state.alloc_deps[last_user].push_back(input_cpy->mlx_scales);
++                }
++            }
++        }
++    }
++
+     const auto & alloc_deps = opt_state.alloc_deps;
+ 
+     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
+@@ -1953,7 +1986,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+     int total_inputs = sched->n_graph_inputs;
+     for (int i = 0; i < sched->n_splits; i++) {
+-        total_inputs += sched->splits[i].n_inputs;
++        total_inputs += sched->splits[i].n_inputs * 2;
+     }
+     int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * 2 * sched->n_copies + n_dep_nodes + n_scratch_nodes;
+ 
+@@ -1995,6 +2028,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             // add a dependency to the input copy so that it is allocated at the start of the split
+             sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
++
++            if (input_cpy->mlx_scales != nullptr) {
++                assert(graph_copy->size > graph_copy->n_nodes);
++                sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
++                graph_copy->nodes[graph_copy->n_nodes++] = input_cpy->mlx_scales;
++            }
+         }
+ 
+         for (int j = split->i_start; j < split->i_end; j++) {
+@@ -2069,6 +2108,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                     sched->leaf_backend_ids[graph_copy->n_leafs] = backend_id;
+                     assert(graph_copy->size > graph_copy->n_leafs);
+                     graph_copy->leafs[graph_copy->n_leafs++] = input_cpy;
++                    if (input_cpy->mlx_scales != nullptr) {
++                        sched->leaf_backend_ids[graph_copy->n_leafs] = backend_id;
++                        assert(graph_copy->size > graph_copy->n_leafs);
++                        graph_copy->leafs[graph_copy->n_leafs++] = input_cpy->mlx_scales;
++                    }
+                 }
+             }
+         }
+@@ -2216,6 +2260,11 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         }
+         ggml_backend_tensor_copy(input, input_cpy);
+     }
++    if (input->mlx_scales != NULL && input_cpy->mlx_scales != NULL) {
++        if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input->mlx_scales, input_cpy->mlx_scales)) {
++            ggml_backend_tensor_copy(input->mlx_scales, input_cpy->mlx_scales);
++        }
++    }
+     return false;
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0..83a8588 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -422,6 +422,14 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+     [GGML_TYPE_I32] = {
+         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
+     },
++    [GGML_TYPE_MLX_NVFP4] = {
++        .vec_dot_type             = GGML_TYPE_F32,
++        .nrows                    = 1,
++    },
++    [GGML_TYPE_MLX_MXFP8] = {
++        .vec_dot_type             = GGML_TYPE_F32,
++        .nrows                    = 1,
++    },
+ };
+ 
+ const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
+@@ -1338,6 +1346,200 @@ static void ggml_compute_forward_mul_mat_scale(
+     }
+ }
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++static inline float ggml_mlx_ue4m3_to_fp32(uint8_t su) {
++    if (su == 0 || su == 0x7Fu) {
++        return 0.0f;
++    }
++    const int e = (su >> 3) & 0xF;
++    const int m = su & 0x7;
++    if (e == 0) {
++        return (float) m * (1.0f / 512.0f);
++    }
++    const uint32_t bits = (uint32_t) (((e + 120) << 23) | (m << 20));
++    float d;
++    memcpy(&d, &bits, sizeof(d));
++    return d;
++}
++
++static inline float ggml_mlx_ue8m0_to_fp32(uint8_t su) {
++    if (su == 255u) {
++        return 0.0f;
++    }
++    const uint32_t bits = su == 0 ? 0x00400000u : ((uint32_t) su << 23);
++    float d;
++    memcpy(&d, &bits, sizeof(d));
++    return d;
++}
++
++static inline float ggml_mlx_fp8_to_fp32(uint8_t x) {
++    const uint8_t ax = x & 0x7Fu;
++    if (ax == 0 || ax == 0x7Fu) {
++        return 0.0f;
++    }
++    const uint32_t exp = (ax >> 3) & 0xFu;
++    const uint32_t man = ax & 0x7u;
++    float v;
++    if (exp == 0) {
++        v = (float) man * (1.0f / 512.0f);
++    } else {
++        const uint32_t bits = ((exp + 120u) << 23) | (man << 20);
++        memcpy(&v, &bits, sizeof(v));
++    }
++    return (x & 0x80u) ? -v : v;
++}
++
++static float ggml_mlx_nvfp4_dot_f32(int64_t k, const uint8_t * GGML_RESTRICT weights, const uint8_t * GGML_RESTRICT scales, const float * GGML_RESTRICT y) {
++    static const float kvalues_e2m1[16] = {
++         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
++        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
++    };
++    const int64_t nb = k / 16;
++    float sum = 0.0f;
++    for (int64_t b = 0; b < nb; ++b) {
++        const float d = ggml_mlx_ue4m3_to_fp32(scales[b]);
++        const uint8_t * pk = weights + b * 8;
++        const float * yb = y + b * 16;
++#if defined(__ARM_NEON)
++        const float v0 = kvalues_e2m1[pk[0] & 0x0F], v1 = kvalues_e2m1[pk[0] >> 4];
++        const float v2 = kvalues_e2m1[pk[1] & 0x0F], v3 = kvalues_e2m1[pk[1] >> 4];
++        const float v4 = kvalues_e2m1[pk[2] & 0x0F], v5 = kvalues_e2m1[pk[2] >> 4];
++        const float v6 = kvalues_e2m1[pk[3] & 0x0F], v7 = kvalues_e2m1[pk[3] >> 4];
++        const float v8 = kvalues_e2m1[pk[4] & 0x0F], v9 = kvalues_e2m1[pk[4] >> 4];
++        const float va = kvalues_e2m1[pk[5] & 0x0F], vb = kvalues_e2m1[pk[5] >> 4];
++        const float vc = kvalues_e2m1[pk[6] & 0x0F], vd = kvalues_e2m1[pk[6] >> 4];
++        const float ve = kvalues_e2m1[pk[7] & 0x0F], vf = kvalues_e2m1[pk[7] >> 4];
++        const float32x4_t w0 = {v0, v1, v2, v3};
++        const float32x4_t w1 = {v4, v5, v6, v7};
++        const float32x4_t w2 = {v8, v9, va, vb};
++        const float32x4_t w3 = {vc, vd, ve, vf};
++        float32x4_t acc = vmulq_f32(w0, vld1q_f32(yb + 0));
++        acc = vfmaq_f32(acc, w1, vld1q_f32(yb + 4));
++        acc = vfmaq_f32(acc, w2, vld1q_f32(yb + 8));
++        acc = vfmaq_f32(acc, w3, vld1q_f32(yb + 12));
++        sum += d * vaddvq_f32(acc);
++#else
++        float bsum = 0.0f;
++        for (int i = 0; i < 8; ++i) {
++            const uint8_t p = pk[i];
++            bsum += kvalues_e2m1[p & 0x0F] * yb[2 * i + 0] + kvalues_e2m1[p >> 4] * yb[2 * i + 1];
++        }
++        sum += d * bsum;
++#endif
++    }
++    return sum;
++}
++
++static float ggml_mlx_mxfp8_dot_f32(int64_t k, const uint8_t * GGML_RESTRICT weights, const uint8_t * GGML_RESTRICT scales, const float * GGML_RESTRICT y) {
++    const int64_t nb = k / 32;
++    float sum = 0.0f;
++    for (int64_t b = 0; b < nb; ++b) {
++        const float d = ggml_mlx_ue8m0_to_fp32(scales[b]);
++        const uint8_t * pk = weights + b * 32;
++        const float * yb = y + b * 32;
++#if defined(__ARM_NEON)
++        float32x4_t acc0 = vdupq_n_f32(0.0f);
++        float32x4_t acc1 = vdupq_n_f32(0.0f);
++        for (int i = 0; i < 32; i += 8) {
++            const float32x4_t w0 = { ggml_mlx_fp8_to_fp32(pk[i+0]), ggml_mlx_fp8_to_fp32(pk[i+1]), ggml_mlx_fp8_to_fp32(pk[i+2]), ggml_mlx_fp8_to_fp32(pk[i+3]) };
++            const float32x4_t w1 = { ggml_mlx_fp8_to_fp32(pk[i+4]), ggml_mlx_fp8_to_fp32(pk[i+5]), ggml_mlx_fp8_to_fp32(pk[i+6]), ggml_mlx_fp8_to_fp32(pk[i+7]) };
++            acc0 = vfmaq_f32(acc0, w0, vld1q_f32(yb + i + 0));
++            acc1 = vfmaq_f32(acc1, w1, vld1q_f32(yb + i + 4));
++        }
++        sum += d * vaddvq_f32(vaddq_f32(acc0, acc1));
++#else
++        float bsum = 0.0f;
++        for (int i = 0; i < 32; ++i) {
++            bsum += ggml_mlx_fp8_to_fp32(pk[i]) * yb[i];
++        }
++        sum += d * bsum;
++#endif
++    }
++    return sum;
++}
++
++static void ggml_compute_forward_mul_mat_mlx(
++        const struct ggml_compute_params * params,
++              struct ggml_tensor * dst) {
++    const struct ggml_tensor * src0 = dst->src[0];
++    const struct ggml_tensor * src1 = dst->src[1];
++
++    GGML_TENSOR_BINARY_OP_LOCALS
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    GGML_ASSERT(src0->mlx_scales != NULL);
++    GGML_ASSERT(ne0 == ne01 && ne1 == ne11 && ne2 == ne12 && ne3 == ne13);
++    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
++    GGML_ASSERT(nb10 == ggml_type_size(src1->type));
++
++    const bool need_conv = (src1->type != GGML_TYPE_F32);
++    const char * src1_f32_base = (const char *) src1->data;
++    size_t src1_nb1 = nb11;
++    size_t src1_nb2 = nb12;
++    size_t src1_nb3 = nb13;
++
++    if (need_conv) {
++        char * wdata = (char *) params->wdata;
++        const size_t nbw1 = ne10 * sizeof(float);
++        const size_t nbw2 = nbw1 * ne11;
++        const size_t nbw3 = nbw2 * ne12;
++        GGML_ASSERT(params->wsize >= ne13 * nbw3);
++
++        const int64_t total_rows = ne11 * ne12 * ne13;
++        for (int64_t ir = ith; ir < total_rows; ir += nth) {
++            const int64_t i11 = ir % ne11;
++            const int64_t i12 = (ir / ne11) % ne12;
++            const int64_t i13 = ir / (ne11 * ne12);
++            const char * srow = (const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13;
++            float * drow = (float *) (wdata + i11 * nbw1 + i12 * nbw2 + i13 * nbw3);
++            if (src1->type == GGML_TYPE_F16) {
++                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) srow, drow, ne10);
++            } else {
++                ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) srow, drow, ne10);
++            }
++        }
++        ggml_barrier(params->threadpool);
++
++        src1_f32_base = wdata;
++        src1_nb1 = nbw1;
++        src1_nb2 = nbw2;
++        src1_nb3 = nbw3;
++    }
++
++    const int s_shift = ggml_mlx_scale_ratio_shift(src0->type);
++    const uint8_t * s_base = (const uint8_t *) src0->mlx_scales->data + ggml_mlx_scale_byte_offset(src0);
++    const int64_t r2 = ne12 / ne02;
++    const int64_t r3 = ne13 / ne03;
++    const int64_t total_work = ne0 * ne1 * ne2 * ne3;
++    const bool is_nvfp4 = (src0->type == GGML_TYPE_MLX_NVFP4);
++
++    for (int64_t idx = ith; idx < total_work; idx += nth) {
++        const int64_t ir0 = idx % ne0;
++        const int64_t rem = idx / ne0;
++        const int64_t i1  = rem % ne1;
++        const int64_t i2  = (rem / ne1) % ne2;
++        const int64_t i3  = rem / (ne1 * ne2);
++
++        const size_t w_off = (size_t) ir0 * nb01 + (size_t) (i2 / r2) * nb02 + (size_t) (i3 / r3) * nb03;
++        const uint8_t * w_ptr = (const uint8_t *) src0->data + w_off;
++        const uint8_t * s_ptr = s_base + (w_off >> s_shift);
++        const float   * y_ptr = (const float *) (src1_f32_base + (size_t) i1 * src1_nb1 + (size_t) i2 * src1_nb2 + (size_t) i3 * src1_nb3);
++
++        float val = is_nvfp4
++            ? ggml_mlx_nvfp4_dot_f32(ne00, w_ptr, s_ptr, y_ptr)
++            : ggml_mlx_mxfp8_dot_f32(ne00, w_ptr, s_ptr, y_ptr);
++
++        *(float *) ((char *) dst->data + (size_t) ir0 * nb0 + (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3) = val;
++    }
++
++    ggml_compute_forward_mul_mat_scale(params, dst);
++}
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1345,6 +1547,11 @@ void ggml_compute_forward_mul_mat(
+     const struct ggml_tensor * src0 = dst->src[0];
+     const struct ggml_tensor * src1 = dst->src[1];
+ 
++    if (ggml_type_is_mlx(src0->type)) {
++        ggml_compute_forward_mul_mat_mlx(params, dst);
++        return;
++    }
++
+     const int32_t hint = ggml_get_op_params_i32(dst, 1);
+     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
+         ggml_compute_forward_fwht(params, dst);
+@@ -1819,6 +2026,47 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+     ggml_barrier(params->threadpool);
+ 
++    if (ggml_type_is_mlx(src0->type)) {
++        GGML_ASSERT(src0->mlx_scales != NULL);
++        const int s_shift = ggml_mlx_scale_ratio_shift(src0->type);
++        const uint8_t * s_base = (const uint8_t *) src0->mlx_scales->data + ggml_mlx_scale_byte_offset(src0);
++        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
++        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
++        const bool is_nvfp4 = (src0->type == GGML_TYPE_MLX_NVFP4);
++
++        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
++            const int64_t cne1 = matrix_row_counts[cur_a];
++            if (cne1 == 0) {
++                continue;
++            }
++            const int64_t total = ne01 * cne1;
++            for (int64_t idx = ith; idx < total; idx += nth) {
++                const int64_t ir0 = idx % ne01;
++                const int64_t ir1 = idx / ne01;
++                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
++                const int id = row_mapping.i1;
++                const int64_t i12 = row_mapping.i2;
++                const int64_t i11 = id % ne11;
++
++                const float * src1_col = (const float *) ((const char *) wdata +
++                    (src1_cont || src1->type != vec_dot_type
++                    ? (i11 + i12 * ne11) * row_size
++                    : (i11 * nb11 + i12 * nb12)));
++                float * dst_col = (float *) ((char *) dst->data + id * nb1 + i12 * nb2);
++
++                const size_t w_off = (size_t) cur_a * nb02 + (size_t) ir0 * nb01;
++                const uint8_t * w_ptr = (const uint8_t *) src0->data + w_off;
++                const uint8_t * s_ptr = s_base + (w_off >> s_shift);
++
++                dst_col[ir0] = is_nvfp4
++                    ? ggml_mlx_nvfp4_dot_f32(ne00, w_ptr, s_ptr, src1_col)
++                    : ggml_mlx_mxfp8_dot_f32(ne00, w_ptr, s_ptr, src1_col);
++            }
++        }
++        ggml_compute_forward_mul_mat_id_scale(params, dst);
++        return;
++    }
++
+     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+         const int64_t cne1 = matrix_row_counts[cur_a];
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index c251c6b..5f29c1f 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -457,7 +457,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+                 op->type != GGML_TYPE_IQ2_XS  &&
+                 op->type != GGML_TYPE_IQ2_S   &&
+                 op->type != GGML_TYPE_IQ1_S   &&
+-                op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
++                op->type != GGML_TYPE_IQ1_M   &&
++                op->type != GGML_TYPE_MLX_NVFP4 &&
++                op->type != GGML_TYPE_MLX_MXFP8; // missing type_traits.from_float
+         case GGML_OP_MUL_MAT:
+             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+                 src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94..b26b87a 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -5552,12 +5552,118 @@ static void ggml_compute_forward_get_rows_f32(
+     }
+ }
+ 
++static void ggml_compute_forward_get_rows_mlx(
++        const ggml_compute_params * params,
++              ggml_tensor * dst) {
++
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++
++    GGML_TENSOR_BINARY_OP_LOCALS
++
++    const int64_t nc = ne00;
++    const int64_t nr = ggml_nelements(src1);
++
++    assert(ne0 == nc);
++    assert(ne02 == ne11);
++    assert(ggml_nrows(dst) == nr);
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    const int64_t dr = (nr + nth - 1) / nth;
++    const int64_t ir0 = dr * ith;
++    const int64_t ir1 = MIN(ir0 + dr, nr);
++
++    const ggml_mlx_sharded_table * tab = src0->mlx_shards;
++    const int shift = ggml_type_is_mlx(src0->type) ? ggml_mlx_scale_ratio_shift(src0->type) : 0;
++    const uint8_t * s_base = (!tab && src0->mlx_scales)
++        ? (const uint8_t *) src0->mlx_scales->data + ggml_mlx_scale_byte_offset(src0)
++        : nullptr;
++
++    for (int64_t i = ir0; i < ir1; ++i) {
++        const int64_t i12 = i / (ne11 * ne10);
++        const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
++        const int64_t i10 = (i - i12 * ne11 * ne10 - i11 * ne10);
++        const int64_t i01 = *(const int32_t *) ((const char *) src1->data + i10 * nb10 + i11 * nb11 + i12 * nb12);
++
++        GGML_ASSERT(i01 >= 0 && i01 < ne01);
++
++        float * out_row = (float *) ((char *) dst->data + i10 * nb1 + i11 * nb2 + i12 * nb3);
++
++        if (tab) {
++            int lo = 0;
++            int hi = tab->n_shards - 1;
++            int found = -1;
++            while (lo <= hi) {
++                int mid = lo + (hi - lo) / 2;
++                const ggml_mlx_shard_entry & sh = tab->shards[mid];
++                if (i01 < sh.row_start) {
++                    hi = mid - 1;
++                } else if (i01 >= sh.row_start + sh.row_count) {
++                    lo = mid + 1;
++                } else {
++                    found = mid;
++                    break;
++                }
++            }
++            GGML_ASSERT(found >= 0);
++            const ggml_mlx_shard_entry & sh = tab->shards[found];
++            const int64_t local_row = i01 - sh.row_start;
++            if (sh.type == GGML_TYPE_MLX_NVFP4) {
++                const uint8_t * w_ptr = sh.weight_data + (size_t) local_row * (size_t) (nc / 2);
++                const uint8_t * s_ptr = sh.scale_data + (size_t) local_row * (size_t) (nc / 16);
++                ggml_dequantize_row_mlx_nvfp4(w_ptr, s_ptr, out_row, nc);
++                if (sh.global_scale != 1.0f) {
++                    const float g = sh.global_scale;
++                    for (int64_t c = 0; c < nc; ++c) {
++                        out_row[c] *= g;
++                    }
++                }
++            } else if (sh.type == GGML_TYPE_MLX_MXFP8) {
++                const uint8_t * w_ptr = sh.weight_data + (size_t) local_row * (size_t) nc;
++                const uint8_t * s_ptr = sh.scale_data + (size_t) local_row * (size_t) (nc / 32);
++                ggml_dequantize_row_mlx_mxfp8(w_ptr, s_ptr, out_row, nc);
++            } else if (sh.type == GGML_TYPE_BF16) {
++                ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) sh.weight_data + (size_t) local_row * (size_t) nc, out_row, nc);
++            } else if (sh.type == GGML_TYPE_F16) {
++                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) sh.weight_data + (size_t) local_row * (size_t) nc, out_row, nc);
++            } else if (sh.type == GGML_TYPE_F32) {
++                memcpy(out_row, (const float *) sh.weight_data + (size_t) local_row * (size_t) nc, (size_t) nc * sizeof(float));
++            } else {
++                GGML_ABORT("unsupported sharded mlx row type");
++            }
++        } else {
++            GGML_ASSERT(s_base != nullptr);
++            const size_t w_off = (size_t) i01 * nb01 + (size_t) i11 * nb02 + (size_t) i12 * nb03;
++            const uint8_t * w_ptr = (const uint8_t *) src0->data + w_off;
++            const uint8_t * s_ptr = s_base + (w_off >> shift);
++            if (src0->type == GGML_TYPE_MLX_NVFP4) {
++                ggml_dequantize_row_mlx_nvfp4(w_ptr, s_ptr, out_row, nc);
++                if (src0->mlx_global_scale != 0.0f && src0->mlx_global_scale != 1.0f) {
++                    const float g = src0->mlx_global_scale;
++                    for (int64_t c = 0; c < nc; ++c) {
++                        out_row[c] *= g;
++                    }
++                }
++            } else {
++                ggml_dequantize_row_mlx_mxfp8(w_ptr, s_ptr, out_row, nc);
++            }
++        }
++    }
++}
++
+ void ggml_compute_forward_get_rows(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+ 
+     const ggml_tensor * src0 = dst->src[0];
+ 
++    if (src0->mlx_shards != nullptr || ggml_type_is_mlx(src0->type)) {
++        ggml_compute_forward_get_rows_mlx(params, dst);
++        return;
++    }
++
+     switch (src0->type) {
+         case GGML_TYPE_Q1_0:
+         case GGML_TYPE_Q2_0:
+@@ -6299,6 +6405,8 @@ void ggml_compute_forward_clamp(
+         case GGML_TYPE_I32:
+         case GGML_TYPE_I64:
+         case GGML_TYPE_F64:
++        case GGML_TYPE_MLX_NVFP4:
++        case GGML_TYPE_MLX_MXFP8:
+         case GGML_TYPE_COUNT:
+             {
+                 GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
+index eff2d57..909e615 100644
+--- a/ggml/src/ggml-impl.h
++++ b/ggml/src/ggml-impl.h
+@@ -104,6 +104,17 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
+     return t->view_src != NULL;
+ }
+ 
++static inline size_t ggml_mlx_scale_byte_offset(const struct ggml_tensor * t) {
++    if (!t || !ggml_type_is_mlx(t->type)) {
++        return 0;
++    }
++    size_t offs = 0;
++    for (const struct ggml_tensor * cur = t; cur != NULL && cur->view_src != NULL; cur = cur->view_src) {
++        offs += cur->view_offs;
++    }
++    return offs >> ggml_mlx_scale_ratio_shift(t->type);
++}
++
+ // scale of src[i] set by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+ static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_tensor * op, int i) {
+     GGML_ASSERT(i == 0 || i == 1);
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index 587ff56..f30e7ff 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -76,6 +76,7 @@ set(METALLIB_KERNEL_SOURCES
+     kernels/argsort.metal
+     kernels/pool.metal
+     kernels/misc.metal
++    kernels/mlx.metal
+ )
+ 
+ if (GGML_METAL_EMBED_LIBRARY)
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 91eeb28..bdcbf03 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1319,6 +1319,77 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx(ggml_metal_library_t lib, enum ggml_type tsrc0) {
++    const char * base = (tsrc0 == GGML_TYPE_MLX_NVFP4)
++        ? "kernel_mul_mv_mlx_nvfp4_f32"
++        : "kernel_mul_mv_mlx_mxfp8_f32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    res.nr0  = 4;
++    res.nr1  = 1;
++    res.nsg  = 2;
++    res.smem = 0;
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_mlx(ggml_metal_library_t lib, enum ggml_type tsrc0) {
++    const char * base = (tsrc0 == GGML_TYPE_MLX_NVFP4)
++        ? "kernel_mul_mm_mlx_nvfp4_f32"
++        : "kernel_mul_mm_mlx_mxfp8_f32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    res.nr0  = 64;
++    res.nr1  = 32;
++    res.nsg  = 4;
++    res.smem = 12288;
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_mlx(ggml_metal_library_t lib, enum ggml_type tsrc0) {
++    const char * base = (tsrc0 == GGML_TYPE_MLX_NVFP4)
++        ? "kernel_mul_mv_id_mlx_nvfp4_f32"
++        : "kernel_mul_mv_id_mlx_mxfp8_f32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    res.nr0  = 4;
++    res.nr1  = 1;
++    res.nsg  = 2;
++    res.smem = 0;
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_mlx(ggml_metal_library_t lib, enum ggml_type tsrc0) {
++    const char * base = (tsrc0 == GGML_TYPE_MLX_NVFP4)
++        ? "kernel_mul_mm_id_mlx_nvfp4_f32"
++        : "kernel_mul_mm_id_mlx_mxfp8_f32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    res.nr0  = 64;
++    res.nr1  = 32;
++    res.nsg  = 4;
++    res.smem = 12288;
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows_mlx(ggml_metal_library_t lib, enum ggml_type tsrc0) {
++    const char * base = (tsrc0 == GGML_TYPE_MLX_NVFP4)
++        ? "kernel_get_rows_mlx_nvfp4"
++        : "kernel_get_rows_mlx_mxfp8";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 32ac36e..05d46a4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -145,6 +145,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx        (ggml_metal_library_t lib, enum ggml_type tsrc0);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_mlx        (ggml_metal_library_t lib, enum ggml_type tsrc0);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_mlx     (ggml_metal_library_t lib, enum ggml_type tsrc0);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_mlx     (ggml_metal_library_t lib, enum ggml_type tsrc0);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows_mlx      (ggml_metal_library_t lib, enum ggml_type tsrc0);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 5574bf7..86b27c8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -151,7 +151,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+     X(UPSCALE,         upscale)        \
+     X(ARGSORT,         argsort)        \
+     X(POOL,            pool)           \
+-    X(MISC,            misc)
++    X(MISC,            misc)           \
++    X(MLX,             mlx)
+ 
+ enum ggml_metal_lib_kind {
+ #define X(e, s) GGML_METAL_LIB_##e,
+@@ -1646,6 +1647,10 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
+ }
+ 
+ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
++    if (op->src[0] != NULL && op->src[0]->mlx_shards != NULL) {
++        return false;
++    }
++
+     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
+     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
+     const bool has_bfloat              = dev->props.has_bfloat;
+@@ -2034,6 +2039,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_SOLVE_TRI:
+             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_MUL_MAT:
++            if (ggml_type_is_mlx(op->src[0]->type)) {
++                return has_simdgroup_reduction &&
++                    op->src[1]->type == GGML_TYPE_F32 &&
++                    !ggml_is_transposed(op->src[0]) &&
++                    !ggml_is_transposed(op->src[1]) &&
++                    op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
++                    op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
++                    op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0;
++            }
+             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
+                 return false;
+             }
+@@ -2050,6 +2064,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                     has_simdgroup_reduction, op, true,
+                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
+         case GGML_OP_MUL_MAT_ID:
++            if (ggml_type_is_mlx(op->src[0]->type)) {
++                return has_simdgroup_reduction &&
++                    op->src[1]->type == GGML_TYPE_F32 &&
++                    !ggml_is_transposed(op->src[0]) &&
++                    !ggml_is_transposed(op->src[1]) &&
++                    op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
++                    op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
++                    op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0;
++            }
+             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
+                 return false;
+             }
+@@ -2067,6 +2090,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
+                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
+         case GGML_OP_GET_ROWS:
++            if (ggml_type_is_mlx(op->src[0]->type)) {
++                return op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0;
++            }
+             return op->src[0]->type != GGML_TYPE_TQ1_0;
+         case GGML_OP_SET_ROWS:
+             {
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 79c0c49..b4ae8cd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1489,4 +1489,108 @@ typedef struct {
+     int64_t ne;
+ } ggml_metal_kargs_silu_back;
+ 
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    uint64_t s_nb1;
++    uint64_t s_nb2;
++    uint64_t s_nb3;
++    int32_t  ne11;
++    int32_t  ne12;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb13;
++    int32_t  ne0;
++    int32_t  ne1;
++    int32_t  nr0;
++    int16_t  r2;
++    int16_t  r3;
++} ggml_metal_kargs_mul_mv_mlx;
++
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    uint64_t s_nb1;
++    uint64_t s_nb2;
++    uint64_t s_nb3;
++    int32_t  ne11;
++    int32_t  ne12;
++    int32_t  ne13;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb13;
++    int32_t  ne0;
++    int32_t  ne1;
++    int16_t  r2;
++    int16_t  r3;
++} ggml_metal_kargs_mul_mm_mlx;
++
++typedef struct {
++    int32_t  nei0;
++    int32_t  nei1;
++    uint64_t nbi0;
++    uint64_t nbi1;
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t s_nb1;
++    uint64_t s_nb2;
++    int32_t  ne11;
++    int32_t  ne12;
++    uint64_t nb11;
++    uint64_t nb12;
++    int32_t  ne0;
++    int32_t  ne1;
++    uint64_t nb1;
++    uint64_t nb2;
++    int32_t  nr0;
++} ggml_metal_kargs_mul_mv_id_mlx;
++
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    uint64_t s_nb1;
++    uint64_t s_nb2;
++    uint64_t s_nb3;
++    int32_t  ne11;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb13;
++    int32_t  ne20;
++    int32_t  ne0;
++    int32_t  ne1;
++} ggml_metal_kargs_mul_mm_id_mlx;
++
++typedef struct {
++    int32_t  ne00;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    uint64_t s_nb1;
++    uint64_t s_nb2;
++    uint64_t s_nb3;
++    int32_t  ne10;
++    uint64_t nb10;
++    uint64_t nb11;
++    uint64_t nb12;
++    uint64_t nb1;
++    uint64_t nb2;
++    uint64_t nb3;
++    float    global_scale;
++} ggml_metal_kargs_get_rows_mlx;
++
+ #endif // GGML_METAL_IMPL
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index a5010b9..2c58e53 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -31,6 +31,13 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
+     return ggml_metal_buffer_get_id(ctx, t);
+ }
+ 
++static ggml_metal_buffer_id ggml_metal_get_mlx_scales_buffer_id(const ggml_tensor * t) {
++    GGML_ASSERT(t != nullptr && t->mlx_scales != nullptr);
++    ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(t->mlx_scales);
++    bid.offs += ggml_mlx_scale_byte_offset(t);
++    return bid;
++}
++
+ struct ggml_metal_op {
+     ggml_metal_op(
+         ggml_metal_device_t dev,
+@@ -1254,6 +1261,40 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
+     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+ 
++    if (ggml_type_is_mlx(op->src[0]->type)) {
++        const int shift = ggml_mlx_scale_ratio_shift(op->src[0]->type);
++        auto pipeline = ggml_metal_library_get_pipeline_get_rows_mlx(lib, op->src[0]->type);
++        ggml_metal_kargs_get_rows_mlx args = {
++            /*.ne00         =*/ ne00,
++            /*.nb01         =*/ nb01,
++            /*.nb02         =*/ nb02,
++            /*.nb03         =*/ nb03,
++            /*.s_nb1        =*/ nb01 >> shift,
++            /*.s_nb2        =*/ nb02 >> shift,
++            /*.s_nb3        =*/ nb03 >> shift,
++            /*.ne10         =*/ ne10,
++            /*.nb10         =*/ nb10,
++            /*.nb11         =*/ nb11,
++            /*.nb12         =*/ nb12,
++            /*.nb1          =*/ nb1,
++            /*.nb2          =*/ nb2,
++            /*.nb3          =*/ nb3,
++            /*.global_scale =*/ (op->src[0]->mlx_global_scale != 0.0f) ? op->src[0]->mlx_global_scale : 1.0f,
++        };
++        const int nth = std::min(ne00, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++        const int nw0 = (ne00 + nth - 1) / nth;
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]),            1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]),            2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                    3);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_mlx_scales_buffer_id(op->src[0]), 4);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, nw0 * ne10, ne11, ne12, nth, 1, 1);
++        return 1;
++    }
++
+     auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
+ 
+     ggml_metal_kargs_get_rows args = {
+@@ -2831,6 +2872,87 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+ 
+     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+ 
++    if (ggml_type_is_mlx(op->src[0]->type)) {
++        GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
++        GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
++        GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
++        GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
++        GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
++
++        const int shift = ggml_mlx_scale_ratio_shift(op->src[0]->type);
++        const int16_t r2 = ne12 / ne02;
++        const int16_t r3 = ne13 / ne03;
++
++        ggml_metal_buffer_id bid_src0   = ggml_metal_get_buffer_id(op->src[0]);
++        ggml_metal_buffer_id bid_src1   = ggml_metal_get_buffer_id(op->src[1]);
++        ggml_metal_buffer_id bid_dst    = ggml_metal_get_buffer_id(op);
++        ggml_metal_buffer_id bid_scales = ggml_metal_get_mlx_scales_buffer_id(op->src[0]);
++
++        if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
++            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_mlx(lib, op->src[0]->type);
++            ggml_metal_kargs_mul_mm_mlx args = {
++                /*.ne00  =*/ ne00,
++                /*.ne01  =*/ ne01,
++                /*.ne02  =*/ ne02,
++                /*.nb01  =*/ nb01,
++                /*.nb02  =*/ nb02,
++                /*.nb03  =*/ nb03,
++                /*.s_nb1 =*/ nb01 >> shift,
++                /*.s_nb2 =*/ nb02 >> shift,
++                /*.s_nb3 =*/ nb03 >> shift,
++                /*.ne11  =*/ ne11,
++                /*.ne12  =*/ ne12,
++                /*.ne13  =*/ ne13,
++                /*.nb11  =*/ nb11,
++                /*.nb12  =*/ nb12,
++                /*.nb13  =*/ nb13,
++                /*.ne0   =*/ ne0,
++                /*.ne1   =*/ ne1,
++                /*.r2    =*/ r2,
++                /*.r3    =*/ r3,
++            };
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
++            ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,    3);
++            ggml_metal_encoder_set_buffer  (enc, bid_scales, 4);
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++            ggml_metal_encoder_dispatch_threadgroups(enc, (ne11 + pipeline.nr1 - 1) / pipeline.nr1, (ne01 + pipeline.nr0 - 1) / pipeline.nr0, ne12 * ne13, 32, pipeline.nsg, 1);
++        } else {
++            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mlx(lib, op->src[0]->type);
++            ggml_metal_kargs_mul_mv_mlx args = {
++                /*.ne00  =*/ ne00,
++                /*.ne01  =*/ ne01,
++                /*.ne02  =*/ ne02,
++                /*.nb01  =*/ nb01,
++                /*.nb02  =*/ nb02,
++                /*.nb03  =*/ nb03,
++                /*.s_nb1 =*/ nb01 >> shift,
++                /*.s_nb2 =*/ nb02 >> shift,
++                /*.s_nb3 =*/ nb03 >> shift,
++                /*.ne11  =*/ ne11,
++                /*.ne12  =*/ ne12,
++                /*.nb11  =*/ nb11,
++                /*.nb12  =*/ nb12,
++                /*.nb13  =*/ nb13,
++                /*.ne0   =*/ ne0,
++                /*.ne1   =*/ ne1,
++                /*.nr0   =*/ pipeline.nr0,
++                /*.r2    =*/ r2,
++                /*.r3    =*/ r3,
++            };
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
++            ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,    3);
++            ggml_metal_encoder_set_buffer  (enc, bid_scales, 4);
++            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 * pipeline.nsg - 1) / (pipeline.nr0 * pipeline.nsg), ne11, ne12 * ne13, 32, pipeline.nsg, 1);
++        }
++        return 1;
++    }
++
+     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
+         return ggml_metal_op_fwht(ctx, idx);
+     }
+@@ -3160,6 +3282,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_op_concurrency_reset(ctx);
+ 
+         {
++            if (ggml_type_is_mlx(op->src[0]->type)) {
++                const int shift = ggml_mlx_scale_ratio_shift(op->src[0]->type);
++                auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_mlx(lib, op->src[0]->type);
++                ggml_metal_kargs_mul_mm_id_mlx args = {
++                    /*.ne00  =*/ ne00,
++                    /*.ne01  =*/ ne01,
++                    /*.ne02  =*/ ne02,
++                    /*.nb01  =*/ nb01,
++                    /*.nb02  =*/ nb02,
++                    /*.nb03  =*/ nb03,
++                    /*.s_nb1 =*/ nb01 >> shift,
++                    /*.s_nb2 =*/ nb02 >> shift,
++                    /*.s_nb3 =*/ nb03 >> shift,
++                    /*.ne11  =*/ ne11,
++                    /*.nb11  =*/ nb11,
++                    /*.nb12  =*/ nb12,
++                    /*.nb13  =*/ nb13,
++                    /*.ne20  =*/ ne20,
++                    /*.ne0   =*/ ne0,
++                    /*.ne1   =*/ ne1,
++                };
++                ggml_metal_encoder_set_pipeline(enc, pipeline);
++                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++                ggml_metal_encoder_set_buffer  (enc, bid_src0,                                   1);
++                ggml_metal_encoder_set_buffer  (enc, bid_src1,                                   2);
++                ggml_metal_encoder_set_buffer  (enc, bid_tpe,                                    3);
++                ggml_metal_encoder_set_buffer  (enc, bid_ids,                                    4);
++                ggml_metal_encoder_set_buffer  (enc, bid_dst,                                    5);
++                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_mlx_scales_buffer_id(op->src[0]), 6);
++                ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++                const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
++                ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
++                return 1;
++            }
++
+             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
+ 
+             ggml_metal_kargs_mul_mm_id args = {
+@@ -3199,6 +3356,42 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+         }
+     } else {
++        if (ggml_type_is_mlx(op->src[0]->type)) {
++            const int shift = ggml_mlx_scale_ratio_shift(op->src[0]->type);
++            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_mlx(lib, op->src[0]->type);
++            ggml_metal_kargs_mul_mv_id_mlx args = {
++                /*.nei0  =*/ ne20,
++                /*.nei1  =*/ ne21,
++                /*.nbi0  =*/ nb20,
++                /*.nbi1  =*/ nb21,
++                /*.ne00  =*/ ne00,
++                /*.ne01  =*/ ne01,
++                /*.ne02  =*/ ne02,
++                /*.nb01  =*/ nb01,
++                /*.nb02  =*/ nb02,
++                /*.s_nb1 =*/ nb01 >> shift,
++                /*.s_nb2 =*/ nb02 >> shift,
++                /*.ne11  =*/ ne11,
++                /*.ne12  =*/ ne12,
++                /*.nb11  =*/ nb11,
++                /*.nb12  =*/ nb12,
++                /*.ne0   =*/ ne0,
++                /*.ne1   =*/ ne1,
++                /*.nb1   =*/ nb1,
++                /*.nb2   =*/ nb2,
++                /*.nr0   =*/ pipeline.nr0,
++            };
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0,                                   1);
++            ggml_metal_encoder_set_buffer  (enc, bid_src1,                                   2);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,                                    3);
++            ggml_metal_encoder_set_buffer  (enc, bid_src2,                                   4);
++            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_mlx_scales_buffer_id(op->src[0]), 5);
++            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 * pipeline.nsg - 1) / (pipeline.nr0 * pipeline.nsg), 1, ne20 * ne21, 32, pipeline.nsg, 1);
++            return 1;
++        }
++
+         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+ 
+         const int nr0 = pipeline.nr0;
+diff --git a/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
+new file mode 100644
+index 0000000..a5708a5
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/mlx.metal
+@@ -0,0 +1,557 @@
++#include "common.h"
++
++constant static float kvalues_mlx_e2m1[16] = {
++    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
++    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
++};
++
++static inline float mlx_ue8m0_to_fp32(uint8_t x) {
++    if (x == 255u) {
++        return 0.0f;
++    }
++    return e8m0_to_fp32(x);
++}
++
++static inline float mlx_f8_e4m3_to_fp32(uint8_t x) {
++    if ((x & 0x7Fu) == 0x7Fu) {
++        return 0.0f;
++    }
++    return f8_e4m3_to_fp32(x);
++}
++
++// ============================================================================
++// Matrix-Vector Multiplication (MUL_MV & MUL_MV_ID)
++// Dispatch: ((ne01 + 7) / 8, ne11, ne12 * ne13), threads = (32, 2, 1)
++// ============================================================================
++
++template<bool is_nvfp4>
++static inline void mlx_mul_mv_impl(
++        int32_t  ne00,
++        int32_t  ne01,
++        uint64_t nb01,
++        uint64_t s_nb1,
++        device const uint8_t * w_mat,
++        device const uint8_t * s_mat,
++        device const float   * y_vec,
++        device       float   * dst_vec,
++        int first_row,
++        ushort tiisg) {
++    constexpr short NR0 = 4;
++    if (first_row >= ne01) {
++        return;
++    }
++
++    float sumf[NR0] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++    if (is_nvfp4) {
++        const int nb = ne00 >> 4;
++        for (int ib = (int)tiisg; ib < nb; ib += 32) {
++            device const float * yb = y_vec + (ib << 4);
++            const float y00 = yb[ 0], y01 = yb[ 1], y02 = yb[ 2], y03 = yb[ 3];
++            const float y04 = yb[ 4], y05 = yb[ 5], y06 = yb[ 6], y07 = yb[ 7];
++            const float y08 = yb[ 8], y09 = yb[ 9], y10 = yb[10], y11 = yb[11];
++            const float y12 = yb[12], y13 = yb[13], y14 = yb[14], y15 = yb[15];
++
++            for (short row = 0; row < NR0; ++row) {
++                if (first_row + row >= ne01) {
++                    break;
++                }
++                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 3);
++                const float d = ue4m3_to_fp32(s_mat[(uint64_t)(first_row + row) * s_nb1 + (uint64_t)ib]);
++
++                const uint8_t p0 = pk[0], p1 = pk[1], p2 = pk[2], p3 = pk[3];
++                const uint8_t p4 = pk[4], p5 = pk[5], p6 = pk[6], p7 = pk[7];
++
++                float acc =
++                    kvalues_mlx_e2m1[p0 & 0x0Fu] * y00 + kvalues_mlx_e2m1[p0 >> 4] * y01 +
++                    kvalues_mlx_e2m1[p1 & 0x0Fu] * y02 + kvalues_mlx_e2m1[p1 >> 4] * y03 +
++                    kvalues_mlx_e2m1[p2 & 0x0Fu] * y04 + kvalues_mlx_e2m1[p2 >> 4] * y05 +
++                    kvalues_mlx_e2m1[p3 & 0x0Fu] * y06 + kvalues_mlx_e2m1[p3 >> 4] * y07 +
++                    kvalues_mlx_e2m1[p4 & 0x0Fu] * y08 + kvalues_mlx_e2m1[p4 >> 4] * y09 +
++                    kvalues_mlx_e2m1[p5 & 0x0Fu] * y10 + kvalues_mlx_e2m1[p5 >> 4] * y11 +
++                    kvalues_mlx_e2m1[p6 & 0x0Fu] * y12 + kvalues_mlx_e2m1[p6 >> 4] * y13 +
++                    kvalues_mlx_e2m1[p7 & 0x0Fu] * y14 + kvalues_mlx_e2m1[p7 >> 4] * y15;
++
++                sumf[row] += d * acc;
++            }
++        }
++    } else {
++        const int nb = ne00 >> 5;
++        for (int ib = (int)tiisg; ib < nb; ib += 32) {
++            device const float * yb = y_vec + (ib << 5);
++            for (short row = 0; row < NR0; ++row) {
++                if (first_row + row >= ne01) {
++                    break;
++                }
++                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 5);
++                const float d = mlx_ue8m0_to_fp32(s_mat[(uint64_t)(first_row + row) * s_nb1 + (uint64_t)ib]);
++
++                float acc = 0.0f;
++                FOR_UNROLL (short j = 0; j < 32; j += 4) {
++                    acc += mlx_f8_e4m3_to_fp32(pk[j + 0]) * yb[j + 0]
++                         + mlx_f8_e4m3_to_fp32(pk[j + 1]) * yb[j + 1]
++                         + mlx_f8_e4m3_to_fp32(pk[j + 2]) * yb[j + 2]
++                         + mlx_f8_e4m3_to_fp32(pk[j + 3]) * yb[j + 3];
++                }
++                sumf[row] += d * acc;
++            }
++        }
++    }
++
++    for (short row = 0; row < NR0 && first_row + row < ne01; ++row) {
++        const float sum_all = simd_sum(sumf[row]);
++        if (tiisg == 0) {
++            dst_vec[first_row + row] = sum_all;
++        }
++    }
++}
++
++template<bool is_nvfp4>
++kernel void kernel_mul_mv_mlx(
++        constant ggml_metal_kargs_mul_mv_mlx & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * scales,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG = 2;
++    constexpr short NR0 = 4;
++
++    const int first_row = ((int)tgpig.x * NSG + (int)sgitg) * NR0;
++    const int r1 = (int)tgpig.y;
++    const int im = (int)tgpig.z;
++
++    const int i12 = im % args.ne12;
++    const int i13 = im / args.ne12;
++
++    const int i02 = i12 / args.r2;
++    const int i03 = i13 / args.r3;
++
++    device const uint8_t * w_mat = (device const uint8_t *)(src0 + (uint64_t)i02 * args.nb02 + (uint64_t)i03 * args.nb03);
++    device const uint8_t * s_mat = (device const uint8_t *)(scales + (uint64_t)i02 * args.s_nb2 + (uint64_t)i03 * args.s_nb3);
++    device const float   * y_vec = (device const float *)(src1 + (uint64_t)r1 * args.nb11 + (uint64_t)i12 * args.nb12 + (uint64_t)i13 * args.nb13);
++    device       float   * dst_vec = (device float *)dst + (uint64_t)im * (uint64_t)args.ne0 * (uint64_t)args.ne1 + (uint64_t)r1 * (uint64_t)args.ne0;
++
++    mlx_mul_mv_impl<is_nvfp4>(
++        args.ne00, args.ne01, args.nb01, args.s_nb1,
++        w_mat, s_mat, y_vec, dst_vec, first_row, tiisg);
++}
++
++typedef decltype(kernel_mul_mv_mlx<true>) kernel_mul_mv_mlx_t;
++template [[host_name("kernel_mul_mv_mlx_nvfp4_f32")]] kernel kernel_mul_mv_mlx_t kernel_mul_mv_mlx<true>;
++template [[host_name("kernel_mul_mv_mlx_mxfp8_f32")]] kernel kernel_mul_mv_mlx_t kernel_mul_mv_mlx<false>;
++
++template<bool is_nvfp4>
++kernel void kernel_mul_mv_id_mlx(
++        constant ggml_metal_kargs_mul_mv_id_mlx & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        device const char * scales,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG = 2;
++    constexpr short NR0 = 4;
++
++    const int first_row = ((int)tgpig.x * NSG + (int)sgitg) * NR0;
++    const int i0 = (int)tgpig.z % args.nei0;
++    const int i1 = (int)tgpig.z / args.nei0;
++
++    const int32_t expert = ((device const int32_t *)(src2 + (uint64_t)i1 * args.nbi1 + (uint64_t)i0 * args.nbi0))[0];
++
++    device float * dst_vec = (device float *)(dst + (uint64_t)i0 * args.nb1 + (uint64_t)i1 * args.nb2);
++
++    if (expert < 0) {
++        if (tiisg == 0) {
++            for (short row = 0; row < NR0 && first_row + row < args.ne01; ++row) {
++                dst_vec[first_row + row] = 0.0f;
++            }
++        }
++        return;
++    }
++
++    const int i11 = i0 % args.ne11;
++    const int i12 = i1;
++
++    device const uint8_t * w_mat = (device const uint8_t *)(src0 + (uint64_t)expert * args.nb02);
++    device const uint8_t * s_mat = (device const uint8_t *)(scales + (uint64_t)expert * args.s_nb2);
++    device const float   * y_vec = (device const float *)(src1 + (uint64_t)i11 * args.nb11 + (uint64_t)i12 * args.nb12);
++
++    mlx_mul_mv_impl<is_nvfp4>(
++        args.ne00, args.ne01, args.nb01, args.s_nb1,
++        w_mat, s_mat, y_vec, dst_vec, first_row, tiisg);
++}
++
++typedef decltype(kernel_mul_mv_id_mlx<true>) kernel_mul_mv_id_mlx_t;
++template [[host_name("kernel_mul_mv_id_mlx_nvfp4_f32")]] kernel kernel_mul_mv_id_mlx_t kernel_mul_mv_id_mlx<true>;
++template [[host_name("kernel_mul_mv_id_mlx_mxfp8_f32")]] kernel kernel_mul_mv_id_mlx_t kernel_mul_mv_id_mlx<false>;
++
++// ============================================================================
++// Tiled Matrix-Matrix Multiplication (MUL_MM & MUL_MM_ID)
++// 128 threads = 4 simdgroups, 64x32 output tile, NK = 32, float accumulators.
++// Total shared memory = 12288 bytes (8192 for sa + 4096 for sb).
++// ============================================================================
++
++template<bool is_nvfp4>
++static inline void mlx_load_sa_tile(
++        int32_t ne00,
++        uint64_t nb01,
++        uint64_t s_nb1,
++        device const uint8_t * w_mat,
++        device const uint8_t * s_mat,
++        int loop_k,
++        int r0,
++        short lr0,
++        ushort tiitg,
++        threadgroup float * sa) {
++    // 128 threads cover 64 rows x 2 16-elem K-halves = 128 16-element tiles cleanly
++    const short sx_half = (short)(tiitg & 1);   // 0 (cols 0..15) or 1 (cols 16..31)
++    const short row_loc = (short)(tiitg >> 1);  // 0 .. 63 (clamped to lr0 in memory)
++    const int k_base = loop_k + (int)sx_half * 16;
++
++    float vals[16];
++    if (k_base < ne00) {
++        const uint64_t row_w_off = (uint64_t)(r0 + lr0) * nb01;
++        const uint64_t row_s_off = (uint64_t)(r0 + lr0) * s_nb1;
++        if (is_nvfp4) {
++            const int blk = k_base >> 4;
++            device const uint8_t * pk = w_mat + row_w_off + (uint64_t)(blk << 3);
++            const float d = ue4m3_to_fp32(s_mat[row_s_off + (uint64_t)blk]);
++            for (short i = 0; i < 8; ++i) {
++                const uint8_t p = pk[i];
++                vals[2 * i + 0] = kvalues_mlx_e2m1[p & 0x0Fu] * d;
++                vals[2 * i + 1] = kvalues_mlx_e2m1[p >> 4]    * d;
++            }
++        } else {
++            const int blk = k_base >> 5;
++            device const uint8_t * pk = w_mat + row_w_off + (uint64_t)k_base;
++            const float d = mlx_ue8m0_to_fp32(s_mat[row_s_off + (uint64_t)blk]);
++            for (short i = 0; i < 16; ++i) {
++                vals[i] = mlx_f8_e4m3_to_fp32(pk[i]) * d;
++            }
++        }
++    } else {
++        for (short i = 0; i < 16; ++i) {
++            vals[i] = 0.0f;
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const short sy = row_loc >> 3;
++    const short lx = row_loc & 7;
++    for (short i = 0; i < 16; ++i) {
++        const short sx = (sx_half << 1) + (i >> 3); // 0..3 (ik)
++        const short ly = i & 7;
++        const short ib = (sx << 3) + sy;
++        sa[64 * ib + 8 * ly + lx] = vals[i];
++    }
++}
++
++static inline void mlx_load_sb_tile(
++        int32_t ne00,
++        device const float * y_row,
++        int loop_k,
++        short iy,
++        short lr1,
++        ushort tiitg,
++        threadgroup float * sb) {
++    const short sx = (short)(tiitg & 3);       // 0..3 (ik)
++    const short sy = (short)((tiitg >> 2) >> 3); // 0..3 (row_in_32 / 8)
++    const short ly = (short)((tiitg >> 2) & 7);  // row_in_8
++    const short ib = (sx << 2) + sy;
++    threadgroup float * dst_blk = sb + 64 * ib + 8 * ly;
++
++    const int k0 = loop_k + (int)iy;
++    if (k0 + 8 <= ne00) {
++        for (short i = 0; i < 8; ++i) {
++            dst_blk[i] = y_row[i];
++        }
++    } else {
++        for (short i = 0; i < 8; ++i) {
++            dst_blk[i] = (k0 + i < ne00) ? y_row[i] : 0.0f;
++        }
++    }
++    (void)lr1;
++}
++
++template<bool is_nvfp4>
++kernel void kernel_mul_mm_mlx(
++        constant ggml_metal_kargs_mul_mm_mlx & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr int NR0 = 64;
++    constexpr int NR1 = 32;
++    constexpr int NK  = 32;
++
++    threadgroup float * sa = (threadgroup float *)(shmem);
++    threadgroup float * sb = (threadgroup float *)(shmem + NR0 * NK * sizeof(float));
++
++    const int im = (int)tgpig.z;
++    const int r0 = (int)tgpig.y * NR0;
++    const int r1 = (int)tgpig.x * NR1;
++
++    const short nr0 = (short)((args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0);
++    const short nr1 = (short)((args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1);
++    if (nr0 <= 0 || nr1 <= 0) {
++        return;
++    }
++
++    const short raw_lr0 = (short)(tiitg >> 1);
++    const short lr0 = (raw_lr0 < nr0) ? raw_lr0 : (nr0 - 1);
++
++    const short raw_lr1 = (short)(tiitg >> 2);
++    const short lr1 = (raw_lr1 < nr1) ? raw_lr1 : (nr1 - 1);
++    const short iy  = (short)(8 * (tiitg & 3));
++
++    const int i12 = im % args.ne12;
++    const int i13 = im / args.ne12;
++    const int i02 = i12 / args.r2;
++    const int i03 = i13 / args.r3;
++
++    device const uint8_t * w_mat = (device const uint8_t *)(src0 + (uint64_t)i02 * args.nb02 + (uint64_t)i03 * args.nb03);
++    device const uint8_t * s_mat = (device const uint8_t *)(scales + (uint64_t)i02 * args.s_nb2 + (uint64_t)i03 * args.s_nb3);
++    device const float   * y_base = (device const float *)(src1 + (uint64_t)i13 * args.nb13 + (uint64_t)i12 * args.nb12 + (uint64_t)(r1 + lr1) * args.nb11 + (uint64_t)iy * sizeof(float));
++
++    simdgroup_float8x8 ma[4];
++    simdgroup_float8x8 mb[2];
++    simdgroup_float8x8 mc[8];
++    for (short i = 0; i < 8; ++i) {
++        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    }
++
++    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
++        mlx_load_sa_tile<is_nvfp4>(args.ne00, args.nb01, args.s_nb1, w_mat, s_mat, loop_k, r0, lr0, tiitg, sa);
++        mlx_load_sb_tile(args.ne00, y_base + loop_k, loop_k, iy, lr1, tiitg, sb);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        threadgroup const float * lsma = sa + 4 * 64 * (sgitg & 1);
++        threadgroup const float * lsmb = sb + 2 * 64 * (sgitg >> 1);
++
++        FOR_UNROLL (short ik = 0; ik < NK / 8; ++ik) {
++            simdgroup_barrier(mem_flags::mem_none);
++            FOR_UNROLL (short i = 0; i < 4; ++i) {
++                simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
++            }
++            simdgroup_barrier(mem_flags::mem_none);
++            FOR_UNROLL (short i = 0; i < 2; ++i) {
++                simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
++            }
++            simdgroup_barrier(mem_flags::mem_none);
++            FOR_UNROLL (short i = 0; i < 8; ++i) {
++                simdgroup_multiply_accumulate(mc[i], mb[i >> 2], ma[i & 3], mc[i]);
++            }
++            lsma += 8 * 64;
++            lsmb += 4 * 64;
++        }
++    }
++
++    if (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1) {
++        device float * C = (device float *)dst
++            + (r0 + 32 * (sgitg & 1))
++            + (uint64_t)(r1 + 16 * (sgitg >> 1)) * (uint64_t)args.ne0
++            + (uint64_t)im * (uint64_t)args.ne1 * (uint64_t)args.ne0;
++        for (short i = 0; i < 8; ++i) {
++            simdgroup_store(mc[i], C + 8 * (i & 3) + (uint64_t)8 * (uint64_t)args.ne0 * (i >> 2), args.ne0, 0, false);
++        }
++    } else {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        threadgroup float * temp_str = ((threadgroup float *)shmem) + 32 * (sgitg & 1) + (16 * (sgitg >> 1)) * NR0;
++        for (short i = 0; i < 8; ++i) {
++            simdgroup_store(mc[i], temp_str + 8 * (i & 3) + 8 * NR0 * (i >> 2), NR0, 0, false);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (sgitg == 0) {
++            for (int j = tiitg; j < nr1; j += NR1) {
++                device float * D = (device float *)dst + r0 + (uint64_t)(r1 + j) * (uint64_t)args.ne0 + (uint64_t)im * (uint64_t)args.ne1 * (uint64_t)args.ne0;
++                threadgroup const float * C = ((threadgroup const float *)shmem) + j * NR0;
++                for (int i = 0; i < nr0; ++i) {
++                    D[i] = C[i];
++                }
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_mul_mm_mlx<true>) kernel_mul_mm_mlx_t;
++template [[host_name("kernel_mul_mm_mlx_nvfp4_f32")]] kernel kernel_mul_mm_mlx_t kernel_mul_mm_mlx<true>;
++template [[host_name("kernel_mul_mm_mlx_mxfp8_f32")]] kernel kernel_mul_mm_mlx_t kernel_mul_mm_mlx<false>;
++
++template<bool is_nvfp4>
++kernel void kernel_mul_mm_id_mlx(
++        constant ggml_metal_kargs_mul_mm_id_mlx & args,
++        device const char * src0,
++        device const char * src1,
++        device const char * htpe,
++        device const char * hids,
++        device       char * dst,
++        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr int NR0  = 64;
++    constexpr int NR1  = 32;
++    constexpr int NR1H = NR1 / 2;
++    constexpr int NK   = 32;
++
++    threadgroup float * sa = (threadgroup float *)(shmem);
++    threadgroup float * sb = (threadgroup float *)(shmem + NR0 * NK * sizeof(float));
++
++    const int tile = (int)tgpig.x;
++    const int r0   = (int)tgpig.y * NR0;
++
++    device const uint32_t * tpe_u32 = (device const uint32_t *)(htpe);
++    device const int32_t  * ids_i32 = (device const int32_t *)(hids);
++
++    if (tile >= (int)tpe_u32[0]) {
++        return;
++    }
++
++    const int im  = (int)tpe_u32[1 + 3 * tile];
++    const int idb = (int)tpe_u32[1 + 3 * tile + 1];
++    const short nr1 = (short)((tpe_u32[1 + 3 * tile + 2] < NR1) ? tpe_u32[1 + 3 * tile + 2] : NR1);
++    const short nr0 = (short)((args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0);
++    if (nr0 <= 0 || nr1 <= 0) {
++        return;
++    }
++
++    const short raw_lr0 = (short)(tiitg >> 1);
++    const short lr0 = (raw_lr0 < nr0) ? raw_lr0 : (nr0 - 1);
++
++    const short raw_lr1 = (short)(tiitg >> 2);
++    const short lr1 = (raw_lr1 < nr1) ? raw_lr1 : (nr1 - 1);
++    const short iy  = (short)(8 * (tiitg & 3));
++
++    const int id  = ids_i32[idb + lr1];
++    const int i11 = (id % args.ne20) % args.ne11;
++    const int i12 = (id / args.ne20);
++
++    device const uint8_t * w_mat = (device const uint8_t *)(src0 + (uint64_t)im * args.nb02);
++    device const uint8_t * s_mat = (device const uint8_t *)(scales + (uint64_t)im * args.s_nb2);
++    device const float   * y_base = (device const float *)(src1 + (uint64_t)i12 * args.nb12 + (uint64_t)i11 * args.nb11 + (uint64_t)iy * sizeof(float));
++
++    const bool has_hi    = nr1 > NR1H;
++    const bool sg_active = has_hi || sgitg < 2;
++
++    simdgroup_float8x8 ma[4];
++    simdgroup_float8x8 mb[2];
++    simdgroup_float8x8 mc[8];
++    for (short i = 0; i < 8; ++i) {
++        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    }
++
++    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
++        mlx_load_sa_tile<is_nvfp4>(args.ne00, args.nb01, args.s_nb1, w_mat, s_mat, loop_k, r0, lr0, tiitg, sa);
++        mlx_load_sb_tile(args.ne00, y_base + loop_k, loop_k, iy, lr1, tiitg, sb);
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        if (sg_active) {
++            threadgroup const float * lsma = sa + 4 * 64 * (sgitg & 1);
++            threadgroup const float * lsmb = sb + 2 * 64 * (sgitg >> 1);
++
++            FOR_UNROLL (short ik = 0; ik < NK / 8; ++ik) {
++                simdgroup_barrier(mem_flags::mem_none);
++                FOR_UNROLL (short i = 0; i < 4; ++i) {
++                    simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
++                }
++                simdgroup_barrier(mem_flags::mem_none);
++                FOR_UNROLL (short i = 0; i < 2; ++i) {
++                    simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
++                }
++                simdgroup_barrier(mem_flags::mem_none);
++                FOR_UNROLL (short i = 0; i < 8; ++i) {
++                    simdgroup_multiply_accumulate(mc[i], mb[i >> 2], ma[i & 3], mc[i]);
++                }
++                lsma += 8 * 64;
++                lsmb += 4 * 64;
++            }
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (sg_active) {
++        threadgroup float * temp_str = ((threadgroup float *)shmem) + 32 * (sgitg & 1) + (16 * (sgitg >> 1)) * NR0;
++        for (short i = 0; i < 8; ++i) {
++            simdgroup_store(mc[i], temp_str + 8 * (i & 3) + 8 * NR0 * (i >> 2), NR0, 0, false);
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (short j = (short)sgitg; j < nr1; j += 4) {
++        const int out_id = ids_i32[idb + j];
++        const short ide  = (short)(out_id % args.ne20);
++        const int   idt  = out_id / args.ne20;
++
++        device float * D = (device float *)dst + r0 + (uint64_t)ide * (uint64_t)args.ne0 + (uint64_t)idt * (uint64_t)args.ne1 * (uint64_t)args.ne0;
++        threadgroup const float * C = ((threadgroup const float *)shmem) + j * NR0;
++
++        for (int i = tiisg; i < nr0; i += 32) {
++            D[i] = C[i];
++        }
++    }
++}
++
++typedef decltype(kernel_mul_mm_id_mlx<true>) kernel_mul_mm_id_mlx_t;
++template [[host_name("kernel_mul_mm_id_mlx_nvfp4_f32")]] kernel kernel_mul_mm_id_mlx_t kernel_mul_mm_id_mlx<true>;
++template [[host_name("kernel_mul_mm_id_mlx_mxfp8_f32")]] kernel kernel_mul_mm_id_mlx_t kernel_mul_mm_id_mlx<false>;
++
++// ============================================================================
++// GET_ROWS (Direct GPU Lookup)
++// ============================================================================
++
++template<bool is_nvfp4>
++kernel void kernel_get_rows_mlx(
++        constant ggml_metal_kargs_get_rows_mlx & args,
++        device const void * src0,
++        device const void * src1,
++        device       void * dst,
++        device const void * scales,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort3 ntg[[threads_per_threadgroup]]) {
++    const int32_t iw0 = (int32_t)tgpig.x / args.ne10;
++    const int32_t i10 = (int32_t)tgpig.x % args.ne10;
++    const int32_t i11 = (int32_t)tgpig.y;
++    const int32_t i12 = (int32_t)tgpig.z;
++
++    const int32_t r = ((device const int32_t *)((device const char *)src1 + (uint64_t)i12 * args.nb12 + (uint64_t)i11 * args.nb11 + (uint64_t)i10 * args.nb10))[0];
++
++    const int ind = iw0 * (int)ntg.x + (int)tiitg;
++    if (ind >= args.ne00) {
++        return;
++    }
++
++    device const uint8_t * pw = (device const uint8_t *)((device const char *)src0   + (uint64_t)i12 * args.nb03 + (uint64_t)i11 * args.nb02 + (uint64_t)r * args.nb01);
++    device const uint8_t * ps = (device const uint8_t *)((device const char *)scales + (uint64_t)i12 * args.s_nb3 + (uint64_t)i11 * args.s_nb2 + (uint64_t)r * args.s_nb1);
++    device       float   * pdst = (device float *)((device char *)dst + (uint64_t)i12 * args.nb3 + (uint64_t)i11 * args.nb2 + (uint64_t)i10 * args.nb1);
++
++    if (is_nvfp4) {
++        const uint8_t d_byte = ps[ind >> 4];
++        const uint8_t w_byte = pw[ind >> 1];
++        const uint8_t nib = (ind & 1) ? (w_byte >> 4) : (w_byte & 0x0Fu);
++        pdst[ind] = ue4m3_to_fp32(d_byte) * kvalues_mlx_e2m1[nib] * args.global_scale;
++    } else {
++        const uint8_t d_byte = ps[ind >> 5];
++        pdst[ind] = mlx_ue8m0_to_fp32(d_byte) * mlx_f8_e4m3_to_fp32(pw[ind]);
++    }
++}
++
++typedef decltype(kernel_get_rows_mlx<true>) kernel_get_rows_mlx_t;
++template [[host_name("kernel_get_rows_mlx_nvfp4")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<true>;
++template [[host_name("kernel_get_rows_mlx_mxfp8")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<false>;
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 40ffe1e..58bf923 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -5759,6 +5759,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+         case GGML_TYPE_I16:
+         case GGML_TYPE_I32:
+         case GGML_TYPE_I64:
++        case GGML_TYPE_MLX_NVFP4:
++        case GGML_TYPE_MLX_MXFP8:
+             // nothing to validate
+             break;
+         default:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index dff1f31..37f60db 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -782,6 +782,18 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
+         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
+     },
++    [GGML_TYPE_MLX_NVFP4] = {
++        .type_name                = "mlx_nvfp4",
++        .blck_size                = 16,
++        .type_size                = 8,
++        .is_quantized             = true,
++    },
++    [GGML_TYPE_MLX_MXFP8] = {
++        .type_name                = "mlx_mxfp8",
++        .blck_size                = 32,
++        .type_size                = 32,
++        .is_quantized             = true,
++    },
+     [GGML_TYPE_Q2_K] = {
+         .type_name                = "q2_K",
+         .blck_size                = QK_K,
+@@ -1382,6 +1394,7 @@ bool ggml_needs_scale(enum ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_NVFP4:
+         case GGML_TYPE_F8_E4M3:
++        case GGML_TYPE_MLX_NVFP4:
+             return true;
+         default:
+             return false;
+@@ -1860,7 +1873,10 @@ static struct ggml_tensor * ggml_new_tensor_impl(
+         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
+         /*.name         =*/ { 0 },
+         /*.extra        =*/ NULL,
+-        /*.padding      =*/ { 0 },
++        /*.mlx_scales      =*/ view_src ? view_src->mlx_scales : NULL,
++        /*.mlx_shards      =*/ view_src ? view_src->mlx_shards : NULL,
++        /*.mlx_global_scale=*/ view_src ? view_src->mlx_global_scale : 0.0f,
++        /*.padding         =*/ { 0 },
+     };
+ 
+     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
+@@ -8277,6 +8293,70 @@ void ggml_set_loss(struct ggml_tensor * tensor) {
+     tensor->flags |= GGML_TENSOR_FLAG_LOSS;
+ }
+ 
++void ggml_dequantize_row_mlx_nvfp4(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k) {
++    static const float kvalues_e2m1[16] = {
++         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
++        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
++    };
++    const int64_t nb = k / 16;
++    for (int64_t b = 0; b < nb; ++b) {
++        const uint8_t su = scales[b];
++        float d = 0.0f;
++        if (su != 0 && su != 0x7F) {
++            const int e = (su >> 3) & 0xF;
++            const int m = su & 0x7;
++            if (e == 0) {
++                d = (float) m * (1.0f / 512.0f);
++            } else {
++                const uint32_t bits = (uint32_t) (((e + 120) << 23) | (m << 20));
++                memcpy(&d, &bits, sizeof(d));
++            }
++        }
++        const uint8_t * pk = weights + b * 8;
++        float * out = dst + b * 16;
++        for (int i = 0; i < 8; ++i) {
++            const uint8_t byte = pk[i];
++            out[2 * i + 0] = kvalues_e2m1[byte & 0x0F] * d;
++            out[2 * i + 1] = kvalues_e2m1[byte >> 4]   * d;
++        }
++    }
++}
++
++void ggml_dequantize_row_mlx_mxfp8(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k) {
++    const int64_t nb = k / 32;
++    for (int64_t b = 0; b < nb; ++b) {
++        const uint8_t su = scales[b];
++        float d = 0.0f;
++        if (su != 255) {
++            const uint32_t bits = su == 0 ? 0x00400000u : ((uint32_t) su << 23);
++            memcpy(&d, &bits, sizeof(d));
++        }
++        const uint8_t * pk = weights + b * 32;
++        float * out = dst + b * 32;
++        for (int i = 0; i < 32; ++i) {
++            const uint8_t x = pk[i];
++            const uint8_t ax = x & 0x7Fu;
++            float v = 0.0f;
++            if (ax != 0 && ax != 0x7Fu) {
++                const uint32_t exp = (ax >> 3) & 0xFu;
++                const uint32_t man = ax & 0x7u;
++                const uint32_t bits = exp == 0
++                    ? 0u
++                    : (((exp + 120u) << 23) | (man << 20));
++                if (exp == 0) {
++                    v = (float) man * (1.0f / 512.0f);
++                } else {
++                    memcpy(&v, &bits, sizeof(v));
++                }
++                if (x & 0x80u) {
++                    v = -v;
++                }
++            }
++            out[i] = v * d;
++        }
++    }
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ void ggml_quantize_init(enum ggml_type type) {
+diff --git a/include/llama.h b/include/llama.h
+index 893602b..dc34aa7 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -534,6 +534,41 @@ extern "C" {
+                                    void * set_tensor_data_ud, // userdata for function
+               struct llama_model_params   params);
+ 
++    struct llama_external_shard_source {
++        int64_t        row_start;
++        int64_t        row_count;
++        enum ggml_type type;
++        const char *   weight_file;
++        uint64_t       weight_offset;
++        const char *   scale_file;   // NULL if unquantized
++        uint64_t       scale_offset;
++        float          global_scale;
++    };
++
++    struct llama_external_tensor_source {
++        const char *                               name;
++        enum ggml_type                             type;
++        int32_t                                    n_dims;
++        int64_t                                    ne[4];
++        const char *                               weight_file;   // NULL if materialized by set_tensor_data or sharded
++        uint64_t                                   weight_offset;
++        uint64_t                                   weight_nbytes;
++        const char *                               scale_file;    // NULL if none or materialized by set_tensor_data
++        uint64_t                                   scale_offset;
++        uint64_t                                   scale_nbytes;
++        size_t                                     n_shards;
++        const struct llama_external_shard_source * shards;
++        float                                      global_scale;
++    };
++
++    LLAMA_API struct llama_model * llama_model_load_from_external(
++                    struct gguf_context               * metadata,
++              const struct llama_external_tensor_source * tensors,
++                                                 size_t   n_tensors,
++                          llama_model_set_tensor_data_t   set_tensor_data,
++                                                 void *   set_tensor_data_ud,
++                              struct llama_model_params   params);
++
+     // Load a model from a file
+     // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
+     // If the split file name does not follow this pattern, use llama_model_load_from_splits
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e44..a0559e4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3261,6 +3261,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+             if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+             }
++            if (next < e && src->mlx_scales != nullptr && dst->mlx_scales != nullptr) {
++                const size_t s_exp = src->mlx_scales->nb[2];
++                ggml_backend_tensor_set_async(backend, dst->mlx_scales, (const uint8_t *) src->mlx_scales->data + next*s_exp, next*s_exp, (e - next)*s_exp);
++            }
+             e   += n;
+             next = e;
+         }
+@@ -3272,6 +3276,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+         }
++        if (last + 1 > next && src->mlx_scales != nullptr && dst->mlx_scales != nullptr) {
++            const size_t s_exp = src->mlx_scales->nb[2];
++            ggml_backend_tensor_set_async(backend, dst->mlx_scales, (const uint8_t *) src->mlx_scales->data + next*s_exp, next*s_exp, (last + 1 - next)*s_exp);
++        }
+ 
+         first = last + 1;
+     }
+diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
+index 9c39c92..7de4bef 100644
+--- a/src/llama-impl.cpp
++++ b/src/llama-impl.cpp
+@@ -26,15 +26,61 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
+ 
+     GGML_ASSERT(ggml_is_matrix(tensor));
+ 
++    if (tensor->mlx_shards != nullptr) {
++        const auto * tbl = tensor->mlx_shards;
++        if (!tbl->shards || tbl->n_shards <= 0) {
++            return;
++        }
++        std::vector<llama_memory_range> mr;
++        mr.reserve(n_rows * 2);
++        for (size_t i = 0; i < n_rows; ++i) {
++            const int64_t r = rows[i];
++            GGML_ASSERT(r >= 0 && r < tensor->ne[1]);
++            int32_t lo = 0;
++            int32_t hi = tbl->n_shards;
++            while (lo < hi) {
++                const int32_t mid = lo + (hi - lo) / 2;
++                const auto & e = tbl->shards[mid];
++                if (r < e.row_start) {
++                    hi = mid;
++                } else if (r >= e.row_start + e.row_count) {
++                    lo = mid + 1;
++                } else {
++                    const size_t lr = (size_t) (r - e.row_start);
++                    const size_t w_row = ggml_row_size(e.type, tensor->ne[0]);
++                    mr.push_back({ (const char *) e.weight_data + lr * w_row, w_row });
++                    if (e.scale_data != nullptr && (e.type == GGML_TYPE_MLX_NVFP4 || e.type == GGML_TYPE_MLX_MXFP8)) {
++                        const size_t s_row = (e.type == GGML_TYPE_MLX_NVFP4)
++                            ? ((size_t) tensor->ne[0] >> 4)
++                            : ((size_t) tensor->ne[0] >> 5);
++                        mr.push_back({ (const char *) e.scale_data + lr * s_row, s_row });
++                    }
++                    break;
++                }
++            }
++        }
++        if (!mr.empty()) {
++            llama_prefetch(std::move(mr));
++        }
++        return;
++    }
++
+     const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+     const auto * base = (const char *) tensor->data;
+ 
+     std::vector<llama_memory_range> mr;
+-    mr.reserve(n_rows);
++    mr.reserve(tensor->mlx_scales ? n_rows * 2 : n_rows);
+     for (size_t i = 0; i < n_rows; ++i) {
+         GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
+         mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
+     }
++    if (tensor->mlx_scales && tensor->mlx_scales->data) {
++        const size_t s_row = ggml_row_size(tensor->mlx_scales->type, tensor->mlx_scales->ne[0]);
++        const auto * sbase = (const char *) tensor->mlx_scales->data;
++        for (size_t i = 0; i < n_rows; ++i) {
++            mr.push_back({ sbase + (size_t) rows[i] * tensor->mlx_scales->nb[1], s_row });
++        }
++    }
+ 
+     llama_prefetch(std::move(mr));
+ }
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 5f158b6..2ec861e 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -707,9 +707,12 @@ struct llama_mmap::impl {
+ #ifdef _POSIX_MAPPED_FILES
+     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+ 
+-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+-        size = file->size();
+-        int fd = file->file_id();
++    void init_from_fd(int fd, size_t file_size, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++        size = file_size;
++        if (size == 0) {
++            addr = nullptr;
++            return;
++        }
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
+ #ifdef __linux__
+@@ -720,7 +723,7 @@ struct llama_mmap::impl {
+         // MAP_POPULATE would fault in the lazy ranges too
+         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
+ #endif
+-        addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
++        addr = mmap(NULL, size, PROT_READ, flags, fd, 0);
+         if (addr == MAP_FAILED) {
+             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
+         }
+@@ -729,7 +732,7 @@ struct llama_mmap::impl {
+         auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
+             const size_t page_size = sysconf(_SC_PAGESIZE);
+             beg = beg & ~(page_size - 1);
+-            end = std::min((end + page_size - 1) & ~(page_size - 1), file->size());
++            end = std::min((end + page_size - 1) & ~(page_size - 1), size);
+             if (beg >= end) {
+                 return;
+             }
+@@ -739,7 +742,7 @@ struct llama_mmap::impl {
+         };
+ 
+         if (prefetch > 0) {
+-            for (const auto & range : ranges_complement(lazy_ranges, std::min(file->size(), prefetch))) {
++            for (const auto & range : ranges_complement(lazy_ranges, std::min(size, prefetch))) {
+                 advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+             }
+         }
+@@ -747,13 +750,37 @@ struct llama_mmap::impl {
+             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
+         }
+         if (numa) {
+-            if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
++            if (posix_madvise(addr, size, POSIX_MADV_RANDOM)) {
+                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
+                         strerror(errno));
+             }
+         }
+ 
+-        mapped_fragments.emplace_back(0, file->size());
++        mapped_fragments.emplace_back(0, size);
++    }
++
++    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++        init_from_fd(file->file_id(), file->size(), prefetch, numa, lazy_ranges);
++    }
++
++    impl(const char * path, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++        int fd = open(path, O_RDONLY);
++        if (fd < 0) {
++            throw std::runtime_error(format("failed to open '%s' for mmap: %s", path, strerror(errno)));
++        }
++        struct stat st;
++        if (fstat(fd, &st) != 0) {
++            int err = errno;
++            close(fd);
++            throw std::runtime_error(format("fstat failed for '%s': %s", path, strerror(err)));
++        }
++        try {
++            init_from_fd(fd, (size_t) st.st_size, prefetch, numa, lazy_ranges);
++        } catch (...) {
++            close(fd);
++            throw;
++        }
++        close(fd);
+     }
+ 
+     static void align_range(size_t * first, size_t * last, size_t page_size) {
+@@ -892,6 +919,15 @@ struct llama_mmap::impl {
+         throw std::runtime_error("mmap not supported");
+     }
+ 
++    impl(const char * path, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
++        GGML_UNUSED(path);
++        GGML_UNUSED(prefetch);
++        GGML_UNUSED(numa);
++        GGML_UNUSED(lazy_ranges);
++
++        throw std::runtime_error("mmap not supported");
++    }
++
+     void unmap_fragment(size_t first, size_t last) {
+         GGML_UNUSED(first);
+         GGML_UNUSED(last);
+@@ -906,6 +942,8 @@ struct llama_mmap::impl {
+ 
+ llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
+         const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
++llama_mmap::llama_mmap(const char * path, size_t prefetch, bool numa,
++        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(path, prefetch, numa, lazy_ranges)) {}
+ llama_mmap::~llama_mmap() = default;
+ 
+ size_t llama_mmap::size() const { return pimpl->size; }
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 6f2645e..eaa8f20 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -52,6 +52,8 @@ struct llama_mmap {
+     llama_mmap(const llama_mmap &) = delete;
+     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
+                const ranges & lazy_ranges = {});
++    llama_mmap(const char * path, size_t prefetch = (size_t) -1, bool numa = false,
++               const ranges & lazy_ranges = {});
+     ~llama_mmap();
+ 
+     size_t size() const;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..58f217f 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -546,7 +546,9 @@ llama_model_loader::llama_model_loader(
+         bool no_alloc,
+         bool load_mtp,
+         const llama_model_kv_override * param_overrides_p,
+-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
++        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
++        const struct llama_external_tensor_source * ext_tensors_p,
++        size_t n_ext_tensors_p)
+         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+     int trace = 0;
+     if (getenv("LLAMA_TRACE")) {
+@@ -799,6 +801,86 @@ llama_model_loader::llama_model_loader(
+     } else {
+         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
+         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
++
++        if (ext_tensors_p != nullptr && n_ext_tensors_p > 0) {
++            use_external = true;
++            const size_t ctx_size = ggml_tensor_overhead() * (n_ext_tensors_p + 1);
++            ggml_init_params init_params = {
++                /*.mem_size   =*/ ctx_size,
++                /*.mem_buffer =*/ NULL,
++                /*.no_alloc   =*/ true,
++            };
++            ext_meta_ctx.reset(ggml_init(init_params));
++            if (!ext_meta_ctx) {
++                throw std::runtime_error(format("%s: failed to create external metadata ggml context", __func__));
++            }
++
++            for (size_t i = 0; i < n_ext_tensors_p; ++i) {
++                const auto & s = ext_tensors_p[i];
++                if (!s.name) {
++                    throw std::runtime_error(format("%s: external tensor at index %zu has null name", __func__, i));
++                }
++                std::string tensor_name(s.name);
++                if (weights_map.find(tensor_name) != weights_map.end()) {
++                    throw std::runtime_error(format("invalid external model: tensor '%s' is duplicated", s.name));
++                }
++
++                ggml_tensor * meta_t = ggml_new_tensor(ext_meta_ctx.get(), s.type, s.n_dims, s.ne);
++                ggml_set_name(meta_t, s.name);
++
++                external_tensor_info ei;
++                ei.name          = tensor_name;
++                ei.type          = s.type;
++                ei.n_dims        = s.n_dims;
++                for (int d = 0; d < 4; ++d) {
++                    ei.ne[d] = d < s.n_dims ? s.ne[d] : 1;
++                }
++                if (s.weight_file) {
++                    ei.weight_file   = s.weight_file;
++                    ei.weight_offset = s.weight_offset;
++                    ei.weight_nbytes = s.weight_nbytes;
++                }
++                if (s.scale_file) {
++                    ei.scale_file   = s.scale_file;
++                    ei.scale_offset = s.scale_offset;
++                    ei.scale_nbytes = s.scale_nbytes;
++                }
++                if (s.n_shards > 0 && s.shards != nullptr) {
++                    ei.shards.reserve(s.n_shards);
++                    for (size_t j = 0; j < s.n_shards; ++j) {
++                        const auto & src_sh = s.shards[j];
++                        external_shard_info sh;
++                        sh.row_start     = src_sh.row_start;
++                        sh.row_count     = src_sh.row_count;
++                        sh.type          = src_sh.type;
++                        sh.weight_file   = src_sh.weight_file ? src_sh.weight_file : "";
++                        sh.weight_offset = src_sh.weight_offset;
++                        sh.scale_file    = src_sh.scale_file ? src_sh.scale_file : "";
++                        sh.scale_offset  = src_sh.scale_offset;
++                        sh.global_scale  = src_sh.global_scale;
++                        ei.shards.push_back(std::move(sh));
++                    }
++                }
++                ei.global_scale = s.global_scale;
++                ei.meta = meta_t;
++
++                n_elements += ggml_nelements(meta_t);
++                if (!ei.shards.empty()) {
++                    for (const auto & sh : ei.shards) {
++                        size_t sh_w_row = ggml_row_size(sh.type, meta_t->ne[0]);
++                        size_t sh_s_row = (!sh.scale_file.empty() && ggml_type_is_mlx(sh.type))
++                            ? ((size_t) meta_t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type))
++                            : 0;
++                        n_bytes += (size_t) sh.row_count * (sh_w_row + sh_s_row);
++                    }
++                } else {
++                    n_bytes += ggml_nbytes(meta_t) + ei.scale_nbytes;
++                }
++
++                ext_tensors.emplace(tensor_name, std::move(ei));
++                weights_map.emplace(std::move(tensor_name), llama_tensor_weight(meta_t));
++            }
++        }
+     }
+ 
+     n_kv      = gguf_get_n_kv(metadata);
+@@ -807,7 +889,9 @@ llama_model_loader::llama_model_loader(
+     fver = (enum llama_fver) gguf_get_version(metadata);
+ 
+     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
+-            __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), llama_file_version_name(fver));
++            __func__, n_kv, n_tensors,
++            fname.empty() ? (use_external ? "(external)" : "(file*)") : fname.c_str(),
++            llama_file_version_name(fver));
+ 
+     // determine file type based on the number of tensors for each quantization and print meta data
+     // TODO: make optional
+@@ -866,7 +950,9 @@ llama_model_loader::llama_model_loader(
+             case GGML_TYPE_NVFP4:   ftype = LLAMA_FTYPE_MOSTLY_NVFP4;   break;
+             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
+             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
+-            case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
++            case GGML_TYPE_F8_E4M3:   ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
++            case GGML_TYPE_MLX_NVFP4: ftype = LLAMA_FTYPE_MOSTLY_NVFP4;   break;
++            case GGML_TYPE_MLX_MXFP8: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+             default:
+                 {
+                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+@@ -1210,6 +1296,30 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+     return true;
+ }
+ 
++bool llama_model_loader::lazy_read::add_external(const std::string & name, const ggml_tensor * t) {
++    if (mode == LLAMA_LAZY_MODE_OFF) {
++        return false;
++    }
++
++    constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
++    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
++        return false;
++    }
++
++    if (!llama_mmap::SUPPORTED) {
++        LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
++                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
++        return false;
++    }
++
++    tensors.insert(name);
++
++    LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
++            __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
++
++    return true;
++}
++
+ struct ggml_tensor * llama_model_loader::create_tensor(
+         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
+         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+@@ -1225,7 +1335,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+             int max_n_tensors = n_tensors;
+             max_n_tensors += 1;                   // duplicated output tensor
+             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
+-            if (files.empty()) {
++            if (files.empty() && !use_external) {
+                 max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
+             }
+             const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
+@@ -1344,7 +1454,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                     scale_meta = &user_scale_meta;
+                 }
+             }
+-            if (!scale_meta && ggml_needs_scale(t_meta->type)) {
++            if (!scale_meta && ggml_needs_scale(t_meta->type) && t_meta->mlx_shards == nullptr) {
+                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
+                     tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
+             }
+@@ -1447,7 +1557,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         return buft;
+     };
+ 
+-    if (files.empty()) {
++    if (files.empty() && !use_external) {
+         if (flags & TENSOR_SKIP_IF_VIRTUAL) {
+             return nullptr;
+         }
+@@ -1498,11 +1608,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+     }
+ 
+     if (flags & TENSOR_READ_LAZY) {
+-        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
++        if (use_external) {
++            is_lazy = lazy.add_external(tn.str(), cur);
++        } else {
++            // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
++            is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
++        }
+     }
+ 
+     ggml_tensor t_meta = *cur;
++    if (use_external) {
++        const auto ext_it = ext_tensors.find(tn.str());
++        if (ext_it != ext_tensors.end() && !ext_it->second.shards.empty()) {
++            static const ggml_mlx_sharded_table k_sharded_probe = { 0, 0, 0, nullptr };
++            t_meta.mlx_shards = &k_sharded_probe;
++        }
++    }
+     if (flags & TENSOR_ALLOW_RESHAPE) {
+         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+@@ -1559,6 +1680,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+             if (!ggml_needs_scale(t->type)) {
+                 continue;
+             }
++            if (use_external) {
++                const auto ext_it = ext_tensors.find(ggml_get_name(t));
++                if (ext_it != ext_tensors.end() &&
++                    (!ext_it->second.shards.empty() || ext_it->second.global_scale != 0.0f)) {
++                    continue;
++                }
++            }
+             std::string scale_name = ggml_get_name(t);
+             if (scale_name.size() > 7 && scale_name.compare(scale_name.size() - 7, 7, ".weight") == 0) {
+                 scale_name.resize(scale_name.size() - 7);
+@@ -1575,7 +1703,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+         throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
+     }
+     if (n_created < n_tensors) {
+-        if (!partial) {
++        if (!partial && !use_external) {
+             throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
+         }
+         LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
+@@ -1736,7 +1864,7 @@ bool llama_model_loader::load_all_data(
+         llama_mlocks * lmlocks,
+         llama_progress_callback progress_callback,
+         void * progress_callback_user_data) {
+-    if (files.empty()) {
++    if (files.empty() && !use_external) {
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+             set_tensor_data(t, set_tensor_data_ud);
+         }
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db739..4854816 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -35,6 +35,8 @@ struct llama_model_loader {
+ 
+         ggml_tensor * tensor;
+ 
++        llama_tensor_weight(ggml_tensor * tensor) : idx(0), offs(0), tensor(tensor) {}
++
+         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
+             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
+             if (tensor_idx < 0) {
+@@ -92,6 +94,7 @@ struct llama_model_loader {
+         // decide whether this tensor is read lazily
+         // pass w to also record it, or nullptr to only ask
+         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
++        bool add_external(const std::string & name, const ggml_tensor * t);
+ 
+         bool any() const {
+             return !ranges.empty();
+@@ -126,6 +129,37 @@ struct llama_model_loader {
+     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
+     const llama_model_tensor_buft_override * tensor_buft_overrides;
+ 
++    struct external_shard_info {
++        int64_t     row_start = 0;
++        int64_t     row_count = 0;
++        ggml_type   type = GGML_TYPE_F32;
++        std::string weight_file;
++        uint64_t    weight_offset = 0;
++        std::string scale_file;
++        uint64_t    scale_offset = 0;
++        float       global_scale = 1.0f;
++    };
++
++    struct external_tensor_info {
++        std::string name;
++        ggml_type   type = GGML_TYPE_F32;
++        int32_t     n_dims = 0;
++        int64_t     ne[4] = {1, 1, 1, 1};
++        std::string weight_file;
++        uint64_t    weight_offset = 0;
++        uint64_t    weight_nbytes = 0;
++        std::string scale_file;
++        uint64_t    scale_offset = 0;
++        uint64_t    scale_nbytes = 0;
++        std::vector<external_shard_info> shards;
++        float         global_scale = 0.0f;
++        ggml_tensor * meta = nullptr;
++    };
++
++    bool use_external = false;
++    ggml_context_ptr ext_meta_ctx;
++    std::unordered_map<std::string, external_tensor_info> ext_tensors;
++
+     gguf_context_ptr metadata_ptr;
+     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
+     llama_model_set_tensor_data_t set_tensor_data;
+@@ -185,7 +219,9 @@ struct llama_model_loader {
+         bool no_alloc,
+         bool load_mtp,
+         const llama_model_kv_override * param_overrides_p,
+-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
++        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
++        const struct llama_external_tensor_source * ext_tensors_p = nullptr,
++        size_t n_ext_tensors_p = 0);
+ 
+     template<typename T>
+     typename std::enable_if<std::is_integral<T>::value, bool>::type
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index feb0388..c692d40 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -26,6 +26,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
+@@ -40,6 +41,7 @@
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
+@@ -1495,6 +1497,10 @@ struct llama_model::impl {
+     std::unordered_map<void *, void (*)(void *)> pinned;
+     size_t pinned_bytes = 0;
+ 
++    // external sharded tensor tables (declared before ctxs_bufs so ctxs_bufs is destroyed first)
++    std::vector<std::vector<ggml_mlx_shard_entry>> ext_shard_entries;
++    std::vector<std::unique_ptr<ggml_mlx_sharded_table>> ext_sharded_tables;
++
+     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
+     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+ 
+@@ -2035,6 +2041,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
++    if (ml.use_external) {
++        return load_tensors_external(ml, params);
++    }
++
+     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+@@ -2193,6 +2203,519 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    if (per_layer_tok_embd && per_layer_tok_embd->mlx_shards) {
++        can_prefetch.insert(per_layer_tok_embd);
++    }
++
++    if (per_layer_tok_embd_s) {
++        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
++    }
++
++    load_tensors_hadamard();
++
++    return true;
++}
++
++bool llama_model_base::load_tensors_external(llama_model_loader & ml, const llama_model_params & params) {
++    constexpr uint64_t k_small_gpu_blob_threshold = 512ull * 1024 * 1024;
++    constexpr size_t   k_max_direct_gpu_files     = 48;
++
++    const bool use_mlock       = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
++    const int  n_layer_all     = hparams.n_layer_all;
++    const int  n_gpu_layers    = this->n_gpu_layers();
++    const bool use_mmap_buffer = true;
++
++    size_t n_mlx_tensors = 0;
++    for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++        GGML_UNUSED(ctx_key);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
++            if (ggml_type_is_mlx(t->type)) {
++                const auto it = ml.ext_tensors.find(ggml_get_name(t));
++                if (it != ml.ext_tensors.end() && it->second.shards.empty()) {
++                    n_mlx_tensors++;
++                }
++            }
++        }
++    }
++
++    ggml_context_ptr ext_scales_ctx;
++    if (n_mlx_tensors > 0) {
++        ggml_init_params sp = {
++            /*.mem_size   =*/ ggml_tensor_overhead() * n_mlx_tensors,
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ext_scales_ctx.reset(ggml_init(sp));
++        if (!ext_scales_ctx) {
++            throw std::runtime_error(format("%s: failed to allocate external mlx_scales context", __func__));
++        }
++
++        for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++            GGML_UNUSED(ctx_key);
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
++                if (!ggml_type_is_mlx(t->type)) {
++                    continue;
++                }
++                const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++                if (!ext.shards.empty()) {
++                    continue;
++                }
++                const int64_t ne_s[4] = {
++                    t->ne[0] >> ggml_mlx_elem_per_scale_shift(t->type),
++                    t->ne[1],
++                    t->ne[2],
++                    t->ne[3],
++                };
++                ggml_tensor * ms = ggml_new_tensor(ext_scales_ctx.get(), GGML_TYPE_I8, 4, ne_s);
++                ggml_format_name(ms, "%s.mlx_scales", ggml_get_name(t));
++                if (!ext.scale_file.empty() && ext.scale_nbytes != ggml_nbytes(ms)) {
++                    throw std::runtime_error(format("%s: scale size mismatch for '%s': expected %zu, got %llu",
++                        __func__, ggml_get_name(t), ggml_nbytes(ms), (unsigned long long) ext.scale_nbytes));
++                }
++                t->mlx_scales = ms;
++            }
++        }
++    }
++
++    for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++        GGML_UNUSED(ctx_key);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
++            const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++            if (ext.global_scale != 0.0f) {
++                t->mlx_global_scale = ext.global_scale;
++            }
++        }
++    }
++
++    if (ml.no_alloc) {
++        for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++            ggml_backend_buffer_type_t buft = ctx_key.buft;
++            ggml_context * ctx = ctx_ptr.get();
++            if (ggml_get_first_tensor(ctx) == nullptr) {
++                continue;
++            }
++            ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(buft, 0) };
++            if (!buf) {
++                throw std::runtime_error(format("%s: unable to allocate dummy %s buffer", __func__, ggml_backend_buft_name(buft)));
++            }
++            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++                t->buffer = buf.get();
++                if (t->mlx_scales) {
++                    t->mlx_scales->buffer = buf.get();
++                }
++            }
++            std::vector<ggml_backend_buffer_ptr> bufs;
++            bufs.push_back(std::move(buf));
++            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
++        }
++        if (ext_scales_ctx) {
++            pimpl->ctxs_bufs.emplace_back(std::move(ext_scales_ctx), std::vector<ggml_backend_buffer_ptr>{});
++        }
++        return true;
++    }
++
++    struct ExtFileTrack {
++        bool   non_lazy_used   = false;
++        bool   host_used       = false;
++        bool   gpu_used        = false;
++        size_t max_tensor_size = 0;
++        std::unique_ptr<llama_mmap> mapping;
++    };
++    std::map<std::string, ExtFileTrack> file_tracks;
++
++    auto track_file = [&](const std::string & path, size_t tensor_bytes, bool is_lazy_tensor, bool is_host) {
++        if (path.empty()) {
++            return;
++        }
++        auto & tr = file_tracks[path];
++        tr.max_tensor_size = std::max(tr.max_tensor_size, tensor_bytes);
++        if (!is_lazy_tensor) {
++            tr.non_lazy_used = true;
++        }
++        if (is_host) {
++            tr.host_used = true;
++        } else {
++            tr.gpu_used = true;
++        }
++    };
++
++    for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++        const bool is_host_dev = ggml_backend_buft_is_host(ctx_key.buft);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
++            const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++            const bool is_lazy_t = ctx_key.lazy || !ext.shards.empty();
++            track_file(ext.weight_file, ggml_nbytes(t), is_lazy_t, is_host_dev);
++            if (!ext.scale_file.empty() && t->mlx_scales) {
++                track_file(ext.scale_file, ggml_nbytes(t->mlx_scales), is_lazy_t, is_host_dev);
++            }
++            for (const auto & sh : ext.shards) {
++                const size_t sh_w_bytes = (size_t) sh.row_count * ggml_row_size(sh.type, t->ne[0]);
++                const size_t sh_s_bytes = (!sh.scale_file.empty() && ggml_type_is_mlx(sh.type))
++                    ? (size_t) sh.row_count * ((size_t) t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type))
++                    : 0;
++                track_file(sh.weight_file, sh_w_bytes, true, true);
++                track_file(sh.scale_file,  sh_s_bytes, true, true);
++            }
++        }
++    }
++
++    size_t n_gpu_unique_files = 0;
++    for (const auto & [path, tr] : file_tracks) {
++        GGML_UNUSED(path);
++        if (tr.gpu_used) {
++            n_gpu_unique_files++;
++        }
++    }
++
++    bool is_numa = false;
++    if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
++        auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
++        auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
++        if (is_numa_fn) {
++            is_numa = is_numa_fn();
++        }
++    }
++
++    if (!llama_mmap::SUPPORTED) {
++        throw std::runtime_error(format("%s: external loader requires mmap support", __func__));
++    }
++
++    for (auto & [path, tr] : file_tracks) {
++        const bool skip_prefetch = !tr.non_lazy_used || !ml.use_mmap ||
++            (n_gpu_unique_files > k_max_direct_gpu_files && !tr.host_used);
++        const size_t prefetch_sz = skip_prefetch ? 0 : (size_t) -1;
++        const llama_mmap::ranges lazy_r = tr.non_lazy_used
++            ? llama_mmap::ranges{}
++            : llama_mmap::ranges{{0, (size_t) 1 << 60}};
++        tr.mapping = std::make_unique<llama_mmap>(path.c_str(), prefetch_sz, is_numa, lazy_r);
++        if (use_mlock && tr.non_lazy_used) {
++            std::unique_ptr<llama_mlock> mlk(new llama_mlock());
++            mlk->init(tr.mapping->addr());
++            pimpl->mlock_mmaps.emplace_back(std::move(mlk));
++        }
++    }
++
++    std::map<std::pair<ggml_backend_dev_t, std::string>, ggml_backend_buffer_t> zero_copy_bufs;
++    std::set<std::string> retained_mapping_paths;
++
++    size_t total_load_bytes = 0;
++    for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++        GGML_UNUSED(ctx_key);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
++            const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++            if (ext.shards.empty()) {
++                total_load_bytes += ggml_nbytes(t);
++                if (t->mlx_scales) {
++                    total_load_bytes += ggml_nbytes(t->mlx_scales);
++                }
++            }
++        }
++    }
++    size_t done_load_bytes = 0;
++
++    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++        ggml_backend_buffer_type_t buft = ctx_key.buft;
++        ggml_context * ctx = ctx_ptr.get();
++        if (ggml_get_first_tensor(ctx) == nullptr) {
++            continue;
++        }
++
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        if (!dev) {
++            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++            if (!dev) {
++                throw std::runtime_error(format("%s: no CPU backend found", __func__));
++            }
++        }
++        ggml_backend_dev_props props;
++        ggml_backend_dev_get_props(dev, &props);
++        const bool is_host_dev     = ggml_backend_buft_is_host(buft);
++        const bool is_default_buft = (buft == ggml_backend_dev_buffer_type(dev));
++        const bool is_lazy_mapped  = ctx_key.lazy && !ml.no_alloc;
++
++        std::vector<ggml_backend_buffer_ptr> bufs;
++
++        auto can_zero_copy = [&](const std::string & fpath, uint64_t offs, size_t nbytes) -> bool {
++            if (fpath.empty() || !(ml.use_mmap || is_lazy_mapped) || !use_mmap_buffer ||
++                !props.caps.buffer_from_host_ptr || !is_default_buft) {
++                return false;
++            }
++            const auto & tr = file_tracks.at(fpath);
++            if (!tr.mapping || !tr.mapping->addr() || offs + nbytes > tr.mapping->size()) {
++                return false;
++            }
++            if (!is_host_dev) {
++                if (n_gpu_unique_files > k_max_direct_gpu_files && tr.mapping->size() < k_small_gpu_blob_threshold) {
++                    return false;
++                }
++                // Apple Metal requires setBuffer offsets to be 4-byte aligned
++                if ((((uintptr_t) tr.mapping->addr() + offs) & 3) != 0) {
++                    return false;
++                }
++            }
++            return true;
++        };
++
++        auto alloc_zero_copy = [&](ggml_tensor * target, const std::string & fpath, uint64_t offs) {
++            const auto & tr = file_tracks.at(fpath);
++            auto key = std::make_pair(dev, fpath);
++            auto it = zero_copy_bufs.find(key);
++            ggml_backend_buffer_t zbuf = nullptr;
++            if (it == zero_copy_bufs.end()) {
++                zbuf = ggml_backend_dev_buffer_from_host_ptr(dev, tr.mapping->addr(), tr.mapping->size(), tr.max_tensor_size);
++                if (!zbuf) {
++                    throw std::runtime_error(format("%s: unable to zero-copy map '%s' for %s", __func__, fpath.c_str(), ggml_backend_buft_name(buft)));
++                }
++                ggml_backend_buffer_set_usage(zbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                bufs.emplace_back(zbuf);
++                zero_copy_bufs.emplace(std::move(key), zbuf);
++                retained_mapping_paths.insert(fpath);
++            } else {
++                zbuf = it->second;
++            }
++            ggml_backend_tensor_alloc(zbuf, target, (uint8_t *) tr.mapping->addr() + offs);
++        };
++
++        struct PackedItem {
++            ggml_tensor * tensor = nullptr;
++            std::string   src_file;
++            uint64_t      src_offset = 0;
++            bool          is_main_tensor = false;
++            bool          use_callback   = false;
++        };
++        std::vector<PackedItem> packed_items;
++        std::vector<ggml_tensor *> packed_ptrs;
++        std::vector<ggml_tensor *> callback_tensors;
++        std::vector<ggml_tensor *> sharded_tensors;
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++            if (!ext.shards.empty()) {
++                sharded_tensors.push_back(t);
++                continue;
++            }
++
++            bool t_needs_callback = ext.weight_file.empty();
++            if (!t_needs_callback && can_zero_copy(ext.weight_file, ext.weight_offset, ggml_nbytes(t))) {
++                alloc_zero_copy(t, ext.weight_file, ext.weight_offset);
++                done_load_bytes += ggml_nbytes(t);
++            } else {
++                packed_items.push_back({ t, ext.weight_file, ext.weight_offset, true, t_needs_callback });
++                packed_ptrs.push_back(t);
++            }
++
++            if (t->mlx_scales != nullptr) {
++                ggml_tensor * ms = t->mlx_scales;
++                bool s_needs_callback = ext.scale_file.empty();
++                if (!s_needs_callback && can_zero_copy(ext.scale_file, ext.scale_offset, ggml_nbytes(ms))) {
++                    alloc_zero_copy(ms, ext.scale_file, ext.scale_offset);
++                    done_load_bytes += ggml_nbytes(ms);
++                } else {
++                    packed_items.push_back({ ms, ext.scale_file, ext.scale_offset, false, s_needs_callback });
++                    packed_ptrs.push_back(ms);
++                }
++            }
++
++            if (t_needs_callback) {
++                callback_tensors.push_back(t);
++            }
++        }
++
++        if (!sharded_tensors.empty()) {
++            ggml_backend_buffer_t sbuf = ggml_backend_buft_alloc_buffer(llama_model_loader::lazy_read::buft(), 64);
++            if (!sbuf) {
++                throw std::runtime_error(format("%s: unable to allocate sharded sentinel host buffer", __func__));
++            }
++            ggml_backend_buffer_set_usage(sbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            void * sentinel_base = ggml_backend_buffer_get_base(sbuf);
++            bufs.emplace_back(sbuf);
++
++            for (ggml_tensor * t : sharded_tensors) {
++                const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++                std::vector<ggml_mlx_shard_entry> entries;
++                entries.reserve(ext.shards.size());
++                for (const auto & sh : ext.shards) {
++                    const auto & wtr = file_tracks.at(sh.weight_file);
++                    GGML_ASSERT(wtr.mapping && wtr.mapping->addr());
++                    retained_mapping_paths.insert(sh.weight_file);
++
++                    const size_t w_row = ggml_row_size(sh.type, t->ne[0]);
++                    GGML_ASSERT(sh.weight_offset + (uint64_t) sh.row_count * w_row <= wtr.mapping->size());
++
++                    ggml_mlx_shard_entry e = {};
++                    e.row_start       = sh.row_start;
++                    e.row_count       = sh.row_count;
++                    e.type            = sh.type;
++                    e.weight_data     = (const uint8_t *) wtr.mapping->addr() + sh.weight_offset;
++                    e.scale_data      = nullptr;
++                    e.global_scale    = sh.global_scale;
++
++                    if (!sh.scale_file.empty()) {
++                        const auto & str = file_tracks.at(sh.scale_file);
++                        GGML_ASSERT(str.mapping && str.mapping->addr());
++                        GGML_ASSERT(ggml_type_is_mlx(sh.type));
++                        retained_mapping_paths.insert(sh.scale_file);
++
++                        const size_t s_row = (size_t) t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type);
++                        GGML_ASSERT(sh.scale_offset + (uint64_t) sh.row_count * s_row <= str.mapping->size());
++                        e.scale_data      = (const uint8_t *) str.mapping->addr() + sh.scale_offset;
++                    }
++                    entries.push_back(e);
++                }
++                std::sort(entries.begin(), entries.end(), [](const ggml_mlx_shard_entry & a, const ggml_mlx_shard_entry & b) {
++                    return a.row_start < b.row_start;
++                });
++
++                pimpl->ext_shard_entries.push_back(std::move(entries));
++                auto tbl = std::make_unique<ggml_mlx_sharded_table>();
++                tbl->n_cols   = t->ne[0];
++                tbl->n_rows   = t->ne[1];
++                tbl->n_shards = (int32_t) pimpl->ext_shard_entries.back().size();
++                tbl->shards   = pimpl->ext_shard_entries.back().data();
++                t->mlx_shards = tbl.get();
++                pimpl->ext_sharded_tables.push_back(std::move(tbl));
++
++                t->buffer = sbuf;
++                t->data   = sentinel_base;
++            }
++        }
++
++        if (!packed_ptrs.empty()) {
++            ggml_backend_buffer_t pbuf = ggml_backend_buft_alloc_buffer_n(buft, packed_ptrs.data(), (int) packed_ptrs.size());
++            if (!pbuf) {
++                throw std::runtime_error(format("%s: unable to allocate %s packed buffer (%zu tensors)",
++                    __func__, ggml_backend_buft_name(buft), packed_ptrs.size()));
++            }
++            ggml_backend_buffer_set_usage(pbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            bufs.emplace_back(pbuf);
++
++            // Copy file-backed packed tensors directly from mmap into the packed buffer
++            std::vector<size_t> copy_indices;
++            copy_indices.reserve(packed_items.size());
++            for (size_t pi = 0; pi < packed_items.size(); ++pi) {
++                if (!packed_items[pi].use_callback && !packed_items[pi].src_file.empty()) {
++                    copy_indices.push_back(pi);
++                }
++            }
++
++            const bool can_parallel_memcpy = !ml.check_tensors &&
++                (ggml_backend_buffer_is_host(pbuf) || ggml_backend_buffer_get_base(pbuf) != nullptr);
++
++            if (can_parallel_memcpy && copy_indices.size() > 16) {
++                const size_t n_threads = std::min<size_t>(
++                    8, std::max<size_t>(1, std::thread::hardware_concurrency()));
++                std::atomic<size_t> next_idx{0};
++                std::atomic<size_t> copied_bytes{0};
++                std::vector<std::thread> workers;
++                workers.reserve(n_threads);
++                for (size_t wi = 0; wi < n_threads; ++wi) {
++                    workers.emplace_back([&]() {
++                        while (true) {
++                            const size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
++                            if (k >= copy_indices.size()) {
++                                break;
++                            }
++                            const auto & item = packed_items[copy_indices[k]];
++                            const auto & tr = file_tracks.at(item.src_file);
++                            const size_t nbytes = ggml_nbytes(item.tensor);
++                            GGML_ASSERT(item.src_offset + nbytes <= tr.mapping->size());
++                            const void * src_ptr = (const uint8_t *) tr.mapping->addr() + item.src_offset;
++                            ggml_backend_tensor_set(item.tensor, src_ptr, 0, nbytes);
++                            copied_bytes.fetch_add(nbytes, std::memory_order_relaxed);
++                        }
++                    });
++                }
++                for (auto & th : workers) {
++                    th.join();
++                }
++                done_load_bytes += copied_bytes.load(std::memory_order_relaxed);
++                if (params.progress_callback && total_load_bytes > 0) {
++                    if (!params.progress_callback((float) done_load_bytes / (float) total_load_bytes, params.progress_callback_user_data)) {
++                        return false;
++                    }
++                }
++            } else {
++                for (size_t pi : copy_indices) {
++                    const auto & item = packed_items[pi];
++                    const auto & tr = file_tracks.at(item.src_file);
++                    const size_t nbytes = ggml_nbytes(item.tensor);
++                    GGML_ASSERT(item.src_offset + nbytes <= tr.mapping->size());
++                    const void * src_ptr = (const uint8_t *) tr.mapping->addr() + item.src_offset;
++                    ggml_backend_tensor_set(item.tensor, src_ptr, 0, nbytes);
++                    if (ml.check_tensors && !ggml_validate_row_data(item.tensor->type, src_ptr, nbytes)) {
++                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(item.tensor)));
++                    }
++                    done_load_bytes += nbytes;
++                    if (params.progress_callback && total_load_bytes > 0) {
++                        if (!params.progress_callback((float) done_load_bytes / (float) total_load_bytes, params.progress_callback_user_data)) {
++                            return false;
++                        }
++                    }
++                }
++            }
++
++            // Invoke user callback for materialized/transformed tensors after both t and t->mlx_scales are allocated
++            if (ml.set_tensor_data) {
++                for (ggml_tensor * t : callback_tensors) {
++                    ml.set_tensor_data(t, ml.set_tensor_data_ud);
++                    done_load_bytes += ggml_nbytes(t) + (t->mlx_scales ? ggml_nbytes(t->mlx_scales) : 0);
++                    if (params.progress_callback && total_load_bytes > 0) {
++                        if (!params.progress_callback((float) done_load_bytes / (float) total_load_bytes, params.progress_callback_user_data)) {
++                            return false;
++                        }
++                    }
++                }
++            }
++        } else if (!callback_tensors.empty() && ml.set_tensor_data) {
++            for (ggml_tensor * t : callback_tensors) {
++                ml.set_tensor_data(t, ml.set_tensor_data_ud);
++            }
++        }
++
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
++    }
++
++    if (ext_scales_ctx) {
++        pimpl->ctxs_bufs.emplace_back(std::move(ext_scales_ctx), std::vector<ggml_backend_buffer_ptr>{});
++    }
++
++    if (params.progress_callback) {
++        if (!params.progress_callback(1.0f, params.progress_callback_user_data)) {
++            return false;
++        }
++    }
++
++    if (llama_supports_gpu_offload()) {
++        const int n_gpu = std::min(n_gpu_layers, n_layer_all);
++        int n_repeating = n_gpu;
++        if (n_repeating > 0) {
++            LLAMA_LOG_INFO("%s: offloading output layer to GPU\n", __func__);
++            n_repeating--;
++        }
++        LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
++        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, n_layer_all + 1), n_layer_all + 1);
++    }
++
++    for (auto & [_, bufs] : pimpl->ctxs_bufs) {
++        for (auto & buf : bufs) {
++            LLAMA_LOG_INFO("%s: %12s model buffer size = %8.2f MiB\n",
++                __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
++        }
++    }
++
++    // Move only actively referenced mappings into pimpl->mappings (unmapping copied-only files cleanly)
++    for (auto & [path, tr] : file_tracks) {
++        if (tr.mapping && retained_mapping_paths.count(path) > 0) {
++            pimpl->mapping_paths.emplace_back(path);
++            pimpl->mappings.emplace_back(std::move(tr.mapping));
++        }
++    }
++
++    if (per_layer_tok_embd && per_layer_tok_embd->mlx_shards) {
++        can_prefetch.insert(per_layer_tok_embd);
++    }
++
+     if (per_layer_tok_embd_s) {
+         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+     }
+@@ -2554,7 +3077,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
+         return t;
+     }
+-    const ggml_op op = llm_tensor_info_for(tn.tensor).op;
++    const llm_tensor tn_tensor = (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & llama_model_loader::TENSOR_DUPLICATED))
++        ? LLM_TENSOR_OUTPUT : tn.tensor;
++    const ggml_op op = llm_tensor_info_for(tn_tensor).op;
+     if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+         return t;
+     }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 8b2edcf..0c8b9fb 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1158,6 +1158,7 @@ struct llama_model_base : public llama_model {
+     void load_hparams(llama_model_loader & ml) override;
+     void load_vocab  (llama_model_loader & ml) override;
+     bool load_tensors(llama_model_loader & ml) override;
++    bool load_tensors_external(llama_model_loader & ml, const llama_model_params & params);
+     void load_prec_policy(llama_model_loader & ml);
+ 
+     // model must define these
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 973aa9a..0eb15f9 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -735,6 +735,7 @@ struct llama_moe_cache::impl {
+         std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
+         std::vector<int32_t> layers;
+         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
++        std::vector<ggml_tensor *> mlx_scale_banks;
+         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
+         std::vector<llama_moe_cache_scales> scale_banks;
+         size_t n_scalar = 0; // per-tensor scales of all layers
+@@ -865,7 +866,10 @@ struct llama_moe_cache::impl {
+             it->layers.push_back(il);
+             it->n_scalar += n_scalar;
+             for (size_t ip = 0; ip < experts.size(); ++ip) {
+-                const size_t bytes = ggml_nbytes(experts[ip]) + (scale_rows[ip][0] + scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
++                size_t bytes = ggml_nbytes(experts[ip]) + (scale_rows[ip][0] + scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
++                if (ggml_type_is_mlx(experts[ip]->type) && experts[ip]->mlx_scales != nullptr) {
++                    bytes += ggml_nbytes(experts[ip]->mlx_scales);
++                }
+                 it->host_bytes         += bytes;
+                 devices[id].host_bytes += bytes;
+             }
+@@ -883,6 +887,10 @@ struct llama_moe_cache::impl {
+             size_t res = 0;
+             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                 res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
++                if (ggml_type_is_mlx(g.ref[ip]->type)) {
++                    const size_t s_exp = (g.ref[ip]->ne[0] / ggml_blck_size(g.ref[ip]->type)) * (size_t) g.ref[ip]->ne[1];
++                    res += GGML_PAD(s_exp * (size_t) (n_slots + n_zero + 1), alignment);
++                }
+                 for (int64_t rows : g.scale_rows[ip]) {
+                     if (rows > 0) {
+                         res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
+@@ -952,7 +960,13 @@ struct llama_moe_cache::impl {
+             for (const auto & rows : g.scale_rows) {
+                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
+             }
+-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
++            size_t n_mlx_scales = 0;
++            for (const ggml_tensor * t : g.ref) {
++                if (ggml_type_is_mlx(t->type)) {
++                    n_mlx_scales++;
++                }
++            }
++            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + n_mlx_scales + g.n_scalar;
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+         }
+         if (n_tensors_host == 0) {
+@@ -977,7 +991,7 @@ struct llama_moe_cache::impl {
+             }
+         }
+         ctx_host  = init_ctx(n_tensors_host);
+-        ctx_views = init_ctx(2);
++        ctx_views = init_ctx(4);
+ 
+         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
+ 
+@@ -995,6 +1009,13 @@ struct llama_moe_cache::impl {
+                 ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
++                ggml_tensor * msb = nullptr;
++                if (ggml_type_is_mlx(t->type)) {
++                    msb = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, t->ne[0] / ggml_blck_size(t->type), t->ne[1], g.n_slots + n_zero + 1);
++                    ggml_format_name(msb, "moe_cache.%zu.%s.mlx_scales", ig, t->name);
++                    bank->mlx_scales = msb;
++                }
++                g.mlx_scale_banks.push_back(msb);
+                 g.banks.push_back(bank);
+                 llama_moe_cache_scales scale_banks = {};
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+@@ -1303,6 +1324,7 @@ struct llama_moe_cache::impl {
+         }
+ 
+         ggml_tensor * bank = g.banks[b.ip];
++        ggml_tensor * msb  = g.mlx_scale_banks[b.ip];
+         ggml_reset(ctx_views.get());
+         ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
+         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+@@ -1313,6 +1335,16 @@ struct llama_moe_cache::impl {
+         stats_copy.hits  += n;
+         stats_copy.bytes += ggml_nbytes(src_view);
+ 
++        if (msb != nullptr && dst->mlx_scales != nullptr) {
++            ggml_tensor * dst_sc = dst->mlx_scales;
++            ggml_tensor * sc_src_view = ggml_view_3d(ctx_views.get(), msb,    msb->ne[0],    msb->ne[1],    n, msb->nb[1],    msb->nb[2],    slots[e]*msb->nb[2]);
++            ggml_tensor * sc_dst_view = ggml_view_3d(ctx_views.get(), dst_sc, dst_sc->ne[0], dst_sc->ne[1], n, dst_sc->nb[1], dst_sc->nb[2], e*dst_sc->nb[2]);
++            ggml_backend_view_init(sc_src_view);
++            ggml_backend_view_init(sc_dst_view);
++            ggml_backend_tensor_copy_async(backend, backend, sc_src_view, sc_dst_view);
++            stats_copy.bytes += ggml_nbytes(sc_src_view);
++        }
++
+         return n;
+     }
+ 
+@@ -1405,6 +1437,14 @@ struct llama_moe_cache::impl {
+                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                 }
+                 bytes += n*expert_size;
++                if (ggml_tensor * msb = g.mlx_scale_banks[ip]) {
++                    const ggml_tensor * ws = w->mlx_scales;
++                    GGML_ASSERT(ws != nullptr && ws->nb[2] == msb->nb[2]);
++                    const size_t s_expert_size = ws->nb[2];
++                    const uint8_t * s_src = (const uint8_t *) ws->data + fills[i].expert*s_expert_size;
++                    ggml_backend_tensor_set_async(backend, msb, s_src, fills[i].slot*s_expert_size, n*s_expert_size);
++                    bytes += n*s_expert_size;
++                }
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                         const int64_t rows = g.scale_rows[ip][k];
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7d..db8fd75 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -314,10 +314,12 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+ 
+ // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
+ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
++        const struct llama_external_tensor_source * ext_tensors, size_t n_ext_tensors,
+         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+     try {
+         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
++            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides,
++            ext_tensors, n_ext_tensors);
+ 
+         ml.lazy.mode = params.lazy_mode;
+ 
+@@ -380,6 +382,8 @@ static struct llama_model * llama_model_load_from_file_impl(
+         struct gguf_context * metadata,
+         llama_model_set_tensor_data_t set_tensor_data,
+         void * set_tensor_data_ud,
++        const struct llama_external_tensor_source * ext_tensors,
++        size_t n_ext_tensors,
+         const std::string & path_model,
+         std::vector<std::string> & splits,
+         FILE * file,
+@@ -425,7 +429,7 @@ static struct llama_model * llama_model_load_from_file_impl(
+         };
+     }
+ 
+-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params);
++    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, ext_tensors, n_ext_tensors, path_model, splits, file, params);
+     GGML_ASSERT(status <= 0);
+     if (status < 0) {
+         if (status == -1) {
+@@ -453,14 +457,28 @@ struct llama_model * llama_model_init_from_user(
+     std::vector<std::string> splits = {};
+     params.load_mode = LLAMA_LOAD_MODE_NONE;
+     params.use_extra_bufts = false;
+-    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*file*/ nullptr, params);
++    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, nullptr, 0, path_model, splits, /*file*/ nullptr, params);
++}
++
++struct llama_model * llama_model_load_from_external(
++        struct gguf_context * metadata,
++        const struct llama_external_tensor_source * tensors,
++        size_t n_tensors,
++        llama_model_set_tensor_data_t set_tensor_data,
++        void * set_tensor_data_ud,
++        struct llama_model_params params) {
++    GGML_ASSERT(metadata != nullptr);
++    std::string path_model;
++    std::vector<std::string> splits = {};
++    params.use_extra_bufts = false;
++    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, tensors, n_tensors, path_model, splits, /*file*/ nullptr, params);
+ }
+ 
+ struct llama_model * llama_model_load_from_file(
+         const char * path_model,
+         struct llama_model_params params) {
+     std::vector<std::string> splits = {};
+-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*file*/ nullptr, params);
++    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, nullptr, 0, path_model, splits, /*file*/ nullptr, params);
+ }
+ 
+ struct llama_model * llama_model_load_from_splits(
+@@ -476,7 +494,7 @@ struct llama_model * llama_model_load_from_splits(
+     for (size_t i = 0; i < n_paths; ++i) {
+         splits.push_back(paths[i]);
+     }
+-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params);
++    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, nullptr, 0, splits.front(), splits, /*file*/ nullptr, params);
+ }
+ 
+ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {
+@@ -486,7 +504,7 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
+     }
+     std::string path_model;
+     std::vector<std::string> splits = {};
+-    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, file, params);
++    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, nullptr, 0, path_model, splits, file, params);
+ }
+ 
+ void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
