@@ -1731,10 +1731,10 @@ index bcd70c7..5d5c6a2 100644
      }
 diff --git b/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
 new file mode 100644
-index 0000000..a5708a5
+index 0000000..3f59463
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/mlx.metal
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,584 @@
 +#include "common.h"
 +
 +constant static float kvalues_mlx_e2m1[16] = {
@@ -1796,8 +1796,21 @@ index 0000000..a5708a5
 +                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 3);
 +                const float d = ue4m3_to_fp32(s_mat[(uint64_t)(first_row + row) * s_nb1 + (uint64_t)ib]);
 +
-+                const uint8_t p0 = pk[0], p1 = pk[1], p2 = pk[2], p3 = pk[3];
-+                const uint8_t p4 = pk[4], p5 = pk[5], p6 = pk[6], p7 = pk[7];
++                uint p0, p1, p2, p3, p4, p5, p6, p7;
++                if (((ulong)pk & 7ul) == 0ul) {
++                    const uint2 pv = *(device const uint2 *)pk;
++                    p0 =  pv.x        & 0xFFu;
++                    p1 = (pv.x >>  8) & 0xFFu;
++                    p2 = (pv.x >> 16) & 0xFFu;
++                    p3 = (pv.x >> 24) & 0xFFu;
++                    p4 =  pv.y        & 0xFFu;
++                    p5 = (pv.y >>  8) & 0xFFu;
++                    p6 = (pv.y >> 16) & 0xFFu;
++                    p7 = (pv.y >> 24) & 0xFFu;
++                } else {
++                    p0 = pk[0]; p1 = pk[1]; p2 = pk[2]; p3 = pk[3];
++                    p4 = pk[4]; p5 = pk[5]; p6 = pk[6]; p7 = pk[7];
++                }
 +
 +                float acc =
 +                    kvalues_mlx_e2m1[p0 & 0x0Fu] * y00 + kvalues_mlx_e2m1[p0 >> 4] * y01 +
@@ -1958,10 +1971,24 @@ index 0000000..a5708a5
 +            const int blk = k_base >> 4;
 +            device const uint8_t * pk = w_mat + row_w_off + (uint64_t)(blk << 3);
 +            const float d = ue4m3_to_fp32(s_mat[row_s_off + (uint64_t)blk]);
-+            for (short i = 0; i < 8; ++i) {
-+                const uint8_t p = pk[i];
-+                vals[2 * i + 0] = kvalues_mlx_e2m1[p & 0x0Fu] * d;
-+                vals[2 * i + 1] = kvalues_mlx_e2m1[p >> 4]    * d;
++            if (((ulong)pk & 7ul) == 0ul) {
++                const uint2 pv = *(device const uint2 *)pk;
++                FOR_UNROLL (short i = 0; i < 4; ++i) {
++                    const uint p = (pv.x >> (i * 8)) & 0xFFu;
++                    vals[2 * i + 0] = kvalues_mlx_e2m1[p & 0x0Fu] * d;
++                    vals[2 * i + 1] = kvalues_mlx_e2m1[p >> 4]    * d;
++                }
++                FOR_UNROLL (short i = 0; i < 4; ++i) {
++                    const uint p = (pv.y >> (i * 8)) & 0xFFu;
++                    vals[8 + 2 * i + 0] = kvalues_mlx_e2m1[p & 0x0Fu] * d;
++                    vals[8 + 2 * i + 1] = kvalues_mlx_e2m1[p >> 4]    * d;
++                }
++            } else {
++                for (short i = 0; i < 8; ++i) {
++                    const uint8_t p = pk[i];
++                    vals[2 * i + 0] = kvalues_mlx_e2m1[p & 0x0Fu] * d;
++                    vals[2 * i + 1] = kvalues_mlx_e2m1[p >> 4]    * d;
++                }
 +            }
 +        } else {
 +            const int blk = k_base >> 5;
