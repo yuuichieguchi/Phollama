@@ -173,6 +173,12 @@ public:
         const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const = 0;
 
     virtual std::string inspect_report() const = 0;
+
+    // Async-signal-safe hint to abort in-flight compute as soon as possible.
+    virtual void request_abort_async_safe() noexcept {}
+
+    // Signals any in-flight generation to abort promptly and stop accepting new work.
+    virtual void request_shutdown() {}
 };
 
 ModelFormat detect_model_format(const std::string& path);

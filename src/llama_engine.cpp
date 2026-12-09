@@ -38,6 +38,11 @@ std::atomic<bool> g_llama_verbose{false};
 std::atomic<bool> g_gpu_backend_unavailable{false};
 std::once_flag g_llama_backend_once;
 
+bool llama_engine_abort_cb(void* user_data) {
+    const auto* flag = static_cast<const std::atomic<bool>*>(user_data);
+    return flag != nullptr && flag->load(std::memory_order_relaxed);
+}
+
 constexpr const char* kMoeExpsRegex = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
 
 void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*user_data*/) {
@@ -674,6 +679,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         model_ = nullptr;
         throw std::runtime_error("Failed to create llama_context for model: " + model_path);
     }
+    llama_set_abort_callback(ctx_, llama_engine_abort_cb, &abort_requested_);
 
     effective_type_k_ = static_cast<int32_t>(active_tk);
     effective_type_v_ = static_cast<int32_t>(active_tv);
@@ -748,6 +754,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         draft_n_batch_ = llama_n_batch(draft_ctx_);
         draft_n_ctx_per_slot_ = d_per_slot;
+        llama_set_abort_callback(draft_ctx_, llama_engine_abort_cb, &abort_requested_);
     }
 
     if (opts_.warmup) {
@@ -866,11 +873,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 }
 
 LlamaEngine::~LlamaEngine() {
-    {
-        std::lock_guard<std::mutex> lock(sched_mutex_);
-        stop_scheduler_ = true;
-    }
-    sched_cv_.notify_all();
+    request_shutdown();
     if (scheduler_thread_.joinable()) {
         scheduler_thread_.join();
     }
@@ -900,6 +903,20 @@ LlamaEngine::~LlamaEngine() {
         llama_model_free(model_);
         model_ = nullptr;
     }
+}
+
+void LlamaEngine::request_abort_async_safe() noexcept {
+    abort_requested_.store(true, std::memory_order_relaxed);
+}
+
+void LlamaEngine::request_shutdown() {
+    abort_requested_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(sched_mutex_);
+        stop_scheduler_ = true;
+    }
+    sched_cv_.notify_all();
+    cache_cv_.notify_all();
 }
 
 void LlamaEngine::clear_prefix_cache() const {
@@ -1113,7 +1130,7 @@ GenerationResult LlamaEngine::generate(
 
     {
         std::lock_guard<std::mutex> lock(sched_mutex_);
-        if (stop_scheduler_) {
+        if (stop_scheduler_ || abort_requested_.load(std::memory_order_acquire)) {
             throw std::runtime_error("LlamaEngine is shutting down");
         }
         pending_queue_.push_back(req);
@@ -1465,6 +1482,10 @@ void LlamaEngine::scheduler_loop() const {
     auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup) -> bool {
         auto req = sl.req;
         if (!req) return false;
+        if (abort_requested_.load(std::memory_order_acquire)) {
+            finish_slot(sl, stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted");
+            return false;
+        }
 
         if (!is_forced_wrapup && llama_vocab_is_eog(vocab_, tok_id)) {
             req->result.finish_reason = "stop";
@@ -1605,24 +1626,27 @@ void LlamaEngine::scheduler_loop() const {
                 return stop_scheduler_ || clear_cache_requested_ || !pending_queue_.empty() || any_active();
             });
 
-            if (stop_scheduler_) {
+            if (stop_scheduler_ || abort_requested_.load(std::memory_order_acquire)) {
+                const std::string reason = stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted";
                 while (!pending_queue_.empty()) {
                     fail_immediately.push_back(pending_queue_.front());
                     pending_queue_.pop_front();
                 }
                 for (auto& sl : slots_) {
-                    if (sl.req) finish_slot(sl, "LlamaEngine shutting down");
+                    if (sl.req) finish_slot(sl, reason);
                 }
+                const bool exit_loop = stop_scheduler_;
                 lock.unlock();
                 for (auto& req : fail_immediately) {
                     {
                         std::lock_guard<std::mutex> rl(req->mtx);
-                        req->error_msg = "LlamaEngine shutting down";
+                        req->error_msg = reason;
                         req->done = true;
                     }
                     req->cv.notify_all();
                 }
-                break;
+                if (exit_loop) break;
+                continue;
             }
 
             if (clear_cache_requested_) {
@@ -2060,8 +2084,17 @@ void LlamaEngine::scheduler_loop() const {
             continue;
         }
 
+        if (abort_requested_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(sched_mutex_);
+            const std::string reason = stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted";
+            for (auto& sl : slots_) {
+                if (sl.req) finish_slot(sl, reason);
+            }
+            continue;
+        }
+
         int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-        while (rc == 1) {
+        while (rc == 1 && !abort_requested_.load(std::memory_order_acquire)) {
             // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
             bool evicted = false;
             {
@@ -2074,9 +2107,12 @@ void LlamaEngine::scheduler_loop() const {
 
         if (rc != 0) {
             std::lock_guard<std::mutex> lock(sched_mutex_);
+            const std::string msg = abort_requested_.load(std::memory_order_acquire)
+                                        ? (stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted")
+                                        : ("llama_process failed (rc=" + std::to_string(rc) + ")");
             for (auto& sl : slots_) {
                 if (sl.req) {
-                    finish_slot(sl, "llama_process failed (rc=" + std::to_string(rc) + ")");
+                    finish_slot(sl, msg);
                 }
             }
             continue;
@@ -2475,6 +2511,8 @@ GenerationResult LlamaEngine::generate(
     return {};
 }
 std::string LlamaEngine::inspect_report() const { return ""; }
+void LlamaEngine::request_abort_async_safe() noexcept {}
+void LlamaEngine::request_shutdown() {}
 void LlamaEngine::clear_prefix_cache() const {}
 size_t LlamaEngine::radix_cache_entry_count() const { return 0; }
 

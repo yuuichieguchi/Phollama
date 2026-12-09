@@ -7,6 +7,7 @@
 #include "phollama/server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -18,13 +19,70 @@
 
 namespace {
 
-phollama::HttpServer* g_active_server = nullptr;
+std::atomic<phollama::HttpServer*> g_active_server{nullptr};
+std::atomic<phollama::InferenceEngine*> g_active_run_engine{nullptr};
+std::atomic<int> g_received_signal{0};
+struct sigaction g_prev_sigint{};
+struct sigaction g_prev_sigterm{};
+bool g_sigint_saved = false;
+bool g_sigterm_saved = false;
 
-void handle_signal(int) {
-    if (g_active_server != nullptr) {
-        g_active_server->stop();
+void handle_signal(int sig) {
+    g_received_signal.store(sig, std::memory_order_relaxed);
+    if (auto* srv = g_active_server.load(std::memory_order_relaxed)) {
+        srv->request_stop_async_safe();
+    }
+    if (auto* eng = g_active_run_engine.load(std::memory_order_relaxed)) {
+        eng->request_abort_async_safe();
     }
 }
+
+void install_signal_handlers() {
+    g_received_signal.store(0, std::memory_order_relaxed);
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Explicitly omit SA_RESTART so blocking syscalls wake cleanly
+    g_sigint_saved = (::sigaction(SIGINT, &sa, &g_prev_sigint) == 0);
+    g_sigterm_saved = (::sigaction(SIGTERM, &sa, &g_prev_sigterm) == 0);
+}
+
+void restore_signal_handlers() {
+    if (g_sigint_saved) {
+        ::sigaction(SIGINT, &g_prev_sigint, nullptr);
+        g_sigint_saved = false;
+    }
+    if (g_sigterm_saved) {
+        ::sigaction(SIGTERM, &g_prev_sigterm, nullptr);
+        g_sigterm_saved = false;
+    }
+}
+
+struct ActiveServerGuard {
+    explicit ActiveServerGuard(phollama::HttpServer* srv) {
+        g_active_server.store(srv, std::memory_order_release);
+        install_signal_handlers();
+    }
+    ~ActiveServerGuard() {
+        g_active_server.store(nullptr, std::memory_order_release);
+        restore_signal_handlers();
+    }
+    ActiveServerGuard(const ActiveServerGuard&) = delete;
+    ActiveServerGuard& operator=(const ActiveServerGuard&) = delete;
+};
+
+struct ActiveRunGuard {
+    explicit ActiveRunGuard(phollama::InferenceEngine* eng) {
+        g_active_run_engine.store(eng, std::memory_order_release);
+        install_signal_handlers();
+    }
+    ~ActiveRunGuard() {
+        g_active_run_engine.store(nullptr, std::memory_order_release);
+        restore_signal_handlers();
+    }
+    ActiveRunGuard(const ActiveRunGuard&) = delete;
+    ActiveRunGuard& operator=(const ActiveRunGuard&) = delete;
+};
 
 phollama::DType parse_dtype(const std::string& s) {
     if (s == "f32" || s == "F32") return phollama::DType::F32;
@@ -419,10 +477,7 @@ int main(int argc, char** argv) {
             }
 
             phollama::HttpServer server(registry, scfg);
-
-            g_active_server = &server;
-            std::signal(SIGINT, handle_signal);
-            std::signal(SIGTERM, handle_signal);
+            ActiveServerGuard server_guard(&server);
 
             if (!scfg.stdio_mode) {
                 server.bind_listener();
@@ -442,7 +497,6 @@ int main(int argc, char** argv) {
                 std::cerr << "]" << std::endl;
             }
             server.run();
-            g_active_server = nullptr;
             return 0;
         }
 
@@ -505,10 +559,30 @@ int main(int argc, char** argv) {
             }
 
             auto ids = eng->tokenize(formatted, true);
-            auto res = eng->generate(ids, sp, [](uint32_t, std::string_view piece) {
-                std::cout << piece << std::flush;
-                return true;
-            });
+            phollama::GenerationResult res;
+            {
+                ActiveRunGuard run_guard(eng.get());
+                try {
+                    res = eng->generate(ids, sp, [](uint32_t, std::string_view piece) {
+                        if (g_received_signal.load(std::memory_order_relaxed) != 0) {
+                            return false;
+                        }
+                        std::cout << piece << std::flush;
+                        return true;
+                    });
+                } catch (const std::exception&) {
+                    int sig = g_received_signal.load(std::memory_order_relaxed);
+                    if (sig != 0) {
+                        std::cout << "\n";
+                        return 128 + sig;
+                    }
+                    throw;
+                }
+            }
+            if (int sig = g_received_signal.load(std::memory_order_relaxed); sig != 0) {
+                std::cout << "\n";
+                return 128 + sig;
+            }
 
             if (eng->metadata().is_photon) {
                 std::cout << "\n\n[" << (sp.mode == phollama::InferenceMode::RecGen ? "RecGen" : "HierGen")

@@ -11,7 +11,9 @@
 #include <csignal>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -63,14 +65,17 @@ struct HttpRequest {
     std::string body;
 };
 
-bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req) {
+bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req, const std::atomic<bool>* stop_flag) {
     char tmp[4096];
     size_t header_end = carry_buf.find("\r\n\r\n");
 
     while (header_end == std::string::npos) {
         ssize_t n = ::read(fd, tmp, sizeof(tmp));
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+                continue;
+            }
             return false;
         }
         if (n == 0) return false;
@@ -115,7 +120,10 @@ bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req) {
     while (carry_buf.size() < body_offset + content_length) {
         ssize_t n = ::read(fd, tmp, sizeof(tmp));
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+                continue;
+            }
             return false;
         }
         if (n == 0) return false;
@@ -946,6 +954,7 @@ HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    init_wake_pipe();
 }
 
 HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
@@ -955,6 +964,7 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    init_wake_pipe();
     std::shared_ptr<InferenceEngine> non_owning(
         const_cast<PhotonEngine*>(&engine),
         [](InferenceEngine*) {});
@@ -963,9 +973,101 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
 
 HttpServer::~HttpServer() {
     stop();
+    join_all_workers();
+    close_listener();
+    close_wake_pipe();
+}
+
+void HttpServer::init_wake_pipe() {
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) == 0) {
+        for (int fd : fds) {
+            int flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) {
+                (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+            int fd_flags = ::fcntl(fd, F_GETFD, 0);
+            if (fd_flags >= 0) {
+                (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+            }
+        }
+        wake_read_fd_ = fds[0];
+        wake_write_fd_.store(fds[1], std::memory_order_release);
+    }
+}
+
+void HttpServer::close_wake_pipe() {
+    int wfd = wake_write_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (wfd >= 0) {
+        ::close(wfd);
+    }
+    if (wake_read_fd_ >= 0) {
+        ::close(wake_read_fd_);
+        wake_read_fd_ = -1;
+    }
+}
+
+void HttpServer::close_listener() {
+    std::lock_guard<std::mutex> lock(listener_mutex_);
+    if (listen_fd_ >= 0) {
+        ::shutdown(listen_fd_, SHUT_RDWR);
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    if (unix_socket_bound_ && !cfg_.unix_socket_path.empty()) {
+        ::unlink(cfg_.unix_socket_path.c_str());
+        unix_socket_bound_ = false;
+    }
+}
+
+void HttpServer::reap_finished_workers() {
+    std::vector<std::unique_ptr<WorkerEntry>> reaped;
+    {
+        std::lock_guard<std::mutex> lock(workers_mutex_);
+        auto it = workers_.begin();
+        while (it != workers_.end()) {
+            if ((*it)->finished.load(std::memory_order_acquire)) {
+                reaped.push_back(std::move(*it));
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& w : reaped) {
+        if (w->thread.joinable()) {
+            w->thread.join();
+        }
+    }
+}
+
+void HttpServer::shutdown_active_clients() {
+    std::lock_guard<std::mutex> lock(workers_mutex_);
+    for (const auto& w : workers_) {
+        if (w && w->client_fd >= 0) {
+            ::shutdown(w->client_fd, SHUT_RDWR);
+        }
+    }
+}
+
+void HttpServer::join_all_workers() {
+    while (true) {
+        std::vector<std::unique_ptr<WorkerEntry>> local;
+        {
+            std::lock_guard<std::mutex> lock(workers_mutex_);
+            if (workers_.empty()) break;
+            local.swap(workers_);
+        }
+        for (auto& w : local) {
+            if (w && w->thread.joinable()) {
+                w->thread.join();
+            }
+        }
+    }
 }
 
 void HttpServer::bind_listener() {
+    std::lock_guard<std::mutex> lock(listener_mutex_);
     if (cfg_.stdio_mode || listen_fd_ >= 0) return;
 
     if (!cfg_.unix_socket_path.empty()) {
@@ -987,6 +1089,7 @@ void HttpServer::bind_listener() {
             listen_fd_ = -1;
             throw std::runtime_error("bind(AF_UNIX) failed on " + cfg_.unix_socket_path);
         }
+        unix_socket_bound_ = true;
     } else {
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ < 0) {
@@ -1020,45 +1123,131 @@ void HttpServer::bind_listener() {
     if (::listen(listen_fd_, 64) != 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
+        if (unix_socket_bound_ && !cfg_.unix_socket_path.empty()) {
+            ::unlink(cfg_.unix_socket_path.c_str());
+            unix_socket_bound_ = false;
+        }
         throw std::runtime_error("listen() failed");
     }
 }
 
 void HttpServer::run() {
-    running_.store(true);
+    ever_ran_.store(true, std::memory_order_release);
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        close_listener();
+        return;
+    }
+
+    running_.store(true, std::memory_order_release);
     if (cfg_.stdio_mode) {
         serve_stream(STDIN_FILENO, STDOUT_FILENO, /*keep_alive=*/true);
-        running_.store(false);
+        running_.store(false, std::memory_order_release);
         return;
     }
 
     bind_listener();
-    while (running_.load()) {
-        int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        reap_finished_workers();
+
+        int lfd = -1;
+        {
+            std::lock_guard<std::mutex> lock(listener_mutex_);
+            lfd = listen_fd_;
+        }
+        if (lfd < 0) break;
+
+        pollfd pfds[2]{};
+        pfds[0].fd = lfd;
+        pfds[0].events = POLLIN;
+        nfds_t nfds = 1;
+        if (wake_read_fd_ >= 0) {
+            pfds[1].fd = wake_read_fd_;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        int pr = ::poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            char drain[64];
+            while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
+            if (stop_requested_.load(std::memory_order_acquire)) break;
+        }
+
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+        if ((pfds[0].revents & POLLIN) == 0) {
+            continue;
+        }
+
+        int client_fd = ::accept(lfd, nullptr, nullptr);
         if (client_fd < 0) {
-            if (!running_.load()) break;
+            if (stop_requested_.load(std::memory_order_acquire)) break;
             continue;
         }
 #ifdef SO_NOSIGPIPE
         int one = 1;
         ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        std::thread([this, client_fd]() {
-            this->serve_stream(client_fd, client_fd, /*keep_alive=*/false);
+        std::lock_guard<std::mutex> lock(workers_mutex_);
+        if (stop_requested_.load(std::memory_order_acquire)) {
             ::close(client_fd);
-        }).detach();
+            break;
+        }
+        auto entry = std::make_unique<WorkerEntry>();
+        entry->client_fd = client_fd;
+        WorkerEntry* raw = entry.get();
+        workers_.push_back(std::move(entry));
+        raw->thread = std::thread([this, raw, client_fd]() {
+            try {
+                this->serve_stream(client_fd, client_fd, /*keep_alive=*/false);
+            } catch (...) {
+            }
+            {
+                std::lock_guard<std::mutex> lk(workers_mutex_);
+                raw->client_fd = -1;
+            }
+            ::close(client_fd);
+            raw->finished.store(true, std::memory_order_release);
+        });
+    }
+
+    running_.store(false, std::memory_order_release);
+    close_listener();
+    registry_.request_shutdown_all();
+    shutdown_active_clients();
+    join_all_workers();
+}
+
+void HttpServer::request_stop_async_safe() noexcept {
+    stop_requested_.store(true, std::memory_order_relaxed);
+    running_.store(false, std::memory_order_relaxed);
+    int wfd = wake_write_fd_.load(std::memory_order_relaxed);
+    if (wfd >= 0) {
+        char b = 1;
+        ssize_t ignored = ::write(wfd, &b, 1);
+        (void)ignored;
     }
 }
 
 void HttpServer::stop() {
-    running_.store(false);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    request_stop_async_safe();
+    bool has_workers = false;
+    {
+        std::lock_guard<std::mutex> lock(workers_mutex_);
+        has_workers = !workers_.empty();
     }
-    if (!cfg_.unix_socket_path.empty()) {
-        ::unlink(cfg_.unix_socket_path.c_str());
+    if (ever_ran_.load(std::memory_order_acquire) || has_workers) {
+        registry_.request_shutdown_all();
+        shutdown_active_clients();
+    }
+    if (!running_.load(std::memory_order_acquire)) {
+        close_listener();
     }
 }
 
@@ -1068,7 +1257,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
     do {
         HttpRequest req;
-        if (!read_http_request(in_fd, carry_buf, req)) {
+        if (!read_http_request(in_fd, carry_buf, req, &stop_requested_)) {
             break;
         }
         handled_any = true;
