@@ -1058,10 +1058,10 @@ index b350677..82e8001 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..a42674e 100644
+index 91eeb28..7362e35 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1319,6 +1319,90 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1319,6 +1319,108 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -1077,6 +1077,24 @@ index 91eeb28..a42674e 100644
 +    res.nr1  = 1;
 +    res.nsg  = 2;
 +    res.smem = (tsrc0 == GGML_TYPE_MLX_NVFP4) ? 0 : (256 * sizeof(float));
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx_batched(ggml_metal_library_t lib, int ne11) {
++    const char * base = "kernel_mul_mv_mlx_mxfp8_n2_f32";
++    if (ne11 == 3) {
++        base = "kernel_mul_mv_mlx_mxfp8_n3_f32";
++    } else if (ne11 >= 4) {
++        base = "kernel_mul_mv_mlx_mxfp8_n4_f32";
++    }
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    res.nr0  = 4;
++    res.nr1  = ne11;
++    res.nsg  = 2;
++    res.smem = 256 * sizeof(float);
 +    return res;
 +}
 +
@@ -1153,14 +1171,15 @@ index 91eeb28..a42674e 100644
      char base[256];
      char name[256];
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index 32ac36e..df3c5b3 100644
+index 32ac36e..430429c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -145,6 +145,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
+@@ -145,6 +145,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx        (ggml_metal_library_t lib, enum ggml_type tsrc0);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx_batched(ggml_metal_library_t lib, int ne11);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit (ggml_metal_library_t lib);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_mlx        (ggml_metal_library_t lib, enum ggml_type tsrc0);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_mlx     (ggml_metal_library_t lib, enum ggml_type tsrc0);
@@ -1169,7 +1188,7 @@ index 32ac36e..df3c5b3 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
-@@ -336,6 +342,8 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
+@@ -336,6 +343,8 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
  void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
  void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQueue>
  
@@ -1480,7 +1499,7 @@ index 79c0c49..b4ae8cd 100644
 +
  #endif // GGML_METAL_IMPL
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index a5010b9..ba8d90d 100644
+index a5010b9..05b0689 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -31,6 +31,13 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
@@ -1538,7 +1557,7 @@ index a5010b9..ba8d90d 100644
      auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
  
      ggml_metal_kargs_get_rows args = {
-@@ -2831,6 +2872,94 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2831,6 +2872,98 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
  
      const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
  
@@ -1591,9 +1610,12 @@ index a5010b9..ba8d90d 100644
 +            ggml_metal_encoder_dispatch_threadgroups(enc, (ne11 + pipeline.nr1 - 1) / pipeline.nr1, (ne01 + pipeline.nr0 - 1) / pipeline.nr0, ne12 * ne13, 32, pipeline.nsg, 1);
 +        } else {
 +            const bool use_ksplit = (op->src[0]->type == GGML_TYPE_MLX_MXFP8 && ne01 <= 64 && ne00 >= 512);
++            const bool use_batched = (!use_ksplit && op->src[0]->type == GGML_TYPE_MLX_MXFP8 && ne11 >= 2 && ne11 <= 4 && (nb11 % sizeof(float)) == 0);
 +            auto pipeline = use_ksplit
 +                ? ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit(lib)
-+                : ggml_metal_library_get_pipeline_mul_mv_mlx(lib, op->src[0]->type);
++                : (use_batched
++                    ? ggml_metal_library_get_pipeline_mul_mv_mlx_batched(lib, ne11)
++                    : ggml_metal_library_get_pipeline_mul_mv_mlx(lib, op->src[0]->type));
 +            ggml_metal_kargs_mul_mv_mlx args = {
 +                /*.ne00  =*/ ne00,
 +                /*.ne01  =*/ ne01,
@@ -1625,7 +1647,8 @@ index a5010b9..ba8d90d 100644
 +                ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 +            }
 +            const int n_tg_x = use_ksplit ? ne01 : ((ne01 + pipeline.nr0 * pipeline.nsg - 1) / (pipeline.nr0 * pipeline.nsg));
-+            ggml_metal_encoder_dispatch_threadgroups(enc, n_tg_x, ne11, ne12 * ne13, 32, pipeline.nsg, 1);
++            const int n_tg_y = use_batched ? 1 : ne11;
++            ggml_metal_encoder_dispatch_threadgroups(enc, n_tg_x, n_tg_y, ne12 * ne13, 32, pipeline.nsg, 1);
 +        }
 +        return 1;
 +    }
@@ -1633,7 +1656,7 @@ index a5010b9..ba8d90d 100644
      if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
          return ggml_metal_op_fwht(ctx, idx);
      }
-@@ -3160,6 +3289,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3160,6 +3293,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
          ggml_metal_op_concurrency_reset(ctx);
  
          {
@@ -1675,7 +1698,7 @@ index a5010b9..ba8d90d 100644
              auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
  
              ggml_metal_kargs_mul_mm_id args = {
-@@ -3199,6 +3363,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3199,6 +3367,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
          }
      } else {
@@ -1755,10 +1778,10 @@ index bcd70c7..5d5c6a2 100644
      }
 diff --git a/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
 new file mode 100644
-index 0000000..ccb36b5
+index 0000000..b4b8df0
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/mlx.metal
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,787 @@
 +#include "common.h"
 +
 +constant static float kvalues_mlx_e2m1[16] = {
@@ -1930,6 +1953,105 @@ index 0000000..ccb36b5
 +typedef decltype(kernel_mul_mv_mlx<true>) kernel_mul_mv_mlx_t;
 +template [[host_name("kernel_mul_mv_mlx_nvfp4_f32")]] kernel kernel_mul_mv_mlx_t kernel_mul_mv_mlx<true>;
 +template [[host_name("kernel_mul_mv_mlx_mxfp8_f32")]] kernel kernel_mul_mv_mlx_t kernel_mul_mv_mlx<false>;
++
++template<short N_TOK>
++kernel void kernel_mul_mv_mlx_mxfp8_nt(
++        constant ggml_metal_kargs_mul_mv_mlx & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG = 2;
++    constexpr short NR0 = 4;
++
++    threadgroup float * lut = (threadgroup float *)shmem;
++    {
++        const int tiitg = (int)sgitg * 32 + (int)tiisg;
++        for (int i = tiitg; i < 256; i += NSG * 32) {
++            lut[i] = mlx_f8_e4m3_to_fp32((uint8_t)i);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const int first_row = ((int)tgpig.x * NSG + (int)sgitg) * NR0;
++    if (first_row >= args.ne01) {
++        return;
++    }
++
++    const int im = (int)tgpig.z;
++    const int i12 = im % args.ne12;
++    const int i13 = im / args.ne12;
++
++    const int i02 = i12 / args.r2;
++    const int i03 = i13 / args.r3;
++
++    device const uint8_t * w_mat = (device const uint8_t *)(src0 + (uint64_t)i02 * args.nb02 + (uint64_t)i03 * args.nb03);
++    device const uint8_t * s_mat = (device const uint8_t *)(scales + (uint64_t)i02 * args.s_nb2 + (uint64_t)i03 * args.s_nb3);
++    device const float   * y_base = (device const float *)(src1 + (uint64_t)i12 * args.nb12 + (uint64_t)i13 * args.nb13);
++    const uint64_t y_stride = args.nb11 / sizeof(float);
++    device       float   * dst_base = (device float *)dst + (uint64_t)im * (uint64_t)args.ne0 * (uint64_t)args.ne1;
++
++    float sumf[NR0][N_TOK];
++    FOR_UNROLL (short row = 0; row < NR0; ++row) {
++        FOR_UNROLL (short t = 0; t < N_TOK; ++t) {
++            sumf[row][t] = 0.0f;
++        }
++    }
++
++    const int nb = args.ne00 >> 5;
++    const short ix = (short)(tiisg >> 2);
++    const short il = (short)(tiisg & 3);
++    for (int ib = (int)ix; ib < nb; ib += 8) {
++        const uint64_t x_off = (uint64_t)(ib << 5) + (uint64_t)(il << 3);
++        float4 y0[N_TOK];
++        float4 y1[N_TOK];
++        FOR_UNROLL (short t = 0; t < N_TOK; ++t) {
++            device const float * yb = y_base + (uint64_t)t * y_stride + x_off;
++            y0[t] = *(device const float4 *)(yb);
++            y1[t] = *(device const float4 *)(yb + 4);
++        }
++
++        FOR_UNROLL (short row = 0; row < NR0; ++row) {
++            if (first_row + row >= args.ne01) {
++                break;
++            }
++            device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * args.nb01 + x_off;
++            const float d = mlx_ue8m0_to_fp32(s_mat[(uint64_t)(first_row + row) * args.s_nb1 + (uint64_t)ib]);
++            float4 w0, w1;
++            if (((ulong)pk & 7ul) == 0ul) {
++                const uint2 pv = *(device const uint2 *)pk;
++                w0 = float4(lut[ pv.x        & 0xFFu], lut[(pv.x >>  8) & 0xFFu],
++                            lut[(pv.x >> 16) & 0xFFu], lut[(pv.x >> 24) & 0xFFu]);
++                w1 = float4(lut[ pv.y        & 0xFFu], lut[(pv.y >>  8) & 0xFFu],
++                            lut[(pv.y >> 16) & 0xFFu], lut[(pv.y >> 24) & 0xFFu]);
++            } else {
++                w0 = float4(lut[pk[0]], lut[pk[1]], lut[pk[2]], lut[pk[3]]);
++                w1 = float4(lut[pk[4]], lut[pk[5]], lut[pk[6]], lut[pk[7]]);
++            }
++            FOR_UNROLL (short t = 0; t < N_TOK; ++t) {
++                sumf[row][t] += d * (dot(w0, y0[t]) + dot(w1, y1[t]));
++            }
++        }
++    }
++
++    for (short row = 0; row < NR0 && first_row + row < args.ne01; ++row) {
++        FOR_UNROLL (short t = 0; t < N_TOK; ++t) {
++            const float sum_all = simd_sum(sumf[row][t]);
++            if (tiisg == 0) {
++                dst_base[(uint64_t)t * (uint64_t)args.ne0 + (uint64_t)(first_row + row)] = sum_all;
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_mul_mv_mlx_mxfp8_nt<2>) kernel_mul_mv_mlx_mxfp8_nt_t;
++template [[host_name("kernel_mul_mv_mlx_mxfp8_n2_f32")]] kernel kernel_mul_mv_mlx_mxfp8_nt_t kernel_mul_mv_mlx_mxfp8_nt<2>;
++template [[host_name("kernel_mul_mv_mlx_mxfp8_n3_f32")]] kernel kernel_mul_mv_mlx_mxfp8_nt_t kernel_mul_mv_mlx_mxfp8_nt<3>;
++template [[host_name("kernel_mul_mv_mlx_mxfp8_n4_f32")]] kernel kernel_mul_mv_mlx_mxfp8_nt_t kernel_mul_mv_mlx_mxfp8_nt<4>;
 +
 +[[host_name("kernel_mul_mv_mlx_mxfp8_ksplit_f32")]]
 +kernel void kernel_mul_mv_mlx_mxfp8_ksplit_f32(
