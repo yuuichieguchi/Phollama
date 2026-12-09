@@ -2648,7 +2648,7 @@ void LlamaEngine::scheduler_loop() const {
                 size_t ckpt_pos = find_prefill_checkpoint_pos(csl.req->prompt);
                 size_t chunk_start = csl.prompt_cursor;
                 size_t chunk_end = chunk_start + plans[0].submitted_tokens.size();
-                if (ckpt_pos > chunk_start && ckpt_pos < chunk_end) {
+                if (ckpt_pos >= chunk_start + 128 && ckpt_pos < chunk_end) {
                     std::vector<uint32_t> ckpt_prefix(
                         csl.req->prompt.begin(),
                         csl.req->prompt.begin() + static_cast<ptrdiff_t>(ckpt_pos));

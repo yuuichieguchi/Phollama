@@ -6144,7 +6144,7 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..995932e 100644
+index 973aa9a..9762caa 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -26,6 +26,11 @@
@@ -7208,6 +7208,15 @@ index 973aa9a..995932e 100644
      };
  
      struct binding {
+@@ -769,7 +1444,7 @@ struct llama_moe_cache::impl {
+         size_t bytes  = 0;
+     };
+ 
+-    static constexpr int64_t max_batch = 32;
++    static constexpr int64_t max_batch = 64;
+ 
+     int32_t n_expert_used;
+ 
 @@ -790,6 +1465,8 @@ struct llama_moe_cache::impl {
      float    cpu_share = 0.0f;
      uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -7469,7 +7478,7 @@ index 973aa9a..995932e 100644
          }
          GGML_ASSERT(ggml_is_contiguous(sel));
  
-@@ -1358,24 +2149,56 @@ struct llama_moe_cache::impl {
+@@ -1358,24 +2149,59 @@ struct llama_moe_cache::impl {
  
          ids.resize(ggml_nelements(sel));
          ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
@@ -7509,7 +7518,10 @@ index 973aa9a..995932e 100644
 +
 +        // part of the misses use non-polluting transient GPU scratch slots (when active) or CPU mmap once cache is full
 +        const int32_t n_transient = use_gpu_scratch ? n_scratch : n_zero;
-+        const uint32_t share_q = (has_cpu || use_gpu_scratch) && (g.lru.n_filled - g.lru.n_seeded) >= g.lru.n_slots ? cpu_share_q : 0;
++        const uint32_t warm_share_q = use_gpu_scratch ? 65536u : cpu_share_q;
++        const uint32_t share_q = (has_cpu || use_gpu_scratch) && (g.lru.n_filled - g.lru.n_seeded) >= g.lru.n_slots
++            ? (n_tokens > 8 ? warm_share_q : cpu_share_q)
++            : 0u;
          auto n_cpu = [&](size_t n_miss) {
              const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
              l.cpu_acc = acc & 0xffff;
@@ -7530,7 +7542,7 @@ index 973aa9a..995932e 100644
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
                  cpu_map[e] = -1;
-@@ -1390,21 +2213,59 @@ struct llama_moe_cache::impl {
+@@ -1390,21 +2216,59 @@ struct llama_moe_cache::impl {
          // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
          size_t bytes = 0;
          for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -7593,7 +7605,7 @@ index 973aa9a..995932e 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -1418,19 +2279,204 @@ struct llama_moe_cache::impl {
+@@ -1418,19 +2282,204 @@ struct llama_moe_cache::impl {
          }
  
          if (!uploads.empty()) {
@@ -7800,7 +7812,7 @@ index 973aa9a..995932e 100644
          return true;
      }
  
-@@ -1450,6 +2496,12 @@ struct llama_moe_cache::impl {
+@@ -1450,6 +2499,12 @@ struct llama_moe_cache::impl {
          }
          if (reader) {
              LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
@@ -7813,7 +7825,7 @@ index 973aa9a..995932e 100644
          }
      }
  };
-@@ -1512,6 +2564,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1512,6 +2567,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      g.cb(slots, "ffn_moe_slots", il);
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -7821,7 +7833,7 @@ index 973aa9a..995932e 100644
  
      // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
      ggml_build_forward_expand(g.gf, slots);
-@@ -1546,8 +2599,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -1546,8 +2602,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -7833,7 +7845,7 @@ index 973aa9a..995932e 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-@@ -1562,13 +2616,110 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -1562,13 +2619,110 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
      return true;
  }
  
