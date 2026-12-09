@@ -120,7 +120,8 @@ struct EngineLoadOptions {
     std::string cache_type_v = "f16";
     uint32_t radix_cache_sequences = 16; // Virtual Radix snapshot sequence slots in unified KV pool (0 = active/idle slots only)
 
-    // Speculative Decoding (Draft GGUF Model & Zero-Weight N-gram Prompt Lookup)
+    // Speculative Decoding (Built-In MTP Self-Speculative, Draft GGUF Model & Zero-Weight N-gram Lookup)
+    bool enable_mtp = true;           // Auto-use built-in MTP head (e.g. qwen4exp) when present
     std::string draft_model_path;     // Companion draft GGUF model path (empty = none)
     int32_t draft_gpu_layers = -1;    // GPU layers for draft model (-1 = follow main model)
     bool spec_ngram = false;          // Enable zero-weight N-gram Prompt Lookup speculative decoding

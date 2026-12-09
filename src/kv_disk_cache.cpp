@@ -470,4 +470,78 @@ size_t KvDiskCache::total_bytes() const {
     return total_bytes_;
 }
 
+namespace {
+constexpr uint32_t kPhmtFooterMagic = 0x544D4850u; // 'PHMT' little-endian
+constexpr size_t kPhmtFooterTailBytes = sizeof(uint64_t) * 2 + sizeof(uint32_t);
+} // namespace
+
+std::vector<uint8_t> encode_disk_kv_with_mtp(const std::vector<uint8_t>& ctx_blob,
+                                             const std::vector<float>& mtp_pending_h,
+                                             const std::vector<uint8_t>& mtp_seq_blob) {
+    const uint64_t pending_bytes = static_cast<uint64_t>(mtp_pending_h.size() * sizeof(float));
+    const uint64_t mtp_blob_bytes = static_cast<uint64_t>(mtp_seq_blob.size());
+    std::vector<uint8_t> out;
+    out.resize(ctx_blob.size() + pending_bytes + mtp_blob_bytes + kPhmtFooterTailBytes);
+    size_t off = 0;
+    if (!ctx_blob.empty()) {
+        std::memcpy(out.data() + off, ctx_blob.data(), ctx_blob.size());
+        off += ctx_blob.size();
+    }
+    if (pending_bytes > 0) {
+        std::memcpy(out.data() + off, mtp_pending_h.data(), static_cast<size_t>(pending_bytes));
+        off += static_cast<size_t>(pending_bytes);
+    }
+    if (mtp_blob_bytes > 0) {
+        std::memcpy(out.data() + off, mtp_seq_blob.data(), static_cast<size_t>(mtp_blob_bytes));
+        off += static_cast<size_t>(mtp_blob_bytes);
+    }
+    std::memcpy(out.data() + off, &pending_bytes, sizeof(pending_bytes));
+    off += sizeof(pending_bytes);
+    std::memcpy(out.data() + off, &mtp_blob_bytes, sizeof(mtp_blob_bytes));
+    off += sizeof(mtp_blob_bytes);
+    std::memcpy(out.data() + off, &kPhmtFooterMagic, sizeof(kPhmtFooterMagic));
+    return out;
+}
+
+bool decode_disk_kv_with_mtp(const std::vector<uint8_t>& payload,
+                             std::vector<uint8_t>& out_ctx_blob,
+                             std::vector<float>& out_mtp_pending_h,
+                             std::vector<uint8_t>& out_mtp_seq_blob,
+                             bool& out_has_mtp) {
+    out_has_mtp = false;
+    out_mtp_pending_h.clear();
+    out_mtp_seq_blob.clear();
+    if (payload.size() < kPhmtFooterTailBytes) {
+        out_ctx_blob = payload;
+        return !payload.empty();
+    }
+    uint32_t magic = 0;
+    std::memcpy(&magic, payload.data() + payload.size() - sizeof(uint32_t), sizeof(uint32_t));
+    if (magic != kPhmtFooterMagic) {
+        out_ctx_blob = payload;
+        return true;
+    }
+    uint64_t pending_bytes = 0;
+    uint64_t mtp_blob_bytes = 0;
+    std::memcpy(&pending_bytes, payload.data() + payload.size() - kPhmtFooterTailBytes, sizeof(uint64_t));
+    std::memcpy(&mtp_blob_bytes, payload.data() + payload.size() - kPhmtFooterTailBytes + sizeof(uint64_t), sizeof(uint64_t));
+
+    if ((pending_bytes % sizeof(float)) != 0 ||
+        pending_bytes > payload.size() - kPhmtFooterTailBytes ||
+        mtp_blob_bytes > payload.size() - kPhmtFooterTailBytes - pending_bytes) {
+        return false;
+    }
+    const size_t ctx_size = payload.size() - kPhmtFooterTailBytes - static_cast<size_t>(pending_bytes) - static_cast<size_t>(mtp_blob_bytes);
+    out_ctx_blob.assign(payload.begin(), payload.begin() + static_cast<ptrdiff_t>(ctx_size));
+    out_mtp_pending_h.resize(static_cast<size_t>(pending_bytes / sizeof(float)));
+    if (pending_bytes > 0) {
+        std::memcpy(out_mtp_pending_h.data(), payload.data() + ctx_size, static_cast<size_t>(pending_bytes));
+    }
+    out_mtp_seq_blob.assign(
+        payload.begin() + static_cast<ptrdiff_t>(ctx_size + pending_bytes),
+        payload.begin() + static_cast<ptrdiff_t>(ctx_size + pending_bytes + mtp_blob_bytes));
+    out_has_mtp = true;
+    return true;
+}
+
 } // namespace phollama

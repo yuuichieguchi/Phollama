@@ -154,6 +154,10 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
         lopts.spec_ngram = true;
         return true;
     }
+    if (arg == "--no-mtp") {
+        lopts.enable_mtp = false;
+        return true;
+    }
     if (arg == "--spec-draft-max" && i + 1 < argc) {
         lopts.spec_draft_max = static_cast<uint32_t>(std::stoul(argv[++i]));
         return true;
@@ -244,7 +248,7 @@ Usage:
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
                  [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--radix-seqs <n>]
-                 [--spec-ngram] [--draft-model <gguf>] [--spec-draft-max <n>]
+                 [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--spec-draft-max <n>]
                  [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-cpu-share <0..1>]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
@@ -253,7 +257,7 @@ Usage:
   Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
-               [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--draft-model <gguf>]
+               [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--ctx-size <n>] [--gpu-layers <n>]
@@ -262,7 +266,7 @@ Usage:
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--cache-type-k <dtype>]
-                 [--cache-type-v <dtype>] [--spec-ngram] [--draft-model <gguf>] [--cpu-moe]
+                 [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--cpu-moe]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
 
@@ -698,7 +702,12 @@ int main(int argc, char** argv) {
                     prompt.insert(prompt.end(), seed_toks.begin(), seed_toks.begin() + static_cast<ptrdiff_t>(take));
                 }
 
-                const bool spec_configured = lopts.spec_ngram || !lopts.draft_model_path.empty();
+                bool has_mtp = false;
+                if (eng->metadata().extra_details.count("mtp_enabled") &&
+                    eng->metadata().extra_details.at("mtp_enabled").is_bool()) {
+                    has_mtp = eng->metadata().extra_details.at("mtp_enabled").as_bool(false);
+                }
+                const bool spec_configured = has_mtp || lopts.spec_ngram || !lopts.draft_model_path.empty();
 
                 phollama::SamplingParams sp;
                 sp.temperature = 0.0f;

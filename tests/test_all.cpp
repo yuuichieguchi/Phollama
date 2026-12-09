@@ -3135,6 +3135,108 @@ void test_layer_major_prefill_equivalence(const std::string& tmp_dir) {
     CHECK(res_layer_major.token_ids == res_baseline.token_ids);
     CHECK(res_layer_major.text == res_baseline.text);
 }
+
+void test_mtp_helpers_and_engine_flag(const std::string& tmp_dir) {
+    std::cout << "[28/28] Testing MTP BF16 concat/Q4_0 helpers, PHMT disk KV footer & enable_mtp flag...\n";
+
+    // 1. concat_cols_bf16: 2 rows, A=[r, 2], B=[r, 3] -> Out=[r, 5]
+    {
+        auto f32_to_bf16_u16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+        std::vector<uint16_t> a = {f32_to_bf16_u16(1.0f), f32_to_bf16_u16(2.0f),
+                                   f32_to_bf16_u16(3.0f), f32_to_bf16_u16(4.0f)};
+        std::vector<uint16_t> b = {f32_to_bf16_u16(-1.0f), f32_to_bf16_u16(-2.0f), f32_to_bf16_u16(-3.0f),
+                                   f32_to_bf16_u16(-4.0f), f32_to_bf16_u16(-5.0f), f32_to_bf16_u16(-6.0f)};
+        std::vector<uint16_t> out(2 * 5, 0);
+        phollama::concat_cols_bf16(
+            reinterpret_cast<const uint8_t*>(a.data()), 2,
+            reinterpret_cast<const uint8_t*>(b.data()), 3,
+            reinterpret_cast<uint8_t*>(out.data()), 2);
+        CHECK(out[0] == a[0] && out[1] == a[1] && out[2] == b[0] && out[3] == b[1] && out[4] == b[2]);
+        CHECK(out[5] == a[2] && out[6] == a[3] && out[7] == b[3] && out[8] == b[4] && out[9] == b[5]);
+    }
+
+    // 2. quantize_bf16_rows_to_q4_0 accuracy: cosine similarity > 0.995
+    {
+        constexpr size_t n_rows = 4;
+        constexpr size_t n_cols = 64;
+        std::vector<float> orig(n_rows * n_cols);
+        std::vector<uint16_t> bf16(n_rows * n_cols);
+        for (size_t i = 0; i < orig.size(); ++i) {
+            float v = std::sin(static_cast<float>(i) * 0.173f) * 1.5f;
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            uint16_t b = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            bf16[i] = b;
+            uint32_t u2 = static_cast<uint32_t>(b) << 16;
+            std::memcpy(&orig[i], &u2, 4);
+        }
+        std::vector<uint8_t> q4(n_rows * (n_cols / 32) * 18, 0);
+        phollama::quantize_bf16_rows_to_q4_0(reinterpret_cast<const uint8_t*>(bf16.data()), q4.data(), n_rows, n_cols);
+
+        const auto* traits = ggml_get_type_traits(GGML_TYPE_Q4_0);
+        CHECK(traits && traits->to_float != nullptr);
+        std::vector<float> deq(n_rows * n_cols, 0.0f);
+        traits->to_float(q4.data(), deq.data(), n_rows * n_cols);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < orig.size(); ++i) {
+            dot += static_cast<double>(orig[i]) * static_cast<double>(deq[i]);
+            na += static_cast<double>(orig[i]) * static_cast<double>(orig[i]);
+            nb += static_cast<double>(deq[i]) * static_cast<double>(deq[i]);
+        }
+        double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+        CHECK(cos_sim > 0.995);
+    }
+
+    // 3. encode_disk_kv_with_mtp / decode_disk_kv_with_mtp round-trip & passthrough
+    {
+        std::vector<uint8_t> ctx_b = {10, 20, 30, 40, 50};
+        std::vector<float> pend_h = {1.25f, -2.5f, 3.75f, 4.0f};
+        std::vector<uint8_t> mtp_b = {99, 88, 77};
+        auto enc = phollama::encode_disk_kv_with_mtp(ctx_b, pend_h, mtp_b);
+
+        std::vector<uint8_t> dec_ctx, dec_mtp;
+        std::vector<float> dec_h;
+        bool has_mtp = false;
+        CHECK(phollama::decode_disk_kv_with_mtp(enc, dec_ctx, dec_h, dec_mtp, has_mtp));
+        CHECK(has_mtp);
+        CHECK(dec_ctx == ctx_b);
+        CHECK(dec_h == pend_h);
+        CHECK(dec_mtp == mtp_b);
+
+        // Plain non-PHMT payload passthrough
+        bool has_mtp2 = true;
+        CHECK(phollama::decode_disk_kv_with_mtp(ctx_b, dec_ctx, dec_h, dec_mtp, has_mtp2));
+        CHECK(!has_mtp2);
+        CHECK(dec_ctx == ctx_b);
+    }
+
+    // 4. LlamaEngine enable_mtp true vs false equivalence on toy GGUF
+    {
+        std::string gguf_path = tmp_dir + "/mtp_flag_toy.gguf";
+        create_toy_gguf_llama_model(gguf_path, 909);
+
+        auto run_with_mtp = [&](bool en_mtp) {
+            phollama::EngineLoadOptions lopts;
+            lopts.context_size = 256;
+            lopts.n_parallel = 1;
+            lopts.persist_kv_cache = false;
+            lopts.enable_mtp = en_mtp;
+            phollama::LlamaEngine eng(gguf_path, lopts);
+            phollama::SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = 12;
+            return eng.generate(eng.tokenize("Hello world", true), sp);
+        };
+        auto r0 = run_with_mtp(false);
+        auto r1 = run_with_mtp(true);
+        CHECK(r0.token_ids == r1.token_ids);
+        CHECK(r0.text == r1.text);
+    }
+}
 #endif
 
 } // namespace
@@ -3200,6 +3302,7 @@ int main(int argc, char** argv) {
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     test_kv_disk_cache_persistence(tmp_dir);
     test_layer_major_prefill_equivalence(tmp_dir);
+    test_mtp_helpers_and_engine_flag(tmp_dir);
 #endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";

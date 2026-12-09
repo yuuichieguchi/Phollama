@@ -66,4 +66,15 @@ private:
     size_t total_bytes_ = 0;
 };
 
+// Append / extract optional MTP pending hidden state + MTP sequence KV state footer ('PHMT') on disk KV blobs
+std::vector<uint8_t> encode_disk_kv_with_mtp(const std::vector<uint8_t>& ctx_blob,
+                                             const std::vector<float>& mtp_pending_h,
+                                             const std::vector<uint8_t>& mtp_seq_blob);
+
+bool decode_disk_kv_with_mtp(const std::vector<uint8_t>& payload,
+                             std::vector<uint8_t>& out_ctx_blob,
+                             std::vector<float>& out_mtp_pending_h,
+                             std::vector<uint8_t>& out_mtp_seq_blob,
+                             bool& out_has_mtp);
+
 } // namespace phollama
