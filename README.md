@@ -113,48 +113,32 @@ Measured directly on Ollama's SafeTensors/MLX (`nvfp4` / `mxfp8`) model store wi
 | **`qwen4:35b-a3b`** (`4,061` tok cold ChatML) | `--batch-size 2048 --cpu-moe --moe-cache-mib 4096 --lazy-mode on` + `q8_0` KV | **`80,951.92 ms`** | `1.22 tok/s` | Single-pass Weight-Stationary prefill (`21.67 GiB` Direct I/O total) + `4,047`-tok `.kvcache` checkpoint saved |
 | **`qwen4:35b-a3b`** (`4,069` tok warm restart) | Fresh process with shared `4,047`-tok system prompt | **`13,835.14 ms`** (**5.85x faster**) | **`1.47 tok/s`** | **`4,047/4,069 tok (disk)`** hit from `~/.cache/phollama/kv` (`5.50 GiB` Direct I/O read) |
 
-## Recommended Launch Profiles
+## Recommended Launch Profiles (Where Ollama OOMs, Times Out, or Can't Run)
 
-### 1. Local Coding Agent Daemon (Claude Code & OpenAI Codex CLI)
+### 1. 35B+ MoE (`qwen4:35b-a3b`, `33+ GiB`) on a 32 GB Mac — Even From an External SSD, Without OOM or 300s Timeouts
 
-Best all-around profile for `16–32 GB` Apple Silicon Macs: automatic Metal GPU offload + auto P-core threads + `q8_0` quantized KV + 16-branch Radix Prefix Cache + zero-VRAM N-gram speculative decoding + Answer Room guard so `<think>` blocks never starve tool calls or final answers.
-
-```sh
-./build/Phollama serve \
-  --models-dir ./models \
-  --port 11435 \
-  --parallel 4 \
-  --ctx-size 16384 \
-  --cache-type-k q8_0 --cache-type-v q8_0 \
-  --radix-seqs 16 \
-  --spec-ngram --spec-draft-max 8 \
-  --answer-room-tokens 512 \
-  --warmup
-```
-
-- **Claude Code & Anthropic SDK clients**: Point your Anthropic base URL to `http://localhost:11435` (serves `http://localhost:11435/v1/messages` and `http://localhost:11435/v1/messages/count_tokens`, accepting any local placeholder API key unless `--api-key` is configured).
-- **OpenAI Codex CLI & OpenAI SDK clients**: Point your OpenAI base URL to `http://localhost:11435/v1` (serves `http://localhost:11435/v1/responses` and `http://localhost:11435/v1/chat/completions`).
-
-### 2. 7B–32B Target + 0.5B Companion Draft Speculative Decoding
-
-Ideal when running `7B`, `14B`, or `32B` dense coding or reasoning models and generating greenfield code or long answers where prompt N-gram overlap is low:
+Ollama attempts to materialize weights + full runtime buffers across memory, triggering OOM or swap thrashing on `32 GB` unified memory—and on external SSDs, multi-pass prefill repeatedly re-reads multi-gigabyte expert weights until agent clients hit 300s timeouts while restarts wipe prompt KV state. Phollama pins cold experts to `mmap` + Direct I/O (`F_NOCACHE`), runs Weight-Stationary single-pass prefill (`--batch-size 2048`), streams `10+ GiB` PLE tables on demand (`--lazy-mode on`), and restores shared system prompts in seconds from Persistent Disk KV Cache:
 
 ```sh
 ./build/Phollama serve \
-  --model ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf \
-  --draft-model ./models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf \
-  --spec-draft-max 6 \
+  --model /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --port 11435 \
-  --parallel 2 \
-  --ctx-size 16384 \
+  --ollama-compat \
+  --parallel 1 \
+  --ctx-size 32768 \
+  --batch-size 2048 \
+  --load-mode mmap \
+  --cpu-moe \
+  --moe-cache-mib 4096 \
+  --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
-  --radix-seqs 16 \
-  --warmup
+  --kv-cache-dir ~/.cache/phollama/kv \
+  --kv-cache-max-mib 4096
 ```
 
-### 3. Ultra-Long Context (32K–128K) & High-Concurrency Multi-Slot Serving
+### 2. Ultra-Long Context (`32K`) Multi-Slot Coding Agents on 16–32 GB RAM (Asymmetric `q8_0/q4_0` KV + 24-Branch Radix + Disk KV)
 
-Uses asymmetric `K=q8_0, V=q4_0` KV quantization (`2.46x` KV memory reduction) to fit deep repository-wide contexts across concurrent agent slots:
+Standard 4-slot serving in Ollama duplicates full `32K` KV buffers and re-prefills large shared repository/system prompts on branch switches or daemon restarts. Phollama combines asymmetric `K=q8_0, V=q4_0` KV quantization (`2.46x` smaller KV), 24-branch zero-copy Radix sharing (`--radix-seqs 24`), persistent disk KV, zero-VRAM N-gram speculation (`--spec-ngram`), and thinking-budget protection:
 
 ```sh
 ./build/Phollama serve \
@@ -169,16 +153,35 @@ Uses asymmetric `K=q8_0, V=q4_0` KV quantization (`2.46x` KV memory reduction) t
   --ollama-compat --warmup
 ```
 
-### 4. Large 30B+ MoE Models on 32 GB Unified Memory (Weight-Stationary + Direct I/O + Persistent Disk KV)
+- **Claude Code & Anthropic SDK clients**: Point base URL to `http://localhost:11435` (`/v1/messages`, `/v1/messages/count_tokens`).
+- **OpenAI Codex CLI & OpenAI SDK clients**: Point base URL to `http://localhost:11435/v1` (`/v1/responses`, `/v1/chat/completions`).
 
-Keeps dense attention, routers, quantized KV cache, and a hot-expert cache on Metal GPU while pinning cold MoE expert weights and sharded PLE tables to `mmap` + Direct-I/O CPU RAM. Weight-Stationary Prefill reads cold MoE layers only once on cold prompts, and Persistent Disk KV Cache (`~/.cache/phollama/kv` by default; configurable via `--kv-cache-dir`, `--kv-cache-max-mib`, `--no-persist-kv`) skips prefilling repeated system prompts across restarts:
+### 3. 2x–3x Faster 14B–32B Greenfield Generation via Companion Draft Speculative Decoding (Not Supported in Ollama)
+
+Ollama has no companion draft-model speculative decoding. Phollama pairs a lightweight `0.5B` draft GGUF (`--draft-model`) with a heavy `14B–32B` target (`91.8%–98.8%` acceptance, adaptive `--spec-draft-max`, exact greedy/stochastic verification):
 
 ```sh
 ./build/Phollama serve \
-  --model /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --model ./models/qwen2.5-coder-32b-instruct-q4_k_m.gguf \
+  --draft-model ./models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf \
+  --spec-draft-max 6 \
   --port 11435 \
-  --ollama-compat \
-  --parallel 1 \
+  --parallel 2 \
+  --ctx-size 16384 \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --radix-seqs 16 \
+  --warmup
+```
+
+### 4. Direct Zero-Conversion Serving of Raw HuggingFace SafeTensors Directories (No GGUF Conversion, No 2x Disk Duplication)
+
+Ollama requires converting/repacking HuggingFace SafeTensors checkpoints into Modelfile/GGUF blobs, doubling `20–70 GB` of SSD consumption. Phollama `mmap`s raw HuggingFace SafeTensors directories (`config.json` + `*.safetensors`) and Ollama MLX stores directly onto Metal GPU—even over zero-overhead Unix Domain Sockets (`--socket`) or `--stdio`:
+
+```sh
+./build/Phollama serve \
+  --model /path/to/hf-safetensors-dir \
+  --socket /tmp/Phollama.sock \
+  --parallel 2 \
   --ctx-size 32768 \
   --batch-size 2048 \
   --load-mode mmap \
@@ -188,56 +191,49 @@ Keeps dense attention, routers, quantized KV cache, and a hot-expert cache on Me
   --cache-type-k q8_0 --cache-type-v q8_0
 ```
 
-You can also host an entire Ollama model store at once with `--models-dir /path/to/ollama/models --max-loaded-models 1`. SafeTensors models and Ollama blobs are `mmap`-mapped directly in native `GGML_TYPE_MLX_NVFP4` / `GGML_TYPE_MLX_MXFP8` format with zero GGUF conversion or disk duplication.
-
 ## Quick Start
 
-### 1. Pull, Inspect, List, or Run Models
+### 1. Run a 35B MoE (`33+ GiB`) on 32 GB RAM With Persistent Disk KV Across Process Restarts
 
 ```sh
-# Pull a GGUF model from HuggingFace Hub with resume & magic verification
-./build/Phollama pull hf://Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M --models-dir ./models
-
-# List or inspect any .phuf, .gguf, HuggingFace SafeTensors dir, or Ollama store
-./build/Phollama models --models-dir ./models
-./build/Phollama models --models-dir /path/to/ollama/models
-./build/Phollama inspect ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf
-
-# Run interactive/chat inference (GGUF or SafeTensors/Ollama manifest)
-./build/Phollama run ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf --chat -p "Explain PHOTON in 3 bullets"
+# Process 1 (cold): single-pass Weight-Stationary prefill + saves system-prompt checkpoint to ~/.cache/phollama/kv
 ./build/Phollama run /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --chat --cpu-moe --moe-cache-mib 4096 --cache-type-k q8_0 --cache-type-v q8_0 \
-  --ctx-size 4096 --max-tokens 256 -p "Hello"
+  --chat --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
+  --system "$(cat system_prompt.txt)" -p "Summarize the architecture."
 
-# Host an entire Ollama store (both legacy GGUF & modern SafeTensors) with Ollama-compatible endpoints
-./build/Phollama serve --models-dir /path/to/ollama/models --port 11435 --ollama-compat --max-loaded-models 1
-
-# Benchmark GGUF Cold Prefill vs Prefix-Cached Prefill (or PHOTON HierGen vs RecGen)
-./build/Phollama bench --model ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf --prompt-tokens 128 --gen-tokens 64
+# Process 2 (fresh restart, different question): restores shared system KV directly from disk (5.85x faster prefill)
+./build/Phollama run /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --chat --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
+  --system "$(cat system_prompt.txt)" -p "List potential bottlenecks."
 ```
 
-### 2. Serve Multiple Models with Continuous Batching, Radix KV, Speculative & MoE Tiering
+### 2. Run a Raw HuggingFace SafeTensors Directory Directly Without GGUF Conversion
 
 ```sh
-# Serve .phuf and .gguf models with quantized KV cache, Radix prefix sharing, N-gram speculation & thinking budget
-./build/Phollama serve --models-dir ./models --port 11435 --parallel 4 \
-  --radix-seqs 16 --cache-type-k q8_0 --cache-type-v q8_0 \
-  --spec-ngram --spec-draft-max 6 --reasoning-budget 2048 --answer-room --ollama-compat
-
-# Run large MoE models beyond GPU VRAM with Strata-style CPU/RAM expert tiering & hot-expert VRAM cache
-./build/Phollama serve --model ./models/moe-model.gguf --port 11435 \
-  --cpu-moe --moe-cache-mib 2048 --moe-cache-cpu-share 0.5 --warmup
-
-# Or serve over Unix Domain Socket or stdio pipes for coding agents (Claude Code, Codex CLI, etc.)
-./build/Phollama serve --models-dir ./models --socket /tmp/Phollama.sock --parallel 4
-./build/Phollama serve --models-dir ./models --stdio
+./build/Phollama run /path/to/hf-safetensors-dir \
+  --chat --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
+  -p "Refactor this C++20 scheduler loop cleanly."
 ```
 
-### 3. Generate a Toy PHOTON Model or Convert SafeTensors -> PHUF
+### 3. Accelerate 14B–32B Decode With Companion Draft or Zero-VRAM N-gram Speculation
 
 ```sh
-./build/Phollama init-toy --out photon-toy.phuf --quant q8_0
+# Draft-model speculative decoding for greenfield generation
+./build/Phollama run ./models/qwen2.5-coder-32b-instruct-q4_k_m.gguf \
+  --draft-model ./models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf --spec-draft-max 6 \
+  --chat -p "Write a lock-free SPSC ring buffer in C++20."
 
+# Zero-VRAM N-gram prompt-lookup speculation for code edits / refactoring
+./build/Phollama run ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf \
+  --spec-ngram --spec-draft-max 8 --chat -p "Update only the move constructor in this class."
+```
+
+### 4. Run Native PHOTON Hierarchical Models (`.phuf`, Unsupported in Ollama)
+
+```sh
 python3 scripts/export_pytorch_to_safetensors.py \
   --checkpoint path/to/photon_weights.pt \
   --config path/to/config.json \
@@ -245,6 +241,7 @@ python3 scripts/export_pytorch_to_safetensors.py \
   --out-dir ./photon_hf_dir
 
 ./build/Phollama convert --in ./photon_hf_dir --out ./photon-model-q8.phuf --quant q8_0
+./build/Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical context compression."
 ```
 
 ## License
