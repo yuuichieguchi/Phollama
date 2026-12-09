@@ -657,8 +657,21 @@ index 587ff56..f30e7ff 100644
  )
  
  if (GGML_METAL_EMBED_LIBRARY)
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index b538b1a..1e4b8b3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -19,6 +19,8 @@ const char * ggml_metal_get_name(ggml_metal_t ctx);
+ 
+ void ggml_metal_synchronize(ggml_metal_t ctx);
+ 
++void * ggml_metal_tensor_shared_ptr(const struct ggml_tensor * tensor, size_t offset, size_t size);
++
+ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b350677..281307b 100644
+index b350677..82e8001 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
 @@ -82,8 +82,54 @@
@@ -763,12 +776,18 @@ index b350677..281307b 100644
      }
  }
  
-@@ -324,53 +396,95 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+@@ -323,54 +395,138 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+     return ggml_metal_buffer_get_id(buffer->context, t);
  }
  
- void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-+    if (size == 0) {
-+        return;
+-void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++void * ggml_metal_tensor_shared_ptr(const struct ggml_tensor * tensor, size_t offset, size_t size) {
++    if (tensor == NULL) {
++        return NULL;
++    }
++    ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    if (buffer == NULL) {
++        return NULL;
 +    }
      @autoreleasepool {
 -        // wrap the source data into a Metal buffer
@@ -778,7 +797,25 @@ index b350677..281307b 100644
 -                                                   options:MTLResourceStorageModeShared];
 -
 -        GGML_ASSERT(buf_src);
--
++        struct ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(tensor);
++        id<MTLBuffer> mtl = (id<MTLBuffer>) bid.metal;
++        if (mtl == nil || [mtl storageMode] != MTLStorageModeShared) {
++            return NULL;
++        }
++        const size_t len = [mtl length];
++        void * contents = [mtl contents];
++        if (contents == NULL || bid.offs > len || offset > len - bid.offs || size > len - bid.offs - offset) {
++            return NULL;
++        }
++        return (uint8_t *) contents + bid.offs + offset;
++    }
++}
+ 
++void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (size == 0) {
++        return;
++    }
++    @autoreleasepool {
          struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
          if (bid_dst.metal == nil) {
              GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
@@ -883,12 +920,43 @@ index b350677..281307b 100644
  }
  
  void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    if (size == 0) {
++        return;
++    }
      @autoreleasepool {
++        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
++        if (bid_src.metal == nil) {
++            GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
++        }
++
++        id<MTLBuffer> mtl_src = (id<MTLBuffer>) bid_src.metal;
++        if (size <= 65536 && [mtl_src storageMode] == MTLStorageModeShared) {
++            ggml_metal_synchronize(ctx);
++            const size_t len = [mtl_src length];
++            const void * contents = [mtl_src contents];
++            if (contents != NULL && bid_src.offs <= len && offset <= len - bid_src.offs && size <= len - bid_src.offs - offset) {
++                memcpy(data, (const uint8_t *) contents + bid_src.offs + offset, size);
++                return;
++            }
++        }
++
 +        ggml_metal_flush_blit(ctx);
          id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
          id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
                                                            length:size
-@@ -424,6 +538,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+@@ -379,11 +535,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+ 
+         GGML_ASSERT(buf_dst);
+ 
+-        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
+-        if (bid_src.metal == nil) {
+-            GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
+-        }
+-
+         bid_src.offs += offset;
+ 
+         // queue the copy operation into the queue of the Metal context
+@@ -424,6 +575,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
              return false;
          }
  
@@ -921,7 +989,7 @@ index b350677..281307b 100644
          id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
          id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
  
-@@ -481,6 +621,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -481,6 +658,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          return GGML_STATUS_SUCCESS;
      }
  
@@ -934,7 +1002,7 @@ index b350677..281307b 100644
      // number of nodes encoded by the main thread (empirically determined)
      const int n_main = MAX(64, 0.1*gf->n_nodes);
  
-@@ -566,10 +712,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -566,10 +749,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
          // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
          // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
@@ -955,7 +1023,7 @@ index b350677..281307b 100644
                  // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                  int i1 = i0;
                  while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-@@ -601,6 +756,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -601,6 +793,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                  [ctx->cmd_bufs_ext addObject:cmd_buf];
  
                  ctx->cmd_buf_last = cmd_buf;
@@ -964,7 +1032,7 @@ index b350677..281307b 100644
  
                  i0 = i1;
              }
-@@ -738,6 +895,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+@@ -738,6 +932,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
  
  void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -981,7 +1049,7 @@ index b350677..281307b 100644
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
-@@ -754,6 +921,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+@@ -754,6 +958,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
  
  void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -1629,6 +1697,38 @@ index a5010b9..2c58e53 100644
          auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
  
          const int nr0 = pipeline.nr0;
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index bcd70c7..5d5c6a2 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -1017,10 +1017,27 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
+     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
+ }
+ 
++static void * ggml_backend_metal_tensor_shared_ptr(const struct ggml_tensor * tensor, size_t offset, size_t size) {
++    if (tensor == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    if (buffer == nullptr || !ggml_backend_buffer_is_metal(buffer)) {
++        return nullptr;
++    }
++    if (!ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context)) {
++        return nullptr;
++    }
++    return ggml_metal_tensor_shared_ptr(tensor, offset, size);
++}
++
+ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_metal_get_features;
+     }
++    if (strcmp(name, "ggml_backend_metal_tensor_shared_ptr") == 0) {
++        return (void *)ggml_backend_metal_tensor_shared_ptr;
++    }
+     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
+         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
+     }
 diff --git b/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
 new file mode 100644
 index 0000000..a5708a5
@@ -5140,21 +5240,22 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..a215ac7 100644
+index 973aa9a..9daa8f9 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -26,6 +26,10 @@
+@@ -26,6 +26,11 @@
  
  #if defined(__linux__)
  #include <unistd.h>
 +#elif defined(__APPLE__)
 +#include <fcntl.h>
 +#include <mach/mach.h>
++#include <sys/resource.h>
 +#include <unistd.h>
  #elif defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
  #ifndef NOMINMAX
-@@ -398,6 +402,16 @@ static size_t llama_moe_cache_mem_available() {
+@@ -398,6 +403,16 @@ static size_t llama_moe_cache_mem_available() {
          cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
      }
      return avail;
@@ -5171,7 +5272,7 @@ index 973aa9a..a215ac7 100644
  #elif defined(_WIN32)
      MEMORYSTATUSEX st;
      st.dwLength = sizeof(st);
-@@ -431,13 +445,73 @@ struct moe_cache_reader {
+@@ -431,13 +446,74 @@ struct moe_cache_reader {
          const uint8_t * addr;
          size_t size;
          size_t align;
@@ -5183,7 +5284,7 @@ index 973aa9a..a215ac7 100644
 +#if defined(__APPLE__)
 +    // Bounded LRU pool of open read-only F_NOCACHE file descriptors so SafeTensors models
 +    // with 1000+ shards never exhaust RLIMIT_NOFILE or pollute macOS unified page cache
-+    static constexpr size_t kMaxOpenFds = 64;
++    size_t max_open_fds = 64;
 +    struct fd_entry {
 +        size_t   file_idx  = 0;
 +        int      fd        = -1;
@@ -5208,7 +5309,8 @@ index 973aa9a..a215ac7 100644
 +            return -1;
 +        }
 +        fcntl(fd, F_NOCACHE, 1);
-+        if (fd_pool.size() >= kMaxOpenFds) {
++        fcntl(fd, F_RDAHEAD, 0);
++        if (fd_pool.size() >= max_open_fds) {
 +            size_t victim = SIZE_MAX;
 +            for (size_t i = 0; i < fd_pool.size(); ++i) {
 +                if (fd_pool[i].in_flight == 0 && (victim == SIZE_MAX || fd_pool[i].last_used < fd_pool[victim].last_used)) {
@@ -5245,15 +5347,20 @@ index 973aa9a..a215ac7 100644
          size_t          offs;   // aligned
          size_t          size;   // aligned
          size_t          n_need; // bytes that must be read, less than size at the end of the file
-@@ -458,6 +532,7 @@ struct moe_cache_reader {
+@@ -456,8 +532,12 @@ struct moe_cache_reader {
+         bool                 busy;
+     };
  
++    using tensor_shared_ptr_fn_t = void * (*)(const ggml_tensor *, size_t, size_t);
++
      struct stage {
          ggml_backend_buffer_ptr buf;
 +        void * raw_mem = nullptr; // owned aligned host memory if dev host_buft is null (macOS Metal)
++        tensor_shared_ptr_fn_t shared_ptr_fn = nullptr;
          std::vector<slot> slots;
          size_t next = 0; // slot of the next piece
      };
-@@ -467,6 +542,11 @@ struct moe_cache_reader {
+@@ -467,6 +547,11 @@ struct moe_cache_reader {
      bool   ok    = true; // false after a failed read, then the uploads read through mmap
      size_t bytes = 0;    // read with direct I/O
  
@@ -5265,12 +5372,23 @@ index 973aa9a..a215ac7 100644
      // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
      std::vector<std::thread> workers;
      std::mutex mutex;
-@@ -479,9 +559,14 @@ struct moe_cache_reader {
+@@ -479,9 +564,25 @@ struct moe_cache_reader {
      bool   stop    = false;
  
      moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
 -#if defined(__linux__) || defined(_WIN32)
 +#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
++#if defined(__APPLE__)
++        {
++            struct rlimit rl = {};
++            if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
++                const size_t avail = rl.rlim_cur > 192 ? (size_t) rl.rlim_cur - 128 : 64;
++                max_open_fds = std::max<size_t>(64, std::min<size_t>(512, avail));
++            } else {
++                max_open_fds = 512;
++            }
++        }
++#endif
          size_t align_max = 1;
          for (const auto & m : model.get_mappings()) {
 +#if defined(__APPLE__)
@@ -5281,7 +5399,7 @@ index 973aa9a..a215ac7 100644
              auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
              const size_t align = f->read_alignment();
              if (!f->has_direct_io() || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
-@@ -498,31 +583,59 @@ struct moe_cache_reader {
+@@ -498,31 +599,61 @@ struct moe_cache_reader {
              const int fd = f->file_id();
  #endif
              align_max = std::max(align_max, align);
@@ -5330,6 +5448,8 @@ index 973aa9a..a215ac7 100644
 -            st.buf = std::move(buf);
 +            st.buf     = std::move(buf);
 +            st.raw_mem = raw_mem;
++            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++            st.shared_ptr_fn = reg ? (tensor_shared_ptr_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tensor_shared_ptr") : nullptr;
              for (int32_t i = 0; i < n_slots; ++i) {
                  st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
              }
@@ -5346,7 +5466,7 @@ index 973aa9a..a215ac7 100644
  #else
          GGML_UNUSED(model);
          GGML_UNUSED(backends);
-@@ -550,26 +663,58 @@ struct moe_cache_reader {
+@@ -550,26 +681,58 @@ struct moe_cache_reader {
                      ggml_backend_event_free(s.event);
                  }
              }
@@ -5382,14 +5502,14 @@ index 973aa9a..a215ac7 100644
 +    ssize_t find_idx(const uint8_t * p, size_t size) const {
 +        if (files.empty() || p == nullptr) {
 +            return -1;
-         }
--        return nullptr;
++        }
 +        auto it = std::upper_bound(files.begin(), files.end(), p, [](const uint8_t * addr, const file & f) {
 +            return addr < f.addr;
 +        });
 +        if (it == files.begin()) {
 +            return -1;
-+        }
+         }
+-        return nullptr;
 +        --it;
 +        if (p >= it->addr && (size_t) (p - it->addr) <= it->size && size <= it->size - (size_t) (p - it->addr)) {
 +            return (ssize_t) (it - files.begin());
@@ -5414,7 +5534,7 @@ index 973aa9a..a215ac7 100644
          size_t done = 0;
          while (done < p.n_need) {
  #ifdef _WIN32
-@@ -579,22 +724,25 @@ struct moe_cache_reader {
+@@ -579,34 +742,41 @@ struct moe_cache_reader {
              ov.OffsetHigh = (DWORD) (offs >> 32);
              ov.hEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
              if (ov.hEvent == nullptr) {
@@ -5446,9 +5566,10 @@ index 973aa9a..a215ac7 100644
              }
  #endif
              if (done + (size_t) n >= p.n_need) {
-@@ -602,11 +750,15 @@ struct moe_cache_reader {
+                 break;
              }
-             const size_t next = (done + (size_t) n) & ~(p.align - 1);
+-            const size_t next = (done + (size_t) n) & ~(p.align - 1);
++            const size_t next = p.align > 1 ? ((done + (size_t) n) & ~(p.align - 1)) : (done + (size_t) n);
              if (next <= done) {
 -                return false;
 +                ok_read = false;
@@ -5464,7 +5585,7 @@ index 973aa9a..a215ac7 100644
  #else
          GGML_UNUSED(p);
          return false;
-@@ -630,36 +782,153 @@ struct moe_cache_reader {
+@@ -630,36 +800,239 @@ struct moe_cache_reader {
          }
      }
  
@@ -5563,6 +5684,92 @@ index 973aa9a..a215ac7 100644
  
 -        // the workers are idle between uploads
 -        pieces.clear();
++#if defined(__APPLE__)
++        if (!has_prefetch && st.shared_ptr_fn != nullptr) {
++            std::vector<piece> uma_pieces;
++            std::vector<range> fallback_ranges;
++            bool all_mapped_have_uma = true;
++            for (const range & r : ranges) {
++                if (abort_cb && abort_cb(abort_ud)) {
++                    return;
++                }
++                if (r.size == 0) {
++                    continue;
++                }
++                const ssize_t fidx = find_idx(r.src, r.size);
++                if (fidx < 0) {
++                    fallback_ranges.push_back(r);
++                    continue;
++                }
++                uint8_t * dst_uma = (uint8_t *) st.shared_ptr_fn(r.dst, r.offs, r.size);
++                if (dst_uma == nullptr) {
++                    all_mapped_have_uma = false;
++                    break;
++                }
++                const file & f = files[(size_t) fidx];
++                const size_t base_offs = (size_t) (r.src - f.addr);
++                for (size_t done = 0; done < r.size; ) {
++                    const size_t n = std::min(r.size - done, slot_size);
++                    uma_pieces.push_back({
++                        f.fd, (size_t) fidx, base_offs + done, n, n, 1,
++                        dst_uma + done, r.dst, r.offs + done, r.src + done, 0, n
++                    });
++                    done += n;
++                }
++            }
++
++            if (all_mapped_have_uma) {
++                if (!uma_pieces.empty()) {
++                    // Ensure all prior GPU work/blits touching destination tensors finished before CPU pread writes UMA memory
++                    ggml_backend_synchronize(backend);
++                    pieces = std::move(uma_pieces);
++                    {
++                        std::lock_guard<std::mutex> lock(mutex);
++                        state.assign(pieces.size(), 0);
++                        n_ready = pieces.size();
++                        n_taken = 0;
++                    }
++                    cv_work.notify_all();
++
++                    for (size_t i = 0; i < pieces.size(); ++i) {
++                        if (abort_cb && abort_cb(abort_ud)) {
++                            std::unique_lock<std::mutex> lock(mutex);
++                            const size_t n_stop = std::max(i, n_taken);
++                            if (n_ready > n_stop) {
++                                n_ready = n_stop;
++                            }
++                            for (size_t j = 0; j < n_stop; ++j) {
++                                cv_done.wait(lock, [&] { return state[j] != 0; });
++                            }
++                            return;
++                        }
++                        {
++                            std::unique_lock<std::mutex> lock(mutex);
++                            cv_done.wait(lock, [&] { return state[i] != 0; });
++                        }
++                        const piece & p = pieces[i];
++                        if (state[i] == 1) {
++                            bytes += p.n;
++                        } else {
++                            if (ok) {
++                                LLAMA_LOG_WARN("%s: direct I/O UMA read failed, reading the experts through mmap from now on\n", __func__);
++                                ok = false;
++                            }
++                            ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
++                        }
++                    }
++                }
++                for (const range & r : fallback_ranges) {
++                    if (abort_cb && abort_cb(abort_ud)) {
++                        return;
++                    }
++                    ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++                }
++                return;
++            }
++        }
++#endif
++
 +        std::vector<piece> next_pieces;
          for (const range & r : ranges) {
 -            const file * f = find(r.src, r.size);
@@ -5628,7 +5835,7 @@ index 973aa9a..a215ac7 100644
              std::lock_guard<std::mutex> lock(mutex);
              state.assign(pieces.size(), 0);
              n_ready = 0;
-@@ -667,8 +936,16 @@ struct moe_cache_reader {
+@@ -667,8 +1040,16 @@ struct moe_cache_reader {
          }
  
          // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
@@ -5646,7 +5853,7 @@ index 973aa9a..a215ac7 100644
              while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
                  slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
                  if (s.busy) {
-@@ -709,7 +986,9 @@ struct moe_cache_reader {
+@@ -709,7 +1090,9 @@ struct moe_cache_reader {
              }
          }
  
@@ -5657,7 +5864,7 @@ index 973aa9a..a215ac7 100644
      }
  };
  
-@@ -735,6 +1014,7 @@ struct llama_moe_cache::impl {
+@@ -735,6 +1118,7 @@ struct llama_moe_cache::impl {
          std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
          std::vector<int32_t> layers;
          std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
@@ -5665,7 +5872,7 @@ index 973aa9a..a215ac7 100644
          std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
          std::vector<llama_moe_cache_scales> scale_banks;
          size_t n_scalar = 0; // per-tensor scales of all layers
-@@ -865,7 +1145,10 @@ struct llama_moe_cache::impl {
+@@ -865,7 +1249,10 @@ struct llama_moe_cache::impl {
              it->layers.push_back(il);
              it->n_scalar += n_scalar;
              for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -5677,7 +5884,7 @@ index 973aa9a..a215ac7 100644
                  it->host_bytes         += bytes;
                  devices[id].host_bytes += bytes;
              }
-@@ -883,6 +1166,10 @@ struct llama_moe_cache::impl {
+@@ -883,6 +1270,10 @@ struct llama_moe_cache::impl {
              size_t res = 0;
              for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                  res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
@@ -5688,7 +5895,7 @@ index 973aa9a..a215ac7 100644
                  for (int64_t rows : g.scale_rows[ip]) {
                      if (rows > 0) {
                          res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
-@@ -952,7 +1239,13 @@ struct llama_moe_cache::impl {
+@@ -952,7 +1343,13 @@ struct llama_moe_cache::impl {
              for (const auto & rows : g.scale_rows) {
                  n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
              }
@@ -5703,7 +5910,7 @@ index 973aa9a..a215ac7 100644
              n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
          }
          if (n_tensors_host == 0) {
-@@ -977,7 +1270,7 @@ struct llama_moe_cache::impl {
+@@ -977,7 +1374,7 @@ struct llama_moe_cache::impl {
              }
          }
          ctx_host  = init_ctx(n_tensors_host);
@@ -5712,7 +5919,7 @@ index 973aa9a..a215ac7 100644
  
          std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
  
-@@ -995,6 +1288,13 @@ struct llama_moe_cache::impl {
+@@ -995,6 +1392,13 @@ struct llama_moe_cache::impl {
                  ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
                  GGML_ASSERT(bank->nb[2] == t->nb[2]);
                  ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
@@ -5726,7 +5933,7 @@ index 973aa9a..a215ac7 100644
                  g.banks.push_back(bank);
                  llama_moe_cache_scales scale_banks = {};
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-@@ -1126,7 +1426,12 @@ struct llama_moe_cache::impl {
+@@ -1126,7 +1530,12 @@ struct llama_moe_cache::impl {
          }
          const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
          const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
@@ -5740,7 +5947,7 @@ index 973aa9a..a215ac7 100644
          if (env_direct_io != nullptr && *env_direct_io != '\0') {
              direct_io = atoi(env_direct_io) != 0;
          }
-@@ -1303,6 +1608,7 @@ struct llama_moe_cache::impl {
+@@ -1303,6 +1712,7 @@ struct llama_moe_cache::impl {
          }
  
          ggml_tensor * bank = g.banks[b.ip];
@@ -5748,7 +5955,7 @@ index 973aa9a..a215ac7 100644
          ggml_reset(ctx_views.get());
          ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
          ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
-@@ -1313,14 +1619,28 @@ struct llama_moe_cache::impl {
+@@ -1313,14 +1723,28 @@ struct llama_moe_cache::impl {
          stats_copy.hits  += n;
          stats_copy.bytes += ggml_nbytes(src_view);
  
@@ -5778,7 +5985,7 @@ index 973aa9a..a215ac7 100644
          const int32_t il      = it->second.first;
          const bool    has_cpu = it->second.second;
          layer & l = layers[il];
-@@ -1390,21 +1710,55 @@ struct llama_moe_cache::impl {
+@@ -1390,21 +1814,55 @@ struct llama_moe_cache::impl {
          // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
          size_t bytes = 0;
          for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -5836,7 +6043,7 @@ index 973aa9a..a215ac7 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -1418,7 +1772,7 @@ struct llama_moe_cache::impl {
+@@ -1418,7 +1876,7 @@ struct llama_moe_cache::impl {
          }
  
          if (!uploads.empty()) {
@@ -5845,7 +6052,7 @@ index 973aa9a..a215ac7 100644
              uploads.clear();
          }
  
-@@ -1546,8 +1900,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -1546,8 +2004,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -5857,7 +6064,7 @@ index 973aa9a..a215ac7 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-@@ -1562,13 +1917,67 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -1562,13 +2021,67 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
      return true;
  }
  
