@@ -1058,10 +1058,10 @@ index b350677..82e8001 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..bdcbf03 100644
+index 91eeb28..a42674e 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1319,6 +1319,77 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1319,6 +1319,90 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -1076,7 +1076,20 @@ index 91eeb28..bdcbf03 100644
 +    res.nr0  = 4;
 +    res.nr1  = 1;
 +    res.nsg  = 2;
-+    res.smem = 0;
++    res.smem = (tsrc0 == GGML_TYPE_MLX_NVFP4) ? 0 : (256 * sizeof(float));
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit(ggml_metal_library_t lib) {
++    const char * base = "kernel_mul_mv_mlx_mxfp8_ksplit_f32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    res.nr0  = 1;
++    res.nr1  = 1;
++    res.nsg  = 8;
++    res.smem = (256 + 8) * sizeof(float);
 +    return res;
 +}
 +
@@ -1106,7 +1119,7 @@ index 91eeb28..bdcbf03 100644
 +    res.nr0  = 4;
 +    res.nr1  = 1;
 +    res.nsg  = 2;
-+    res.smem = 0;
++    res.smem = (tsrc0 == GGML_TYPE_MLX_NVFP4) ? 0 : (256 * sizeof(float));
 +    return res;
 +}
 +
@@ -1140,14 +1153,15 @@ index 91eeb28..bdcbf03 100644
      char base[256];
      char name[256];
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index 32ac36e..011e374 100644
+index 32ac36e..df3c5b3 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -145,6 +145,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
+@@ -145,6 +145,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx        (ggml_metal_library_t lib, enum ggml_type tsrc0);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit (ggml_metal_library_t lib);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_mlx        (ggml_metal_library_t lib, enum ggml_type tsrc0);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_mlx     (ggml_metal_library_t lib, enum ggml_type tsrc0);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_mlx     (ggml_metal_library_t lib, enum ggml_type tsrc0);
@@ -1155,7 +1169,7 @@ index 32ac36e..011e374 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
-@@ -336,6 +341,8 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
+@@ -336,6 +342,8 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
  void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
  void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQueue>
  
@@ -1466,7 +1480,7 @@ index 79c0c49..b4ae8cd 100644
 +
  #endif // GGML_METAL_IMPL
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index a5010b9..2c58e53 100644
+index a5010b9..ba8d90d 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -31,6 +31,13 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
@@ -1524,7 +1538,7 @@ index a5010b9..2c58e53 100644
      auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
  
      ggml_metal_kargs_get_rows args = {
-@@ -2831,6 +2872,87 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2831,6 +2872,94 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
  
      const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
  
@@ -1576,7 +1590,10 @@ index a5010b9..2c58e53 100644
 +            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 +            ggml_metal_encoder_dispatch_threadgroups(enc, (ne11 + pipeline.nr1 - 1) / pipeline.nr1, (ne01 + pipeline.nr0 - 1) / pipeline.nr0, ne12 * ne13, 32, pipeline.nsg, 1);
 +        } else {
-+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mlx(lib, op->src[0]->type);
++            const bool use_ksplit = (op->src[0]->type == GGML_TYPE_MLX_MXFP8 && ne01 <= 64 && ne00 >= 512);
++            auto pipeline = use_ksplit
++                ? ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit(lib)
++                : ggml_metal_library_get_pipeline_mul_mv_mlx(lib, op->src[0]->type);
 +            ggml_metal_kargs_mul_mv_mlx args = {
 +                /*.ne00  =*/ ne00,
 +                /*.ne01  =*/ ne01,
@@ -1604,7 +1621,11 @@ index a5010b9..2c58e53 100644
 +            ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
 +            ggml_metal_encoder_set_buffer  (enc, bid_dst,    3);
 +            ggml_metal_encoder_set_buffer  (enc, bid_scales, 4);
-+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 * pipeline.nsg - 1) / (pipeline.nr0 * pipeline.nsg), ne11, ne12 * ne13, 32, pipeline.nsg, 1);
++            if (pipeline.smem > 0) {
++                ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++            }
++            const int n_tg_x = use_ksplit ? ne01 : ((ne01 + pipeline.nr0 * pipeline.nsg - 1) / (pipeline.nr0 * pipeline.nsg));
++            ggml_metal_encoder_dispatch_threadgroups(enc, n_tg_x, ne11, ne12 * ne13, 32, pipeline.nsg, 1);
 +        }
 +        return 1;
 +    }
@@ -1612,7 +1633,7 @@ index a5010b9..2c58e53 100644
      if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
          return ggml_metal_op_fwht(ctx, idx);
      }
-@@ -3160,6 +3282,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3160,6 +3289,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
          ggml_metal_op_concurrency_reset(ctx);
  
          {
@@ -1654,7 +1675,7 @@ index a5010b9..2c58e53 100644
              auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
  
              ggml_metal_kargs_mul_mm_id args = {
-@@ -3199,6 +3356,42 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3199,6 +3363,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
          }
      } else {
@@ -1690,6 +1711,9 @@ index a5010b9..2c58e53 100644
 +            ggml_metal_encoder_set_buffer  (enc, bid_dst,                                    3);
 +            ggml_metal_encoder_set_buffer  (enc, bid_src2,                                   4);
 +            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_mlx_scales_buffer_id(op->src[0]), 5);
++            if (pipeline.smem > 0) {
++                ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++            }
 +            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 * pipeline.nsg - 1) / (pipeline.nr0 * pipeline.nsg), 1, ne20 * ne21, 32, pipeline.nsg, 1);
 +            return 1;
 +        }
@@ -1731,10 +1755,10 @@ index bcd70c7..5d5c6a2 100644
      }
 diff --git a/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
 new file mode 100644
-index 0000000..3f59463
+index 0000000..ccb36b5
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/mlx.metal
-@@ -0,0 +1,584 @@
+@@ -0,0 +1,688 @@
 +#include "common.h"
 +
 +constant static float kvalues_mlx_e2m1[16] = {
@@ -1756,6 +1780,19 @@ index 0000000..3f59463
 +    return f8_e4m3_to_fp32(x);
 +}
 +
++static inline half mlx_e2m1_dq1(uint32_t n) {
++    const half c = as_type<half>(ushort((n & 7u) << 9));
++    return (n & 8u) ? -c : c;
++}
++
++static inline float4 mlx_e2m1_lo4(uint32_t w) {
++    return float4(mlx_e2m1_dq1(w), mlx_e2m1_dq1(w >> 8), mlx_e2m1_dq1(w >> 16), mlx_e2m1_dq1(w >> 24));
++}
++
++static inline float4 mlx_e2m1_hi4(uint32_t w) {
++    return float4(mlx_e2m1_dq1(w >> 4), mlx_e2m1_dq1(w >> 12), mlx_e2m1_dq1(w >> 20), mlx_e2m1_dq1(w >> 28));
++}
++
 +// ============================================================================
 +// Matrix-Vector Multiplication (MUL_MV & MUL_MV_ID)
 +// Dispatch: ((ne01 + 7) / 8, ne11, ne12 * ne13), threads = (32, 2, 1)
@@ -1771,6 +1808,7 @@ index 0000000..3f59463
 +        device const uint8_t * s_mat,
 +        device const float   * y_vec,
 +        device       float   * dst_vec,
++        threadgroup const float * lut,
 +        int first_row,
 +        ushort tiisg) {
 +    constexpr short NR0 = 4;
@@ -1782,68 +1820,58 @@ index 0000000..3f59463
 +
 +    if (is_nvfp4) {
 +        const int nb = ne00 >> 4;
-+        for (int ib = (int)tiisg; ib < nb; ib += 32) {
-+            device const float * yb = y_vec + (ib << 4);
-+            const float y00 = yb[ 0], y01 = yb[ 1], y02 = yb[ 2], y03 = yb[ 3];
-+            const float y04 = yb[ 4], y05 = yb[ 5], y06 = yb[ 6], y07 = yb[ 7];
-+            const float y08 = yb[ 8], y09 = yb[ 9], y10 = yb[10], y11 = yb[11];
-+            const float y12 = yb[12], y13 = yb[13], y14 = yb[14], y15 = yb[15];
++        const short ix = (short)(tiisg >> 1); // 0..15
++        const short it = (short)(tiisg & 1);  // 0 (elems 0..7) or 1 (elems 8..15)
++        for (int ib = (int)ix; ib < nb; ib += 16) {
++            device const float * yb = y_vec + (ib << 4) + (it << 3);
++            const float4 y0 = *(device const float4 *)(yb);
++            const float4 y1 = *(device const float4 *)(yb + 4);
++            const float4 y_even = float4(y0.x, y0.z, y1.x, y1.z);
++            const float4 y_odd  = float4(y0.y, y0.w, y1.y, y1.w);
 +
-+            for (short row = 0; row < NR0; ++row) {
++            FOR_UNROLL (short row = 0; row < NR0; ++row) {
 +                if (first_row + row >= ne01) {
 +                    break;
 +                }
-+                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 3);
-+                const float d = ue4m3_to_fp32(s_mat[(uint64_t)(first_row + row) * s_nb1 + (uint64_t)ib]);
-+
-+                uint p0, p1, p2, p3, p4, p5, p6, p7;
-+                if (((ulong)pk & 7ul) == 0ul) {
-+                    const uint2 pv = *(device const uint2 *)pk;
-+                    p0 =  pv.x        & 0xFFu;
-+                    p1 = (pv.x >>  8) & 0xFFu;
-+                    p2 = (pv.x >> 16) & 0xFFu;
-+                    p3 = (pv.x >> 24) & 0xFFu;
-+                    p4 =  pv.y        & 0xFFu;
-+                    p5 = (pv.y >>  8) & 0xFFu;
-+                    p6 = (pv.y >> 16) & 0xFFu;
-+                    p7 = (pv.y >> 24) & 0xFFu;
++                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 3) + (uint64_t)(it << 2);
++                const float d = ue4m3_to_fp32(s_mat[(uint64_t)(first_row + row) * s_nb1 + (uint64_t)ib]) * 16384.0f;
++                uint32_t w;
++                if (((ulong)pk & 3ul) == 0ul) {
++                    w = *(device const uint32_t *)pk;
 +                } else {
-+                    p0 = pk[0]; p1 = pk[1]; p2 = pk[2]; p3 = pk[3];
-+                    p4 = pk[4]; p5 = pk[5]; p6 = pk[6]; p7 = pk[7];
++                    w = (uint32_t)pk[0] | ((uint32_t)pk[1] << 8) | ((uint32_t)pk[2] << 16) | ((uint32_t)pk[3] << 24);
 +                }
-+
-+                float acc =
-+                    kvalues_mlx_e2m1[p0 & 0x0Fu] * y00 + kvalues_mlx_e2m1[p0 >> 4] * y01 +
-+                    kvalues_mlx_e2m1[p1 & 0x0Fu] * y02 + kvalues_mlx_e2m1[p1 >> 4] * y03 +
-+                    kvalues_mlx_e2m1[p2 & 0x0Fu] * y04 + kvalues_mlx_e2m1[p2 >> 4] * y05 +
-+                    kvalues_mlx_e2m1[p3 & 0x0Fu] * y06 + kvalues_mlx_e2m1[p3 >> 4] * y07 +
-+                    kvalues_mlx_e2m1[p4 & 0x0Fu] * y08 + kvalues_mlx_e2m1[p4 >> 4] * y09 +
-+                    kvalues_mlx_e2m1[p5 & 0x0Fu] * y10 + kvalues_mlx_e2m1[p5 >> 4] * y11 +
-+                    kvalues_mlx_e2m1[p6 & 0x0Fu] * y12 + kvalues_mlx_e2m1[p6 >> 4] * y13 +
-+                    kvalues_mlx_e2m1[p7 & 0x0Fu] * y14 + kvalues_mlx_e2m1[p7 >> 4] * y15;
-+
-+                sumf[row] += d * acc;
++                const float4 acc = y_even * mlx_e2m1_lo4(w) + y_odd * mlx_e2m1_hi4(w);
++                sumf[row] += d * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
 +            }
 +        }
 +    } else {
 +        const int nb = ne00 >> 5;
-+        for (int ib = (int)tiisg; ib < nb; ib += 32) {
-+            device const float * yb = y_vec + (ib << 5);
-+            for (short row = 0; row < NR0; ++row) {
++        const short ix = (short)(tiisg >> 2); // 0..7
++        const short il = (short)(tiisg & 3);  // 0..3 (8 bytes = 8 elements per lane)
++        for (int ib = (int)ix; ib < nb; ib += 8) {
++            device const float * yb = y_vec + (ib << 5) + (il << 3);
++            const float4 y0 = *(device const float4 *)(yb);
++            const float4 y1 = *(device const float4 *)(yb + 4);
++
++            FOR_UNROLL (short row = 0; row < NR0; ++row) {
 +                if (first_row + row >= ne01) {
 +                    break;
 +                }
-+                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 5);
++                device const uint8_t * pk = w_mat + (uint64_t)(first_row + row) * nb01 + (uint64_t)(ib << 5) + (uint64_t)(il << 3);
 +                const float d = mlx_ue8m0_to_fp32(s_mat[(uint64_t)(first_row + row) * s_nb1 + (uint64_t)ib]);
-+
-+                float acc = 0.0f;
-+                FOR_UNROLL (short j = 0; j < 32; j += 4) {
-+                    acc += mlx_f8_e4m3_to_fp32(pk[j + 0]) * yb[j + 0]
-+                         + mlx_f8_e4m3_to_fp32(pk[j + 1]) * yb[j + 1]
-+                         + mlx_f8_e4m3_to_fp32(pk[j + 2]) * yb[j + 2]
-+                         + mlx_f8_e4m3_to_fp32(pk[j + 3]) * yb[j + 3];
++                float4 w0, w1;
++                if (((ulong)pk & 7ul) == 0ul) {
++                    const uint2 pv = *(device const uint2 *)pk;
++                    w0 = float4(lut[ pv.x        & 0xFFu], lut[(pv.x >>  8) & 0xFFu],
++                                lut[(pv.x >> 16) & 0xFFu], lut[(pv.x >> 24) & 0xFFu]);
++                    w1 = float4(lut[ pv.y        & 0xFFu], lut[(pv.y >>  8) & 0xFFu],
++                                lut[(pv.y >> 16) & 0xFFu], lut[(pv.y >> 24) & 0xFFu]);
++                } else {
++                    w0 = float4(lut[pk[0]], lut[pk[1]], lut[pk[2]], lut[pk[3]]);
++                    w1 = float4(lut[pk[4]], lut[pk[5]], lut[pk[6]], lut[pk[7]]);
 +                }
-+                sumf[row] += d * acc;
++                sumf[row] += d * (dot(w0, y0) + dot(w1, y1));
 +            }
 +        }
 +    }
@@ -1863,11 +1891,21 @@ index 0000000..3f59463
 +        device const char * src1,
 +        device       char * dst,
 +        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
 +        uint3  tgpig[[threadgroup_position_in_grid]],
 +        ushort tiisg[[thread_index_in_simdgroup]],
 +        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 +    constexpr short NSG = 2;
 +    constexpr short NR0 = 4;
++
++    threadgroup float * lut = (threadgroup float *)shmem;
++    if (!is_nvfp4) {
++        const int tiitg = (int)sgitg * 32 + (int)tiisg;
++        for (int i = tiitg; i < 256; i += NSG * 32) {
++            lut[i] = mlx_f8_e4m3_to_fp32((uint8_t)i);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
 +
 +    const int first_row = ((int)tgpig.x * NSG + (int)sgitg) * NR0;
 +    const int r1 = (int)tgpig.y;
@@ -1886,12 +1924,92 @@ index 0000000..3f59463
 +
 +    mlx_mul_mv_impl<is_nvfp4>(
 +        args.ne00, args.ne01, args.nb01, args.s_nb1,
-+        w_mat, s_mat, y_vec, dst_vec, first_row, tiisg);
++        w_mat, s_mat, y_vec, dst_vec, lut, first_row, tiisg);
 +}
 +
 +typedef decltype(kernel_mul_mv_mlx<true>) kernel_mul_mv_mlx_t;
 +template [[host_name("kernel_mul_mv_mlx_nvfp4_f32")]] kernel kernel_mul_mv_mlx_t kernel_mul_mv_mlx<true>;
 +template [[host_name("kernel_mul_mv_mlx_mxfp8_f32")]] kernel kernel_mul_mv_mlx_t kernel_mul_mv_mlx<false>;
++
++[[host_name("kernel_mul_mv_mlx_mxfp8_ksplit_f32")]]
++kernel void kernel_mul_mv_mlx_mxfp8_ksplit_f32(
++        constant ggml_metal_kargs_mul_mv_mlx & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NSG = 8;
++
++    threadgroup float * lut = (threadgroup float *)shmem;
++    threadgroup float * sm  = lut + 256;
++
++    const int tiitg = (int)sgitg * 32 + (int)tiisg;
++    lut[tiitg] = mlx_f8_e4m3_to_fp32((uint8_t)tiitg);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const int r0 = (int)tgpig.x;
++    if (r0 >= args.ne01) {
++        return;
++    }
++
++    const int r1 = (int)tgpig.y;
++    const int im = (int)tgpig.z;
++
++    const int i12 = im % args.ne12;
++    const int i13 = im / args.ne12;
++
++    const int i02 = i12 / args.r2;
++    const int i03 = i13 / args.r3;
++
++    device const uint8_t * w_mat = (device const uint8_t *)(src0 + (uint64_t)i02 * args.nb02 + (uint64_t)i03 * args.nb03 + (uint64_t)r0 * args.nb01);
++    device const uint8_t * s_mat = (device const uint8_t *)(scales + (uint64_t)i02 * args.s_nb2 + (uint64_t)i03 * args.s_nb3 + (uint64_t)r0 * args.s_nb1);
++    device const float   * y_vec = (device const float *)(src1 + (uint64_t)r1 * args.nb11 + (uint64_t)i12 * args.nb12 + (uint64_t)i13 * args.nb13);
++    device       float   * dst_vec = (device float *)dst + (uint64_t)im * (uint64_t)args.ne0 * (uint64_t)args.ne1 + (uint64_t)r1 * (uint64_t)args.ne0;
++
++    const int nb = args.ne00 >> 5;
++    const short ix = (short)(tiisg >> 2); // 0..7
++    const short il = (short)(tiisg & 3);  // 0..3
++
++    float sumf = 0.0f;
++    for (int ib = (int)sgitg * 8 + (int)ix; ib < nb; ib += NSG * 8) {
++        device const float * yb = y_vec + (ib << 5) + (il << 3);
++        const float4 y0 = *(device const float4 *)(yb);
++        const float4 y1 = *(device const float4 *)(yb + 4);
++
++        device const uint8_t * pk = w_mat + (uint64_t)(ib << 5) + (uint64_t)(il << 3);
++        const float d = mlx_ue8m0_to_fp32(s_mat[(uint64_t)ib]);
++        float4 w0, w1;
++        if (((ulong)pk & 7ul) == 0ul) {
++            const uint2 pv = *(device const uint2 *)pk;
++            w0 = float4(lut[ pv.x        & 0xFFu], lut[(pv.x >>  8) & 0xFFu],
++                        lut[(pv.x >> 16) & 0xFFu], lut[(pv.x >> 24) & 0xFFu]);
++            w1 = float4(lut[ pv.y        & 0xFFu], lut[(pv.y >>  8) & 0xFFu],
++                        lut[(pv.y >> 16) & 0xFFu], lut[(pv.y >> 24) & 0xFFu]);
++        } else {
++            w0 = float4(lut[pk[0]], lut[pk[1]], lut[pk[2]], lut[pk[3]]);
++            w1 = float4(lut[pk[4]], lut[pk[5]], lut[pk[6]], lut[pk[7]]);
++        }
++        sumf += d * (dot(w0, y0) + dot(w1, y1));
++    }
++
++    const float sg_sum = simd_sum(sumf);
++    if (tiisg == 0) {
++        sm[sgitg] = sg_sum;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (sgitg == 0 && tiisg == 0) {
++        float tot = 0.0f;
++        FOR_UNROLL (short s = 0; s < NSG; ++s) {
++            tot += sm[s];
++        }
++        dst_vec[r0] = tot;
++    }
++}
 +
 +template<bool is_nvfp4>
 +kernel void kernel_mul_mv_id_mlx(
@@ -1901,11 +2019,21 @@ index 0000000..3f59463
 +        device       char * dst,
 +        device const char * src2,
 +        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
 +        uint3  tgpig[[threadgroup_position_in_grid]],
 +        ushort tiisg[[thread_index_in_simdgroup]],
 +        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 +    constexpr short NSG = 2;
 +    constexpr short NR0 = 4;
++
++    threadgroup float * lut = (threadgroup float *)shmem;
++    if (!is_nvfp4) {
++        const int tiitg = (int)sgitg * 32 + (int)tiisg;
++        for (int i = tiitg; i < 256; i += NSG * 32) {
++            lut[i] = mlx_f8_e4m3_to_fp32((uint8_t)i);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
 +
 +    const int first_row = ((int)tgpig.x * NSG + (int)sgitg) * NR0;
 +    const int i0 = (int)tgpig.z % args.nei0;
@@ -1933,7 +2061,7 @@ index 0000000..3f59463
 +
 +    mlx_mul_mv_impl<is_nvfp4>(
 +        args.ne00, args.ne01, args.nb01, args.s_nb1,
-+        w_mat, s_mat, y_vec, dst_vec, first_row, tiisg);
++        w_mat, s_mat, y_vec, dst_vec, lut, first_row, tiisg);
 +}
 +
 +typedef decltype(kernel_mul_mv_id_mlx<true>) kernel_mul_mv_id_mlx_t;
@@ -5966,7 +6094,7 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..5f5e59f 100644
+index 973aa9a..c2857d4 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -26,6 +26,11 @@
