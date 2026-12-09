@@ -3,16 +3,19 @@
 **Phollama** (`./build/Phollama`) is a standalone, single-binary C++20 local LLM runtime and multi-protocol agent inference server (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Ollama) that unifies:
 
 1. **Native PHOTON Engine** ([arXiv:2512.20687v2](https://arxiv.org/html/2512.20687v2)) for hierarchical `.phuf` / `.photon` models (RecGen & HierGen, accelerated on Apple Silicon via `Accelerate` AMX/BLAS + ARM NEON).
-2. **Statically Linked `llama.cpp` Engine** for standard and MoE `.gguf` LLMs (Llama, Qwen2/2.5/3, Mistral, Gemma, DeepSeek, Phi, Mixtral, Qwen3-MoE, etc.) with embedded Apple Silicon **Metal GPU** shaders (`GGML_METAL_EMBED_LIBRARY=ON`), **Cross-Slot Shared Radix Prefix KV Cache**, **Quantized KV Cache (`q8_0`/`q4_0`/`iq4_nl`/`f8_e4m3`)**, **Speculative Decoding (Draft GGUF + Zero-Weight N-gram Prompt Lookup)**, **Strata-Style Heterogeneous MoE Memory Tiering**, **Live Thinking Budget & Answer Room Enforcement**, and **GBNF Grammar Enforcement**.
+2. **Statically Linked `llama.cpp` Engine** for `.gguf` LLMs, **HuggingFace SafeTensors directories**, and **Ollama manifests** (both legacy GGUF blobs and modern SafeTensors/MLX `nvfp4`/`mxfp8` models such as Qwen3.5, Qwen4-MoE, and Gemma 4) with embedded Apple Silicon **Metal GPU** shaders (`GGML_METAL_EMBED_LIBRARY=ON`), **Streaming `mmap` / Lazy GGUF Cache**, **Cross-Slot Shared Radix Prefix KV Cache**, **Quantized KV Cache (`q8_0`/`q4_0`/`iq4_nl`/`f8_e4m3`)**, **Speculative Decoding (Draft GGUF + Zero-Weight N-gram Prompt Lookup)**, **Strata-Style Heterogeneous MoE Memory Tiering**, **Live Thinking Budget & Answer Room Enforcement**, and **GBNF Grammar Enforcement**.
 
 Everything—including Metal shaders, `llama.cpp`, and system `libcurl` model pulling—lives in a single native binary with zero third-party runtime dependencies, serving over **TCP**, **Unix Domain Sockets**, and **`--stdio` pipes**.
 
 ## Key Features
 
 - **Dual-Backend Unified Inference (`InferenceEngine`)**
-  - Automatic magic-byte format detection (`PHUF` vs `GGUF`) independent of file extension.
+  - Automatic format detection across `.phuf`, `.gguf`, **HuggingFace SafeTensors directories** (`config.json` + `*.safetensors`), and **Ollama manifests** (`manifests/` & `manifests-v2/`) independent of file extension.
   - **PHOTON Native**: Multi-level Hierarchical Encoder/Decoder, GQA, RoPE, RMSNorm, SwiGLU, `RecGen` / `HierGen`, plus `F32`/`F16`/`Q8_0` `.phuf` `mmap` loader and SafeTensors converter.
-  - **Next-Gen GGUF (`llama.cpp`)**: Full quantization support (`Q4_K_M`, `Q8_0`, `F16`, etc.), Apple Silicon Metal GPU offload + automatic CPU fallback, **Apple Silicon Performance-Core Auto-Detection** (`hw.perflevel0.physicalcpu`, eliminating Efficiency-core barrier stalls), FlashAttention, native GGUF chat templates, and **Continuous Batching** (`--parallel <N>`, default 4 concurrent slots).
+  - **Next-Gen GGUF & SafeTensors (`llama.cpp`)**: Full quantization support (`Q4_K_M`, `Q8_0`, `F16`, `NVFP4`, etc.), Apple Silicon Metal GPU offload + automatic CPU fallback, **Apple Silicon Performance-Core Auto-Detection** (`hw.perflevel0.physicalcpu`, eliminating Efficiency-core barrier stalls), FlashAttention, native GGUF / `tokenizer_config.json` chat templates, and **Continuous Batching** (`--parallel <N>`, default 4 concurrent slots).
+- **Native SafeTensors & Ollama Manifest Loader with `mmap` / Lazy Cache**
+  - Directly discovers and loads modern Ollama SafeTensors stores (`manifests/`・`manifests-v2/` + `blobs/`) and HuggingFace SafeTensors directories with zero Python runtime dependencies, natively converting MLX `nvfp4` -> `GGML_TYPE_NVFP4` (with F32 `.scale`), `mxfp8` -> `Q8_0`, sharded PLE tables, and Gated Delta Net / Hyper-Connection / Indexer weights on the fly.
+  - **Streaming Content-Addressed GGUF `mmap` Cache**: Automatically materializes SafeTensors sources on first load using multi-threaded, chunked streaming (default `$HOME/.cache/phollama/gguf`, overridable via `--gguf-cache-dir <dir>` or `PHOLLAMA_GGUF_CACHE_DIR`) so subsequent loads attach in seconds and run with native `LLAMA_LOAD_MODE_MMAP` / `dio` + `LLAMA_LAZY_MODE_ON`/`auto` (on-demand PLE table row reads via `TENSOR_READ_LAZY` + Strata `--cpu-moe` / `--moe-cache-mib` tiering). Pass `--no-gguf-cache` to force zero-disk virtual `FILE*` streaming.
 - **Cross-Slot Shared Radix Prefix KV Cache & Quantized KV Cache**
   - **Zero-Copy Radix Forking (`llama_memory_seq_cp`)**: Shares common system prompts, tool definitions, and multi-turn conversation branches across all active/idle parallel slots plus a virtual Radix snapshot pool (`--radix-seqs <N>`) with cold-start concurrent shared-prefix coalescing and automatic LRU eviction under memory pressure.
   - **KV Cache Quantization (`--cache-type-k`, `--cache-type-v`)**: Supports `f16`, `bf16`, `f32`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, and `f8_e4m3` (up to ~3.6x KV memory reduction on standard GGUF models).
@@ -21,12 +24,12 @@ Everything—including Metal shaders, `llama.cpp`, and system `libcurl` model pu
   - **Companion Draft Model (`--draft-model <path>`)**: Runs a lightweight GGUF draft model alongside the target model with exact bit-for-bit greedy/GBNF verification and exact Leviathan/Chen stochastic rejection sampling.
   - **Per-Slot Adaptive Draft Window**: Dynamically scales draft proposals per step based on live acceptance rate—doubling up to `--spec-draft-max` on full-step hits and contracting immediately on misses to eliminate wasted rejected compute.
 - **Strata-Style Heterogeneous MoE Offloading & Memory Tiering**
-  - Keep dense attention & routers on GPU while pinning cold routed MoE expert tensors to System RAM (`--cpu-moe`, `--n-cpu-moe <N>`, `--override-tensor <regex=buft>`), paired with an adaptive GPU hot-expert cache (`--moe-cache-mib`, `--moe-cache-cpu-share`), Direct I/O / lazy tensor loading (`--load-mode`, `--lazy-mode`), and `--warmup`.
+  - Works across both `.gguf` and SafeTensors / Ollama MoE models (including `qwen4exp` 10+ GiB PLE tables via `TENSOR_READ_LAZY`): keep dense attention & routers on GPU while pinning cold routed MoE expert tensors to clean file-backed `mmap` CPU RAM (`--cpu-moe`, `--n-cpu-moe <N>`, `--override-tensor <regex=buft>`), paired with an adaptive GPU hot-expert cache (`--moe-cache-mib`, `--moe-cache-cpu-share`), Direct I/O / lazy tensor loading (`--load-mode`, `--lazy-mode`), and `--warmup`.
 - **Structured Outputs, Multi-Protocol Agent APIs & Live Thinking Budget**
   - **GBNF Grammar Enforcement**: Compiles `response_format` (`json_object` and `json_schema`), `text.format`, and OpenAI/Anthropic `tools` / `tool_choice` directly into `llama.cpp` grammar samplers.
   - **Live Thinking Budget & Answer Room (`--reasoning-budget`, `--answer-room`)**: Tracks `<think>...</think>` live during token generation and injects forced `</think>` wrap-up tokens directly into the active KV stream when the thinking budget or answer-room reserve is reached.
 - **Multi-Model Hosting (`ModelRegistry`) & Native Model Pull**
-  - Auto-discover `.phuf` / `.gguf` models via `--models-dir <dir>` with lazy loading and LRU eviction (`--max-loaded-models`).
+  - Auto-discover `.phuf`, `.gguf`, HuggingFace SafeTensors directories, and Ollama model stores (`manifests/` / `manifests-v2/` + `blobs/`, also addressable via `ollama/<model>`) via `--models-dir <dir>` with lazy loading and LRU eviction (`--max-loaded-models`).
   - Download models directly via `Phollama pull` or HTTP (`POST /api/pull`, `POST /v1/models/pull`) from `hf://org/repo[:quant]`, `https://`, or `file://` with `.part` resume, magic verification, and live registration into the running server.
 - **Drop-In OpenAI, Anthropic & Ollama-Compatible Server**
   - OpenAI Chat & Responses endpoints: `GET /health`, `GET /v1/models`, `GET /v1/models/<id>`, `POST /v1/models/pull`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions`, `POST /v1/tokenize`.
@@ -94,6 +97,17 @@ Measured on an **Apple M1 Pro** (`10` CPU cores = `8` Performance cores + `2` Ef
 - **Zero-Weight N-gram Speculation excels on code refactoring**: With zero extra memory and bit-identical greedy output, `--spec-ngram --spec-draft-max 8` accepts `80.2%` of drafted tokens on C++20 struct edits, jumping from `54.13 tok/s` to **`132.65 tok/s` (`2.45x`)**.
 - **Companion Draft (`0.5B`) reaches `91.8%–98.8%` acceptance**: While a `1.5B` target has only a ~3x parameter ratio over a `0.5B` draft on CPU, pairing the same `0.5B` draft model with **`7B / 14B / 32B` targets** (`14x–64x` parameter ratio) converts that >90% acceptance rate directly into `2x–3x` speedups even on brand-new code generation with no prompt overlap.
 
+### 4. Native Ollama SafeTensors & `mmap` Lazy Tiering (Metal GPU, Apple M1 Pro 32 GiB)
+
+Verified directly on Ollama's SafeTensors/MLX (`nvfp4` / `mxfp8`) model store using cached `mmap` + `lazy` row loading:
+
+| Model (`Ollama SafeTensors`) | Configuration | Prefill / Latency | Decode Speed | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`qwen3.5:4b`** (`nvfp4`, `3.68 GiB`) | Default `mmap` cache (hit) | `7.00 ms` | **`31.05 tok/s`** | Instant startup from cached GGUF |
+| **`gemma4:12b`** (`nvfp4`, `7.12 GiB`) | Metal + `<\|channel>thought` chat | `376.95 ms` | **`11.29 tok/s`** | Native `nvfp4` + F32 `.scale` |
+| **`qwen4:35b-a3b`** (`nvfp4`/`mxfp8` + `10.7 GiB` PLE, `33.41 GiB`) | Virtual stream (no `mmap`) + `--cpu-moe --moe-cache-mib 4096` | `32,783 ms` | `1.43 tok/s` | Baseline before `mmap` / `lazy` cache |
+| **`qwen4:35b-a3b`** (`mmap` + `lazy`) | `--cpu-moe --moe-cache-mib 4096 --lazy-mode on` + `q8_0` KV | **`6,694 ms`** (**4.9x faster**) | **`3.23 tok/s`** (**2.26x faster**) | `35s` end-to-end startup + reply; `70.7%` MoE cache hit rate; lazy `per_layer_token_embd.weight` |
+
 ## Recommended Launch Profiles
 
 ### 1. Local Coding Agent Daemon (Claude Code & OpenAI Codex CLI)
@@ -150,23 +164,26 @@ Uses asymmetric `K=q8_0, V=q4_0` KV quantization (`2.46x` KV memory reduction) t
   --ollama-compat --warmup
 ```
 
-### 4. Large 30B+ MoE Models on 32 GB Unified Memory (Strata-Style Tiering)
+### 4. Large 30B+ MoE Models on 32 GB Unified Memory (GGUF or Ollama SafeTensors + Strata Tiering)
 
-Keeps shared dense attention layers, routers, quantized KV cache, and a `2 GiB` hot-expert cache on GPU while pinning cold routed MoE expert tensors to CPU RAM:
+Keeps shared dense attention layers, routers, quantized KV cache, and a hot-expert cache on GPU while pinning cold routed MoE expert tensors (and huge PLE tables via `--lazy-mode on`) to `mmap`-backed CPU RAM. Works for both `.gguf` and Ollama/HuggingFace SafeTensors models:
 
 ```sh
+# Host an Ollama SafeTensors MoE model (e.g., qwen4:35b-a3b) with mmap + lazy PLE + 4 GiB GPU MoE cache
 ./build/Phollama serve \
-  --model ./models/qwen3-30b-a3b-q4_k_m.gguf \
+  --model /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --port 11435 \
-  --parallel 2 \
-  --ctx-size 16384 \
+  --ollama-compat \
+  --parallel 1 \
+  --ctx-size 8192 \
   --cpu-moe \
-  --moe-cache-mib 2048 \
+  --moe-cache-mib 4096 \
   --moe-cache-cpu-share 0.5 \
-  --cache-type-k q8_0 --cache-type-v q4_0 \
-  --spec-ngram --spec-draft-max 6 \
-  --warmup
+  --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0
 ```
+
+You can also host an entire Ollama model store at once with `--models-dir /path/to/ollama/models --max-loaded-models 1`. SafeTensors models automatically cache their converted GGUF representation in `$HOME/.cache/phollama/gguf` (override with `--gguf-cache-dir <dir>` or `PHOLLAMA_GGUF_CACHE_DIR`, or pass `--no-gguf-cache` to stream directly without writing to disk).
 
 ## Quick Start
 
@@ -176,12 +193,19 @@ Keeps shared dense attention layers, routers, quantized KV cache, and a `2 GiB` 
 # Pull a GGUF model from HuggingFace Hub with resume & magic verification
 ./build/Phollama pull hf://Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M --models-dir ./models
 
-# List or inspect any .phuf or .gguf model
+# List or inspect any .phuf, .gguf, HuggingFace SafeTensors dir, or Ollama store
 ./build/Phollama models --models-dir ./models
+./build/Phollama models --models-dir /path/to/ollama/models
 ./build/Phollama inspect ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf
 
-# Run interactive/chat inference
+# Run interactive/chat inference (GGUF or SafeTensors/Ollama manifest)
 ./build/Phollama run ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf --chat -p "Explain PHOTON in 3 bullets"
+./build/Phollama run /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --chat --cpu-moe --moe-cache-mib 4096 --cache-type-k q8_0 --cache-type-v q8_0 \
+  --ctx-size 4096 --max-tokens 256 -p "Hello"
+
+# Host an entire Ollama store (both legacy GGUF & modern SafeTensors) with Ollama-compatible endpoints
+./build/Phollama serve --models-dir /path/to/ollama/models --port 11435 --ollama-compat --max-loaded-models 1
 
 # Benchmark GGUF Cold Prefill vs Prefix-Cached Prefill (or PHOTON HierGen vs RecGen)
 ./build/Phollama bench --model ./models/qwen2.5-coder-7b-instruct-q4_k_m.gguf --prompt-tokens 128 --gen-tokens 64
