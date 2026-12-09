@@ -15,6 +15,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -22,6 +23,7 @@ namespace {
 std::atomic<phollama::HttpServer*> g_active_server{nullptr};
 std::atomic<phollama::InferenceEngine*> g_active_run_engine{nullptr};
 std::atomic<int> g_received_signal{0};
+std::atomic<int> g_signal_count{0};
 struct sigaction g_prev_sigint{};
 struct sigaction g_prev_sigterm{};
 bool g_sigint_saved = false;
@@ -29,6 +31,10 @@ bool g_sigterm_saved = false;
 
 void handle_signal(int sig) {
     g_received_signal.store(sig, std::memory_order_relaxed);
+    const int count = g_signal_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count >= 2) {
+        ::_exit(128 + sig);
+    }
     if (auto* srv = g_active_server.load(std::memory_order_relaxed)) {
         srv->request_stop_async_safe();
     }
@@ -39,6 +45,7 @@ void handle_signal(int sig) {
 
 void install_signal_handlers() {
     g_received_signal.store(0, std::memory_order_relaxed);
+    g_signal_count.store(0, std::memory_order_relaxed);
     struct sigaction sa{};
     sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
