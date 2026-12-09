@@ -2,6 +2,10 @@
 
 #include "phollama/engine.hpp"
 
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+#include "llama.h"
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -81,6 +85,21 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     const std::string& path_or_manifest,
     const std::string& cache_dir_override = "",
     bool verbose = false);
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+struct NativeSafeTensorsLoadResult {
+    llama_model* model = nullptr;
+    uint64_t total_weight_bytes = 0;
+    std::string resolved_arch;
+    std::string resolved_name;
+    std::string chat_template_override;
+};
+
+NativeSafeTensorsLoadResult load_safetensors_model_native(
+    const std::string& path_or_manifest,
+    const llama_model_params& mparams,
+    bool verbose = false);
+#endif
 
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)
 void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
