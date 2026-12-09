@@ -3,6 +3,7 @@
 #include "phollama/json.hpp"
 #include "phollama/tokenizer.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,6 +46,9 @@ struct SamplingParams {
     bool enable_speculative = true;       // Set false to bypass speculative decoding for this request
     int32_t spec_n_draft = -1;            // -1 = use engine default, 0 = disabled, >0 = max drafted tokens per step
     bool spec_ngram_override = false;     // If true, enables N-gram Prompt Lookup for this request even if off globally
+
+    // Optional per-request cancellation signal (set true when HTTP client disconnects).
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
 };
 
 struct GenerationStats {

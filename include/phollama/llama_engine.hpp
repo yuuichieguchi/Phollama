@@ -166,6 +166,12 @@ private:
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
     mutable std::atomic<bool> abort_requested_{false};
+    struct AbortContext {
+        const std::atomic<bool>* global_abort = nullptr;
+        std::atomic<const std::atomic<bool>*> req_cancel{nullptr};
+    };
+    mutable AbortContext abort_ctx_;
+    static bool abort_callback_trampoline(void* user_data);
     std::thread scheduler_thread_;
 
     struct KvSaveJob {

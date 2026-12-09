@@ -38,11 +38,6 @@ std::atomic<bool> g_llama_verbose{false};
 std::atomic<bool> g_gpu_backend_unavailable{false};
 std::once_flag g_llama_backend_once;
 
-bool llama_engine_abort_cb(void* user_data) {
-    const auto* flag = static_cast<const std::atomic<bool>*>(user_data);
-    return flag != nullptr && flag->load(std::memory_order_relaxed);
-}
-
 constexpr const char* kMoeExpsRegex = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
 
 void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*user_data*/) {
@@ -435,6 +430,16 @@ struct LlamaEngine::ActiveRequest {
     std::condition_variable cv;
 };
 
+bool LlamaEngine::abort_callback_trampoline(void* user_data) {
+    const auto* ctx = static_cast<const AbortContext*>(user_data);
+    if (!ctx) return false;
+    if (ctx->global_abort && ctx->global_abort->load(std::memory_order_relaxed)) {
+        return true;
+    }
+    const auto* req_cancel = ctx->req_cancel.load(std::memory_order_acquire);
+    return req_cancel != nullptr && req_cancel->load(std::memory_order_relaxed);
+}
+
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
     ensure_llama_backend(opts_.verbose);
@@ -681,7 +686,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         model_ = nullptr;
         throw std::runtime_error("Failed to create llama_context for model: " + model_path);
     }
-    llama_set_abort_callback(ctx_, llama_engine_abort_cb, &abort_requested_);
+    abort_ctx_.global_abort = &abort_requested_;
+    abort_ctx_.req_cancel.store(nullptr, std::memory_order_relaxed);
+    llama_set_abort_callback(ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
 
     effective_type_k_ = static_cast<int32_t>(active_tk);
     effective_type_v_ = static_cast<int32_t>(active_tv);
@@ -756,7 +763,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         draft_n_batch_ = llama_n_batch(draft_ctx_);
         draft_n_ctx_per_slot_ = d_per_slot;
-        llama_set_abort_callback(draft_ctx_, llama_engine_abort_cb, &abort_requested_);
+        llama_set_abort_callback(draft_ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
     }
 
     if (opts_.warmup) {
@@ -1258,6 +1265,9 @@ GenerationResult LlamaEngine::generate(
         if (stop_scheduler_ || abort_requested_.load(std::memory_order_acquire)) {
             throw std::runtime_error("LlamaEngine is shutting down");
         }
+        if (params.cancel_flag && params.cancel_flag->load(std::memory_order_relaxed)) {
+            throw std::runtime_error("Client disconnected");
+        }
         pending_queue_.push_back(req);
     }
     sched_cv_.notify_one();
@@ -1602,6 +1612,10 @@ void LlamaEngine::scheduler_loop() const {
         req->cv.notify_all();
     };
 
+    auto is_req_cancelled = [](const std::shared_ptr<ActiveRequest>& r) -> bool {
+        return r && r->params.cancel_flag && r->params.cancel_flag->load(std::memory_order_relaxed);
+    };
+
     // Unified token emission + stop sequence + thinking budget tracker.
     // Returns true if the slot remains active, or false if the slot finished.
     auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup) -> bool {
@@ -1609,6 +1623,10 @@ void LlamaEngine::scheduler_loop() const {
         if (!req) return false;
         if (abort_requested_.load(std::memory_order_acquire)) {
             finish_slot(sl, stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted");
+            return false;
+        }
+        if (is_req_cancelled(req)) {
+            finish_slot(sl, "Client disconnected");
             return false;
         }
 
@@ -1806,6 +1824,13 @@ void LlamaEngine::scheduler_loop() const {
                 if (!has_free_slot) break;
 
                 const auto& next_req = pending_queue_.front();
+                if (is_req_cancelled(next_req)) {
+                    auto cancelled_req = pending_queue_.front();
+                    pending_queue_.pop_front();
+                    cancelled_req->error_msg = "Client disconnected";
+                    fail_immediately.push_back(std::move(cancelled_req));
+                    continue;
+                }
 
                 int best_src_seq_id = -1;
                 int best_same_free_slot = -1;
@@ -2067,6 +2092,15 @@ void LlamaEngine::scheduler_loop() const {
             continue;
         }
 
+        {
+            std::lock_guard<std::mutex> lock(sched_mutex_);
+            for (auto& sl : slots_) {
+                if (sl.req && is_req_cancelled(sl.req)) {
+                    finish_slot(sl, "Client disconnected");
+                }
+            }
+        }
+
         enum class StepKind {
             PrefillChunk,
             DecodeVerify,
@@ -2290,16 +2324,40 @@ void LlamaEngine::scheduler_loop() const {
             }
         }
 
-        int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-        while (rc == 1 && !abort_requested_.load(std::memory_order_acquire)) {
-            // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
-            bool evicted = false;
-            {
-                std::lock_guard<std::mutex> lock(sched_mutex_);
-                evicted = evict_one_cached_sequence();
+        std::shared_ptr<std::atomic<bool>> active_cancel_guard;
+        if (plans.size() == 1) {
+            Slot& only_sl = slots_[plans[0].slot_idx];
+            if (only_sl.req && only_sl.req->params.cancel_flag) {
+                active_cancel_guard = only_sl.req->params.cancel_flag;
             }
-            if (!evicted) break;
+        }
+        struct ScopedReqCancelBind {
+            AbortContext* ctx;
+            explicit ScopedReqCancelBind(AbortContext* c, const std::atomic<bool>* f) : ctx(c) {
+                ctx->req_cancel.store(f, std::memory_order_release);
+            }
+            ~ScopedReqCancelBind() {
+                ctx->req_cancel.store(nullptr, std::memory_order_release);
+            }
+        };
+        auto cancel_fired = [&]() {
+            return active_cancel_guard && active_cancel_guard->load(std::memory_order_relaxed);
+        };
+
+        int32_t rc = 0;
+        {
+            ScopedReqCancelBind bind(&abort_ctx_, active_cancel_guard.get());
             rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+            while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
+                // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
+                bool evicted = false;
+                {
+                    std::lock_guard<std::mutex> lock(sched_mutex_);
+                    evicted = evict_one_cached_sequence();
+                }
+                if (!evicted) break;
+                rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+            }
         }
 
         if (!active_ckpt_prefix.empty()) {
@@ -2318,12 +2376,22 @@ void LlamaEngine::scheduler_loop() const {
 
         if (rc != 0) {
             std::lock_guard<std::mutex> lock(sched_mutex_);
-            const std::string msg = abort_requested_.load(std::memory_order_acquire)
-                                        ? (stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted")
-                                        : ("llama_process failed (rc=" + std::to_string(rc) + ")");
-            for (auto& sl : slots_) {
-                if (sl.req) {
-                    finish_slot(sl, msg);
+            const bool global_abort = abort_requested_.load(std::memory_order_acquire);
+            if (!global_abort && cancel_fired()) {
+                for (const auto& plan : plans) {
+                    Slot& sl = slots_[plan.slot_idx];
+                    if (sl.req && is_req_cancelled(sl.req)) {
+                        finish_slot(sl, "Client disconnected");
+                    }
+                }
+            } else {
+                const std::string msg = global_abort
+                                            ? (stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted")
+                                            : ("llama_process failed (rc=" + std::to_string(rc) + ")");
+                for (auto& sl : slots_) {
+                    if (sl.req) {
+                        finish_slot(sl, msg);
+                    }
                 }
             }
             continue;
