@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -12,10 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -245,12 +248,28 @@ std::string read_text_file(const std::string& path, size_t max_bytes = 256 * 102
 
 void read_file_slice(const std::string& path, uint64_t offset, void* dst, size_t nbytes) {
     if (nbytes == 0) return;
+#if !defined(_WIN32)
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("Cannot open file for reading slice: " + path);
+    size_t done = 0;
+    while (done < nbytes) {
+        const ssize_t r = ::pread(fd, static_cast<char*>(dst) + done, nbytes - done, static_cast<off_t>(offset + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            ::close(fd);
+            throw std::runtime_error("Failed reading slice from: " + path);
+        }
+        done += static_cast<size_t>(r);
+    }
+    ::close(fd);
+#else
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open file for reading slice: " + path);
     ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!ifs || !ifs.read(static_cast<char*>(dst), static_cast<std::streamsize>(nbytes))) {
         throw std::runtime_error("Failed reading slice from: " + path);
     }
+#endif
 }
 
 std::string digest_to_blob_name(const std::string& digest) {
@@ -1722,40 +1741,106 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         }
 
         if (load_tensor_headers) {
+            struct ParsedBlob {
+                std::string lname;
+                std::map<std::string, StTensorEntry> raw;
+                std::map<std::string, std::string> meta;
+                std::vector<std::pair<int, StQuantBundle>> ple_shards;
+                std::vector<uint64_t> ple_i64;
+                enum Kind { Normal, PleShard, PleMult, PleOff, PleVocab } kind = Normal;
+            };
+            std::vector<ParsedBlob> jobs;
+            jobs.reserve(mi.tensor_blobs.size());
+            std::vector<std::string> job_paths;
+            job_paths.reserve(mi.tensor_blobs.size());
             for (const auto& [lname, bpath] : mi.tensor_blobs) {
                 bool skipped = false;
                 strip_model_prefixes(lname, skipped);
                 if (skipped) continue;
-
-                std::map<std::string, StTensorEntry> raw;
-                std::map<std::string, std::string> meta;
-                parse_safetensors_header(bpath, raw, meta);
-
+                ParsedBlob jb;
+                jb.lname = lname;
                 if (lname.find(".ngram_embedding.shard_") != std::string::npos) {
-                    int sidx = 0;
-                    size_t pos = lname.rfind("shard_");
-                    if (pos != std::string::npos) sidx = std::atoi(lname.c_str() + pos + 6);
-                    std::map<std::string, StQuantBundle> shard_map;
-                    add_bundle_from_entries(lname, raw, meta, shard_map);
-                    for (auto& [sname, sb] : shard_map) {
-                        src.ple_shards_indexed.emplace_back(sidx, std::move(sb));
-                    }
-                    continue;
+                    jb.kind = ParsedBlob::PleShard;
+                } else if (ends_with(lname, "ple_embedding.layer_multipliers")) {
+                    jb.kind = ParsedBlob::PleMult;
+                } else if (ends_with(lname, "ple_embedding.ngram_heads_offsets")) {
+                    jb.kind = ParsedBlob::PleOff;
+                } else if (ends_with(lname, "ple_embedding.ngram_heads_vocab_sizes")) {
+                    jb.kind = ParsedBlob::PleVocab;
                 }
-                if (ends_with(lname, "ple_embedding.layer_multipliers")) {
-                    if (!raw.empty()) src.ple_layer_multipliers = read_i64_tensor_values(raw.begin()->second);
-                    continue;
-                }
-                if (ends_with(lname, "ple_embedding.ngram_heads_offsets")) {
-                    if (!raw.empty()) src.ple_head_offsets = read_i64_tensor_values(raw.begin()->second);
-                    continue;
-                }
-                if (ends_with(lname, "ple_embedding.ngram_heads_vocab_sizes")) {
-                    if (!raw.empty()) src.ple_head_vocab_sizes = read_i64_tensor_values(raw.begin()->second);
-                    continue;
-                }
+                jobs.push_back(std::move(jb));
+                job_paths.push_back(bpath);
+            }
 
-                add_bundle_from_entries(lname, raw, meta, src.bundles);
+            if (jobs.size() > 8) {
+                const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+                std::atomic<size_t> next_job{0};
+                std::exception_ptr first_err;
+                std::mutex err_mtx;
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t wi = 0; wi < n_threads; ++wi) {
+                    workers.emplace_back([&]() {
+                        try {
+                            while (true) {
+                                const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= jobs.size()) break;
+                                auto& jb = jobs[idx];
+                                parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
+                                if (jb.kind == ParsedBlob::PleShard) {
+                                    int sidx = 0;
+                                    size_t pos = jb.lname.rfind("shard_");
+                                    if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
+                                    std::map<std::string, StQuantBundle> shard_map;
+                                    add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
+                                    for (auto& [sname, sb] : shard_map) {
+                                        jb.ple_shards.emplace_back(sidx, std::move(sb));
+                                    }
+                                } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
+                                    jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!first_err) first_err = std::current_exception();
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
+                if (first_err) std::rethrow_exception(first_err);
+            } else {
+                for (size_t idx = 0; idx < jobs.size(); ++idx) {
+                    auto& jb = jobs[idx];
+                    parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
+                    if (jb.kind == ParsedBlob::PleShard) {
+                        int sidx = 0;
+                        size_t pos = jb.lname.rfind("shard_");
+                        if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
+                        std::map<std::string, StQuantBundle> shard_map;
+                        add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
+                        for (auto& [sname, sb] : shard_map) {
+                            jb.ple_shards.emplace_back(sidx, std::move(sb));
+                        }
+                    } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
+                        jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
+                    }
+                }
+            }
+
+            for (auto& jb : jobs) {
+                if (jb.kind == ParsedBlob::PleShard) {
+                    for (auto& entry : jb.ple_shards) {
+                        src.ple_shards_indexed.push_back(std::move(entry));
+                    }
+                } else if (jb.kind == ParsedBlob::PleMult) {
+                    if (!jb.raw.empty()) src.ple_layer_multipliers = std::move(jb.ple_i64);
+                } else if (jb.kind == ParsedBlob::PleOff) {
+                    if (!jb.raw.empty()) src.ple_head_offsets = std::move(jb.ple_i64);
+                } else if (jb.kind == ParsedBlob::PleVocab) {
+                    if (!jb.raw.empty()) src.ple_head_vocab_sizes = std::move(jb.ple_i64);
+                } else {
+                    add_bundle_from_entries(jb.lname, jb.raw, jb.meta, src.bundles);
+                }
             }
         }
     } else {
@@ -3438,6 +3523,15 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     std::vector<llama_external_tensor_source> sources;
     sources.reserve(plans.size());
     std::vector<std::vector<llama_external_shard_source>> shard_storage;
+    shard_storage.reserve(plans.size());
+    struct PendingGScale {
+        std::string file_path;
+        uint64_t    offset = 0;
+        size_t      source_idx = 0;
+        size_t      shard_group_idx = SIZE_MAX;
+        size_t      shard_idx = 0;
+    };
+    std::vector<PendingGScale> pending_gscales;
     std::vector<float> scalar_one_storage;
 
     for (const auto& p : plans) {
@@ -3452,6 +3546,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         if (p.xform == TensorTransform::ConcatShardsQ4_0) {
             std::vector<llama_external_shard_source> ext_shards;
             ext_shards.reserve(p.shards.size());
+            const size_t sg_idx = shard_storage.size();
             int64_t cur_row = 0;
             for (const auto& sh : p.shards) {
                 llama_external_shard_source s{};
@@ -3469,13 +3564,14 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                     s.scale_file = sh.scale.file_path.c_str();
                     s.scale_offset = sh.scale.data_start + sh.scale.offset_begin;
                 }
-                float gscale = 1.0f;
+                s.global_scale = 1.0f;
                 if (sh.has_global_scale && (sh.global_scale.offset_end - sh.global_scale.offset_begin) >= 4) {
-                    read_file_slice(sh.global_scale.file_path,
-                                    sh.global_scale.data_start + sh.global_scale.offset_begin,
-                                    &gscale, 4);
+                    pending_gscales.push_back({
+                        sh.global_scale.file_path,
+                        sh.global_scale.data_start + sh.global_scale.offset_begin,
+                        0, sg_idx, ext_shards.size()
+                    });
                 }
-                s.global_scale = gscale;
                 cur_row += s.row_count;
                 ext_shards.push_back(s);
             }
@@ -3523,14 +3619,15 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                               static_cast<uint64_t>(row_begin) * s_row;
             es.scale_nbytes = static_cast<uint64_t>(n_rows) * s_row;
             if (p.ggml_type == kGgmlTypeMlxNvfp4) {
-                float gs = 1.0f;
+                es.global_scale = 1.0f;
                 if (p.bundle.has_global_scale &&
                     (p.bundle.global_scale.offset_end - p.bundle.global_scale.offset_begin) == 4) {
-                    read_file_slice(p.bundle.global_scale.file_path,
-                                    p.bundle.global_scale.data_start + p.bundle.global_scale.offset_begin,
-                                    &gs, 4);
+                    pending_gscales.push_back({
+                        p.bundle.global_scale.file_path,
+                        p.bundle.global_scale.data_start + p.bundle.global_scale.offset_begin,
+                        sources.size(), SIZE_MAX, 0
+                    });
                 }
-                es.global_scale = gs;
             }
         } else if (direct_xform && p.bundle.quant_type.empty() &&
                    ((p.ggml_type == kGgmlTypeF32  && p.bundle.weight.dtype == "F32")  ||
@@ -3543,6 +3640,46 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             es.weight_nbytes = static_cast<uint64_t>(n_rows) * w_row;
         }
         sources.push_back(es);
+    }
+
+    if (!pending_gscales.empty()) {
+        std::vector<float> vals(pending_gscales.size(), 1.0f);
+        if (pending_gscales.size() > 8) {
+            const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+            std::atomic<size_t> next_gs{0};
+            std::exception_ptr first_err;
+            std::mutex err_mtx;
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t wi = 0; wi < n_threads; ++wi) {
+                workers.emplace_back([&]() {
+                    try {
+                        while (true) {
+                            const size_t k = next_gs.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= pending_gscales.size()) break;
+                            read_file_slice(pending_gscales[k].file_path, pending_gscales[k].offset, &vals[k], 4);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+            if (first_err) std::rethrow_exception(first_err);
+        } else {
+            for (size_t k = 0; k < pending_gscales.size(); ++k) {
+                read_file_slice(pending_gscales[k].file_path, pending_gscales[k].offset, &vals[k], 4);
+            }
+        }
+        for (size_t k = 0; k < pending_gscales.size(); ++k) {
+            const auto& pg = pending_gscales[k];
+            if (pg.shard_group_idx != SIZE_MAX) {
+                shard_storage[pg.shard_group_idx][pg.shard_idx].global_scale = vals[k];
+            } else {
+                sources[pg.source_idx].global_scale = vals[k];
+            }
+        }
     }
 
     auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {

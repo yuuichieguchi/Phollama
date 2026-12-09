@@ -4702,7 +4702,7 @@ index e2db739..4854816 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index feb0388..f462a3a 100644
+index feb0388..cc2163e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,6 +26,7 @@
@@ -4713,15 +4713,22 @@ index feb0388..f462a3a 100644
  #include <cassert>
  #include <cfloat>
  #include <cstdint>
-@@ -40,6 +41,7 @@
+@@ -40,8 +41,14 @@
  #include <sstream>
  #include <stdexcept>
  #include <string>
 +#include <thread>
  #include <vector>
  
++#if defined(__APPLE__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
  static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
-@@ -1495,6 +1497,10 @@ struct llama_model::impl {
+     switch (arch) {
+         case LLM_ARCH_CLIP:
+@@ -1495,6 +1502,10 @@ struct llama_model::impl {
      std::unordered_map<void *, void (*)(void *)> pinned;
      size_t pinned_bytes = 0;
  
@@ -4732,7 +4739,7 @@ index feb0388..f462a3a 100644
      // contexts where the model tensors metadata is stored as well as the corresponding buffers:
      std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
  
-@@ -2035,6 +2041,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2035,6 +2046,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_prec_policy(ml);
  
@@ -4743,7 +4750,7 @@ index feb0388..f462a3a 100644
      ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -2193,6 +2203,519 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2193,6 +2208,640 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -4925,18 +4932,74 @@ index feb0388..f462a3a 100644
 +        throw std::runtime_error(format("%s: external loader requires mmap support", __func__));
 +    }
 +
-+    for (auto & [path, tr] : file_tracks) {
-+        const bool skip_prefetch = !tr.non_lazy_used || !ml.use_mmap ||
-+            (n_gpu_unique_files > k_max_direct_gpu_files && !tr.host_used);
-+        const size_t prefetch_sz = skip_prefetch ? 0 : (size_t) -1;
-+        const llama_mmap::ranges lazy_r = tr.non_lazy_used
-+            ? llama_mmap::ranges{}
-+            : llama_mmap::ranges{{0, (size_t) 1 << 60}};
-+        tr.mapping = std::make_unique<llama_mmap>(path.c_str(), prefetch_sz, is_numa, lazy_r);
-+        if (use_mlock && tr.non_lazy_used) {
-+            std::unique_ptr<llama_mlock> mlk(new llama_mlock());
-+            mlk->init(tr.mapping->addr());
-+            pimpl->mlock_mmaps.emplace_back(std::move(mlk));
++    if (file_tracks.size() > 8) {
++        std::vector<std::pair<const std::string *, ExtFileTrack *>> track_jobs;
++        track_jobs.reserve(file_tracks.size());
++        for (auto & kv : file_tracks) {
++            track_jobs.emplace_back(&kv.first, &kv.second);
++        }
++        const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
++        std::atomic<size_t> next_track{0};
++        std::exception_ptr first_err;
++        std::mutex err_mtx;
++        std::vector<std::thread> workers;
++        workers.reserve(n_threads);
++        for (size_t wi = 0; wi < n_threads; ++wi) {
++            workers.emplace_back([&]() {
++                try {
++                    while (true) {
++                        const size_t k = next_track.fetch_add(1, std::memory_order_relaxed);
++                        if (k >= track_jobs.size()) {
++                            break;
++                        }
++                        const std::string & path = *track_jobs[k].first;
++                        ExtFileTrack & tr        = *track_jobs[k].second;
++                        const bool skip_prefetch = !tr.non_lazy_used || !ml.use_mmap ||
++                            (n_gpu_unique_files > k_max_direct_gpu_files && !tr.host_used);
++                        const size_t prefetch_sz = skip_prefetch ? 0 : (size_t) -1;
++                        const llama_mmap::ranges lazy_r = tr.non_lazy_used
++                            ? llama_mmap::ranges{}
++                            : llama_mmap::ranges{{0, (size_t) 1 << 60}};
++                        tr.mapping = std::make_unique<llama_mmap>(path.c_str(), prefetch_sz, is_numa, lazy_r);
++                    }
++                } catch (...) {
++                    std::lock_guard<std::mutex> lk(err_mtx);
++                    if (!first_err) {
++                        first_err = std::current_exception();
++                    }
++                }
++            });
++        }
++        for (auto & th : workers) {
++            th.join();
++        }
++        if (first_err) {
++            std::rethrow_exception(first_err);
++        }
++        if (use_mlock) {
++            for (auto & [path, tr] : file_tracks) {
++                GGML_UNUSED(path);
++                if (tr.non_lazy_used && tr.mapping) {
++                    std::unique_ptr<llama_mlock> mlk(new llama_mlock());
++                    mlk->init(tr.mapping->addr());
++                    pimpl->mlock_mmaps.emplace_back(std::move(mlk));
++                }
++            }
++        }
++    } else {
++        for (auto & [path, tr] : file_tracks) {
++            const bool skip_prefetch = !tr.non_lazy_used || !ml.use_mmap ||
++                (n_gpu_unique_files > k_max_direct_gpu_files && !tr.host_used);
++            const size_t prefetch_sz = skip_prefetch ? 0 : (size_t) -1;
++            const llama_mmap::ranges lazy_r = tr.non_lazy_used
++                ? llama_mmap::ranges{}
++                : llama_mmap::ranges{{0, (size_t) 1 << 60}};
++            tr.mapping = std::make_unique<llama_mmap>(path.c_str(), prefetch_sz, is_numa, lazy_r);
++            if (use_mlock && tr.non_lazy_used) {
++                std::unique_ptr<llama_mlock> mlk(new llama_mlock());
++                mlk->init(tr.mapping->addr());
++                pimpl->mlock_mmaps.emplace_back(std::move(mlk));
++            }
 +        }
 +    }
 +
@@ -5147,6 +5210,22 @@ index feb0388..f462a3a 100644
 +                (ggml_backend_buffer_is_host(pbuf) || ggml_backend_buffer_get_base(pbuf) != nullptr);
 +
 +            if (can_parallel_memcpy && copy_indices.size() > 16) {
++                std::sort(copy_indices.begin(), copy_indices.end(), [&](size_t a, size_t b) {
++                    const auto & ia = packed_items[a];
++                    const auto & ib = packed_items[b];
++                    if (ia.src_file != ib.src_file) {
++                        return ia.src_file < ib.src_file;
++                    }
++                    return ia.src_offset < ib.src_offset;
++                });
++#if defined(__APPLE__)
++                using shared_ptr_fn_t = void * (*)(const ggml_tensor *, size_t, size_t);
++                ggml_backend_reg_t dev_reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                auto shared_ptr_fn = dev_reg
++                    ? (shared_ptr_fn_t) ggml_backend_reg_get_proc_address(dev_reg, "ggml_backend_metal_tensor_shared_ptr")
++                    : nullptr;
++                const bool pbuf_is_host = ggml_backend_buffer_is_host(pbuf);
++#endif
 +                const size_t n_threads = std::min<size_t>(
 +                    8, std::max<size_t>(1, std::thread::hardware_concurrency()));
 +                std::atomic<size_t> next_idx{0};
@@ -5155,6 +5234,17 @@ index feb0388..f462a3a 100644
 +                workers.reserve(n_threads);
 +                for (size_t wi = 0; wi < n_threads; ++wi) {
 +                    workers.emplace_back([&]() {
++#if defined(__APPLE__)
++                        std::string cached_path;
++                        int cached_fd = -1;
++                        auto close_fd = [&]() {
++                            if (cached_fd >= 0) {
++                                ::close(cached_fd);
++                                cached_fd = -1;
++                                cached_path.clear();
++                            }
++                        };
++#endif
 +                        while (true) {
 +                            const size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
 +                            if (k >= copy_indices.size()) {
@@ -5164,10 +5254,48 @@ index feb0388..f462a3a 100644
 +                            const auto & tr = file_tracks.at(item.src_file);
 +                            const size_t nbytes = ggml_nbytes(item.tensor);
 +                            GGML_ASSERT(item.src_offset + nbytes <= tr.mapping->size());
++#if defined(__APPLE__)
++                            void * dst_uma = pbuf_is_host
++                                ? item.tensor->data
++                                : (shared_ptr_fn ? shared_ptr_fn(item.tensor, 0, nbytes) : nullptr);
++                            if (dst_uma != nullptr && nbytes > 0) {
++                                if (cached_path != item.src_file) {
++                                    close_fd();
++                                    cached_fd = ::open(item.src_file.c_str(), O_RDONLY);
++                                    if (cached_fd >= 0) {
++                                        ::fcntl(cached_fd, F_NOCACHE, 1);
++                                        ::fcntl(cached_fd, F_RDAHEAD, 0);
++                                        cached_path = item.src_file;
++                                    }
++                                }
++                                if (cached_fd >= 0) {
++                                    size_t done = 0;
++                                    bool ok_rd = true;
++                                    while (done < nbytes) {
++                                        const ssize_t r = ::pread(cached_fd, (uint8_t *) dst_uma + done, nbytes - done, (off_t) (item.src_offset + done));
++                                        if (r < 0 && errno == EINTR) {
++                                            continue;
++                                        }
++                                        if (r <= 0) {
++                                            ok_rd = false;
++                                            break;
++                                        }
++                                        done += (size_t) r;
++                                    }
++                                    if (ok_rd) {
++                                        copied_bytes.fetch_add(nbytes, std::memory_order_relaxed);
++                                        continue;
++                                    }
++                                }
++                            }
++#endif
 +                            const void * src_ptr = (const uint8_t *) tr.mapping->addr() + item.src_offset;
 +                            ggml_backend_tensor_set(item.tensor, src_ptr, 0, nbytes);
 +                            copied_bytes.fetch_add(nbytes, std::memory_order_relaxed);
 +                        }
++#if defined(__APPLE__)
++                        close_fd();
++#endif
 +                    });
 +                }
 +                for (auto & th : workers) {
@@ -5263,7 +5391,7 @@ index feb0388..f462a3a 100644
      if (per_layer_tok_embd_s) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
-@@ -2554,7 +3077,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2554,7 +3203,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
          return t;
      }
@@ -5274,7 +5402,7 @@ index feb0388..f462a3a 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -3746,6 +4271,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3746,6 +4397,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -5285,7 +5413,7 @@ index feb0388..f462a3a 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3768,6 +4297,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3768,6 +4423,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
