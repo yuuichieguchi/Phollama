@@ -1,6 +1,7 @@
 #include "phollama/engine.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
+#include "phollama/kv_disk_cache.hpp"
 #include "phollama/llama_engine.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
@@ -2840,6 +2841,302 @@ void test_graceful_server_shutdown(const std::string& tmp_dir) {
     CHECK(weak_eng.expired());
 }
 
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+void create_toy_qwen3moe_gguf_model(const std::string& out_path, uint32_t seed) {
+    const uint32_t n_vocab = 261;
+    const uint32_t n_layer = 2;
+    const uint32_t n_embd = 64;
+    const uint32_t n_head = 4;
+    const uint32_t n_head_kv = 2;
+    const uint32_t head_dim = n_embd / n_head;
+    const uint32_t n_ff = 64;
+    const uint32_t n_ff_exp = 32;
+    const uint32_t n_expert = 4;
+    const uint32_t n_expert_used = 2;
+    const uint32_t n_ctx = 512;
+
+    gguf_context* gf = gguf_init_empty();
+    CHECK(gf != nullptr);
+
+    gguf_set_val_str(gf, "general.architecture", "qwen3moe");
+    gguf_set_val_str(gf, "general.name", "toy-qwen3moe-gguf");
+    gguf_set_val_u32(gf, "general.file_type", 0);
+    gguf_set_val_u32(gf, "qwen3moe.vocab_size", n_vocab);
+    gguf_set_val_u32(gf, "qwen3moe.context_length", n_ctx);
+    gguf_set_val_u32(gf, "qwen3moe.embedding_length", n_embd);
+    gguf_set_val_u32(gf, "qwen3moe.block_count", n_layer);
+    gguf_set_val_u32(gf, "qwen3moe.feed_forward_length", n_ff);
+    gguf_set_val_u32(gf, "qwen3moe.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gf, "qwen3moe.attention.head_count", n_head);
+    gguf_set_val_u32(gf, "qwen3moe.attention.head_count_kv", n_head_kv);
+    gguf_set_val_f32(gf, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gf, "qwen3moe.attention.key_length", head_dim);
+    gguf_set_val_u32(gf, "qwen3moe.attention.value_length", head_dim);
+    gguf_set_val_u32(gf, "qwen3moe.rope.dimension_count", head_dim);
+    gguf_set_val_f32(gf, "qwen3moe.rope.freq_base", 10000.0f);
+    gguf_set_val_u32(gf, "qwen3moe.expert_count", n_expert);
+    gguf_set_val_u32(gf, "qwen3moe.expert_used_count", n_expert_used);
+
+    std::vector<std::string> tok_strs(n_vocab);
+    std::vector<const char*> tok_ptrs(n_vocab);
+    std::vector<float> scores(n_vocab, 0.0f);
+    std::vector<int32_t> tok_types(n_vocab, 6);
+
+    tok_strs[0] = "<unk>"; tok_types[0] = 2;
+    tok_strs[1] = "<s>"; tok_types[1] = 3;
+    tok_strs[2] = "</s>"; tok_types[2] = 3;
+    tok_strs[3] = "<|im_end|>"; tok_types[3] = 3;
+    tok_strs[4] = "\xE2\x96\x81"; tok_types[4] = 1;
+    for (uint32_t b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        tok_strs[5 + b] = buf;
+        tok_types[5 + b] = 6;
+    }
+    for (uint32_t i = 0; i < n_vocab; ++i) tok_ptrs[i] = tok_strs[i].c_str();
+
+    gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+    gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
+    gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), n_vocab);
+    gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_bool(gf, "tokenizer.ggml.add_space_prefix", false);
+
+    const size_t n_tensors = 3 + n_layer * 13;
+    const size_t meta_mem = ggml_tensor_overhead() * (n_tensors + 8) + 8192;
+    ggml_init_params gparams{meta_mem, nullptr, true};
+    ggml_context* gctx = ggml_init(gparams);
+    CHECK(gctx != nullptr);
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.04f);
+    std::vector<std::vector<float>> storage;
+    storage.reserve(n_tensors);
+
+    auto add_1d_ones = [&](const std::string& name, int64_t n0) {
+        ggml_tensor* t = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, n0);
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(static_cast<size_t>(n0), 1.0f);
+        gguf_add_tensor(gf, t);
+        gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+    };
+    auto add_2d_rand = [&](const std::string& name, int64_t n0, int64_t n1) {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n0, n1);
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(static_cast<size_t>(n0 * n1));
+        for (float& v : storage.back()) v = dist(rng);
+        gguf_add_tensor(gf, t);
+        gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+    };
+    auto add_3d_rand = [&](const std::string& name, int64_t n0, int64_t n1, int64_t n2) {
+        ggml_tensor* t = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n0, n1, n2);
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(static_cast<size_t>(n0 * n1 * n2));
+        for (float& v : storage.back()) v = dist(rng);
+        gguf_add_tensor(gf, t);
+        gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+    };
+
+    add_2d_rand("token_embd.weight", n_embd, n_vocab);
+    add_1d_ones("output_norm.weight", n_embd);
+    add_2d_rand("output.weight", n_embd, n_vocab);
+
+    int64_t kv_dim = static_cast<int64_t>(n_head_kv * head_dim);
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        std::string p = "blk." + std::to_string(i) + ".";
+        add_1d_ones(p + "attn_norm.weight", n_embd);
+        add_2d_rand(p + "attn_q.weight", n_embd, n_embd);
+        add_2d_rand(p + "attn_k.weight", n_embd, kv_dim);
+        add_2d_rand(p + "attn_v.weight", n_embd, kv_dim);
+        add_2d_rand(p + "attn_output.weight", n_embd, n_embd);
+        add_1d_ones(p + "attn_q_norm.weight", head_dim);
+        add_1d_ones(p + "attn_k_norm.weight", head_dim);
+        add_1d_ones(p + "ffn_norm.weight", n_embd);
+        add_2d_rand(p + "ffn_gate_inp.weight", n_embd, n_expert);
+        add_3d_rand(p + "ffn_gate_exps.weight", n_embd, n_ff_exp, n_expert);
+        add_3d_rand(p + "ffn_up_exps.weight", n_embd, n_ff_exp, n_expert);
+        add_3d_rand(p + "ffn_down_exps.weight", n_ff_exp, n_embd, n_expert);
+    }
+
+    CHECK(gguf_write_to_file(gf, out_path.c_str(), false));
+    ggml_free(gctx);
+    gguf_free(gf);
+}
+
+void test_kv_disk_cache_persistence(const std::string& tmp_dir) {
+    std::cout << "[25/26] Testing KvDiskCache persistence, checksum verification, LRU eviction, and cross-restart KV hit...\n";
+    std::string unit_dir = tmp_dir + "/kv_unit";
+    const uint64_t fp = 0x123456789ABCDEF0ULL;
+    std::vector<uint32_t> toks1(80, 10);
+    for (size_t i = 0; i < toks1.size(); ++i) toks1[i] = static_cast<uint32_t>(10 + i);
+    std::vector<uint8_t> payload1(1024, 0xA5);
+
+    {
+        phollama::KvDiskCache cache(unit_dir, fp, 64 * 1024);
+        CHECK(cache.save_entry(toks1, payload1, false));
+        CHECK(cache.has_exact_entry(toks1));
+        CHECK(cache.entry_count() == 1);
+
+        // Partial prefix match (allow_partial_trim = true) matches shared prefix even when prompt diverges later
+        std::vector<uint32_t> query_diverge(toks1.begin(), toks1.begin() + 70);
+        query_diverge.push_back(9999);
+        query_diverge.push_back(8888);
+        phollama::DiskKvEntryMeta meta;
+        size_t lcp = 0;
+        CHECK(cache.find_best_match(query_diverge, /*allow_partial_trim=*/true, 64, meta, lcp));
+        CHECK(lcp == 70);
+
+        // Strict hybrid prefix match (allow_partial_trim = false) rejects diverged entry, accepts true prefix
+        CHECK(!cache.find_best_match(query_diverge, /*allow_partial_trim=*/false, 64, meta, lcp));
+        std::vector<uint32_t> query_ext = toks1;
+        query_ext.push_back(7777);
+        CHECK(cache.find_best_match(query_ext, /*allow_partial_trim=*/false, 64, meta, lcp));
+        CHECK(lcp == toks1.size());
+
+        std::vector<uint32_t> out_t;
+        std::vector<uint8_t> out_p;
+        CHECK(cache.load_payload(meta.filename, out_t, out_p));
+        CHECK(out_t == toks1);
+        CHECK(out_p == payload1);
+
+        // Corruption detection: flip 1 byte inside payload and verify load_payload rejects it
+        std::string corrupt_path = unit_dir + "/" + meta.filename;
+        std::fstream fs(corrupt_path, std::ios::in | std::ios::out | std::ios::binary);
+        CHECK(fs.good());
+        fs.seekg(-10, std::ios::end);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0x55;
+        fs.seekp(-10, std::ios::end);
+        fs.write(&b, 1);
+        fs.close();
+        CHECK(!cache.load_payload(meta.filename, out_t, out_p));
+    }
+
+    // LRU eviction under tight max_bytes
+    {
+        std::string lru_dir = tmp_dir + "/kv_lru";
+        phollama::KvDiskCache lru_cache(lru_dir, fp, 1800);
+        std::vector<uint32_t> tA(64, 1);
+        std::vector<uint32_t> tB(64, 2);
+        std::vector<uint8_t> big_p(1000, 0x11);
+        CHECK(lru_cache.save_entry(tA, big_p, false));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(lru_cache.save_entry(tB, big_p, false));
+        CHECK(lru_cache.entry_count() == 1);
+        CHECK(!lru_cache.has_exact_entry(tA));
+        CHECK(lru_cache.has_exact_entry(tB));
+    }
+
+    // E2E LlamaEngine restart test with real GGUF state serialization
+    std::string gguf_path = tmp_dir + "/toy-kv-disk.gguf";
+    create_toy_gguf_custom_model(gguf_path, 909, 64, 4, 2, 0, 0);
+    std::string persist_dir = tmp_dir + "/kv_persist";
+    std::string shared_text =
+        "System prompt block for persistent KV verification across process restarts: "
+        "always verify deterministic greedy decoding matches cold prefill output exactly. ";
+    std::string q1 = "Question one: summarize.";
+    std::string q2 = "Question two: verify answer.";
+
+    phollama::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 8;
+
+    // Reference baseline without persistence
+    phollama::EngineLoadOptions nop_opts;
+    nop_opts.context_size = 512;
+    nop_opts.n_parallel = 1;
+    nop_opts.persist_kv_cache = false;
+    std::vector<uint32_t> expected_toks_q2;
+    {
+        phollama::LlamaEngine ref_eng(gguf_path, nop_opts);
+        auto prompt2 = ref_eng.tokenize(shared_text + q2, true);
+        auto res_ref = ref_eng.generate(prompt2, sp);
+        CHECK(!res_ref.stats.disk_kv_cache_hit);
+        expected_toks_q2 = res_ref.token_ids;
+    }
+
+    // Cold run with persistent disk KV cache
+    {
+        phollama::EngineLoadOptions p_opts;
+        p_opts.context_size = 512;
+        p_opts.n_parallel = 1;
+        p_opts.persist_kv_cache = true;
+        p_opts.kv_cache_dir = persist_dir;
+        p_opts.kv_cache_max_mib = 64;
+        phollama::LlamaEngine eng1(gguf_path, p_opts);
+        auto prompt1 = eng1.tokenize(shared_text + q1, true);
+        CHECK(prompt1.size() >= 100);
+        auto r1 = eng1.generate(prompt1, sp);
+        CHECK(!r1.stats.disk_kv_cache_hit);
+        CHECK(r1.token_ids.size() == 8);
+    }
+
+    // Fresh engine pointing to same kv_cache_dir should hit disk KV for shared_text + q2!
+    {
+        phollama::EngineLoadOptions p_opts;
+        p_opts.context_size = 512;
+        p_opts.n_parallel = 1;
+        p_opts.persist_kv_cache = true;
+        p_opts.kv_cache_dir = persist_dir;
+        p_opts.kv_cache_max_mib = 64;
+        phollama::LlamaEngine eng2(gguf_path, p_opts);
+        auto prompt2 = eng2.tokenize(shared_text + q2, true);
+        auto r2 = eng2.generate(prompt2, sp);
+        CHECK(r2.stats.disk_kv_cache_hit);
+        CHECK(r2.stats.cached_prompt_tokens >= 64);
+        CHECK(r2.token_ids == expected_toks_q2);
+    }
+}
+
+void test_layer_major_prefill_equivalence(const std::string& tmp_dir) {
+    std::cout << "[26/26] Testing weight-stationary layer-major prefill (PHOLLAMA_LAYER_MAJOR_PREFILL=0 vs 1) on qwen3moe...\n";
+    std::string qwen3moe_path = tmp_dir + "/toy-qwen3moe.gguf";
+    create_toy_qwen3moe_gguf_model(qwen3moe_path, 1234);
+
+    phollama::EngineLoadOptions opts;
+    opts.context_size = 256;
+    opts.n_parallel = 1;
+    opts.n_batch = 16; // Forces U >= 5 ubatches for ~80-token prompt
+    opts.cpu_moe = true;
+    opts.moe_cache_mib = 0;
+    opts.persist_kv_cache = false;
+
+    phollama::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 12;
+
+    std::string long_prompt_str =
+        "Weight-stationary single-pass prefill processes all micro-batches per layer "
+        "so cold MoE weights are streamed from storage exactly once per prompt.";
+
+    ::setenv("PHOLLAMA_LAYER_MAJOR_PREFILL", "0", 1);
+    phollama::GenerationResult res_baseline;
+    {
+        phollama::LlamaEngine eng0(qwen3moe_path, opts);
+        auto prompt = eng0.tokenize(long_prompt_str, true);
+        CHECK(prompt.size() >= 48);
+        res_baseline = eng0.generate(prompt, sp);
+        CHECK(res_baseline.token_ids.size() == 12);
+    }
+
+    ::setenv("PHOLLAMA_LAYER_MAJOR_PREFILL", "1", 1);
+    phollama::GenerationResult res_layer_major;
+    {
+        phollama::LlamaEngine eng1(qwen3moe_path, opts);
+        auto prompt = eng1.tokenize(long_prompt_str, true);
+        res_layer_major = eng1.generate(prompt, sp);
+        CHECK(res_layer_major.token_ids.size() == 12);
+    }
+    ::unsetenv("PHOLLAMA_LAYER_MAJOR_PREFILL");
+
+    CHECK(res_layer_major.token_ids == res_baseline.token_ids);
+    CHECK(res_layer_major.text == res_baseline.text);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2847,6 +3144,7 @@ int main(int argc, char** argv) {
     char* dir_ptr = ::mkdtemp(tmpl);
     CHECK(dir_ptr != nullptr);
     std::string tmp_dir(dir_ptr);
+    ::setenv("XDG_CACHE_HOME", (tmp_dir + "/xdg_cache").c_str(), 1);
 
     test_json();
     test_tensor_and_quantization();
@@ -2899,6 +3197,10 @@ int main(int argc, char** argv) {
     std::cout << "[22-23/23] Skipping HF SafeTensors & native MLX ggml tests (PHOLLAMA_HAS_LLAMACPP not enabled).\n";
 #endif
     test_graceful_server_shutdown(tmp_dir);
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    test_kv_disk_cache_persistence(tmp_dir);
+    test_layer_major_prefill_equivalence(tmp_dir);
+#endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

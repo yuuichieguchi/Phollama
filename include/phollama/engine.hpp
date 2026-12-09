@@ -64,6 +64,7 @@ struct GenerationStats {
 
     // Radix KV, Quantized KV, Speculative Decoding & Thinking Budget telemetry
     bool radix_cache_hit = false;
+    bool disk_kv_cache_hit = false;
     std::string kv_cache_type_k = "f16";
     std::string kv_cache_type_v = "f16";
     size_t drafted_tokens = 0;
@@ -133,6 +134,9 @@ struct EngineLoadOptions {
     std::string lazy_mode = "auto";   // auto, on, off (on-demand SSD row reads for large lookup tensors)
     bool use_gguf_cache = true;       // Materialize SafeTensors to a content-addressed GGUF cache for mmap/lazy loading
     std::string gguf_cache_dir;       // Custom directory for SafeTensors->GGUF mmap cache (empty = auto)
+    bool persist_kv_cache = true;     // Persist KV prefix states on disk across process restarts
+    std::string kv_cache_dir;         // Custom directory for persistent .kvcache files (empty = ~/.cache/phollama/kv)
+    size_t kv_cache_max_mib = 4096;   // Disk KV cache LRU capacity in MiB (0 = disable disk writes)
     bool warmup = false;              // Run 1-token warmup pass on load
 };
 

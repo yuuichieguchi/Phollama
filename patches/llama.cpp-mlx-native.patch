@@ -658,13 +658,251 @@ index 587ff56..f30e7ff 100644
  
  if (GGML_METAL_EMBED_LIBRARY)
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b350677..c97b1be 100644
+index b350677..cf378d5 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
-@@ -481,6 +481,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -82,8 +82,54 @@
+     // error state - set when a command buffer fails during synchronize
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
++
++    // batched blit state for amortizing MTLCommandBuffer overhead across uploads
++    id<MTLCommandBuffer>      blit_cmd_buf;
++    id<MTLBlitCommandEncoder> blit_encoder;
++    size_t                    blit_bytes;
++    bool                      blit_used_staging;
++
++    // ping-pong reusable MTLResourceStorageModeShared staging ring (2 x 16 MiB)
++    id<MTLBuffer>             staging_buf;
++    uint8_t *                 staging_ptr;
++    size_t                    staging_half_size;
++    size_t                    staging_pos;
++    int                       staging_half;
++    id<MTLCommandBuffer>      staging_half_cb[2];
+ };
+ 
++static void ggml_metal_finish_blit_cmd_buf(ggml_metal_t ctx) {
++    if (ctx->blit_cmd_buf == nil) {
++        return;
++    }
++    id<MTLCommandBuffer> cmd_buf = ctx->blit_cmd_buf;
++    [cmd_buf commit];
++
++    [ctx->cmd_bufs_ext addObject:cmd_buf];
++    ctx->cmd_buf_last = cmd_buf;
++
++    if (ctx->blit_used_staging) {
++        if (ctx->staging_half_cb[ctx->staging_half] != nil) {
++            [ctx->staging_half_cb[ctx->staging_half] release];
++        }
++        ctx->staging_half_cb[ctx->staging_half] = [cmd_buf retain];
++        ctx->blit_used_staging = false;
++    }
++
++    ctx->blit_encoder = nil;
++    ctx->blit_cmd_buf = nil;
++    ctx->blit_bytes   = 0;
++}
++
++static void ggml_metal_flush_blit(ggml_metal_t ctx) {
++    if (ctx->blit_encoder != nil) {
++        [ctx->blit_encoder endEncoding];
++        [ctx->blit_encoder release];
++        ctx->blit_encoder = nil;
++    }
++    ggml_metal_finish_blit_cmd_buf(ctx);
++}
++
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+ 
+@@ -195,6 +241,22 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+ void ggml_metal_free(ggml_metal_t ctx) {
+     GGML_LOG_INFO("%s: deallocating\n", __func__);
+ 
++    @autoreleasepool {
++        ggml_metal_flush_blit(ctx);
++        for (int i = 0; i < 2; ++i) {
++            if (ctx->staging_half_cb[i] != nil) {
++                [ctx->staging_half_cb[i] waitUntilCompleted];
++                [ctx->staging_half_cb[i] release];
++                ctx->staging_half_cb[i] = nil;
++            }
++        }
++        if (ctx->staging_buf != nil) {
++            [ctx->staging_buf release];
++            ctx->staging_buf = nil;
++        }
++        ctx->staging_ptr = NULL;
++    }
++
+     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         if (ctx->cmd_bufs[i].obj) {
+             [ctx->cmd_bufs[i].obj release];
+@@ -252,6 +314,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
+ }
+ 
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
++    ggml_metal_flush_blit(ctx);
++
+     // wait for any backend operations to finish
+     if (ctx->cmd_buf_last) {
+         [ctx->cmd_buf_last waitUntilCompleted];
+@@ -310,6 +374,14 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+ 
+     @autoreleasepool {
+         [ctx->buf_refs removeAllObjects];
++        for (int i = 0; i < 2; ++i) {
++            if (ctx->staging_half_cb[i] != nil) {
++                [ctx->staging_half_cb[i] release];
++                ctx->staging_half_cb[i] = nil;
++            }
++        }
++        ctx->staging_pos  = 0;
++        ctx->staging_half = 0;
+     }
+ }
+ 
+@@ -324,53 +396,95 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+ }
+ 
+ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (size == 0) {
++        return;
++    }
+     @autoreleasepool {
+-        // wrap the source data into a Metal buffer
+-        id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+-        id<MTLBuffer> buf_src = [device newBufferWithBytes:data
+-                                                    length:size
+-                                                   options:MTLResourceStorageModeShared];
+-
+-        GGML_ASSERT(buf_src);
+-
+         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
+         if (bid_dst.metal == nil) {
+             GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
+         }
+-
+         bid_dst.offs += offset;
+ 
+-        // queue the copy operation into the queue of the Metal context
+-        // this will be queued at the end, after any currently ongoing GPU operations
+-        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+-        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+-        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
++        // 1. Zero-copy lookup in mapped host MTLBuffers (e.g. posix_memalign + buffer_from_host_ptr)
++        struct ggml_metal_buffer_id bid_src = ggml_metal_device_find_mapped_buffer(ctx->dev, data, size);
++        id<MTLBuffer> owned_tmp = nil;
++
++        // 2. Reusable 2 x 16 MiB ping-pong MTLResourceStorageModeShared staging ring
++        const size_t kStagingHalfDefault = 16 * 1024 * 1024;
++        if (bid_src.metal == nil && size <= kStagingHalfDefault) {
++            id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
++            if (ctx->staging_buf == nil) {
++                ctx->staging_half_size = kStagingHalfDefault;
++                ctx->staging_buf = [device newBufferWithLength:(2 * ctx->staging_half_size) options:MTLResourceStorageModeShared];
++                GGML_ASSERT(ctx->staging_buf != nil);
++                ctx->staging_ptr  = (uint8_t *) [ctx->staging_buf contents];
++                ctx->staging_pos  = 0;
++                ctx->staging_half = 0;
++            }
+ 
+-        [encoder copyFromBuffer:buf_src
+-                   sourceOffset:0
+-                       toBuffer:bid_dst.metal
+-              destinationOffset:bid_dst.offs
+-                           size:size];
++            size_t pos = (ctx->staging_pos + 15u) & ~(size_t)15u;
++            if (pos + size > ctx->staging_half_size) {
++                ggml_metal_flush_blit(ctx);
++                const int next_half = 1 - ctx->staging_half;
++                if (ctx->staging_half_cb[next_half] != nil) {
++                    [ctx->staging_half_cb[next_half] waitUntilCompleted];
++                    [ctx->staging_half_cb[next_half] release];
++                    ctx->staging_half_cb[next_half] = nil;
++                }
++                ctx->staging_half = next_half;
++                ctx->staging_pos  = 0;
++                pos = 0;
++            }
+ 
+-        [encoder endEncoding];
+-        [cmd_buf commit];
++            const size_t ring_offs = (size_t) ctx->staging_half * ctx->staging_half_size + pos;
++            memcpy(ctx->staging_ptr + ring_offs, data, size);
++            ctx->staging_pos       = pos + size;
++            ctx->blit_used_staging = true;
+ 
+-        [ctx->buf_refs addObject:buf_src];
+-        [buf_src release];
++            bid_src.metal = ctx->staging_buf;
++            bid_src.offs  = ring_offs;
++        }
+ 
+-        // do not wait here for completion
+-        //[cmd_buf waitUntilCompleted];
++        // 3. Fallback for large unmapped host buffers (> 16 MiB)
++        if (bid_src.metal == nil) {
++            id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
++            owned_tmp = [device newBufferWithBytes:data
++                                            length:size
++                                           options:MTLResourceStorageModeShared];
++            GGML_ASSERT(owned_tmp);
++            bid_src.metal = owned_tmp;
++            bid_src.offs  = 0;
++        }
+ 
+-        // instead, remember a reference to the command buffer and wait for it later if needed
+-        [ctx->cmd_bufs_ext addObject:cmd_buf];
+-        ctx->cmd_buf_last = cmd_buf;
++        if (ctx->blit_cmd_buf == nil) {
++            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++            ctx->blit_cmd_buf = [[queue commandBuffer] retain];
++            ctx->blit_encoder = [[ctx->blit_cmd_buf blitCommandEncoder] retain];
++            ctx->blit_bytes   = 0;
++        }
+ 
+-        [cmd_buf retain];
++        [ctx->blit_encoder copyFromBuffer:bid_src.metal
++                             sourceOffset:bid_src.offs
++                                 toBuffer:bid_dst.metal
++                        destinationOffset:bid_dst.offs
++                                     size:size];
++
++        if (owned_tmp != nil) {
++            [ctx->buf_refs addObject:owned_tmp];
++            [owned_tmp release];
++        }
++
++        ctx->blit_bytes += size;
++        if (ctx->blit_bytes >= 16 * 1024 * 1024) {
++            ggml_metal_flush_blit(ctx);
++        }
+     }
+ }
+ 
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     @autoreleasepool {
++        ggml_metal_flush_blit(ctx);
+         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
+                                                           length:size
+@@ -417,6 +531,8 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+ 
+ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+     @autoreleasepool {
++        ggml_metal_flush_blit(ctx_src);
++        ggml_metal_flush_blit(ctx_dst);
+         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
+         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
+ 
+@@ -481,6 +597,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          return GGML_STATUS_SUCCESS;
      }
  
++    ggml_metal_flush_blit(ctx);
++
 +    if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
 +        return GGML_STATUS_ABORTED;
 +    }
@@ -672,7 +910,7 @@ index b350677..c97b1be 100644
      // number of nodes encoded by the main thread (empirically determined)
      const int n_main = MAX(64, 0.1*gf->n_nodes);
  
-@@ -566,10 +570,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -566,10 +688,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
          // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
          // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
@@ -693,7 +931,7 @@ index b350677..c97b1be 100644
                  // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                  int i1 = i0;
                  while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-@@ -601,6 +614,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -601,6 +732,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                  [ctx->cmd_bufs_ext addObject:cmd_buf];
  
                  ctx->cmd_buf_last = cmd_buf;
@@ -702,6 +940,31 @@ index b350677..c97b1be 100644
  
                  i0 = i1;
              }
+@@ -738,6 +871,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+ 
+ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+     @autoreleasepool {
++        if (ctx->blit_cmd_buf != nil) {
++            if (ctx->blit_encoder != nil) {
++                [ctx->blit_encoder endEncoding];
++                [ctx->blit_encoder release];
++                ctx->blit_encoder = nil;
++            }
++            ggml_metal_event_encode_signal(ev, ctx->blit_cmd_buf);
++            ggml_metal_finish_blit_cmd_buf(ctx);
++            return;
++        }
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+ 
+@@ -754,6 +897,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+ 
+ void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
+     @autoreleasepool {
++        ggml_metal_flush_blit(ctx);
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+ 
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
 index 91eeb28..bdcbf03 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
@@ -785,7 +1048,7 @@ index 91eeb28..bdcbf03 100644
      char base[256];
      char name[256];
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index 32ac36e..05d46a4 100644
+index 32ac36e..011e374 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -145,6 +145,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
@@ -800,11 +1063,28 @@ index 32ac36e..05d46a4 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
+@@ -336,6 +341,8 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
+ void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
+ void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQueue>
+ 
++struct ggml_metal_buffer_id ggml_metal_device_find_mapped_buffer(ggml_metal_device_t dev, const void * ptr, size_t size);
++
+ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev);
+ 
+ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 5574bf7..86b27c8 100644
+index 5574bf7..12eda9c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -151,7 +151,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+@@ -11,6 +11,7 @@
+ #include <Metal/Metal.h>
+ 
+ #include <stdatomic.h>
++#include <pthread.h>
+ 
+ #ifndef TARGET_OS_VISION
+ #define TARGET_OS_VISION 0
+@@ -151,7 +152,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
      X(UPSCALE,         upscale)        \
      X(ARGSORT,         argsort)        \
      X(POOL,            pool)           \
@@ -814,7 +1094,101 @@ index 5574bf7..86b27c8 100644
  
  enum ggml_metal_lib_kind {
  #define X(e, s) GGML_METAL_LIB_##e,
-@@ -1646,6 +1647,10 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
+@@ -924,6 +926,16 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+ 
+     // virtual address for GPU memory allocations
+     atomic_uintptr_t addr_virt;
++
++    // registered mapped host buffers for zero-copy blit lookup
++    pthread_mutex_t mapped_lock;
++    struct {
++        const uint8_t * data;
++        size_t size;
++        id<MTLBuffer> metal;
++    } * mapped_bufs;
++    size_t n_mapped_bufs;
++    size_t cap_mapped_bufs;
+ };
+ 
+ //
+@@ -1145,6 +1157,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
+ 
+     assert(dev != NULL);
++    pthread_mutex_init(&dev->mapped_lock, NULL);
+ 
+     @autoreleasepool {
+         if (dev->mtl_device == nil) {
+@@ -1409,9 +1422,68 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
+         }
+     }
+ 
++    pthread_mutex_destroy(&dev->mapped_lock);
++    free(dev->mapped_bufs);
++    dev->mapped_bufs = NULL;
++
+     free(dev);
+ }
+ 
++static void ggml_metal_device_register_mapped_buffer(ggml_metal_device_t dev, const void * data, size_t size, id<MTLBuffer> metal) {
++    if (!dev || !data || size == 0 || metal == nil) {
++        return;
++    }
++    pthread_mutex_lock(&dev->mapped_lock);
++    if (dev->n_mapped_bufs == dev->cap_mapped_bufs) {
++        size_t new_cap = dev->cap_mapped_bufs ? dev->cap_mapped_bufs * 2 : 16;
++        void * tmp = realloc(dev->mapped_bufs, new_cap * sizeof(*dev->mapped_bufs));
++        GGML_ASSERT(tmp != NULL);
++        dev->mapped_bufs = tmp;
++        dev->cap_mapped_bufs = new_cap;
++    }
++    dev->mapped_bufs[dev->n_mapped_bufs].data  = (const uint8_t *) data;
++    dev->mapped_bufs[dev->n_mapped_bufs].size  = size;
++    dev->mapped_bufs[dev->n_mapped_bufs].metal = metal;
++    dev->n_mapped_bufs++;
++    pthread_mutex_unlock(&dev->mapped_lock);
++}
++
++static void ggml_metal_device_unregister_mapped_buffer(ggml_metal_device_t dev, id<MTLBuffer> metal) {
++    if (!dev || metal == nil) {
++        return;
++    }
++    pthread_mutex_lock(&dev->mapped_lock);
++    for (size_t i = 0; i < dev->n_mapped_bufs; ) {
++        if (dev->mapped_bufs[i].metal == metal) {
++            dev->mapped_bufs[i] = dev->mapped_bufs[dev->n_mapped_bufs - 1];
++            dev->n_mapped_bufs--;
++        } else {
++            ++i;
++        }
++    }
++    pthread_mutex_unlock(&dev->mapped_lock);
++}
++
++struct ggml_metal_buffer_id ggml_metal_device_find_mapped_buffer(ggml_metal_device_t dev, const void * ptr, size_t size) {
++    struct ggml_metal_buffer_id res = { nil, 0 };
++    if (!dev || !ptr || size == 0) {
++        return res;
++    }
++    const uint8_t * p = (const uint8_t *) ptr;
++    pthread_mutex_lock(&dev->mapped_lock);
++    for (size_t i = 0; i < dev->n_mapped_bufs; ++i) {
++        const uint8_t * base = dev->mapped_bufs[i].data;
++        const size_t    len  = dev->mapped_bufs[i].size;
++        if (p >= base && (size_t)(p - base) <= len && size <= len - (size_t)(p - base)) {
++            res.metal = dev->mapped_bufs[i].metal;
++            res.offs  = (size_t)(p - base);
++            break;
++        }
++    }
++    pthread_mutex_unlock(&dev->mapped_lock);
++    return res;
++}
++
+ void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
+     return dev->mtl_device;
+ }
+@@ -1646,6 +1718,10 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
  }
  
  bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
@@ -825,7 +1199,7 @@ index 5574bf7..86b27c8 100644
      const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
      const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
      const bool has_bfloat              = dev->props.has_bfloat;
-@@ -2034,6 +2039,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2034,6 +2110,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
          case GGML_OP_SOLVE_TRI:
              return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_MUL_MAT:
@@ -841,7 +1215,7 @@ index 5574bf7..86b27c8 100644
              if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                  return false;
              }
-@@ -2050,6 +2064,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2050,6 +2135,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                      has_simdgroup_reduction, op, true,
                      ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
          case GGML_OP_MUL_MAT_ID:
@@ -857,7 +1231,7 @@ index 5574bf7..86b27c8 100644
              if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                  return false;
              }
-@@ -2067,6 +2090,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2067,6 +2161,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
              return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                     ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
          case GGML_OP_GET_ROWS:
@@ -867,6 +1241,25 @@ index 5574bf7..86b27c8 100644
              return op->src[0]->type != GGML_TYPE_TQ1_0;
          case GGML_OP_SET_ROWS:
              {
+@@ -2411,6 +2508,10 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
+ 
+     ggml_metal_device_rsets_add(dev, res->rset);
+ 
++    for (int i = 0; i < res->n_buffers; i++) {
++        ggml_metal_device_register_mapped_buffer(dev, res->buffers[i].data, res->buffers[i].size, res->buffers[i].metal);
++    }
++
+     return res;
+ }
+ 
+@@ -2419,6 +2520,7 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+ 
+         for (int i = 0; i < buf->n_buffers; i++) {
++            ggml_metal_device_unregister_mapped_buffer(buf->dev, buf->buffers[i].metal);
+             [buf->buffers[i].metal release];
+         }
+ 
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
 index 79c0c49..b4ae8cd 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
@@ -1903,7 +2296,7 @@ index dff1f31..37f60db 100644
  
  void ggml_quantize_init(enum ggml_type type) {
 diff --git a/include/llama.h b/include/llama.h
-index 893602b..dc34aa7 100644
+index 893602b..a9e5e8d 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -534,6 +534,41 @@ extern "C" {
@@ -1948,11 +2341,92 @@ index 893602b..dc34aa7 100644
      // Load a model from a file
      // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
      // If the split file name does not follow this pattern, use llama_model_load_from_splits
+@@ -956,6 +991,23 @@ extern "C" {
+                     llama_seq_id   dest_seq_id,
+            llama_state_seq_flags   flags);
+ 
++    // Optional single-pass prefill checkpointing at a prefix position boundary
++    LLAMA_API void llama_set_prefill_checkpoint(
++            struct llama_context * ctx,
++                      llama_seq_id   seq_id,
++                         llama_pos   pos);
++
++    LLAMA_API size_t llama_get_prefill_checkpoint_size(
++            struct llama_context * ctx);
++
++    LLAMA_API size_t llama_get_prefill_checkpoint_data(
++            struct llama_context * ctx,
++                         uint8_t * dst,
++                          size_t   size);
++
++    LLAMA_API void llama_clear_prefill_checkpoint(
++            struct llama_context * ctx);
++
+     //
+     // Decoding
+     //
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index b13a81a..d32347f 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -814,6 +814,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+         if  ((idxs_per_seq[0].size() + 1)*n_seqs > n_ubatch) {
+             break;
+         }
++
++        if (n_seqs == 1 && boundary_pos > 0 && boundary_seq >= 0 && (size_t) boundary_seq < LLAMA_MAX_SEQ &&
++                cur_seq_set[0].test((size_t) boundary_seq)) {
++            const int32_t last_idx = idxs_per_seq[0].back();
++            if (pos[last_idx] + 1 == boundary_pos) {
++                break;
++            }
++        }
+     }
+ 
+     // if n_keep_tail > 0, keep only the seqs that either finish in this ubatch or have at least
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index f46bb65..677cb49 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -218,6 +218,12 @@ public:
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+     llama_ubatch split_seq(uint32_t n_ubatch);
+ 
++    // set an optional position boundary [0..boundary_pos) vs [boundary_pos..) for seq_id
++    void set_split_boundary(llama_seq_id seq_id, llama_pos pos) {
++        boundary_seq = seq_id;
++        boundary_pos = pos;
++    }
++
+     // a helper method for creating a well-defined ubatch of tokens
+     // TODO: support embeddings if needed in the future
+     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
+@@ -291,6 +297,9 @@ private:
+     // used[i] indicates if token i has already been used in a previous ubatch
+     std::vector<bool> used;
+ 
++    llama_seq_id boundary_seq = -1;
++    llama_pos    boundary_pos = -1;
++
+     int debug;
+ };
+ 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..f18a93c 100644
+index 4485e44..fed06b9 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1877,7 +1877,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -11,6 +11,10 @@
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+ #include "llama-ext.h"
++#include "llama-kv-cache.h"
++#include "llama-memory-hybrid.h"
++#include "llama-memory-hybrid-idx.h"
++#include "llama-memory-recurrent.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+ 
+@@ -1877,7 +1881,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
@@ -1963,7 +2437,97 @@ index 4485e44..f18a93c 100644
          ret = status;
          return nullptr;
      }
-@@ -3175,7 +3177,7 @@ ggml_status llama_context::graph_compute(
+@@ -1941,6 +1947,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     }
+     embd_seq.clear();
+     embd_span.clear();
++    prefill_ckpt_blob.clear();
+ 
+     if (t_compute_start_us == 0) {
+         t_compute_start_us = ggml_time_us();
+@@ -2267,6 +2274,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+     embd_seq.clear();
+     embd_span.clear();
++    prefill_ckpt_blob.clear();
+ 
+     if (t_compute_start_us == 0) {
+         t_compute_start_us = ggml_time_us();
+@@ -2285,9 +2293,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     llama_memory_context_ptr mctx;
+ 
++    const bool can_ckpt_boundary =
++        prefill_ckpt_pos > 0 && prefill_ckpt_seq >= 0 &&
++        !cparams.embeddings && !cparams.embeddings_nextn && !has_embd_row && !has_state_row && cparams.causal_attn &&
++        balloc->get_n_tokens() > 0;
++    if (can_ckpt_boundary) {
++        balloc->set_split_boundary(prefill_ckpt_seq, prefill_ckpt_pos);
++    }
++
+     while (true) {
+         mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+         if (!mctx) {
++            if (can_ckpt_boundary) {
++                balloc->set_split_boundary(-1, -1);
++            }
+             return -2;
+         }
+ 
+@@ -2328,6 +2347,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         break;
+     }
+ 
++    if (can_ckpt_boundary) {
++        balloc->set_split_boundary(-1, -1);
++    }
++
+     // reserve output buffer
+     if (output_reserve(n_outputs_all) < n_outputs_all) {
+         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+@@ -2376,6 +2399,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++    bool did_layer_major = false;
++    {
++        const int lm_rc = decode_layer_major(mctx.get(), n_outputs_all, did_layer_major);
++        if (did_layer_major && lm_rc != 0) {
++            return lm_rc;
++        }
++    }
++
++    if (!did_layer_major) {
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+ 
+@@ -2563,9 +2595,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+         }
+ 
++        if (prefill_ckpt_pos > 0 && prefill_ckpt_seq >= 0 && prefill_ckpt_blob.empty() &&
++            ubatch.n_tokens > 0 && ubatch.n_seq_id[ubatch.n_tokens - 1] == 1 &&
++            ubatch.seq_id[ubatch.n_tokens - 1][0] == prefill_ckpt_seq &&
++            ubatch.pos[ubatch.n_tokens - 1] + 1 == prefill_ckpt_pos) {
++            synchronize();
++            const size_t ckpt_sz = state_seq_get_size(prefill_ckpt_seq, 0);
++            if (ckpt_sz > 0) {
++                prefill_ckpt_blob.resize(ckpt_sz);
++                const size_t wrote = state_seq_get_data(prefill_ckpt_seq, prefill_ckpt_blob.data(), ckpt_sz, 0);
++                if (wrote != ckpt_sz) {
++                    prefill_ckpt_blob.clear();
++                }
++            }
++        }
++
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
++    }
+ 
+     if (layer_inp_dev && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+@@ -3175,7 +3223,7 @@ ggml_status llama_context::graph_compute(
      copy_experts.reset();
  
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -1972,7 +2536,7 @@ index 4485e44..f18a93c 100644
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
  
-@@ -3192,8 +3194,26 @@ ggml_status llama_context::graph_compute(
+@@ -3192,8 +3240,26 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -2000,7 +2564,7 @@ index 4485e44..f18a93c 100644
          return true;
      }
  
-@@ -3241,6 +3261,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3241,6 +3307,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  
      // group consecutive experts and copy them together
      for (int64_t first = 0; first < n_expert; ) {
@@ -2010,7 +2574,7 @@ index 4485e44..f18a93c 100644
          if (!st.used[first]) {
              first++;
              continue;
-@@ -3253,13 +3276,24 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3253,13 +3322,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          // the experts in the MoE cache are copied from device memory, the others are uploaded
          int64_t next = first;
          for (int64_t e = first; e <= last && lctx->moe_cache; ) {
@@ -2030,13 +2594,17 @@ index 4485e44..f18a93c 100644
 +            }
 +            if (next < e && src->mlx_scales != nullptr && dst->mlx_scales != nullptr) {
 +                const size_t s_exp = src->mlx_scales->nb[2];
-+                if (!copy_chunked(backend, dst->mlx_scales, (const uint8_t *) src->mlx_scales->data + next*s_exp, next*s_exp, (e - next)*s_exp)) {
-+                    return true;
++                const size_t s_off = next*s_exp;
++                const size_t s_sz  = (e - next)*s_exp;
++                if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src->mlx_scales, dst->mlx_scales, s_off, s_sz))) {
++                    if (!copy_chunked(backend, dst->mlx_scales, (const uint8_t *) src->mlx_scales->data + s_off, s_off, s_sz)) {
++                        return true;
++                    }
 +                }
              }
              e   += n;
              next = e;
-@@ -3270,7 +3304,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3270,14 +3354,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
          const size_t size    = (last + 1 - next)*expert_size + padding;
          if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
@@ -2047,12 +2615,763 @@ index 4485e44..f18a93c 100644
 +        }
 +        if (last + 1 > next && src->mlx_scales != nullptr && dst->mlx_scales != nullptr) {
 +            const size_t s_exp = src->mlx_scales->nb[2];
-+            if (!copy_chunked(backend, dst->mlx_scales, (const uint8_t *) src->mlx_scales->data + next*s_exp, next*s_exp, (last + 1 - next)*s_exp)) {
-+                return true;
++            const size_t s_off = next*s_exp;
++            const size_t s_sz  = (last + 1 - next)*s_exp;
++            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src->mlx_scales, dst->mlx_scales, s_off, s_sz))) {
++                if (!copy_chunked(backend, dst->mlx_scales, (const uint8_t *) src->mlx_scales->data + s_off, s_off, s_sz)) {
++                    return true;
++                }
 +            }
          }
  
          first = last + 1;
+     }
+ 
+     if (lctx->moe_cache) {
+-        lctx->moe_cache->flush_uploads(backend);
++        lctx->moe_cache->flush_uploads(backend, lctx->abort_callback, lctx->abort_callback_data);
+     }
+ 
+     return true;
+@@ -4154,6 +4250,487 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
+     return io.n_bytes();
+ }
+ 
++void llama_context::set_prefill_checkpoint(llama_seq_id seq_id, llama_pos pos) {
++    prefill_ckpt_seq = seq_id;
++    prefill_ckpt_pos = pos;
++    prefill_ckpt_blob.clear();
++}
++
++size_t llama_context::get_prefill_checkpoint_size() const {
++    return prefill_ckpt_blob.size();
++}
++
++size_t llama_context::get_prefill_checkpoint_data(uint8_t * dst, size_t size) const {
++    if (prefill_ckpt_blob.empty()) {
++        return 0;
++    }
++    if (dst == nullptr || size < prefill_ckpt_blob.size()) {
++        return 0;
++    }
++    std::memcpy(dst, prefill_ckpt_blob.data(), prefill_ckpt_blob.size());
++    return prefill_ckpt_blob.size();
++}
++
++void llama_context::clear_prefill_checkpoint() {
++    prefill_ckpt_seq = -1;
++    prefill_ckpt_pos = -1;
++    prefill_ckpt_blob.clear();
++}
++
++int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_outputs_all, bool & did_run) {
++    did_run = false;
++
++    const char * env_lm = std::getenv("PHOLLAMA_LAYER_MAJOR_PREFILL");
++    if (env_lm != nullptr && std::strcmp(env_lm, "0") == 0) {
++        return 0;
++    }
++
++    const size_t U = mctx ? mctx->get_n_ubatches() : 1;
++    if (!model.supports_layer_major_prefill() ||
++        !mctx->supports_ubatch_replay() ||
++        U <= 1 ||
++        cparams.embeddings ||
++        cparams.embeddings_nextn ||
++        cparams.embeddings_layer_inp_dev ||
++        !cparams.causal_attn ||
++        !sampling.samplers.empty()) {
++        return 0;
++    }
++
++    ggml_backend_t gpu_backend = nullptr;
++    ggml_backend_buffer_type_t gpu_buft = nullptr;
++    for (const auto & bk : backends) {
++        auto * dev = ggml_backend_get_device(bk.get());
++        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            gpu_backend = bk.get();
++            gpu_buft    = ggml_backend_get_default_buffer_type(gpu_backend);
++            break;
++        }
++    }
++
++    const int n_layer = (int) model.hparams.n_layer();
++    auto collect_layer_host_weights = [&](int il) {
++        std::vector<const ggml_tensor *> ws;
++        if (il < 0 || il >= n_layer) {
++            return ws;
++        }
++        const auto & lay = model.layers[il];
++        for (ggml_tensor * w : { lay.ffn_up_exps, lay.ffn_gate_exps, lay.ffn_down_exps, lay.ffn_gate_up_exps }) {
++            if (w != nullptr && w->data != nullptr && w->mlx_shards == nullptr &&
++                w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)) {
++                ws.push_back(w);
++            }
++        }
++        return ws;
++    };
++
++    size_t max_layer_bytes = 0;
++    const size_t align = gpu_buft ? std::max<size_t>(64u, ggml_backend_buft_get_alignment(gpu_buft)) : 256u;
++    for (int il = 0; il < n_layer; ++il) {
++        size_t layer_bytes = 0;
++        for (const ggml_tensor * w : collect_layer_host_weights(il)) {
++            layer_bytes = GGML_PAD(layer_bytes, align) + GGML_PAD(ggml_nbytes(w), align);
++            if (w->mlx_scales != nullptr && w->mlx_scales->data != nullptr) {
++                layer_bytes = GGML_PAD(layer_bytes, align) + GGML_PAD(ggml_nbytes(w->mlx_scales), align);
++            }
++        }
++        max_layer_bytes = std::max(max_layer_bytes, layer_bytes);
++    }
++
++    const bool force_lm = (env_lm != nullptr && std::strcmp(env_lm, "1") == 0);
++    const bool want_ckpt = (prefill_ckpt_pos > 0 && prefill_ckpt_seq >= 0);
++    if (!force_lm && max_layer_bytes == 0 && !want_ckpt) {
++        return 0;
++    }
++
++    ggml_backend_buffer_ptr stationary_buf;
++    ggml_context_ptr stationary_ctx;
++    if (max_layer_bytes > 0 && gpu_backend != nullptr && gpu_buft != nullptr) {
++        stationary_buf.reset(ggml_backend_buft_alloc_buffer(gpu_buft, max_layer_bytes + align));
++        if (!stationary_buf) {
++            if (!force_lm && !want_ckpt) {
++                return 0;
++            }
++            max_layer_bytes = 0;
++        } else {
++            ggml_init_params sp = {
++                /*.mem_size   =*/ ggml_tensor_overhead() * 32,
++                /*.mem_buffer =*/ nullptr,
++                /*.no_alloc   =*/ true,
++            };
++            stationary_ctx.reset(ggml_init(sp));
++        }
++    } else {
++        max_layer_bytes = 0;
++    }
++
++    did_run = true;
++
++    std::vector<std::vector<uint8_t>> H_host(U);
++    std::vector<std::vector<uint8_t>> PLE_host(U);
++    std::vector<int32_t> u_n_outputs(U, 0);
++    std::vector<int32_t> u_n_outputs_prev(U, 0);
++    std::vector<llama_ubatch> ubatches_copy(U);
++
++    llama_pos pos_min[LLAMA_MAX_SEQ];
++    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++        pos_min[s] = std::numeric_limits<llama_pos>::max();
++    }
++
++    size_t ckpt_u_idx = SIZE_MAX;
++    int32_t ckpt_recr_cell_id = -1;
++    llama_pos ckpt_recr_pos   = -1;
++    std::vector<llama_memory_recurrent::layer_snapshot> recr_snaps;
++
++    const llama_memory_recurrent_context * recr_ctx = nullptr;
++    const llama_memory_recurrent * recr_mem = nullptr;
++    if (auto * hyb = dynamic_cast<const llama_memory_hybrid_context *>(mctx)) {
++        recr_ctx = hyb->get_recr();
++        recr_mem = recr_ctx ? recr_ctx->get_mem() : nullptr;
++    } else if (auto * rctx = dynamic_cast<const llama_memory_recurrent_context *>(mctx)) {
++        recr_ctx = rctx;
++        recr_mem = recr_ctx ? recr_ctx->get_mem() : nullptr;
++    }
++
++    auto rollback_on_error = [&](size_t u_applied_end, ggml_status status) -> int {
++        gf_res_prev_active = nullptr;
++        stationary_buf.reset();
++        if (u_applied_end > 0) {
++            mctx->apply_ubatch_index(u_applied_end - 1, false);
++        }
++        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++            if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
++                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
++                memory->seq_rm(s, pos_min[s], -1);
++            }
++        }
++        switch (status) {
++            case GGML_STATUS_ABORTED:      return  2;
++            case GGML_STATUS_ALLOC_FAILED: return -2;
++            case GGML_STATUS_FAILED:       return -3;
++            case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
++        }
++        return -3;
++    };
++
++    const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
++
++    auto run_stage = [&](const llama_ubatch & ubatch,
++                         llm_layer_stage stage,
++                         int32_t layer_idx,
++                         const std::unordered_map<const ggml_tensor *, ggml_tensor *> * stat_map,
++                         std::vector<uint8_t> * h_in,
++                         std::vector<uint8_t> * ple_in,
++                         std::vector<uint8_t> * h_out,
++                         std::vector<uint8_t> * ple_out,
++                         const std::function<void()> & before_sync,
++                         ggml_status & out_status) -> llm_graph_result * {
++        auto * res = get_gf_res_prev();
++        auto * gf  = res->get_gf();
++
++        auto gparams = graph_params(res, ubatch, mctx, gtype);
++        gparams.layer_stage        = stage;
++        gparams.layer_idx          = layer_idx;
++        gparams.stationary_weights = stat_map;
++
++        if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++            n_reused++;
++        } else {
++            gf_res_prev_active = nullptr;
++            res->reset();
++
++            ggml_backend_sched_reset(sched.get());
++            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++
++            gf = model.build_graph(gparams);
++            if (!gf) {
++                LLAMA_LOG_ERROR("%s: failed to initialize stage graph\n", __func__);
++                out_status = GGML_STATUS_FAILED;
++                return nullptr;
++            }
++            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++                LLAMA_LOG_ERROR("%s: failed to allocate stage graph\n", __func__);
++                out_status = GGML_STATUS_ALLOC_FAILED;
++                return nullptr;
++            }
++            gf_res_prev_active = res;
++        }
++
++        res->set_inputs(&ubatch);
++
++        if (h_in != nullptr && res->t_layer_hidden_in != nullptr) {
++            ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_layer_hidden_in);
++            GGML_ASSERT(bk != nullptr);
++            const size_t nbytes = ggml_nbytes(res->t_layer_hidden_in);
++            GGML_ASSERT(h_in->size() == nbytes);
++            ggml_backend_tensor_set_async(bk, res->t_layer_hidden_in, h_in->data(), 0, nbytes);
++        }
++        if (ple_in != nullptr && res->t_layer_ple_in != nullptr) {
++            ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_layer_ple_in);
++            GGML_ASSERT(bk != nullptr);
++            const size_t nbytes = ggml_nbytes(res->t_layer_ple_in);
++            GGML_ASSERT(ple_in->size() == nbytes);
++            ggml_backend_tensor_set_async(bk, res->t_layer_ple_in, ple_in->data(), 0, nbytes);
++        }
++
++        out_status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++        if (out_status != GGML_STATUS_SUCCESS) {
++            return nullptr;
++        }
++
++        if (h_out != nullptr && res->t_layer_hidden_out != nullptr) {
++            ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_layer_hidden_out);
++            GGML_ASSERT(bk != nullptr);
++            const size_t nbytes = ggml_nbytes(res->t_layer_hidden_out);
++            h_out->resize(nbytes);
++            ggml_backend_tensor_get_async(bk, res->t_layer_hidden_out, h_out->data(), 0, nbytes);
++        }
++        if (ple_out != nullptr && res->t_layer_ple_out != nullptr) {
++            ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_layer_ple_out);
++            GGML_ASSERT(bk != nullptr);
++            const size_t nbytes = ggml_nbytes(res->t_layer_ple_out);
++            ple_out->resize(nbytes);
++            ggml_backend_tensor_get_async(bk, res->t_layer_ple_out, ple_out->data(), 0, nbytes);
++        }
++
++        if (before_sync) {
++            before_sync();
++        }
++        synchronize();
++        return res;
++    };
++
++    // 1. PRELUDE: apply first pass for each ubatch u = 0..U-1 and capture H_host[u] (+ PLE_host[u])
++    int32_t running_outputs = 0;
++    size_t u_applied = 0;
++    for (size_t u = 0; u < U; ++u) {
++        if (abort_callback && abort_callback(abort_callback_data)) {
++            return rollback_on_error(u_applied, GGML_STATUS_ABORTED);
++        }
++        if (!mctx->apply_ubatch_index(u, true)) {
++            return rollback_on_error(u_applied, GGML_STATUS_FAILED);
++        }
++        u_applied = u + 1;
++
++        const auto & ubatch = mctx->get_ubatch();
++        ubatches_copy[u] = ubatch;
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            const auto seq_id = ubatch.seq_id[i][0];
++            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
++        }
++
++        int32_t n_outputs_new = 0;
++        if (n_outputs_all == balloc->get_n_tokens()) {
++            n_outputs_new = ubatch.n_tokens;
++        } else {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                n_outputs_new += (int32_t) (ubatch.output[i] != 0);
++            }
++        }
++        u_n_outputs_prev[u] = running_outputs;
++        u_n_outputs[u]      = n_outputs_new;
++        running_outputs    += n_outputs_new;
++        n_outputs           = n_outputs_new;
++
++        if (want_ckpt && ubatch.n_tokens > 0 && ubatch.n_seq_id[ubatch.n_tokens - 1] == 1 &&
++            ubatch.seq_id[ubatch.n_tokens - 1][0] == prefill_ckpt_seq &&
++            ubatch.pos[ubatch.n_tokens - 1] + 1 == prefill_ckpt_pos) {
++            ckpt_u_idx = u;
++            if (recr_ctx != nullptr) {
++                ckpt_recr_cell_id = recr_ctx->get_seq_cell_id(prefill_ckpt_seq);
++                ckpt_recr_pos     = recr_ctx->get_cell_pos(ckpt_recr_cell_id);
++            }
++        }
++
++        ggml_status st = GGML_STATUS_SUCCESS;
++        if (!run_stage(ubatch, LLM_LAYER_STAGE_PRELUDE, -1, nullptr,
++                       nullptr, nullptr, &H_host[u], &PLE_host[u], nullptr, st)) {
++            return rollback_on_error(u_applied, st);
++        }
++    }
++
++    if (ckpt_u_idx != SIZE_MAX && recr_mem != nullptr) {
++        recr_snaps.resize(n_layer);
++    }
++
++    // 2. LAYER-MAJOR COMPUTATION: upload layer il weights ONCE, replay all U ubatches
++    std::unordered_map<const ggml_tensor *, ggml_tensor *> stationary_map;
++    for (int il = 0; il < n_layer; ++il) {
++        if (abort_callback && abort_callback(abort_callback_data)) {
++            return rollback_on_error(U, GGML_STATUS_ABORTED);
++        }
++
++        stationary_map.clear();
++        if (max_layer_bytes > 0 && stationary_buf && stationary_ctx) {
++            const auto layer_ws = collect_layer_host_weights(il);
++            if (!layer_ws.empty()) {
++                ggml_reset(stationary_ctx.get());
++                std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> upload_pairs;
++                upload_pairs.reserve(layer_ws.size());
++                uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(stationary_buf.get());
++                size_t cur_off = 0;
++
++                for (const ggml_tensor * w_host : layer_ws) {
++                    cur_off = GGML_PAD(cur_off, align);
++                    ggml_tensor * w_dev = ggml_dup_tensor(stationary_ctx.get(), w_host);
++                    ggml_set_name(w_dev, w_host->name);
++                    w_dev->buffer           = stationary_buf.get();
++                    w_dev->data             = base + cur_off;
++                    w_dev->mlx_global_scale = w_host->mlx_global_scale;
++                    cur_off += GGML_PAD(ggml_nbytes(w_host), align);
++
++                    if (w_host->mlx_scales != nullptr && w_host->mlx_scales->data != nullptr) {
++                        cur_off = GGML_PAD(cur_off, align);
++                        ggml_tensor * ms_dev = ggml_dup_tensor(stationary_ctx.get(), w_host->mlx_scales);
++                        ggml_set_name(ms_dev, w_host->mlx_scales->name);
++                        ms_dev->buffer = stationary_buf.get();
++                        ms_dev->data   = base + cur_off;
++                        cur_off += GGML_PAD(ggml_nbytes(ms_dev), align);
++                        w_dev->mlx_scales = ms_dev;
++                    }
++
++                    stationary_map.emplace(w_host, w_dev);
++                    upload_pairs.emplace_back(w_host, w_dev);
++                }
++
++                if (moe_cache) {
++                    moe_cache->upload_layer_weights(gpu_backend, upload_pairs, abort_callback, abort_callback_data);
++                    if (abort_callback && abort_callback(abort_callback_data)) {
++                        return rollback_on_error(U, GGML_STATUS_ABORTED);
++                    }
++                } else {
++                    constexpr size_t kMaxChunk = 4 * 1024 * 1024;
++                    for (const auto & [src_w, dst_w] : upload_pairs) {
++                        auto upload_chunked = [&](ggml_tensor * dst_t, const ggml_tensor * src_t) -> bool {
++                            const size_t nbytes = ggml_nbytes(src_t);
++                            size_t done = 0;
++                            while (done < nbytes) {
++                                if (abort_callback && abort_callback(abort_callback_data)) {
++                                    return false;
++                                }
++                                const size_t chunk = std::min(kMaxChunk, nbytes - done);
++                                ggml_backend_tensor_set_async(gpu_backend, dst_t, (const uint8_t *) src_t->data + done, done, chunk);
++                                done += chunk;
++                            }
++                            return true;
++                        };
++                        if (!upload_chunked(dst_w, src_w)) {
++                            return rollback_on_error(U, GGML_STATUS_ABORTED);
++                        }
++                        if (src_w->mlx_scales != nullptr && dst_w->mlx_scales != nullptr) {
++                            if (!upload_chunked(dst_w->mlx_scales, src_w->mlx_scales)) {
++                                return rollback_on_error(U, GGML_STATUS_ABORTED);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        for (size_t u = 0; u < U; ++u) {
++            if (abort_callback && abort_callback(abort_callback_data)) {
++                return rollback_on_error(U, GGML_STATUS_ABORTED);
++            }
++            if (!mctx->apply_ubatch_index(u, false)) {
++                return rollback_on_error(U, GGML_STATUS_FAILED);
++            }
++            n_outputs = u_n_outputs[u];
++
++            std::function<void()> prefetch_cb;
++            if (u + 1 == U && il + 1 < n_layer && max_layer_bytes > 0 && moe_cache && moe_cache->has_direct_io()) {
++                const auto next_ws = collect_layer_host_weights(il + 1);
++                if (!next_ws.empty()) {
++                    prefetch_cb = [&, next_ws]() {
++                        moe_cache->prefetch_layer_weights(gpu_backend, next_ws);
++                    };
++                }
++            }
++
++            ggml_status st = GGML_STATUS_SUCCESS;
++            if (!run_stage(ubatches_copy[u], LLM_LAYER_STAGE_SINGLE, il,
++                           stationary_map.empty() ? nullptr : &stationary_map,
++                           &H_host[u], PLE_host[u].empty() ? nullptr : &PLE_host[u],
++                           &H_host[u], nullptr, prefetch_cb, st)) {
++                return rollback_on_error(U, st);
++            }
++
++            if (u == ckpt_u_idx && recr_mem != nullptr && ckpt_recr_cell_id >= 0) {
++                recr_mem->snapshot_layer(il, ckpt_recr_cell_id, recr_snaps[il]);
++            }
++        }
++    }
++
++    stationary_map.clear();
++    stationary_buf.reset();
++    stationary_ctx.reset();
++    PLE_host.clear();
++
++    // Ensure final ubatch replay state is active
++    mctx->apply_ubatch_index(U - 1, false);
++
++    // 3. EPILOGUE: extract logits ONLY for ubatches with n_outputs > 0
++    const int64_t n_vocab = model.vocab.n_tokens();
++    for (size_t u = 0; u < U; ++u) {
++        if (u_n_outputs[u] == 0) {
++            continue;
++        }
++        if (abort_callback && abort_callback(abort_callback_data)) {
++            return rollback_on_error(U, GGML_STATUS_ABORTED);
++        }
++        mctx->apply_ubatch_index(u, false);
++        n_outputs = u_n_outputs[u];
++
++        ggml_status st = GGML_STATUS_SUCCESS;
++        auto * res = run_stage(ubatches_copy[u], LLM_LAYER_STAGE_EPILOGUE, -1, nullptr,
++                               &H_host[u], nullptr, nullptr, nullptr, nullptr, st);
++        if (!res) {
++            return rollback_on_error(U, st);
++        }
++
++        auto * t_logits = res->get_logits();
++        if (logits.data && t_logits) {
++            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
++            GGML_ASSERT(backend_res != nullptr);
++            float * logits_out = logits.data + (size_t) u_n_outputs_prev[u] * n_vocab;
++            GGML_ASSERT(u_n_outputs_prev[u] + u_n_outputs[u] <= (int32_t) n_outputs_all);
++            GGML_ASSERT(((size_t) u_n_outputs_prev[u] + u_n_outputs[u]) * n_vocab <= logits.size);
++            ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, (size_t) u_n_outputs[u] * n_vocab * sizeof(float));
++            synchronize();
++        }
++    }
++
++    mctx->apply_ubatch_index(U - 1, false);
++    gf_res_prev_active = nullptr;
++
++    // 4. CHECKPOINT SERIALIZATION: materialize exact P_sys prefix state blob if requested
++    if (ckpt_u_idx != SIZE_MAX) {
++        auto write_ckpt = [&](llama_io_write_i & io) {
++            io.write(&io_magic, sizeof(io_magic));
++            io.write(&prefill_ckpt_seq, sizeof(prefill_ckpt_seq));
++            if (auto * hyb_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
++                hyb_idx->state_write_pos_limit_with_recr_snapshot(
++                    io, prefill_ckpt_seq, prefill_ckpt_pos, ckpt_recr_pos, recr_snaps, 0);
++            } else if (auto * hyb = dynamic_cast<const llama_memory_hybrid *>(memory.get())) {
++                hyb->get_mem_attn()->state_write_pos_limit(io, prefill_ckpt_seq, prefill_ckpt_pos, 0);
++                hyb->get_mem_recr()->state_write_with_snapshot(io, prefill_ckpt_seq, ckpt_recr_pos, recr_snaps);
++            } else if (auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get())) {
++                kv->state_write_pos_limit(io, prefill_ckpt_seq, prefill_ckpt_pos, 0);
++            } else if (recr_mem != nullptr) {
++                recr_mem->state_write_with_snapshot(io, prefill_ckpt_seq, ckpt_recr_pos, recr_snaps);
++            }
++        };
++
++        llama_io_write_dummy io_sz(false);
++        write_ckpt(io_sz);
++        const size_t total_sz = io_sz.n_bytes();
++        prefill_ckpt_blob.resize(total_sz);
++        llama_io_write_host io_buf(prefill_ckpt_blob.data(), total_sz);
++        write_ckpt(io_buf);
++    }
++
++    return 0;
++}
++
+ //
+ // perf
+ //
+@@ -4711,6 +5288,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
+     ctx->set_abort_callback(abort_callback, abort_callback_data);
+ }
+ 
++void llama_set_prefill_checkpoint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
++    ctx->set_prefill_checkpoint(seq_id, pos);
++}
++
++size_t llama_get_prefill_checkpoint_size(llama_context * ctx) {
++    return ctx->get_prefill_checkpoint_size();
++}
++
++size_t llama_get_prefill_checkpoint_data(llama_context * ctx, uint8_t * dst, size_t size) {
++    return ctx->get_prefill_checkpoint_data(dst, size);
++}
++
++void llama_clear_prefill_checkpoint(llama_context * ctx) {
++    ctx->clear_prefill_checkpoint();
++}
++
+ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
+     ctx->set_embeddings(embeddings);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..108b475 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -181,6 +181,11 @@ struct llama_context {
+     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+ 
++    void   set_prefill_checkpoint(llama_seq_id seq_id, llama_pos pos);
++    size_t get_prefill_checkpoint_size() const;
++    size_t get_prefill_checkpoint_data(uint8_t * dst, size_t size) const;
++    void   clear_prefill_checkpoint();
++
+     bool state_load_file(
+             const char * filepath,
+            llama_token * tokens_out,
+@@ -300,6 +305,8 @@ private:
+ 
+     llm_graph_cb graph_get_cb() const;
+ 
++    int decode_layer_major(llama_memory_context_i * mctx, uint32_t n_outputs_all, bool & did_run);
++
+     // parameters defining the backend scheduler instance
+     struct sched_params {
+         size_t max_nodes  = 0;
+@@ -504,6 +511,11 @@ private:
+     // true after the prism.hadamard coverage check passes on a reserved graph
+     bool hadamard_verified = false;
+ 
++    // single-pass prefill checkpoint state
++    llama_seq_id         prefill_ckpt_seq = -1;
++    llama_pos            prefill_ckpt_pos = -1;
++    std::vector<uint8_t> prefill_ckpt_blob;
++
+     // perf
+     mutable int64_t t_start_us  = 0;
+     mutable int64_t t_load_us   = 0;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a..b90edcb 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -367,6 +367,9 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
+ 
+ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
+     GGML_ASSERT(out_ids);
++    if (!out_ids->buffer) {
++        return;
++    }
+ 
+     const int64_t n_tokens = ubatch->n_tokens;
+ 
+@@ -1308,15 +1311,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+ }
+ 
+ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
++    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
++        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++    }
++    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
++        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
++    }
+ 
+     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
+     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+-    if (inp_rs->s_copy) {
++    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+         int32_t * data = (int32_t *) inp_rs->s_copy->data;
+ 
+@@ -1326,7 +1333,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+         }
+     }
+ 
+-    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
++    if (inp_rs->has_rep && inp_rs->rep_n && inp_rs->rep_n->buffer) {
++        inp_rs->set_input_rep(mctx->get_recr(), ubatch);
++    }
+ }
+ 
+ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+@@ -1625,7 +1634,11 @@ void llm_graph_result::reset() {
+     t_embd        = nullptr;
+     t_embd_pooled = nullptr;
+     t_embd_span   = nullptr;
+-    t_h_nextn     = nullptr;
++    t_h_nextn          = nullptr;
++    t_layer_hidden_in  = nullptr;
++    t_layer_hidden_out = nullptr;
++    t_layer_ple_in     = nullptr;
++    t_layer_ple_out    = nullptr;
+ 
+     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
+     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+@@ -1683,6 +1696,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     if (t_h_nextn != nullptr) {
+         ggml_set_output(t_h_nextn);
+     }
++    if (t_layer_hidden_out != nullptr) {
++        ggml_set_output(t_layer_hidden_out);
++    }
++    if (t_layer_ple_out != nullptr) {
++        ggml_set_output(t_layer_ple_out);
++    }
+     {
+         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
+         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
+@@ -1797,6 +1816,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     mctx             (params.mctx),
+     cross            (params.cross),
+     moe_cache        (params.moe_cache),
++    stationary_weights(params.stationary_weights),
+     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
+@@ -1986,10 +2006,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     ggml_tensor * x_s = get_input_scale(w);
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++    ggml_tensor * w_mm = w;
++    if (stationary_weights != nullptr) {
++        auto it = stationary_weights->find(w);
++        if (it != stationary_weights->end()) {
++            w_mm = it->second;
++        }
++    }
+     // the experts in the MoE cache are selected by their slots
+     ggml_tensor * res = slots == nullptr ?
+-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
++        ggml_mul_mat_id_ext(ctx0, w_mm, cur_mm, ids, w_s, x_s) :
++        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w_mm, cur_mm, slots,
+             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
+             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+ 
+@@ -2591,8 +2618,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+     ggml_build_forward_expand(gf, cur);
+ 
++    // bypass moe_cache lookup when layer MoE weights are resident in GPU stationary_buf
++    bool use_stationary = false;
++    if (stationary_weights != nullptr && !stationary_weights->empty()) {
++        for (const ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
++            if (w != nullptr && stationary_weights->count(w) > 0) {
++                use_stationary = true;
++                break;
++            }
++        }
++    }
++
+     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
++    const llama_moe_cache_lookup cache = (moe_cache == nullptr || use_stationary) ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+ 
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..e83f8e0 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -12,6 +12,7 @@
+ #include <set>
+ #include <functional>
+ #include <map>
++#include <unordered_map>
+ 
+ struct ggml_cgraph;
+ struct ggml_context;
+@@ -874,6 +875,13 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
+ 
+ class llm_graph_result;
+ 
++enum llm_layer_stage {
++    LLM_LAYER_STAGE_FULL = 0,
++    LLM_LAYER_STAGE_PRELUDE,
++    LLM_LAYER_STAGE_SINGLE,
++    LLM_LAYER_STAGE_EPILOGUE,
++};
++
+ struct llm_graph_params {
+     const llama_model * model = nullptr;
+ 
+@@ -921,6 +929,10 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    llm_layer_stage layer_stage = LLM_LAYER_STAGE_FULL;
++    int32_t         layer_idx   = -1;
++    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * stationary_weights = nullptr;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+@@ -990,6 +1002,9 @@ struct llm_graph_params {
+             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
+             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+             cparams.causal_attn             == other.cparams.causal_attn             &&
++            layer_stage        == other.layer_stage        &&
++            layer_idx          == other.layer_idx          &&
++            stationary_weights == other.stationary_weights &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+             h_nextn_dev   == other.h_nextn_dev   &&
+@@ -1063,6 +1078,12 @@ public:
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+ 
++    // stage tensors for weight-stationary layer-major prefill
++    ggml_tensor * t_layer_hidden_in  = nullptr;
++    ggml_tensor * t_layer_hidden_out = nullptr;
++    ggml_tensor * t_layer_ple_in     = nullptr;
++    ggml_tensor * t_layer_ple_out    = nullptr;
++
+     std::vector<ggml_tensor *> t_layer_inp;
+ 
+     std::vector<ggml_tensor *> t_sampled;
+@@ -1168,6 +1189,7 @@ struct llm_graph_context {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * stationary_weights = nullptr;
+ 
+     const llama_hadamard * hdmd;
+ 
 diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
 index 9c39c92..7de4bef 100644
 --- a/src/llama-impl.cpp
@@ -2120,6 +3439,579 @@ index 9c39c92..7de4bef 100644
  
      llama_prefetch(std::move(mr));
  }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..93783d6 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2365,6 +2365,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
+ }
+ 
+ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
++    state_write_pos_limit(io, seq_id, -1, flags);
++}
++
++void llama_kv_cache::state_write_pos_limit(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_limit, llama_state_seq_flags flags) const {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -2383,6 +2387,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+ 
+         const auto & cells = v_cells[s];
+ 
++        llama_pos effective_max_pos = -1;
++        if (seq_id != -1) {
++            effective_max_pos = cells.seq_pos_max(seq_id);
++            if (pos_limit > 0 && effective_max_pos >= pos_limit) {
++                effective_max_pos = pos_limit - 1;
++            }
++        }
++
+         // Count the number of cells with the specified seq_id
+         // Find all the ranges of cells with this seq id (or all, when -1)
+         uint32_t cell_range_begin = cells.size();
+@@ -2392,10 +2404,13 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+ 
+             add_cell = add_cell && !cells.is_empty(i);
+             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
++            if (add_cell && pos_limit > 0) {
++                add_cell = cells.pos_get(i) < pos_limit;
++            }
+ 
+             // check the cell is not SWA-masked
+             if (add_cell && seq_id != -1) {
+-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
++                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), effective_max_pos);
+ 
+                 add_cell = !is_masked;
+             }
+@@ -3183,6 +3198,41 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
+     return ubatches[i_cur];
+ }
+ 
++size_t llama_kv_cache_context::get_n_ubatches() const {
++    return ubatches.empty() ? 1 : ubatches.size();
++}
++
++bool llama_kv_cache_context::supports_ubatch_replay() const {
++    return status == LLAMA_MEMORY_STATUS_SUCCESS && !ubatches.empty() && !kv->is_shared_cells();
++}
++
++bool llama_kv_cache_context::apply_ubatch_index(size_t u, bool first_pass) {
++    assert(!llama_memory_status_is_fail(status));
++    if (u >= ubatches.size()) {
++        return false;
++    }
++    i_cur = u;
++    if (first_pass) {
++        if (saved_n_kv.size() != ubatches.size()) {
++            saved_n_kv.resize(ubatches.size(), 0);
++            saved_n_kv_rows.resize(ubatches.size(), 0);
++            saved_v_cells.resize(ubatches.size());
++        }
++        kv->apply_ubatch(sinfos[u], ubatches[u]);
++        n_kv      = kv->get_n_kv(sinfos[u]);
++        n_kv_rows = kv->get_n_kv_rows(ubatches[u]);
++        saved_n_kv[u]      = n_kv;
++        saved_n_kv_rows[u] = n_kv_rows;
++        saved_v_cells[u]   = kv->get_v_cells();
++    } else {
++        GGML_ASSERT(u < saved_n_kv.size());
++        n_kv      = saved_n_kv[u];
++        n_kv_rows = saved_n_kv_rows[u];
++        kv->set_v_cells(saved_v_cells[u]);
++    }
++    return true;
++}
++
+ uint32_t llama_kv_cache_context::get_n_kv() const {
+     return n_kv;
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..357b135 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -151,7 +151,13 @@ public:
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+-    void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
++    void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
++
++    void state_write_pos_limit(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_limit, llama_state_seq_flags flags = 0) const;
++
++    const llama_kv_cells_vec & get_v_cells() const { return v_cells; }
++    void set_v_cells(const llama_kv_cells_vec & cells) { v_cells = cells; }
++    bool is_shared_cells() const { return other != nullptr; }
+ 
+     //
+     // llama_kv_cache specific API
+@@ -422,6 +428,10 @@ public:
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
+ 
++    size_t get_n_ubatches() const override;
++    bool   supports_ubatch_replay() const override;
++    bool   apply_ubatch_index(size_t u, bool first_pass) override;
++
+     //
+     // llama_kv_cache_context specific API
+     //
+@@ -505,4 +515,8 @@ private:
+ 
+     // see llama_kv_cache::get_n_kv_rows
+     uint32_t n_kv_rows = 0;
++
++    std::vector<uint32_t>            saved_n_kv;
++    std::vector<uint32_t>            saved_n_kv_rows;
++    std::vector<llama_kv_cells_vec>  saved_v_cells;
+ };
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..48e92fb 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -260,6 +260,20 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
+     }
+ }
+ 
++void llama_memory_hybrid_idx::state_write_pos_limit_with_recr_snapshot(
++        llama_io_write_i & io,
++        llama_seq_id seq_id,
++        llama_pos pos_limit,
++        llama_pos recr_last_pos,
++        const std::vector<llama_memory_recurrent::layer_snapshot> & recr_snaps,
++        llama_state_seq_flags flags) const {
++    get_mem_attn()->state_write_pos_limit(io, seq_id, pos_limit, flags);
++    get_mem_recr()->state_write_with_snapshot(io, seq_id, recr_last_pos, recr_snaps);
++    if (mem_idx) {
++        mem_idx->state_write_pos_limit(io, seq_id, pos_limit, flags);
++    }
++}
++
+ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     // note: repeats llama_memory_hybrid::state_read
+     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
+@@ -359,6 +373,14 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+ };
+ 
++struct llama_memory_hybrid_idx_context::kpool_replay_store {
++    struct entry {
++        kpool_state                          st;
++        llama_memory_hybrid_idx::kpool_layout lay;
++    };
++    std::vector<entry> entries;
++};
++
+ namespace {
+ 
+ // The last padded pool is always unused.
+@@ -383,6 +405,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+     return *kpool_lay;
+ }
+ 
++void llama_memory_hybrid_idx::kpool_layout_set(const kpool_layout & lay) {
++    if (!kpool_lay) {
++        kpool_lay = std::make_unique<kpool_layout>();
++    }
++    *kpool_lay = lay;
++}
++
+ // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
+ // append. A sequence edit can regroup them, and mem_idx_stale tells us it happened.
+ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
+@@ -569,6 +598,60 @@ bool llama_memory_hybrid_idx_context::apply() {
+     return res;
+ }
+ 
++size_t llama_memory_hybrid_idx_context::get_n_ubatches() const {
++    return llama_memory_hybrid_context::get_n_ubatches();
++}
++
++bool llama_memory_hybrid_idx_context::supports_ubatch_replay() const {
++    return llama_memory_hybrid_context::supports_ubatch_replay() &&
++           (!ctx_idx || ctx_idx->supports_ubatch_replay());
++}
++
++bool llama_memory_hybrid_idx_context::apply_ubatch_index(size_t u, bool first_pass) {
++    assert(!llama_memory_status_is_fail(status));
++    if (u >= ubatches.size()) {
++        return false;
++    }
++    i_cur = u;
++    bool res = llama_memory_hybrid_context::apply_ubatch_index(u, first_pass);
++    if (ctx_idx) {
++        res = res && ctx_idx->apply_ubatch_index(u, first_pass);
++    }
++    if (!res || !kpool_track()) {
++        return res;
++    }
++    if (first_pass) {
++        if (!kpool_replay) {
++            kpool_replay = std::make_unique<kpool_replay_store>();
++        }
++        if (kpool_replay->entries.size() != ubatches.size()) {
++            kpool_replay->entries.resize(ubatches.size());
++        }
++        mem->kpool_layout_update();
++        if (!kpool_st) {
++            kpool_st = std::make_unique<kpool_state>();
++        }
++        kpool_build_state(ubatches[u]);
++        i_kpool = u;
++        if (u == 0 && mem != nullptr) {
++            mem->mem_idx_stale_clear();
++        }
++        kpool_replay->entries[u].st  = *kpool_st;
++        kpool_replay->entries[u].lay = mem->kpool_layout_get();
++        replay_kpool_lay = nullptr;
++    } else {
++        GGML_ASSERT(kpool_replay && u < kpool_replay->entries.size());
++        if (!kpool_st) {
++            kpool_st = std::make_unique<kpool_state>();
++        }
++        *kpool_st        = kpool_replay->entries[u].st;
++        replay_kpool_lay = &kpool_replay->entries[u].lay;
++        i_kpool          = u;
++        mem->kpool_layout_set(kpool_replay->entries[u].lay);
++    }
++    return true;
++}
++
+ bool llama_memory_hybrid_idx_context::kpool_track() const {
+     // Derived from mem instead of being cached.
+     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
+@@ -760,7 +843,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     const uint32_t n_kv  = get_idx()->get_n_kv();
+ 
+     const auto & st  = kpool_cur();
+-    const auto & lay = mem->kpool_layout_get();
++    const auto & lay = replay_kpool_lay ? *replay_kpool_lay : mem->kpool_layout_get();
+ 
+     const uint32_t n_tokens = ubatch->n_tokens;
+     const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082a..2a3c35b 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -79,6 +79,14 @@ public:
+ 
+     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+ 
++    void state_write_pos_limit_with_recr_snapshot(
++            llama_io_write_i & io,
++            llama_seq_id seq_id,
++            llama_pos pos_limit,
++            llama_pos recr_last_pos,
++            const std::vector<llama_memory_recurrent::layer_snapshot> & recr_snaps,
++            llama_state_seq_flags flags = 0) const;
++
+     // The model's indexer pool size.
+     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+ 
+@@ -93,6 +101,7 @@ public:
+ 
+     const kpool_layout & kpool_layout_update();
+     const kpool_layout & kpool_layout_get() const;
++    void kpool_layout_set(const kpool_layout & lay);
+ 
+     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
+     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
+@@ -180,6 +189,10 @@ public:
+     bool next()  override;
+     bool apply() override;
+ 
++    size_t get_n_ubatches() const override;
++    bool   supports_ubatch_replay() const override;
++    bool   apply_ubatch_index(size_t u, bool first_pass) override;
++
+     //
+     // llama_memory_hybrid_idx_context specific API
+     //
+@@ -226,6 +239,10 @@ private:
+     // unique_ptr because kpool_state is incomplete here.
+     std::unique_ptr<kpool_state> kpool_st;
+ 
++    struct kpool_replay_store;
++    std::unique_ptr<kpool_replay_store> kpool_replay;
++    const llama_memory_hybrid_idx::kpool_layout * replay_kpool_lay = nullptr;
++
+     // The ubatch kpool_st was built for, guards against reads before apply.
+     size_t i_kpool = SIZE_MAX;
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256..5d34435 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -284,3 +284,25 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
+ const llama_memory_recurrent_context * llama_memory_hybrid_context::get_recr() const {
+     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+ }
++
++size_t llama_memory_hybrid_context::get_n_ubatches() const {
++    return ubatches.empty() ? 1 : ubatches.size();
++}
++
++bool llama_memory_hybrid_context::supports_ubatch_replay() const {
++    return status == LLAMA_MEMORY_STATUS_SUCCESS &&
++           !ubatches.empty() &&
++           ctx_attn && ctx_attn->supports_ubatch_replay() &&
++           ctx_recr && ctx_recr->supports_ubatch_replay();
++}
++
++bool llama_memory_hybrid_context::apply_ubatch_index(size_t u, bool first_pass) {
++    assert(!llama_memory_status_is_fail(status));
++    if (u >= ubatches.size()) {
++        return false;
++    }
++    i_next = u;
++    bool res = ctx_attn->apply_ubatch_index(u, first_pass);
++    res      = res && ctx_recr->apply_ubatch_index(u, first_pass);
++    return res;
++}
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f..f438d4c 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -121,6 +121,10 @@ public:
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
+ 
++    size_t get_n_ubatches() const override;
++    bool   supports_ubatch_replay() const override;
++    bool   apply_ubatch_index(size_t u, bool first_pass) override;
++
+     //
+     // llama_memory_hybrid_context
+     //
+@@ -128,7 +132,7 @@ public:
+     const llama_kv_cache_context * get_attn() const;
+     const llama_memory_recurrent_context * get_recr() const;
+ 
+-private:
++protected:
+     // the index of the next ubatch to process
+     size_t i_next = 0;
+ 
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 0af0557..9e87c27 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -924,6 +924,81 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+     state_write_data(io, cell_ranges_data);
+ }
+ 
++bool llama_memory_recurrent::snapshot_layer(int32_t il, int32_t cell_id, layer_snapshot & out) const {
++    if (il < 0 || il >= (int32_t) hparams.n_layer() || cell_id < 0 || (uint32_t) cell_id >= size) {
++        return false;
++    }
++    out.r_data.clear();
++    out.s_data.clear();
++    out.p_data.clear();
++    if (r_l[il] != nullptr) {
++        const size_t row = r_l[il]->nb[1];
++        out.r_data.resize(row);
++        ggml_backend_tensor_get(r_l[il], out.r_data.data(), (size_t) cell_id * row, row);
++    }
++    if (p_l[il] != nullptr) {
++        const size_t row = p_l[il]->nb[1];
++        out.p_data.resize(row);
++        ggml_backend_tensor_get(p_l[il], out.p_data.data(), (size_t) cell_id * row, row);
++    }
++    if (s_l[il] != nullptr) {
++        const size_t row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
++        out.s_data.resize(row);
++        ggml_backend_tensor_get(s_l[il], out.s_data.data(), (size_t) cell_id * row, row);
++    }
++    return true;
++}
++
++void llama_memory_recurrent::state_write_with_snapshot(
++        llama_io_write_i & io,
++        llama_seq_id seq_id,
++        llama_pos last_pos,
++        const std::vector<layer_snapshot> & snaps) const {
++    GGML_ASSERT(seq_id != -1);
++    const uint32_t cell_count = 1;
++    io.write(&cell_count, sizeof(cell_count));
++
++    const uint32_t n_seq_id_zero = 0;
++    io.write(&last_pos,      sizeof(last_pos));
++    io.write(&n_seq_id_zero, sizeof(n_seq_id_zero));
++    if (rs_replay) {
++        const uint32_t zero_pend = 0;
++        io.write(&zero_pend, sizeof(zero_pend));
++    }
++
++    const uint32_t s_trans = 0;
++    const uint32_t n_layer = hparams.n_layer();
++    io.write(&s_trans, sizeof(s_trans));
++    io.write(&n_layer, sizeof(n_layer));
++
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        if (r_l[il] == nullptr) continue;
++        const int32_t  r_type_i   = (int32_t) r_l[il]->type;
++        const uint64_t r_size_row = r_l[il]->nb[1];
++        io.write(&r_type_i,   sizeof(r_type_i));
++        io.write(&r_size_row, sizeof(r_size_row));
++        GGML_ASSERT(il < snaps.size() && snaps[il].r_data.size() == r_size_row);
++        io.write(snaps[il].r_data.data(), r_size_row);
++
++        if (p_l[il] != nullptr) {
++            const uint64_t p_size_row = p_l[il]->nb[1];
++            io.write(&p_size_row, sizeof(p_size_row));
++            GGML_ASSERT(snaps[il].p_data.size() == p_size_row);
++            io.write(snaps[il].p_data.data(), p_size_row);
++        }
++    }
++
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        if (s_l[il] == nullptr) continue;
++        const int32_t  s_type_i   = (int32_t) s_l[il]->type;
++        const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
++        io.write(&s_type_i,   sizeof(s_type_i));
++        io.write(&s_size_row, sizeof(s_size_row));
++        GGML_ASSERT(il < snaps.size() && snaps[il].s_data.size() == s_size_row);
++        io.write(snaps[il].s_data.data(), s_size_row);
++    }
++}
++
+ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     GGML_UNUSED(flags);
+ 
+@@ -1449,6 +1524,64 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
+     return ubatches[i_next];
+ }
+ 
++size_t llama_memory_recurrent_context::get_n_ubatches() const {
++    return ubatches.empty() ? 1 : ubatches.size();
++}
++
++bool llama_memory_recurrent_context::supports_ubatch_replay() const {
++    return status == LLAMA_MEMORY_STATUS_SUCCESS &&
++           mem != nullptr &&
++           mem->n_rs_seq == 0 &&
++           !mem->rs_replay &&
++           !ubatches.empty();
++}
++
++bool llama_memory_recurrent_context::apply_ubatch_index(size_t u, bool first_pass) {
++    assert(!llama_memory_status_is_fail(status));
++    if (u >= ubatches.size() || mem == nullptr) {
++        return false;
++    }
++    i_next = u;
++    if (first_pass) {
++        if (saved_states.size() != ubatches.size()) {
++            saved_states.resize(ubatches.size());
++        }
++        mem->find_slot(ubatches[u]);
++        auto & st = saved_states[u];
++        st.head = mem->head;
++        st.n    = mem->n;
++        st.rs_z = mem->rs_z;
++        st.src0.resize(mem->n);
++        for (uint32_t i = 0; i < mem->n; ++i) {
++            st.src0[i] = mem->cells[mem->head + i].src0;
++        }
++    } else {
++        GGML_ASSERT(u < saved_states.size());
++        const auto & st = saved_states[u];
++        mem->head = st.head;
++        mem->n    = st.n;
++        mem->rs_z = st.rs_z;
++        for (uint32_t i = 0; i < mem->n; ++i) {
++            mem->cells[mem->head + i].src0 = st.src0[i];
++        }
++    }
++    return true;
++}
++
++int32_t llama_memory_recurrent_context::get_seq_cell_id(llama_seq_id seq_id) const {
++    if (mem == nullptr || seq_id < 0 || (size_t) seq_id >= mem->cells.size()) {
++        return -1;
++    }
++    return mem->cells[seq_id].tail;
++}
++
++llama_pos llama_memory_recurrent_context::get_cell_pos(int32_t cell_id) const {
++    if (mem == nullptr || cell_id < 0 || (size_t) cell_id >= mem->cells.size()) {
++        return -1;
++    }
++    return mem->cells[cell_id].pos;
++}
++
+ uint32_t llama_memory_recurrent_context::get_n_rs() const {
+     return is_full ? mem->size : mem->n;
+ }
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index f444b9b..1ce69a7 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -131,6 +131,16 @@ public:
+     std::vector<ggml_tensor *> spv_l;
+     std::vector<ggml_tensor *> spgb_l;
+ 
++    struct layer_snapshot {
++        std::vector<uint8_t> r_data;
++        std::vector<uint8_t> s_data;
++        std::vector<uint8_t> p_data;
++    };
++
++    bool snapshot_layer(int32_t il, int32_t cell_id, layer_snapshot & out) const;
++    void state_write_with_snapshot(llama_io_write_i & io, llama_seq_id seq_id, llama_pos last_pos,
++                                   const std::vector<layer_snapshot> & snaps) const;
++
+ private:
+     //const llama_model & model;
+     const llama_hparams & hparams;
+@@ -184,6 +194,14 @@ public:
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
+ 
++    size_t get_n_ubatches() const override;
++    bool   supports_ubatch_replay() const override;
++    bool   apply_ubatch_index(size_t u, bool first_pass) override;
++
++    llama_memory_recurrent * get_mem() const { return mem; }
++    int32_t get_seq_cell_id(llama_seq_id seq_id) const;
++    llama_pos get_cell_pos(int32_t cell_id) const;
++
+     //
+     // llama_memory_recurrent_context specific API
+     //
+@@ -222,4 +240,12 @@ private:
+     //
+ 
+     const bool is_full = false;
++
++    struct replay_state {
++        uint32_t             head = 0;
++        uint32_t             n    = 0;
++        int32_t              rs_z = 0;
++        std::vector<int32_t> src0;
++    };
++    std::vector<replay_state> saved_states;
+ };
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..7ee2c3e 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -95,6 +95,15 @@ struct llama_memory_context_i {
+ 
+     // get the status of the memory context - used for error handling and checking if any updates would be applied
+     virtual llama_memory_status get_status() const = 0;
++
++    // per-ubatch replay hooks for weight-stationary layer-major prefill
++    virtual size_t get_n_ubatches() const { return 1; }
++    virtual bool   supports_ubatch_replay() const { return false; }
++    virtual bool   apply_ubatch_index(size_t u, bool first_pass) {
++        GGML_UNUSED(u);
++        GGML_UNUSED(first_pass);
++        return false;
++    }
+ };
+ 
+ using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
 index 5f158b6..2ec861e 100644
 --- a/src/llama-mmap.cpp
@@ -2555,7 +4447,7 @@ index e2db739..4854816 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index feb0388..c692d40 100644
+index feb0388..f462a3a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,6 +26,7 @@
@@ -3127,11 +5019,45 @@ index feb0388..c692d40 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
+@@ -3746,6 +4271,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+     return res;
+ }
+ 
++bool llama_model::supports_layer_major_prefill() const {
++    return arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN3MOE;
++}
++
+ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
+ 
+@@ -3768,6 +4297,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+ 
+     llm->build_h_nextn_dev();
+ 
++    if (llm->res->t_layer_hidden_out != nullptr) {
++        ggml_build_forward_expand(llm->res->get_gf(), llm->res->t_layer_hidden_out);
++    }
++    if (llm->res->t_layer_ple_out != nullptr) {
++        ggml_build_forward_expand(llm->res->get_gf(), llm->res->t_layer_ple_out);
++    }
++
+     llm->res->set_outputs(params);
+ 
+     return llm->res->get_gf();
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 8b2edcf..0c8b9fb 100644
+index 8b2edcf..7b9ff4a 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -1158,6 +1158,7 @@ struct llama_model_base : public llama_model {
+@@ -1076,6 +1076,8 @@ struct llama_model {
+     // graph size budget: max graph nodes per model tensor
+     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
+ 
++    bool supports_layer_major_prefill() const;
++
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
+@@ -1158,6 +1160,7 @@ struct llama_model_base : public llama_model {
      void load_hparams(llama_model_loader & ml) override;
      void load_vocab  (llama_model_loader & ml) override;
      bool load_tensors(llama_model_loader & ml) override;
@@ -3140,10 +5066,524 @@ index 8b2edcf..0c8b9fb 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..407cb83 100644
+index 973aa9a..a215ac7 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -735,6 +735,7 @@ struct llama_moe_cache::impl {
+@@ -26,6 +26,10 @@
+ 
+ #if defined(__linux__)
+ #include <unistd.h>
++#elif defined(__APPLE__)
++#include <fcntl.h>
++#include <mach/mach.h>
++#include <unistd.h>
+ #elif defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+ #ifndef NOMINMAX
+@@ -398,6 +402,16 @@ static size_t llama_moe_cache_mem_available() {
+         cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
+     }
+     return avail;
++#elif defined(__APPLE__)
++    mach_port_t host = mach_host_self();
++    vm_size_t page_size = 0;
++    host_page_size(host, &page_size);
++    vm_statistics64_data_t vm_stat;
++    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vm_stat, &count) == KERN_SUCCESS) {
++        return (size_t) (vm_stat.free_count + vm_stat.inactive_count + vm_stat.speculative_count) * (size_t) page_size;
++    }
++    return 0;
+ #elif defined(_WIN32)
+     MEMORYSTATUSEX st;
+     st.dwLength = sizeof(st);
+@@ -431,13 +445,73 @@ struct moe_cache_reader {
+         const uint8_t * addr;
+         size_t size;
+         size_t align;
++        std::string path;
+         std::unique_ptr<llama_file> f;
+         native_file fd;
+     };
+ 
++#if defined(__APPLE__)
++    // Bounded LRU pool of open read-only F_NOCACHE file descriptors so SafeTensors models
++    // with 1000+ shards never exhaust RLIMIT_NOFILE or pollute macOS unified page cache
++    static constexpr size_t kMaxOpenFds = 64;
++    struct fd_entry {
++        size_t   file_idx  = 0;
++        int      fd        = -1;
++        uint32_t in_flight = 0;
++        uint64_t last_used = 0;
++    };
++    std::mutex fd_mutex;
++    std::vector<fd_entry> fd_pool;
++    uint64_t fd_tick = 0;
++
++    int acquire_fd(size_t file_idx) {
++        std::lock_guard<std::mutex> lock(fd_mutex);
++        for (auto & e : fd_pool) {
++            if (e.file_idx == file_idx) {
++                e.in_flight++;
++                e.last_used = ++fd_tick;
++                return e.fd;
++            }
++        }
++        int fd = open(files[file_idx].path.c_str(), O_RDONLY);
++        if (fd < 0) {
++            return -1;
++        }
++        fcntl(fd, F_NOCACHE, 1);
++        if (fd_pool.size() >= kMaxOpenFds) {
++            size_t victim = SIZE_MAX;
++            for (size_t i = 0; i < fd_pool.size(); ++i) {
++                if (fd_pool[i].in_flight == 0 && (victim == SIZE_MAX || fd_pool[i].last_used < fd_pool[victim].last_used)) {
++                    victim = i;
++                }
++            }
++            if (victim != SIZE_MAX) {
++                close(fd_pool[victim].fd);
++                fd_pool[victim] = { file_idx, fd, 1, ++fd_tick };
++                return fd;
++            }
++        }
++        fd_pool.push_back({ file_idx, fd, 1, ++fd_tick });
++        return fd;
++    }
++
++    void release_fd(size_t file_idx) {
++        std::lock_guard<std::mutex> lock(fd_mutex);
++        for (auto & e : fd_pool) {
++            if (e.file_idx == file_idx) {
++                if (e.in_flight > 0) {
++                    e.in_flight--;
++                }
++                return;
++            }
++        }
++    }
++#endif
++
+     // a read into a slot and the upload from it
+     struct piece {
+         native_file     fd;
++        size_t          file_idx;
+         size_t          offs;   // aligned
+         size_t          size;   // aligned
+         size_t          n_need; // bytes that must be read, less than size at the end of the file
+@@ -458,6 +532,7 @@ struct moe_cache_reader {
+ 
+     struct stage {
+         ggml_backend_buffer_ptr buf;
++        void * raw_mem = nullptr; // owned aligned host memory if dev host_buft is null (macOS Metal)
+         std::vector<slot> slots;
+         size_t next = 0; // slot of the next piece
+     };
+@@ -467,6 +542,11 @@ struct moe_cache_reader {
+     bool   ok    = true; // false after a failed read, then the uploads read through mmap
+     size_t bytes = 0;    // read with direct I/O
+ 
++    // prefetch tracking for overlapping layer L compute with layer L+1 reads
++    bool           has_prefetch       = false;
++    ggml_backend_t prefetched_backend = nullptr;
++    size_t         prefetched_count   = 0;
++
+     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
+     std::vector<std::thread> workers;
+     std::mutex mutex;
+@@ -479,9 +559,14 @@ struct moe_cache_reader {
+     bool   stop    = false;
+ 
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+-#if defined(__linux__) || defined(_WIN32)
++#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
++#if defined(__APPLE__)
++            const size_t align = 4096;
++            align_max = std::max(align_max, align);
++            files.push_back({ (const uint8_t *) m.addr, m.size, align, m.path, nullptr, -1 });
++#else
+             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
+             const size_t align = f->read_alignment();
+             if (!f->has_direct_io() || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
+@@ -498,31 +583,59 @@ struct moe_cache_reader {
+             const int fd = f->file_id();
+ #endif
+             align_max = std::max(align_max, align);
+-            files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
++            files.push_back({ (const uint8_t *) m.addr, m.size, align, m.path, std::move(f), fd });
++#endif
+         }
++        std::sort(files.begin(), files.end(), [](const file & a, const file & b) {
++            return a.addr < b.addr;
++        });
+         if (files.empty()) {
+             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
+             return;
+         }
++        const size_t page_align = (size_t) std::max<long>(4096L, sysconf(_SC_PAGESIZE));
++        const size_t buf_align  = std::max(align_max, page_align);
+         for (ggml_backend_t backend : backends) {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+             ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size) : nullptr);
++            void * raw_mem = nullptr;
+             uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+             if (base == nullptr || (uintptr_t) base % align_max != 0) {
++                buf.reset();
++                const size_t total_bytes = (size_t) n_slots * slot_size;
++                if (posix_memalign(&raw_mem, buf_align, total_bytes) == 0 && raw_mem != nullptr) {
++                    ggml_backend_buffer_t mbuf = ggml_backend_dev_buffer_from_host_ptr(dev, raw_mem, total_bytes, total_bytes);
++                    if (mbuf != nullptr) {
++                        buf.reset(mbuf);
++                        base = (uint8_t *) raw_mem;
++                    } else {
++                        free(raw_mem);
++                        raw_mem = nullptr;
++                    }
++                }
++            }
++            if (base == nullptr || (uintptr_t) base % align_max != 0) {
++                if (raw_mem != nullptr) {
++                    buf.reset();
++                    free(raw_mem);
++                }
+                 LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
+                 continue;
+             }
+             stage & st = stages[backend];
+-            st.buf = std::move(buf);
++            st.buf     = std::move(buf);
++            st.raw_mem = raw_mem;
+             for (int32_t i = 0; i < n_slots; ++i) {
+                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+             }
+         }
+-        for (int32_t i = 0; i < n_threads; ++i) {
+-            workers.emplace_back([this] { worker(); });
++        if (!stages.empty()) {
++            for (int32_t i = 0; i < n_threads; ++i) {
++                workers.emplace_back([this] { worker(); });
++            }
++            LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+         }
+-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+ #else
+         GGML_UNUSED(model);
+         GGML_UNUSED(backends);
+@@ -550,26 +663,58 @@ struct moe_cache_reader {
+                     ggml_backend_event_free(s.event);
+                 }
+             }
++            st.buf.reset();
++            if (st.raw_mem != nullptr) {
++                free(st.raw_mem);
++                st.raw_mem = nullptr;
++            }
+         }
+-#ifdef _WIN32
++#if defined(__APPLE__)
++        {
++            std::lock_guard<std::mutex> lock(fd_mutex);
++            for (const auto & e : fd_pool) {
++                if (e.fd >= 0) {
++                    close(e.fd);
++                }
++            }
++            fd_pool.clear();
++        }
++#elif defined(_WIN32)
+         for (const file & f : files) {
+             CloseHandle(f.fd);
+         }
+ #endif
+     }
+ 
+-    const file * find(const uint8_t * p, size_t size) const {
+-        for (const file & f : files) {
+-            if (p >= f.addr && p + size <= f.addr + f.size) {
+-                return &f;
+-            }
++    ssize_t find_idx(const uint8_t * p, size_t size) const {
++        if (files.empty() || p == nullptr) {
++            return -1;
+         }
+-        return nullptr;
++        auto it = std::upper_bound(files.begin(), files.end(), p, [](const uint8_t * addr, const file & f) {
++            return addr < f.addr;
++        });
++        if (it == files.begin()) {
++            return -1;
++        }
++        --it;
++        if (p >= it->addr && (size_t) (p - it->addr) <= it->size && size <= it->size - (size_t) (p - it->addr)) {
++            return (ssize_t) (it - files.begin());
++        }
++        return -1;
+     }
+ 
+     // a short read continues at an aligned offset
+-    static bool read_piece(const piece & p) {
+-#if defined(__linux__) || defined(_WIN32)
++    bool read_piece(const piece & p) {
++#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
++#if defined(__APPLE__)
++        const int fd = acquire_fd(p.file_idx);
++        if (fd < 0) {
++            return false;
++        }
++#else
++        const native_file fd = p.fd;
++#endif
++        bool ok_read = true;
+         size_t done = 0;
+         while (done < p.n_need) {
+ #ifdef _WIN32
+@@ -579,22 +724,25 @@ struct moe_cache_reader {
+             ov.OffsetHigh = (DWORD) (offs >> 32);
+             ov.hEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+             if (ov.hEvent == nullptr) {
+-                return false;
++                ok_read = false;
++                break;
+             }
+             DWORD n = 0;
+-            const bool res = (ReadFile(p.fd, p.buf + done, (DWORD) (p.size - done), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) &&
+-                GetOverlappedResult(p.fd, &ov, &n, TRUE);
++            const bool res = (ReadFile(fd, p.buf + done, (DWORD) (p.size - done), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) &&
++                GetOverlappedResult(fd, &ov, &n, TRUE);
+             CloseHandle(ov.hEvent);
+             if (!res || n == 0) {
+-                return false;
++                ok_read = false;
++                break;
+             }
+ #else
+-            const ssize_t n = pread(p.fd, p.buf + done, p.size - done, (off_t) (p.offs + done));
++            const ssize_t n = pread(fd, p.buf + done, p.size - done, (off_t) (p.offs + done));
+             if (n < 0 && errno == EINTR) {
+                 continue;
+             }
+             if (n <= 0) {
+-                return false;
++                ok_read = false;
++                break;
+             }
+ #endif
+             if (done + (size_t) n >= p.n_need) {
+@@ -602,11 +750,15 @@ struct moe_cache_reader {
+             }
+             const size_t next = (done + (size_t) n) & ~(p.align - 1);
+             if (next <= done) {
+-                return false;
++                ok_read = false;
++                break;
+             }
+             done = next;
+         }
+-        return true;
++#if defined(__APPLE__)
++        release_fd(p.file_idx);
++#endif
++        return ok_read;
+ #else
+         GGML_UNUSED(p);
+         return false;
+@@ -630,36 +782,153 @@ struct moe_cache_reader {
+         }
+     }
+ 
++    void drain_prefetch() {
++        if (!has_prefetch) {
++            return;
++        }
++        std::unique_lock<std::mutex> lock(mutex);
++        for (size_t i = 0; i < prefetched_count; ++i) {
++            cv_done.wait(lock, [&] { return state[i] != 0; });
++        }
++        has_prefetch       = false;
++        prefetched_backend = nullptr;
++        prefetched_count   = 0;
++    }
++
++    // start non-blocking background reads for leading slots of raw (src, size) ranges
++    void prefetch(ggml_backend_t backend, const std::vector<std::pair<const uint8_t *, size_t>> & raw_ranges) {
++        if (!ok) {
++            return;
++        }
++        const auto it = stages.find(backend);
++        if (it == stages.end()) {
++            return;
++        }
++        drain_prefetch();
++
++        stage & st = it->second;
++        pieces.clear();
++        for (const auto & rr : raw_ranges) {
++            if (pieces.size() >= st.slots.size()) {
++                break;
++            }
++            const uint8_t * src = rr.first;
++            const size_t    sz  = rr.second;
++            const ssize_t fidx = find_idx(src, sz);
++            if (fidx < 0) {
++                continue;
++            }
++            const file & f = files[(size_t) fidx];
++            for (size_t done = 0; done < sz && pieces.size() < st.slots.size(); ) {
++                const size_t offs   = (size_t) (src - f.addr) + done;
++                const size_t skew   = offs & (f.align - 1);
++                const size_t n      = std::min(sz - done, slot_size - skew);
++                const size_t n_read = GGML_PAD(skew + n, f.align);
++                const size_t start  = offs - skew;
++                pieces.push_back({ f.fd, (size_t) fidx, start, n_read, std::min(n_read, f.size - start), f.align, nullptr, nullptr, 0, src + done, skew, n });
++                done += n;
++            }
++        }
++        if (pieces.empty()) {
++            return;
++        }
++
++        const size_t k = std::min(pieces.size(), st.slots.size());
++        for (size_t i = 0; i < k; ++i) {
++            slot & s = st.slots[(st.next + i) % st.slots.size()];
++            if (s.busy) {
++                if (s.event) {
++                    ggml_backend_event_synchronize(s.event);
++                } else {
++                    ggml_backend_synchronize(backend);
++                }
++                s.busy = false;
++            }
++            pieces[i].buf = s.data;
++        }
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            state.assign(pieces.size(), 0);
++            n_ready = k;
++            n_taken = 0;
++        }
++        has_prefetch       = true;
++        prefetched_backend = backend;
++        prefetched_count   = k;
++        cv_work.notify_all();
++    }
++
+     // the ranges outside of the mappings with direct I/O are uploaded from their source
+-    void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
++    void upload(ggml_backend_t backend, const std::vector<range> & ranges,
++                ggml_abort_callback abort_cb = nullptr, void * abort_ud = nullptr) {
+         const auto it = stages.find(backend);
+         if (!ok || it == stages.end()) {
++            drain_prefetch();
+             for (const range & r : ranges) {
++                if (abort_cb && abort_cb(abort_ud)) {
++                    return;
++                }
+                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+             }
+             return;
+         }
+         stage & st = it->second;
+ 
+-        // the workers are idle between uploads
+-        pieces.clear();
++        std::vector<piece> next_pieces;
+         for (const range & r : ranges) {
+-            const file * f = find(r.src, r.size);
+-            if (f == nullptr) {
++            if (abort_cb && abort_cb(abort_ud)) {
++                drain_prefetch();
++                return;
++            }
++            const ssize_t fidx = find_idx(r.src, r.size);
++            if (fidx < 0) {
+                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                 continue;
+             }
++            const file & f = files[(size_t) fidx];
+             for (size_t done = 0; done < r.size; ) {
+-                const size_t offs   = (r.src - f->addr) + done;
+-                const size_t skew   = offs & (f->align - 1);
++                const size_t offs   = (size_t) (r.src - f.addr) + done;
++                const size_t skew   = offs & (f.align - 1);
+                 const size_t n      = std::min(r.size - done, slot_size - skew);
+-                const size_t n_read = GGML_PAD(skew + n, f->align);
++                const size_t n_read = GGML_PAD(skew + n, f.align);
+                 const size_t start  = offs - skew;
+-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
++                next_pieces.push_back({ f.fd, (size_t) fidx, start, n_read, std::min(n_read, f.size - start), f.align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                 done += n;
+             }
+         }
+-        {
++
++        // Reuse active prefetch if its leading pieces match next_pieces identically
++        size_t n_disp = 0;
++        bool reused_prefetch = false;
++        if (has_prefetch && prefetched_backend == backend && prefetched_count > 0 && next_pieces.size() >= prefetched_count) {
++            bool match = true;
++            for (size_t i = 0; i < prefetched_count; ++i) {
++                if (next_pieces[i].src != pieces[i].src || next_pieces[i].n != pieces[i].n || next_pieces[i].offs != pieces[i].offs) {
++                    match = false;
++                    break;
++                }
++            }
++            if (match) {
++                std::lock_guard<std::mutex> lock(mutex);
++                for (size_t i = 0; i < prefetched_count; ++i) {
++                    pieces[i].dst      = next_pieces[i].dst;
++                    pieces[i].dst_offs = next_pieces[i].dst_offs;
++                }
++                if (next_pieces.size() > prefetched_count) {
++                    pieces.insert(pieces.end(), next_pieces.begin() + (ptrdiff_t) prefetched_count, next_pieces.end());
++                    state.resize(pieces.size(), 0);
++                }
++                n_disp             = prefetched_count;
++                has_prefetch       = false;
++                prefetched_backend = nullptr;
++                prefetched_count   = 0;
++                reused_prefetch    = true;
++            }
++        }
++
++        if (!reused_prefetch) {
++            drain_prefetch();
++            pieces = std::move(next_pieces);
+             std::lock_guard<std::mutex> lock(mutex);
+             state.assign(pieces.size(), 0);
+             n_ready = 0;
+@@ -667,8 +936,16 @@ struct moe_cache_reader {
+         }
+ 
+         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
+-        size_t n_disp = 0;
+         for (size_t i = 0; i < pieces.size(); ++i) {
++            if (abort_cb && abort_cb(abort_ud)) {
++                // Wait for any already-dispatched reads so workers never dangle
++                std::unique_lock<std::mutex> lock(mutex);
++                for (size_t j = i; j < n_disp; ++j) {
++                    cv_done.wait(lock, [&] { return state[j] != 0; });
++                }
++                st.next = (st.next + n_disp) % st.slots.size();
++                return;
++            }
+             while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
+                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
+                 if (s.busy) {
+@@ -709,7 +986,9 @@ struct moe_cache_reader {
+             }
+         }
+ 
+-        st.next = (st.next + n_disp) % st.slots.size();
++        if (!st.slots.empty()) {
++            st.next = (st.next + n_disp) % st.slots.size();
++        }
+     }
+ };
+ 
+@@ -735,6 +1014,7 @@ struct llama_moe_cache::impl {
          std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
          std::vector<int32_t> layers;
          std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
@@ -3151,7 +5591,7 @@ index 973aa9a..407cb83 100644
          std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
          std::vector<llama_moe_cache_scales> scale_banks;
          size_t n_scalar = 0; // per-tensor scales of all layers
-@@ -865,7 +866,10 @@ struct llama_moe_cache::impl {
+@@ -865,7 +1145,10 @@ struct llama_moe_cache::impl {
              it->layers.push_back(il);
              it->n_scalar += n_scalar;
              for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -3163,7 +5603,7 @@ index 973aa9a..407cb83 100644
                  it->host_bytes         += bytes;
                  devices[id].host_bytes += bytes;
              }
-@@ -883,6 +887,10 @@ struct llama_moe_cache::impl {
+@@ -883,6 +1166,10 @@ struct llama_moe_cache::impl {
              size_t res = 0;
              for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                  res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
@@ -3174,7 +5614,7 @@ index 973aa9a..407cb83 100644
                  for (int64_t rows : g.scale_rows[ip]) {
                      if (rows > 0) {
                          res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
-@@ -952,7 +960,13 @@ struct llama_moe_cache::impl {
+@@ -952,7 +1239,13 @@ struct llama_moe_cache::impl {
              for (const auto & rows : g.scale_rows) {
                  n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
              }
@@ -3189,7 +5629,7 @@ index 973aa9a..407cb83 100644
              n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
          }
          if (n_tensors_host == 0) {
-@@ -977,7 +991,7 @@ struct llama_moe_cache::impl {
+@@ -977,7 +1270,7 @@ struct llama_moe_cache::impl {
              }
          }
          ctx_host  = init_ctx(n_tensors_host);
@@ -3198,7 +5638,7 @@ index 973aa9a..407cb83 100644
  
          std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
  
-@@ -995,6 +1009,13 @@ struct llama_moe_cache::impl {
+@@ -995,6 +1288,13 @@ struct llama_moe_cache::impl {
                  ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
                  GGML_ASSERT(bank->nb[2] == t->nb[2]);
                  ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
@@ -3212,7 +5652,21 @@ index 973aa9a..407cb83 100644
                  g.banks.push_back(bank);
                  llama_moe_cache_scales scale_banks = {};
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-@@ -1303,6 +1324,7 @@ struct llama_moe_cache::impl {
+@@ -1126,7 +1426,12 @@ struct llama_moe_cache::impl {
+         }
+         const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+         const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
+-        bool direct_io = mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail;
++#if defined(__APPLE__)
++        const double direct_io_ratio = 0.55;
++#else
++        const double direct_io_ratio = 1.20;
++#endif
++        bool direct_io = mem_avail > 0 && (double) mapped > direct_io_ratio*(double) mem_avail;
+         if (env_direct_io != nullptr && *env_direct_io != '\0') {
+             direct_io = atoi(env_direct_io) != 0;
+         }
+@@ -1303,6 +1608,7 @@ struct llama_moe_cache::impl {
          }
  
          ggml_tensor * bank = g.banks[b.ip];
@@ -3220,7 +5674,7 @@ index 973aa9a..407cb83 100644
          ggml_reset(ctx_views.get());
          ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
          ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
-@@ -1313,14 +1335,28 @@ struct llama_moe_cache::impl {
+@@ -1313,14 +1619,28 @@ struct llama_moe_cache::impl {
          stats_copy.hits  += n;
          stats_copy.bytes += ggml_nbytes(src_view);
  
@@ -3250,7 +5704,7 @@ index 973aa9a..407cb83 100644
          const int32_t il      = it->second.first;
          const bool    has_cpu = it->second.second;
          layer & l = layers[il];
-@@ -1390,21 +1426,51 @@ struct llama_moe_cache::impl {
+@@ -1390,21 +1710,55 @@ struct llama_moe_cache::impl {
          // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
          size_t bytes = 0;
          for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -3298,13 +5752,26 @@ index 973aa9a..407cb83 100644
 +                    GGML_ASSERT(ws != nullptr && ws->nb[2] == msb->nb[2]);
 +                    const size_t s_expert_size = ws->nb[2];
 +                    const uint8_t * s_src = (const uint8_t *) ws->data + fills[i].expert*s_expert_size;
-+                    ggml_backend_tensor_set_async(backend, msb, s_src, fills[i].slot*s_expert_size, n*s_expert_size);
++                    if (reader) {
++                        uploads.push_back({ msb, fills[i].slot*s_expert_size, s_src, n*s_expert_size });
++                    } else {
++                        ggml_backend_tensor_set_async(backend, msb, s_src, fills[i].slot*s_expert_size, n*s_expert_size);
++                    }
 +                    bytes += n*s_expert_size;
 +                }
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -1546,8 +1612,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -1418,7 +1772,7 @@ struct llama_moe_cache::impl {
+         }
+ 
+         if (!uploads.empty()) {
+-            reader->upload(backend, uploads);
++            reader->upload(backend, uploads, abort_cb, abort_ud);
+             uploads.clear();
+         }
+ 
+@@ -1546,8 +1900,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -3316,11 +5783,89 @@ index 973aa9a..407cb83 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+@@ -1562,13 +1917,67 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+     return true;
+ }
+ 
+-void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
++void llama_moe_cache::flush_uploads(ggml_backend_t backend, ggml_abort_callback abort_cb, void * abort_ud) {
+     if (!pimpl->uploads.empty()) {
+-        pimpl->reader->upload(backend, pimpl->uploads);
++        pimpl->reader->upload(backend, pimpl->uploads, abort_cb, abort_ud);
+         pimpl->uploads.clear();
+     }
+ }
+ 
++bool llama_moe_cache::has_direct_io() const {
++    return pimpl->reader && pimpl->reader->ok && !pimpl->reader->stages.empty();
++}
++
++void llama_moe_cache::upload_layer_weights(ggml_backend_t backend,
++                                           const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs,
++                                           ggml_abort_callback abort_cb, void * abort_ud) {
++    std::vector<moe_cache_reader::range> ranges;
++    ranges.reserve(tensor_pairs.size() * 2);
++    for (const auto & [src_w, dst_w] : tensor_pairs) {
++        if (src_w == nullptr || dst_w == nullptr || src_w->data == nullptr) {
++            continue;
++        }
++        ranges.push_back({ dst_w, 0, (const uint8_t *) src_w->data, ggml_nbytes(src_w) });
++        if (src_w->mlx_scales != nullptr && dst_w->mlx_scales != nullptr && src_w->mlx_scales->data != nullptr) {
++            ranges.push_back({ dst_w->mlx_scales, 0, (const uint8_t *) src_w->mlx_scales->data, ggml_nbytes(src_w->mlx_scales) });
++        }
++    }
++    if (pimpl->reader) {
++        pimpl->reader->upload(backend, ranges, abort_cb, abort_ud);
++    } else {
++        constexpr size_t kMaxChunk = 4 * 1024 * 1024;
++        for (const auto & r : ranges) {
++            size_t done = 0;
++            while (done < r.size) {
++                if (abort_cb && abort_cb(abort_ud)) {
++                    return;
++                }
++                const size_t chunk = std::min(kMaxChunk, r.size - done);
++                ggml_backend_tensor_set_async(backend, r.dst, r.src + done, r.offs + done, chunk);
++                done += chunk;
++            }
++        }
++    }
++}
++
++void llama_moe_cache::prefetch_layer_weights(ggml_backend_t backend, const std::vector<const ggml_tensor *> & host_weights) {
++    if (!pimpl->reader) {
++        return;
++    }
++    std::vector<std::pair<const uint8_t *, size_t>> raw_ranges;
++    raw_ranges.reserve(host_weights.size() * 2);
++    for (const ggml_tensor * w : host_weights) {
++        if (w == nullptr || w->data == nullptr) {
++            continue;
++        }
++        raw_ranges.emplace_back((const uint8_t *) w->data, ggml_nbytes(w));
++        if (w->mlx_scales != nullptr && w->mlx_scales->data != nullptr) {
++            raw_ranges.emplace_back((const uint8_t *) w->mlx_scales->data, ggml_nbytes(w->mlx_scales));
++        }
++    }
++    pimpl->reader->prefetch(backend, raw_ranges);
++}
++
+ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> res;
+     for (const auto & d : pimpl->devices) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 85e49d4..6ec9b8a 100644
+index 85e49d4..68f78cc 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
-@@ -64,7 +64,8 @@ public:
+@@ -4,6 +4,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <utility>
+ #include <vector>
+ 
+ struct llama_model;
+@@ -64,7 +65,8 @@ public:
      ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
  
      // ggml_backend_sched copy callback, returns false if src is not a slot map
@@ -3330,6 +5875,26 @@ index 85e49d4..6ec9b8a 100644
  
      // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
      // returns the number of experts copied, 0 if expert e is not in the cache
+@@ -75,7 +77,18 @@ public:
+     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+ 
+     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
+-    void flush_uploads(ggml_backend_t backend);
++    void flush_uploads(ggml_backend_t backend, ggml_abort_callback abort_cb = nullptr, void * abort_ud = nullptr);
++
++    // returns true if direct I/O reader is active
++    bool has_direct_io() const;
++
++    // upload whole layer tensor pairs (plus mlx_scales) via direct I/O reader or fallback async blit
++    void upload_layer_weights(ggml_backend_t backend,
++                              const std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> & tensor_pairs,
++                              ggml_abort_callback abort_cb = nullptr, void * abort_ud = nullptr);
++
++    // start background SSD prefetch for the next layer's host weight tensors (plus mlx_scales)
++    void prefetch_layer_weights(ggml_backend_t backend, const std::vector<const ggml_tensor *> & host_weights);
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
 diff --git a/src/llama.cpp b/src/llama.cpp
 index cee6a7d..db8fd75 100644
 --- a/src/llama.cpp
@@ -3415,3 +5980,241 @@ index cee6a7d..db8fd75 100644
  }
  
  void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
+diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
+index 53e2304..97f2b98 100644
+--- a/src/models/qwen3moe.cpp
++++ b/src/models/qwen3moe.cpp
+@@ -65,6 +65,100 @@ llama_model_qwen3moe::graph::graph(const llm_graph_params & params) : llm_graph_
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+     GGML_ASSERT(n_embd_head == n_rot);
+ 
++    if (params.layer_stage == LLM_LAYER_STAGE_PRELUDE) {
++        ggml_tensor * inpL = build_inp_embd(model.tok_embd);
++        cb(inpL, "model.input_embed", -1);
++        res->t_layer_hidden_out = inpL;
++        return;
++    }
++
++    if (params.layer_stage == LLM_LAYER_STAGE_EPILOGUE) {
++        ggml_tensor * cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_input(cur);
++        ggml_set_name(cur, "layer_hidden_in");
++        res->t_layer_hidden_in = cur;
++
++        ggml_tensor * inp_out_ids = build_inp_out_ids();
++        if (inp_out_ids) {
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        }
++
++        cur = build_norm(cur,
++                model.output_norm, NULL,
++                LLM_NORM_RMS, -1);
++
++        cb(cur, "result_norm", -1);
++        res->t_embd = cur;
++
++        cur = build_lora_mm(model.output, cur);
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++        return;
++    }
++
++    if (params.layer_stage == LLM_LAYER_STAGE_SINGLE) {
++        const int il = params.layer_idx;
++        GGML_ASSERT(il >= 0 && il < n_layer);
++
++        ggml_tensor * inpL = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_input(inpL);
++        ggml_set_name(inpL, "layer_hidden_in");
++        res->t_layer_hidden_in = inpL;
++
++        ggml_tensor * inp_pos  = build_inp_pos();
++        auto        * inp_attn = build_attn_inp_kv();
++
++        ggml_tensor * inpSA = inpL;
++        ggml_tensor * cur   = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        {
++            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur, n_embd_head, n_head, n_head_kv, il);
++
++            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
++            cb(Qcur, "Qcur_normed", il);
++            Qcur = build_rope(Qcur, inp_pos, il);
++
++            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
++            cb(Kcur, "Kcur_normed", il);
++            Kcur = build_rope(Kcur, inp_pos, il);
++
++            cb(Qcur, "Qcur", il);
++            cb(Kcur, "Kcur", il);
++            cb(Vcur, "Vcur", il);
++
++            cur = build_attn(inp_attn,
++                    model.layers[il].wo, model.layers[il].wo_b,
++                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
++        }
++
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
++        cb(ffn_inp, "ffn_inp", il);
++
++        cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        ggml_tensor * moe_out =
++            build_moe_ffn(cur,
++                    model.layers[il].ffn_gate_inp,
++                    model.layers[il].ffn_up_exps,
++                    model.layers[il].ffn_gate_exps,
++                    model.layers[il].ffn_down_exps,
++                    nullptr,
++                    n_expert, n_expert_used,
++                    LLM_FFN_SILU, true,
++                    hparams.expert_weights_scale,
++                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
++                    il);
++        cb(moe_out, "ffn_moe_out", il);
++        cur = ggml_add(ctx0, moe_out, ffn_inp);
++        cur = build_cvec(cur, il);
++        cb(cur, "l_out", il);
++
++        res->t_layer_hidden_out = cur;
++        return;
++    }
++
+     ggml_tensor * cur;
+     ggml_tensor * inpL;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 215b78a..1b9511c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -463,6 +463,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
+ 
++    if (params.layer_stage == LLM_LAYER_STAGE_PRELUDE) {
++        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
++        if (hparams.ple_n_heads > 0) {
++            ggml_tensor * ple_emb = build_inp_ple(mctx_hyb);
++            cb(ple_emb, "layer_ple_out", -1);
++            res->t_layer_ple_out = ple_emb;
++            ggml_build_forward_expand(gf, ple_emb);
++        }
++        ggml_tensor * inpL = build_inp_embd(model.tok_embd);
++        cb(inpL, "model.input_embed", -1);
++        ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
++                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
++                n_embd, hc, n_tokens, 1);
++        cb(res_hc, "hc_init", -1);
++        res->t_layer_hidden_out = res_hc;
++        ggml_build_forward_expand(gf, res_hc);
++        return;
++    }
++
++    if (params.layer_stage == LLM_LAYER_STAGE_EPILOGUE) {
++        ggml_tensor * res_hc = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, hc, n_tokens);
++        ggml_set_input(res_hc);
++        ggml_set_name(res_hc, "layer_hidden_in");
++        res->t_layer_hidden_in = res_hc;
++
++        ggml_tensor * inp_out_ids = build_inp_out_ids();
++        if (inp_out_ids != nullptr && (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids))) {
++            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
++            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
++            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
++        }
++
++        hc_mix head_mix = build_hc_mix(res_hc,
++                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
++                nullptr, nullptr, -1);
++        ggml_tensor * cur = head_mix.cur;
++
++        cb(cur, "result_norm", -1);
++        res->t_embd = cur;
++
++        cur = build_lora_mm(model.output, cur);
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++        return;
++    }
++
+     auto * inp = build_inp_mem_hybrid();
+ 
+     // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
+@@ -475,6 +521,75 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 "the indexer cache must track the attention cache cell for cell");
+     }
+ 
++    if (params.layer_stage == LLM_LAYER_STAGE_SINGLE) {
++        const int il = params.layer_idx;
++        GGML_ASSERT(il >= 0 && il < n_layer);
++
++        ggml_tensor * res_hc = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, hc, n_tokens);
++        ggml_set_input(res_hc);
++        ggml_set_name(res_hc, "layer_hidden_in");
++        res->t_layer_hidden_in = res_hc;
++
++        ggml_tensor * ple_emb = nullptr;
++        if (hparams.ple_n_heads > 0 && hparams.is_ple(il)) {
++            ple_emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * hparams.ple_n_heads, n_tokens);
++            ggml_set_input(ple_emb);
++            ggml_set_name(ple_emb, "layer_ple_in");
++            res->t_layer_ple_in = ple_emb;
++        }
++
++        llm_graph_input_kpool * inp_kpool = nullptr;
++        ggml_tensor * inp_pos = nullptr;
++        if (!hparams.is_recr(il)) {
++            if (mctx_idx && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
++                inp_kpool = build_inp_kpool(mctx_hyb);
++            }
++            inp_pos = build_inp_pos();
++        }
++
++        if (hparams.is_ple(il)) {
++            res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
++        }
++
++        hc_mix attn_mix = build_hc_mix(res_hc,
++                model.layers[il].hc_attn_norm,
++                model.layers[il].hc_attn_down,
++                model.layers[il].hc_attn_up,
++                model.layers[il].hc_attn_inject,
++                model.layers[il].hc_attn_down_inject,
++                il);
++        ggml_tensor * cur = attn_mix.cur;
++        ggml_build_forward_expand(gf, cur);
++
++        if (hparams.is_recr(il)) {
++            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
++        } else {
++            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++        }
++
++        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
++
++        hc_mix ffn_mix = build_hc_mix(res_hc,
++                model.layers[il].hc_ffn_norm,
++                model.layers[il].hc_ffn_down,
++                model.layers[il].hc_ffn_up,
++                model.layers[il].hc_ffn_inject,
++                model.layers[il].hc_ffn_down_inject,
++                il);
++        cur = ffn_mix.cur;
++
++        cur = build_layer_ffn(cur, il);
++        cb(cur, "ffn_out", il);
++
++        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++
++        res_hc = build_cvec(res_hc, il);
++        cb(res_hc, "l_last", il);
++
++        res->t_layer_hidden_out = res_hc;
++        return;
++    }
++
+     ggml_tensor * ple_emb = nullptr;
+     if (hparams.ple_n_heads > 0) {
+         ple_emb = build_inp_ple(mctx_hyb);
