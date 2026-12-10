@@ -103,6 +103,12 @@ private:
         bool stop_triggered = false;
         uint32_t adaptive_draft_cap = 0;
 
+        // Built-in MTP draft state
+        std::vector<float> mtp_pending_h;
+        size_t mtp_pos = 0;
+        bool mtp_kv_synced = true;
+        bool mtp_step0_cached = false;
+
         // Thinking budget state
         bool in_think = false;
         bool saw_think_open = false;
@@ -120,6 +126,11 @@ private:
     llama_model* model_ = nullptr;
     mutable llama_context* ctx_ = nullptr;
     const llama_vocab* vocab_ = nullptr;
+
+    // Optional built-in MTP draft context sharing model_ weights
+    mutable llama_context* mtp_ctx_ = nullptr;
+    uint32_t mtp_n_embd_ = 0;
+    uint32_t n_rs_seq_ = 0;
 
     // Optional companion draft GGUF model for speculative decoding
     llama_model* draft_model_ = nullptr;
@@ -148,6 +159,7 @@ private:
     std::string effective_cache_type_k_str_ = "f16";
     std::string effective_cache_type_v_str_ = "f16";
     bool supports_partial_seq_rm_ = true;
+    bool supports_spec_rollback_ = true;
     bool moe_offload_active_ = false;
     size_t effective_moe_cache_bytes_ = 0;
     std::string load_mode_str_ = "auto";
@@ -166,6 +178,12 @@ private:
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
     mutable std::atomic<bool> abort_requested_{false};
+    struct AbortContext {
+        const std::atomic<bool>* global_abort = nullptr;
+        std::atomic<const std::atomic<bool>*> req_cancel{nullptr};
+    };
+    mutable AbortContext abort_ctx_;
+    static bool abort_callback_trampoline(void* user_data);
     std::thread scheduler_thread_;
 
     struct KvSaveJob {
@@ -190,8 +208,18 @@ private:
     size_t find_prefill_checkpoint_pos(const std::vector<uint32_t>& prompt) const;
 
     void scheduler_loop() const;
+    bool mtp_catchup_tokens(Slot& sl,
+                            llama_batch_ext* mtp_batch,
+                            const uint32_t* toks,
+                            size_t n_toks,
+                            size_t start_pos,
+                            const float* h_rows) const;
+    std::vector<DraftProposal> propose_mtp_tokens(Slot& sl,
+                                                  llama_batch_ext* mtp_batch,
+                                                  uint32_t max_draft) const;
     std::vector<DraftProposal> propose_draft_tokens(Slot& sl,
                                                     llama_batch_ext* draft_batch,
+                                                    llama_batch_ext* mtp_batch,
                                                     uint32_t max_draft) const;
 #endif
 };

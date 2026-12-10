@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -12,10 +13,14 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
@@ -41,6 +46,175 @@ bool write_all(int fd, std::string_view data) {
     }
     return true;
 }
+
+class ClientDisconnectWatcher {
+public:
+    ClientDisconnectWatcher(int in_fd,
+                            int out_fd,
+                            std::shared_ptr<std::atomic<bool>> cancel_flag,
+                            std::mutex* out_mtx = nullptr,
+                            std::atomic<bool>* first_token_seen = nullptr,
+                            bool sse_keepalive = false)
+        : in_fd_(in_fd),
+          out_fd_(out_fd),
+          cancel_flag_(std::move(cancel_flag)),
+          out_mtx_(out_mtx),
+          first_token_seen_(first_token_seen),
+          sse_keepalive_(sse_keepalive) {
+        if (in_fd_ >= 0 && in_fd_ == out_fd_ && in_fd_ != STDIN_FILENO && cancel_flag_) {
+            struct sockaddr_storage ss{};
+            socklen_t sslen = sizeof(ss);
+            if (::getsockname(in_fd_, reinterpret_cast<struct sockaddr*>(&ss), &sslen) == 0) {
+                is_unix_sock_ = (ss.ss_family == AF_UNIX);
+#ifdef SO_NOSIGPIPE
+                int one = 1;
+                ::setsockopt(in_fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+                th_ = std::thread([this]() { run(); });
+            }
+        }
+    }
+
+    ~ClientDisconnectWatcher() { stop(); }
+
+    void stop() {
+        stop_.store(true, std::memory_order_release);
+        if (th_.joinable()) {
+            th_.join();
+        }
+    }
+
+private:
+    bool send_keepalive_if_due(std::chrono::steady_clock::time_point& last_ka) {
+        if (!sse_keepalive_ || !out_mtx_ || !first_token_seen_ ||
+            first_token_seen_->load(std::memory_order_acquire)) {
+            return true;
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ka).count() < 1000) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(*out_mtx_);
+        if (!stop_.load(std::memory_order_acquire) &&
+            !first_token_seen_->load(std::memory_order_acquire) &&
+            !write_all(out_fd_, ": keep-alive\n\n")) {
+            cancel_flag_->store(true, std::memory_order_release);
+            return false;
+        }
+        last_ka = now;
+        return true;
+    }
+
+    void run() {
+        auto last_ka = std::chrono::steady_clock::now();
+        if (is_unix_sock_) {
+#if defined(__APPLE__)
+            int kq = ::kqueue();
+            while (!stop_.load(std::memory_order_acquire) &&
+                   !cancel_flag_->load(std::memory_order_relaxed)) {
+                if (kq >= 0) {
+                    struct kevent reg_ev{};
+                    EV_SET(&reg_ev, static_cast<uintptr_t>(in_fd_), EVFILT_WRITE,
+                           EV_ADD | EV_ONESHOT, 0, 0, nullptr);
+                    struct kevent out_ev{};
+                    struct timespec ts{0, 0};
+                    int n = ::kevent(kq, &reg_ev, 1, &out_ev, 1, &ts);
+                    if (n > 0 && (out_ev.flags & EV_EOF) != 0) {
+                        cancel_flag_->store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+                if (!send_keepalive_if_due(last_ka)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (kq >= 0) {
+                ::close(kq);
+            }
+#else
+            while (!stop_.load(std::memory_order_acquire) &&
+                   !cancel_flag_->load(std::memory_order_relaxed)) {
+                struct pollfd pfd{in_fd_, POLLHUP | POLLERR, 0};
+                if (::poll(&pfd, 1, 100) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    cancel_flag_->store(true, std::memory_order_release);
+                    break;
+                }
+                if (!send_keepalive_if_due(last_ka)) {
+                    break;
+                }
+            }
+#endif
+            return;
+        }
+
+        bool saw_peer_fin = false;
+        while (!stop_.load(std::memory_order_acquire) &&
+               !cancel_flag_->load(std::memory_order_relaxed)) {
+            if (!saw_peer_fin) {
+                struct pollfd pfd{in_fd_, POLLIN | POLLHUP | POLLERR, 0};
+                int pr = ::poll(&pfd, 1, 200);
+                if (pr > 0) {
+                    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                        cancel_flag_->store(true, std::memory_order_release);
+                        break;
+                    }
+                    if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+                        char b = 0;
+                        ssize_t r = ::recv(in_fd_, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                            cancel_flag_->store(true, std::memory_order_release);
+                            break;
+                        }
+                        if (r == 0) {
+                            if (sse_keepalive_ && out_mtx_) {
+                                {
+                                    std::lock_guard<std::mutex> lk(*out_mtx_);
+                                    if (!stop_.load(std::memory_order_acquire) &&
+                                        !write_all(out_fd_, ": keep-alive\n\n")) {
+                                        cancel_flag_->store(true, std::memory_order_release);
+                                        break;
+                                    }
+                                }
+                                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                {
+                                    std::lock_guard<std::mutex> lk(*out_mtx_);
+                                    if (!stop_.load(std::memory_order_acquire) &&
+                                        !write_all(out_fd_, ": keep-alive\n\n")) {
+                                        cancel_flag_->store(true, std::memory_order_release);
+                                        break;
+                                    }
+                                }
+                                saw_peer_fin = true;
+                                last_ka = std::chrono::steady_clock::now();
+                            } else {
+                                cancel_flag_->store(true, std::memory_order_release);
+                                break;
+                            }
+                        } else if (r > 0) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        }
+                    }
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (!send_keepalive_if_due(last_ka)) {
+                break;
+            }
+        }
+    }
+
+    int in_fd_ = -1;
+    int out_fd_ = -1;
+    bool is_unix_sock_ = false;
+    std::shared_ptr<std::atomic<bool>> cancel_flag_;
+    std::mutex* out_mtx_ = nullptr;
+    std::atomic<bool>* first_token_seen_ = nullptr;
+    bool sse_keepalive_ = false;
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+};
 
 std::string to_lower(std::string_view sv) {
     std::string out(sv);
@@ -756,6 +930,38 @@ GenerationResult run_engine_with_budget_guard(
     }
     combined.stats.completion_tokens = combined.token_ids.size();
     return combined;
+}
+
+GenerationResult run_engine_watched(
+    const InferenceEngine& engine,
+    const std::vector<uint32_t>& prompt_ids,
+    SamplingParams& sp,
+    int in_fd,
+    int out_fd,
+    bool* cancelled_out = nullptr,
+    std::mutex* out_mtx = nullptr,
+    std::atomic<bool>* first_token_seen = nullptr,
+    bool sse_keepalive = false,
+    const std::function<bool(uint32_t, std::string_view)>& downstream_cb = nullptr) {
+    if (!sp.cancel_flag) {
+        sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    }
+    ClientDisconnectWatcher watcher(in_fd, out_fd, sp.cancel_flag, out_mtx, first_token_seen, sse_keepalive);
+    try {
+        GenerationResult gen = run_engine_with_budget_guard(engine, prompt_ids, sp, downstream_cb);
+        watcher.stop();
+        if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
+            *cancelled_out = true;
+        }
+        return gen;
+    } catch (const std::exception&) {
+        watcher.stop();
+        if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
+            *cancelled_out = true;
+            return GenerationResult{};
+        }
+        throw;
+    }
 }
 
 void parse_anthropic_request_payload(const JsonValue& body_json,
@@ -1679,13 +1885,15 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (!stream) {
                 GenerationResult gen;
+                bool req_cancelled = false;
                 try {
-                    gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                    gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
                     send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
+                if (req_cancelled) break;
 
                 std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
                 ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
@@ -1770,10 +1978,21 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, hdr_oss.str())) break;
 
+            if (!sp.cancel_flag) {
+                sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            }
+            std::mutex sse_write_mtx;
+            std::atomic<bool> first_token_seen{false};
+
             auto send_anth_sse = [&](std::string_view ev_name, JsonObject data_obj) -> bool {
                 std::string wire = "event: " + std::string(ev_name) + "\ndata: " +
                                    JsonValue(std::move(data_obj)).dump() + "\n\n";
-                return write_all(out_fd, wire);
+                std::lock_guard<std::mutex> lk(sse_write_mtx);
+                if (!write_all(out_fd, wire)) {
+                    sp.cancel_flag->store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
             };
 
             {
@@ -1887,8 +2106,13 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 return send_anth_sse("content_block_delta", std::move(ev));
             };
 
-            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+            bool req_cancelled = false;
+            GenerationResult gen = run_engine_watched(
+                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
+                first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
 
                 while (!stream_buf.empty()) {
@@ -1994,6 +2218,10 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 }
                 return true;
             });
+
+            if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                break;
+            }
 
             if (!stream_buf.empty()) {
                 if (state == StreamSection::InThink) {
@@ -2192,14 +2420,16 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (!stream) {
                 GenerationResult gen;
+                bool req_cancelled = false;
                 try {
-                    gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                    gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
                     send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                       "invalid_request_error", "generation_failed", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
+                if (req_cancelled) break;
 
                 std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
                 ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
@@ -2219,13 +2449,24 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, hdr_oss.str())) break;
 
+            if (!sp.cancel_flag) {
+                sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            }
+            std::mutex sse_write_mtx;
+            std::atomic<bool> first_token_seen{false};
+
             int seq_num = 0;
             auto send_resp_sse = [&](std::string_view ev_type, JsonObject payload) -> bool {
+                std::lock_guard<std::mutex> lk(sse_write_mtx);
                 payload["type"] = std::string(ev_type);
                 payload["sequence_number"] = seq_num++;
                 std::string wire = "event: " + std::string(ev_type) + "\ndata: " +
                                    JsonValue(std::move(payload)).dump() + "\n\n";
-                return write_all(out_fd, wire);
+                if (!write_all(out_fd, wire)) {
+                    sp.cancel_flag->store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
             };
 
             {
@@ -2328,8 +2569,13 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 return send_resp_sse("response.reasoning_summary_text.delta", std::move(ev));
             };
 
-            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+            bool req_cancelled = false;
+            GenerationResult gen = run_engine_watched(
+                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
+                first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
 
                 while (!stream_buf.empty()) {
@@ -2446,6 +2692,10 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 }
                 return true;
             });
+
+            if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                break;
+            }
 
             if (!stream_buf.empty()) {
                 if (state == StreamSection::InThink) {
@@ -2578,7 +2828,9 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (is_ollama_gen) {
                 if (!stream) {
-                    GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                    bool req_cancelled = false;
+                    GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    if (req_cancelled) break;
                     JsonObject resp;
                     resp["model"] = mmeta.model_name;
                     resp["response"] = gen.text;
@@ -2595,13 +2847,25 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     "Content-Type: application/x-ndjson\r\n"
                     "Connection: close\r\n\r\n";
                 if (!write_all(out_fd, hdr)) break;
-                GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+                if (!sp.cancel_flag) {
+                    sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                }
+                bool req_cancelled = false;
+                GenerationResult gen = run_engine_watched(
+                    *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                    nullptr, nullptr, false,
+                    [&](uint32_t, std::string_view piece) {
                     JsonObject chunk;
                     chunk["model"] = mmeta.model_name;
                     chunk["response"] = std::string(piece);
                     chunk["done"] = false;
-                    return write_all(out_fd, JsonValue(std::move(chunk)).dump() + "\n");
+                    if (!write_all(out_fd, JsonValue(std::move(chunk)).dump() + "\n")) {
+                        sp.cancel_flag->store(true, std::memory_order_release);
+                        return false;
+                    }
+                    return true;
                 });
+                if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
                 JsonObject done_obj;
                 done_obj["model"] = mmeta.model_name;
                 done_obj["response"] = "";
@@ -2613,7 +2877,9 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             }
 
             if (!stream) {
-                GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                bool req_cancelled = false;
+                GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                if (req_cancelled) break;
                 JsonObject choice;
                 choice["index"] = 0;
                 choice["text"] = gen.text;
@@ -2646,6 +2912,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, sse_hdr.str())) break;
 
+            if (!sp.cancel_flag) {
+                sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            }
+            std::mutex sse_write_mtx;
+            std::atomic<bool> first_token_seen{false};
+
             auto send_cmpl_chunk = [&](const std::string& text, const JsonValue& finish_reason,
                                        const JsonValue& usage_val = JsonValue(nullptr)) -> bool {
                 JsonArray choices;
@@ -2663,13 +2935,24 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 ev["model"] = mmeta.model_name;
                 ev["choices"] = std::move(choices);
                 if (!usage_val.is_null()) ev["usage"] = usage_val;
-                return write_all(out_fd, "data: " + JsonValue(std::move(ev)).dump() + "\n\n");
+                std::lock_guard<std::mutex> lk(sse_write_mtx);
+                if (!write_all(out_fd, "data: " + JsonValue(std::move(ev)).dump() + "\n\n")) {
+                    sp.cancel_flag->store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
             };
 
-            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+            bool req_cancelled = false;
+            GenerationResult gen = run_engine_watched(
+                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
+                first_token_seen.store(true, std::memory_order_release);
                 return send_cmpl_chunk(std::string(piece), JsonValue(nullptr));
             });
+            if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
             send_cmpl_chunk("", JsonValue(gen.finish_reason), JsonValue(make_usage_json(gen.stats)));
             write_all(out_fd, "data: [DONE]\n\n");
             break;
@@ -2771,7 +3054,9 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (is_ollama_chat) {
                 if (!stream) {
-                    GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                    bool req_cancelled = false;
+                    GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    if (req_cancelled) break;
                     JsonObject msg;
                     msg["role"] = "assistant";
                     msg["content"] = gen.text;
@@ -2791,8 +3076,14 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     "Content-Type: application/x-ndjson\r\n"
                     "Connection: close\r\n\r\n";
                 if (!write_all(out_fd, hdr)) break;
-
-                GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+                if (!sp.cancel_flag) {
+                    sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                }
+                bool req_cancelled = false;
+                GenerationResult gen = run_engine_watched(
+                    *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                    nullptr, nullptr, false,
+                    [&](uint32_t, std::string_view piece) {
                     JsonObject msg;
                     msg["role"] = "assistant";
                     msg["content"] = std::string(piece);
@@ -2800,8 +3091,13 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     chunk["model"] = mmeta.model_name;
                     chunk["message"] = std::move(msg);
                     chunk["done"] = false;
-                    return write_all(out_fd, JsonValue(std::move(chunk)).dump() + "\n");
+                    if (!write_all(out_fd, JsonValue(std::move(chunk)).dump() + "\n")) {
+                        sp.cancel_flag->store(true, std::memory_order_release);
+                        return false;
+                    }
+                    return true;
                 });
+                if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
 
                 JsonObject final_msg;
                 final_msg["role"] = "assistant";
@@ -2818,14 +3114,16 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             if (!stream) {
                 GenerationResult gen;
+                bool req_cancelled = false;
                 try {
-                    gen = run_engine_with_budget_guard(*engine, prompt_ids, sp);
+                    gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
                     send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                       "invalid_request_error", "generation_failed", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
+                if (req_cancelled) break;
                 std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
                 ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
 
@@ -2876,6 +3174,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, sse_hdr.str())) break;
 
+            if (!sp.cancel_flag) {
+                sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            }
+            std::mutex sse_write_mtx;
+            std::atomic<bool> first_token_seen{false};
+
             auto send_sse_chunk = [&](JsonObject delta, const JsonValue& finish_reason,
                                       const JsonValue& usage_val = JsonValue(nullptr),
                                       const JsonValue& photon_metrics = JsonValue(nullptr),
@@ -2899,7 +3203,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 if (!phollama_metrics.is_null()) ev["x_phollama_metrics"] = phollama_metrics;
 
                 std::string wire = "data: " + JsonValue(std::move(ev)).dump() + "\n\n";
-                return write_all(out_fd, wire);
+                std::lock_guard<std::mutex> lk(sse_write_mtx);
+                if (!write_all(out_fd, wire)) {
+                    sp.cancel_flag->store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
             };
 
             {
@@ -2937,8 +3246,13 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 return send_sse_chunk(std::move(delta), JsonValue(nullptr));
             };
 
-            GenerationResult gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, [&](uint32_t, std::string_view piece) {
+            bool req_cancelled = false;
+            GenerationResult gen = run_engine_watched(
+                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
+                first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
 
                 while (!stream_buf.empty()) {
@@ -3027,6 +3341,10 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 }
                 return true;
             });
+
+            if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                break;
+            }
 
             if (!stream_buf.empty()) {
                 if (state == StreamSection::InThink) {

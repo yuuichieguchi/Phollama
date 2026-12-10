@@ -90,6 +90,8 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
 struct NativeSafeTensorsLoadResult {
     llama_model* model = nullptr;
     uint64_t total_weight_bytes = 0;
+    uint64_t trunk_n_elements = 0;
+    uint64_t trunk_n_bytes = 0;
     std::string resolved_arch;
     std::string resolved_name;
     std::string chat_template_override;
@@ -118,5 +120,19 @@ void dequant_mlx_mxfp8_row(const uint8_t* packed_u8,
                            const uint8_t* scales_u8,
                            float* out_f32,
                            size_t n_cols);
+
+// Concatenate rows [r, 0..cols_a) from A (BF16) and [r, 0..cols_b) from B (BF16) along dim 0.
+void concat_cols_bf16(const uint8_t* a_bf16,
+                      size_t cols_a,
+                      const uint8_t* b_bf16,
+                      size_t cols_b,
+                      uint8_t* out_bf16,
+                      size_t n_rows);
+
+// Quantize BF16 rows [n_rows, n_cols] directly into GGML Q4_0 blocks (18 bytes / 32 elements).
+void quantize_bf16_rows_to_q4_0(const uint8_t* src_bf16,
+                                 uint8_t* dst_q4_0,
+                                 size_t n_rows,
+                                 size_t n_cols);
 
 } // namespace phollama

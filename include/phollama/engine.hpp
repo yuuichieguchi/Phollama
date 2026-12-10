@@ -3,6 +3,7 @@
 #include "phollama/json.hpp"
 #include "phollama/tokenizer.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,6 +46,9 @@ struct SamplingParams {
     bool enable_speculative = true;       // Set false to bypass speculative decoding for this request
     int32_t spec_n_draft = -1;            // -1 = use engine default, 0 = disabled, >0 = max drafted tokens per step
     bool spec_ngram_override = false;     // If true, enables N-gram Prompt Lookup for this request even if off globally
+
+    // Optional per-request cancellation signal (set true when HTTP client disconnects).
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
 };
 
 struct GenerationStats {
@@ -116,7 +120,8 @@ struct EngineLoadOptions {
     std::string cache_type_v = "f16";
     uint32_t radix_cache_sequences = 16; // Virtual Radix snapshot sequence slots in unified KV pool (0 = active/idle slots only)
 
-    // Speculative Decoding (Draft GGUF Model & Zero-Weight N-gram Prompt Lookup)
+    // Speculative Decoding (Built-In MTP Self-Speculative, Draft GGUF Model & Zero-Weight N-gram Lookup)
+    bool enable_mtp = true;           // Auto-use built-in MTP head (e.g. qwen4exp) when present
     std::string draft_model_path;     // Companion draft GGUF model path (empty = none)
     int32_t draft_gpu_layers = -1;    // GPU layers for draft model (-1 = follow main model)
     bool spec_ngram = false;          // Enable zero-weight N-gram Prompt Lookup speculative decoding

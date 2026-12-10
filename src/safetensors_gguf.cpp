@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -12,10 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -245,12 +248,28 @@ std::string read_text_file(const std::string& path, size_t max_bytes = 256 * 102
 
 void read_file_slice(const std::string& path, uint64_t offset, void* dst, size_t nbytes) {
     if (nbytes == 0) return;
+#if !defined(_WIN32)
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("Cannot open file for reading slice: " + path);
+    size_t done = 0;
+    while (done < nbytes) {
+        const ssize_t r = ::pread(fd, static_cast<char*>(dst) + done, nbytes - done, static_cast<off_t>(offset + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            ::close(fd);
+            throw std::runtime_error("Failed reading slice from: " + path);
+        }
+        done += static_cast<size_t>(r);
+    }
+    ::close(fd);
+#else
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open file for reading slice: " + path);
     ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!ifs || !ifs.read(static_cast<char*>(dst), static_cast<std::streamsize>(nbytes))) {
         throw std::runtime_error("Failed reading slice from: " + path);
     }
+#endif
 }
 
 std::string digest_to_blob_name(const std::string& digest) {
@@ -882,6 +901,8 @@ enum class TensorTransform {
     SyntheticF32,           // constant float vector (rope_freqs or global_scale)
     MlxScaleTensor,         // read global_scale from F32 blob (or fallback 1.0f)
     ConcatShardsQ4_0,       // multi-shard PLE table streamed one shard at a time
+    ConcatColsBF16,         // concatenate bundle and bundle_b along columns (ne[0])
+    QuantizeBF16ToQ4_0,     // convert BF16 weight matrix to Q4_0 rows in streaming chunks
 };
 
 struct VirtualTensorPlan {
@@ -890,9 +911,13 @@ struct VirtualTensorPlan {
     uint32_t ggml_type = kGgmlTypeF32;
     uint64_t rel_offset = 0;         // relative to data_start_offset
     uint64_t byte_size = 0;
+    bool is_mtp = false;
 
     TensorTransform xform = TensorTransform::None;
     StQuantBundle bundle;
+    StQuantBundle bundle_b;          // second input bundle for ConcatColsBF16
+    size_t concat_cols_a = 0;
+    size_t concat_cols_b = 0;
 
     // Extra parameters for transforms
     size_t split_row_begin = 0;
@@ -1010,11 +1035,54 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         return out;
     }
 
+    if (plan.xform == TensorTransform::ConcatColsBF16) {
+        size_t n_rows = 1;
+        for (size_t i = 1; i < plan.gguf_dims.size(); ++i) {
+            n_rows *= static_cast<size_t>(plan.gguf_dims[i]);
+        }
+        const size_t a_bytes = n_rows * plan.concat_cols_a * 2;
+        const size_t b_bytes = n_rows * plan.concat_cols_b * 2;
+        std::vector<uint8_t> raw_a(a_bytes);
+        std::vector<uint8_t> raw_b(b_bytes);
+        read_file_slice(plan.bundle.weight.file_path,
+                        plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                        raw_a.data(), a_bytes);
+        read_file_slice(plan.bundle_b.weight.file_path,
+                        plan.bundle_b.weight.data_start + plan.bundle_b.weight.offset_begin,
+                        raw_b.data(), b_bytes);
+        concat_cols_bf16(raw_a.data(), plan.concat_cols_a,
+                         raw_b.data(), plan.concat_cols_b,
+                         out.data(), n_rows);
+        return out;
+    }
+
     // Determine logical row/col dims
     size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
     size_t n_rows = 1;
     for (size_t i = 1; i < plan.gguf_dims.size(); ++i) {
         n_rows *= static_cast<size_t>(plan.gguf_dims[i]);
+    }
+
+    if (plan.xform == TensorTransform::QuantizeBF16ToQ4_0 &&
+        plan.bundle.quant_type.empty() &&
+        plan.bundle.weight.dtype == "BF16") {
+        constexpr size_t kChunkRows = 16384;
+        const size_t bf16_row_bytes = n_cols * 2;
+        const size_t q4_row_bytes = ggml_row_bytes(kGgmlTypeQ4_0, n_cols);
+        const size_t buf_rows = std::min(n_rows, kChunkRows);
+        std::vector<uint8_t> bf16_chunk(buf_rows * bf16_row_bytes);
+        const uint64_t base_offs = plan.bundle.weight.data_start + plan.bundle.weight.offset_begin;
+        for (size_t r = 0; r < n_rows; r += kChunkRows) {
+            const size_t cnt = std::min(kChunkRows, n_rows - r);
+            read_file_slice(plan.bundle.weight.file_path,
+                            base_offs + static_cast<uint64_t>(r) * bf16_row_bytes,
+                            bf16_chunk.data(),
+                            cnt * bf16_row_bytes);
+            quantize_bf16_rows_to_q4_0(bf16_chunk.data(),
+                                       out.data() + r * q4_row_bytes,
+                                       cnt, n_cols);
+        }
+        return out;
     }
 
     // Fast path: native NVFP4 repacking (preserving block_nvfp4 + optional V-head reorder!)
@@ -1628,15 +1696,29 @@ std::string strip_model_prefixes(const std::string& raw, bool& is_skipped) {
         starts_with(s, "model.visual.") || starts_with(s, "model.vision_tower.") ||
         starts_with(s, "audio_tower.") || starts_with(s, "model.audio_tower.") ||
         starts_with(s, "model.embed_vision.") || starts_with(s, "model.embed_audio.") ||
-        starts_with(s, "draft.") || starts_with(s, "mtp.") || starts_with(s, "model.mtp.")) {
+        starts_with(s, "draft.")) {
         is_skipped = true;
         return s;
     }
+    if (starts_with(s, "model.mtp.")) return s.substr(6);
+    if (starts_with(s, "mtp.")) return s;
     if (starts_with(s, "language_model.model.")) s = s.substr(21);
     else if (starts_with(s, "model.language_model.")) s = s.substr(21);
     else if (starts_with(s, "language_model.")) s = s.substr(15);
     else if (starts_with(s, "model.")) s = s.substr(6);
     return s;
+}
+
+int extract_mtp_layer_index(const std::string& s, std::string& after_layer) {
+    if (!starts_with(s, "mtp.layers.")) return -1;
+    size_t dot = s.find('.', 11);
+    if (dot == std::string::npos) return -1;
+    std::string num = s.substr(11, dot - 11);
+    for (char c : num) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return -1;
+    }
+    after_layer = s.substr(dot + 1);
+    return std::stoi(num);
 }
 
 int extract_layer_index(const std::string& s, std::string& after_layer) {
@@ -1722,40 +1804,106 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         }
 
         if (load_tensor_headers) {
+            struct ParsedBlob {
+                std::string lname;
+                std::map<std::string, StTensorEntry> raw;
+                std::map<std::string, std::string> meta;
+                std::vector<std::pair<int, StQuantBundle>> ple_shards;
+                std::vector<uint64_t> ple_i64;
+                enum Kind { Normal, PleShard, PleMult, PleOff, PleVocab } kind = Normal;
+            };
+            std::vector<ParsedBlob> jobs;
+            jobs.reserve(mi.tensor_blobs.size());
+            std::vector<std::string> job_paths;
+            job_paths.reserve(mi.tensor_blobs.size());
             for (const auto& [lname, bpath] : mi.tensor_blobs) {
                 bool skipped = false;
                 strip_model_prefixes(lname, skipped);
                 if (skipped) continue;
-
-                std::map<std::string, StTensorEntry> raw;
-                std::map<std::string, std::string> meta;
-                parse_safetensors_header(bpath, raw, meta);
-
+                ParsedBlob jb;
+                jb.lname = lname;
                 if (lname.find(".ngram_embedding.shard_") != std::string::npos) {
-                    int sidx = 0;
-                    size_t pos = lname.rfind("shard_");
-                    if (pos != std::string::npos) sidx = std::atoi(lname.c_str() + pos + 6);
-                    std::map<std::string, StQuantBundle> shard_map;
-                    add_bundle_from_entries(lname, raw, meta, shard_map);
-                    for (auto& [sname, sb] : shard_map) {
-                        src.ple_shards_indexed.emplace_back(sidx, std::move(sb));
-                    }
-                    continue;
+                    jb.kind = ParsedBlob::PleShard;
+                } else if (ends_with(lname, "ple_embedding.layer_multipliers")) {
+                    jb.kind = ParsedBlob::PleMult;
+                } else if (ends_with(lname, "ple_embedding.ngram_heads_offsets")) {
+                    jb.kind = ParsedBlob::PleOff;
+                } else if (ends_with(lname, "ple_embedding.ngram_heads_vocab_sizes")) {
+                    jb.kind = ParsedBlob::PleVocab;
                 }
-                if (ends_with(lname, "ple_embedding.layer_multipliers")) {
-                    if (!raw.empty()) src.ple_layer_multipliers = read_i64_tensor_values(raw.begin()->second);
-                    continue;
-                }
-                if (ends_with(lname, "ple_embedding.ngram_heads_offsets")) {
-                    if (!raw.empty()) src.ple_head_offsets = read_i64_tensor_values(raw.begin()->second);
-                    continue;
-                }
-                if (ends_with(lname, "ple_embedding.ngram_heads_vocab_sizes")) {
-                    if (!raw.empty()) src.ple_head_vocab_sizes = read_i64_tensor_values(raw.begin()->second);
-                    continue;
-                }
+                jobs.push_back(std::move(jb));
+                job_paths.push_back(bpath);
+            }
 
-                add_bundle_from_entries(lname, raw, meta, src.bundles);
+            if (jobs.size() > 8) {
+                const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+                std::atomic<size_t> next_job{0};
+                std::exception_ptr first_err;
+                std::mutex err_mtx;
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t wi = 0; wi < n_threads; ++wi) {
+                    workers.emplace_back([&]() {
+                        try {
+                            while (true) {
+                                const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= jobs.size()) break;
+                                auto& jb = jobs[idx];
+                                parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
+                                if (jb.kind == ParsedBlob::PleShard) {
+                                    int sidx = 0;
+                                    size_t pos = jb.lname.rfind("shard_");
+                                    if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
+                                    std::map<std::string, StQuantBundle> shard_map;
+                                    add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
+                                    for (auto& [sname, sb] : shard_map) {
+                                        jb.ple_shards.emplace_back(sidx, std::move(sb));
+                                    }
+                                } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
+                                    jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!first_err) first_err = std::current_exception();
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
+                if (first_err) std::rethrow_exception(first_err);
+            } else {
+                for (size_t idx = 0; idx < jobs.size(); ++idx) {
+                    auto& jb = jobs[idx];
+                    parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
+                    if (jb.kind == ParsedBlob::PleShard) {
+                        int sidx = 0;
+                        size_t pos = jb.lname.rfind("shard_");
+                        if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
+                        std::map<std::string, StQuantBundle> shard_map;
+                        add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
+                        for (auto& [sname, sb] : shard_map) {
+                            jb.ple_shards.emplace_back(sidx, std::move(sb));
+                        }
+                    } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
+                        jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
+                    }
+                }
+            }
+
+            for (auto& jb : jobs) {
+                if (jb.kind == ParsedBlob::PleShard) {
+                    for (auto& entry : jb.ple_shards) {
+                        src.ple_shards_indexed.push_back(std::move(entry));
+                    }
+                } else if (jb.kind == ParsedBlob::PleMult) {
+                    if (!jb.raw.empty()) src.ple_layer_multipliers = std::move(jb.ple_i64);
+                } else if (jb.kind == ParsedBlob::PleOff) {
+                    if (!jb.raw.empty()) src.ple_head_offsets = std::move(jb.ple_i64);
+                } else if (jb.kind == ParsedBlob::PleVocab) {
+                    if (!jb.raw.empty()) src.ple_head_vocab_sizes = std::move(jb.ple_i64);
+                } else {
+                    add_bundle_from_entries(jb.lname, jb.raw, jb.meta, src.bundles);
+                }
             }
         }
     } else {
@@ -2445,7 +2593,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     KvWriter& gw,
     const LoadedSourceModel& src,
     const std::string& arch,
-    bool native_mlx) {
+    bool native_mlx,
+    bool include_mtp) {
 
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
     uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
@@ -2467,11 +2616,37 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         }
     }
 
+    uint32_t n_mtp_layers = 0;
+    if (include_mtp && arch == "qwen4exp") {
+        int64_t cfg_mtp = get_hparam_int(src, {"mtp_num_hidden_layers"}, 0);
+        if (cfg_mtp == 0) {
+            const JsonValue& mtp_obj = src.config.at_or_null("mtp");
+            if (mtp_obj.is_object()) {
+                cfg_mtp = mtp_obj.at_or_null("num_hidden_layers").as_int(0);
+            }
+        }
+        bool has_mtp_tensors = false;
+        for (const auto& [raw_name, _] : src.bundles) {
+            bool skipped = false;
+            std::string st = strip_model_prefixes(raw_name, skipped);
+            if (!skipped && starts_with(st, "mtp.layers.0.")) {
+                has_mtp_tensors = true;
+                break;
+            }
+        }
+        if (cfg_mtp > 0 && has_mtp_tensors) {
+            n_mtp_layers = static_cast<uint32_t>(cfg_mtp);
+        }
+    }
+
     gw.add_kv_string("general.architecture", arch);
     gw.add_kv_string("general.name", src.display_name);
     gw.add_kv_u32(arch + ".context_length", ctx_len);
     gw.add_kv_u32(arch + ".embedding_length", n_embd);
-    gw.add_kv_u32(arch + ".block_count", n_layers);
+    gw.add_kv_u32(arch + ".block_count", n_layers + n_mtp_layers);
+    if (n_mtp_layers > 0) {
+        gw.add_kv_u32(arch + ".nextn_predict_layers", n_mtp_layers);
+    }
     gw.add_kv_u32(arch + ".attention.head_count", n_heads);
     gw.add_kv_f32(arch + ".attention.layer_norm_rms_epsilon", rms_eps);
 
@@ -2578,8 +2753,9 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         const JsonValue& lt = src.text_config.at_or_null("layer_types");
         if (lt.is_array() && lt.as_array().size() == n_layers) {
             std::vector<uint8_t> recr;
-            recr.reserve(n_layers);
+            recr.reserve(n_layers + n_mtp_layers);
             for (const auto& t : lt.as_array()) recr.push_back(t.as_string() == "linear_attention" ? 1 : 0);
+            for (uint32_t m = 0; m < n_mtp_layers; ++m) recr.push_back(0); // MTP block is full attention
             gw.add_kv_array_bool(arch + ".attention.recurrent_layers", recr);
         }
     }
@@ -2611,12 +2787,15 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         gw.add_kv_u32(arch + ".attention.indexer.key_length", q4_idx_hdim);
         gw.add_kv_u32(arch + ".attention.indexer.top_k", idx_budget);
 
-        std::vector<uint32_t> cratios(n_layers, 0);
+        std::vector<uint32_t> cratios(n_layers + n_mtp_layers, 0);
         const JsonValue& lt = src.text_config.at_or_null("layer_types");
         if (lt.is_array() && lt.as_array().size() == n_layers) {
             for (uint32_t i = 0; i < n_layers; ++i) {
                 cratios[i] = (lt.as_array()[i].as_string() == "linear_attention") ? 0 : idx_ratio;
             }
+        }
+        for (uint32_t m = 0; m < n_mtp_layers; ++m) {
+            cratios[n_layers + m] = idx_ratio;
         }
         gw.add_kv_array_u32(arch + ".attention.compress_ratios", cratios);
 
@@ -2776,6 +2955,25 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         std::string s = strip_model_prefixes(raw_name, skipped);
         if (skipped) continue;
 
+        const bool cur_mtp = starts_with(s, "mtp.");
+        if (cur_mtp && n_mtp_layers == 0) continue;
+
+        auto push_cur_plan = [&](VirtualTensorPlan p) {
+            p.is_mtp = cur_mtp;
+            push_plan(std::move(p));
+        };
+
+        auto add_cur_nvfp4_scale_if_needed = [&](const std::string& gguf_weight_name,
+                                                 const StQuantBundle& sb,
+                                                 uint32_t weight_ggml_type,
+                                                 const std::vector<uint64_t>& weight_dims) {
+            const size_t before = plans.size();
+            add_nvfp4_scale_if_needed(gguf_weight_name, sb, weight_ggml_type, weight_dims);
+            for (size_t k = before; k < plans.size(); ++k) {
+                plans[k].is_mtp = cur_mtp;
+            }
+        };
+
         auto make_std = [&](const std::string& gname,
                             TensorTransform xf = TensorTransform::None,
                             bool is_norm = false,
@@ -2808,8 +3006,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             }
             std::vector<uint64_t> wdims = p.gguf_dims;
             uint32_t wtype = p.ggml_type;
-            push_plan(std::move(p));
-            add_nvfp4_scale_if_needed(gname, b, wtype, wdims);
+            push_cur_plan(std::move(p));
+            add_cur_nvfp4_scale_if_needed(gname, b, wtype, wdims);
         };
 
         if (s == "embed_tokens.weight") {
@@ -2838,9 +3036,75 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             continue;
         }
 
+        if (cur_mtp && !starts_with(s, "mtp.layers.")) {
+            if (arch != "qwen4exp" || n_mtp_layers == 0) continue;
+            const std::string nextn_pfx = "blk." + std::to_string(n_layers) + ".nextn.";
+            if (s == "mtp.fc_embedding.weight") {
+                const StQuantBundle* hidden_b = nullptr;
+                for (const auto& [rn2, b2] : src.bundles) {
+                    bool sk2 = false;
+                    std::string s2 = strip_model_prefixes(rn2, sk2);
+                    if (!sk2 && s2 == "mtp.fc_hidden.weight") {
+                        hidden_b = &b2;
+                        break;
+                    }
+                }
+                if (hidden_b && b.weight.dtype == "BF16" && hidden_b->weight.dtype == "BF16" &&
+                    b.weight.shape.size() == 2 && hidden_b->weight.shape.size() == 2) {
+                    const uint64_t rows = static_cast<uint64_t>(b.weight.shape[0]);
+                    const uint64_t cols_a = static_cast<uint64_t>(b.weight.shape[1]);
+                    const uint64_t cols_b = static_cast<uint64_t>(hidden_b->weight.shape[1]);
+                    VirtualTensorPlan eh;
+                    eh.gguf_name = nextn_pfx + "eh_proj.weight";
+                    eh.gguf_dims = {cols_a + cols_b, rows};
+                    eh.ggml_type = kGgmlTypeBF16;
+                    eh.xform = TensorTransform::ConcatColsBF16;
+                    eh.bundle = b;
+                    eh.bundle_b = *hidden_b;
+                    eh.concat_cols_a = static_cast<size_t>(cols_a);
+                    eh.concat_cols_b = static_cast<size_t>(cols_b);
+                    push_cur_plan(std::move(eh));
+                }
+                continue;
+            }
+            if (s == "mtp.fc_hidden.weight") {
+                continue;
+            }
+            if (s == "mtp.pre_fc_norm_embedding.weight") {
+                make_std(nextn_pfx + "enorm.weight", TensorTransform::NormPlusOne, true);
+                continue;
+            }
+            if (s == "mtp.pre_fc_norm_hidden.weight") {
+                make_std(nextn_pfx + "hnorm.weight", TensorTransform::NormPlusOne, true);
+                continue;
+            }
+            if (s == "mtp.hyper_connection_mixer.hc_norm.weight") {
+                make_std(nextn_pfx + "hc_head_norm.weight", TensorTransform::NormPlusOne, true);
+                continue;
+            }
+            if (s == "mtp.hyper_connection_mixer.input_mix_weight_down.weight") {
+                make_std(nextn_pfx + "hc_head_down.weight");
+                continue;
+            }
+            if (s == "mtp.hyper_connection_mixer.input_mix_weight_up.weight") {
+                make_std(nextn_pfx + "hc_head_up.weight");
+                continue;
+            }
+            continue;
+        }
+
         std::string tail;
-        int il = extract_layer_index(s, tail);
-        if (il < 0) continue;
+        int il = -1;
+        bool is_mtp_layer = false;
+        if (starts_with(s, "mtp.layers.")) {
+            int mtp_idx = extract_mtp_layer_index(s, tail);
+            if (mtp_idx < 0 || static_cast<uint32_t>(mtp_idx) >= n_mtp_layers) continue;
+            il = static_cast<int>(n_layers) + mtp_idx;
+            is_mtp_layer = true;
+        } else {
+            il = extract_layer_index(s, tail);
+            if (il < 0) continue;
+        }
         std::string pfx = "blk." + std::to_string(il) + ".";
 
         // Norms
@@ -2995,8 +3259,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 pq.bundle = b;
                 auto qdims = pq.gguf_dims;
                 auto qtype = pq.ggml_type;
-                push_plan(std::move(pq));
-                add_nvfp4_scale_if_needed(pfx + "indexer.q_proj.weight", b, qtype, qdims);
+                push_cur_plan(std::move(pq));
+                add_cur_nvfp4_scale_if_needed(pfx + "indexer.q_proj.weight", b, qtype, qdims);
 
                 VirtualTensorPlan pk;
                 pk.gguf_name = pfx + "indexer.k_proj.weight";
@@ -3008,8 +3272,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 pk.bundle = b;
                 auto kdims = pk.gguf_dims;
                 auto ktype = pk.ggml_type;
-                push_plan(std::move(pk));
-                add_nvfp4_scale_if_needed(pfx + "indexer.k_proj.weight", b, ktype, kdims);
+                push_cur_plan(std::move(pk));
+                add_cur_nvfp4_scale_if_needed(pfx + "indexer.k_proj.weight", b, ktype, kdims);
             }
         } else if (tail == "self_attn.indexer.q_layernorm.weight") {
             make_std(pfx + "indexer.q_norm.weight", TensorTransform::NormPlusOne, true);
@@ -3030,9 +3294,31 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         } else if (tail == "mlp.gate.weight") {
             make_std(pfx + "ffn_gate_inp.weight", TensorTransform::None, false, false, true);
         } else if (tail == "mlp.experts.gate_up_proj.weight" || tail == "mlp.experts.gate_up_proj") {
-            make_std(pfx + "ffn_gate_up_exps.weight");
+            if (is_mtp_layer && b.quant_type.empty() && b.weight.dtype == "BF16" &&
+                !b.weight.shape.empty() && (b.weight.shape.back() % 32 == 0)) {
+                VirtualTensorPlan qp;
+                qp.gguf_name = pfx + "ffn_gate_up_exps.weight";
+                qp.gguf_dims = gguf_dims_for_bundle(b);
+                qp.ggml_type = kGgmlTypeQ4_0;
+                qp.xform = TensorTransform::QuantizeBF16ToQ4_0;
+                qp.bundle = b;
+                push_cur_plan(std::move(qp));
+            } else {
+                make_std(pfx + "ffn_gate_up_exps.weight");
+            }
         } else if (tail == "mlp.experts.down_proj.weight" || tail == "mlp.experts.down_proj") {
-            make_std(pfx + "ffn_down_exps.weight");
+            if (is_mtp_layer && b.quant_type.empty() && b.weight.dtype == "BF16" &&
+                !b.weight.shape.empty() && (b.weight.shape.back() % 32 == 0)) {
+                VirtualTensorPlan qp;
+                qp.gguf_name = pfx + "ffn_down_exps.weight";
+                qp.gguf_dims = gguf_dims_for_bundle(b);
+                qp.ggml_type = kGgmlTypeQ4_0;
+                qp.xform = TensorTransform::QuantizeBF16ToQ4_0;
+                qp.bundle = b;
+                push_cur_plan(std::move(qp));
+            } else {
+                make_std(pfx + "ffn_down_exps.weight");
+            }
         } else if (tail == "mlp.shared_expert.gate_proj.weight") {
             make_std(pfx + "ffn_gate_shexp.weight");
         } else if (tail == "mlp.shared_expert.up_proj.weight") {
@@ -3053,7 +3339,7 @@ BuiltVirtualGguf build_virtual_gguf(const std::string& path_or_manifest) {
 
     GgufHeaderWriter gw;
     gw.reserve_header_placeholder();
-    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(gw, src, arch, false);
+    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(gw, src, arch, false, false);
 
     // Assign 32-byte aligned offsets and serialize GGUF tensor descriptors
     uint64_t cur_rel = 0;
@@ -3406,6 +3692,42 @@ void dequant_mlx_mxfp8_row(const uint8_t* packed_u8,
     }
 }
 
+void concat_cols_bf16(const uint8_t* a_bf16,
+                      size_t cols_a,
+                      const uint8_t* b_bf16,
+                      size_t cols_b,
+                      uint8_t* out_bf16,
+                      size_t n_rows) {
+    const size_t a_row_bytes = cols_a * 2;
+    const size_t b_row_bytes = cols_b * 2;
+    const size_t out_row_bytes = a_row_bytes + b_row_bytes;
+    for (size_t r = 0; r < n_rows; ++r) {
+        uint8_t* dst = out_bf16 + r * out_row_bytes;
+        std::memcpy(dst, a_bf16 + r * a_row_bytes, a_row_bytes);
+        std::memcpy(dst + a_row_bytes, b_bf16 + r * b_row_bytes, b_row_bytes);
+    }
+}
+
+void quantize_bf16_rows_to_q4_0(const uint8_t* src_bf16,
+                                 uint8_t* dst_q4_0,
+                                 size_t n_rows,
+                                 size_t n_cols) {
+    if (n_cols % 32 != 0) {
+        throw std::runtime_error("Q4_0 quantization requires n_cols divisible by 32");
+    }
+    if (n_rows == 0 || n_cols == 0) return;
+    std::vector<float> f32(n_rows * n_cols);
+    const auto* p16 = reinterpret_cast<const uint16_t*>(src_bf16);
+    parallel_for_rows(n_rows, 512, [&](size_t r0, size_t r1) {
+        const size_t beg = r0 * n_cols;
+        const size_t end = r1 * n_cols;
+        for (size_t i = beg; i < end; ++i) {
+            f32[i] = bf16_to_f32(p16[i]);
+        }
+    });
+    quantize_f32_rows(kGgmlTypeQ4_0, f32.data(), dst_q4_0, n_rows, n_cols);
+}
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
@@ -3427,7 +3749,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     } gguard{gctx};
 
     GgufCtxKvWriter gkw(gctx);
-    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(gkw, src, arch, true);
+    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(gkw, src, arch, true, mparams.load_mtp);
 
     std::unordered_map<std::string, const VirtualTensorPlan*> plan_by_name;
     plan_by_name.reserve(plans.size());
@@ -3438,7 +3760,18 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     std::vector<llama_external_tensor_source> sources;
     sources.reserve(plans.size());
     std::vector<std::vector<llama_external_shard_source>> shard_storage;
+    shard_storage.reserve(plans.size());
+    struct PendingGScale {
+        std::string file_path;
+        uint64_t    offset = 0;
+        size_t      source_idx = 0;
+        size_t      shard_group_idx = SIZE_MAX;
+        size_t      shard_idx = 0;
+    };
+    std::vector<PendingGScale> pending_gscales;
     std::vector<float> scalar_one_storage;
+    uint64_t trunk_n_elements = 0;
+    uint64_t trunk_n_bytes = 0;
 
     for (const auto& p : plans) {
         llama_external_tensor_source es{};
@@ -3452,6 +3785,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         if (p.xform == TensorTransform::ConcatShardsQ4_0) {
             std::vector<llama_external_shard_source> ext_shards;
             ext_shards.reserve(p.shards.size());
+            const size_t sg_idx = shard_storage.size();
             int64_t cur_row = 0;
             for (const auto& sh : p.shards) {
                 llama_external_shard_source s{};
@@ -3469,15 +3803,29 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                     s.scale_file = sh.scale.file_path.c_str();
                     s.scale_offset = sh.scale.data_start + sh.scale.offset_begin;
                 }
-                float gscale = 1.0f;
+                s.global_scale = 1.0f;
                 if (sh.has_global_scale && (sh.global_scale.offset_end - sh.global_scale.offset_begin) >= 4) {
-                    read_file_slice(sh.global_scale.file_path,
-                                    sh.global_scale.data_start + sh.global_scale.offset_begin,
-                                    &gscale, 4);
+                    pending_gscales.push_back({
+                        sh.global_scale.file_path,
+                        sh.global_scale.data_start + sh.global_scale.offset_begin,
+                        0, sg_idx, ext_shards.size()
+                    });
                 }
-                s.global_scale = gscale;
+                if (!p.is_mtp) {
+                    const size_t sh_w_row = ggml_row_bytes(static_cast<uint32_t>(s.type), static_cast<size_t>(es.ne[0]));
+                    size_t sh_s_row = 0;
+                    if (s.scale_file != nullptr && s.scale_file[0] != '\0') {
+                        if (s.type == GGML_TYPE_MLX_NVFP4) sh_s_row = static_cast<size_t>(es.ne[0]) >> 4;
+                        else if (s.type == GGML_TYPE_MLX_MXFP8) sh_s_row = static_cast<size_t>(es.ne[0]) >> 5;
+                    }
+                    trunk_n_bytes += static_cast<uint64_t>(s.row_count) * (sh_w_row + sh_s_row);
+                }
                 cur_row += s.row_count;
                 ext_shards.push_back(s);
+            }
+            if (!p.is_mtp) {
+                trunk_n_elements += static_cast<uint64_t>(es.ne[0]) * static_cast<uint64_t>(es.ne[1]) *
+                                    static_cast<uint64_t>(es.ne[2]) * static_cast<uint64_t>(es.ne[3]);
             }
             shard_storage.push_back(std::move(ext_shards));
             es.n_shards = shard_storage.back().size();
@@ -3498,6 +3846,11 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                 es.weight_file = p.bundle.global_scale.file_path.c_str();
                 es.weight_offset = p.bundle.global_scale.data_start + p.bundle.global_scale.offset_begin;
                 es.weight_nbytes = p.byte_size;
+            }
+            if (!p.is_mtp) {
+                trunk_n_elements += static_cast<uint64_t>(es.ne[0]) * static_cast<uint64_t>(es.ne[1]) *
+                                    static_cast<uint64_t>(es.ne[2]) * static_cast<uint64_t>(es.ne[3]);
+                trunk_n_bytes += p.byte_size + es.scale_nbytes;
             }
             sources.push_back(es);
             continue;
@@ -3523,14 +3876,15 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                               static_cast<uint64_t>(row_begin) * s_row;
             es.scale_nbytes = static_cast<uint64_t>(n_rows) * s_row;
             if (p.ggml_type == kGgmlTypeMlxNvfp4) {
-                float gs = 1.0f;
+                es.global_scale = 1.0f;
                 if (p.bundle.has_global_scale &&
                     (p.bundle.global_scale.offset_end - p.bundle.global_scale.offset_begin) == 4) {
-                    read_file_slice(p.bundle.global_scale.file_path,
-                                    p.bundle.global_scale.data_start + p.bundle.global_scale.offset_begin,
-                                    &gs, 4);
+                    pending_gscales.push_back({
+                        p.bundle.global_scale.file_path,
+                        p.bundle.global_scale.data_start + p.bundle.global_scale.offset_begin,
+                        sources.size(), SIZE_MAX, 0
+                    });
                 }
-                es.global_scale = gs;
             }
         } else if (direct_xform && p.bundle.quant_type.empty() &&
                    ((p.ggml_type == kGgmlTypeF32  && p.bundle.weight.dtype == "F32")  ||
@@ -3542,7 +3896,52 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                                static_cast<uint64_t>(row_begin) * w_row;
             es.weight_nbytes = static_cast<uint64_t>(n_rows) * w_row;
         }
+        if (!p.is_mtp) {
+            trunk_n_elements += static_cast<uint64_t>(es.ne[0]) * static_cast<uint64_t>(es.ne[1]) *
+                                static_cast<uint64_t>(es.ne[2]) * static_cast<uint64_t>(es.ne[3]);
+            trunk_n_bytes += p.byte_size + es.scale_nbytes;
+        }
         sources.push_back(es);
+    }
+
+    if (!pending_gscales.empty()) {
+        std::vector<float> vals(pending_gscales.size(), 1.0f);
+        if (pending_gscales.size() > 8) {
+            const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+            std::atomic<size_t> next_gs{0};
+            std::exception_ptr first_err;
+            std::mutex err_mtx;
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t wi = 0; wi < n_threads; ++wi) {
+                workers.emplace_back([&]() {
+                    try {
+                        while (true) {
+                            const size_t k = next_gs.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= pending_gscales.size()) break;
+                            read_file_slice(pending_gscales[k].file_path, pending_gscales[k].offset, &vals[k], 4);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+            if (first_err) std::rethrow_exception(first_err);
+        } else {
+            for (size_t k = 0; k < pending_gscales.size(); ++k) {
+                read_file_slice(pending_gscales[k].file_path, pending_gscales[k].offset, &vals[k], 4);
+            }
+        }
+        for (size_t k = 0; k < pending_gscales.size(); ++k) {
+            const auto& pg = pending_gscales[k];
+            if (pg.shard_group_idx != SIZE_MAX) {
+                shard_storage[pg.shard_group_idx][pg.shard_idx].global_scale = vals[k];
+            } else {
+                sources[pg.source_idx].global_scale = vals[k];
+            }
+        }
     }
 
     auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {
@@ -3630,6 +4029,8 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     NativeSafeTensorsLoadResult res;
     res.model = model;
     res.total_weight_bytes = src.total_weight_bytes;
+    res.trunk_n_elements = trunk_n_elements;
+    res.trunk_n_bytes = trunk_n_bytes;
     res.resolved_arch = std::move(arch);
     res.resolved_name = std::move(src.display_name);
     res.chat_template_override = std::move(src.chat_template);

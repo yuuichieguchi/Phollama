@@ -38,11 +38,6 @@ std::atomic<bool> g_llama_verbose{false};
 std::atomic<bool> g_gpu_backend_unavailable{false};
 std::once_flag g_llama_backend_once;
 
-bool llama_engine_abort_cb(void* user_data) {
-    const auto* flag = static_cast<const std::atomic<bool>*>(user_data);
-    return flag != nullptr && flag->load(std::memory_order_relaxed);
-}
-
 constexpr const char* kMoeExpsRegex = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
 
 void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*user_data*/) {
@@ -435,6 +430,16 @@ struct LlamaEngine::ActiveRequest {
     std::condition_variable cv;
 };
 
+bool LlamaEngine::abort_callback_trampoline(void* user_data) {
+    const auto* ctx = static_cast<const AbortContext*>(user_data);
+    if (!ctx) return false;
+    if (ctx->global_abort && ctx->global_abort->load(std::memory_order_relaxed)) {
+        return true;
+    }
+    const auto* req_cancel = ctx->req_cancel.load(std::memory_order_acquire);
+    return req_cancel != nullptr && req_cancel->load(std::memory_order_relaxed);
+}
+
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
     ensure_llama_backend(opts_.verbose);
@@ -486,6 +491,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     bool use_native_safetensors = false;
     bool is_safetensors_origin = false;
     uint64_t virtual_weight_bytes = 0;
+    uint64_t virtual_trunk_n_elements = 0;
+    uint64_t virtual_trunk_n_bytes = 0;
 
     if (input_fmt == ModelFormat::OllamaManifest) {
         OllamaManifestInfo mi;
@@ -510,6 +517,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             NativeSafeTensorsLoadResult res = load_safetensors_model_native(
                 model_path, mp, opts_.verbose);
             virtual_weight_bytes = res.total_weight_bytes;
+            virtual_trunk_n_elements = res.trunk_n_elements;
+            virtual_trunk_n_bytes = res.trunk_n_bytes;
             return res.model;
         }
         return llama_model_load_from_file(actual_gguf_path.c_str(), mp);
@@ -529,6 +538,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
     mparams.load_mode = resolved_load_mode;
     mparams.lazy_mode = resolved_lazy_mode;
+    mparams.load_mtp = opts_.enable_mtp && opts_.draft_model_path.empty();
     if (!opts_.verbose) {
         mparams.progress_callback = [](float, void*) { return true; };
     }
@@ -580,6 +590,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     size_t req_moe_cache_bytes = opts_.moe_cache_mib * 1024ULL * 1024ULL;
     float clamped_moe_cpu_share = std::clamp(opts_.moe_cache_cpu_share, 0.0f, 1.0f);
 
+    auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
+        if (!mdl || !opts_.enable_mtp || !opts_.draft_model_path.empty()) return 0u;
+        if (llama_model_n_layer_nextn(mdl) <= 0) return 0u;
+        if (!llama_model_is_recurrent(mdl) && !llama_model_is_hybrid(mdl)) return 0u;
+        return std::max<uint32_t>(6u, opts_.spec_draft_max + 2u);
+    };
+
     auto make_ctx_params = [&](uint32_t ctx_sz,
                                uint32_t batch_sz,
                                uint32_t logical_batch_sz,
@@ -587,7 +604,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                bool gpu_offload,
                                ggml_type tk,
                                ggml_type tv,
-                               size_t moe_bytes) {
+                               size_t moe_bytes,
+                               uint32_t n_rs_seq_req) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = ctx_sz;
         cp.n_batch = logical_batch_sz;
@@ -603,6 +621,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         cp.type_v = tv;
         cp.moe_cache_size = gpu_offload ? moe_bytes : 0;
         cp.moe_cache_cpu_share = clamped_moe_cpu_share;
+        cp.n_rs_seq = n_rs_seq_req;
         cp.no_perf = true;
         cp.offload_kqv = gpu_offload;
         cp.op_offload = gpu_offload;
@@ -613,17 +632,18 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_type active_tk = req_type_k;
     ggml_type active_tv = req_type_v;
     size_t active_moe_bytes = (req_gpu_layers > 0) ? req_moe_cache_bytes : 0;
+    uint32_t req_rs_seq = compute_req_rs_seq(model_);
 
     ctx_ = llama_init_from_model(
         model_,
-        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes));
+        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, req_rs_seq));
 
     // Retry without experimental MoE VRAM cache if rejected by architecture/device
     if (!ctx_ && active_moe_bytes > 0) {
         active_moe_bytes = 0;
         ctx_ = llama_init_from_model(
             model_,
-            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, 0));
+            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, 0, req_rs_seq));
     }
 
     // Retry with F16 KV cache if quantized KV block size doesn't divide model head_dim
@@ -632,7 +652,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         active_tv = GGML_TYPE_F16;
         ctx_ = llama_init_from_model(
             model_,
-            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes));
+            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, req_rs_seq));
     }
 
     if (!ctx_ && opts_.flash_attn) {
@@ -640,7 +660,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         active_tv = GGML_TYPE_F16;
         ctx_ = llama_init_from_model(
             model_,
-            make_ctx_params(total_ctx, target_batch, logical_batch, false, req_gpu_layers > 0, active_tk, active_tv, 0));
+            make_ctx_params(total_ctx, target_batch, logical_batch, false, req_gpu_layers > 0, active_tk, active_tv, 0, req_rs_seq));
     }
 
     if (!ctx_ && req_gpu_layers > 0) {
@@ -656,22 +676,23 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         model_ = load_model_with_params(mparams);
         if (model_) {
             vocab_ = llama_model_get_vocab(model_);
+            req_rs_seq = compute_req_rs_seq(model_);
             ctx_ = llama_init_from_model(
                 model_,
-                make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0));
+                make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, req_rs_seq));
             if (!ctx_ && (active_tk != GGML_TYPE_F16 || active_tv != GGML_TYPE_F16)) {
                 active_tk = GGML_TYPE_F16;
                 active_tv = GGML_TYPE_F16;
                 ctx_ = llama_init_from_model(
                     model_,
-                    make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0));
+                    make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, req_rs_seq));
             }
             if (!ctx_ && opts_.flash_attn) {
                 active_tk = GGML_TYPE_F16;
                 active_tv = GGML_TYPE_F16;
                 ctx_ = llama_init_from_model(
                     model_,
-                    make_ctx_params(total_ctx, target_batch, logical_batch, false, false, active_tk, active_tv, 0));
+                    make_ctx_params(total_ctx, target_batch, logical_batch, false, false, active_tk, active_tv, 0, req_rs_seq));
             }
         }
     }
@@ -681,17 +702,46 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         model_ = nullptr;
         throw std::runtime_error("Failed to create llama_context for model: " + model_path);
     }
-    llama_set_abort_callback(ctx_, llama_engine_abort_cb, &abort_requested_);
+    abort_ctx_.global_abort = &abort_requested_;
+    abort_ctx_.req_cancel.store(nullptr, std::memory_order_relaxed);
+    llama_set_abort_callback(ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
 
     effective_type_k_ = static_cast<int32_t>(active_tk);
     effective_type_v_ = static_cast<int32_t>(active_tv);
     effective_cache_type_k_str_ = ggml_type_name(active_tk);
     effective_cache_type_v_str_ = ggml_type_name(active_tv);
     effective_moe_cache_bytes_ = active_moe_bytes;
+    n_rs_seq_ = llama_n_rs_seq(ctx_);
     supports_partial_seq_rm_ =
         !llama_model_is_recurrent(model_) &&
         !llama_model_is_hybrid(model_) &&
         !llama_model_is_diffusion(model_);
+    supports_spec_rollback_ = supports_partial_seq_rm_ || (n_rs_seq_ > 0);
+
+    // Optional built-in MTP self-speculative context sharing model_ weights
+    if (opts_.enable_mtp && opts_.draft_model_path.empty() &&
+        llama_model_n_layer_nextn(model_) > 0 && supports_spec_rollback_) {
+        llama_context_params mcp = make_ctx_params(
+            total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, 0, 0);
+        mcp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        mtp_ctx_ = llama_init_from_model(model_, mcp);
+        if (!mtp_ctx_ && req_gpu_layers > 0) {
+            llama_context_params mcp_cpu = make_ctx_params(
+                total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, 0);
+            mcp_cpu.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            mtp_ctx_ = llama_init_from_model(model_, mcp_cpu);
+        }
+        if (mtp_ctx_) {
+            int32_t out_w = llama_model_n_embd_out(model_);
+            mtp_n_embd_ = (out_w > 0) ? static_cast<uint32_t>(out_w) : 0u;
+            if (mtp_n_embd_ > 0) {
+                llama_set_abort_callback(mtp_ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
+            } else {
+                llama_free(mtp_ctx_);
+                mtp_ctx_ = nullptr;
+            }
+        }
+    }
 
     // Optional companion draft GGUF model for speculative decoding
     if (!opts_.draft_model_path.empty()) {
@@ -739,10 +789,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         draft_n_batch_ = std::min<uint32_t>(target_batch, d_total_ctx);
 
         llama_context_params dcp = make_ctx_params(
-            d_total_ctx, draft_n_batch_, draft_n_batch_, opts_.flash_attn, d_gpu > 0, GGML_TYPE_F16, GGML_TYPE_F16, 0);
+            d_total_ctx, draft_n_batch_, draft_n_batch_, opts_.flash_attn, d_gpu > 0, GGML_TYPE_F16, GGML_TYPE_F16, 0, 0);
         draft_ctx_ = llama_init_from_model(draft_model_, dcp);
         if (!draft_ctx_ && d_gpu > 0) {
-            dcp = make_ctx_params(d_total_ctx, draft_n_batch_, draft_n_batch_, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 0);
+            dcp = make_ctx_params(d_total_ctx, draft_n_batch_, draft_n_batch_, false, false, GGML_TYPE_F16, GGML_TYPE_F16, 0, 0);
             draft_ctx_ = llama_init_from_model(draft_model_, dcp);
         }
         if (!draft_ctx_) {
@@ -756,7 +806,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         draft_n_batch_ = llama_n_batch(draft_ctx_);
         draft_n_ctx_per_slot_ = d_per_slot;
-        llama_set_abort_callback(draft_ctx_, llama_engine_abort_cb, &abort_requested_);
+        llama_set_abort_callback(draft_ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
+    }
+
+    if (mtp_ctx_) {
+        llama_set_embeddings_nextn(ctx_, true, /*masked=*/false);
+        llama_set_embeddings_nextn(mtp_ctx_, true, /*masked=*/true);
     }
 
     if (opts_.warmup) {
@@ -791,6 +846,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     slots_.resize(n_slots_);
     for (uint32_t s = 0; s < n_slots_; ++s) {
         slots_[s].seq_id = static_cast<int32_t>(s);
+        if (mtp_n_embd_ > 0) {
+            slots_[s].mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+        }
     }
 
     // Reserve virtual Radix Prefix Cache sequence IDs in the unified KV cell bitset
@@ -860,6 +918,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["spec_ngram"] = opts_.spec_ngram;
     extra["spec_draft_model"] = opts_.draft_model_path;
     extra["spec_draft_max"] = static_cast<int64_t>(opts_.spec_draft_max);
+    extra["mtp_enabled"] = (mtp_ctx_ != nullptr);
+    extra["n_rs_seq"] = static_cast<int64_t>(n_rs_seq_);
     extra["moe_cpu_offload"] = moe_offload_active_;
     extra["moe_cache_mib"] = static_cast<int64_t>(effective_moe_cache_bytes_ / (1024ULL * 1024ULL));
     extra["moe_cache_cpu_share"] = static_cast<double>(clamped_moe_cpu_share);
@@ -870,11 +930,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         extra["mmap_cache_hit"] = mmap_cache_hit_;
     }
     // Compute stable model fingerprint & initialize persistent disk KV cache
+    // NOTE: Must remain invariant across MTP / n_rs_seq settings so existing
+    // ~/.cache/phollama/kv/<fp>_*.kvcache files remain 100% compatible.
     {
+        const uint64_t fp_param_count =
+            (virtual_trunk_n_elements > 0) ? virtual_trunk_n_elements : metadata_.parameter_count;
+        const uint64_t fp_weight_bytes =
+            (virtual_trunk_n_bytes > 0) ? virtual_trunk_n_bytes : metadata_.weight_bytes;
         uint64_t fp = KvDiskCache::fnv1a64_append(14695981039346656037ULL, metadata_.architecture.data(), metadata_.architecture.size());
         fp = KvDiskCache::fnv1a64_append(fp, metadata_.model_name.data(), metadata_.model_name.size());
-        fp = KvDiskCache::fnv1a64_append(fp, &metadata_.parameter_count, sizeof(metadata_.parameter_count));
-        fp = KvDiskCache::fnv1a64_append(fp, &metadata_.weight_bytes, sizeof(metadata_.weight_bytes));
+        fp = KvDiskCache::fnv1a64_append(fp, &fp_param_count, sizeof(fp_param_count));
+        fp = KvDiskCache::fnv1a64_append(fp, &fp_weight_bytes, sizeof(fp_weight_bytes));
         fp = KvDiskCache::fnv1a64_append(fp, &n_layer_, sizeof(n_layer_));
         fp = KvDiskCache::fnv1a64_append(fp, &n_embd_, sizeof(n_embd_));
         fp = KvDiskCache::fnv1a64_append(fp, &n_head_, sizeof(n_head_));
@@ -949,6 +1015,10 @@ LlamaEngine::~LlamaEngine() {
             llama_sampler_free(sl.filter_sampler);
             sl.filter_sampler = nullptr;
         }
+    }
+    if (mtp_ctx_) {
+        llama_free(mtp_ctx_);
+        mtp_ctx_ = nullptr;
     }
     if (draft_ctx_) {
         llama_free(draft_ctx_);
@@ -1028,7 +1098,8 @@ void LlamaEngine::enqueue_kv_disk_save(std::vector<uint32_t> tokens,
 }
 
 size_t LlamaEngine::find_prefill_checkpoint_pos(const std::vector<uint32_t>& prompt) const {
-    if (prompt.size() < 66) return 0;
+    const size_t min_tail = std::max<size_t>(2u, static_cast<size_t>(n_rs_seq_) + 2u);
+    if (prompt.size() < 64 + min_tail) return 0;
     std::vector<size_t> candidates;
     for (size_t i = 0; i < prompt.size(); ++i) {
         int32_t tok = static_cast<int32_t>(prompt[i]);
@@ -1037,7 +1108,7 @@ size_t LlamaEngine::find_prefill_checkpoint_pos(const std::vector<uint32_t>& pro
             if (b < prompt.size() && newline_token_id_ >= 0 && static_cast<int32_t>(prompt[b]) == newline_token_id_) {
                 ++b;
             }
-            if (b >= 64 && b + 2 <= prompt.size()) {
+            if (b >= 64 && b + min_tail <= prompt.size()) {
                 if (candidates.empty() || candidates.back() != b) {
                     candidates.push_back(b);
                 }
@@ -1050,8 +1121,8 @@ size_t LlamaEngine::find_prefill_checkpoint_pos(const std::vector<uint32_t>& pro
     if (candidates.size() == 1) {
         return candidates[0];
     }
-    if (!supports_partial_seq_rm_ && prompt.size() >= 128) {
-        return prompt.size() - 1;
+    if (!supports_partial_seq_rm_ && prompt.size() >= 128 + min_tail) {
+        return prompt.size() - (min_tail - 1);
     }
     return 0;
 }
@@ -1258,6 +1329,9 @@ GenerationResult LlamaEngine::generate(
         if (stop_scheduler_ || abort_requested_.load(std::memory_order_acquire)) {
             throw std::runtime_error("LlamaEngine is shutting down");
         }
+        if (params.cancel_flag && params.cancel_flag->load(std::memory_order_relaxed)) {
+            throw std::runtime_error("Client disconnected");
+        }
         pending_queue_.push_back(req);
     }
     sched_cv_.notify_one();
@@ -1270,13 +1344,184 @@ GenerationResult LlamaEngine::generate(
     return std::move(req->result);
 }
 
-std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
+bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
+                                     llama_batch_ext* mtp_batch,
+                                     const uint32_t* toks,
+                                     size_t n_toks,
+                                     size_t start_pos,
+                                     const float* h_rows) const {
+    if (!mtp_ctx_ || !mtp_batch || mtp_n_embd_ == 0 || n_toks == 0 || !toks || !h_rows) {
+        return true;
+    }
+    if (sl.mtp_pending_h.size() != mtp_n_embd_) {
+        sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+    }
+
+    llama_memory_t mtp_mem = llama_get_memory(mtp_ctx_);
+    if (!llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(start_pos), -1)) {
+        llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+    }
+
+    const size_t step_limit = std::max<size_t>(1u, llama_n_batch(mtp_ctx_));
+    size_t done = 0;
+    while (done < n_toks) {
+        const size_t chunk = std::min(step_limit, n_toks - done);
+        llama_batch_ext_clear(mtp_batch);
+        for (size_t j = 0; j < chunk; ++j) {
+            const size_t k = done + j;
+            const int32_t bidx = llama_batch_ext_add_token(
+                mtp_batch, sl.seq_id, static_cast<llama_token>(toks[k]));
+            if (bidx < 0) {
+                return false;
+            }
+            const llama_pos p = static_cast<llama_pos>(start_pos + k);
+            const llama_pos pos_arr[4] = {p, p, p, 0};
+            llama_batch_ext_set_pos(mtp_batch, bidx, pos_arr);
+            const float* h_ptr = (k == 0)
+                                     ? sl.mtp_pending_h.data()
+                                     : (h_rows + (k - 1) * static_cast<size_t>(mtp_n_embd_));
+            llama_batch_ext_set_embd_state(
+                mtp_batch, bidx, llama_embd{h_ptr, 1, static_cast<size_t>(mtp_n_embd_)});
+            llama_batch_ext_set_output_logits(mtp_batch, bidx, false);
+        }
+        if (llama_process(mtp_ctx_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch) != 0) {
+            sl.mtp_kv_synced = false;
+            return false;
+        }
+        done += chunk;
+    }
+
+    std::memcpy(sl.mtp_pending_h.data(),
+                h_rows + (n_toks - 1) * static_cast<size_t>(mtp_n_embd_),
+                static_cast<size_t>(mtp_n_embd_) * sizeof(float));
+    sl.mtp_pos = start_pos + n_toks;
+    return true;
+}
+
+std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
     Slot& sl,
-    llama_batch_ext* draft_batch,
+    llama_batch_ext* mtp_batch,
     uint32_t max_draft) const {
 
     std::vector<DraftProposal> proposals;
-    if (max_draft == 0 || !sl.req || !sl.has_next_token || !supports_partial_seq_rm_) {
+    if (!mtp_ctx_ || !mtp_batch || mtp_n_embd_ == 0 || max_draft == 0 ||
+        !sl.req || !sl.has_next_token || !sl.mtp_kv_synced ||
+        sl.mtp_pending_h.size() != mtp_n_embd_) {
+        return proposals;
+    }
+
+    llama_memory_t mtp_mem = llama_get_memory(mtp_ctx_);
+    llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(sl.n_pos), -1);
+
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
+    if (n_vocab <= 0) {
+        return proposals;
+    }
+
+    std::vector<float> cur_h = sl.mtp_pending_h;
+    llama_token cur_tok = static_cast<llama_token>(sl.next_token);
+    sl.mtp_step0_cached = false;
+
+    float p_min = moe_offload_active_ ? 0.55f : 0.25f;
+    if (const char* env_p = std::getenv("PHOLLAMA_MTP_P_MIN"); env_p != nullptr && *env_p != '\0') {
+        try {
+            p_min = std::clamp(std::stof(env_p), 0.0f, 0.99f);
+        } catch (...) {
+        }
+    }
+
+    for (uint32_t step = 0; step < max_draft; ++step) {
+        llama_batch_ext_clear(mtp_batch);
+        const int32_t bidx = llama_batch_ext_add_token(mtp_batch, sl.seq_id, cur_tok);
+        if (bidx < 0) break;
+
+        const llama_pos p = static_cast<llama_pos>(sl.n_pos + step);
+        const llama_pos pos_arr[4] = {p, p, p, 0};
+        llama_batch_ext_set_pos(mtp_batch, bidx, pos_arr);
+        llama_batch_ext_set_embd_state(
+            mtp_batch, bidx, llama_embd{cur_h.data(), 1, static_cast<size_t>(mtp_n_embd_)});
+        llama_batch_ext_set_output_logits(mtp_batch, bidx, true);
+
+        if (llama_process(mtp_ctx_, LLAMA_PROCESS_TYPE_DECODE, mtp_batch) != 0) {
+            break;
+        }
+        if (step == 0) {
+            // Even if step 0 is skipped by confidence cutoff, mtp_ctx_ already evaluated (sl.next_token, sl.mtp_pending_h) at sl.n_pos
+            sl.mtp_step0_cached = true;
+        }
+
+        const float* d_logits = llama_get_logits_ith(mtp_ctx_, bidx);
+        if (!d_logits) {
+            break;
+        }
+
+        // Always draft via raw pre-temperature argmax + pre-temperature softmax confidence
+        // (zero per-token GBNF recompilation; exact stochastic verification in scheduler_loop
+        // handles temperature > 0 and GBNF via once-compiled sl.filter_sampler with is_point_mass = true).
+        int32_t best_id = 0;
+        float best_val = d_logits[0];
+        for (int32_t v = 1; v < n_vocab; ++v) {
+            if (d_logits[v] > best_val) {
+                best_val = d_logits[v];
+                best_id = v;
+            }
+        }
+        double sum_exp = 0.0;
+        const float cutoff = best_val - 20.0f;
+        for (int32_t v = 0; v < n_vocab; ++v) {
+            if (d_logits[v] > cutoff) {
+                sum_exp += std::exp(static_cast<double>(d_logits[v] - best_val));
+            }
+        }
+        const float top1_p = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 1.0f;
+
+        if (top1_p < p_min) {
+            break;
+        }
+
+        DraftProposal prop;
+        prop.token = best_id;
+        prop.is_point_mass = true;
+        prop.q_selected = 1.0f;
+
+        const llama_token chosen = static_cast<llama_token>(prop.token);
+        proposals.push_back(std::move(prop));
+
+        if (llama_vocab_is_eog(vocab_, chosen) || step + 1 >= max_draft) {
+            break;
+        }
+
+        const float* h_next = llama_get_embeddings_nextn_ith(mtp_ctx_, bidx);
+        if (!h_next) {
+            break;
+        }
+        std::memcpy(cur_h.data(), h_next, static_cast<size_t>(mtp_n_embd_) * sizeof(float));
+        cur_tok = chosen;
+    }
+
+    return proposals;
+}
+
+std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
+    Slot& sl,
+    llama_batch_ext* draft_batch,
+    llama_batch_ext* mtp_batch,
+    uint32_t max_draft) const {
+
+    std::vector<DraftProposal> proposals;
+    if (max_draft == 0 || !sl.req || !sl.has_next_token || !supports_spec_rollback_) {
+        return proposals;
+    }
+
+    // 0. Built-in MTP Self-Speculative Proposer (GPU-resident draft layer, 0 SSD reads)
+    if (mtp_ctx_ != nullptr && mtp_batch != nullptr) {
+        proposals = propose_mtp_tokens(sl, mtp_batch, max_draft);
+        if (!proposals.empty()) {
+            return proposals;
+        }
+    }
+
+    if (!supports_partial_seq_rm_) {
         return proposals;
     }
 
@@ -1458,10 +1703,30 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
 void LlamaEngine::scheduler_loop() const {
     BatchExtGuard batch_guard(ctx_);
     BatchExtGuard draft_batch_guard(draft_ctx_);
+    BatchExtGuard mtp_batch_guard(mtp_ctx_);
     llama_batch_ext* batch = batch_guard.batch;
     llama_batch_ext* draft_batch = draft_batch_guard.batch;
+    llama_batch_ext* mtp_batch = mtp_batch_guard.batch;
     llama_memory_t mem = llama_get_memory(ctx_);
     llama_memory_t draft_mem = draft_ctx_ ? llama_get_memory(draft_ctx_) : nullptr;
+    llama_memory_t mtp_mem = mtp_ctx_ ? llama_get_memory(mtp_ctx_) : nullptr;
+
+    uint32_t mtp_cap_cfg = moe_offload_active_ ? 3u : 5u;
+    if (const char* env_md = std::getenv("PHOLLAMA_MTP_MAX_DRAFT"); env_md != nullptr && *env_md != '\0') {
+        try {
+            mtp_cap_cfg = std::clamp<uint32_t>(static_cast<uint32_t>(std::stoul(env_md)), 1u, 5u);
+        } catch (...) {
+        }
+    }
+    auto effective_wanted_draft = [&](const ActiveRequest& r) -> uint32_t {
+        uint32_t wanted = (r.params.spec_n_draft >= 0)
+                              ? static_cast<uint32_t>(r.params.spec_n_draft)
+                              : opts_.spec_draft_max;
+        if (mtp_ctx_ != nullptr) {
+            wanted = std::min<uint32_t>(wanted, mtp_cap_cfg);
+        }
+        return wanted;
+    };
 
     auto snapshot_to_radix = [&](int32_t src_seq_id, const std::vector<uint32_t>& tokens) {
         if (!opts_.enable_prefix_cache || !supports_partial_seq_rm_ || tokens.size() < 2) {
@@ -1602,6 +1867,10 @@ void LlamaEngine::scheduler_loop() const {
         req->cv.notify_all();
     };
 
+    auto is_req_cancelled = [](const std::shared_ptr<ActiveRequest>& r) -> bool {
+        return r && r->params.cancel_flag && r->params.cancel_flag->load(std::memory_order_relaxed);
+    };
+
     // Unified token emission + stop sequence + thinking budget tracker.
     // Returns true if the slot remains active, or false if the slot finished.
     auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup) -> bool {
@@ -1609,6 +1878,10 @@ void LlamaEngine::scheduler_loop() const {
         if (!req) return false;
         if (abort_requested_.load(std::memory_order_acquire)) {
             finish_slot(sl, stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted");
+            return false;
+        }
+        if (is_req_cancelled(req)) {
+            finish_slot(sl, "Client disconnected");
             return false;
         }
 
@@ -1783,6 +2056,13 @@ void LlamaEngine::scheduler_loop() const {
                             llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
                             sl.draft_cached_tokens.clear();
                         }
+                        if (mtp_mem) {
+                            llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+                            sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                            sl.mtp_pos = 0;
+                            sl.mtp_kv_synced = true;
+                            sl.mtp_step0_cached = false;
+                        }
                     }
                 }
                 for (const auto& entry : radix_entries_) {
@@ -1806,9 +2086,17 @@ void LlamaEngine::scheduler_loop() const {
                 if (!has_free_slot) break;
 
                 const auto& next_req = pending_queue_.front();
+                if (is_req_cancelled(next_req)) {
+                    auto cancelled_req = pending_queue_.front();
+                    pending_queue_.pop_front();
+                    cancelled_req->error_msg = "Client disconnected";
+                    fail_immediately.push_back(std::move(cancelled_req));
+                    continue;
+                }
 
                 int best_src_seq_id = -1;
                 int best_same_free_slot = -1;
+                int best_src_slot_idx = -1;
                 int best_radix_idx = -1;
                 size_t best_prefix = 0;
 
@@ -1822,6 +2110,7 @@ void LlamaEngine::scheduler_loop() const {
                             best_prefix = lcp;
                             best_src_seq_id = slots_[i].seq_id;
                             best_same_free_slot = (!slots_[i].req) ? static_cast<int>(i) : -1;
+                            best_src_slot_idx = static_cast<int>(i);
                             best_radix_idx = -1;
                         }
                     }
@@ -1833,6 +2122,7 @@ void LlamaEngine::scheduler_loop() const {
                             best_prefix = lcp;
                             best_src_seq_id = radix_entries_[r].seq_id;
                             best_same_free_slot = -1;
+                            best_src_slot_idx = -1;
                             best_radix_idx = static_cast<int>(r);
                         }
                     }
@@ -1864,6 +2154,7 @@ void LlamaEngine::scheduler_loop() const {
                             best_prefix = lcp;
                             best_src_seq_id = slots_[i].seq_id;
                             best_same_free_slot = static_cast<int>(i);
+                            best_src_slot_idx = static_cast<int>(i);
                         }
                     }
                 }
@@ -1933,9 +2224,14 @@ void LlamaEngine::scheduler_loop() const {
 
                     std::vector<uint32_t> loaded_toks;
                     std::vector<uint8_t> payload;
+                    std::vector<uint8_t> ctx_blob;
+                    std::vector<float> restored_h;
+                    std::vector<uint8_t> restored_mtp_seq;
+                    bool has_phmt = false;
                     if (kv_disk_cache_->load_payload(disk_entry.filename, loaded_toks, payload) &&
-                        !payload.empty() &&
-                        llama_state_seq_set_data(ctx_, payload.data(), payload.size(), sl.seq_id) > 0) {
+                        decode_disk_kv_with_mtp(payload, ctx_blob, restored_h, restored_mtp_seq, has_phmt) &&
+                        !ctx_blob.empty() &&
+                        llama_state_seq_set_data(ctx_, ctx_blob.data(), ctx_blob.size(), sl.seq_id) > 0) {
                         bool ok = true;
                         if (supports_partial_seq_rm_ && loaded_toks.size() > disk_lcp) {
                             ok = llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(disk_lcp), -1);
@@ -1945,6 +2241,23 @@ void LlamaEngine::scheduler_loop() const {
                             sl.cached_tokens.assign(req->prompt.begin(),
                                                     req->prompt.begin() + static_cast<ptrdiff_t>(common));
                             used_disk_cache = true;
+                            if (mtp_mem) {
+                                llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+                                if (has_phmt && !restored_mtp_seq.empty() &&
+                                    restored_h.size() == mtp_n_embd_ &&
+                                    llama_state_seq_set_data(mtp_ctx_, restored_mtp_seq.data(), restored_mtp_seq.size(), sl.seq_id) > 0) {
+                                    if (supports_partial_seq_rm_ && loaded_toks.size() > disk_lcp) {
+                                        llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(disk_lcp), -1);
+                                    }
+                                    sl.mtp_pending_h = std::move(restored_h);
+                                    sl.mtp_pos = common;
+                                    sl.mtp_kv_synced = true;
+                                } else {
+                                    sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                                    sl.mtp_pos = 0;
+                                    sl.mtp_kv_synced = false;
+                                }
+                            }
                         } else {
                             llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                             sl.cached_tokens.clear();
@@ -1962,8 +2275,21 @@ void LlamaEngine::scheduler_loop() const {
                             llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                             sl.cached_tokens.clear();
                             common = 0;
+                            if (mtp_mem) {
+                                llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+                                sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                                sl.mtp_pos = 0;
+                                sl.mtp_kv_synced = true;
+                            }
                         } else {
                             sl.cached_tokens.resize(common);
+                            if (mtp_mem) {
+                                if (!sl.mtp_kv_synced || !llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(common), -1)) {
+                                    sl.mtp_kv_synced = false;
+                                } else {
+                                    sl.mtp_pos = std::min(sl.mtp_pos, common);
+                                }
+                            }
                         }
                     } else {
                         // Snapshot sl's previous unshared cache before replacing sl.seq_id
@@ -1978,6 +2304,22 @@ void LlamaEngine::scheduler_loop() const {
                         if (best_radix_idx >= 0 && static_cast<size_t>(best_radix_idx) < radix_entries_.size()) {
                             radix_entries_[static_cast<size_t>(best_radix_idx)].last_used_tick = ++radix_tick_;
                         }
+                        if (mtp_mem) {
+                            llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+                            if (best_src_slot_idx >= 0 &&
+                                static_cast<size_t>(best_src_slot_idx) < slots_.size() &&
+                                slots_[static_cast<size_t>(best_src_slot_idx)].mtp_kv_synced &&
+                                slots_[static_cast<size_t>(best_src_slot_idx)].mtp_pending_h.size() == mtp_n_embd_) {
+                                llama_memory_seq_cp(mtp_mem, best_src_seq_id, sl.seq_id, 0, static_cast<llama_pos>(common));
+                                sl.mtp_pending_h = slots_[static_cast<size_t>(best_src_slot_idx)].mtp_pending_h;
+                                sl.mtp_pos = common;
+                                sl.mtp_kv_synced = true;
+                            } else {
+                                sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                                sl.mtp_pos = 0;
+                                sl.mtp_kv_synced = false;
+                            }
+                        }
                     }
                 } else if (!used_disk_cache) {
                     if (!sl.cached_tokens.empty()) {
@@ -1986,6 +2328,12 @@ void LlamaEngine::scheduler_loop() const {
                     llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                     sl.cached_tokens.clear();
                     common = 0;
+                    if (mtp_mem) {
+                        llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+                        sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                        sl.mtp_pos = 0;
+                        sl.mtp_kv_synced = true;
+                    }
                 }
 
                 sl.req = req;
@@ -2000,9 +2348,7 @@ void LlamaEngine::scheduler_loop() const {
                 sl.generated_count = 0;
                 sl.last_emitted_tok = 0;
                 sl.stop_triggered = false;
-                uint32_t req_wanted_draft = (req->params.spec_n_draft >= 0)
-                                                ? static_cast<uint32_t>(req->params.spec_n_draft)
-                                                : opts_.spec_draft_max;
+                uint32_t req_wanted_draft = effective_wanted_draft(*req);
                 sl.adaptive_draft_cap = (effective_gpu_layers_ > 0)
                                             ? req_wanted_draft
                                             : std::min<uint32_t>(req_wanted_draft, 4u);
@@ -2040,6 +2386,7 @@ void LlamaEngine::scheduler_loop() const {
                 }
 
                 sl.max_stop_len = 0;
+                sl.mtp_step0_cached = false;
                 for (const auto& s : req->params.stop_sequences) {
                     if (s.size() > sl.max_stop_len) sl.max_stop_len = s.size();
                 }
@@ -2067,6 +2414,15 @@ void LlamaEngine::scheduler_loop() const {
             continue;
         }
 
+        {
+            std::lock_guard<std::mutex> lock(sched_mutex_);
+            for (auto& sl : slots_) {
+                if (sl.req && is_req_cancelled(sl.req)) {
+                    finish_slot(sl, "Client disconnected");
+                }
+            }
+        }
+
         enum class StepKind {
             PrefillChunk,
             DecodeVerify,
@@ -2076,7 +2432,9 @@ void LlamaEngine::scheduler_loop() const {
         struct SlotBatchPlan {
             size_t slot_idx = 0;
             StepKind kind = StepKind::DecodeVerify;
+            size_t step_start_pos = 0;
             std::vector<uint32_t> submitted_tokens;
+            std::vector<int32_t> submitted_batch_indices;
             std::vector<int32_t> output_batch_indices;
             std::vector<DraftProposal> drafts;
             bool completes_prefill = false;
@@ -2122,11 +2480,13 @@ void LlamaEngine::scheduler_loop() const {
                     bool want_logits = sl.forced_tokens.empty() && (k + 1 == seq_toks.size());
                     llama_batch_ext_set_output_logits(batch, bidx, want_logits);
                     plan.submitted_tokens.push_back(static_cast<uint32_t>(seq_toks[k]));
+                    plan.submitted_batch_indices.push_back(bidx);
                     if (want_logits) {
                         plan.output_batch_indices.push_back(bidx);
                     }
                     ++batch_count;
                 }
+                plan.step_start_pos = sl.n_pos;
                 if (add_ok && !plan.submitted_tokens.empty()) {
                     plans.push_back(std::move(plan));
                 }
@@ -2137,12 +2497,11 @@ void LlamaEngine::scheduler_loop() const {
             uint32_t max_draft = 0;
             bool spec_enabled =
                 sl.req->params.enable_speculative &&
-                supports_partial_seq_rm_ &&
-                (draft_ctx_ != nullptr || opts_.spec_ngram || sl.req->params.spec_ngram_override);
+                supports_spec_rollback_ &&
+                (mtp_ctx_ != nullptr || draft_ctx_ != nullptr ||
+                 (supports_partial_seq_rm_ && (opts_.spec_ngram || sl.req->params.spec_ngram_override)));
             if (spec_enabled && sl.generated_count + 1 < sl.req->params.max_tokens) {
-                uint32_t wanted = (sl.req->params.spec_n_draft >= 0)
-                                      ? static_cast<uint32_t>(sl.req->params.spec_n_draft)
-                                      : opts_.spec_draft_max;
+                uint32_t wanted = effective_wanted_draft(*sl.req);
                 uint32_t active_window = (wanted == 0)
                                              ? 0u
                                              : std::clamp<uint32_t>(sl.adaptive_draft_cap, 1u, wanted);
@@ -2150,6 +2509,9 @@ void LlamaEngine::scheduler_loop() const {
                 size_t rem_ctx = (sl.n_pos + 2 < n_ctx_per_slot_) ? (n_ctx_per_slot_ - sl.n_pos - 2) : 0;
                 size_t rem_batch = (batch_count + 1 < n_batch_) ? (n_batch_ - batch_count - 1) : 0;
                 size_t cap = std::min({static_cast<size_t>(active_window), rem_gen, rem_ctx, rem_batch});
+                if (!supports_partial_seq_rm_) {
+                    cap = std::min(cap, static_cast<size_t>(n_rs_seq_ > 0 ? (n_rs_seq_ - 1u) : 0u));
+                }
 
                 // Never speculate past an active Thinking Budget or Answer Room boundary
                 if (sl.in_think && !sl.budget_wrapup_injected) {
@@ -2177,12 +2539,13 @@ void LlamaEngine::scheduler_loop() const {
 
             std::vector<DraftProposal> drafts;
             if (max_draft > 0) {
-                drafts = propose_draft_tokens(sl, draft_batch, max_draft);
+                drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft);
             }
 
             SlotBatchPlan plan;
             plan.slot_idx = i;
             plan.kind = StepKind::DecodeVerify;
+            plan.step_start_pos = sl.n_pos;
 
             // Position 0 of verification block is always `sl.next_token`
             int32_t bidx0 = llama_batch_ext_add_token(batch, sl.seq_id, static_cast<llama_token>(sl.next_token));
@@ -2192,6 +2555,7 @@ void LlamaEngine::scheduler_loop() const {
             llama_batch_ext_set_pos(batch, bidx0, pos0);
             llama_batch_ext_set_output_logits(batch, bidx0, true);
             plan.submitted_tokens.push_back(static_cast<uint32_t>(sl.next_token));
+            plan.submitted_batch_indices.push_back(bidx0);
             plan.output_batch_indices.push_back(bidx0);
             ++batch_count;
 
@@ -2203,6 +2567,7 @@ void LlamaEngine::scheduler_loop() const {
                 llama_batch_ext_set_pos(batch, dbidx, posd);
                 llama_batch_ext_set_output_logits(batch, dbidx, true);
                 plan.submitted_tokens.push_back(static_cast<uint32_t>(drafts[d].token));
+                plan.submitted_batch_indices.push_back(dbidx);
                 plan.output_batch_indices.push_back(dbidx);
                 plan.drafts.push_back(std::move(drafts[d]));
                 ++batch_count;
@@ -2226,7 +2591,9 @@ void LlamaEngine::scheduler_loop() const {
             SlotBatchPlan plan;
             plan.slot_idx = i;
             plan.kind = StepKind::PrefillChunk;
+            plan.step_start_pos = sl.prompt_cursor;
             plan.submitted_tokens.reserve(take);
+            plan.submitted_batch_indices.reserve(take);
 
             for (size_t j = 0; j < take; ++j) {
                 size_t p_idx = sl.prompt_cursor + j;
@@ -2244,6 +2611,7 @@ void LlamaEngine::scheduler_loop() const {
                 bool emit_logits = is_last && sl.forced_tokens.empty();
                 llama_batch_ext_set_output_logits(batch, bidx, emit_logits);
                 plan.submitted_tokens.push_back(tok);
+                plan.submitted_batch_indices.push_back(bidx);
                 if (is_last) {
                     plan.completes_prefill = true;
                     if (emit_logits) {
@@ -2271,6 +2639,8 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         std::vector<uint32_t> active_ckpt_prefix;
+        size_t active_ckpt_pos = 0;
+        std::vector<uint8_t> captured_ckpt_blob;
         if (opts_.enable_prefix_cache && kv_disk_cache_ && !supports_partial_seq_rm_ &&
             plans.size() == 1 && plans[0].kind == StepKind::PrefillChunk) {
             Slot& csl = slots_[plans[0].slot_idx];
@@ -2278,38 +2648,63 @@ void LlamaEngine::scheduler_loop() const {
                 size_t ckpt_pos = find_prefill_checkpoint_pos(csl.req->prompt);
                 size_t chunk_start = csl.prompt_cursor;
                 size_t chunk_end = chunk_start + plans[0].submitted_tokens.size();
-                if (ckpt_pos > chunk_start && ckpt_pos < chunk_end) {
+                if (ckpt_pos >= chunk_start + 128 && ckpt_pos < chunk_end) {
                     std::vector<uint32_t> ckpt_prefix(
                         csl.req->prompt.begin(),
                         csl.req->prompt.begin() + static_cast<ptrdiff_t>(ckpt_pos));
                     if (!kv_disk_cache_->has_exact_entry(ckpt_prefix)) {
                         llama_set_prefill_checkpoint(ctx_, csl.seq_id, static_cast<llama_pos>(ckpt_pos));
                         active_ckpt_prefix = std::move(ckpt_prefix);
+                        active_ckpt_pos = ckpt_pos;
                     }
                 }
             }
         }
 
-        int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-        while (rc == 1 && !abort_requested_.load(std::memory_order_acquire)) {
-            // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
-            bool evicted = false;
-            {
-                std::lock_guard<std::mutex> lock(sched_mutex_);
-                evicted = evict_one_cached_sequence();
+        std::shared_ptr<std::atomic<bool>> active_cancel_guard;
+        if (plans.size() == 1) {
+            Slot& only_sl = slots_[plans[0].slot_idx];
+            if (only_sl.req && only_sl.req->params.cancel_flag) {
+                active_cancel_guard = only_sl.req->params.cancel_flag;
             }
-            if (!evicted) break;
+        }
+        struct ScopedReqCancelBind {
+            AbortContext* ctx;
+            explicit ScopedReqCancelBind(AbortContext* c, const std::atomic<bool>* f) : ctx(c) {
+                ctx->req_cancel.store(f, std::memory_order_release);
+            }
+            ~ScopedReqCancelBind() {
+                ctx->req_cancel.store(nullptr, std::memory_order_release);
+            }
+        };
+        auto cancel_fired = [&]() {
+            return active_cancel_guard && active_cancel_guard->load(std::memory_order_relaxed);
+        };
+
+        int32_t rc = 0;
+        {
+            ScopedReqCancelBind bind(&abort_ctx_, active_cancel_guard.get());
             rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+            while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
+                // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
+                bool evicted = false;
+                {
+                    std::lock_guard<std::mutex> lock(sched_mutex_);
+                    evicted = evict_one_cached_sequence();
+                }
+                if (!evicted) break;
+                rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+            }
         }
 
         if (!active_ckpt_prefix.empty()) {
             if (rc == 0) {
                 size_t ckpt_sz = llama_get_prefill_checkpoint_size(ctx_);
                 if (ckpt_sz > 0) {
-                    std::vector<uint8_t> ckpt_blob(ckpt_sz);
-                    size_t got = llama_get_prefill_checkpoint_data(ctx_, ckpt_blob.data(), ckpt_sz);
-                    if (got == ckpt_sz) {
-                        enqueue_kv_disk_save(std::move(active_ckpt_prefix), std::move(ckpt_blob), true);
+                    captured_ckpt_blob.resize(ckpt_sz);
+                    size_t got = llama_get_prefill_checkpoint_data(ctx_, captured_ckpt_blob.data(), ckpt_sz);
+                    if (got != ckpt_sz) {
+                        captured_ckpt_blob.clear();
                     }
                 }
             }
@@ -2318,18 +2713,46 @@ void LlamaEngine::scheduler_loop() const {
 
         if (rc != 0) {
             std::lock_guard<std::mutex> lock(sched_mutex_);
-            const std::string msg = abort_requested_.load(std::memory_order_acquire)
-                                        ? (stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted")
-                                        : ("llama_process failed (rc=" + std::to_string(rc) + ")");
-            for (auto& sl : slots_) {
-                if (sl.req) {
-                    finish_slot(sl, msg);
+            const bool global_abort = abort_requested_.load(std::memory_order_acquire);
+            if (!global_abort && cancel_fired()) {
+                for (const auto& plan : plans) {
+                    Slot& sl = slots_[plan.slot_idx];
+                    if (sl.req && is_req_cancelled(sl.req)) {
+                        finish_slot(sl, "Client disconnected");
+                    }
+                }
+            } else {
+                const std::string msg = global_abort
+                                            ? (stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted")
+                                            : ("llama_process failed (rc=" + std::to_string(rc) + ")");
+                for (auto& sl : slots_) {
+                    if (sl.req) {
+                        finish_slot(sl, msg);
+                    }
                 }
             }
             continue;
         }
 
         const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
+
+        std::vector<float> h_rows_scratch;
+        auto gather_h_rows = [&](const std::vector<int32_t>& batch_indices, size_t count) -> bool {
+            if (!mtp_ctx_ || mtp_n_embd_ == 0 || count == 0 || count > batch_indices.size()) {
+                return false;
+            }
+            h_rows_scratch.resize(count * static_cast<size_t>(mtp_n_embd_));
+            for (size_t idx = 0; idx < count; ++idx) {
+                const float* row = llama_get_embeddings_nextn_ith(ctx_, batch_indices[idx]);
+                if (!row) {
+                    return false;
+                }
+                std::memcpy(h_rows_scratch.data() + idx * static_cast<size_t>(mtp_n_embd_),
+                            row,
+                            static_cast<size_t>(mtp_n_embd_) * sizeof(float));
+            }
+            return true;
+        };
 
         // 3. Advance KV tracking, verify speculative drafts, inject forced wrap-ups, and sample outputs!
         for (const auto& plan : plans) {
@@ -2338,10 +2761,45 @@ void LlamaEngine::scheduler_loop() const {
             auto req = sl.req;
 
             if (plan.kind == StepKind::PrefillChunk) {
+                const size_t chunk_start = plan.step_start_pos;
+                const size_t chunk_len = plan.submitted_tokens.size();
+                if (!active_ckpt_prefix.empty() && !captured_ckpt_blob.empty() &&
+                    active_ckpt_pos > chunk_start && active_ckpt_pos < chunk_start + chunk_len) {
+                    const size_t split_k = active_ckpt_pos - chunk_start;
+                    if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced && gather_h_rows(plan.submitted_batch_indices, chunk_len)) {
+                        if (mtp_catchup_tokens(sl, mtp_batch, plan.submitted_tokens.data(), split_k, chunk_start, h_rows_scratch.data())) {
+                            size_t mtp_sz = llama_state_seq_get_size(mtp_ctx_, sl.seq_id);
+                            std::vector<uint8_t> mtp_blob(mtp_sz);
+                            if (mtp_sz > 0) {
+                                size_t mgot = llama_state_seq_get_data(mtp_ctx_, mtp_blob.data(), mtp_sz, sl.seq_id);
+                                if (mgot != mtp_sz) mtp_blob.clear();
+                            }
+                            captured_ckpt_blob = encode_disk_kv_with_mtp(captured_ckpt_blob, sl.mtp_pending_h, mtp_blob);
+                        }
+                        enqueue_kv_disk_save(std::move(active_ckpt_prefix), std::move(captured_ckpt_blob), true);
+                        mtp_catchup_tokens(
+                            sl, mtp_batch,
+                            plan.submitted_tokens.data() + split_k, chunk_len - split_k,
+                            active_ckpt_pos,
+                            h_rows_scratch.data() + split_k * static_cast<size_t>(mtp_n_embd_));
+                    } else {
+                        enqueue_kv_disk_save(std::move(active_ckpt_prefix), std::move(captured_ckpt_blob), true);
+                    }
+                    active_ckpt_prefix.clear();
+                    captured_ckpt_blob.clear();
+                } else if (mtp_ctx_ && mtp_batch && (chunk_start == 0 || sl.mtp_kv_synced) &&
+                           gather_h_rows(plan.submitted_batch_indices, chunk_len)) {
+                    if (mtp_catchup_tokens(sl, mtp_batch, plan.submitted_tokens.data(), chunk_len, chunk_start, h_rows_scratch.data())) {
+                        if (chunk_start == 0) {
+                            sl.mtp_kv_synced = true;
+                        }
+                    }
+                }
+
                 {
                     std::lock_guard<std::mutex> lock(sched_mutex_);
-                    sl.prompt_cursor += plan.submitted_tokens.size();
-                    sl.n_pos += plan.submitted_tokens.size();
+                    sl.prompt_cursor += chunk_len;
+                    sl.n_pos += chunk_len;
                     if (opts_.enable_prefix_cache) {
                         sl.cached_tokens.insert(sl.cached_tokens.end(),
                                                 plan.submitted_tokens.begin(),
@@ -2366,6 +2824,15 @@ void LlamaEngine::scheduler_loop() const {
                         std::vector<uint8_t> seq_blob(seq_sz);
                         size_t got = llama_state_seq_get_data(ctx_, seq_blob.data(), seq_sz, sl.seq_id);
                         if (got == seq_sz) {
+                            if (mtp_ctx_ && sl.mtp_kv_synced) {
+                                size_t mtp_sz = llama_state_seq_get_size(mtp_ctx_, sl.seq_id);
+                                std::vector<uint8_t> mtp_blob(mtp_sz);
+                                if (mtp_sz > 0) {
+                                    size_t mgot = llama_state_seq_get_data(mtp_ctx_, mtp_blob.data(), mtp_sz, sl.seq_id);
+                                    if (mgot != mtp_sz) mtp_blob.clear();
+                                }
+                                seq_blob = encode_disk_kv_with_mtp(seq_blob, sl.mtp_pending_h, mtp_blob);
+                            }
                             enqueue_kv_disk_save(req->prompt, std::move(seq_blob), false);
                         }
                     }
@@ -2417,6 +2884,12 @@ void LlamaEngine::scheduler_loop() const {
             if (plan.kind == StepKind::ForcedWrapup) {
                 // `submitted_tokens[0]` was `sl.next_token` (already emitted previously);
                 // `submitted_tokens[1..]` are forced wrap-up tokens that now enter KV cache & stream!
+                sl.mtp_step0_cached = false;
+                if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
+                    gather_h_rows(plan.submitted_batch_indices, plan.submitted_tokens.size())) {
+                    mtp_catchup_tokens(sl, mtp_batch, plan.submitted_tokens.data(),
+                                       plan.submitted_tokens.size(), plan.step_start_pos, h_rows_scratch.data());
+                }
                 bool alive = true;
                 {
                     std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -2472,6 +2945,7 @@ void LlamaEngine::scheduler_loop() const {
             // StepKind::DecodeVerify (handles both m == 0 single-token decode and m > 0 speculative verification)
             const size_t m = plan.drafts.size();
             size_t accepted_in_step = 0;
+            size_t committed_count = 1;
             {
                 // `plan.submitted_tokens[0]` (`sl.next_token`) is unconditionally committed at `sl.n_pos`
                 std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -2517,6 +2991,7 @@ void LlamaEngine::scheduler_loop() const {
                             if (alive && sl.forced_tokens.empty()) {
                                 // Draft token k's KV entry at `sl.n_pos` is valid and will be attended to by k+1
                                 ++sl.n_pos;
+                                ++committed_count;
                                 if (opts_.enable_prefix_cache) {
                                     sl.cached_tokens.push_back(static_cast<uint32_t>(draft_tok));
                                 }
@@ -2573,6 +3048,7 @@ void LlamaEngine::scheduler_loop() const {
                             alive = emit_and_track_token(sl, draft_tok, /*is_forced_wrapup=*/false);
                             if (alive && sl.forced_tokens.empty()) {
                                 ++sl.n_pos;
+                                ++committed_count;
                                 if (opts_.enable_prefix_cache) {
                                     sl.cached_tokens.push_back(static_cast<uint32_t>(draft_tok));
                                 }
@@ -2624,10 +3100,39 @@ void LlamaEngine::scheduler_loop() const {
                 }
             }
 
+            if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
+                gather_h_rows(plan.submitted_batch_indices, committed_count)) {
+                if (sl.mtp_step0_cached) {
+                    sl.mtp_step0_cached = false;
+                    // step 0 was already processed with (sl.next_token, sl.mtp_pending_h) at plan.step_start_pos
+                    if (sl.mtp_pending_h.size() != mtp_n_embd_) {
+                        sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                    }
+                    std::memcpy(sl.mtp_pending_h.data(),
+                                h_rows_scratch.data(),
+                                static_cast<size_t>(mtp_n_embd_) * sizeof(float));
+                    if (committed_count == 1) {
+                        llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(plan.step_start_pos + 1), -1);
+                        sl.mtp_pos = plan.step_start_pos + 1;
+                    } else {
+                        mtp_catchup_tokens(
+                            sl, mtp_batch,
+                            plan.submitted_tokens.data() + 1,
+                            committed_count - 1,
+                            plan.step_start_pos + 1,
+                            h_rows_scratch.data() + static_cast<size_t>(mtp_n_embd_));
+                    }
+                } else {
+                    mtp_catchup_tokens(
+                        sl, mtp_batch, plan.submitted_tokens.data(),
+                        committed_count, plan.step_start_pos, h_rows_scratch.data());
+                }
+            } else {
+                sl.mtp_step0_cached = false;
+            }
+
             if (m > 0 && sl.req) {
-                uint32_t wanted = (req->params.spec_n_draft >= 0)
-                                      ? static_cast<uint32_t>(req->params.spec_n_draft)
-                                      : opts_.spec_draft_max;
+                uint32_t wanted = effective_wanted_draft(*req);
                 if (wanted > 0) {
                     if (accepted_in_step == m) {
                         sl.adaptive_draft_cap =
