@@ -16,6 +16,9 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #include <vector>
 
 namespace {
@@ -286,7 +289,22 @@ Endpoints served by `Phollama serve`:
 
 } // namespace
 
+static void raise_nofile_limit() {
+#if !defined(_WIN32)
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        const rlim_t cap = 8192;
+        const rlim_t target = (rl.rlim_max == RLIM_INFINITY) ? cap : std::min<rlim_t>(rl.rlim_max, cap);
+        if (rl.rlim_cur < target) {
+            rl.rlim_cur = target;
+            ::setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
+    raise_nofile_limit();
     try {
         if (argc < 2) {
             print_usage();
