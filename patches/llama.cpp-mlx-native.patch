@@ -6321,7 +6321,7 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..754f8d2 100644
+index 973aa9a..dc6734d 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -26,6 +26,11 @@
@@ -6692,7 +6692,7 @@ index 973aa9a..754f8d2 100644
 -    size_t bytes = 0;    // read with direct I/O
 +    bool   ok             = true;  // false after a failed read, then the uploads read through mmap
 +    bool   decode_nocache = false; // PHOLLAMA_MOE_DECODE_NOCACHE=1 to force F_NOCACHE on decode/small-batch misses
-+    int    nocache_mode   = 7;     // PHOLLAMA_MOE_NOCACHE_MODE=0..8 selective F_NOCACHE policy (7: down_scales prefill-warmed + scratch/scales cached + cached-miss weights nocache)
++    int    nocache_mode   = 2;     // PHOLLAMA_MOE_NOCACHE_MODE=0..8 selective F_NOCACHE policy (2: cache misses bypass OS cache, scratch misses cached)
 +    size_t bytes          = 0;     // read with direct I/O
 +
 +    // prefetch tracking for overlapping layer L compute with layer L+1 reads
@@ -6732,7 +6732,7 @@ index 973aa9a..754f8d2 100644
 +            const char * env_dnc = std::getenv("PHOLLAMA_MOE_DECODE_NOCACHE");
 +            decode_nocache = (env_dnc != nullptr && std::atoi(env_dnc) != 0);
 +            const char * env_ncm = std::getenv("PHOLLAMA_MOE_NOCACHE_MODE");
-+            nocache_mode = (env_ncm != nullptr) ? std::max(0, std::min(8, std::atoi(env_ncm))) : 7;
++            nocache_mode = (env_ncm != nullptr) ? std::max(0, std::min(8, std::atoi(env_ncm))) : 2;
 +            struct rlimit rl = {};
 +            if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
 +                const size_t avail = rl.rlim_cur > 192 ? (size_t) rl.rlim_cur - 128 : 64;
@@ -7971,13 +7971,6 @@ index 973aa9a..754f8d2 100644
 +        if (backend != devices[g.id].backend || g.n_slots <= 0 || g.layers.empty() || l.experts.empty()) {
 +            return false;
 +        }
-+        if (const char * env_seed = std::getenv("PHOLLAMA_MOE_PREFILL_SEED"); env_seed != nullptr && std::atoi(env_seed) == 0) {
-+            return true;
-+        }
-+        if (g.lru.n_filled >= g.lru.n_slots) {
-+            return true;
-+        }
-+
 +        // Verify all expert tensors of this layer have stationary device copies
 +        std::vector<ggml_tensor *> dev_ws(l.experts.size(), nullptr);
 +        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -8020,6 +8013,13 @@ index 973aa9a..754f8d2 100644
 +                    break;
 +                }
 +            }
++        }
++
++        if (const char * env_seed = std::getenv("PHOLLAMA_MOE_PREFILL_SEED"); env_seed != nullptr && std::atoi(env_seed) == 0) {
++            return true;
++        }
++        if (g.lru.n_filled >= g.lru.n_slots) {
++            return true;
 +        }
 +
 +        const int32_t n_expert = g.lru.n_expert;
