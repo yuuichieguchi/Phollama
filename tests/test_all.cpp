@@ -785,8 +785,22 @@ void test_hybrid_registry_and_http_server(const std::string& tmp_dir) {
         for (const auto& entry : data) {
             if (entry.at_or_null("architecture").as_string() == "photon") saw_photon = true;
             if (entry.at_or_null("architecture").as_string() == "llama") saw_llama = true;
+            int64_t cw = entry.at_or_null("context_window").as_int();
+            int64_t cl = entry.at_or_null("context_length").as_int();
+            int64_t mml = entry.at_or_null("max_model_len").as_int();
+            int64_t mcl = entry.at_or_null("max_context_length").as_int();
+            int64_t nct = entry.at_or_null("meta").at_or_null("n_ctx_train").as_int();
+            CHECK(cw > 0);
+            CHECK(cl == cw);
+            CHECK(mml == cw);
+            CHECK(mcl == cw);
+            CHECK(nct == cw);
         }
         CHECK(saw_photon && saw_llama);
+
+        auto props_raw = http_request_socketpair(srv, "GET /props HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        auto props_j = phollama::JsonValue::parse(extract_http_body(props_raw));
+        CHECK(props_j.at_or_null("default_generation_settings").at_or_null("n_ctx").as_int() > 0);
     }
 
     // 3. Request to PHOTON model loads it (loaded_count == 1)
@@ -840,12 +854,14 @@ void test_hybrid_registry_and_http_server(const std::string& tmp_dir) {
         auto ps_j = phollama::JsonValue::parse(extract_http_body(
             http_request_socketpair(srv, "GET /api/ps HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
         CHECK(ps_j.at_or_null("models").as_array().size() == 1);
+        CHECK(ps_j.at_or_null("models").as_array()[0].at_or_null("context_length").as_int() > 0);
 
         std::string show_body = R"({"model":"toy-llama-gguf"})";
         std::string show_req = "POST /api/show HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                                std::to_string(show_body.size()) + "\r\n\r\n" + show_body;
         auto sj = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, show_req)));
         CHECK(sj.at_or_null("model_info").at_or_null("general.architecture").as_string() == "llama");
+        CHECK(sj.at_or_null("parameters").as_string().find("num_ctx ") != std::string::npos);
     }
 }
 

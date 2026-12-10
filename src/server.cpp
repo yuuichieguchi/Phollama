@@ -449,7 +449,14 @@ JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
     model_entry["architecture"] = info.meta.architecture;
     model_entry["format"] = info.meta.format;
     model_entry["quantization"] = info.meta.quantization;
-    model_entry["context_window"] = static_cast<int64_t>(info.meta.max_context_tokens);
+    const int64_t ctx_len = static_cast<int64_t>(info.meta.max_context_tokens);
+    model_entry["context_window"] = ctx_len;
+    model_entry["context_length"] = ctx_len;
+    model_entry["max_model_len"] = ctx_len;
+    model_entry["max_context_length"] = ctx_len;
+    JsonObject meta_obj;
+    meta_obj["n_ctx_train"] = ctx_len;
+    model_entry["meta"] = std::move(meta_obj);
     model_entry["loaded"] = info.loaded;
     if (info.meta.is_photon) {
         model_entry["photon"] = info.meta.extra_details;
@@ -1530,6 +1537,27 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             continue;
         }
 
+        if (req.method == "GET" && req.path == "/props") {
+            RegisteredModelInfo def_info;
+            std::string def_id = registry_.default_model_id();
+            int64_t n_ctx = 0;
+            std::string model_path;
+            if (!def_id.empty() && registry_.get_model_info(def_id, def_info)) {
+                n_ctx = static_cast<int64_t>(def_info.meta.max_context_tokens);
+                model_path = def_info.path;
+            }
+            JsonObject gen_settings;
+            gen_settings["n_ctx"] = n_ctx;
+            JsonObject root;
+            root["default_generation_settings"] = std::move(gen_settings);
+            root["model_alias"] = def_id;
+            root["model_path"] = model_path;
+            root["total_slots"] = static_cast<int64_t>(1);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+            if (!stay_alive) break;
+            continue;
+        }
+
         if (req.method == "GET" && req.path == "/v1/models") {
             JsonArray data_arr;
             for (const auto& info : registry_.list_models()) {
@@ -1658,6 +1686,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 m["name"] = tag_name;
                 m["model"] = tag_name;
                 m["size"] = static_cast<int64_t>(info.meta.weight_bytes);
+                m["context_length"] = static_cast<int64_t>(info.meta.max_context_tokens);
                 m["details"] = std::move(details);
                 arr.emplace_back(std::move(m));
             }
@@ -1681,6 +1710,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 m["name"] = tag_name;
                 m["model"] = tag_name;
                 m["size"] = static_cast<int64_t>(info.meta.weight_bytes);
+                m["context_length"] = static_cast<int64_t>(info.meta.max_context_tokens);
                 m["details"] = std::move(details);
                 arr.emplace_back(std::move(m));
             }
@@ -1721,6 +1751,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             JsonObject root;
             root["model_info"] = std::move(info_obj);
             root["capabilities"] = std::move(caps);
+            root["parameters"] = "num_ctx " + std::to_string(info.meta.max_context_tokens);
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
             if (!stay_alive) break;
             continue;
