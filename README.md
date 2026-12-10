@@ -20,21 +20,21 @@ Ordered from highest impact on cold prefill latency, warm start, and memory band
    - **System-Prompt Boundary Checkpointing**: For non-rollbackable hybrid recurrent models (`qwen4exp`), captures clean prefix checkpoints at conversation turn boundaries (`llama_set_prefill_checkpoint`) so subsequent restarts skip cold prefill on shared system prompts with `(disk)` cache hits.
    - **In-Memory Zero-Copy Radix Forking (`llama_memory_seq_cp`)**: Shares common system prompts and multi-turn prefixes across concurrent/idle slots and a virtual Radix pool (`--radix-seqs <N>`) with cold-start coalescing and automatic LRU eviction.
 
-3. **macOS Direct-I/O Expert Streaming, Zero-Copy Metal Staging & Strata MoE Tiering**
-   - Keeps dense attention, routers, and quantized KV on Metal GPU while pinning cold MoE expert tensors to `mmap` host RAM (`--cpu-moe`, `--n-cpu-moe <N>`, `--moe-cache-mib <MiB>`, `--moe-cache-cpu-share`, `--lazy-mode on`).
-   - Streams cold experts on macOS with **Direct I/O (`F_NOCACHE`)** via an 8-thread parallel `pread` pool (`64`-fd LRU pool, `32 × 2 MiB` pinned slots), paired with Metal mapped host-pointer zero-copy staging, `16 MiB` ping-pong staging buffers, and batched blit encoders.
-   - Streams `10+ GiB` sharded PLE embedding tables (`per_layer_token_embd.weight`) on demand row-by-row via `ggml_mlx_sharded_table` and `llama_prefetch_rows`.
+3. **macOS Direct-I/O Expert Streaming, Zero-Copy Metal Staging & Predictive MoE Caching**
+   - Keeps dense attention, routers, and quantized KV on Metal GPU while pinning cold MoE expert tensors to `mmap` host RAM (`--cpu-moe`, `--moe-cache-mib <MiB>`, `--lazy-mode on`).
+   - Streams cold experts on macOS with **Selective Direct I/O (`F_NOCACHE=1` on prefill & cached-slot misses, `F_NOCACHE=0` on transient GPU scratch misses)** via an 8-thread parallel `pread` pool (`32 × 2 MiB` pinned slots), paired with Metal mapped host-pointer zero-copy staging, transient GPU scratch slots for `max_batch=64` warm prefill batching, score-ordered prefill seeding from the stationary GPU buffer, and host-RAM capture of small `<=64 KiB/expert` `down_scales`.
+   - Overlaps GPU execution with **HC-aware next-layer expert predictive prefetch** (`>76%–80%` hit rate during decode/MTP verification) and streams `10+ GiB` sharded PLE embedding tables (`per_layer_token_embd.weight`) on demand via `llama_prefetch_rows`.
 
 4. **Native Zero-Copy SafeTensors & Embedded Metal MLX Kernels (`MLX_NVFP4` / `MLX_MXFP8`)**
    - Directly discovers and `mmap`s HuggingFace SafeTensors directories and Ollama SafeTensors stores (`manifests/`・`manifests-v2/` + `blobs/`) with **zero GGUF conversion** and **zero disk duplication**.
-   - Executes quantized `nvfp4` (`GGML_TYPE_MLX_NVFP4`) and `mxfp8` (`GGML_TYPE_MLX_MXFP8`) weights natively in compiled Metal GPU shaders (`GGML_METAL_EMBED_LIBRARY=ON`: `kernel_mul_mv_mlx_*`, `kernel_mul_mm_mlx_*`, `kernel_mul_mv_id_mlx_*`, `kernel_get_rows_mlx_*`) and ARM NEON CPU kernels.
+   - Executes quantized `nvfp4` (`GGML_TYPE_MLX_NVFP4`) and `mxfp8` (`GGML_TYPE_MLX_MXFP8`) weights natively in compiled Metal GPU shaders (`GGML_METAL_EMBED_LIBRARY=ON`: `kernel_mul_mv_mlx_*`, coalesced threadgroup FP8 LUT, `ksplit`, and multi-token `ne11=2..4` batched `kernel_mul_mv_mlx_mxfp8_n*_f32`).
 
-5. **KV Cache Quantization & Automatic FlashAttention (`--cache-type-k`, `--cache-type-v`)**
-   - Supports `f16`, `bf16`, `f32`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, and `f8_e4m3`, cutting KV memory and attention memory traffic by `1.88x–2.46x` while automatically enabling FlashAttention.
+5. **Native MTP Self-Speculative Decoding + Adaptive Speculation (`--draft-model`, `--spec-ngram`)**
+   - **Built-in MTP (`nextn`) Self-Speculation**: Runs `qwen4exp`'s GPU-resident MTP layer without breaking single-pass layer-major prefill or Disk KV compatibility (`PHKV0001`), using pre-temperature router/logit confidence gating and once-compiled GBNF verification (`84%–91%` draft acceptance on coding-agent tool prompts).
+   - **N-gram Prompt Lookup (`--spec-ngram`)** and **Companion Draft Model (`--draft-model <path>`)** with per-slot adaptive draft window scaling (`--spec-draft-max`) and exact greedy/stochastic verification.
 
-6. **Adaptive Speculative Decoding (Zero-Weight N-gram + Companion Draft GGUF)**
-   - **N-gram Prompt Lookup (`--spec-ngram`)**: Zero extra VRAM speculative drafting ideal for coding edits and RAG workflows (up to `2.45x` decode speedup).
-   - **Companion Draft Model (`--draft-model <path>`)** with per-slot adaptive draft window scaling (`--spec-draft-max`) and exact greedy/stochastic verification.
+6. **KV Cache Quantization, Automatic FlashAttention & Request Cancellation**
+   - Supports `f16`, `bf16`, `f32`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, and `f8_e4m3`, cutting KV memory and attention traffic by `1.88x–2.46x` with automatic FlashAttention and per-request HTTP disconnect cancellation.
 
 7. **Continuous Batching & Apple Silicon P-Core Auto-Scheduling**
    - Concurrent multi-slot scheduler (`--parallel <N>`) plus automatic `hw.perflevel0.physicalcpu` detection that pins worker threads strictly to Performance cores with OS/IO headroom, eliminating Efficiency-core barrier stalls (`3x–5x` faster than naive thread counts).
@@ -63,11 +63,45 @@ cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build
 
 ## Benchmarks (Apple M1 Pro, 32 GiB)
 
-Measured on an **Apple M1 Pro** (`10` CPU cores = `8` Performance cores + `2` Efficiency cores, `32 GiB` unified memory) using `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`, 28 layers, `d_model=1536`, GQA `12Q / 2KV`, `head_dim=128`, `32,768` trained context) and companion draft `Qwen2.5-Coder-0.5B-Instruct-Q4_K_M` (`468.64 MiB`).
+### 1. Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB RAM, 12-Tool Coding-Agent GBNF)
 
-> **Note on Metal GPU vs. CPU Execution**: All figures below were measured on the **CPU backend (`Accelerate` AMX + ARM NEON)** to isolate P-core scheduling, quantized KV bandwidth, and speculative acceptance behavior. Running the exact same `./build/Phollama` binary in a standard macOS Terminal automatically activates embedded **Metal GPU offload (`GPU Offload Layers: 999`)** for even higher throughput.
+Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 GiB` unified memory) with the `qwen4:35b-a3b` (`qwen4exp`) weights stored on an **external USB SSD**, running a real 12-tool MomongaAI GBNF coding-agent workload (`temp=0`, `max_tokens=128`):
 
-### 1. KV Quantization, Radix Prefix Cache & Speculative Decoding
+- **Phollama (`--moe-cache-mib 4096`)**: Serves Ollama's original **`17.28 GiB` lossless `mlx_nvfp4` experts** directly from SafeTensors blobs with zero repackaging.
+- **Strata (`v0.1.77-metal`)**: Repacks experts into an **`8.00 GiB` lossy compact Q2/Q3** pack (`--expert-cache 64 --mmap-experts --prefill auto --spec 2 --max-context 32768 --ple-io mmap`).
+
+| Metric | Strata (`v0.1.77-metal`, 8 GiB Lossy Q2/Q3) | Phollama (`17.28 GiB` Lossless NVFP4) | Speedup / Improvement |
+| :--- | :--- | :--- | :--- |
+| **Server Boot (Cold / Restart)** | `161.33 s` / `108.03 s` | **`72.60 s`** / **`71.08 s`** | **2.22x / 1.52x faster** |
+| **Cold Prefill (`CASE_A_COLD`)** | `160.22 s` (`31.1 tok/s`, `4,976` tok) | **`60.97 s`** (**`74.3 tok/s`**, `4,531` tok) | **2.63x faster prefill** |
+| **Cold Decode (`CASE_A_COLD`)** | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | **Faster decode even at 2.16x larger NVFP4 weights** |
+| **Cold Turn Wall Time (`CASE_A_COLD`)** | `200.36 s` | **`99.84 s`** | **2.01x faster end-to-end** |
+| **Warm Differential Prefill (`CASE_B_WARM`)** | `34.66 s` (`3.1 tok/s`, `+109` new tok) | **`13.38 s`** (**`3.8 tok/s`**, `+51` new tok) | **2.59x faster warm prefill** |
+| **Warm Multi-Turn Decode (`CASE_B_WARM`)** | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | **2.27x faster warm decode** |
+| **Warm Turn Wall Time (`CASE_B_WARM`)** | `131.76 s` | **`56.48 s`** | **2.33x faster end-to-end** |
+| **Process-Restart Disk KV Resume (`CASE_C`)** | `192.45 s` prefill (`0` cached, full recompute; `199.78 s` wall) | **`18.38 s`** prefill (`4,506/4,534` tok disk hit) + `41.54 s` (`3.08 tok/s`) decode = **`60.26 s`** wall | **10.5x faster restart prefill / 3.32x faster wall** |
+| **System VM Swapouts** | `13,436,590` | **`238,296`** (across 2 boots + all 3 turns) | **> 56x lower swap pressure** |
+
+> Exact Phollama command used for all measurements above (and recommended for 32 GiB Macs):
+> ```sh
+> ./build/Phollama serve \
+>   --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+>   --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
+>   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+>   --cache-type-k q8_0 --cache-type-v q8_0 \
+>   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096
+> ```
+
+### 2. Native Ollama SafeTensors Small/Medium Models (Metal GPU, Apple M1 Pro 32 GiB)
+
+| Model & Scenario | Configuration | Prefill Latency | Decode Speed | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`qwen3.5:4b`** (`nvfp4`, `3.68 GiB`) | Native `mmap` SafeTensors | `7.00 ms` | **`31.05 tok/s`** | Zero GGUF conversion |
+| **`gemma4:12b`** (`nvfp4`, `7.12 GiB`) | Metal + `<\|channel>thought` chat | `376.95 ms` | **`11.29 tok/s`** | Native `nvfp4` + F32 `.scale` |
+
+### 3. KV Quantization, Radix Prefix Cache & Speculative Decoding (CPU Backend Isolation, Apple M1 Pro)
+
+Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draft `Qwen2.5-Coder-0.5B-Instruct-Q4_K_M` (`468.64 MiB`) on the **CPU backend (`Accelerate` AMX + ARM NEON)** to isolate P-core scheduling, quantized KV bandwidth, and speculative acceptance behavior (Metal GPU offload activates automatically in standard terminal sessions):
 
 | Configuration & Workload | Cold Prefill | Radix Prefix Cached | Decode Speed | Active KV & Speculative Metrics |
 | :--- | :--- | :--- | :--- | :--- |
@@ -78,7 +112,7 @@ Measured on an **Apple M1 Pro** (`10` CPU cores = `8` Performance cores + `2` Ef
 | **N-gram Speculative (`run` C++20 edit)** (`--spec-ngram`) | `468.88 ms` | Cold (`0` of `157` tok) | **`132.65 tok/s`** | `77` of `96` accepted (**80.2%**, **2.45x** vs `54.13 tok/s`) |
 | **Companion Draft (`0.5B -> 1.5B`)** (`--draft-model`) | `517.99 ms` | `33.91 ms` (**15.3x faster**) | `68.27 tok/s` | `78` of `85` to `80` of `81` accepted (**91.8%–98.8%**) |
 
-### 2. Apple Silicon P-Core Thread Scaling (`256` prompt + `64` gen, `f16` KV)
+### 4. Apple Silicon P-Core Thread Scaling (`256` prompt + `64` gen, `f16` KV)
 
 | Thread Setting | Core Allocation on M1 Pro (8P + 2E) | Cold Prefill | Prefix Cached Prefill | Decode (Cold / Warm) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -88,7 +122,7 @@ Measured on an **Apple M1 Pro** (`10` CPU cores = `8` Performance cores + `2` Ef
 | `--threads 4` | 4 P-cores | `1069.12 ms` | `36.16 ms` | `60.22` / `57.88 tok/s` |
 | **Auto Default (`6`)** | **6 P-cores + 2 P-cores OS & IO headroom** | **`753.17 ms`** | **`24.14 ms` (31.2x)** | **`70.91` / `73.15 tok/s`** |
 
-### 3. Per-Slot KV-Cache Footprint Scaling (`Qwen2.5-Coder-1.5B`, GQA `2` KV heads)
+### 5. Per-Slot KV-Cache Footprint Scaling (`Qwen2.5-Coder-1.5B`, GQA `2` KV heads)
 
 | Context Window | Standard `F16` KV | `K=q8_0, V=q8_0` (1.88x) | `K=q8_0, V=q4_0` (2.46x) |
 | :--- | :--- | :--- | :--- |
@@ -100,18 +134,7 @@ Measured on an **Apple M1 Pro** (`10` CPU cores = `8` Performance cores + `2` Ef
 **Key Takeaways:**
 - **`K=q8_0, V=q8_0` is both smaller and faster than `F16`**: Automatic FlashAttention pairing and `1.88x` lower KV memory traffic raise decode speed from `65.14 tok/s` (`f16`) to **`67.68 tok/s`** with negligible perplexity impact.
 - **Zero-Weight N-gram Speculation excels on code refactoring**: With zero extra memory and bit-identical greedy output, `--spec-ngram --spec-draft-max 8` accepts `80.2%` of drafted tokens on C++20 struct edits, jumping from `54.13 tok/s` to **`132.65 tok/s` (`2.45x`)**.
-- **Companion Draft (`0.5B`) reaches `91.8%–98.8%` acceptance**: While a `1.5B` target has only a ~3x parameter ratio over a `0.5B` draft on CPU, pairing the same `0.5B` draft model with **`7B / 14B / 32B` targets** (`14x–64x` parameter ratio) converts that >90% acceptance rate directly into `2x–3x` speedups even on brand-new code generation with no prompt overlap.
-
-### 4. Native Ollama SafeTensors, Weight-Stationary Prefill & Persistent Disk KV (Metal GPU, Apple M1 Pro 32 GiB)
-
-Measured directly on Ollama's SafeTensors/MLX (`nvfp4` / `mxfp8`) model store with native `mmap` + `--lazy-mode on` + `Direct I/O` + Weight-Stationary Prefill + Persistent Disk KV Cache (and external SSD storage for `qwen4:35b-a3b`):
-
-| Model & Scenario | Configuration | Prefill / Latency | Decode Speed | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **`qwen3.5:4b`** (`nvfp4`, `3.68 GiB`) | Native `mmap` SafeTensors | `7.00 ms` | **`31.05 tok/s`** | Zero GGUF conversion |
-| **`gemma4:12b`** (`nvfp4`, `7.12 GiB`) | Metal + `<\|channel>thought` chat | `376.95 ms` | **`11.29 tok/s`** | Native `nvfp4` + F32 `.scale` |
-| **`qwen4:35b-a3b`** (`4,061` tok cold ChatML) | `--batch-size 2048 --cpu-moe --moe-cache-mib 4096 --lazy-mode on` + `q8_0` KV | **`80,951.92 ms`** | `1.22 tok/s` | Single-pass Weight-Stationary prefill (`21.67 GiB` Direct I/O total) + `4,047`-tok `.kvcache` checkpoint saved |
-| **`qwen4:35b-a3b`** (`4,069` tok warm restart) | Fresh process with shared `4,047`-tok system prompt | **`13,835.14 ms`** (**5.85x faster**) | **`1.47 tok/s`** | **`4,047/4,069 tok (disk)`** hit from `~/.cache/phollama/kv` (`5.50 GiB` Direct I/O read) |
+- **Companion Draft (`0.5B`) reaches `91.8%–98.8%` acceptance**: Pairing a `0.5B` draft model with **`14B / 32B` targets** (`14x–64x` parameter ratio) converts that >90% acceptance rate directly into `2x–3x` speedups even on brand-new code generation with no prompt overlap.
 
 ## Recommended Launch Profiles (Where Ollama OOMs, Times Out, or Can't Run)
 
@@ -202,7 +225,7 @@ Ollama requires converting/repacking HuggingFace SafeTensors checkpoints into Mo
   --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
   --system "$(cat system_prompt.txt)" -p "Summarize the architecture."
 
-# Process 2 (fresh restart, different question): restores shared system KV directly from disk (5.85x faster prefill)
+# Process 2 (fresh restart, different question): restores shared system KV directly from disk (3.3x faster prefill)
 ./build/Phollama run /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --chat --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
