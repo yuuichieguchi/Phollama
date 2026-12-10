@@ -3768,7 +3768,7 @@ index e7ababe..108b475 100644
      mutable int64_t t_start_us  = 0;
      mutable int64_t t_load_us   = 0;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index e14fd2a..47bc812 100644
+index e14fd2a..9de6189 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -367,6 +367,9 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
@@ -3869,7 +3869,37 @@ index e14fd2a..47bc812 100644
              w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
              x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
  
-@@ -2591,9 +2618,43 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2382,7 +2409,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * pred_cur_override) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2402,7 +2430,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         /* gate_up_exps_b */ nullptr,
+         selected_experts_in,
+         post_exp_norm,
+-        post_exp_norm_eps
++        post_exp_norm_eps,
++        pred_cur_override
+     );
+ }
+ 
+@@ -2429,7 +2458,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps_b,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * pred_cur_override) const {
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+@@ -2591,9 +2621,44 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
      ggml_build_forward_expand(gf, cur);
  
@@ -3884,17 +3914,18 @@ index e14fd2a..47bc812 100644
 +        }
 +    }
 +
-+    // optional next-layer predictive routing for decode & speculative verify (1..8 tokens): use cur with layer il+1 router to predict top experts
++    // optional next-layer predictive routing for decode & speculative verify (1..8 tokens): use pred_in with layer il+1 router to predict top experts
 +    ggml_tensor * pred_experts = nullptr;
++    ggml_tensor * pred_in = pred_cur_override != nullptr ? pred_cur_override : cur;
 +    if (moe_cache != nullptr && !use_stationary && n_tokens >= 1 && n_tokens <= 8 &&
 +        il >= 0 && il + 1 < (int) hparams.n_layer() &&
 +        model.layers[il + 1].ffn_gate_inp != nullptr &&
-+        cur->ne[0] == model.layers[il + 1].ffn_gate_inp->ne[0]) {
++        pred_in->ne[0] == model.layers[il + 1].ffn_gate_inp->ne[0]) {
 +        const char * env_pred = std::getenv("PHOLLAMA_MOE_PRED_PREFETCH");
 +        if (env_pred == nullptr || std::atoi(env_pred) > 0) {
 +            const int32_t pre_k = std::min<int32_t>(4, (int32_t) model.layers[il + 1].ffn_gate_inp->ne[1]);
 +            if (pre_k > 0) {
-+                ggml_tensor * pred_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
++                ggml_tensor * pred_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, pred_in);
 +                cb(pred_logits, "ffn_moe_pred_logits", il);
 +                pred_experts = ggml_argsort_top_k(ctx0, pred_logits, pre_k);
 +                if (!ggml_is_contiguous(pred_experts)) {
@@ -3916,7 +3947,7 @@ index e14fd2a..47bc812 100644
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4406399..e83f8e0 100644
+index 4406399..5a5821c 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -12,6 +12,7 @@
@@ -3983,6 +4014,26 @@ index 4406399..e83f8e0 100644
  
      const llama_hadamard * hdmd;
  
+@@ -1300,7 +1322,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * pred_cur_override = nullptr) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1325,7 +1348,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps_b = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * pred_cur_override = nullptr) const;
+ 
+     //
+     // inputs
 diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
 index 9c39c92..7de4bef 100644
 --- a/src/llama-impl.cpp
@@ -6270,7 +6321,7 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..76cb860 100644
+index 973aa9a..5118036 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -26,6 +26,11 @@
@@ -7772,7 +7823,7 @@ index 973aa9a..76cb860 100644
 +                const char * env_pred = std::getenv("PHOLLAMA_MOE_PRED_PREFETCH");
 +                const size_t max_pre = env_pred != nullptr
 +                    ? (size_t) std::max(0, std::min(12, std::atoi(env_pred)))
-+                    : 1u;
++                    : 2u;
 +                const size_t pre_k = (n_tokens > 0 && pred_ids_local.size() % (size_t) n_tokens == 0)
 +                    ? (pred_ids_local.size() / (size_t) n_tokens)
 +                    : pred_ids_local.size();
@@ -8279,6 +8330,20 @@ index cee6a7d..db8fd75 100644
  }
  
  void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..37d257a 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3213,7 +3213,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+ 
+         ggml_tensor * build_layer_ffn(
+                     ggml_tensor * cur,
+-                            int   il);
++                            int   il,
++                    ggml_tensor * pred_cur = nullptr);
+ 
+         ggml_tensor * build_norm_gated(
+                     ggml_tensor * input,
 diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
 index 53e2304..97f2b98 100644
 --- a/src/models/qwen3moe.cpp
@@ -8385,10 +8450,27 @@ index 53e2304..97f2b98 100644
      ggml_tensor * inpL;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 215b78a..1b9511c 100644
+index 215b78a..94be51d 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -463,6 +463,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -395,12 +395,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
+     cb(gate, "hc_gate", il);
+ 
+     ggml_tensor * mixed = nullptr;
+-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
++    if (cparams.fused_dsv4_hc_pre) {
+         // sigmoid gate and mean over the streams in one op
+         mixed = ggml_dsv4_hc_pre_gated(ctx0,
+                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
+                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
+-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
++        if (il >= 0) {
++            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
++        }
+     } else {
+         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
+@@ -463,6 +465,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
@@ -8441,7 +8523,7 @@ index 215b78a..1b9511c 100644
      auto * inp = build_inp_mem_hybrid();
  
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-@@ -475,6 +521,75 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -475,6 +523,75 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -8517,3 +8599,48 @@ index 215b78a..1b9511c 100644
      ggml_tensor * ple_emb = nullptr;
      if (hparams.ple_n_heads > 0) {
          ple_emb = build_inp_ple(mctx_hyb);
+@@ -553,7 +670,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         cur = ffn_mix.cur;
+ 
+-        cur = build_layer_ffn(cur, il);
++        ggml_tensor * pred_cur = nullptr;
++        if (moe_cache != nullptr && n_tokens >= 1 && n_tokens <= 8 && il + 1 < n_layer &&
++            model.layers[il + 1].hc_ffn_norm != nullptr &&
++            model.layers[il + 1].hc_ffn_up != nullptr &&
++            (model.layers[il + 1].hc_ffn_down != nullptr || model.layers[il + 1].hc_ffn_down_inject != nullptr)) {
++            const char * env_pred = std::getenv("PHOLLAMA_MOE_PRED_PREFETCH");
++            if (env_pred == nullptr || std::atoi(env_pred) > 0) {
++                hc_mix next_ffn_mix = build_hc_mix(res_hc,
++                        model.layers[il + 1].hc_ffn_norm,
++                        model.layers[il + 1].hc_ffn_down,
++                        model.layers[il + 1].hc_ffn_up,
++                        nullptr,
++                        model.layers[il + 1].hc_ffn_down_inject,
++                        -1);
++                pred_cur = next_ffn_mix.cur;
++            }
++        }
++        cur = build_layer_ffn(cur, il, pred_cur);
+         cb(cur, "ffn_out", il);
+ 
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+@@ -1228,7 +1362,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     return cur;
+ }
+ 
+-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
++ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * pred_cur) {
+     if (model.layers[il].ffn_gate_inp == nullptr) {
+         cur = build_ffn(cur,
+             model.layers[il].ffn_up,   NULL,
+@@ -1251,7 +1385,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+             LLM_FFN_SILU, true,
+             hparams.expert_weights_scale,
+             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
++            nullptr, model.layers[il].ffn_gate_up_exps,
++            nullptr, nullptr, 1e-5f, pred_cur);
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // shared experts, as in the Qwen3Next reference
