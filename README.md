@@ -70,6 +70,8 @@ Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 Gi
 - **Phollama (`--moe-cache-mib 4096`)**: Serves Ollama's original **`17.28 GiB` lossless `mlx_nvfp4` experts** directly from SafeTensors blobs with zero repackaging.
 - **Strata (`v0.1.77-metal`)**: Repacks experts into an **`8.00 GiB` lossy compact Q2/Q3** pack (`--expert-cache 64 --mmap-experts --prefill auto --spec 2 --max-context 32768 --ple-io mmap`).
 
+![Phollama vs Strata Latency Comparison (Seconds, Lower is Faster)](assets/phollama-vs-strata-benchmark.png)
+
 | Metric | Strata (`v0.1.77-metal`, 8 GiB Lossy Q2/Q3) | Phollama (`17.28 GiB` Lossless NVFP4) | Speedup / Improvement |
 | :--- | :--- | :--- | :--- |
 | **Server Boot (Cold / Restart)** | `161.33 s` / `108.03 s` | **`72.60 s`** / **`71.08 s`** | **2.22x / 1.52x faster** |
