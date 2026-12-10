@@ -17,6 +17,7 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 #include <dirent.h>
+#include <fcntl.h>
 #endif
 
 #include <arpa/inet.h>
@@ -2657,10 +2658,10 @@ void test_ggml_mlx_native_ops() {
             }
 
             ggml_mlx_shard_entry entries[3]{};
-            entries[0] = { 0, 4, GGML_TYPE_MLX_NVFP4, pk0.data(), sc0.data(), 0.5f };
-            entries[1] = { 4, 3, GGML_TYPE_MLX_MXFP8, pk1.data(), sc1.data(), 1.0f };
-            entries[2] = { 7, 3, GGML_TYPE_BF16,      reinterpret_cast<const uint8_t*>(bf2.data()), nullptr, 1.0f };
-            ggml_mlx_sharded_table tbl = { K, total_rows, 3, entries };
+            entries[0] = { 0, 4, GGML_TYPE_MLX_NVFP4, pk0.data(), sc0.data(), 0.5f, -1, -1, 0, 0, 0 };
+            entries[1] = { 4, 3, GGML_TYPE_MLX_MXFP8, pk1.data(), sc1.data(), 1.0f, -1, -1, 0, 0, 0 };
+            entries[2] = { 7, 3, GGML_TYPE_BF16,      reinterpret_cast<const uint8_t*>(bf2.data()), nullptr, 1.0f, -1, -1, 0, 0, 0 };
+            ggml_mlx_sharded_table tbl = { K, total_rows, 3, entries, nullptr, nullptr };
 
             ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
             ggml_context* ctx = ggml_init(gp);
@@ -2708,6 +2709,106 @@ void test_ggml_mlx_native_ops() {
             ggml_backend_buffer_free(cbuf);
             ggml_backend_buffer_free(wbuf);
             ggml_free(ctx);
+
+            // Direct-I/O (F_NOCACHE pread) + row-cache path (weight_data == nullptr)
+            {
+                std::string dio_path = "/tmp/phollama_ple_dio_test_" + std::to_string(::getpid()) + ".bin";
+                std::vector<uint8_t> file_bytes;
+                auto append_bytes = [&](const uint8_t* ptr, size_t len) -> uint64_t {
+                    uint64_t off = file_bytes.size();
+                    file_bytes.insert(file_bytes.end(), ptr, ptr + len);
+                    return off;
+                };
+                uint64_t off_pk0 = append_bytes(pk0.data(), pk0.size());
+                uint64_t off_sc0 = append_bytes(sc0.data(), sc0.size());
+                uint64_t off_pk1 = append_bytes(pk1.data(), pk1.size());
+                uint64_t off_sc1 = append_bytes(sc1.data(), sc1.size());
+                uint64_t off_bf2 = append_bytes(reinterpret_cast<const uint8_t*>(bf2.data()), bf2.size() * sizeof(uint16_t));
+
+                {
+                    FILE* fp = std::fopen(dio_path.c_str(), "wb");
+                    CHECK(fp != nullptr);
+                    CHECK(std::fwrite(file_bytes.data(), 1, file_bytes.size(), fp) == file_bytes.size());
+                    std::fclose(fp);
+                }
+
+                int fd = ::open(dio_path.c_str(), O_RDONLY);
+                CHECK(fd >= 0);
+#if defined(__APPLE__)
+                ::fcntl(fd, F_NOCACHE, 1);
+                ::fcntl(fd, F_RDAHEAD, 0);
+#endif
+                ggml_mlx_shard_entry dio_entries[3]{};
+                dio_entries[0] = { 0, 4, GGML_TYPE_MLX_NVFP4, nullptr, nullptr, 0.5f, fd, fd, off_pk0, off_sc0, 1 };
+                dio_entries[1] = { 4, 3, GGML_TYPE_MLX_MXFP8, nullptr, nullptr, 1.0f, fd, fd, off_pk1, off_sc1, 1 };
+                dio_entries[2] = { 7, 3, GGML_TYPE_BF16,      nullptr, nullptr, 1.0f, fd, -1, off_bf2, 0,       1 };
+                ggml_mlx_sharded_table dio_tbl = { K, total_rows, 3, dio_entries, nullptr, nullptr };
+
+                ggml_init_params dgp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* dctx = ggml_init(dgp);
+                ggml_tensor* DW = ggml_new_tensor_2d(dctx, GGML_TYPE_MLX_NVFP4, K, total_rows);
+                std::vector<int32_t> dlook_ids = {8, 1, 5, 0, 9, 1, 5, 0, 8};
+                ggml_tensor* DIDS = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, static_cast<int64_t>(dlook_ids.size()));
+                ggml_tensor* DOUT = ggml_get_rows(dctx, DW, DIDS);
+                ggml_cgraph* dgf = ggml_new_graph_custom(dctx, 128, false);
+                ggml_build_forward_expand(dgf, DOUT);
+
+                alignas(64) uint8_t dsentinel[64]{};
+                ggml_backend_buffer_t dwbuf = ggml_backend_cpu_buffer_from_ptr(dsentinel, sizeof(dsentinel));
+                DW->buffer = dwbuf;
+                DW->data = dsentinel;
+                DW->mlx_shards = &dio_tbl;
+
+                std::vector<ggml_tensor*> ddyn = {DIDS, DOUT};
+                ggml_backend_buffer_t dcbuf = ggml_backend_buft_alloc_buffer_n(
+                    ggml_backend_cpu_buffer_type(), ddyn.data(), 2);
+                CHECK(dcbuf != nullptr);
+                std::memcpy(DIDS->data, dlook_ids.data(), dlook_ids.size() * sizeof(int32_t));
+
+                // Pass 1: populates row_cache via F_NOCACHE pread
+                ggml_backend_graph_compute(backend, dgf);
+                CHECK(dio_tbl.row_cache != nullptr);
+                CHECK(dio_tbl.row_cache_free != nullptr);
+
+                // Overwrite backing file with zeros so Pass 2 proves row_cache hits without reading disk
+                {
+                    std::vector<uint8_t> zeros(file_bytes.size(), 0);
+                    FILE* fp = std::fopen(dio_path.c_str(), "r+b");
+                    CHECK(fp != nullptr);
+                    CHECK(std::fwrite(zeros.data(), 1, zeros.size(), fp) == zeros.size());
+                    std::fflush(fp);
+                    std::fclose(fp);
+                }
+                ggml_backend_graph_compute(backend, dgf);
+
+                const float* dgot = static_cast<const float*>(DOUT->data);
+                for (size_t ri = 0; ri < dlook_ids.size(); ++ri) {
+                    int r = dlook_ids[ri];
+                    if (r < 4) {
+                        phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref.data(), K);
+                    } else if (r < 7) {
+                        phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref.data(), K);
+                    } else {
+                        for (int64_t k = 0; k < K; ++k) {
+                            uint32_t bits = static_cast<uint32_t>(bf2[(r - 7) * K + k]) << 16;
+                            std::memcpy(&ref[k], &bits, 4);
+                        }
+                    }
+                    for (int64_t k = 0; k < K; ++k) {
+                        CHECK(std::fabs(dgot[ri * K + k] - ref[k]) < 1e-4f);
+                    }
+                }
+
+                if (dio_tbl.row_cache && dio_tbl.row_cache_free) {
+                    dio_tbl.row_cache_free(dio_tbl.row_cache);
+                    dio_tbl.row_cache = nullptr;
+                }
+                ggml_backend_buffer_free(dcbuf);
+                ggml_backend_buffer_free(dwbuf);
+                ggml_free(dctx);
+                ::close(fd);
+                ::unlink(dio_path.c_str());
+            }
         }
 
         ggml_backend_free(backend);
