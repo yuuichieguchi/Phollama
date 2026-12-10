@@ -6321,7 +6321,7 @@ index 8b2edcf..7b9ff4a 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 973aa9a..5118036 100644
+index 973aa9a..5e4d592 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -26,6 +26,11 @@
@@ -7795,12 +7795,14 @@ index 973aa9a..5118036 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -1418,19 +2295,235 @@ struct llama_moe_cache::impl {
+@@ -1418,19 +2295,237 @@ struct llama_moe_cache::impl {
          }
  
          if (!uploads.empty()) {
 -            reader->upload(backend, uploads);
-+            reader->upload(backend, uploads, abort_cb, abort_ud, reader->decode_nocache, /*already_synced=*/true);
++            // a warm prefill batch reads once, so it bypasses the page cache and leaves the pages of the decode experts there
++            const bool use_nocache = n_tokens > 8 ? true : reader->decode_nocache;
++            reader->upload(backend, uploads, abort_cb, abort_ud, use_nocache, /*already_synced=*/true);
              uploads.clear();
          }
  
@@ -8033,7 +8035,7 @@ index 973aa9a..5118036 100644
          return true;
      }
  
-@@ -1450,6 +2543,12 @@ struct llama_moe_cache::impl {
+@@ -1450,6 +2545,12 @@ struct llama_moe_cache::impl {
          }
          if (reader) {
              LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
@@ -8046,7 +8048,7 @@ index 973aa9a..5118036 100644
          }
      }
  };
-@@ -1512,6 +2611,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1512,6 +2613,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      g.cb(slots, "ffn_moe_slots", il);
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -8054,7 +8056,7 @@ index 973aa9a..5118036 100644
  
      // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
      ggml_build_forward_expand(g.gf, slots);
-@@ -1546,8 +2646,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -1546,8 +2648,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -8066,7 +8068,7 @@ index 973aa9a..5118036 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-@@ -1562,13 +2663,110 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -1562,13 +2665,110 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
      return true;
  }
  
