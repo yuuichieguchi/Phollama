@@ -23,7 +23,7 @@ Ordered from highest impact on cold prefill latency, warm start, and memory band
 3. **macOS Direct-I/O Expert Streaming, Zero-Copy Metal Staging & Predictive MoE Caching**
    - Keeps dense attention, routers, and quantized KV on Metal GPU while pinning cold MoE expert tensors to `mmap` host RAM (`--cpu-moe`, `--moe-cache-mib <MiB>`, `--lazy-mode on`).
    - Streams cold experts on macOS with **Selective Direct I/O (`F_NOCACHE=1` on prefill & cached-slot misses, `F_NOCACHE=0` on transient GPU scratch misses)** via an 8-thread parallel `pread` pool (`32 × 2 MiB` pinned slots), paired with Metal mapped host-pointer zero-copy staging, transient GPU scratch slots for `max_batch=64` warm prefill batching, score-ordered prefill seeding from the stationary GPU buffer, and host-RAM capture of small `<=64 KiB/expert` `down_scales`.
-   - Overlaps GPU execution with **HC-aware next-layer expert predictive prefetch** (`>76%–80%` hit rate during decode/MTP verification) and streams `10+ GiB` sharded PLE embedding tables (`per_layer_token_embd.weight`) on demand via `llama_prefetch_rows`.
+   - Overlaps GPU execution with **HC-aware next-layer expert predictive prefetch** (`>76%–80%` hit rate during decode/MTP verification) and streams `10+ GiB` sharded PLE embedding tables (`per_layer_token_embd.weight`) via Direct I/O (`F_NOCACHE=1` `pread` + `64 MiB` striped row cache) without polluting the OS page cache.
 
 4. **Native Zero-Copy SafeTensors & Embedded Metal MLX Kernels (`MLX_NVFP4` / `MLX_MXFP8`)**
    - Directly discovers and `mmap`s HuggingFace SafeTensors directories and Ollama SafeTensors stores (`manifests/`・`manifests-v2/` + `blobs/`) with **zero GGUF conversion** and **zero disk duplication**.
