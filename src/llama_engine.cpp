@@ -8,8 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -39,6 +41,14 @@ std::atomic<bool> g_gpu_backend_unavailable{false};
 std::once_flag g_llama_backend_once;
 
 constexpr const char* kMoeExpsRegex = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+
+bool is_quiet_log() {
+    static const bool q = []() {
+        const char* env = std::getenv("PHOLLAMA_QUIET");
+        return env != nullptr && env[0] == '1';
+    }();
+    return q;
+}
 
 void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*user_data*/) {
     if (!text) return;
@@ -1859,6 +1869,21 @@ void LlamaEngine::scheduler_loop() const {
             req->error_msg = err_msg;
         }
 
+        if (!is_quiet_log() && req->prompt.size() >= 64) {
+            const double dec_s = req->result.stats.decode_ms / 1000.0;
+            const size_t gen_toks = req->result.token_ids.size();
+            const double dec_tps = (dec_s > 0.0 && gen_toks > 0) ? (static_cast<double>(gen_toks) / dec_s) : 0.0;
+            const std::string& reason = !err_msg.empty()
+                                            ? err_msg
+                                            : (req->result.finish_reason.empty() ? std::string("stop") : req->result.finish_reason);
+            std::ostringstream oss;
+            oss << "[phollama] done: gen=" << gen_toks
+                << " tok (think=" << req->result.stats.thinking_tokens
+                << "), decode=" << std::fixed << std::setprecision(2) << dec_s << "s ("
+                << dec_tps << " tok/s), finish=" << reason << "\n";
+            std::cerr << oss.str() << std::flush;
+        }
+
         sl.req.reset();
         {
             std::lock_guard<std::mutex> rl(req->mtx);
@@ -2395,6 +2420,15 @@ void LlamaEngine::scheduler_loop() const {
                 req->result.stats.disk_kv_cache_hit = used_disk_cache;
                 req->result.stats.radix_cache_hit =
                     forked_across_seq || (common > 0 && best_radix_idx >= 0) || used_disk_cache;
+                if (!is_quiet_log() && req->prompt.size() >= 64) {
+                    const size_t to_prefill = (req->prompt.size() > common) ? (req->prompt.size() - common) : 0;
+                    std::ostringstream oss;
+                    oss << "[phollama] req: prompt=" << req->prompt.size()
+                        << " tok (cached=" << common
+                        << (used_disk_cache ? " (disk)" : "")
+                        << "), to_prefill=" << to_prefill << " tok\n";
+                    std::cerr << oss.str() << std::flush;
+                }
             }
         }
 
@@ -2814,6 +2848,18 @@ void LlamaEngine::scheduler_loop() const {
                 sl.t_after_prefill = std::chrono::steady_clock::now();
                 req->result.stats.prefill_ms =
                     std::chrono::duration<double, std::milli>(sl.t_after_prefill - sl.t_start).count();
+                if (!is_quiet_log() && req->prompt.size() >= 64) {
+                    const size_t new_toks = (req->prompt.size() > req->result.stats.cached_prompt_tokens)
+                                                ? (req->prompt.size() - req->result.stats.cached_prompt_tokens)
+                                                : 0;
+                    const double pf_s = req->result.stats.prefill_ms / 1000.0;
+                    const double pf_tps = (pf_s > 0.0 && new_toks > 0) ? (static_cast<double>(new_toks) / pf_s) : 0.0;
+                    std::ostringstream oss;
+                    oss << "[phollama] prefill done: " << new_toks << " new tok in "
+                        << std::fixed << std::setprecision(2) << pf_s << "s ("
+                        << std::setprecision(1) << pf_tps << " tok/s) -> decoding...\n";
+                    std::cerr << oss.str() << std::flush;
+                }
 
                 if (opts_.enable_prefix_cache && kv_disk_cache_ && supports_partial_seq_rm_ &&
                     req->prompt.size() >= 64 &&
