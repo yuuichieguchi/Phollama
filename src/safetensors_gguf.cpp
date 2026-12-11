@@ -25,6 +25,9 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if !defined(_WIN32)
+#include <sys/ioctl.h>
+#endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -2507,6 +2510,39 @@ bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out)
     return false;
 }
 
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+namespace {
+size_t get_stderr_tty_cols() {
+#if !defined(_WIN32)
+    struct winsize ws {};
+    if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) {
+        return static_cast<size_t>(ws.ws_col);
+    }
+#endif
+    return 80;
+}
+
+std::string format_dense_progress(float progress, size_t max_cols) {
+    const float clamped = std::clamp(progress, 0.0f, 1.0f);
+    const int pct = static_cast<int>(std::round(clamped * 100.0f));
+    constexpr int kBar = 12;
+    const int filled = static_cast<int>(std::round(clamped * kBar));
+    std::string bar(kBar, ' ');
+    for (int i = 0; i < kBar; ++i) {
+        if (i < filled) bar[static_cast<size_t>(i)] = '=';
+        else if (i == filled && pct < 100) bar[static_cast<size_t>(i)] = '>';
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Loading dense [%s] %d%%", bar.c_str(), pct);
+    std::string out(buf);
+    if (max_cols > 0 && out.size() > max_cols) {
+        out.resize(max_cols);
+    }
+    return out;
+}
+} // namespace
+#endif
+
 std::string format_moe_quant_progress(const std::string& mode,
                                       size_t done_tensors,
                                       size_t total_tensors,
@@ -2514,13 +2550,15 @@ std::string format_moe_quant_progress(const std::string& mode,
                                       uint64_t src_bytes_total,
                                       uint64_t dst_bytes_done,
                                       uint64_t dst_bytes_total,
-                                      double elapsed_sec) {
+                                      double elapsed_sec,
+                                      size_t max_cols) {
+    (void)src_bytes_total;
     const size_t safe_total = std::max<size_t>(1, total_tensors);
     const size_t clamped_done = std::min(done_tensors, safe_total);
     const double ratio = static_cast<double>(clamped_done) / static_cast<double>(safe_total);
     const int pct = static_cast<int>(std::round(ratio * 100.0));
 
-    constexpr int kBarWidth = 20;
+    constexpr int kBarWidth = 12;
     const int filled = static_cast<int>(std::round(ratio * kBarWidth));
     std::string bar(kBarWidth, ' ');
     for (int i = 0; i < kBarWidth; ++i) {
@@ -2530,8 +2568,6 @@ std::string format_moe_quant_progress(const std::string& mode,
 
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     constexpr double kMiB = 1024.0 * 1024.0;
-    const double src_done_g = static_cast<double>(src_bytes_done) / kGiB;
-    const double src_tot_g = static_cast<double>(src_bytes_total) / kGiB;
     const double dst_done_g = static_cast<double>(dst_bytes_done) / kGiB;
     const double dst_tot_g = static_cast<double>(dst_bytes_total) / kGiB;
     const double mb_s = (elapsed_sec > 0.05 && src_bytes_done > 0)
@@ -2539,19 +2575,39 @@ std::string format_moe_quant_progress(const std::string& mode,
         : 0.0;
 
     char buf[256];
-    if (clamped_done > 0 && clamped_done < safe_total && elapsed_sec > 0.05) {
-        const double eta_s = elapsed_sec * static_cast<double>(safe_total - clamped_done) / static_cast<double>(clamped_done);
+    const bool show_eta = (clamped_done > 0 && clamped_done < safe_total && elapsed_sec > 0.05);
+    const double eta_s = show_eta
+        ? (elapsed_sec * static_cast<double>(safe_total - clamped_done) / static_cast<double>(clamped_done))
+        : 0.0;
+
+    if (show_eta) {
         std::snprintf(buf, sizeof(buf),
-                      "[phollama] moe-quant (%s) [%s] %zu/%zu (%d%%) | %.2f/%.2f GiB -> %.2f/%.2f GiB | %.0f MB/s | ETA %.0fs",
+                      "MoE (%s) [%s] %zu/%zu (%d%%) %.1f/%.1fG %.0fMB/s ETA %.0fs",
                       mode.c_str(), bar.c_str(), clamped_done, safe_total, pct,
-                      src_done_g, src_tot_g, dst_done_g, dst_tot_g, mb_s, eta_s);
+                      dst_done_g, dst_tot_g, mb_s, eta_s);
     } else {
         std::snprintf(buf, sizeof(buf),
-                      "[phollama] moe-quant (%s) [%s] %zu/%zu (%d%%) | %.2f/%.2f GiB -> %.2f/%.2f GiB | %.0f MB/s",
+                      "MoE (%s) [%s] %zu/%zu (%d%%) %.1f/%.1fG %.0fMB/s",
                       mode.c_str(), bar.c_str(), clamped_done, safe_total, pct,
-                      src_done_g, src_tot_g, dst_done_g, dst_tot_g, mb_s);
+                      dst_done_g, dst_tot_g, mb_s);
     }
-    return std::string(buf);
+    std::string out(buf);
+    if (max_cols > 0 && out.size() > max_cols) {
+        if (show_eta) {
+            std::snprintf(buf, sizeof(buf),
+                          "MoE (%s) [%s] %zu/%zu (%d%%) %.0fMB/s ETA %.0fs",
+                          mode.c_str(), bar.c_str(), clamped_done, safe_total, pct, mb_s, eta_s);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "MoE (%s) [%s] %zu/%zu (%d%%) %.0fMB/s",
+                          mode.c_str(), bar.c_str(), clamped_done, safe_total, pct, mb_s);
+        }
+        out = buf;
+        if (out.size() > max_cols) {
+            out.resize(max_cols);
+        }
+    }
+    return out;
 }
 
 std::string select_auto_moe_quant_mode(uint64_t moe_elements,
@@ -4528,6 +4584,9 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         uint64_t moe_dst_total = 0;
         uint64_t moe_dst_done = 0;
         std::chrono::steady_clock::time_point moe_t_start{};
+        std::chrono::steady_clock::time_point last_dense_print{};
+        llama_progress_callback orig_progress_cb = nullptr;
+        void* orig_progress_ud = nullptr;
     } cb_ctx{
         plan_by_name,
         norm_moe_quant,
@@ -4543,16 +4602,49 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         0,
         moe_quant_dst_total,
         0,
-        std::chrono::steady_clock::now()
+        std::chrono::steady_clock::now(),
+        std::chrono::steady_clock::time_point{},
+        mparams.progress_callback,
+        mparams.progress_callback_user_data
     };
 
+    llama_model_params mp_local = mparams;
     if (moe_quant_tensor_total > 0) {
         const double src_gib = static_cast<double>(moe_quant_src_total) / (1024.0 * 1024.0 * 1024.0);
         const double dst_gib = static_cast<double>(moe_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
-        std::fprintf(stderr,
-                     "[phollama] loading dense weights & allocating Metal buffers (--moe-quant %s: %zu MoE tensors, %.2f GiB -> %.2f GiB)...\n",
-                     norm_moe_quant.c_str(), moe_quant_tensor_total, src_gib, dst_gib);
+        if (cb_ctx.is_tty) {
+            std::fprintf(stderr,
+                         "[phollama] MoE (%s): %zu tensors (%.2f -> %.2f GiB)\n",
+                         norm_moe_quant.c_str(), moe_quant_tensor_total, src_gib, dst_gib);
+            const size_t max_cols = std::max<size_t>(1, get_stderr_tty_cols() - 1);
+            const std::string dline = format_dense_progress(0.0f, max_cols);
+            std::fprintf(stderr, "\r\x1b[2K%s", dline.c_str());
+        } else {
+            std::fprintf(stderr,
+                         "[phollama] loading dense weights & allocating Metal buffers (--moe-quant %s: %zu MoE tensors, %.2f GiB -> %.2f GiB)...\n",
+                         norm_moe_quant.c_str(), moe_quant_tensor_total, src_gib, dst_gib);
+        }
         std::fflush(stderr);
+        mp_local.progress_callback = [](float progress, void* ud) -> bool {
+            auto* ctx = static_cast<NativeCallbackCtx*>(ud);
+            if (ctx && ctx->is_tty && ctx->moe_tensor_total > 0 && ctx->moe_tensor_done == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (progress > 0.0f &&
+                    (ctx->last_dense_print.time_since_epoch().count() == 0 ||
+                     std::chrono::duration_cast<std::chrono::milliseconds>(now - ctx->last_dense_print).count() >= 150)) {
+                    ctx->last_dense_print = now;
+                    const size_t max_cols = std::max<size_t>(1, get_stderr_tty_cols() - 1);
+                    const std::string dline = format_dense_progress(progress, max_cols);
+                    std::fprintf(stderr, "\r\x1b[2K%s", dline.c_str());
+                    std::fflush(stderr);
+                }
+            }
+            if (ctx && ctx->orig_progress_cb) {
+                return ctx->orig_progress_cb(progress, ctx->orig_progress_ud);
+            }
+            return true;
+        };
+        mp_local.progress_callback_user_data = &cb_ctx;
     }
 
     auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {
@@ -4751,6 +4843,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
 
             const double elapsed_s = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - ctx->moe_t_start).count();
+            const size_t max_cols = ctx->is_tty ? std::max<size_t>(1, get_stderr_tty_cols() - 1) : 0;
             const std::string line = format_moe_quant_progress(
                 ctx->moe_quant_mode,
                 ctx->moe_tensor_done,
@@ -4759,24 +4852,32 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                 ctx->moe_src_total,
                 ctx->moe_dst_done,
                 ctx->moe_dst_total,
-                elapsed_s);
+                elapsed_s,
+                max_cols);
             if (ctx->is_tty) {
-                std::fprintf(stderr, "\r\x1b[2K%s%s", line.c_str(),
-                             (ctx->moe_tensor_done == ctx->moe_tensor_total) ? "\n" : "");
+                if (ctx->moe_tensor_done < ctx->moe_tensor_total) {
+                    std::fprintf(stderr, "\r\x1b[2K%s", line.c_str());
+                } else {
+                    const double src_gib = static_cast<double>(ctx->moe_src_total) / (1024.0 * 1024.0 * 1024.0);
+                    const double dst_gib = static_cast<double>(ctx->moe_dst_total) / (1024.0 * 1024.0 * 1024.0);
+                    std::fprintf(stderr,
+                                 "\r\x1b[2K[phollama] MoE (%s): %zu/%zu tensors (%.2f -> %.2f GiB) in %.1fs\n",
+                                 ctx->moe_quant_mode.c_str(), ctx->moe_tensor_done, ctx->moe_tensor_total,
+                                 src_gib, dst_gib, elapsed_s);
+                }
                 std::fflush(stderr);
             } else if (ctx->moe_tensor_done == 1 ||
                        (ctx->moe_tensor_done % 10 == 0) ||
                        ctx->moe_tensor_done == ctx->moe_tensor_total) {
                 std::fprintf(stderr, "%s\n", line.c_str());
-                std::fflush(stderr);
-            }
-            if (ctx->moe_tensor_done == ctx->moe_tensor_total) {
-                const double src_gib = static_cast<double>(ctx->moe_src_total) / (1024.0 * 1024.0 * 1024.0);
-                const double dst_gib = static_cast<double>(ctx->moe_dst_total) / (1024.0 * 1024.0 * 1024.0);
-                std::fprintf(stderr,
-                             "[phollama] MoE quantization complete (%s): %zu/%zu tensors, %.2f GiB -> %.2f GiB in %.2fs\n",
-                             ctx->moe_quant_mode.c_str(), ctx->moe_tensor_done, ctx->moe_tensor_total,
-                             src_gib, dst_gib, elapsed_s);
+                if (ctx->moe_tensor_done == ctx->moe_tensor_total) {
+                    const double src_gib = static_cast<double>(ctx->moe_src_total) / (1024.0 * 1024.0 * 1024.0);
+                    const double dst_gib = static_cast<double>(ctx->moe_dst_total) / (1024.0 * 1024.0 * 1024.0);
+                    std::fprintf(stderr,
+                                 "[phollama] MoE quantization complete (%s): %zu/%zu tensors, %.2f GiB -> %.2f GiB in %.2fs\n",
+                                 ctx->moe_quant_mode.c_str(), ctx->moe_tensor_done, ctx->moe_tensor_total,
+                                 src_gib, dst_gib, elapsed_s);
+                }
                 std::fflush(stderr);
             }
             return;
@@ -4853,7 +4954,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         sources.size(),
         set_tensor_cb,
         &cb_ctx,
-        mparams);
+        mp_local);
 
     NativeSafeTensorsLoadResult res;
     res.model = model;
