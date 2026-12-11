@@ -427,6 +427,7 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     m["tokens_per_sec"] = st.tokens_per_sec();
     m["cached_prompt_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
     m["radix_cache_hit"] = st.radix_cache_hit;
+    m["disk_kv_cache_hit"] = st.disk_kv_cache_hit;
     m["kv_cache_type_k"] = st.kv_cache_type_k;
     m["kv_cache_type_v"] = st.kv_cache_type_v;
     m["global_kv_bytes"] = static_cast<int64_t>(st.global_kv_bytes);

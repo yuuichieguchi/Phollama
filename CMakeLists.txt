@@ -50,6 +50,7 @@ add_library(phollama_core STATIC
     src/registry.cpp
     src/telemetry.cpp
     src/tui.cpp
+    src/chat.cpp
     src/updater.cpp
     src/server.cpp
 )

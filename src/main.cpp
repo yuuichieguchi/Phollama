@@ -1,3 +1,4 @@
+#include "phollama/chat.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/json.hpp"
 #include "phollama/photon.hpp"
@@ -109,6 +110,91 @@ phollama::InferenceMode parse_mode(const std::string& s) {
     if (s == "recgen") return phollama::InferenceMode::RecGen;
     if (s == "hiergen") return phollama::InferenceMode::HierGen;
     throw std::runtime_error("Unsupported mode '" + s + "' (expected recgen or hiergen)");
+}
+
+void parse_url_host_port(std::string u, std::string& host, uint16_t& port) {
+    if (u.rfind("http://", 0) == 0) u = u.substr(7);
+    else if (u.rfind("https://", 0) == 0) u = u.substr(8);
+    size_t slash = u.find('/');
+    if (slash != std::string::npos) u = u.substr(0, slash);
+    size_t colon = u.rfind(':');
+    if (colon != std::string::npos) {
+        host = u.substr(0, colon);
+        port = static_cast<uint16_t>(std::stoi(u.substr(colon + 1)));
+    } else if (!u.empty()) {
+        host = u;
+    }
+}
+
+bool try_parse_chat_sampling_opt(int& i,
+                                 int argc,
+                                 char** argv,
+                                 phollama::ChatSessionOptions& copts,
+                                 bool& max_tokens_explicit) {
+    std::string arg = argv[i];
+    if (arg == "--system" && i + 1 < argc) {
+        copts.system_prompt = argv[++i];
+        return true;
+    }
+    if (arg == "--mode" && i + 1 < argc) {
+        copts.sampling.mode = parse_mode(argv[++i]);
+        return true;
+    }
+    if (arg == "--max-tokens" && i + 1 < argc) {
+        copts.sampling.max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        max_tokens_explicit = true;
+        return true;
+    }
+    if (arg == "--reasoning-budget" && i + 1 < argc) {
+        copts.sampling.reasoning_budget_tokens = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--no-think") {
+        copts.sampling.reasoning_budget_tokens = 0;
+        return true;
+    }
+    if (arg == "--hide-think") {
+        copts.show_thinking = false;
+        return true;
+    }
+    if (arg == "--answer-room") {
+        copts.sampling.enable_answer_room = true;
+        return true;
+    }
+    if (arg == "--answer-room-tokens" && i + 1 < argc) {
+        copts.sampling.enable_answer_room = true;
+        copts.sampling.answer_room_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--temp" && i + 1 < argc) {
+        copts.sampling.temperature = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--top-p" && i + 1 < argc) {
+        copts.sampling.top_p = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--top-k" && i + 1 < argc) {
+        copts.sampling.top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--min-p" && i + 1 < argc) {
+        copts.sampling.min_p = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--repeat-penalty" && i + 1 < argc) {
+        copts.sampling.repeat_penalty = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--seed" && i + 1 < argc) {
+        copts.sampling.seed = std::stoull(argv[++i]);
+        return true;
+    }
+    if (arg == "--no-stats") {
+        copts.show_stats = false;
+        return true;
+    }
+    return false;
 }
 
 bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOptions& lopts) {
@@ -263,8 +349,13 @@ Usage:
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
   Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
-  Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
-               [--max-tokens <n>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
+  Phollama chat [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
+                [--socket <uds.sock>] [--api-key <token>] [--model <id>] [--system <text>]
+                [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
+                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
+  Phollama run <model> [-p <prompt>] [--interactive] [--chat] [--system <text>] [--mode recgen|hiergen]
+               [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
+               [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--gguf-cache-dir <dir>] [--no-gguf-cache]
@@ -373,23 +464,39 @@ int main(int argc, char** argv) {
                 else if (arg == "--api-key" && i + 1 < argc) tcfg.api_key = argv[++i];
                 else if (arg == "--interval-ms" && i + 1 < argc) tcfg.refresh_ms = std::stoi(argv[++i]);
                 else if (arg == "--url" && i + 1 < argc) {
-                    std::string u = argv[++i];
-                    if (u.rfind("http://", 0) == 0) u = u.substr(7);
-                    else if (u.rfind("https://", 0) == 0) u = u.substr(8);
-                    size_t slash = u.find('/');
-                    if (slash != std::string::npos) u = u.substr(0, slash);
-                    size_t colon = u.rfind(':');
-                    if (colon != std::string::npos) {
-                        tcfg.host = u.substr(0, colon);
-                        tcfg.port = static_cast<uint16_t>(std::stoi(u.substr(colon + 1)));
-                    } else if (!u.empty()) {
-                        tcfg.host = u;
-                    }
+                    parse_url_host_port(argv[++i], tcfg.host, tcfg.port);
                 } else {
                     throw std::runtime_error("Unknown argument for top: " + arg);
                 }
             }
             return phollama::run_remote_tui(tcfg);
+        }
+
+        if (cmd == "chat") {
+            phollama::RemoteChatConfig rcfg;
+            phollama::ChatSessionOptions copts;
+            copts.sampling.max_tokens = 2048;
+            bool max_tokens_explicit = false;
+            for (int i = 2; i < argc; ++i) {
+                if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit)) continue;
+                std::string arg = argv[i];
+                if (arg == "--host" && i + 1 < argc) rcfg.host = argv[++i];
+                else if (arg == "--port" && i + 1 < argc) rcfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
+                else if (arg == "--socket" && i + 1 < argc) rcfg.socket_path = argv[++i];
+                else if (arg == "--api-key" && i + 1 < argc) rcfg.api_key = argv[++i];
+                else if (arg == "--model" && i + 1 < argc) rcfg.model = argv[++i];
+                else if (arg == "--url" && i + 1 < argc) {
+                    parse_url_host_port(argv[++i], rcfg.host, rcfg.port);
+                } else if (rcfg.model.empty() && arg[0] != '-') {
+                    rcfg.model = arg;
+                } else {
+                    throw std::runtime_error("Unknown argument for chat: " + arg);
+                }
+            }
+            copts.interactive_tty = (::isatty(STDIN_FILENO) != 0 && ::isatty(STDOUT_FILENO) != 0);
+            copts.use_color = (::isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr);
+            auto backend = phollama::make_remote_chat_backend(rcfg);
+            return phollama::run_chat_repl(*backend, copts);
         }
 
         if (cmd == "init-toy") {
@@ -642,39 +749,56 @@ int main(int argc, char** argv) {
         if (cmd == "run") {
             std::string model_path;
             std::string prompt = "Hello Phollama!";
-            std::string system_prompt;
+            bool has_prompt = false;
             bool chat_mode = false;
-            phollama::SamplingParams sp;
-            sp.max_tokens = 64;
+            bool force_interactive = false;
+            bool max_tokens_explicit = false;
+            phollama::ChatSessionOptions copts;
+            copts.sampling.max_tokens = 64;
             phollama::EngineLoadOptions lopts;
             lopts.n_parallel = 1;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit)) continue;
                 std::string arg = argv[i];
-                if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) prompt = argv[++i];
-                else if (arg == "--chat") chat_mode = true;
-                else if (arg == "--system" && i + 1 < argc) system_prompt = argv[++i];
-                else if (arg == "--mode" && i + 1 < argc) sp.mode = parse_mode(argv[++i]);
-                else if (arg == "--max-tokens" && i + 1 < argc) sp.max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--reasoning-budget" && i + 1 < argc) sp.reasoning_budget_tokens = std::stoi(argv[++i]);
-                else if (arg == "--answer-room") sp.enable_answer_room = true;
-                else if (arg == "--answer-room-tokens" && i + 1 < argc) {
-                    sp.enable_answer_room = true;
-                    sp.answer_room_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
-                }
-                else if (arg == "--temp" && i + 1 < argc) sp.temperature = std::stof(argv[++i]);
-                else if (arg == "--top-p" && i + 1 < argc) sp.top_p = std::stof(argv[++i]);
-                else if (arg == "--top-k" && i + 1 < argc) sp.top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (arg == "--min-p" && i + 1 < argc) sp.min_p = std::stof(argv[++i]);
-                else if (arg == "--repeat-penalty" && i + 1 < argc) sp.repeat_penalty = std::stof(argv[++i]);
-                else if (arg == "--seed" && i + 1 < argc) sp.seed = std::stoull(argv[++i]);
+                if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
+                    prompt = argv[++i];
+                    has_prompt = true;
+                } else if (arg == "--chat") chat_mode = true;
+                else if (arg == "--interactive") force_interactive = true;
                 else if (model_path.empty() && arg[0] != '-') model_path = arg;
                 else throw std::runtime_error("Unknown argument for run: " + arg);
             }
             if (model_path.empty()) throw std::runtime_error("Usage: Phollama run <model> [-p <prompt>]");
 
             auto eng = phollama::load_engine(model_path, lopts);
+            const bool stdin_is_tty = (::isatty(STDIN_FILENO) != 0);
+            const bool stdout_is_tty = (::isatty(STDOUT_FILENO) != 0);
+            if (force_interactive || (!has_prompt && stdin_is_tty)) {
+                if (!max_tokens_explicit) {
+                    copts.sampling.max_tokens = 2048;
+                }
+                copts.interactive_tty = (stdin_is_tty && stdout_is_tty);
+                copts.use_color = (stdout_is_tty && std::getenv("NO_COLOR") == nullptr);
+                auto backend = phollama::make_local_chat_backend(*eng);
+                return phollama::run_chat_repl(*backend, copts);
+            }
+
+            if (!has_prompt && !stdin_is_tty) {
+                std::ostringstream stdin_oss;
+                stdin_oss << std::cin.rdbuf();
+                std::string piped = stdin_oss.str();
+                while (!piped.empty() && (piped.back() == '\n' || piped.back() == '\r')) {
+                    piped.pop_back();
+                }
+                if (!piped.empty()) {
+                    prompt = std::move(piped);
+                }
+            }
+
+            phollama::SamplingParams sp = copts.sampling;
+            const std::string& system_prompt = copts.system_prompt;
             std::string formatted = prompt;
             if (chat_mode || !system_prompt.empty()) {
                 std::vector<phollama::ChatMessage> msgs;
