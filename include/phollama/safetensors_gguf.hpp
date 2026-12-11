@@ -104,6 +104,33 @@ std::string select_auto_moe_quant_mode(uint64_t moe_elements,
                                        uint64_t avail_ram_bytes,
                                        uint64_t total_ram_bytes);
 
+struct ExplicitEngineOptions {
+    bool context_size = false;
+    bool n_parallel = false;
+    bool cache_type_k = false;
+    bool cache_type_v = false;
+    bool moe_quant = false;
+    bool lazy_mode = false;
+    bool cpu_moe = false;
+    bool n_cpu_moe = false;
+    bool moe_cache_mib = false;
+    bool tensor_buft_overrides = false;
+};
+
+struct SmartLoadTuneResult {
+    bool applied = false;
+    std::string summary;
+};
+
+void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out);
+
+SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
+                                              const ExplicitEngineOptions& explicit_opts,
+                                              ModelFormat fmt,
+                                              bool is_safetensors_origin,
+                                              uint64_t weight_bytes,
+                                              uint64_t total_ram_bytes);
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 struct NativeSafeTensorsLoadResult {
     llama_model* model = nullptr;

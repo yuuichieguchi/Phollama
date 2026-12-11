@@ -5,6 +5,7 @@
 #include "phollama/phuf.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
+#include "phollama/safetensors_gguf.hpp"
 #include "phollama/server.hpp"
 #include "phollama/tui.hpp"
 #include "phollama/updater.hpp"
@@ -197,10 +198,15 @@ bool try_parse_chat_sampling_opt(int& i,
     return false;
 }
 
-bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOptions& lopts) {
+bool try_parse_engine_opt(int& i,
+                          int argc,
+                          char** argv,
+                          phollama::EngineLoadOptions& lopts,
+                          phollama::ExplicitEngineOptions* explicit_opts = nullptr) {
     std::string arg = argv[i];
     if (arg == "--ctx-size" && i + 1 < argc) {
         lopts.context_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+        if (explicit_opts) explicit_opts->context_size = true;
         return true;
     }
     if (arg == "--gpu-layers" && i + 1 < argc) {
@@ -217,6 +223,7 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
     }
     if (arg == "--parallel" && i + 1 < argc) {
         lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
+        if (explicit_opts) explicit_opts->n_parallel = true;
         return true;
     }
     if (arg == "--no-prefix-cache") {
@@ -233,10 +240,12 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
     }
     if (arg == "--cache-type-k" && i + 1 < argc) {
         lopts.cache_type_k = argv[++i];
+        if (explicit_opts) explicit_opts->cache_type_k = true;
         return true;
     }
     if (arg == "--cache-type-v" && i + 1 < argc) {
         lopts.cache_type_v = argv[++i];
+        if (explicit_opts) explicit_opts->cache_type_v = true;
         return true;
     }
     if (arg == "--radix-seqs" && i + 1 < argc) {
@@ -273,14 +282,17 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
     }
     if (arg == "--cpu-moe") {
         lopts.cpu_moe = true;
+        if (explicit_opts) explicit_opts->cpu_moe = true;
         return true;
     }
     if (arg == "--n-cpu-moe" && i + 1 < argc) {
         lopts.n_cpu_moe = std::stoi(argv[++i]);
+        if (explicit_opts) explicit_opts->n_cpu_moe = true;
         return true;
     }
     if (arg == "--moe-cache-mib" && i + 1 < argc) {
         lopts.moe_cache_mib = static_cast<size_t>(std::stoull(argv[++i]));
+        if (explicit_opts) explicit_opts->moe_cache_mib = true;
         return true;
     }
     if (arg == "--moe-cache-cpu-share" && i + 1 < argc) {
@@ -289,10 +301,12 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
     }
     if (arg == "--moe-quant" && i + 1 < argc) {
         lopts.moe_quant = argv[++i];
+        if (explicit_opts) explicit_opts->moe_quant = true;
         return true;
     }
     if (arg == "--override-tensor" && i + 1 < argc) {
         lopts.tensor_buft_overrides.emplace_back(argv[++i]);
+        if (explicit_opts) explicit_opts->tensor_buft_overrides = true;
         return true;
     }
     if (arg == "--load-mode" && i + 1 < argc) {
@@ -301,6 +315,7 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
     }
     if (arg == "--lazy-mode" && i + 1 < argc) {
         lopts.lazy_mode = argv[++i];
+        if (explicit_opts) explicit_opts->lazy_mode = true;
         return true;
     }
     if (arg == "--gguf-cache-dir" && i + 1 < argc) {
@@ -334,12 +349,54 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
     return false;
 }
 
+void apply_cli_smart_tuning(const std::string& model_path,
+                            phollama::EngineLoadOptions& lopts,
+                            const phollama::ExplicitEngineOptions& explicit_opts) {
+    phollama::ModelFormat fmt = phollama::detect_model_format(model_path);
+    bool is_safetensors_origin = false;
+    uint64_t weight_bytes = 0;
+
+    try {
+        if (fmt == phollama::ModelFormat::OllamaManifest) {
+            phollama::OllamaManifestInfo mi;
+            if (phollama::parse_ollama_manifest(model_path, mi, nullptr)) {
+                is_safetensors_origin = !mi.is_gguf;
+                weight_bytes = mi.total_weight_bytes;
+                if (mi.is_gguf && weight_bytes == 0 && !mi.gguf_blob_path.empty()) {
+                    weight_bytes = phollama::probe_model_metadata(mi.gguf_blob_path).weight_bytes;
+                }
+            }
+        } else if (fmt == phollama::ModelFormat::SafeTensors) {
+            is_safetensors_origin = true;
+            weight_bytes = phollama::probe_model_metadata(model_path).weight_bytes;
+        } else if (fmt == phollama::ModelFormat::Gguf) {
+            is_safetensors_origin = false;
+            weight_bytes = phollama::probe_model_metadata(model_path).weight_bytes;
+        } else {
+            return;
+        }
+    } catch (...) {
+        return;
+    }
+
+    uint64_t avail_ram = 0;
+    uint64_t total_ram = 0;
+    phollama::query_system_ram_bytes(avail_ram, total_ram);
+    (void)avail_ram;
+
+    auto res = phollama::apply_smart_load_defaults(
+        lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram);
+    if (res.applied) {
+        std::cerr << res.summary << "\n";
+    }
+}
+
 void print_usage() {
     std::cout << R"(Phollama - Unified Next-Gen Local LLM Runtime (Native PHOTON + llama.cpp GGUF/SafeTensors)
 Supports PHOTON (.phuf), GGUF, HuggingFace SafeTensors directories, and Ollama manifests (GGUF & SafeTensors/MLX).
 
 Usage:
-  Phollama serve (--model <path> [--model <path> ...] | --models-dir <dir>)
+  Phollama serve (<path> | --model <path> [--model <path> ...] | --models-dir <dir>)
                  [--host 127.0.0.1] [--port 11435] [--socket <uds.sock>] [--stdio] [--tui] [--ollama-compat]
                  [--api-key <token>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
@@ -664,11 +721,12 @@ int main(int argc, char** argv) {
             std::string models_dir;
             phollama::ServerConfig scfg;
             phollama::EngineLoadOptions lopts;
+            phollama::ExplicitEngineOptions explicit_opts;
             size_t max_loaded = 2;
             bool enable_tui = false;
 
             for (int i = 2; i < argc; ++i) {
-                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
                 else if (arg == "--models-dir" && i + 1 < argc) {
@@ -695,7 +753,11 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("Unknown argument for serve: " + arg);
             }
             if (model_paths.empty() && models_dir.empty()) {
-                throw std::runtime_error("Usage: Phollama serve (--model <path> | --models-dir <dir>) [--port 11435 | --socket <path> | --stdio]");
+                throw std::runtime_error("Usage: Phollama serve (<path> | --model <path> | --models-dir <dir>) [--port 11435 | --socket <path> | --stdio]");
+            }
+
+            if (model_paths.size() == 1 && models_dir.empty()) {
+                apply_cli_smart_tuning(model_paths[0], lopts, explicit_opts);
             }
 
             phollama::ModelRegistry registry(lopts, max_loaded);
@@ -762,10 +824,11 @@ int main(int argc, char** argv) {
             phollama::ChatSessionOptions copts;
             copts.sampling.max_tokens = 64;
             phollama::EngineLoadOptions lopts;
+            phollama::ExplicitEngineOptions explicit_opts;
             lopts.n_parallel = 1;
 
             for (int i = 2; i < argc; ++i) {
-                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
                 if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit)) continue;
                 std::string arg = argv[i];
                 if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
@@ -778,6 +841,7 @@ int main(int argc, char** argv) {
             }
             if (model_path.empty()) throw std::runtime_error("Usage: Phollama run <model> [-p <prompt>]");
 
+            apply_cli_smart_tuning(model_path, lopts, explicit_opts);
             auto eng = phollama::load_engine(model_path, lopts);
             const bool stdin_is_tty = (::isatty(STDIN_FILENO) != 0);
             const bool stdout_is_tty = (::isatty(STDOUT_FILENO) != 0);
@@ -886,9 +950,10 @@ int main(int argc, char** argv) {
             size_t prompt_len = 64;
             uint32_t gen_len = 64;
             phollama::EngineLoadOptions lopts;
+            phollama::ExplicitEngineOptions explicit_opts;
             lopts.n_parallel = 1;
             for (int i = 2; i < argc; ++i) {
-                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
                 else if (arg == "--prompt-tokens" && i + 1 < argc) prompt_len = std::stoull(argv[++i]);
@@ -898,6 +963,7 @@ int main(int argc, char** argv) {
             }
             if (model_path.empty()) throw std::runtime_error("Usage: Phollama bench --model <model>");
 
+            apply_cli_smart_tuning(model_path, lopts, explicit_opts);
             auto eng = phollama::load_engine(model_path, lopts);
 
             if (eng->metadata().is_photon) {
