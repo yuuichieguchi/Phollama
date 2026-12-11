@@ -1,3 +1,4 @@
+#include "phollama/chat.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
@@ -3726,6 +3727,262 @@ void test_self_updater(const std::string& tmp_dir) {
 #endif
 }
 
+void test_interactive_chat_repl(const std::string& bin_path, const std::string& tmp_dir) {
+    std::cout << "[30/30] Testing interactive chat REPL (ThinkStreamSplitter, SseLineParser, local & remote chat)...\n";
+
+    // 1. ThinkStreamSplitter boundary & tag-split tests
+    {
+        std::string reasoning, content;
+        phollama::ChatStreamCallbacks cb;
+        cb.on_reasoning = [&](std::string_view sv) { reasoning.append(sv); };
+        cb.on_content = [&](std::string_view sv) { content.append(sv); };
+
+        phollama::ThinkStreamSplitter sp(false);
+        const char* pieces[] = {"Hi ", "<th", "ink>", "deep ", "tho", "ught</t", "hink>\n\n", "Final ", "answer"};
+        for (const char* p : pieces) {
+            sp.feed(p, cb);
+        }
+        sp.finish(cb);
+        CHECK(reasoning == "deep thought");
+        CHECK(content == "Hi Final answer");
+    }
+    {
+        std::string reasoning, content;
+        phollama::ChatStreamCallbacks cb;
+        cb.on_reasoning = [&](std::string_view sv) { reasoning.append(sv); };
+        cb.on_content = [&](std::string_view sv) { content.append(sv); };
+
+        phollama::ThinkStreamSplitter sp(true);
+        sp.feed("still ", cb);
+        sp.feed("thinking", cb);
+        sp.finish(cb);
+        CHECK(reasoning == "still thinking");
+        CHECK(content.empty());
+    }
+
+    // 2. SseLineParser CRLF / LF / split chunks / keepalive / [DONE]
+    {
+        phollama::SseLineParser sse;
+        std::vector<std::string> events;
+        auto on_ev = [&](std::string_view d) { events.emplace_back(d); };
+        sse.feed(": keepalive\r\n\r\ndata: {\"a\":1", on_ev);
+        sse.feed("}\r\ndata:{\"b\":2}\n\n", on_ev);
+        sse.feed("data: [DONE]\n", on_ev);
+        sse.finish(on_ev);
+        CHECK(events.size() == 3);
+        CHECK(events[0] == "{\"a\":1}");
+        CHECK(events[1] == "{\"b\":2}");
+        CHECK(events[2] == "[DONE]");
+    }
+
+    // 3. format_chat_turn_stats formatting
+    {
+        phollama::ChatTurnStats st;
+        st.architecture = "qwen4exp";
+        st.backend = "Metal + llama.cpp";
+        st.prefill_ms = 18.4;
+        st.decode_ms = 1000.0;
+        st.tokens_per_sec = 42.5;
+        st.prompt_tokens = 1000;
+        st.cached_prompt_tokens = 950;
+        st.disk_kv_cache_hit = true;
+        st.completion_tokens = 42;
+        st.kv_cache_type_k = "q8_0";
+        st.kv_cache_type_v = "q8_0";
+        st.global_kv_bytes = 512ULL * 1024;
+        st.drafted_tokens = 20;
+        st.accepted_draft_tokens = 18;
+        st.thinking_tokens = 12;
+        st.cancelled = true;
+        std::string s = phollama::format_chat_turn_stats(st);
+        CHECK(s.find("qwen4exp / Metal + llama.cpp") != std::string::npos);
+        CHECK(s.find("950/1000 tok (disk)") != std::string::npos);
+        CHECK(s.find("42.50 tok/s") != std::string::npos);
+        CHECK(s.find("KV(q8_0/q8_0)") != std::string::npos);
+        CHECK(s.find("spec 18/20 (90.0%)") != std::string::npos);
+        CHECK(s.find("think 12 tok") != std::string::npos);
+        CHECK(s.find("cancelled") != std::string::npos);
+
+        phollama::ChatTurnStats pst;
+        pst.is_photon = true;
+        pst.mode = phollama::InferenceMode::HierGen;
+        pst.prefill_ms = 5.0;
+        pst.tokens_per_sec = 99.0;
+        pst.global_kv_bytes = 4096;
+        pst.local_kv_bytes = 2048;
+        pst.kv_reduction_ratio = 2.5;
+        std::string ps = phollama::format_chat_turn_stats(pst);
+        CHECK(ps.find("HierGen") != std::string::npos);
+        CHECK(ps.find("2.5x vs Vanilla") != std::string::npos);
+    }
+
+    // 4. LocalEngineChatBackend + run_chat_repl on toy PHUF
+    std::string toy_path = tmp_dir + "/chat_toy.phuf";
+    phollama::create_toy_phuf_model(toy_path, phollama::DType::F32, 91);
+    {
+        auto eng = phollama::load_engine(toy_path);
+        auto backend = phollama::make_local_chat_backend(*eng);
+
+        phollama::ChatSessionOptions opts;
+        opts.sampling.max_tokens = 6;
+        opts.sampling.temperature = 0.0f;
+        opts.show_stats = true;
+        opts.interactive_tty = false;
+        opts.use_color = false;
+
+        std::istringstream in(
+            "/help\n"
+            "/system Be concise.\n"
+            "/temp 0.2\n"
+            "/max-tokens 6\n"
+            "/think off\n"
+            "/think on\n"
+            "\"\"\"\nline one\nline two\n\"\"\"\n"
+            "follow up question\n"
+            "/stats\n"
+            "/clear\n"
+            "/exit\n");
+        std::ostringstream out, err;
+        int rc = phollama::run_chat_repl(*backend, opts, in, out, err);
+        CHECK(rc == 0);
+        CHECK(err.str().empty());
+        std::string os = out.str();
+        CHECK(os.find("Chat commands:") != std::string::npos);
+        CHECK(os.find("Updated system prompt") != std::string::npos);
+        CHECK(os.find("Session: turns=2") != std::string::npos);
+        CHECK(os.find("Cleared conversation history") != std::string::npos);
+        CHECK(os.find("RecGen") != std::string::npos);
+    }
+
+    // 5. RemoteChatBackend + HttpServer (TCP ephemeral port + Unix socket)
+    {
+        phollama::ModelRegistry reg;
+        reg.register_model(toy_path, "chat-toy", true);
+
+        phollama::ServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        phollama::HttpServer srv(reg, cfg);
+        srv.bind_listener();
+        uint16_t port = srv.bound_port();
+        CHECK(port > 0);
+        std::thread srv_thread([&]() { srv.run(); });
+
+        try {
+            phollama::RemoteChatConfig rcfg;
+            rcfg.host = "127.0.0.1";
+            rcfg.port = port;
+            auto backend = phollama::make_remote_chat_backend(rcfg);
+            CHECK(backend->current_model() == "chat-toy");
+            CHECK(backend->supports_model_switch());
+
+            phollama::ChatSessionOptions opts;
+            opts.sampling.max_tokens = 6;
+            opts.sampling.temperature = 0.0f;
+            opts.show_stats = true;
+            opts.interactive_tty = false;
+            opts.use_color = false;
+
+            std::istringstream in(
+                "/models\n"
+                "first remote turn\n"
+                "second remote turn\n"
+                "/stats\n"
+                "/clear\n"
+                "/exit\n");
+            std::ostringstream out, err;
+            int rc = phollama::run_chat_repl(*backend, opts, in, out, err);
+            CHECK(rc == 0);
+            CHECK(err.str().empty());
+            std::string os = out.str();
+            CHECK(os.find("* chat-toy") != std::string::npos);
+            CHECK(os.find("Session: turns=2") != std::string::npos);
+            CHECK(os.find("Cleared conversation history") != std::string::npos);
+            CHECK(os.find("RecGen") != std::string::npos);
+
+            // 6a. Subprocess E2E: Phollama chat --url http://127.0.0.1:<port>
+            if (!bin_path.empty()) {
+                std::string chat_in_file = tmp_dir + "/chat_in.txt";
+                std::string chat_out_file = tmp_dir + "/chat_out.txt";
+                {
+                    std::ofstream ofs(chat_in_file);
+                    ofs << "hello server\n/stats\n/exit\n";
+                }
+                std::string cmd = "\"" + bin_path + "\" chat --url http://127.0.0.1:" +
+                                  std::to_string(port) + " --max-tokens 6 < \"" +
+                                  chat_in_file + "\" > \"" + chat_out_file + "\"";
+                CHECK(std::system(cmd.c_str()) == 0);
+                std::ifstream ifs(chat_out_file);
+                std::string cli_out((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                CHECK(cli_out.find("chat-toy") != std::string::npos);
+                CHECK(cli_out.find("Session: turns=1") != std::string::npos);
+            }
+        } catch (...) {
+            srv.stop();
+            srv_thread.join();
+            throw;
+        }
+        srv.stop();
+        srv_thread.join();
+    }
+
+    // RemoteChatBackend over Unix Domain Socket
+    {
+        std::string sock_path = tmp_dir + "/chat_uds.sock";
+        phollama::ModelRegistry reg;
+        reg.register_model(toy_path, "uds-toy", true);
+        phollama::ServerConfig cfg;
+        cfg.unix_socket_path = sock_path;
+        phollama::HttpServer srv(reg, cfg);
+        srv.bind_listener();
+        std::thread srv_thread([&]() { srv.run(); });
+
+        try {
+            phollama::RemoteChatConfig rcfg;
+            rcfg.socket_path = sock_path;
+            auto backend = phollama::make_remote_chat_backend(rcfg);
+            CHECK(backend->current_model() == "uds-toy");
+
+            std::string cerr_msg;
+            CHECK(backend->clear_cache(cerr_msg));
+
+            std::vector<phollama::ChatMessage> hist = {{"user", "hi", "", {}}};
+            phollama::SamplingParams sp;
+            sp.max_tokens = 4;
+            sp.temperature = 0.0f;
+            auto cf = std::make_shared<std::atomic<bool>>(false);
+            auto res = backend->generate_turn(hist, sp, {}, cf);
+            CHECK(res.error.empty());
+            CHECK(!res.cancelled);
+            CHECK(res.stats.is_photon);
+        } catch (...) {
+            srv.stop();
+            srv_thread.join();
+            throw;
+        }
+        srv.stop();
+        srv_thread.join();
+    }
+
+    // 6b. Subprocess E2E: Phollama run <toy.phuf> --interactive
+    if (!bin_path.empty()) {
+        std::string run_in_file = tmp_dir + "/run_in.txt";
+        std::string run_out_file = tmp_dir + "/run_out.txt";
+        {
+            std::ofstream ofs(run_in_file);
+            ofs << "hello local repl\n/clear\n/exit\n";
+        }
+        std::string cmd = "\"" + bin_path + "\" run \"" + toy_path +
+                          "\" --interactive --max-tokens 6 < \"" +
+                          run_in_file + "\" > \"" + run_out_file + "\"";
+        CHECK(std::system(cmd.c_str()) == 0);
+        std::ifstream ifs(run_out_file);
+        std::string cli_out((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(cli_out.find("Cleared conversation history") != std::string::npos);
+        CHECK(cli_out.find("RecGen") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3793,6 +4050,7 @@ int main(int argc, char** argv) {
 #endif
     test_version_telemetry_and_tui(argc >= 2 ? argv[1] : "", tmp_dir);
     test_self_updater(tmp_dir);
+    test_interactive_chat_repl(argc >= 2 ? argv[1] : "", tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

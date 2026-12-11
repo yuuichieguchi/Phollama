@@ -262,6 +262,23 @@ Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex
 - **Interactive Controls**: `[←/→]` / `[h/l]` / `[Tab]` / `[Shift+Tab]` / mouse click or `[1]`/`[2]`/`[3]` to switch tabs (`Overview`, `Requests`, `Models & Cache`), `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
 - **JSON Telemetry Endpoint**: `GET /v1/telemetry` exposes the full snapshot for external tools and scripts.
 
+## Interactive Chat (`Phollama chat` & `Phollama run`)
+
+Lightweight zero-dependency C++20 streaming chat REPL with live `<think>` display, per-turn Radix/Disk KV hit + decode `tok/s` + MTP metrics, `Ctrl-C` generation cancel without exiting, and `"""` multiline input:
+
+```sh
+# 1. Attach to an already-running `Phollama serve --tui` instance (zero reload latency)
+./build/Phollama chat --url http://127.0.0.1:11435
+
+# 2. Or launch a direct local interactive REPL (`run` without `-p` on a TTY)
+./build/Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048
+```
+
+- **Slash Commands**: `/clear` (reset history + Radix KV cache), `/system [text|off]`, `/think [on|off|hide]`, `/temp <f>`, `/max-tokens <n>`, `/models`, `/model <id>` (server mode), `/stats [on|off]`, `/exit`.
+- **Flags**: `--no-think` (`reasoning_budget_tokens=0`), `--hide-think`, `--no-stats`, `--socket <uds.sock>`, `--interactive`.
+
 ## Quick Start
 
 ### 1. Run a 35B MoE (`33+ GiB`) on 32 GB RAM With Persistent Disk KV Across Process Restarts
