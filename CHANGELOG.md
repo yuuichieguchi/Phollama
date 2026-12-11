@@ -2,6 +2,21 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- **In-Memory Streaming MoE Quantization (`--moe-quant`)**:
+  - Added `--moe-quant <off|auto|q3_k|mixed|q2_k|iq2_s|iq2_xs|iq2_xxs|q2_0>` to stream routed MoE expert tensors from SafeTensors directly into compact Metal GPU buffers via `F_NOCACHE=1` `pread` without duplicating model files on disk.
+  - Achieves **4.6x–6.2x faster decode** (`13.17–16.27 tok/s` vs `2.60–2.85 tok/s` SSD-bound baseline) and `0 MB/s` SSD reads during decode for `qwen4:35b-a3b` on a 32 GiB Apple Silicon Mac while keeping dense attention/MTP layers lossless and PLE lazy-streamed.
+  - Added fast analytical Q2_K / Q3_K row quantizers and 256-entry NVFP4/MXFP8 dequant LUTs, plus TUI `MoE / IO` and telemetry reporting for the resolved quantization mode.
+- **Memory-Aware `--moe-quant auto` Selection**:
+  - Dynamically inspects live macOS available RAM (`hw.memsize` + `host_statistics64`) to pick `q3_k`, `mixed`, or `q2_k`, preventing macOS memory compression stalls when desktop apps occupy part of unified memory.
+- **Width-Safe Live Startup Progress Bar**:
+  - Added single-line, terminal-width-clamped (`TIOCGWINSZ`) ASCII startup progress reporting covering both dense-weight loading (`Loading dense [...] XX%`) and per-tensor MoE streaming quantization (`done/total`, `GB`, `MB/s`, `ETA`) so split terminal panes never wrap or scroll.
+
+### Documentation
+- Updated `README.md` with `--moe-quant` benchmarks, dynamic `auto` selection behavior, and atomic live-server update guidance for `Phollama update`.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
