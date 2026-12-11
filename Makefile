@@ -14,8 +14,8 @@ ifeq ($(UNAME_S),Darwin)
 endif
 
 BUILD_DIR := build
-CMAKE_BIN := $(shell command -v cmake 2>/dev/null)
-NINJA_BIN := $(shell command -v ninja 2>/dev/null)
+CMAKE_BIN := $(shell PATH="$(PATH)" command -v cmake 2>/dev/null)
+NINJA_BIN := $(shell PATH="$(PATH)" command -v ninja 2>/dev/null)
 HAS_LLAMACPP := $(wildcard third_party/llama.cpp/CMakeLists.txt)
 
 LIB_SRCS := src/json.cpp src/tensor.cpp src/tokenizer.cpp src/phuf.cpp src/photon.cpp \

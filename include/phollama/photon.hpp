@@ -129,8 +129,22 @@ private:
     std::vector<DecoderLevelWeights> decoders_;
     WeightView lm_head_;
 
+    struct PrecomputedRopeTable {
+        size_t half_dim = 0;
+        size_t capacity_pos = 0;
+        float theta = 10000.0f;
+        float scale = 1.0f;
+        std::vector<float> cos_data;
+        std::vector<float> sin_data;
+
+        void ensure(size_t required_pos);
+    };
+    mutable std::vector<PrecomputedRopeTable> enc_rope_tables_;
+    mutable std::vector<PrecomputedRopeTable> dec_rope_tables_;
+
     void init_metadata(uint32_t context_override, const std::string& alias);
     void bind_weights();
+    void init_rope_tables();
 
     float effective_rope_theta(size_t level_idx) const {
         float t = cfg_.levels[level_idx].rope_theta;
@@ -151,6 +165,7 @@ private:
                                uint32_t head_dim,
                                float rope_theta,
                                float rope_scale,
+                               PrecomputedRopeTable* rope_tab,
                                const std::vector<TransformerLayerWeights>& layers,
                                const float* final_norm,
                                KVCache& kv_cache,

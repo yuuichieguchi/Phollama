@@ -125,8 +125,8 @@ struct EngineLoadOptions {
     bool enable_mtp = true;           // Auto-use built-in MTP head (e.g. qwen4exp) when present
     std::string draft_model_path;     // Companion draft GGUF model path (empty = none)
     int32_t draft_gpu_layers = -1;    // GPU layers for draft model (-1 = follow main model)
-    bool spec_ngram = false;          // Enable zero-weight N-gram Prompt Lookup speculative decoding
-    uint32_t spec_draft_max = 6;      // Maximum tokens drafted per verification step
+    bool spec_ngram = true;           // Enable zero-weight O(1) suffix-hash N-gram + MTP hybrid speculative decoding
+    uint32_t spec_draft_max = 12;     // Maximum tokens drafted per verification step (matches 16-row hardware MMA)
     uint32_t spec_ngram_min = 2;      // Minimum n-gram suffix length for Prompt Lookup
     uint32_t spec_ngram_max = 4;      // Maximum n-gram suffix length for Prompt Lookup
 
