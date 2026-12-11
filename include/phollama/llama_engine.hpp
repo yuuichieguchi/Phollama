@@ -88,6 +88,14 @@ private:
         uint64_t last_used_tick = 0;
     };
 
+    struct HybridRadixEntry {
+        std::vector<uint32_t> tokens;
+        std::vector<uint8_t> ctx_blob;
+        std::vector<float> mtp_pending_h;
+        std::vector<uint8_t> mtp_blob;
+        uint64_t last_used_tick = 0;
+    };
+
     struct Slot {
         int32_t seq_id = 0;
         std::vector<uint32_t> cached_tokens;
@@ -226,6 +234,7 @@ private:
     mutable std::vector<Slot> slots_;
     mutable std::vector<int32_t> free_radix_seq_ids_;
     mutable std::vector<RadixEntry> radix_entries_;
+    mutable std::vector<HybridRadixEntry> hybrid_radix_entries_;
     mutable uint64_t radix_tick_ = 0;
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
@@ -237,6 +246,8 @@ private:
     mutable std::atomic<size_t> radix_entry_count_atomic_{0};
     mutable std::atomic<size_t> pending_count_atomic_{0};
     size_t radix_capacity_ = 0;
+    size_t hybrid_radix_capacity_ = 0;
+    size_t hybrid_radix_max_bytes_ = 256ULL * 1024ULL * 1024ULL;
     size_t kv_pool_bytes_ = 0;
     struct AbortContext {
         const std::atomic<bool>* global_abort = nullptr;

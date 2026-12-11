@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index a223d69..9b91e12 100644
+index a223d69..f0c76b0 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,7 +260,9 @@ extern "C" {
@@ -80,6 +80,21 @@ index a223d69..9b91e12 100644
      // main
  
      GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);
+@@ -2577,6 +2623,14 @@ extern "C" {
+             struct ggml_tensor  * post,
+             struct ggml_tensor  * comb);
+ 
++    // Same as ggml_dsv4_hc_post, except post is transformed inline via 2.0f * sigmoid(post).
++    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_gated(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * residual,
++            struct ggml_tensor  * post,
++            struct ggml_tensor  * comb);
++
+     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
+     //
+     // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index 88def15..542eb40 100644
 --- a/ggml/src/ggml-backend.cpp
@@ -501,10 +516,10 @@ index c251c6b..5f29c1f 100644
              if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                  src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d960e94..651e924 100644
+index d960e94..43fa028 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -9,8 +9,27 @@
+@@ -9,8 +9,28 @@
  #include "vec.h"
  
  #include <algorithm>
@@ -523,6 +538,7 @@ index d960e94..651e924 100644
 +#include <unordered_map>
 +#include <vector>
 +#if !defined(_WIN32)
++#include <sys/mman.h>
 +#include <unistd.h>
 +#endif
 +#if defined(__APPLE__)
@@ -532,7 +548,7 @@ index d960e94..651e924 100644
  
  // ggml_compute_forward_dup
  
-@@ -5552,12 +5571,893 @@ static void ggml_compute_forward_get_rows_f32(
+@@ -5552,12 +5572,949 @@ static void ggml_compute_forward_get_rows_f32(
      }
  }
  
@@ -583,17 +599,27 @@ index d960e94..651e924 100644
 +
 +class MlxShardedRowCache {
 +public:
-+    static constexpr size_t kBuckets = 64;
++    static constexpr size_t kWays = 4;
++    static constexpr size_t kLocks = 64;
 +    static constexpr size_t kMaxPendingPrefetch = 256;
-+    static constexpr size_t kMmapSeenMask = 16383;
 +
 +    MlxShardedRowCache(const ggml_mlx_sharded_table * tab, size_t entry_bytes, size_t cap_bytes)
 +        : tab_(tab), entry_bytes_(std::max<size_t>(entry_bytes, 16u)) {
-+        size_t total_slots = cap_bytes / entry_bytes_;
-+        slots_per_bucket_ = std::max<size_t>(1u, total_slots / kBuckets);
-+        for (auto & slot : mmap_seen_) {
-+            slot.store(-1, std::memory_order_relaxed);
++        const size_t min_bytes = kWays * entry_bytes_;
++        const size_t raw_sets = std::max<size_t>(1u, cap_bytes / min_bytes);
++        size_t pow2_sets = 1u;
++        while ((pow2_sets << 1) <= raw_sets) {
++            pow2_sets <<= 1;
 +        }
++        num_sets_ = pow2_sets;
++        sets_.resize(num_sets_);
++        for (auto & s : sets_) {
++            for (size_t w = 0; w < kWays; ++w) {
++                s.tags[w] = -1;
++            }
++            s.next_evict = 0;
++        }
++        slab_.resize(num_sets_ * kWays * entry_bytes_);
 +    }
 +
 +    ~MlxShardedRowCache() {
@@ -611,44 +637,59 @@ index d960e94..651e924 100644
 +
 +    size_t entry_bytes() const { return entry_bytes_; }
 +
-+    bool contains(int64_t row_id) {
-+        Bucket & b = buckets_[static_cast<size_t>(row_id) & (kBuckets - 1)];
-+        std::lock_guard<std::mutex> lk(b.mtx);
-+        return b.map.find(row_id) != b.map.end();
++    bool contains(int64_t row_id) const {
++        if (row_id < 0) return false;
++        const size_t set_idx = set_index_for(row_id);
++        std::lock_guard<std::mutex> lk(locks_[set_idx & (kLocks - 1)]);
++        const SetMeta & s = sets_[set_idx];
++        for (size_t w = 0; w < kWays; ++w) {
++            if (s.tags[w] == row_id) return true;
++        }
++        return false;
 +    }
 +
-+    bool lookup(int64_t row_id, uint8_t * dst, size_t len) {
-+        if (len > entry_bytes_) return false;
-+        Bucket & b = buckets_[static_cast<size_t>(row_id) & (kBuckets - 1)];
-+        std::lock_guard<std::mutex> lk(b.mtx);
-+        auto it = b.map.find(row_id);
-+        if (it == b.map.end()) return false;
-+        std::memcpy(dst, b.slab.data() + static_cast<size_t>(it->second) * entry_bytes_, len);
-+        return true;
++    bool lookup(int64_t row_id, uint8_t * dst, size_t len) const {
++        if (row_id < 0 || len > entry_bytes_) return false;
++        const size_t set_idx = set_index_for(row_id);
++        std::lock_guard<std::mutex> lk(locks_[set_idx & (kLocks - 1)]);
++        const SetMeta & s = sets_[set_idx];
++        for (size_t w = 0; w < kWays; ++w) {
++            if (s.tags[w] == row_id) {
++                const size_t slot = set_idx * kWays + w;
++                std::memcpy(dst, slab_.data() + slot * entry_bytes_, len);
++                return true;
++            }
++        }
++        return false;
 +    }
 +
 +    void insert(int64_t row_id, const uint8_t * src, size_t len) {
-+        if (len > entry_bytes_) return;
-+        Bucket & b = buckets_[static_cast<size_t>(row_id) & (kBuckets - 1)];
-+        std::lock_guard<std::mutex> lk(b.mtx);
-+        auto it = b.map.find(row_id);
-+        if (it != b.map.end()) {
-+            std::memcpy(b.slab.data() + static_cast<size_t>(it->second) * entry_bytes_, src, len);
-+            return;
++        if (row_id < 0 || len > entry_bytes_) return;
++        const size_t set_idx = set_index_for(row_id);
++        std::lock_guard<std::mutex> lk(locks_[set_idx & (kLocks - 1)]);
++        SetMeta & s = sets_[set_idx];
++        size_t target_way = kWays;
++        size_t empty_way = kWays;
++        for (size_t w = 0; w < kWays; ++w) {
++            if (s.tags[w] == row_id) {
++                target_way = w;
++                break;
++            }
++            if (empty_way == kWays && s.tags[w] < 0) {
++                empty_way = w;
++            }
 +        }
-+        uint32_t slot = 0;
-+        if (b.slot_row.size() < slots_per_bucket_) {
-+            slot = static_cast<uint32_t>(b.slot_row.size());
-+            b.slot_row.push_back(row_id);
-+            b.slab.resize(b.slot_row.size() * entry_bytes_);
-+        } else {
-+            slot = static_cast<uint32_t>(b.next_evict);
-+            b.next_evict = (b.next_evict + 1) % slots_per_bucket_;
-+            b.map.erase(b.slot_row[slot]);
-+            b.slot_row[slot] = row_id;
++        if (target_way == kWays) {
++            if (empty_way != kWays) {
++                target_way = empty_way;
++            } else {
++                target_way = s.next_evict;
++                s.next_evict = static_cast<uint8_t>((s.next_evict + 1) & (kWays - 1));
++            }
++            s.tags[target_way] = row_id;
 +        }
-+        b.map[row_id] = slot;
-+        std::memcpy(b.slab.data() + static_cast<size_t>(slot) * entry_bytes_, src, len);
++        const size_t slot = set_idx * kWays + target_way;
++        std::memcpy(slab_.data() + slot * entry_bytes_, src, len);
 +    }
 +
 +    void enqueue_prefetch(const int32_t * rows, size_t n_rows) {
@@ -665,17 +706,10 @@ index d960e94..651e924 100644
 +                pf_workers_.emplace_back(&MlxShardedRowCache::prefetch_worker_loop, this);
 +            }
 +        }
-+        const bool is_mmap = (tab_->shards[0].use_direct_io == 0);
 +        for (size_t i = 0; i < n_rows; ++i) {
 +            const int64_t row_id = rows[i];
 +            if (row_id < 0 || row_id >= tab_->n_rows) continue;
-+            if (is_mmap) {
-+                if (mmap_seen_[static_cast<size_t>(row_id) & kMmapSeenMask].load(std::memory_order_relaxed) == row_id) {
-+                    continue;
-+                }
-+            } else {
-+                if (contains(row_id)) continue;
-+            }
++            if (contains(row_id)) continue;
 +            if (pf_queue_.size() >= kMaxPendingPrefetch) {
 +                pf_queue_.pop_front();
 +            }
@@ -718,36 +752,7 @@ index d960e94..651e924 100644
 +            }
 +            if (found < 0) continue;
 +            const ggml_mlx_shard_entry & sh = tab_->shards[found];
-+            if (sh.use_direct_io == 0) {
-+                if (sh.weight_data != nullptr) {
-+                    const int64_t local_row = row_id - sh.row_start;
-+                    size_t w_row = 0;
-+                    size_t s_row = 0;
-+                    (void) mlx_shard_row_bytes(sh.type, tab_->n_cols, w_row, s_row);
-+                    if (w_row > 0) {
-+                        auto & seen = mmap_seen_[static_cast<size_t>(row_id) & kMmapSeenMask];
-+                        if (seen.load(std::memory_order_relaxed) == row_id) {
-+                            continue;
-+                        }
-+                        seen.store(row_id, std::memory_order_relaxed);
-+                        const uint8_t * wp = sh.weight_data + static_cast<size_t>(local_row) * w_row;
-+                        volatile uint8_t sink = wp[0];
-+                        if (w_row > 1) {
-+                            sink = static_cast<uint8_t>(sink ^ wp[w_row - 1]);
-+                        }
-+                        if (s_row > 0 && sh.scale_data != nullptr) {
-+                            const uint8_t * sp = sh.scale_data + static_cast<size_t>(local_row) * s_row;
-+                            sink = static_cast<uint8_t>(sink ^ sp[0]);
-+                            if (s_row > 1) {
-+                                sink = static_cast<uint8_t>(sink ^ sp[s_row - 1]);
-+                            }
-+                        }
-+                        (void) sink;
-+                    }
-+                }
-+                continue;
-+            }
-+            if (sh.weight_fd < 0 || contains(row_id)) continue;
++            if (sh.use_direct_io == 0 || sh.weight_fd < 0 || contains(row_id)) continue;
 +            const int64_t local_row = row_id - sh.row_start;
 +            size_t w_row = 0;
 +            size_t s_row = 0;
@@ -767,19 +772,22 @@ index d960e94..651e924 100644
 +        }
 +    }
 +
-+    struct Bucket {
-+        std::mutex mtx;
-+        std::unordered_map<int64_t, uint32_t> map;
-+        std::vector<int64_t> slot_row;
-+        std::vector<uint8_t> slab;
-+        size_t next_evict = 0;
++    size_t set_index_for(int64_t row_id) const {
++        const uint64_t h = static_cast<uint64_t>(row_id) * 0x9e3779b97f4a7c15ULL;
++        return static_cast<size_t>(h >> 32) & (num_sets_ - 1);
++    }
++
++    struct alignas(64) SetMeta {
++        int64_t tags[kWays];
++        uint8_t next_evict = 0;
 +    };
 +
 +    const ggml_mlx_sharded_table * tab_;
 +    size_t entry_bytes_;
-+    size_t slots_per_bucket_;
-+    Bucket buckets_[kBuckets];
-+    std::atomic<int64_t> mmap_seen_[kMmapSeenMask + 1];
++    size_t num_sets_ = 1;
++    std::vector<SetMeta> sets_;
++    std::vector<uint8_t> slab_;
++    mutable std::mutex locks_[kLocks];
 +
 +    std::mutex pf_mtx_;
 +    std::condition_variable pf_cv_;
@@ -814,6 +822,16 @@ index d960e94..651e924 100644
 +
 +MlxShardedRowCache * get_or_init_mlx_row_cache(const ggml_mlx_sharded_table * tab) {
 +    if (!tab || tab->n_shards <= 0 || !tab->shards) {
++        return nullptr;
++    }
++    bool any_dio = false;
++    for (int32_t s = 0; s < tab->n_shards; ++s) {
++        if (tab->shards[s].use_direct_io != 0) {
++            any_dio = true;
++            break;
++        }
++    }
++    if (!any_dio) {
 +        return nullptr;
 +    }
 +    static size_t cap_bytes = []() -> size_t {
@@ -868,6 +886,40 @@ index d960e94..651e924 100644
 +    return 0;
 +}
 +
++#if !defined(_WIN32)
++static size_t mlx_host_page_size() {
++    static const size_t page_sz = []() -> size_t {
++        const long pg = ::sysconf(_SC_PAGESIZE);
++        return (pg > 0) ? static_cast<size_t>(pg) : 4096u;
++    }();
++    return page_sz;
++}
++
++static void mlx_madvise_range(const void * ptr, size_t len) {
++    if (!ptr || len == 0) {
++        return;
++    }
++    const size_t page_sz = mlx_host_page_size();
++    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
++    const uintptr_t aligned = addr & ~(static_cast<uintptr_t>(page_sz) - 1u);
++    const size_t span = (addr - aligned) + len;
++    ::madvise(reinterpret_cast<void *>(aligned), span, MADV_WILLNEED);
++}
++
++static void mlx_madvise_shard_row(
++        const ggml_mlx_shard_entry & sh,
++        int64_t local_row,
++        size_t w_row,
++        size_t s_row) {
++    if (sh.weight_data != nullptr && w_row > 0) {
++        mlx_madvise_range(sh.weight_data + static_cast<size_t>(local_row) * w_row, w_row);
++    }
++    if (sh.scale_data != nullptr && s_row > 0) {
++        mlx_madvise_range(sh.scale_data + static_cast<size_t>(local_row) * s_row, s_row);
++    }
++}
++#endif
++
 +static size_t mlx_tab_max_row_bytes(
 +        const ggml_mlx_sharded_table * tab,
 +        const MlxShardedRowCache * cache,
@@ -916,7 +968,8 @@ index d960e94..651e924 100644
 +    std::atomic<uint64_t> rows{0};
 +    std::atomic<uint64_t> dio_hits{0};
 +    std::atomic<uint64_t> dio_misses{0};
-+    std::atomic<uint64_t> mmap_rows{0};
++    std::atomic<uint64_t> mmap_hits{0};
++    std::atomic<uint64_t> mmap_misses{0};
 +    std::atomic<uint64_t> gather_ns{0};
 +};
 +
@@ -933,14 +986,16 @@ index d960e94..651e924 100644
 +                const uint64_t r = g_mlx_ple_prof.rows.load(std::memory_order_relaxed);
 +                const uint64_t h = g_mlx_ple_prof.dio_hits.load(std::memory_order_relaxed);
 +                const uint64_t m = g_mlx_ple_prof.dio_misses.load(std::memory_order_relaxed);
-+                const uint64_t mm = g_mlx_ple_prof.mmap_rows.load(std::memory_order_relaxed);
++                const uint64_t mh = g_mlx_ple_prof.mmap_hits.load(std::memory_order_relaxed);
++                const uint64_t mm = g_mlx_ple_prof.mmap_misses.load(std::memory_order_relaxed);
 +                const double ms = static_cast<double>(g_mlx_ple_prof.gather_ns.load(std::memory_order_relaxed)) / 1e6;
 +                std::fprintf(stderr,
-+                    "[ple_prof] calls=%llu rows=%llu dio_hits=%llu dio_misses=%llu mmap_rows=%llu gather_ms=%.2f (%.2fms/call)\n",
++                    "[ple_prof] calls=%llu rows=%llu dio_hits=%llu dio_misses=%llu mmap_hits=%llu mmap_misses=%llu gather_ms=%.2f (%.2fms/call)\n",
 +                    (unsigned long long) c,
 +                    (unsigned long long) r,
 +                    (unsigned long long) h,
 +                    (unsigned long long) m,
++                    (unsigned long long) mh,
 +                    (unsigned long long) mm,
 +                    ms,
 +                    ms / static_cast<double>(c));
@@ -991,7 +1046,7 @@ index d960e94..651e924 100644
 +    }
 +    if (w_ptr == nullptr) {
 +        if (mlx_ple_prof_enabled()) {
-+            g_mlx_ple_prof.mmap_rows.fetch_add(1, std::memory_order_relaxed);
++            g_mlx_ple_prof.mmap_misses.fetch_add(1, std::memory_order_relaxed);
 +        }
 +        GGML_ASSERT(sh.weight_data != nullptr);
 +        w_ptr = sh.weight_data + static_cast<size_t>(local_row) * w_row;
@@ -1037,8 +1092,7 @@ index d960e94..651e924 100644
 +            size_t w_row = 0;
 +            size_t s_row = 0;
 +            const size_t total_row = mlx_shard_row_bytes(sh.type, nc, w_row, s_row);
-+            if (sh.use_direct_io != 0 && sh.weight_fd >= 0 && (s_row == 0 || sh.scale_fd >= 0) &&
-+                total_row > 0 && max_bytes >= total_row && cache != nullptr &&
++            if (sh.use_direct_io != 0 && total_row > 0 && max_bytes >= total_row && cache != nullptr &&
 +                cache->lookup(i01, row_ptr, total_row)) {
 +                if (mlx_ple_prof_enabled()) {
 +                    g_mlx_ple_prof.dio_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1130,7 +1184,26 @@ index d960e94..651e924 100644
 +    if (!tensor || !tensor->mlx_shards || !rows || n_rows == 0) {
 +        return;
 +    }
-+    MlxShardedRowCache * cache = get_or_init_mlx_row_cache(tensor->mlx_shards);
++    const ggml_mlx_sharded_table * tab = tensor->mlx_shards;
++    if (!tab->shards || tab->n_shards <= 0) {
++        return;
++    }
++#if !defined(_WIN32)
++    for (size_t i = 0; i < n_rows; ++i) {
++        const int64_t row_id = rows[i];
++        if (row_id < 0 || row_id >= tab->n_rows) continue;
++        const int found = mlx_find_shard_for_row(tab, row_id);
++        const ggml_mlx_shard_entry & sh = tab->shards[found];
++        if (sh.use_direct_io == 0) {
++            size_t w_row = 0;
++            size_t s_row = 0;
++            if (mlx_shard_row_bytes(sh.type, tab->n_cols, w_row, s_row) > 0) {
++                mlx_madvise_shard_row(sh, row_id - sh.row_start, w_row, s_row);
++            }
++        }
++    }
++#endif
++    MlxShardedRowCache * cache = get_or_init_mlx_row_cache(tab);
 +    if (cache) {
 +        cache->enqueue_prefetch(rows, n_rows);
 +    }
@@ -1186,8 +1259,7 @@ index d960e94..651e924 100644
 +            size_t w_row = 0;
 +            size_t s_row = 0;
 +            const size_t total_row = mlx_shard_row_bytes(sh.type, nc, w_row, s_row);
-+            if (cache != nullptr && sh.use_direct_io != 0 && sh.weight_fd >= 0 &&
-+                (s_row == 0 || sh.scale_fd >= 0) && total_row > 0 && max_bytes >= total_row) {
++            if (sh.use_direct_io != 0 && cache != nullptr && total_row > 0 && max_bytes >= total_row) {
 +                if (cache->lookup(i01, row_ptr, total_row)) {
 +                    if (prof_on) {
 +                        g_mlx_ple_prof.dio_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1426,7 +1498,7 @@ index d960e94..651e924 100644
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
-@@ -6299,6 +7199,8 @@ void ggml_compute_forward_clamp(
+@@ -6299,6 +7256,8 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_I32:
          case GGML_TYPE_I64:
          case GGML_TYPE_F64:
@@ -1435,6 +1507,26 @@ index d960e94..651e924 100644
          case GGML_TYPE_COUNT:
              {
                  GGML_ABORT("fatal error");
+@@ -11825,6 +12784,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+     const int64_t dr  = (nr + nth - 1) / nth;
+     const int64_t ir0 = dr * ith;
+     const int64_t ir1 = MIN(ir0 + dr, nr);
++    const bool gated  = ggml_get_op_params_i32(dst, 0) != 0;
+ 
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
+         const int64_t i0     = ir % n_embd;
+@@ -11832,7 +12792,10 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+         const int64_t it     = ir / (n_embd * hc);
+ 
+         const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
+-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
++        float pv       = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
++        if (gated) {
++            pv = 2.0f / (1.0f + expf(-pv));
++        }
+ 
+         float sum = xv * pv;
+         if (comb) {
 diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
 index eff2d57..909e615 100644
 --- a/ggml/src/ggml-impl.h
@@ -1524,7 +1616,7 @@ index b538b1a..1e4b8b3 100644
  void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
  bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b350677..8e20c0c 100644
+index b350677..2fe21a4 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
 @@ -82,8 +82,54 @@
@@ -1842,7 +1934,44 @@ index b350677..8e20c0c 100644
          id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
          id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
  
-@@ -481,6 +658,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -471,6 +648,36 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+     }
+ }
+ 
++struct ggml_metal_op_prof_entry {
++    char   key[96];
++    int    calls;
++    double gpu_ms;
++};
++
++static int ggml_metal_op_prof_cmp_desc(const void * a, const void * b) {
++    const struct ggml_metal_op_prof_entry * ea = (const struct ggml_metal_op_prof_entry *) a;
++    const struct ggml_metal_op_prof_entry * eb = (const struct ggml_metal_op_prof_entry *) b;
++    if (eb->gpu_ms > ea->gpu_ms) return 1;
++    if (eb->gpu_ms < ea->gpu_ms) return -1;
++    return 0;
++}
++
++static bool ggml_metal_node_is_prof_noop(const struct ggml_tensor * node) {
++    if (node == NULL || ggml_is_empty(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++        return true;
++    }
++    switch (node->op) {
++        case GGML_OP_NONE:
++        case GGML_OP_RESHAPE:
++        case GGML_OP_VIEW:
++        case GGML_OP_TRANSPOSE:
++        case GGML_OP_PERMUTE:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+     if (ctx->has_error) {
+         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+@@ -481,6 +688,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          return GGML_STATUS_SUCCESS;
      }
  
@@ -1855,7 +1984,158 @@ index b350677..8e20c0c 100644
      // number of nodes encoded by the main thread (empirically determined)
      const int n_main = MAX(64, 0.1*gf->n_nodes);
  
-@@ -566,10 +749,21 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -563,13 +776,172 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         // short-hand
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+ 
++        static int s_metal_op_prof_init = -1;
++        if (s_metal_op_prof_init < 0) {
++            const char * env = getenv("PHOLLAMA_METAL_OP_PROFILE");
++            s_metal_op_prof_init = (env != NULL && env[0] == '1') ? 1 : 0;
++        }
++        if (s_metal_op_prof_init == 1 && n_cb == 1 && !use_capture && gf->n_nodes >= 200) {
++            static int s_prof_graphs_seen = 0;
++            static int s_prof_graphs_measured = 0;
++            static struct ggml_metal_op_prof_entry s_shape_tab[1024];
++            static int s_shape_count = 0;
++            static struct ggml_metal_op_prof_entry s_cat_tab[GGML_OP_COUNT];
++            static double s_total_gpu_ms = 0.0;
++
++            const int seen_idx = s_prof_graphs_seen++;
++            if (seen_idx >= 1 && s_prof_graphs_measured < 4) {
++                if (ctx->cmd_buf_last) {
++                    [ctx->cmd_buf_last waitUntilCompleted];
++                    ctx->cmd_buf_last = nil;
++                }
++                for (int i0 = 0; i0 < gf->n_nodes; ) {
++                    const int step = MAX(1, ggml_metal_fusion_max(gf, i0));
++                    const int i1   = MIN(i0 + step, gf->n_nodes);
++
++                    const struct ggml_tensor * rep = NULL;
++                    for (int k = i0; k < i1; ++k) {
++                        if (!ggml_metal_node_is_prof_noop(gf->nodes[k])) {
++                            rep = gf->nodes[k];
++                            break;
++                        }
++                    }
++                    if (rep == NULL) {
++                        i0 = i1;
++                        continue;
++                    }
++
++                    id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
++                    [cb retain];
++                    [cb enqueue];
++
++                    ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cb, gf, ctx->finfo, i0, i1,
++                            ctx->use_concurrency, false, ctx->debug_graph);
++                    for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
++                        const int res = ggml_metal_op_encode(ctx_op, idx);
++                        if (res == 0) {
++                            break;
++                        }
++                        idx += res - 1;
++                    }
++                    ggml_metal_op_free(ctx_op);
++
++                    [cb commit];
++                    [cb waitUntilCompleted];
++
++                    double gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
++                    if (gpu_ms < 0.0) {
++                        gpu_ms = 0.0;
++                    }
++                    [cb release];
++
++                    s_total_gpu_ms += gpu_ms;
++
++                    const enum ggml_op op_id = rep->op;
++                    if ((int) op_id >= 0 && (int) op_id < GGML_OP_COUNT) {
++                        if (s_cat_tab[op_id].key[0] == '\0') {
++                            snprintf(s_cat_tab[op_id].key, sizeof(s_cat_tab[op_id].key), "%s", ggml_op_name(op_id));
++                        }
++                        s_cat_tab[op_id].calls  += 1;
++                        s_cat_tab[op_id].gpu_ms += gpu_ms;
++                    }
++
++                    const struct ggml_tensor * s0 = rep->src[0];
++                    const struct ggml_tensor * s1 = rep->src[1];
++                    char key[96];
++                    snprintf(key, sizeof(key), "%s%s | %s | %lldx%lldx%lld n11=%lld",
++                            ggml_op_name(op_id),
++                            (i1 - i0 > 1 ? "+F" : ""),
++                            s0 ? ggml_type_name(s0->type) : "-",
++                            s0 ? (long long) s0->ne[0] : (long long) rep->ne[0],
++                            s0 ? (long long) s0->ne[1] : (long long) rep->ne[1],
++                            s0 ? (long long) s0->ne[2] : (long long) rep->ne[2],
++                            s1 ? (long long) s1->ne[1] : 0LL);
++
++                    int found = -1;
++                    for (int t = 0; t < s_shape_count; ++t) {
++                        if (strcmp(s_shape_tab[t].key, key) == 0) {
++                            found = t;
++                            break;
++                        }
++                    }
++                    if (found < 0 && s_shape_count < 1024) {
++                        found = s_shape_count++;
++                        snprintf(s_shape_tab[found].key, sizeof(s_shape_tab[found].key), "%s", key);
++                        s_shape_tab[found].calls  = 0;
++                        s_shape_tab[found].gpu_ms = 0.0;
++                    }
++                    if (found >= 0) {
++                        s_shape_tab[found].calls  += 1;
++                        s_shape_tab[found].gpu_ms += gpu_ms;
++                    }
++
++                    i0 = i1;
++                }
++
++                s_prof_graphs_measured++;
++                if (s_prof_graphs_measured == 4) {
++                    const double denom = 4.0;
++                    const double tot_ms_step = s_total_gpu_ms / denom;
++
++                    struct ggml_metal_op_prof_entry cat_sorted[GGML_OP_COUNT];
++                    int cat_n = 0;
++                    for (int c = 0; c < GGML_OP_COUNT; ++c) {
++                        if (s_cat_tab[c].calls > 0) {
++                            cat_sorted[cat_n++] = s_cat_tab[c];
++                        }
++                    }
++                    qsort(cat_sorted, (size_t) cat_n, sizeof(cat_sorted[0]), ggml_metal_op_prof_cmp_desc);
++
++                    fprintf(stderr, "\n[metal_op_prof] === Category Totals (avg over 4 decode steps, total=%.3f ms/step, gf_nodes=%d) ===\n",
++                            tot_ms_step, gf->n_nodes);
++                    for (int c = 0; c < cat_n; ++c) {
++                        const double ms_step = cat_sorted[c].gpu_ms / denom;
++                        const double pct = (s_total_gpu_ms > 0.0) ? (100.0 * cat_sorted[c].gpu_ms / s_total_gpu_ms) : 0.0;
++                        fprintf(stderr, "[metal_op_prof]   %-18s : %7.3f ms/step (%5.1f%%)  calls/step=%.1f\n",
++                                cat_sorted[c].key, ms_step, pct, (double) cat_sorted[c].calls / denom);
++                    }
++
++                    struct ggml_metal_op_prof_entry shape_sorted[1024];
++                    for (int s = 0; s < s_shape_count; ++s) {
++                        shape_sorted[s] = s_shape_tab[s];
++                    }
++                    qsort(shape_sorted, (size_t) s_shape_count, sizeof(shape_sorted[0]), ggml_metal_op_prof_cmp_desc);
++
++                    const int top_k = MIN(s_shape_count, 30);
++                    fprintf(stderr, "[metal_op_prof] === Top-%d Op Shapes ===\n", top_k);
++                    for (int s = 0; s < top_k; ++s) {
++                        const double ms_step = shape_sorted[s].gpu_ms / denom;
++                        const double calls_step = (double) shape_sorted[s].calls / denom;
++                        const double us_call = (shape_sorted[s].calls > 0) ? (shape_sorted[s].gpu_ms * 1000.0 / (double) shape_sorted[s].calls) : 0.0;
++                        const double pct = (s_total_gpu_ms > 0.0) ? (100.0 * shape_sorted[s].gpu_ms / s_total_gpu_ms) : 0.0;
++                        fprintf(stderr, "[metal_op_prof]   #%-2d %-52s : %6.3f ms/step (%4.1f%%)  calls/st=%5.1f  us/call=%7.1f\n",
++                                s + 1, shape_sorted[s].key, ms_step, pct, calls_step, us_call);
++                    }
++                    fflush(stderr);
++                }
++                return GGML_STATUS_SUCCESS;
++            }
++        }
++
          // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
          // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
          // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
@@ -1879,7 +2159,7 @@ index b350677..8e20c0c 100644
                  // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                  int i1 = i0;
                  while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-@@ -601,6 +795,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -601,6 +973,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                  [ctx->cmd_bufs_ext addObject:cmd_buf];
  
                  ctx->cmd_buf_last = cmd_buf;
@@ -1888,7 +2168,7 @@ index b350677..8e20c0c 100644
  
                  i0 = i1;
              }
-@@ -738,6 +934,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+@@ -738,6 +1112,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
  
  void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -1905,7 +2185,7 @@ index b350677..8e20c0c 100644
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
-@@ -754,6 +960,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+@@ -754,6 +1138,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
  
  void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -1914,7 +2194,7 @@ index b350677..8e20c0c 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..5a9467a 100644
+index 91eeb28..b13f585 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -917,7 +917,8 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
@@ -1936,7 +2216,25 @@ index 91eeb28..5a9467a 100644
  
      res.nr0 = GGML_METAL_MMA_TILE*nt;
      res.nr1 = GGML_METAL_MMA_TILE*rt;
-@@ -1319,6 +1320,159 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1118,8 +1119,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+             } break;
+         case GGML_TYPE_Q4_0:
+             {
+-                nsg = N_SG_Q4_0;
+-                nr0 = N_R0_Q4_0;
++                if (tsrc1 == GGML_TYPE_F32 && ne01 <= 512 && ne00 >= 4096) {
++                    nsg = 4;
++                    nr0 = 2;
++                    smem = 32*sizeof(float)*nr0;
++                    suffix = "_ksplit";
++                } else {
++                    nsg = N_SG_Q4_0;
++                    nr0 = N_R0_Q4_0;
++                }
+             } break;
+         case GGML_TYPE_Q4_1:
+             {
+@@ -1319,6 +1327,159 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -2315,10 +2613,18 @@ index 5574bf7..12eda9c 100644
          }
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
-index 79c0c49..1dc5e7a 100644
+index 79c0c49..21818a1 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
 +++ b/ggml/src/ggml-metal/ggml-metal-impl.h
-@@ -1489,4 +1489,122 @@ typedef struct {
+@@ -1417,6 +1417,7 @@ typedef struct {
+ typedef struct {
+     int32_t  n_embd;
+     int32_t  n_tokens;
++    int32_t  post_gated;
+     uint64_t nb_x0;
+     uint64_t nb_x1;
+     uint64_t nb_r0;
+@@ -1489,4 +1490,122 @@ typedef struct {
      int64_t ne;
  } ggml_metal_kargs_silu_back;
  
@@ -2442,7 +2748,7 @@ index 79c0c49..1dc5e7a 100644
 +
  #endif // GGML_METAL_IMPL
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index a5010b9..2145a56 100644
+index a5010b9..de9943a 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -12,6 +12,7 @@
@@ -2508,7 +2814,23 @@ index a5010b9..2145a56 100644
      auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
  
      ggml_metal_kargs_get_rows args = {
-@@ -2693,6 +2735,9 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+@@ -1669,10 +1711,11 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+                 GGML_ASSERT(residual->ne[1] == 4);
+ 
+                 ggml_metal_kargs_dsv4_hc_post args = {
+-                    /*.n_embd   =*/ (int32_t) x->ne[0],
+-                    /*.n_tokens =*/ (int32_t) x->ne[1],
+-                    /*.nb_x0    =*/ x->nb[0],
+-                    /*.nb_x1    =*/ x->nb[1],
++                    /*.n_embd     =*/ (int32_t) x->ne[0],
++                    /*.n_tokens   =*/ (int32_t) x->ne[1],
++                    /*.post_gated =*/ ggml_get_op_params_i32(op, 0),
++                    /*.nb_x0      =*/ x->nb[0],
++                    /*.nb_x1      =*/ x->nb[1],
+                     /*.nb_r0    =*/ residual->nb[0],
+                     /*.nb_r1    =*/ residual->nb[1],
+                     /*.nb_r2    =*/ residual->nb[2],
+@@ -2693,6 +2736,9 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
      ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
      ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
      ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
@@ -2518,7 +2840,17 @@ index a5010b9..2145a56 100644
  
      ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
  
-@@ -2831,6 +2876,153 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2762,7 +2808,8 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         op->src[0]->type == GGML_TYPE_F16 ||
+         op->src[0]->type == GGML_TYPE_BF16 ||
+         op->src[0]->type == GGML_TYPE_Q8_0 ||
+-        op->src[0]->type == GGML_TYPE_F8_E4M3) {
++        op->src[0]->type == GGML_TYPE_F8_E4M3 ||
++        (op->src[0]->type == GGML_TYPE_Q4_0 && smem > 0)) {
+         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0 - 1)/(nr0)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
+     } else {
+         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
+@@ -2831,6 +2878,153 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
  
      const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
  
@@ -2672,7 +3004,7 @@ index a5010b9..2145a56 100644
      if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
          return ggml_metal_op_fwht(ctx, idx);
      }
-@@ -3090,6 +3282,179 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3090,6 +3284,179 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
      const uint32_t r2 = 1;
      const uint32_t r3 = 1;
  
@@ -2852,7 +3184,7 @@ index a5010b9..2145a56 100644
      if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
          // some Metal matrix data types require aligned pointers
          // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
-@@ -3160,6 +3525,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3160,6 +3527,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
          ggml_metal_op_concurrency_reset(ctx);
  
          {
@@ -2894,7 +3226,7 @@ index a5010b9..2145a56 100644
              auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
  
              ggml_metal_kargs_mul_mm_id args = {
-@@ -3199,6 +3599,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3199,6 +3601,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
          }
      } else {
@@ -2972,6 +3304,30 @@ index bcd70c7..5d5c6a2 100644
      if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
          return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
      }
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 51b435a..c528275 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -830,6 +830,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
+     float post_lane = 0.0f;
+     if (tiisg < hc) {
+         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
++        if (args.post_gated != 0) {
++            post_lane = 2.0f / (1.0f + exp(-post_lane));
++        }
+     }
+ 
+     float post_reg[hc];
+@@ -868,6 +871,9 @@ kernel void kernel_dsv4_hc_post_f32(
+     float coeff_lane = 0.0f;
+     if (tiisg < hc) {
+         coeff_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
++        if (args.post_gated != 0) {
++            coeff_lane = 2.0f / (1.0f + exp(-coeff_lane));
++        }
+     } else if (tiisg < hc + hc*hc) {
+         const ushort idx  = tiisg - hc;
+         const ushort idst = idx & 3;
 diff --git a/ggml/src/ggml-metal/kernels/mlx.metal b/ggml/src/ggml-metal/kernels/mlx.metal
 new file mode 100644
 index 0000000..a9b9c2c
@@ -4171,6 +4527,350 @@ index 0000000..a9b9c2c
 +typedef decltype(kernel_get_rows_mlx<true>) kernel_get_rows_mlx_t;
 +template [[host_name("kernel_get_rows_mlx_nvfp4")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<true>;
 +template [[host_name("kernel_get_rows_mlx_mxfp8")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<false>;
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index f0081dd..6f22b65 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -89,16 +89,32 @@ inline float block_q_n_dot_y(device const block_q4_0 * qb_curr, float sumy, thre
+ 
+     device const uint16_t * qs = ((device const uint16_t *) qb_curr + 1 + il/2);
+ 
+-    for (int i = 0; i < 8; i += 2) {
+-        acc[0] += yl[i + 0] * (qs[i / 2] & 0x000F);
+-        acc[1] += yl[i + 1] * (qs[i / 2] & 0x0F00);
+-        acc[2] += yl[i + 8] * (qs[i / 2] & 0x00F0);
+-        acc[3] += yl[i + 9] * (qs[i / 2] & 0xF000);
++    FOR_UNROLL (int i = 0; i < 8; i += 2) {
++        const uint16_t q = qs[i / 2];
++        acc[0] += yl[i + 0] * (q & 0x000F);
++        acc[1] += yl[i + 1] * (q & 0x0F00);
++        acc[2] += yl[i + 8] * (q & 0x00F0);
++        acc[3] += yl[i + 9] * (q & 0xF000);
+     }
+ 
+     return d * (sumy * -8.f + acc[0] + acc[1] + acc[2] + acc[3]);
+ }
+ 
++inline float block_q4_0_dot_y_quarter(device const block_q4_0 * qb_curr, float sumy, thread const float * yl, int il) {
++    const float d = qb_curr->d;
++
++    device const uint16_t * qs = ((device const uint16_t *) qb_curr + 1 + il/2);
++    const uint16_t q0 = qs[0];
++    const uint16_t q1 = qs[1];
++
++    const float acc0 = yl[0] * (q0 & 0x000F) + yl[2] * (q1 & 0x000F);
++    const float acc1 = yl[1] * (q0 & 0x0F00) + yl[3] * (q1 & 0x0F00);
++    const float acc2 = yl[4] * (q0 & 0x00F0) + yl[6] * (q1 & 0x00F0);
++    const float acc3 = yl[5] * (q0 & 0xF000) + yl[7] * (q1 & 0xF000);
++
++    return d * (sumy * -8.f + acc0 + acc1 + acc2 + acc3);
++}
++
+ // function for calculate inner product between half a q4_1 block and 16 floats (yl), sumy is SUM(yl[i])
+ // il indicates where the q4 quants begin (0 or QK4_0/4)
+ // we assume that the yl's have been multiplied with the appropriate scale factor
+@@ -462,6 +478,69 @@ kernel void kernel_mul_mv_q2_0_f32(
+     kernel_mul_mv_q2_0_f32_impl<N_R0_Q2_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
++template<short NR0, typename args_t>
++void kernel_mul_mv_q4_0_f32_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    const short NSG = FC_mul_mv_nsg;
++    const int nb = args.ne00/QK4_0;
++
++    if (nb == 8) {
++        const int r0 = (tgpig.x*NSG + sgitg)*NR0;
++        const int r1 =  tgpig.y;
++        const int im =  tgpig.z;
++
++        const uint i12 = im%FC_mul_mv_ne12;
++        const uint i13 = im/FC_mul_mv_ne12;
++        const uint64_t offset1 = r1*args.nb11 + i12*args.nb12 + i13*args.nb13;
++        device const float * y = (device const float *) (src1 + offset1);
++
++        device const block_q4_0 * ax[NR0];
++        FOR_UNROLL (int row = 0; row < NR0; ++row) {
++            const int rr = min(r0 + row, args.ne01 - 1);
++            const uint64_t offset0 = rr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++            ax[row] = (device const block_q4_0 *) ((device char *) src0 + offset0);
++        }
++
++        const short ix = tiisg / 4;       // 0..7
++        const short il = (tiisg % 4) * 4; // 0, 4, 8, 12
++        device const float * yb = y + ix*QK4_0 + il;
++
++        float yl[8];
++        yl[0] = yb[0];
++        yl[1] = yb[1] / 256.f;
++        yl[2] = yb[2];
++        yl[3] = yb[3] / 256.f;
++        yl[4] = yb[16] / 16.f;
++        yl[5] = yb[17] / 4096.f;
++        yl[6] = yb[18] / 16.f;
++        yl[7] = yb[19] / 4096.f;
++        const float sumy = (yb[0] + yb[1] + yb[2] + yb[3]) + (yb[16] + yb[17] + yb[18] + yb[19]);
++
++        float sumf[NR0];
++        FOR_UNROLL (short row = 0; row < NR0; ++row) {
++            sumf[row] = block_q4_0_dot_y_quarter(ax[row] + ix, sumy, yl, il);
++        }
++
++        device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++        FOR_UNROLL (int row = 0; row < NR0; ++row) {
++            const float tot = simd_sum(sumf[row]);
++            if (tiisg == 0 && r0 + row < args.ne01) {
++                dst_f32[r0 + row] = tot;
++            }
++        }
++        return;
++    }
++
++    mul_vec_q_n_f32_impl<block_q4_0, NR0, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++
+ kernel void kernel_mul_mv_q4_0_f32(
+         constant ggml_metal_kargs_mul_mv & args,
+         device const char * src0,
+@@ -471,7 +550,72 @@ kernel void kernel_mul_mv_q4_0_f32(
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+-    mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++    kernel_mul_mv_q4_0_f32_impl<N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_0_f32_ksplit")]]
++kernel void kernel_mul_mv_q4_0_f32_ksplit(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    constexpr short NR0 = 2;
++    constexpr short NW = N_SIMDWIDTH;
++    constexpr short NQ = 16;
++    const short NSG = FC_mul_mv_nsg;
++
++    const int nb = args.ne00/QK4_0;
++    const int r0 = tgpig.x*NR0;
++    const int r1 = tgpig.y;
++    const int im = tgpig.z;
++
++    const uint i12 = im%FC_mul_mv_ne12;
++    const uint i13 = im/FC_mul_mv_ne12;
++    const uint64_t offset1 = r1*args.nb11 + i12*args.nb12 + i13*args.nb13;
++    device const float * y = (device const float *) (src1 + offset1);
++
++    device const block_q4_0 * ax[NR0];
++    FOR_UNROLL (int row = 0; row < NR0; ++row) {
++        const int rr = min(r0 + row, args.ne01 - 1);
++        const uint64_t offset0 = rr*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++        ax[row] = (device const block_q4_0 *) ((device char *) src0 + offset0);
++    }
++
++    float sumf[NR0] = {0.f};
++
++    const short ix = (tiisg/(NW/NQ));
++    const short il = (tiisg%(NW/NQ))*8;
++    const int ib0 = sgitg*NQ + ix;
++
++    float yl[16];
++    device const float * yb = y + ib0*QK4_0 + il;
++
++    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
++        float sumy[2] = { 0.f, 0.f };
++
++        FOR_UNROLL (short i = 0; i < 8; i += 2) {
++            sumy[0]  += yb[i +  0] + yb[i +  1];
++            yl[i + 0] = yb[i +  0];
++            yl[i + 1] = yb[i +  1]/256.f;
++
++            sumy[1]  += yb[i + 16] + yb[i + 17];
++            yl[i + 8] = yb[i + 16]/16.f;
++            yl[i + 9] = yb[i + 17]/4096.f;
++        }
++
++        FOR_UNROLL (short row = 0; row < NR0; row++) {
++            sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy[0] + sumy[1], yl, il);
++        }
++
++        yb += NSG*NQ*QK4_0;
++    }
++
++    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+ }
+ 
+ kernel void kernel_mul_mv_q4_1_f32(
+@@ -1386,57 +1530,112 @@ void kernel_mul_mv_q2_K_f32_impl(
+     device const block_q2_K * x = (device const block_q2_K *) (src0 + offset0);
+     device const float      * y = (device const float      *) (src1 + offset1);
+ 
+-    float yl[32];
+     float sumf[nr0]={0.f};
+ 
+-    const short ix = tiisg/8;  // 0...3
+-    const short it = tiisg%8;  // 0...7
+-    const short iq = it/4;     // 0 or 1
+-    const short ir = it%4;     // 0...3
+-    const short is = (8*ir)/16;// 0 or 1
+-
+-    device const float * y4 = y + ix * QK_K + 128 * iq + 8 * ir;
++    if (nb == 2) {
++        const short ix = tiisg / 16;  // 0 or 1
++        const short it = tiisg % 16;  // 0...15
++        const short iq = it / 8;      // 0 or 1
++        const short ir = it % 8;      // 0...7
++        const short is = ir / 4;      // 0 or 1
+ 
+-    for (int ib = ix; ib < nb; ib += 4) {
++        device const float * y4 = y + ix * QK_K + 128 * iq + 4 * ir;
++        float yl[16];
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+-        for (short i = 0; i < 8; ++i) {
+-            yl[i+ 0] = y4[i+ 0]; sumy[0] += yl[i+ 0];
+-            yl[i+ 8] = y4[i+32]; sumy[1] += yl[i+ 8];
+-            yl[i+16] = y4[i+64]; sumy[2] += yl[i+16];
+-            yl[i+24] = y4[i+96]; sumy[3] += yl[i+24];
++        FOR_UNROLL (short i = 0; i < 4; ++i) {
++            yl[i +  0] = y4[i +  0]; sumy[0] += yl[i +  0];
++            yl[i +  4] = y4[i + 32]; sumy[1] += yl[i +  4];
++            yl[i +  8] = y4[i + 64]; sumy[2] += yl[i +  8];
++            yl[i + 12] = y4[i + 96]; sumy[3] += yl[i + 12];
+         }
+ 
+-        device const uint8_t  * sc = (device const uint8_t  *)x[ib].scales + 8*iq + is;
+-        device const uint16_t * qs = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
+-        device const half     * dh = &x[ib].d;
++        device const uint8_t  * sc = (device const uint8_t  *)x[ix].scales + 8*iq + is;
++        device const uint16_t * qs = (device const uint16_t *)x[ix].qs + 16 * iq + 2 * ir;
++        device const half     * dh = &x[ix].d;
+ 
+-        for (short row = 0; row < nr0; row++) {
++        for (short row = 0; row < nr0 && first_row + row < args.ne0; row++) {
++            const uint16_t q0 = qs[0];
++            const uint16_t q1 = qs[1];
+             float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+             float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+-            for (int i = 0; i < 8; i += 2) {
+-                acc1[0] += yl[i+ 0] * (qs[i/2] & 0x0003);
+-                acc2[0] += yl[i+ 1] * (qs[i/2] & 0x0300);
+-                acc1[1] += yl[i+ 8] * (qs[i/2] & 0x000c);
+-                acc2[1] += yl[i+ 9] * (qs[i/2] & 0x0c00);
+-                acc1[2] += yl[i+16] * (qs[i/2] & 0x0030);
+-                acc2[2] += yl[i+17] * (qs[i/2] & 0x3000);
+-                acc1[3] += yl[i+24] * (qs[i/2] & 0x00c0);
+-                acc2[3] += yl[i+25] * (qs[i/2] & 0xc000);
+-            }
+-            float dall = dh[0];
+-            float dmin = dh[1] * 1.f/16.f;
+-            sumf[row] += dall * ((acc1[0] + 1.f/256.f * acc2[0]) * (sc[0] & 0xF) * 1.f/ 1.f +
+-                                 (acc1[1] + 1.f/256.f * acc2[1]) * (sc[2] & 0xF) * 1.f/ 4.f +
+-                                 (acc1[2] + 1.f/256.f * acc2[2]) * (sc[4] & 0xF) * 1.f/16.f +
+-                                 (acc1[3] + 1.f/256.f * acc2[3]) * (sc[6] & 0xF) * 1.f/64.f) -
+-                         dmin * (sumy[0] * (sc[0] & 0xF0) + sumy[1] * (sc[2] & 0xF0) + sumy[2] * (sc[4] & 0xF0) + sumy[3] * (sc[6] & 0xF0));
++
++            acc1[0] += yl[ 0] * (q0 & 0x0003) + yl[ 2] * (q1 & 0x0003);
++            acc2[0] += yl[ 1] * (q0 & 0x0300) + yl[ 3] * (q1 & 0x0300);
++            acc1[1] += yl[ 4] * (q0 & 0x000c) + yl[ 6] * (q1 & 0x000c);
++            acc2[1] += yl[ 5] * (q0 & 0x0c00) + yl[ 7] * (q1 & 0x0c00);
++            acc1[2] += yl[ 8] * (q0 & 0x0030) + yl[10] * (q1 & 0x0030);
++            acc2[2] += yl[ 9] * (q0 & 0x3000) + yl[11] * (q1 & 0x3000);
++            acc1[3] += yl[12] * (q0 & 0x00c0) + yl[14] * (q1 & 0x00c0);
++            acc2[3] += yl[13] * (q0 & 0xc000) + yl[15] * (q1 & 0xc000);
++
++            const uint8_t s0 = sc[0];
++            const uint8_t s2 = sc[2];
++            const uint8_t s4 = sc[4];
++            const uint8_t s6 = sc[6];
++            const float dall = dh[0];
++            const float dmin = dh[1] * 1.f/16.f;
++            sumf[row] += dall * ((acc1[0] + 1.f/256.f * acc2[0]) * (s0 & 0xF) * 1.f/ 1.f +
++                                 (acc1[1] + 1.f/256.f * acc2[1]) * (s2 & 0xF) * 1.f/ 4.f +
++                                 (acc1[2] + 1.f/256.f * acc2[2]) * (s4 & 0xF) * 1.f/16.f +
++                                 (acc1[3] + 1.f/256.f * acc2[3]) * (s6 & 0xF) * 1.f/64.f) -
++                         dmin * (sumy[0] * (s0 & 0xF0) + sumy[1] * (s2 & 0xF0) + sumy[2] * (s4 & 0xF0) + sumy[3] * (s6 & 0xF0));
+ 
+             qs += args.nb01/2;
+             sc += args.nb01;
+             dh += args.nb01/2;
+         }
++    } else {
++        float yl[32];
++
++        const short ix = tiisg/8;  // 0...3
++        const short it = tiisg%8;  // 0...7
++        const short iq = it/4;     // 0 or 1
++        const short ir = it%4;     // 0...3
++        const short is = (8*ir)/16;// 0 or 1
++
++        device const float * y4 = y + ix * QK_K + 128 * iq + 8 * ir;
++
++        for (int ib = ix; ib < nb; ib += 4) {
++            float4 sumy = {0.f, 0.f, 0.f, 0.f};
++            for (short i = 0; i < 8; ++i) {
++                yl[i+ 0] = y4[i+ 0]; sumy[0] += yl[i+ 0];
++                yl[i+ 8] = y4[i+32]; sumy[1] += yl[i+ 8];
++                yl[i+16] = y4[i+64]; sumy[2] += yl[i+16];
++                yl[i+24] = y4[i+96]; sumy[3] += yl[i+24];
++            }
+ 
+-        y4 += 4 * QK_K;
++            device const uint8_t  * sc = (device const uint8_t  *)x[ib].scales + 8*iq + is;
++            device const uint16_t * qs = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
++            device const half     * dh = &x[ib].d;
++
++            for (short row = 0; row < nr0 && first_row + row < args.ne0; row++) {
++                float4 acc1 = {0.f, 0.f, 0.f, 0.f};
++                float4 acc2 = {0.f, 0.f, 0.f, 0.f};
++                for (int i = 0; i < 8; i += 2) {
++                    acc1[0] += yl[i+ 0] * (qs[i/2] & 0x0003);
++                    acc2[0] += yl[i+ 1] * (qs[i/2] & 0x0300);
++                    acc1[1] += yl[i+ 8] * (qs[i/2] & 0x000c);
++                    acc2[1] += yl[i+ 9] * (qs[i/2] & 0x0c00);
++                    acc1[2] += yl[i+16] * (qs[i/2] & 0x0030);
++                    acc2[2] += yl[i+17] * (qs[i/2] & 0x3000);
++                    acc1[3] += yl[i+24] * (qs[i/2] & 0x00c0);
++                    acc2[3] += yl[i+25] * (qs[i/2] & 0xc000);
++                }
++                float dall = dh[0];
++                float dmin = dh[1] * 1.f/16.f;
++                sumf[row] += dall * ((acc1[0] + 1.f/256.f * acc2[0]) * (sc[0] & 0xF) * 1.f/ 1.f +
++                                     (acc1[1] + 1.f/256.f * acc2[1]) * (sc[2] & 0xF) * 1.f/ 4.f +
++                                     (acc1[2] + 1.f/256.f * acc2[2]) * (sc[4] & 0xF) * 1.f/16.f +
++                                     (acc1[3] + 1.f/256.f * acc2[3]) * (sc[6] & 0xF) * 1.f/64.f) -
++                             dmin * (sumy[0] * (sc[0] & 0xF0) + sumy[1] * (sc[2] & 0xF0) + sumy[2] * (sc[4] & 0xF0) + sumy[3] * (sc[6] & 0xF0));
++
++                qs += args.nb01/2;
++                sc += args.nb01;
++                dh += args.nb01/2;
++            }
++
++            y4 += 4 * QK_K;
++        }
+     }
+ 
+     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+@@ -3642,7 +3841,7 @@ template [[host_name("kernel_mul_mv_id_q8_0_f32")]]    kernel kernel_mul_mv_id_t
+ 
+ template [[host_name("kernel_mul_mv_id_q1_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0>>>;
+ template [[host_name("kernel_mul_mv_id_q2_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_0_f32_impl<N_R0_Q2_0>>>;
+-template [[host_name("kernel_mul_mv_id_q4_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0>>>;
++template [[host_name("kernel_mul_mv_id_q4_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_0_f32_impl<N_R0_Q4_0>>>;
+ template [[host_name("kernel_mul_mv_id_q4_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_1, N_R0_Q4_1>>>;
+ template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_0, N_R0_Q5_0>>>;
+ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_1, N_R0_Q5_1>>>;
 diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
 index 623de66..0e5ddfb 100644
 --- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
@@ -4540,7 +5240,7 @@ index 40ffe1e..58bf923 100644
              break;
          default:
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index dff1f31..37f60db 100644
+index dff1f31..a01fb6d 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -782,6 +782,18 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
@@ -4582,7 +5282,27 @@ index dff1f31..37f60db 100644
      };
  
      // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
-@@ -8277,6 +8293,70 @@ void ggml_set_loss(struct ggml_tensor * tensor) {
+@@ -6831,6 +6847,19 @@ struct ggml_tensor * ggml_dsv4_hc_post(
+     result->src[2] = post;
+     result->src[3] = comb;
+ 
++    ggml_set_op_params_i32(result, 0, 0);
++
++    return result;
++}
++
++struct ggml_tensor * ggml_dsv4_hc_post_gated(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * residual,
++        struct ggml_tensor  * post,
++        struct ggml_tensor  * comb) {
++    struct ggml_tensor * result = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
++    ggml_set_op_params_i32(result, 0, 1);
+     return result;
+ }
+ 
+@@ -8277,6 +8306,70 @@ void ggml_set_loss(struct ggml_tensor * tensor) {
      tensor->flags |= GGML_TENSOR_FLAG_LOSS;
  }
  
@@ -10838,7 +11558,7 @@ index 53e2304..97f2b98 100644
      ggml_tensor * inpL;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 215b78a..d6c495b 100644
+index 215b78a..60ad1ec 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -395,12 +395,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
@@ -10858,7 +11578,29 @@ index 215b78a..d6c495b 100644
      } else {
          ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
          gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
-@@ -463,6 +465,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -435,16 +437,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+     const int64_t hc = hparams.dsv4_hc_mult;
+     const int64_t nt = residual->ne[2];
+ 
+-    // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
+-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+-    w = ggml_scale(ctx0, w, 2.0f);
+-
+     ggml_tensor * cur = nullptr;
+     if (cparams.fused_dsv4_hc_post && il >= 0) {
+-        // identity comb: every stream adds the same block output, scaled by its own weight
+-        cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
++        // identity comb: every stream adds the same block output, scaled by 2*sigmoid(inject)
++        cur = ggml_dsv4_hc_post_gated(ctx0, block_out, residual, inject, nullptr);
+         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
+     } else {
++        // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
++        ggml_tensor * w = ggml_sigmoid(ctx0, inject);
++        w = ggml_scale(ctx0, w, 2.0f);
+         w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
+ 
+         ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
+@@ -463,6 +464,52 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
@@ -10911,7 +11653,7 @@ index 215b78a..d6c495b 100644
      auto * inp = build_inp_mem_hybrid();
  
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-@@ -475,6 +523,75 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -475,6 +522,75 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -10987,7 +11729,7 @@ index 215b78a..d6c495b 100644
      ggml_tensor * ple_emb = nullptr;
      if (hparams.ple_n_heads > 0) {
          ple_emb = build_inp_ple(mctx_hyb);
-@@ -553,7 +670,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -553,7 +669,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  il);
          cur = ffn_mix.cur;
  
@@ -11013,7 +11755,7 @@ index 215b78a..d6c495b 100644
          cb(cur, "ffn_out", il);
  
          res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-@@ -1228,7 +1362,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1228,7 +1361,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -11022,7 +11764,7 @@ index 215b78a..d6c495b 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1251,7 +1385,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1251,7 +1384,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              LLM_FFN_SILU, true,
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
@@ -11032,7 +11774,7 @@ index 215b78a..d6c495b 100644
      cb(moe_out, "ffn_moe_out", il);
  
      // shared experts, as in the Qwen3Next reference
-@@ -1298,10 +1433,16 @@ public:
+@@ -1298,10 +1432,16 @@ public:
  
      bool can_reuse(const llm_graph_params & params) override {
          mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
@@ -11051,7 +11793,7 @@ index 215b78a..d6c495b 100644
  
      const llama_model & model;
  
-@@ -1310,6 +1451,8 @@ public:
+@@ -1310,6 +1450,8 @@ public:
  
      // scratch, reused across set_input() calls
      std::vector<llama_token> prev;
@@ -11060,7 +11802,7 @@ index 215b78a..d6c495b 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1333,7 +1476,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1333,7 +1475,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      const int64_t eos      = hparams.ple_eos_token_id;
      const int64_t n_prev   = n_gram - 1;
  
@@ -11070,7 +11812,7 @@ index 215b78a..d6c495b 100644
  
      GGML_ASSERT(mctx != nullptr);
  
-@@ -1373,9 +1517,16 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1373,9 +1516,16 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -11089,7 +11831,7 @@ index 215b78a..d6c495b 100644
          const bool prefetch = model.can_prefetch.count(ple);
          if (prefetch) {
              llama_prefetch_rows(ple, idx.data(), idx.size());
-@@ -1427,6 +1578,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1427,6 +1577,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      // the attention cells see every ubatch regardless of the layer types
      auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
  
