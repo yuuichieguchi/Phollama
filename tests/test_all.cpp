@@ -4302,8 +4302,8 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
         const uint64_t qwen4_moe_elems = 32212254720ULL;
         const uint64_t qwen4_dense = 5ULL * kGiB;
         CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 26ULL * kGiB, 32ULL * kGiB) == "q4_0");
-        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 22ULL * kGiB, 32ULL * kGiB) == "mixed");
-        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 14ULL * kGiB, 32ULL * kGiB) == "mixed");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 20ULL * kGiB, 32ULL * kGiB) == "mixed");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 14ULL * kGiB, 32ULL * kGiB) == "q2_k");
         CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 6ULL * kGiB, 16ULL * kGiB) == "q2_k");
         CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 0, 0) == "mixed");
 
