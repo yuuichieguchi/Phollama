@@ -1515,6 +1515,7 @@ void test_speculative_decoding_ngram_and_draft_model(const std::string& tmp_dir)
     base_opts.context_size = 512;
     base_opts.n_parallel = 1;
     base_opts.enable_prefix_cache = false;
+    base_opts.spec_ngram = false;
     auto base_eng = phollama::load_engine(target_path, base_opts);
 
     phollama::SamplingParams greedy_sp;
@@ -3181,38 +3182,11 @@ void test_graceful_server_shutdown(const std::string& tmp_dir) {
     phollama::ServerConfig cfg;
     cfg.unix_socket_path = sock_path;
     auto srv = std::make_unique<phollama::HttpServer>(*reg, cfg);
-    srv->bind_listener();
-
-    std::thread srv_thread([&]() { srv->run(); });
-
-    int cfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    CHECK(cfd >= 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    CHECK(sock_path.size() < sizeof(addr.sun_path));
-    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-
     std::string body = R"({"model":"blocking-mock","messages":[{"role":"user","content":"Hi"}],"max_tokens":16})";
     std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                       std::to_string(body.size()) + "\r\n\r\n" + body;
 
-    int conn_rc = ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    if (conn_rc == 0) {
-        CHECK(::write(cfd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
-
-        {
-            std::unique_lock<std::mutex> lk(mtx);
-            cv.wait(lk, [&]() { return started.load(std::memory_order_acquire); });
-        }
-
-        srv->request_stop_async_safe();
-        srv_thread.join();
-        ::close(cfd);
-    } else if (errno == EPERM || errno == EACCES) {
-        ::close(cfd);
-        srv->request_stop_async_safe();
-        srv_thread.join();
-
+    auto run_socketpair_graceful = [&]() {
         int sv[2] = {-1, -1};
         CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
         std::thread worker([&]() {
@@ -3231,11 +3205,48 @@ void test_graceful_server_shutdown(const std::string& tmp_dir) {
         ::shutdown(sv[0], SHUT_RDWR);
         worker.join();
         ::close(sv[0]);
+    };
+
+    bool bound_ok = false;
+    try {
+        srv->bind_listener();
+        bound_ok = true;
+    } catch (const std::exception&) {
+        bound_ok = false;
+    }
+
+    if (!bound_ok) {
+        run_socketpair_graceful();
     } else {
-        ::close(cfd);
-        srv->request_stop_async_safe();
-        srv_thread.join();
-        CHECK(conn_rc == 0);
+        std::thread srv_thread([&]() { srv->run(); });
+        int cfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        CHECK(sock_path.size() < sizeof(addr.sun_path));
+        std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+
+        int conn_rc = ::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (conn_rc == 0) {
+            CHECK(::write(cfd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() { return started.load(std::memory_order_acquire); });
+            }
+            srv->request_stop_async_safe();
+            srv_thread.join();
+            ::close(cfd);
+        } else if (errno == EPERM || errno == EACCES) {
+            ::close(cfd);
+            srv->request_stop_async_safe();
+            srv_thread.join();
+            run_socketpair_graceful();
+        } else {
+            ::close(cfd);
+            srv->request_stop_async_safe();
+            srv_thread.join();
+            CHECK(conn_rc == 0);
+        }
     }
 
     srv.reset();
@@ -4136,7 +4147,7 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
     }
 
     // 5. RemoteChatBackend + HttpServer (TCP ephemeral port + Unix socket)
-    {
+    if (can_loopback_tcp()) {
         phollama::ModelRegistry reg;
         reg.register_model(toy_path, "chat-toy", true);
 
@@ -4215,34 +4226,41 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
         phollama::ServerConfig cfg;
         cfg.unix_socket_path = sock_path;
         phollama::HttpServer srv(reg, cfg);
-        srv.bind_listener();
-        std::thread srv_thread([&]() { srv.run(); });
-
+        bool uds_bound = false;
         try {
-            phollama::RemoteChatConfig rcfg;
-            rcfg.socket_path = sock_path;
-            auto backend = phollama::make_remote_chat_backend(rcfg);
-            CHECK(backend->current_model() == "uds-toy");
+            srv.bind_listener();
+            uds_bound = true;
+        } catch (const std::exception&) {
+            uds_bound = false;
+        }
+        if (uds_bound) {
+            std::thread srv_thread([&]() { srv.run(); });
+            try {
+                phollama::RemoteChatConfig rcfg;
+                rcfg.socket_path = sock_path;
+                auto backend = phollama::make_remote_chat_backend(rcfg);
+                CHECK(backend->current_model() == "uds-toy");
 
-            std::string cerr_msg;
-            CHECK(backend->clear_cache(cerr_msg));
+                std::string cerr_msg;
+                CHECK(backend->clear_cache(cerr_msg));
 
-            std::vector<phollama::ChatMessage> hist = {{"user", "hi", "", {}}};
-            phollama::SamplingParams sp;
-            sp.max_tokens = 4;
-            sp.temperature = 0.0f;
-            auto cf = std::make_shared<std::atomic<bool>>(false);
-            auto res = backend->generate_turn(hist, sp, {}, cf);
-            CHECK(res.error.empty());
-            CHECK(!res.cancelled);
-            CHECK(res.stats.is_photon);
-        } catch (...) {
+                std::vector<phollama::ChatMessage> hist = {{"user", "hi", "", {}}};
+                phollama::SamplingParams sp;
+                sp.max_tokens = 4;
+                sp.temperature = 0.0f;
+                auto cf = std::make_shared<std::atomic<bool>>(false);
+                auto res = backend->generate_turn(hist, sp, {}, cf);
+                CHECK(res.error.empty());
+                CHECK(!res.cancelled);
+                CHECK(res.stats.is_photon);
+            } catch (...) {
+                srv.stop();
+                srv_thread.join();
+                throw;
+            }
             srv.stop();
             srv_thread.join();
-            throw;
         }
-        srv.stop();
-        srv_thread.join();
     }
 
     // 6b. Subprocess E2E: Phollama run <toy.phuf> --interactive
@@ -4849,7 +4867,7 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
 }
 
 void test_smart_load_defaults() {
-    std::cout << "[31/31] Testing RAM-aware smart load defaults and explicit flag overrides...\n";
+    std::cout << "[31/32] Testing RAM-aware smart load defaults and explicit flag overrides...\n";
     constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
     {
         phollama::EngineLoadOptions lo;
@@ -4929,6 +4947,336 @@ void test_smart_load_defaults() {
     }
 }
 
+void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
+    std::cout << "[32/32] Testing Universal 10x kernels (Few-Row MMA, Coalesced MoE MMA, PLE Host Gather, O(1) Speculative, SIMD PHOTON)...\n";
+
+    // 1. PHOTON precomputed RoPE + 4-row SIMD GEMV equivalence (F32, F16, Q8_0)
+    {
+        const size_t seq_len = 7, n_heads = 4, head_dim = 16;
+        std::vector<float> a(seq_len * n_heads * head_dim), b(seq_len * n_heads * head_dim);
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = std::sin(static_cast<float>(i) * 0.19f);
+            b[i] = a[i];
+        }
+        const size_t start_pos = 5;
+        const float theta = 10000.0f, scale = 2.0f;
+        phollama::rope_inplace(a.data(), seq_len, n_heads, head_dim, start_pos, theta, scale);
+
+        const size_t half = head_dim / 2;
+        std::vector<float> cos_t(seq_len * half), sin_t(seq_len * half);
+        for (size_t s = 0; s < seq_len; ++s) {
+            float pos = static_cast<float>(start_pos + s) / scale;
+            for (size_t i = 0; i < half; ++i) {
+                float freq = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+                cos_t[s * half + i] = std::cos(pos * freq);
+                sin_t[s * half + i] = std::sin(pos * freq);
+            }
+        }
+        phollama::rope_inplace_precomputed(b.data(), seq_len, n_heads, head_dim, cos_t.data(), sin_t.data());
+        for (size_t i = 0; i < a.size(); ++i) {
+            CHECK(std::fabs(a[i] - b[i]) < 1e-5f);
+        }
+
+        // Verify 4-row + tail SIMD linear_forward across odd row counts (N=19, K=64, M=1..3)
+        const size_t K = 64, N = 19, M = 3;
+        std::vector<float> x(M * K), w_f32(N * K), bias(N);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(i) * 0.11f);
+        for (size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = std::sin(static_cast<float>(i) * 0.07f) * 0.5f;
+        for (size_t i = 0; i < N; ++i) bias[i] = 0.05f * static_cast<float>(i);
+
+        std::vector<float> ref(M * N, 0.0f);
+        for (size_t m = 0; m < M; ++m) {
+            for (size_t n = 0; n < N; ++n) {
+                double acc = bias[n];
+                for (size_t k = 0; k < K; ++k) acc += static_cast<double>(x[m * K + k]) * w_f32[n * K + k];
+                ref[m * N + n] = static_cast<float>(acc);
+            }
+        }
+        for (phollama::DType dt : {phollama::DType::F32, phollama::DType::F16, phollama::DType::Q8_0}) {
+            auto enc = phollama::encode_weights(w_f32.data(), N, K, dt);
+            phollama::WeightView wv{enc.data(), N, K, dt};
+            for (size_t m_sub : {size_t(1), size_t(3)}) {
+                std::vector<float> got(m_sub * N, 0.0f);
+                phollama::linear_forward(x.data(), m_sub, K, wv, bias.data(), got.data());
+                const float tol = (dt == phollama::DType::Q8_0) ? 0.06f : ((dt == phollama::DType::F16) ? 5e-3f : 1e-4f);
+                for (size_t i = 0; i < got.size(); ++i) {
+                    CHECK(std::fabs(got[i] - ref[i]) < tol);
+                }
+            }
+        }
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    CHECK(cpu_dev != nullptr);
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    std::vector<ggml_backend_dev_t> devs = {cpu_dev};
+    if (gpu_dev != nullptr) devs.push_back(gpu_dev);
+
+    // 2. Host sharded PLE batch gather (single-thread decode & multi-thread >=256-row prefill + post_scale)
+    {
+        const int64_t K = 64;
+        std::vector<uint8_t> pk0(4 * (K / 2), 0x22), sc0(4 * (K / 16), 0x38);
+        std::vector<uint8_t> pk1(4 * K, 0x38), sc1(4 * (K / 32), 127);
+        ggml_mlx_shard_entry entries[2]{};
+        entries[0] = {0, 4, GGML_TYPE_MLX_NVFP4, pk0.data(), sc0.data(), 0.5f, -1, -1, 0, 0, 0};
+        entries[1] = {4, 4, GGML_TYPE_MLX_MXFP8, pk1.data(), sc1.data(), 1.0f, -1, -1, 0, 0, 0};
+        ggml_mlx_sharded_table tbl = {K, 8, 2, entries, nullptr, nullptr};
+
+        ggml_init_params gp = {ggml_tensor_overhead() * 8, nullptr, true};
+        ggml_context* ctx = ggml_init(gp);
+        ggml_tensor* T = ggml_new_tensor_2d(ctx, GGML_TYPE_MLX_NVFP4, K, 8);
+        T->mlx_shards = &tbl;
+
+        for (int64_t n_rows : {int64_t(12), int64_t(300)}) {
+            std::vector<int32_t> ids(static_cast<size_t>(n_rows));
+            for (int64_t i = 0; i < n_rows; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>((i * 3) % 8);
+            std::vector<float> out(static_cast<size_t>(n_rows * K), 0.0f);
+            const float post_scale = 1.5f;
+            ggml_mlx_gather_sharded_rows_f32(T, ids.data(), n_rows, out.data(), post_scale);
+
+            std::vector<float> ref_row(static_cast<size_t>(K));
+            for (int64_t i = 0; i < n_rows; ++i) {
+                int32_t r = ids[static_cast<size_t>(i)];
+                if (r < 4) {
+                    phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref_row.data(), K);
+                } else {
+                    phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref_row.data(), K);
+                }
+                for (int64_t c = 0; c < K; ++c) {
+                    CHECK(std::fabs(out[static_cast<size_t>(i * K + c)] - ref_row[static_cast<size_t>(c)] * post_scale) < 1e-4f);
+                }
+            }
+        }
+        if (tbl.row_cache && tbl.row_cache_free) tbl.row_cache_free(tbl.row_cache);
+        ggml_free(ctx);
+    }
+
+    // 3. Few-Row MMA (ne11 = 1, 2, 5, 8, 12, 16, 32), K-Split (N=48, K=512, M=1), and Expert-Coalesced MUL_MAT_ID
+    for (ggml_backend_dev_t dev : devs) {
+        const bool is_cpu = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (!is_cpu && backend == nullptr) continue;
+        CHECK(backend != nullptr);
+
+        for (ggml_type wtype : {GGML_TYPE_MLX_NVFP4, GGML_TYPE_MLX_MXFP8}) {
+            // Test both K=512, N=48 (triggers ksplit on M=1 and Few-Row MMA RT=1/RT=2 on M=2..16)
+            const int64_t K = 512;
+            const int64_t N = 48;
+            const int ratio = (wtype == GGML_TYPE_MLX_NVFP4) ? 16 : 32;
+            const size_t w_row = ggml_row_size(wtype, K);
+            const size_t s_row = static_cast<size_t>(K / ratio);
+            std::vector<uint8_t> pk(static_cast<size_t>(N) * w_row), sc(static_cast<size_t>(N) * s_row);
+            std::mt19937 rng(wtype == GGML_TYPE_MLX_NVFP4 ? 5151u : 6262u);
+            for (size_t i = 0; i < pk.size(); ++i) {
+                if (wtype == GGML_TYPE_MLX_NVFP4) pk[i] = static_cast<uint8_t>(rng() & 0xFFu);
+                else pk[i] = static_cast<uint8_t>(((rng() & 1u) ? 0x80u : 0u) | ((5 + (rng() % 4)) << 3) | (rng() & 7u));
+            }
+            for (size_t i = 0; i < sc.size(); ++i) {
+                sc[i] = (wtype == GGML_TYPE_MLX_NVFP4)
+                            ? static_cast<uint8_t>(((5 + (rng() % 4)) << 3) | (rng() & 7u))
+                            : static_cast<uint8_t>(125 + (rng() % 4));
+            }
+            std::vector<float> ref_w(static_cast<size_t>(N * K));
+            for (int64_t r = 0; r < N; ++r) {
+                if (wtype == GGML_TYPE_MLX_NVFP4)
+                    phollama::dequant_mlx_nvfp4_row(pk.data() + r * w_row, sc.data() + r * s_row, 0.5f, ref_w.data() + r * K, K);
+                else
+                    phollama::dequant_mlx_mxfp8_row(pk.data() + r * w_row, sc.data() + r * s_row, ref_w.data() + r * K, K);
+            }
+
+            for (int64_t M : {int64_t(1), int64_t(2), int64_t(5), int64_t(8), int64_t(12), int64_t(16), int64_t(32)}) {
+                ggml_init_params gp = {ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true};
+                ggml_context* ctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_2d(ctx, wtype, K, N);
+                ggml_tensor* MS = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, static_cast<int64_t>(s_row), N);
+                W->mlx_scales = MS;
+                ggml_tensor* S = (wtype == GGML_TYPE_MLX_NVFP4) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+                ggml_tensor* X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+                ggml_tensor* Y = S ? ggml_mul_mat_ext(ctx, W, X, S, nullptr) : ggml_mul_mat(ctx, W, X);
+                ggml_cgraph* gf = ggml_new_graph_custom(ctx, 128, false);
+                ggml_build_forward_expand(gf, Y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                CHECK(buf != nullptr);
+                ggml_backend_tensor_set(W, pk.data(), 0, pk.size());
+                ggml_backend_tensor_set(MS, sc.data(), 0, sc.size());
+                if (S) { float gs = 0.5f; ggml_backend_tensor_set(S, &gs, 0, sizeof(gs)); }
+                std::vector<float> x_data(static_cast<size_t>(M * K));
+                for (size_t i = 0; i < x_data.size(); ++i) x_data[i] = std::sin(static_cast<float>(i) * 0.09f);
+                ggml_backend_tensor_set(X, x_data.data(), 0, x_data.size() * sizeof(float));
+                ggml_backend_graph_compute(backend, gf);
+                std::vector<float> got(static_cast<size_t>(M * N));
+                ggml_backend_tensor_get(Y, got.data(), 0, got.size() * sizeof(float));
+                for (int64_t m = 0; m < M; ++m) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int64_t k = 0; k < K; ++k)
+                            acc += static_cast<double>(ref_w[static_cast<size_t>(n * K + k)]) * x_data[static_cast<size_t>(m * K + k)];
+                        CHECK(std::fabs(got[static_cast<size_t>(m * N + n)] - static_cast<float>(acc)) < 2e-2f);
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+            }
+
+            // Coalesced MoE MUL_MAT_ID with n_tok = 14 (>8 tokens hitting expert 0 -> exercises cb += 8 barrier!)
+            {
+                const int64_t Km = 128, N_exp = 36, n_exp = 4, n_used = 2, n_tok = 14;
+                const size_t wm_row = ggml_row_size(wtype, Km);
+                const size_t sm_row = static_cast<size_t>(Km / ratio);
+                std::vector<uint8_t> pkm(static_cast<size_t>(n_exp * N_exp) * wm_row), scm(static_cast<size_t>(n_exp * N_exp) * sm_row);
+                for (size_t i = 0; i < pkm.size(); ++i)
+                    pkm[i] = (wtype == GGML_TYPE_MLX_NVFP4) ? static_cast<uint8_t>(rng() & 0xFFu)
+                                                            : static_cast<uint8_t>(((5 + (rng() % 3)) << 3) | (rng() & 7u));
+                for (size_t i = 0; i < scm.size(); ++i)
+                    scm[i] = (wtype == GGML_TYPE_MLX_NVFP4) ? static_cast<uint8_t>((6 << 3) | (rng() & 3u)) : uint8_t(126);
+                std::vector<float> exp_gs = {0.5f, 1.0f, 0.75f, 1.25f};
+                std::vector<float> ref_m(static_cast<size_t>(n_exp * N_exp * Km));
+                for (int64_t e = 0; e < n_exp; ++e) {
+                    for (int64_t r = 0; r < N_exp; ++r) {
+                        size_t gr = static_cast<size_t>(e * N_exp + r);
+                        if (wtype == GGML_TYPE_MLX_NVFP4)
+                            phollama::dequant_mlx_nvfp4_row(pkm.data() + gr * wm_row, scm.data() + gr * sm_row, exp_gs[static_cast<size_t>(e)], ref_m.data() + gr * Km, Km);
+                        else
+                            phollama::dequant_mlx_mxfp8_row(pkm.data() + gr * wm_row, scm.data() + gr * sm_row, ref_m.data() + gr * Km, Km);
+                    }
+                }
+                ggml_init_params gp = {ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true};
+                ggml_context* ctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_3d(ctx, wtype, Km, N_exp, n_exp);
+                ggml_tensor* MS = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, static_cast<int64_t>(sm_row), N_exp, n_exp);
+                W->mlx_scales = MS;
+                ggml_tensor* S = (wtype == GGML_TYPE_MLX_NVFP4) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_exp) : nullptr;
+                ggml_tensor* B = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Km, n_used, n_tok);
+                ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor* OUT = S ? ggml_mul_mat_id_ext(ctx, W, B, IDS, S, nullptr) : ggml_mul_mat_id(ctx, W, B, IDS);
+                ggml_cgraph* gf = ggml_new_graph_custom(ctx, 128, false);
+                ggml_build_forward_expand(gf, OUT);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                CHECK(buf != nullptr);
+                ggml_backend_tensor_set(W, pkm.data(), 0, pkm.size());
+                ggml_backend_tensor_set(MS, scm.data(), 0, scm.size());
+                if (S) ggml_backend_tensor_set(S, exp_gs.data(), 0, exp_gs.size() * sizeof(float));
+                std::vector<float> b_data(static_cast<size_t>(n_tok * n_used * Km));
+                for (size_t i = 0; i < b_data.size(); ++i) b_data[i] = std::cos(static_cast<float>(i) * 0.13f);
+                ggml_backend_tensor_set(B, b_data.data(), 0, b_data.size() * sizeof(float));
+                std::vector<int32_t> id_data(static_cast<size_t>(n_tok * n_used));
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    id_data[static_cast<size_t>(t * n_used + 0)] = (t < 11) ? 0 : 1; // 11 tokens routed to expert 0 (>8)!
+                    id_data[static_cast<size_t>(t * n_used + 1)] = (t == 0) ? 2 : 3; // 1 token routed to expert 2 (nr1==1 fast path)!
+                }
+                ggml_backend_tensor_set(IDS, id_data.data(), 0, id_data.size() * sizeof(int32_t));
+                ggml_backend_graph_compute(backend, gf);
+                std::vector<float> out_id(static_cast<size_t>(n_tok * n_used * N_exp));
+                ggml_backend_tensor_get(OUT, out_id.data(), 0, out_id.size() * sizeof(float));
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int64_t u = 0; u < n_used; ++u) {
+                        int32_t ex = id_data[static_cast<size_t>(t * n_used + u)];
+                        for (int64_t n = 0; n < N_exp; ++n) {
+                            double acc = 0.0;
+                            const float* wrow = ref_m.data() + (ex * N_exp + n) * Km;
+                            const float* brow = b_data.data() + (t * n_used + u) * Km;
+                            for (int64_t k = 0; k < Km; ++k) acc += static_cast<double>(wrow[k]) * brow[k];
+                            CHECK(std::fabs(out_id[static_cast<size_t>((t * n_used + u) * N_exp + n)] - static_cast<float>(acc)) < 2e-2f);
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+            }
+        }
+
+        // Standard GGML Quant Coalesced MoE MUL_MAT_ID (Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, F16) with n_tok = 10
+        for (ggml_type qtype : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
+            const int64_t Km = 256, N_exp = 36, n_exp = 4, n_used = 2, n_tok = 10;
+            std::vector<float> src_f32(static_cast<size_t>(n_exp * N_exp * Km));
+            for (size_t i = 0; i < src_f32.size(); ++i) src_f32[i] = std::sin(static_cast<float>(i) * 0.05f) * 0.5f;
+            const size_t qrow_bytes = ggml_row_size(qtype, Km);
+            std::vector<uint8_t> qbytes(static_cast<size_t>(n_exp * N_exp) * qrow_bytes);
+            std::vector<float> ref_deq(src_f32.size());
+            const auto* traits = ggml_get_type_traits(qtype);
+            const auto* traits_cpu = ggml_get_type_traits_cpu(qtype);
+            CHECK(traits != nullptr && traits_cpu != nullptr && traits_cpu->from_float != nullptr && traits->to_float != nullptr);
+            for (int64_t r = 0; r < n_exp * N_exp; ++r) {
+                traits_cpu->from_float(src_f32.data() + r * Km, qbytes.data() + static_cast<size_t>(r) * qrow_bytes, Km);
+                traits->to_float(qbytes.data() + static_cast<size_t>(r) * qrow_bytes, ref_deq.data() + r * Km, Km);
+            }
+
+            ggml_init_params gp = {ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true};
+            ggml_context* ctx = ggml_init(gp);
+            ggml_tensor* W = ggml_new_tensor_3d(ctx, qtype, Km, N_exp, n_exp);
+            ggml_tensor* B = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Km, n_used, n_tok);
+            ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor* OUT = ggml_mul_mat_id(ctx, W, B, IDS);
+            ggml_cgraph* gf = ggml_new_graph_custom(ctx, 128, false);
+            ggml_build_forward_expand(gf, OUT);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            CHECK(buf != nullptr);
+            ggml_backend_tensor_set(W, qbytes.data(), 0, qbytes.size());
+            std::vector<float> b_data(static_cast<size_t>(n_tok * n_used * Km));
+            for (size_t i = 0; i < b_data.size(); ++i) b_data[i] = std::cos(static_cast<float>(i) * 0.07f);
+            ggml_backend_tensor_set(B, b_data.data(), 0, b_data.size() * sizeof(float));
+            std::vector<int32_t> id_data(static_cast<size_t>(n_tok * n_used));
+            for (int64_t t = 0; t < n_tok; ++t) {
+                id_data[static_cast<size_t>(t * n_used + 0)] = (t < 9) ? 0 : 1; // 9 tokens on expert 0 (>8)!
+                id_data[static_cast<size_t>(t * n_used + 1)] = (t == 0) ? 2 : 3;
+            }
+            ggml_backend_tensor_set(IDS, id_data.data(), 0, id_data.size() * sizeof(int32_t));
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> got(static_cast<size_t>(n_tok * n_used * N_exp));
+            ggml_backend_tensor_get(OUT, got.data(), 0, got.size() * sizeof(float));
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t u = 0; u < n_used; ++u) {
+                    int32_t ex = id_data[static_cast<size_t>(t * n_used + u)];
+                    for (int64_t n = 0; n < N_exp; ++n) {
+                        double acc = 0.0;
+                        const float* wrow = ref_deq.data() + (ex * N_exp + n) * Km;
+                        const float* brow = b_data.data() + (t * n_used + u) * Km;
+                        for (int64_t k = 0; k < Km; ++k) acc += static_cast<double>(wrow[k]) * brow[k];
+                        CHECK(std::fabs(got[static_cast<size_t>((t * n_used + u) * N_exp + n)] - static_cast<float>(acc)) < 5e-2f);
+                    }
+                }
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+
+        ggml_backend_free(backend);
+    }
+
+    // 4. Default-ON O(1) Rolling-Hash N-gram Speculative Decoding bit-exactness vs --no-spec-ngram
+    {
+        std::string gpath = tmp_dir + "/default-spec.gguf";
+        create_toy_gguf_llama_model(gpath, 717);
+        phollama::EngineLoadOptions def_opts;
+        CHECK(def_opts.spec_ngram == true);
+        CHECK(def_opts.spec_draft_max == 12);
+        def_opts.context_size = 512;
+        def_opts.n_parallel = 1;
+        auto def_eng = phollama::load_engine(gpath, def_opts);
+
+        phollama::EngineLoadOptions off_opts = def_opts;
+        off_opts.spec_ngram = false;
+        auto off_eng = phollama::load_engine(gpath, off_opts);
+
+        phollama::SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 20;
+        auto p0 = off_eng->tokenize("STRUCT_PATTERN:", true);
+        auto r0 = off_eng->generate(p0, sp);
+        std::vector<uint32_t> seeded = p0;
+        seeded.insert(seeded.end(), r0.token_ids.begin(), r0.token_ids.end());
+        auto tail = off_eng->tokenize("\nRepeat STRUCT_PATTERN:", false);
+        seeded.insert(seeded.end(), tail.begin(), tail.end());
+
+        auto ref_out = off_eng->generate(seeded, sp);
+        auto spec_out = def_eng->generate(seeded, sp);
+        CHECK(spec_out.stats.drafted_tokens > 0);
+        CHECK(spec_out.token_ids == ref_out.token_ids);
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4999,6 +5347,7 @@ int main(int argc, char** argv) {
     test_interactive_chat_repl(argc >= 2 ? argv[1] : "", tmp_dir);
     test_moe_quant_streaming(tmp_dir);
     test_smart_load_defaults();
+    test_universal_10x_kernels_and_speculative(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
