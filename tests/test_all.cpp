@@ -4500,6 +4500,87 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
 #endif
 }
 
+void test_smart_load_defaults() {
+    std::cout << "[31/31] Testing RAM-aware smart load defaults and explicit flag overrides...\n";
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    {
+        phollama::EngineLoadOptions lo;
+        phollama::ExplicitEngineOptions eo;
+        auto tr = phollama::apply_smart_load_defaults(
+            lo, eo, phollama::ModelFormat::OllamaManifest, true, 33ULL * kGiB, 32ULL * kGiB);
+        CHECK(tr.applied);
+        CHECK(lo.moe_quant == "auto");
+        CHECK(lo.lazy_mode == "on");
+        CHECK(lo.cache_type_k == "q8_0");
+        CHECK(lo.cache_type_v == "q8_0");
+        CHECK(lo.n_parallel == 1);
+        CHECK(lo.context_size == 4096);
+    }
+    {
+        // 60-70% RAM SafeTensors selects ctx=8192 instead of 4096
+        phollama::EngineLoadOptions lo;
+        phollama::ExplicitEngineOptions eo;
+        auto tr = phollama::apply_smart_load_defaults(
+            lo, eo, phollama::ModelFormat::SafeTensors, true, 20ULL * kGiB, 32ULL * kGiB);
+        CHECK(tr.applied);
+        CHECK(lo.moe_quant == "auto");
+        CHECK(lo.context_size == 8192);
+    }
+    {
+        // Explicit --cpu-moe keeps moe_quant="none"
+        phollama::EngineLoadOptions lo;
+        lo.cpu_moe = true;
+        phollama::ExplicitEngineOptions eo;
+        eo.cpu_moe = true;
+        auto tr = phollama::apply_smart_load_defaults(
+            lo, eo, phollama::ModelFormat::OllamaManifest, true, 33ULL * kGiB, 32ULL * kGiB);
+        CHECK(tr.applied);
+        CHECK(lo.moe_quant == "none");
+        CHECK(lo.lazy_mode == "on");
+    }
+    {
+        // Explicit --moe-quant, --ctx-size, --cache-type-k preserved
+        phollama::EngineLoadOptions lo;
+        lo.moe_quant = "none";
+        lo.context_size = 16384;
+        lo.cache_type_k = "f16";
+        phollama::ExplicitEngineOptions eo;
+        eo.moe_quant = true;
+        eo.context_size = true;
+        eo.cache_type_k = true;
+        auto tr = phollama::apply_smart_load_defaults(
+            lo, eo, phollama::ModelFormat::SafeTensors, true, 33ULL * kGiB, 32ULL * kGiB);
+        CHECK(tr.applied);
+        CHECK(lo.moe_quant == "none");
+        CHECK(lo.context_size == 16384);
+        CHECK(lo.cache_type_k == "f16");
+        CHECK(lo.cache_type_v == "q8_0");
+    }
+    {
+        // Large GGUF (>= 70% RAM) sets q8_0 KV + parallel=1 + ctx=4096, keeps moe_quant="none"
+        phollama::EngineLoadOptions lo;
+        phollama::ExplicitEngineOptions eo;
+        auto tr = phollama::apply_smart_load_defaults(
+            lo, eo, phollama::ModelFormat::Gguf, false, 28ULL * kGiB, 32ULL * kGiB);
+        CHECK(tr.applied);
+        CHECK(lo.moe_quant == "none");
+        CHECK(lo.cache_type_k == "q8_0");
+        CHECK(lo.cache_type_v == "q8_0");
+        CHECK(lo.n_parallel == 1);
+        CHECK(lo.context_size == 4096);
+    }
+    {
+        // Small model relative to RAM leaves options untouched
+        phollama::EngineLoadOptions lo;
+        phollama::ExplicitEngineOptions eo;
+        auto tr = phollama::apply_smart_load_defaults(
+            lo, eo, phollama::ModelFormat::SafeTensors, true, 2ULL * kGiB, 32ULL * kGiB);
+        CHECK(!tr.applied);
+        CHECK(lo.moe_quant == "none");
+        CHECK(lo.context_size == 0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4569,6 +4650,7 @@ int main(int argc, char** argv) {
     test_self_updater(tmp_dir);
     test_interactive_chat_repl(argc >= 2 ? argv[1] : "", tmp_dir);
     test_moe_quant_streaming(tmp_dir);
+    test_smart_load_defaults();
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

@@ -2753,6 +2753,121 @@ std::vector<DiscoveredOllamaModel> discover_ollama_models(const std::string& sto
     return result;
 }
 
+void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
+    avail_ram_out = 0;
+    total_ram_out = 0;
+#if defined(__APPLE__)
+    size_t sz = sizeof(total_ram_out);
+    ::sysctlbyname("hw.memsize", &total_ram_out, &sz, nullptr, 0);
+    vm_size_t page_sz = 16384;
+    ::host_page_size(::mach_host_self(), &page_sz);
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
+                           reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
+        avail_ram_out = (static_cast<uint64_t>(vm.free_count) +
+                         static_cast<uint64_t>(vm.inactive_count) +
+                         static_cast<uint64_t>(vm.speculative_count) +
+                         static_cast<uint64_t>(vm.purgeable_count)) *
+                        static_cast<uint64_t>(page_sz);
+    }
+#elif !defined(_WIN32)
+    const long pg_sz = ::sysconf(_SC_PAGESIZE);
+    const long phys_pg = ::sysconf(_SC_PHYS_PAGES);
+    const long av_pg = ::sysconf(_SC_AVPHYS_PAGES);
+    if (pg_sz > 0 && phys_pg > 0) total_ram_out = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(phys_pg);
+    if (pg_sz > 0 && av_pg > 0) avail_ram_out = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(av_pg);
+#endif
+}
+
+SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
+                                              const ExplicitEngineOptions& explicit_opts,
+                                              ModelFormat fmt,
+                                              bool is_safetensors_origin,
+                                              uint64_t weight_bytes,
+                                              uint64_t total_ram_bytes) {
+    SmartLoadTuneResult out;
+    if (weight_bytes == 0 || total_ram_bytes == 0) {
+        return out;
+    }
+
+    std::vector<std::string> applied_items;
+
+    if (is_safetensors_origin && weight_bytes * 100ULL >= total_ram_bytes * 60ULL) {
+        const bool user_moe_strategy = explicit_opts.moe_quant || explicit_opts.cpu_moe ||
+                                       explicit_opts.n_cpu_moe || explicit_opts.moe_cache_mib ||
+                                       explicit_opts.tensor_buft_overrides;
+        if (!user_moe_strategy && (lopts.moe_quant.empty() || lopts.moe_quant == "none")) {
+            lopts.moe_quant = "auto";
+            applied_items.push_back("--moe-quant auto");
+        }
+        if (!explicit_opts.lazy_mode && lopts.lazy_mode != "on") {
+            lopts.lazy_mode = "on";
+            applied_items.push_back("--lazy-mode on");
+        }
+        if (!explicit_opts.cache_type_k && lopts.cache_type_k != "q8_0") {
+            lopts.cache_type_k = "q8_0";
+        }
+        if (!explicit_opts.cache_type_v && lopts.cache_type_v != "q8_0") {
+            lopts.cache_type_v = "q8_0";
+        }
+        if ((!explicit_opts.cache_type_k || !explicit_opts.cache_type_v) &&
+            lopts.cache_type_k == "q8_0" && lopts.cache_type_v == "q8_0") {
+            applied_items.push_back("KV q8_0");
+        }
+        if (!explicit_opts.n_parallel && lopts.n_parallel > 1) {
+            lopts.n_parallel = 1;
+            applied_items.push_back("--parallel 1");
+        }
+        if (!explicit_opts.context_size && lopts.context_size == 0) {
+            lopts.context_size = (weight_bytes * 100ULL >= total_ram_bytes * 70ULL) ? 4096u : 8192u;
+            applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
+        }
+    } else if (!is_safetensors_origin &&
+               (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+               weight_bytes * 100ULL >= total_ram_bytes * 70ULL) {
+        if (!explicit_opts.cache_type_k && lopts.cache_type_k != "q8_0") {
+            lopts.cache_type_k = "q8_0";
+        }
+        if (!explicit_opts.cache_type_v && lopts.cache_type_v != "q8_0") {
+            lopts.cache_type_v = "q8_0";
+        }
+        if ((!explicit_opts.cache_type_k || !explicit_opts.cache_type_v) &&
+            lopts.cache_type_k == "q8_0" && lopts.cache_type_v == "q8_0") {
+            applied_items.push_back("KV q8_0");
+        }
+        if (!explicit_opts.n_parallel && lopts.n_parallel > 1) {
+            lopts.n_parallel = 1;
+            applied_items.push_back("--parallel 1");
+        }
+        if (!explicit_opts.context_size && lopts.context_size == 0) {
+            lopts.context_size = 4096u;
+            applied_items.push_back("--ctx-size 4096");
+        }
+    }
+
+    if (applied_items.empty()) {
+        return out;
+    }
+
+    out.applied = true;
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    char hdr[160];
+    std::snprintf(hdr, sizeof(hdr),
+                  "[phollama] auto-tuned for %.1f GiB model on %.1f GiB RAM: ",
+                  static_cast<double>(weight_bytes) / kGiB,
+                  static_cast<double>(total_ram_bytes) / kGiB);
+    std::ostringstream oss;
+    oss << hdr;
+    for (size_t i = 0; i < applied_items.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << applied_items[i];
+    }
+    oss << " (override with explicit flags)";
+    out.summary = oss.str();
+    return out;
+}
+
 ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias) {
     LoadedSourceModel src = load_source_model(path, false);
     std::string arch = resolve_arch_name(src.config, src.text_config);
@@ -4319,28 +4434,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         }
         uint64_t avail_ram = 0;
         uint64_t total_ram = 0;
-#if defined(__APPLE__)
-        size_t sz = sizeof(total_ram);
-        ::sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0);
-        vm_size_t page_sz = 16384;
-        ::host_page_size(::mach_host_self(), &page_sz);
-        vm_statistics64_data_t vm{};
-        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-        if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
-                               reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
-            avail_ram = (static_cast<uint64_t>(vm.free_count) +
-                         static_cast<uint64_t>(vm.inactive_count) +
-                         static_cast<uint64_t>(vm.speculative_count) +
-                         static_cast<uint64_t>(vm.purgeable_count)) *
-                        static_cast<uint64_t>(page_sz);
-        }
-#elif !defined(_WIN32)
-        const long pg_sz = ::sysconf(_SC_PAGESIZE);
-        const long phys_pg = ::sysconf(_SC_PHYS_PAGES);
-        const long av_pg = ::sysconf(_SC_AVPHYS_PAGES);
-        if (pg_sz > 0 && phys_pg > 0) total_ram = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(phys_pg);
-        if (pg_sz > 0 && av_pg > 0) avail_ram = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(av_pg);
-#endif
+        query_system_ram_bytes(avail_ram, total_ram);
         norm_moe_quant = select_auto_moe_quant_mode(moe_elements, dense_bytes, avail_ram, total_ram);
         if (moe_elements > 0) {
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;

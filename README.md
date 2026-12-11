@@ -53,37 +53,26 @@ cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build
 
 ### 1. Start Interactive Chat Directly (`Phollama run`)
 
-Omit `-p` on a terminal to launch an interactive streaming chat REPL with `.gguf`, raw HuggingFace SafeTensors directories, or Ollama manifests:
+Pass any `.gguf`, HuggingFace SafeTensors directory, or Ollama manifest path (omit `-p` for interactive chat). When a model is large relative to system RAM (e.g., 35B MoE on a 32 GiB Mac), Phollama automatically applies `--moe-quant auto`, `--lazy-mode on`, `q8_0` KV cache, `--parallel 1`, and a RAM-safe context size—no manual flags needed:
 
 ```sh
-# Any GGUF or HuggingFace SafeTensors model directory
+# Any GGUF, SafeTensors directory, or 35B MoE manifest (auto-tuned on 32 GiB Macs)
 Phollama run ./models/model.gguf
+Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b
 
-# Or a 35B MoE (`qwen4:35b-a3b`, 33.43 GiB) GPU-resident on a 32 GiB Mac (5x–6x faster decode, 0 MB/s SSD reads)
+# Optional override for lossless 17.28 GiB NVFP4 + CPU/GPU MoE cache (for 32k+ contexts)
 Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --moe-quant auto --lazy-mode on \
-  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 4096 --parallel 1
-
-# Or lossless 17.28 GiB NVFP4 with MoE CPU+GPU cache if RAM is shared heavily
-Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
-  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048
+  --cpu-moe --moe-cache-mib 4096 --ctx-size 32768 --batch-size 2048
 ```
 
 ### 2. Run the Server + Live TUI & Attach Chat Without Reloading (`Phollama serve` + `Phollama chat`)
 
 ```sh
-# Terminal 1: Start GPU-resident 35B MoE server + live monitoring TUI (13.2–16.0 tok/s, zero disk duplication)
-Phollama serve \
-  --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --port 11435 --ollama-compat --parallel 1 --ctx-size 4096 \
-  --moe-quant auto --lazy-mode on \
-  --cache-type-k q8_0 --cache-type-v q8_0 \
-  --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
-  --tui
+# Terminal 1: Start GPU-resident 35B MoE server + live monitoring TUI (auto-tuned, zero disk duplication)
+Phollama serve manifests/registry.ollama.ai/library/qwen4/35b-a3b --tui
 
 # Terminal 2: Attach interactive chat to the running server with zero model reload latency
-Phollama chat --url http://127.0.0.1:11435
+Phollama chat
 ```
 
 - **Controls & Output**: Streams live `<think>` reasoning + per-turn Radix/Disk KV hit, decode `tok/s`, and MTP metrics; supports UTF-8 editing, `Shift+Enter` / `"""` multiline input, `Ctrl-C` to cancel generation without exiting, and `Ctrl-D` or `/exit` to quit.
