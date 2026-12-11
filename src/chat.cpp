@@ -1,5 +1,6 @@
 #include "phollama/chat.hpp"
 #include "phollama/json.hpp"
+#include "phollama/tui.hpp"
 #include "phollama/version.hpp"
 
 #include <algorithm>
@@ -15,8 +16,10 @@
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 namespace phollama {
@@ -895,10 +898,513 @@ void print_chat_help(std::ostream& out, const ChatBackend& backend) {
         out << "  /model <id>           Switch active remote model (resets history)\n";
     }
     out << "  /exit, /quit          Exit chat (or Ctrl-D; Ctrl-C cancels generation)\n"
-        << "  \"\"\"                   Start/end multi-line input (or end line with \\)\n";
+        << "  \"\"\"                   Start/end multi-line input (or Shift+Enter / line ending with \\)\n";
+}
+
+size_t utf8_prev_cp(const std::string& s, size_t pos) noexcept {
+    if (pos == 0) return 0;
+    size_t p = std::min(pos, s.size()) - 1;
+    while (p > 0 && (static_cast<unsigned char>(s[p]) & 0xC0u) == 0x80u) {
+        --p;
+    }
+    return p;
+}
+
+size_t utf8_next_cp(const std::string& s, size_t pos) noexcept {
+    if (pos >= s.size()) return s.size();
+    size_t p = pos + 1;
+    while (p < s.size() && (static_cast<unsigned char>(s[p]) & 0xC0u) == 0x80u) {
+        ++p;
+    }
+    return p;
+}
+
+size_t utf8_expected_len(unsigned char b0) noexcept {
+    if ((b0 & 0x80u) == 0u) return 1;
+    if ((b0 & 0xE0u) == 0xC0u) return 2;
+    if ((b0 & 0xF0u) == 0xE0u) return 3;
+    if ((b0 & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+void editor_history_up(ChatLineEditorState& st) {
+    if (st.history.empty() || st.history_idx == 0) return;
+    if (st.history_idx >= st.history.size()) {
+        st.draft_backup = st.buf;
+        st.history_idx = st.history.size();
+    }
+    --st.history_idx;
+    st.buf = st.history[st.history_idx];
+    st.cursor = st.buf.size();
+}
+
+void editor_history_down(ChatLineEditorState& st) {
+    if (st.history_idx >= st.history.size()) return;
+    ++st.history_idx;
+    if (st.history_idx == st.history.size()) {
+        st.buf = st.draft_backup;
+    } else {
+        st.buf = st.history[st.history_idx];
+    }
+    st.cursor = st.buf.size();
+}
+
+void editor_erase_prev_word(ChatLineEditorState& st) {
+    if (st.cursor == 0) return;
+    size_t p = st.cursor;
+    while (p > 0 && std::isspace(static_cast<unsigned char>(st.buf[p - 1]))) {
+        --p;
+    }
+    while (p > 0 && !std::isspace(static_cast<unsigned char>(st.buf[p - 1]))) {
+        --p;
+    }
+    st.buf.erase(p, st.cursor - p);
+    st.cursor = p;
+}
+
+void editor_insert_paste_normalized(ChatLineEditorState& st, std::string_view raw) {
+    std::string norm;
+    norm.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
+            norm.push_back('\n');
+        } else if (c == '\n' || c == '\t' || static_cast<unsigned char>(c) >= 0x20u) {
+            norm.push_back(c);
+        }
+    }
+    if (!norm.empty()) {
+        st.buf.insert(st.cursor, norm);
+        st.cursor += norm.size();
+    }
+}
+
+class ScopedChatRawInput {
+public:
+    ScopedChatRawInput() {
+        if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return;
+        if (::tcgetattr(STDIN_FILENO, &orig_) != 0) return;
+
+        termios raw = orig_;
+        raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO | ISIG | IEXTEN);
+        raw.c_iflag &= ~static_cast<tcflag_t>(IXON | ICRNL | INLCR | IGNCR);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+        if (::tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return;
+
+        active_ = true;
+        const char* bp_on = "\x1b[?2004h";
+        (void)::write(STDOUT_FILENO, bp_on, std::strlen(bp_on));
+    }
+
+    ~ScopedChatRawInput() {
+        if (!active_) return;
+        const char* bp_off = "\x1b[?2004l";
+        (void)::write(STDOUT_FILENO, bp_off, std::strlen(bp_off));
+        ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_);
+        active_ = false;
+    }
+
+    bool active() const noexcept { return active_; }
+
+    ScopedChatRawInput(const ScopedChatRawInput&) = delete;
+    ScopedChatRawInput& operator=(const ScopedChatRawInput&) = delete;
+
+private:
+    termios orig_{};
+    bool active_ = false;
+};
+
+int query_tty_cols() {
+    struct winsize ws{};
+    if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return std::max<int>(20, static_cast<int>(ws.ws_col));
+    }
+    return 80;
+}
+
+void write_stdout_fd_all(std::string_view s) {
+    size_t sent = 0;
+    while (sent < s.size()) {
+        ssize_t n = ::write(STDOUT_FILENO, s.data() + sent, s.size() - sent);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        sent += static_cast<size_t>(n);
+    }
+}
+
+struct RenderedPromptLayout {
+    int cursor_row = 0;
+    int cursor_col = 0;
+    int end_row = 0;
+    std::string ansi_body;
+};
+
+RenderedPromptLayout build_prompt_layout(const ChatLineEditorState& st,
+                                         std::string_view first_prompt,
+                                         std::string_view cont_prompt,
+                                         bool color,
+                                         int cols) {
+    RenderedPromptLayout layout;
+    const int wrap_limit = std::max(10, cols - 1);
+    std::string out;
+    int row = 0;
+    int col = 0;
+    bool cursor_set = false;
+
+    auto emit_prompt_str = [&](std::string_view p) {
+        if (color) out += "\x1b[1;36m";
+        out.append(p);
+        if (color) out += "\x1b[0m";
+        col += static_cast<int>(utf8_display_width(p));
+    };
+
+    emit_prompt_str(first_prompt);
+
+    const std::string& b = st.buf;
+    size_t i = 0;
+    while (i < b.size()) {
+        if (!cursor_set && i == st.cursor) {
+            layout.cursor_row = row;
+            layout.cursor_col = col;
+            cursor_set = true;
+        }
+
+        if (b[i] == '\n') {
+            out.push_back('\n');
+            ++row;
+            col = 0;
+            emit_prompt_str(cont_prompt);
+            ++i;
+            continue;
+        }
+
+        if (b[i] == '\t') {
+            if (col + 2 > wrap_limit) {
+                out.push_back('\n');
+                ++row;
+                col = 0;
+            }
+            out += "  ";
+            col += 2;
+            ++i;
+            continue;
+        }
+
+        size_t len = utf8_expected_len(static_cast<unsigned char>(b[i]));
+        if (i + len > b.size()) len = 1;
+        std::string_view glyph(b.data() + i, len);
+        int gw = std::max(1, static_cast<int>(utf8_display_width(glyph)));
+        if (col + gw > wrap_limit) {
+            out.push_back('\n');
+            ++row;
+            col = 0;
+        }
+        out.append(glyph);
+        col += gw;
+        i += len;
+    }
+
+    if (!cursor_set) {
+        layout.cursor_row = row;
+        layout.cursor_col = col;
+    }
+    layout.end_row = row;
+    layout.ansi_body = std::move(out);
+    return layout;
+}
+
+void redraw_tty_line(const ChatLineEditorState& st,
+                     std::string_view first_prompt,
+                     std::string_view cont_prompt,
+                     bool color,
+                     int& prev_cursor_row,
+                     int& last_end_row,
+                     int& last_cursor_row) {
+    int cols = query_tty_cols();
+    RenderedPromptLayout layout = build_prompt_layout(st, first_prompt, cont_prompt, color, cols);
+
+    std::string seq;
+    if (prev_cursor_row > 0) {
+        seq += "\x1b[" + std::to_string(prev_cursor_row) + "A";
+    }
+    seq += "\r\x1b[J";
+    seq += layout.ansi_body;
+
+    if (layout.end_row > layout.cursor_row) {
+        seq += "\x1b[" + std::to_string(layout.end_row - layout.cursor_row) + "A";
+    }
+    seq += "\r";
+    if (layout.cursor_col > 0) {
+        seq += "\x1b[" + std::to_string(layout.cursor_col) + "C";
+    }
+
+    write_stdout_fd_all(seq);
+    prev_cursor_row = layout.cursor_row;
+    last_cursor_row = layout.cursor_row;
+    last_end_row = layout.end_row;
+}
+
+ChatLineStatus read_tty_line(std::string& line_out,
+                             const std::vector<std::string>& input_history,
+                             bool need_more_lines,
+                             bool color) {
+    const std::string_view first_prompt = need_more_lines ? "... " : ">>> ";
+    const std::string_view cont_prompt = "... ";
+
+    ScopedChatRawInput raw_guard;
+    ChatLineEditorState st;
+    st.history = input_history;
+    st.history_idx = st.history.size();
+
+    int prev_cursor_row = 0;
+    int last_end_row = 0;
+    int last_cursor_row = 0;
+    redraw_tty_line(st, first_prompt, cont_prompt, color, prev_cursor_row, last_end_row, last_cursor_row);
+
+    std::string pending;
+    ChatLineStatus status = ChatLineStatus::Submitted;
+    bool finished = false;
+
+    while (!finished) {
+        const int timeout_ms = pending.empty() ? -1 : 25;
+        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            status = ChatLineStatus::Eof;
+            finished = true;
+            break;
+        }
+        if (pr == 0) {
+            if (!pending.empty()) {
+                finished = chat_line_editor_apply_bytes(st, pending, status, /*allow_incomplete_esc=*/false);
+                redraw_tty_line(st, first_prompt, cont_prompt, color, prev_cursor_row, last_end_row, last_cursor_row);
+            }
+            continue;
+        }
+
+        char rbuf[256];
+        ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof(rbuf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            status = ChatLineStatus::Eof;
+            finished = true;
+            break;
+        }
+        if (n == 0) {
+            status = ChatLineStatus::Eof;
+            finished = true;
+            break;
+        }
+        pending.append(rbuf, static_cast<size_t>(n));
+        finished = chat_line_editor_apply_bytes(st, pending, status, /*allow_incomplete_esc=*/true);
+        redraw_tty_line(st, first_prompt, cont_prompt, color, prev_cursor_row, last_end_row, last_cursor_row);
+    }
+
+    if (last_end_row > last_cursor_row) {
+        write_stdout_fd_all("\x1b[" + std::to_string(last_end_row - last_cursor_row) + "B");
+    }
+    write_stdout_fd_all("\r\n");
+    line_out = std::move(st.buf);
+    return status;
 }
 
 } // namespace
+
+bool chat_line_editor_apply_bytes(ChatLineEditorState& st,
+                                  std::string& pending_in,
+                                  ChatLineStatus& status_out,
+                                  bool allow_incomplete_esc) {
+    while (!pending_in.empty()) {
+        if (st.in_bracketed_paste) {
+            size_t end_pos = pending_in.find("\x1b[201~");
+            if (end_pos != std::string::npos) {
+                editor_insert_paste_normalized(st, std::string_view(pending_in.data(), end_pos));
+                pending_in.erase(0, end_pos + 6);
+                st.in_bracketed_paste = false;
+                continue;
+            }
+            size_t hold = allow_incomplete_esc ? trailing_tag_prefix_len(pending_in, "\x1b[201~") : 0;
+            size_t take = pending_in.size() - hold;
+            if (take > 0) {
+                editor_insert_paste_normalized(st, std::string_view(pending_in.data(), take));
+                pending_in.erase(0, take);
+            }
+            return false;
+        }
+
+        unsigned char b0 = static_cast<unsigned char>(pending_in[0]);
+        if (b0 == '\r' || b0 == '\n') {
+            pending_in.erase(0, 1);
+            if (b0 == '\r' && !pending_in.empty() && pending_in[0] == '\n') {
+                pending_in.erase(0, 1);
+            }
+            status_out = ChatLineStatus::Submitted;
+            return true;
+        }
+        if (b0 == 0x03) { // Ctrl-C
+            pending_in.erase(0, 1);
+            st.buf.clear();
+            st.cursor = 0;
+            status_out = ChatLineStatus::Interrupted;
+            return true;
+        }
+        if (b0 == 0x04) { // Ctrl-D
+            pending_in.erase(0, 1);
+            if (st.buf.empty()) {
+                status_out = ChatLineStatus::Eof;
+                return true;
+            }
+            if (st.cursor < st.buf.size()) {
+                size_t nxt = utf8_next_cp(st.buf, st.cursor);
+                st.buf.erase(st.cursor, nxt - st.cursor);
+            }
+            continue;
+        }
+        if (b0 == 0x7F || b0 == 0x08) { // Backspace
+            pending_in.erase(0, 1);
+            if (st.cursor > 0) {
+                size_t prev = utf8_prev_cp(st.buf, st.cursor);
+                st.buf.erase(prev, st.cursor - prev);
+                st.cursor = prev;
+            }
+            continue;
+        }
+        if (b0 == 0x01) { // Ctrl-A
+            pending_in.erase(0, 1);
+            st.cursor = 0;
+            continue;
+        }
+        if (b0 == 0x05) { // Ctrl-E
+            pending_in.erase(0, 1);
+            st.cursor = st.buf.size();
+            continue;
+        }
+        if (b0 == 0x0B) { // Ctrl-K
+            pending_in.erase(0, 1);
+            st.buf.erase(st.cursor);
+            continue;
+        }
+        if (b0 == 0x15) { // Ctrl-U
+            pending_in.erase(0, 1);
+            st.buf.erase(0, st.cursor);
+            st.cursor = 0;
+            continue;
+        }
+        if (b0 == 0x17) { // Ctrl-W
+            pending_in.erase(0, 1);
+            editor_erase_prev_word(st);
+            continue;
+        }
+        if (b0 == 0x1B) { // Escape sequence
+            if (pending_in.size() == 1) {
+                if (allow_incomplete_esc) return false;
+                pending_in.erase(0, 1);
+                continue;
+            }
+            unsigned char b1 = static_cast<unsigned char>(pending_in[1]);
+            if (b1 == '[') {
+                size_t final_idx = std::string::npos;
+                for (size_t idx = 2; idx < pending_in.size(); ++idx) {
+                    unsigned char ch = static_cast<unsigned char>(pending_in[idx]);
+                    if (ch >= 0x40u && ch <= 0x7Eu) {
+                        final_idx = idx;
+                        break;
+                    }
+                }
+                if (final_idx == std::string::npos) {
+                    if (allow_incomplete_esc && pending_in.size() < 32) return false;
+                    pending_in.erase(0, 2);
+                    continue;
+                }
+                std::string seq = pending_in.substr(0, final_idx + 1);
+                pending_in.erase(0, final_idx + 1);
+
+                if (seq == "\x1b[200~") {
+                    st.in_bracketed_paste = true;
+                } else if (seq == "\x1b[13u" || seq == "\x1b[13;1u") {
+                    status_out = ChatLineStatus::Submitted;
+                    return true;
+                } else if (seq == "\x1b[13;2u" || seq == "\x1b[13;3u") {
+                    st.buf.insert(st.cursor, 1, '\n');
+                    ++st.cursor;
+                } else if (seq == "\x1b[D") {
+                    st.cursor = utf8_prev_cp(st.buf, st.cursor);
+                } else if (seq == "\x1b[C") {
+                    st.cursor = utf8_next_cp(st.buf, st.cursor);
+                } else if (seq == "\x1b[H" || seq == "\x1b[1~") {
+                    st.cursor = 0;
+                } else if (seq == "\x1b[F" || seq == "\x1b[4~") {
+                    st.cursor = st.buf.size();
+                } else if (seq == "\x1b[3~") {
+                    if (st.cursor < st.buf.size()) {
+                        size_t nxt = utf8_next_cp(st.buf, st.cursor);
+                        st.buf.erase(st.cursor, nxt - st.cursor);
+                    }
+                } else if (seq == "\x1b[A") {
+                    editor_history_up(st);
+                } else if (seq == "\x1b[B") {
+                    editor_history_down(st);
+                }
+                continue;
+            }
+            if (b1 == 'O') {
+                if (pending_in.size() < 3) {
+                    if (allow_incomplete_esc) return false;
+                    pending_in.clear();
+                    return false;
+                }
+                char code = pending_in[2];
+                pending_in.erase(0, 3);
+                if (code == 'M') {
+                    status_out = ChatLineStatus::Submitted;
+                    return true;
+                } else if (code == 'D') {
+                    st.cursor = utf8_prev_cp(st.buf, st.cursor);
+                } else if (code == 'C') {
+                    st.cursor = utf8_next_cp(st.buf, st.cursor);
+                } else if (code == 'H') {
+                    st.cursor = 0;
+                } else if (code == 'F') {
+                    st.cursor = st.buf.size();
+                } else if (code == 'A') {
+                    editor_history_up(st);
+                } else if (code == 'B') {
+                    editor_history_down(st);
+                }
+                continue;
+            }
+            if (b1 == '\r' || b1 == '\n') {
+                pending_in.erase(0, 2);
+                st.buf.insert(st.cursor, 1, '\n');
+                ++st.cursor;
+                continue;
+            }
+            pending_in.erase(0, 2);
+            continue;
+        }
+
+        if (b0 >= 0x20u || b0 == '\t') {
+            size_t len = utf8_expected_len(b0);
+            if (len > pending_in.size()) {
+                if (allow_incomplete_esc) return false;
+                len = pending_in.size();
+            }
+            st.buf.insert(st.cursor, pending_in.data(), len);
+            st.cursor += len;
+            pending_in.erase(0, len);
+            continue;
+        }
+
+        // Ignore unhandled control bytes
+        pending_in.erase(0, 1);
+    }
+    return false;
+}
 
 std::string RemoteChatConfig::endpoint_description() const {
     if (!socket_path.empty()) return "unix:" + socket_path;
@@ -1111,6 +1617,7 @@ int run_chat_repl(ChatBackend& backend,
     }
 
     std::vector<ChatMessage> history;
+    std::vector<std::string> input_history;
     size_t session_turns = 0;
     size_t session_prompt_tokens = 0;
     size_t session_cached_tokens = 0;
@@ -1125,16 +1632,12 @@ int run_chat_repl(ChatBackend& backend,
         bool got_eof = false;
 
         while (true) {
-            if (opts.interactive_tty) {
-                if (color) out << "\x1b[1;36m" << (need_more_lines ? "... " : ">>> ") << "\x1b[0m" << std::flush;
-                else out << (need_more_lines ? "... " : ">>> ") << std::flush;
-            }
-
             std::string line;
-            if (!std::getline(in, line)) {
-                if (install_sigint && g_chat_sigint_idle.exchange(false, std::memory_order_relaxed)) {
-                    in.clear();
-                    if (opts.interactive_tty) out << "\n";
+            if (install_sigint) {
+                out << std::flush;
+                err << std::flush;
+                ChatLineStatus lstat = read_tty_line(line, input_history, need_more_lines, color);
+                if (lstat == ChatLineStatus::Interrupted) {
                     if (need_more_lines) {
                         user_text.clear();
                         in_triple_quote = false;
@@ -1144,16 +1647,19 @@ int run_chat_repl(ChatBackend& backend,
                     c_dim("Use /exit or Ctrl-D to quit.\n");
                     continue;
                 }
-                got_eof = true;
-                break;
-            }
+                if (lstat == ChatLineStatus::Eof) {
+                    got_eof = true;
+                    break;
+                }
+            } else {
+                if (opts.interactive_tty) {
+                    if (color) out << "\x1b[1;36m" << (need_more_lines ? "... " : ">>> ") << "\x1b[0m" << std::flush;
+                    else out << (need_more_lines ? "... " : ">>> ") << std::flush;
+                }
 
-            if (install_sigint && g_chat_sigint_idle.exchange(false, std::memory_order_relaxed)) {
-                if (need_more_lines) {
-                    user_text.clear();
-                    in_triple_quote = false;
-                    need_more_lines = false;
-                    continue;
+                if (!std::getline(in, line)) {
+                    got_eof = true;
+                    break;
                 }
             }
 
@@ -1221,6 +1727,13 @@ int run_chat_repl(ChatBackend& backend,
         if (trimmed.empty()) {
             if (got_eof) break;
             continue;
+        }
+
+        if (input_history.empty() || input_history.back() != user_text) {
+            input_history.push_back(user_text);
+            if (input_history.size() > 500) {
+                input_history.erase(input_history.begin());
+            }
         }
 
         if (trimmed.front() == '/') {
