@@ -2938,6 +2938,56 @@ void test_ggml_mlx_native_ops() {
                 ::close(fd);
                 ::unlink(pre_path.c_str());
             }
+
+            // Async mmap-mode PLE prefetch (`use_direct_io == 0`) + parallel GCD gather (`n_rows >= 8`) verification
+            {
+                ggml_mlx_shard_entry mm_entries[3]{};
+                mm_entries[0] = { 0, 4, GGML_TYPE_MLX_NVFP4, pk0.data(), sc0.data(), 0.5f, -1, -1, 0, 0, 0 };
+                mm_entries[1] = { 4, 3, GGML_TYPE_MLX_MXFP8, pk1.data(), sc1.data(), 1.0f, -1, -1, 0, 0, 0 };
+                mm_entries[2] = { 7, 3, GGML_TYPE_BF16, reinterpret_cast<const uint8_t*>(bf2.data()), nullptr, 1.0f, -1, -1, 0, 0, 0 };
+                ggml_mlx_sharded_table mm_tbl = { K, total_rows, 3, mm_entries, nullptr, nullptr };
+
+                ggml_init_params mgp = { ggml_tensor_overhead() * 8, nullptr, true };
+                ggml_context* mctx = ggml_init(mgp);
+                ggml_tensor* MW = ggml_new_tensor_2d(mctx, GGML_TYPE_MLX_NVFP4, K, total_rows);
+                alignas(64) uint8_t msentinel[64]{};
+                ggml_backend_buffer_t mwbuf = ggml_backend_cpu_buffer_from_ptr(msentinel, sizeof(msentinel));
+                MW->buffer = mwbuf;
+                MW->data = msentinel;
+                MW->mlx_shards = &mm_tbl;
+
+                const int32_t mm_ids[10] = {1, 5, 8, 0, 4, 9, 2, 6, 7, 3};
+                ggml_mlx_sharded_prefetch_rows(MW, mm_ids, 10);
+                CHECK(mm_tbl.row_cache != nullptr);
+                CHECK(mm_tbl.row_cache_free != nullptr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+                std::vector<float> mgathered(static_cast<size_t>(10 * K), 0.0f);
+                ggml_mlx_gather_sharded_rows_f32(MW, mm_ids, 10, mgathered.data(), 0.75f);
+                for (size_t ri = 0; ri < 10; ++ri) {
+                    int r = mm_ids[ri];
+                    if (r < 4) {
+                        phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref.data(), K);
+                    } else if (r < 7) {
+                        phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref.data(), K);
+                    } else {
+                        for (int64_t k = 0; k < K; ++k) {
+                            uint32_t bits = static_cast<uint32_t>(bf2[(r - 7) * K + k]) << 16;
+                            std::memcpy(&ref[k], &bits, 4);
+                        }
+                    }
+                    for (int64_t k = 0; k < K; ++k) {
+                        CHECK(std::fabs(mgathered[ri * K + k] - ref[k] * 0.75f) < 1e-4f);
+                    }
+                }
+
+                if (mm_tbl.row_cache && mm_tbl.row_cache_free) {
+                    mm_tbl.row_cache_free(mm_tbl.row_cache);
+                    mm_tbl.row_cache = nullptr;
+                }
+                ggml_backend_buffer_free(mwbuf);
+                ggml_free(mctx);
+            }
         }
 
         // 5. Metal MLX_MXFP8 MMA multi-batch sweep (M = 1..20, large K=2048, plus NaN/scale=255 guards)
@@ -5048,6 +5098,64 @@ void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
                 }
             }
         }
+        // Also test Direct-I/O parallel uncached miss gather (n_rows = 16)
+        {
+            const std::string p_w0 = tmp_dir + "/ple_w0.bin";
+            const std::string p_s0 = tmp_dir + "/ple_s0.bin";
+            const std::string p_w1 = tmp_dir + "/ple_w1.bin";
+            const std::string p_s1 = tmp_dir + "/ple_s1.bin";
+            auto write_bin = [](const std::string& p, const std::vector<uint8_t>& v) {
+                int fd = ::open(p.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                CHECK(fd >= 0);
+                ssize_t wr = ::write(fd, v.data(), v.size());
+                CHECK(wr == static_cast<ssize_t>(v.size()));
+                ::close(fd);
+            };
+            write_bin(p_w0, pk0);
+            write_bin(p_s0, sc0);
+            write_bin(p_w1, pk1);
+            write_bin(p_s1, sc1);
+
+            ggml_mlx_shard_entry dio_entries[2]{};
+            dio_entries[0] = {0, 4, GGML_TYPE_MLX_NVFP4, nullptr, nullptr, 0.5f,
+                              ::open(p_w0.c_str(), O_RDONLY), ::open(p_s0.c_str(), O_RDONLY), 0, 0, 1};
+            dio_entries[1] = {4, 4, GGML_TYPE_MLX_MXFP8, nullptr, nullptr, 1.0f,
+                              ::open(p_w1.c_str(), O_RDONLY), ::open(p_s1.c_str(), O_RDONLY), 0, 0, 1};
+            CHECK(dio_entries[0].weight_fd >= 0 && dio_entries[0].scale_fd >= 0);
+            CHECK(dio_entries[1].weight_fd >= 0 && dio_entries[1].scale_fd >= 0);
+
+            ggml_mlx_sharded_table dio_tbl = {K, 8, 2, dio_entries, nullptr, nullptr};
+            ggml_init_params gp2 = {ggml_tensor_overhead() * 8, nullptr, true};
+            ggml_context* ctx2 = ggml_init(gp2);
+            ggml_tensor* T2 = ggml_new_tensor_2d(ctx2, GGML_TYPE_MLX_NVFP4, K, 8);
+            T2->mlx_shards = &dio_tbl;
+
+            const int64_t n_rows = 16;
+            std::vector<int32_t> ids(static_cast<size_t>(n_rows));
+            for (int64_t i = 0; i < n_rows; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>(i % 8);
+            std::vector<float> out(static_cast<size_t>(n_rows * K), 0.0f);
+            const float post_scale = 1.25f;
+            ggml_mlx_gather_sharded_rows_f32(T2, ids.data(), n_rows, out.data(), post_scale);
+
+            std::vector<float> ref_row(static_cast<size_t>(K));
+            for (int64_t i = 0; i < n_rows; ++i) {
+                int32_t r = ids[static_cast<size_t>(i)];
+                if (r < 4) {
+                    phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref_row.data(), K);
+                } else {
+                    phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref_row.data(), K);
+                }
+                for (int64_t c = 0; c < K; ++c) {
+                    CHECK(std::fabs(out[static_cast<size_t>(i * K + c)] - ref_row[static_cast<size_t>(c)] * post_scale) < 1e-4f);
+                }
+            }
+            if (dio_tbl.row_cache && dio_tbl.row_cache_free) dio_tbl.row_cache_free(dio_tbl.row_cache);
+            ::close(dio_entries[0].weight_fd);
+            ::close(dio_entries[0].scale_fd);
+            ::close(dio_entries[1].weight_fd);
+            ::close(dio_entries[1].scale_fd);
+            ggml_free(ctx2);
+        }
         if (tbl.row_cache && tbl.row_cache_free) tbl.row_cache_free(tbl.row_cache);
         ggml_free(ctx);
     }
@@ -5273,6 +5381,27 @@ void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
         auto spec_out = def_eng->generate(seeded, sp);
         CHECK(spec_out.stats.drafted_tokens > 0);
         CHECK(spec_out.token_ids == ref_out.token_ids);
+
+        // 5. Stochastic speculative decoding (`temperature = 0.7f, top_k = 40, top_p = 0.9f`) with N-gram & companion draft
+        phollama::SamplingParams stoch_sp;
+        stoch_sp.temperature = 0.7f;
+        stoch_sp.top_k = 40;
+        stoch_sp.top_p = 0.9f;
+        stoch_sp.max_tokens = 24;
+        stoch_sp.seed = 42;
+        auto stoch_ng_res = def_eng->generate(seeded, stoch_sp);
+        CHECK(stoch_ng_res.token_ids.size() == 24);
+        CHECK(!stoch_ng_res.text.empty());
+
+        phollama::EngineLoadOptions draft_opts = off_opts;
+        draft_opts.draft_model_path = gpath;
+        draft_opts.spec_ngram = false;
+        draft_opts.spec_draft_max = 4;
+        auto stoch_draft_eng = phollama::load_engine(gpath, draft_opts);
+        auto stoch_draft_res = stoch_draft_eng->generate(p0, stoch_sp);
+        CHECK(stoch_draft_res.token_ids.size() == 24);
+        CHECK(stoch_draft_res.stats.drafted_tokens > 0);
+        CHECK(stoch_draft_res.stats.accepted_draft_tokens > 0);
     }
 #endif
 }

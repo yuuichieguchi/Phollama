@@ -359,17 +359,124 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
     return piece;
 }
 
-// Compute filtered probability distribution P over full vocab from a filter-only sampler chain.
-void compute_filtered_probs(llama_sampler* filter_smpl,
-                            const float* raw_logits,
-                            int32_t n_vocab,
-                            std::vector<llama_token_data>& scratch_candidates,
-                            std::vector<float>& probs_out) {
-    probs_out.assign(static_cast<size_t>(n_vocab), 0.0f);
-    scratch_candidates.resize(static_cast<size_t>(n_vocab));
-    for (int32_t i = 0; i < n_vocab; ++i) {
-        scratch_candidates[static_cast<size_t>(i)] = {i, raw_logits[i], 0.0f};
+bool has_stateful_filters(const SamplingParams& params) {
+    return !params.grammar.empty() ||
+           params.repeat_penalty != 1.0f ||
+           params.frequency_penalty != 0.0f ||
+           params.presence_penalty != 0.0f;
+}
+
+int32_t fast_greedy_argmax(const float* logits, int32_t n_vocab) {
+    if (!logits || n_vocab <= 0) {
+        return 0;
     }
+#if defined(__APPLE__)
+    vDSP_Length v_idx = 0;
+    float best_val = logits[0];
+    vDSP_maxvi(logits, 1, &best_val, &v_idx, static_cast<vDSP_Length>(n_vocab));
+    return static_cast<int32_t>(v_idx);
+#else
+    int32_t best_id = 0;
+    float best_val = logits[0];
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (n_vocab >= 16) {
+        float32x4_t m0 = vld1q_f32(logits);
+        float32x4_t m1 = vld1q_f32(logits + 4);
+        float32x4_t m2 = vld1q_f32(logits + 8);
+        float32x4_t m3 = vld1q_f32(logits + 12);
+        int32_t i = 16;
+        for (; i + 16 <= n_vocab; i += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(logits + i));
+            m1 = vmaxq_f32(m1, vld1q_f32(logits + i + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(logits + i + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(logits + i + 12));
+        }
+        best_val = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        for (; i < n_vocab; ++i) {
+            if (logits[i] > best_val) best_val = logits[i];
+        }
+        for (int32_t j = 0; j < n_vocab; ++j) {
+            if (logits[j] >= best_val) return j;
+        }
+        return 0;
+    }
+#endif
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best_id = i;
+        }
+    }
+    return best_id;
+#endif
+}
+
+// Compute sparse filtered probability distribution P (sorted ascending by id) from a filter-only sampler chain.
+void compute_sparse_filtered_probs(llama_sampler* filter_smpl,
+                                   const float* raw_logits,
+                                   int32_t n_vocab,
+                                   const SamplingParams& params,
+                                   std::vector<llama_token_data>& scratch_candidates,
+                                   std::vector<TokenProb>& probs_out) {
+    probs_out.clear();
+    if (!filter_smpl || !raw_logits || n_vocab <= 0) {
+        return;
+    }
+
+    const bool use_top_k_heap =
+        !has_stateful_filters(params) &&
+        params.top_k > 0 &&
+        static_cast<int32_t>(params.top_k) < n_vocab;
+
+    if (use_top_k_heap) {
+        const size_t k = static_cast<size_t>(params.top_k);
+        scratch_candidates.resize(k);
+        for (size_t i = 0; i < k; ++i) {
+            scratch_candidates[i] = {static_cast<llama_token>(i), raw_logits[i], 0.0f};
+        }
+        auto worse_at_top = [](const llama_token_data& a, const llama_token_data& b) {
+            return (a.logit != b.logit) ? (a.logit > b.logit) : (a.id < b.id);
+        };
+        std::make_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+        int32_t i = static_cast<int32_t>(k);
+        float thresh = scratch_candidates[0].logit;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        float32x4_t vthresh = vdupq_n_f32(thresh);
+        for (; i + 16 <= n_vocab; i += 16) {
+            uint32x4_t m0 = vcgtq_f32(vld1q_f32(raw_logits + i),      vthresh);
+            uint32x4_t m1 = vcgtq_f32(vld1q_f32(raw_logits + i + 4),  vthresh);
+            uint32x4_t m2 = vcgtq_f32(vld1q_f32(raw_logits + i + 8),  vthresh);
+            uint32x4_t m3 = vcgtq_f32(vld1q_f32(raw_logits + i + 12), vthresh);
+            if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0u) {
+                for (int32_t j = i; j < i + 16; ++j) {
+                    const float l = raw_logits[j];
+                    if (l > thresh) {
+                        std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                        scratch_candidates[k - 1] = {j, l, 0.0f};
+                        std::push_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                        thresh = scratch_candidates[0].logit;
+                    }
+                }
+                vthresh = vdupq_n_f32(thresh);
+            }
+        }
+#endif
+        for (; i < n_vocab; ++i) {
+            const float l = raw_logits[i];
+            if (l > thresh) {
+                std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                scratch_candidates[k - 1] = {i, l, 0.0f};
+                std::push_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                thresh = scratch_candidates[0].logit;
+            }
+        }
+    } else {
+        scratch_candidates.resize(static_cast<size_t>(n_vocab));
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            scratch_candidates[static_cast<size_t>(i)] = {i, raw_logits[i], 0.0f};
+        }
+    }
+
     llama_token_data_array cur_p = {
         scratch_candidates.data(),
         scratch_candidates.size(),
@@ -377,66 +484,125 @@ void compute_filtered_probs(llama_sampler* filter_smpl,
         false
     };
     llama_sampler_apply(filter_smpl, &cur_p);
-    if (cur_p.size == 0) return;
+    if (cur_p.size == 0) {
+        return;
+    }
 
     float max_l = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < cur_p.size; ++i) {
         if (cur_p.data[i].logit > max_l) max_l = cur_p.data[i].logit;
     }
-    if (!std::isfinite(max_l)) return;
+    if (!std::isfinite(max_l)) {
+        return;
+    }
 
     double sum = 0.0;
     for (size_t i = 0; i < cur_p.size; ++i) {
-        float l = cur_p.data[i].logit;
+        const float l = cur_p.data[i].logit;
         if (std::isfinite(l)) {
-            float e = std::exp(l - max_l);
+            const float e = std::exp(l - max_l);
             cur_p.data[i].p = e;
             sum += static_cast<double>(e);
         } else {
             cur_p.data[i].p = 0.0f;
         }
     }
-    if (sum <= 0.0) return;
-    float inv_sum = static_cast<float>(1.0 / sum);
+    if (sum <= 0.0) {
+        return;
+    }
+
+    const float inv_sum = static_cast<float>(1.0 / sum);
+    probs_out.reserve(cur_p.size);
     for (size_t i = 0; i < cur_p.size; ++i) {
-        int32_t tid = cur_p.data[i].id;
-        if (tid >= 0 && tid < n_vocab) {
-            probs_out[static_cast<size_t>(tid)] = cur_p.data[i].p * inv_sum;
+        const int32_t tid = cur_p.data[i].id;
+        const float p = cur_p.data[i].p * inv_sum;
+        if (tid >= 0 && tid < n_vocab && p > 0.0f && std::isfinite(p)) {
+            probs_out.push_back({tid, p});
         }
     }
+    std::sort(probs_out.begin(), probs_out.end(),
+              [](const TokenProb& a, const TokenProb& b) {
+                  return a.id < b.id;
+              });
 }
 
-int32_t sample_from_weights(const std::vector<float>& weights, std::mt19937_64& rng) {
+float lookup_sparse_prob(const std::vector<TokenProb>& dist, int32_t tok_id) {
+    auto it = std::lower_bound(
+        dist.begin(), dist.end(), tok_id,
+        [](const TokenProb& tp, int32_t target) { return tp.id < target; });
+    return (it != dist.end() && it->id == tok_id) ? it->p : 0.0f;
+}
+
+int32_t sample_from_sparse_weights(const std::vector<TokenProb>& dist, std::mt19937_64& rng) {
+    if (dist.empty()) {
+        return 0;
+    }
     double total = 0.0;
-    int32_t best_fallback = 0;
+    int32_t best_fallback = dist[0].id;
     float best_w = -1.0f;
-    for (size_t i = 0; i < weights.size(); ++i) {
-        float w = weights[i];
-        if (w > 0.0f && std::isfinite(w)) {
-            total += static_cast<double>(w);
+    for (const auto& tp : dist) {
+        if (tp.p > 0.0f && std::isfinite(tp.p)) {
+            total += static_cast<double>(tp.p);
         }
-        if (w > best_w) {
-            best_w = w;
-            best_fallback = static_cast<int32_t>(i);
+        if (tp.p > best_w) {
+            best_w = tp.p;
+            best_fallback = tp.id;
         }
     }
-    if (total <= 0.0) return best_fallback;
+    if (total <= 0.0) {
+        return best_fallback;
+    }
 
-    std::uniform_real_distribution<double> dist(0.0, total);
-    double r = dist(rng);
+    std::uniform_real_distribution<double> udist(0.0, total);
+    const double r = udist(rng);
     double acc = 0.0;
-    for (size_t i = 0; i < weights.size(); ++i) {
-        float w = weights[i];
-        if (w <= 0.0f || !std::isfinite(w)) continue;
-        acc += static_cast<double>(w);
+    for (const auto& tp : dist) {
+        if (tp.p <= 0.0f || !std::isfinite(tp.p)) continue;
+        acc += static_cast<double>(tp.p);
         if (r <= acc) {
-            return static_cast<int32_t>(i);
+            return tp.id;
         }
     }
     return best_fallback;
 }
 
 } // namespace
+
+int32_t LlamaEngine::sample_sparse_residual(const std::vector<TokenProb>& target_p,
+                                            const DraftProposal& draft,
+                                            std::vector<TokenProb>& residual_scratch,
+                                            std::mt19937_64& rng) {
+    residual_scratch.clear();
+    residual_scratch.reserve(target_p.size());
+    double res_sum = 0.0;
+    if (draft.is_point_mass) {
+        for (const auto& tp : target_p) {
+            const float w = (tp.id == draft.token) ? std::max(0.0f, tp.p - 1.0f) : tp.p;
+            if (w > 0.0f) {
+                residual_scratch.push_back({tp.id, w});
+                res_sum += static_cast<double>(w);
+            }
+        }
+    } else {
+        size_t j = 0;
+        const size_t qn = draft.q_probs.size();
+        for (const auto& tp : target_p) {
+            while (j < qn && draft.q_probs[j].id < tp.id) {
+                ++j;
+            }
+            const float qv = (j < qn && draft.q_probs[j].id == tp.id) ? draft.q_probs[j].p : 0.0f;
+            const float w = std::max(0.0f, tp.p - qv);
+            if (w > 0.0f) {
+                residual_scratch.push_back({tp.id, w});
+                res_sum += static_cast<double>(w);
+            }
+        }
+    }
+    if (res_sum > 1e-12) {
+        return sample_from_sparse_weights(residual_scratch, rng);
+    }
+    return sample_from_sparse_weights(target_p, rng);
+}
 
 struct LlamaEngine::ActiveRequest {
     std::vector<uint32_t> prompt;
@@ -1526,7 +1692,8 @@ GenerationResult LlamaEngine::generate(
 
 namespace {
 
-inline float resolve_mtp_p_min(bool moe_offload_active) {
+inline float resolve_mtp_p_min(bool moe_offload_active, float temperature) {
+    (void) temperature;
     float p_min = moe_offload_active ? 0.55f : 0.25f;
     if (const char* env_p = std::getenv("PHOLLAMA_MTP_P_MIN"); env_p != nullptr && *env_p != '\0') {
         try {
@@ -1739,7 +1906,8 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
         const float* d_logits = llama_get_logits_ith(mtp_ctx_, fused_step0_bidx);
         if (d_logits != nullptr && n_vocab > 0) {
             int32_t best_id = 0;
-            const float p_min = resolve_mtp_p_min(moe_offload_active_);
+            const float req_temp = sl.req ? sl.req->params.temperature : 0.0f;
+            const float p_min = resolve_mtp_p_min(moe_offload_active_, req_temp);
             const float conf = fast_top1_and_confidence(d_logits, n_vocab, p_min, best_id);
             sl.mtp_prop0_tok = best_id;
             sl.mtp_prop0_conf = conf;
@@ -1755,6 +1923,49 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
         }
     }
     return true;
+}
+
+void LlamaEngine::build_ple_tail_window(const Slot& sl,
+                                          std::vector<int32_t>& ple_window,
+                                          size_t reserve_extra) {
+    ple_window.clear();
+    if (!sl.req || !sl.has_next_token) {
+        return;
+    }
+    constexpr size_t kPleCtx = 8;
+    if (!sl.cached_tokens.empty()) {
+        const size_t n = sl.cached_tokens.size();
+        const size_t beg = (n > kPleCtx) ? (n - kPleCtx) : 0;
+        ple_window.reserve((n - beg) + 1 + reserve_extra);
+        for (size_t i = beg; i < n; ++i) {
+            ple_window.push_back(static_cast<int32_t>(sl.cached_tokens[i]));
+        }
+    } else {
+        const size_t p_end = std::min(sl.prompt_cursor, sl.req->prompt.size());
+        const size_t g_cnt = sl.req->result.token_ids.size();
+        const size_t tot = p_end + g_cnt;
+        const size_t beg = (tot > kPleCtx) ? (tot - kPleCtx) : 0;
+        ple_window.reserve((tot - beg) + 1 + reserve_extra);
+        for (size_t i = beg; i < tot; ++i) {
+            const uint32_t tok = (i < p_end) ? sl.req->prompt[i] : sl.req->result.token_ids[i - p_end];
+            ple_window.push_back(static_cast<int32_t>(tok));
+        }
+        if (!ple_window.empty() && ple_window.back() == sl.next_token) {
+            ple_window.pop_back();
+        }
+    }
+    ple_window.push_back(sl.next_token);
+}
+
+void LlamaEngine::prefetch_ple_for_slot_next_token(const Slot& sl) const {
+    if (!model_ || !sl.req || !sl.has_next_token) {
+        return;
+    }
+    std::vector<int32_t> ple_window;
+    build_ple_tail_window(sl, ple_window, 0);
+    if (!ple_window.empty()) {
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
+    }
 }
 
 std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
@@ -1774,34 +1985,13 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         return proposals;
     }
 
-    const float p_min = resolve_mtp_p_min(moe_offload_active_);
+    const float req_temp = sl.req ? sl.req->params.temperature : 0.0f;
+    const float p_min = resolve_mtp_p_min(moe_offload_active_, req_temp);
 
     // Build tail token window for asynchronous PLE SSD prefetch during MTP GPU steps.
-    std::vector<llama_token> ple_window;
-    {
-        constexpr size_t kPleCtx = 8;
-        if (!sl.cached_tokens.empty()) {
-            const size_t n = sl.cached_tokens.size();
-            const size_t beg = (n > kPleCtx) ? (n - kPleCtx) : 0;
-            ple_window.reserve((n - beg) + max_draft + 1);
-            for (size_t i = beg; i < n; ++i) {
-                ple_window.push_back(static_cast<llama_token>(sl.cached_tokens[i]));
-            }
-        } else {
-            const size_t p_end = std::min(sl.prompt_cursor, sl.req->prompt.size());
-            const size_t g_cnt = sl.req->result.token_ids.size();
-            const size_t tot = p_end + g_cnt;
-            const size_t beg = (tot > kPleCtx) ? (tot - kPleCtx) : 0;
-            ple_window.reserve((tot - beg) + max_draft + 1);
-            for (size_t i = beg; i < tot; ++i) {
-                const uint32_t tok = (i < p_end) ? sl.req->prompt[i] : sl.req->result.token_ids[i - p_end];
-                ple_window.push_back(static_cast<llama_token>(tok));
-            }
-            if (!ple_window.empty() && ple_window.back() == static_cast<llama_token>(sl.next_token)) {
-                ple_window.pop_back();
-            }
-        }
-        ple_window.push_back(static_cast<llama_token>(sl.next_token));
+    std::vector<int32_t> ple_window;
+    build_ple_tail_window(sl, ple_window, max_draft);
+    if (!ple_window.empty()) {
         llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
     }
 
@@ -2023,12 +2213,11 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
                     prop.is_point_mass = true;
                     prop.q_selected = 1.0f;
                 } else {
-                    compute_filtered_probs(d_filter, d_logits, n_vocab, cand_scratch, prop.q_probs);
-                    prop.token = sample_from_weights(prop.q_probs, sl.spec_rng);
+                    compute_sparse_filtered_probs(
+                        d_filter, d_logits, n_vocab, sl.req->params, cand_scratch, prop.q_probs);
+                    prop.token = sample_from_sparse_weights(prop.q_probs, sl.spec_rng);
                     prop.is_point_mass = false;
-                    prop.q_selected = (prop.token >= 0 && static_cast<size_t>(prop.token) < prop.q_probs.size())
-                                          ? prop.q_probs[static_cast<size_t>(prop.token)]
-                                          : 0.0f;
+                    prop.q_selected = lookup_sparse_prob(prop.q_probs, prop.token);
                     llama_sampler_accept(d_filter, prop.token);
                 }
 
@@ -2211,6 +2400,14 @@ void LlamaEngine::scheduler_loop() const {
     llama_memory_t draft_mem = draft_ctx_ ? llama_get_memory(draft_ctx_) : nullptr;
     llama_memory_t mtp_mem = mtp_ctx_ ? llama_get_memory(mtp_ctx_) : nullptr;
 
+    const bool prof_decode = []() {
+        const char* env = std::getenv("PHOLLAMA_PROFILE_DECODE");
+        return env != nullptr && env[0] == '1';
+    }();
+    const bool adaptive_spec_enabled = []() {
+        const char* env = std::getenv("PHOLLAMA_SPEC_ADAPTIVE");
+        return !(env != nullptr && env[0] == '0');
+    }();
     const uint32_t mtp_cap_cfg = effective_mtp_neural_cap(moe_offload_active_);
     auto effective_wanted_draft = [&](const ActiveRequest& r) -> uint32_t {
         uint32_t wanted = (r.params.spec_n_draft >= 0)
@@ -2326,6 +2523,24 @@ void LlamaEngine::scheduler_loop() const {
                 std::chrono::duration<double, std::milli>(t_end - prefill_tp).count();
             req->result.stats.completion_tokens = req->result.token_ids.size();
 
+            if (!sl.mtp_deferred_toks.empty()) {
+                if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced) {
+                    mtp_catchup_tokens(
+                        sl, mtp_batch,
+                        sl.mtp_deferred_toks.data(),
+                        sl.mtp_deferred_toks.size(),
+                        sl.mtp_deferred_start_pos,
+                        sl.mtp_deferred_h.data(),
+                        false,
+                        0);
+                }
+                sl.mtp_deferred_toks.clear();
+                sl.mtp_deferred_h.clear();
+            }
+            if (mtp_mem && sl.mtp_pos != sl.n_pos) {
+                sl.mtp_kv_synced = false;
+            }
+
             size_t head_dim = (n_head_ > 0 && n_embd_ > 0) ? static_cast<size_t>(n_embd_ / n_head_) : 64u;
             size_t n_kv_elems = static_cast<size_t>(std::max<int32_t>(1, n_head_kv_)) * head_dim;
             size_t layers_cnt = static_cast<size_t>(std::max<int32_t>(1, n_layer_));
@@ -2353,7 +2568,45 @@ void LlamaEngine::scheduler_loop() const {
                 llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
                 sl.draft_cached_tokens.clear();
             }
+            sl.mtp_step0_cached = false;
+            sl.mtp_prop0_ready = false;
+            sl.mtp_deferred_toks.clear();
+            sl.mtp_deferred_h.clear();
+            sl.spec_ema_ms_per_tok = 0.0;
+            sl.nospec_ema_ms_per_tok = 0.0;
+            sl.spec_acc_ema = 0.70;
+            sl.spec_steps_in_window = 0;
+            sl.spec_baseline_probes_left = 0;
+            sl.spec_pause_remaining = 0;
+            sl.spec_pause_length = 24;
             req->error_msg = err_msg;
+        }
+
+        if (prof_decode && sl.prof_steps > 0) {
+            if (sl.prof_in_verify_step) {
+                sl.prof_verify_cpu_ms += std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - sl.prof_verify_t0)
+                                             .count();
+                sl.prof_in_verify_step = false;
+            }
+            const double steps_d = static_cast<double>(sl.prof_steps);
+            const double total_prof_ms = sl.prof_propose_ms + sl.prof_target_submit_ms +
+                                         sl.prof_target_gpu_wait_ms + sl.prof_verify_cpu_ms +
+                                         sl.prof_mtp_catchup_ms;
+            std::ostringstream poss;
+            poss << std::fixed << std::setprecision(2)
+                 << "[profile] steps=" << sl.prof_steps
+                 << " gen=" << req->result.token_ids.size()
+                 << " sub/st=" << (static_cast<double>(sl.prof_tokens_submitted) / steps_d)
+                 << " com/st=" << (static_cast<double>(sl.prof_tokens_committed) / steps_d)
+                 << " acc=" << sl.prof_accepted << "/" << sl.prof_drafted
+                 << " | sum=" << total_prof_ms << "ms (" << (total_prof_ms / steps_d) << "ms/st)"
+                 << " | propose=" << sl.prof_propose_ms << "ms (" << (sl.prof_propose_ms / steps_d) << ")"
+                 << " | submit=" << sl.prof_target_submit_ms << "ms (" << (sl.prof_target_submit_ms / steps_d) << ")"
+                 << " | gpu_wait=" << sl.prof_target_gpu_wait_ms << "ms (" << (sl.prof_target_gpu_wait_ms / steps_d) << ")"
+                 << " | verify_cpu=" << sl.prof_verify_cpu_ms << "ms (" << (sl.prof_verify_cpu_ms / steps_d) << ")"
+                 << " | mtp_catchup=" << sl.prof_mtp_catchup_ms << "ms (" << (sl.prof_mtp_catchup_ms / steps_d) << ")\n";
+            std::cerr << poss.str() << std::flush;
         }
 
         if (!is_quiet_log() && req->prompt.size() >= 64) {
@@ -2548,8 +2801,8 @@ void LlamaEngine::scheduler_loop() const {
     };
 
     std::vector<llama_token_data> cand_scratch;
-    std::vector<float> target_probs_scratch;
-    std::vector<float> residual_weights_scratch;
+    std::vector<TokenProb> target_probs_scratch;
+    std::vector<TokenProb> residual_weights_scratch;
 
     while (true) {
         std::vector<std::shared_ptr<ActiveRequest>> fail_immediately;
@@ -2606,7 +2859,17 @@ void LlamaEngine::scheduler_loop() const {
                             sl.mtp_kv_synced = true;
                             sl.mtp_step0_cached = false;
                             sl.mtp_prop0_ready = false;
+                            sl.mtp_deferred_start_pos = 0;
+                            sl.mtp_deferred_toks.clear();
+                            sl.mtp_deferred_h.clear();
                         }
+                        sl.spec_ema_ms_per_tok = 0.0;
+                        sl.nospec_ema_ms_per_tok = 0.0;
+                        sl.spec_acc_ema = 0.70;
+                        sl.spec_steps_in_window = 0;
+                        sl.spec_baseline_probes_left = 0;
+                        sl.spec_pause_remaining = 0;
+                        sl.spec_pause_length = 48;
                     }
                 }
                 for (const auto& entry : radix_entries_) {
@@ -2938,6 +3201,27 @@ void LlamaEngine::scheduler_loop() const {
                 sl.ngram_consec_rejects = 0;
                 sl.ngram_hit_streak = 0;
                 sl.last_draft_was_pure_ngram = false;
+                sl.spec_ema_ms_per_tok = 0.0;
+                sl.nospec_ema_ms_per_tok = 0.0;
+                sl.spec_acc_ema = 0.70;
+                sl.spec_steps_in_window = 0;
+                sl.spec_baseline_probes_left = 0;
+                sl.spec_pause_remaining = 0;
+                sl.spec_pause_length = 48;
+                sl.mtp_deferred_start_pos = 0;
+                sl.mtp_deferred_toks.clear();
+                sl.mtp_deferred_h.clear();
+                sl.prof_steps = 0;
+                sl.prof_tokens_submitted = 0;
+                sl.prof_tokens_committed = 0;
+                sl.prof_drafted = 0;
+                sl.prof_accepted = 0;
+                sl.prof_propose_ms = 0.0;
+                sl.prof_target_submit_ms = 0.0;
+                sl.prof_target_gpu_wait_ms = 0.0;
+                sl.prof_verify_cpu_ms = 0.0;
+                sl.prof_mtp_catchup_ms = 0.0;
+                sl.prof_in_verify_step = false;
                 for (const auto& s : req->params.stop_sequences) {
                     if (s.size() > sl.max_stop_len) sl.max_stop_len = s.size();
                 }
@@ -2946,7 +3230,8 @@ void LlamaEngine::scheduler_loop() const {
                 req->result.stats.disk_kv_cache_hit = used_disk_cache;
                 req->result.stats.radix_cache_hit =
                     forked_across_seq || (common > 0 && best_radix_idx >= 0) || used_disk_cache;
-                if (!is_quiet_log() && req->prompt.size() >= 64) {
+
+        if (!is_quiet_log() && req->prompt.size() >= 64) {
                     const size_t to_prefill = (req->prompt.size() > common) ? (req->prompt.size() - common) : 0;
                     std::ostringstream oss;
                     oss << "[phollama] req: prompt=" << req->prompt.size()
@@ -3028,6 +3313,9 @@ void LlamaEngine::scheduler_loop() const {
             std::vector<int32_t> output_batch_indices;
             std::vector<DraftProposal> drafts;
             bool completes_prefill = false;
+            bool spec_enabled_for_step = false;
+            bool spec_paused_for_step = false;
+            std::chrono::steady_clock::time_point step_t0{};
         };
 
         std::vector<SlotBatchPlan> plans;
@@ -3128,14 +3416,33 @@ void LlamaEngine::scheduler_loop() const {
             }
 
             std::vector<DraftProposal> drafts;
+            bool spec_enabled_for_step = spec_enabled;
+            bool spec_paused_for_step = false;
+            if (spec_enabled && adaptive_spec_enabled &&
+                (sl.spec_pause_remaining > 0 || sl.spec_baseline_probes_left > 0)) {
+                spec_paused_for_step = true;
+                max_draft = 0;
+            }
+            const auto step_t0 = std::chrono::steady_clock::now();
             if (max_draft > 0) {
-                drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft);
+                if (prof_decode) {
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft);
+                    sl.prof_propose_ms += std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - tp0)
+                                              .count();
+                } else {
+                    drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft);
+                }
             }
 
             SlotBatchPlan plan;
             plan.slot_idx = i;
             plan.kind = StepKind::DecodeVerify;
             plan.step_start_pos = sl.n_pos;
+            plan.spec_enabled_for_step = spec_enabled_for_step;
+            plan.spec_paused_for_step = spec_paused_for_step;
+            plan.step_t0 = step_t0;
 
             // Position 0 of verification block is always `sl.next_token`
             int32_t bidx0 = llama_batch_ext_add_token(batch, sl.seq_id, static_cast<llama_token>(sl.next_token));
@@ -3166,6 +3473,11 @@ void LlamaEngine::scheduler_loop() const {
             if (!plan.drafts.empty()) {
                 sl.req->result.stats.drafted_tokens += plan.drafts.size();
                 ++sl.req->result.stats.draft_steps;
+            }
+            if (prof_decode) {
+                ++sl.prof_steps;
+                sl.prof_tokens_submitted += 1 + plan.drafts.size();
+                sl.prof_drafted += plan.drafts.size();
             }
             plans.push_back(std::move(plan));
         }
@@ -3274,16 +3586,51 @@ void LlamaEngine::scheduler_loop() const {
         int32_t rc = 0;
         {
             ScopedReqCancelBind bind(&abort_ctx_, active_cancel_guard.get());
-            rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-            while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
-                // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
-                bool evicted = false;
-                {
-                    std::lock_guard<std::mutex> lock(sched_mutex_);
-                    evicted = evict_one_cached_sequence();
-                }
-                if (!evicted) break;
+            if (prof_decode) {
+                const auto ts0 = std::chrono::steady_clock::now();
                 rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                const auto ts1 = std::chrono::steady_clock::now();
+                double submit_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
+                    bool evicted = false;
+                    {
+                        std::lock_guard<std::mutex> lock(sched_mutex_);
+                        evicted = evict_one_cached_sequence();
+                    }
+                    if (!evicted) break;
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                    submit_ms += std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - tr0)
+                                     .count();
+                }
+                double gpu_wait_ms = 0.0;
+                if (rc == 0) {
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    llama_synchronize(ctx_);
+                    gpu_wait_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - tw0)
+                                      .count();
+                }
+                for (const auto& plan : plans) {
+                    if (plan.kind == StepKind::DecodeVerify) {
+                        Slot& psl = slots_[plan.slot_idx];
+                        psl.prof_target_submit_ms += submit_ms;
+                        psl.prof_target_gpu_wait_ms += gpu_wait_ms;
+                    }
+                }
+            } else {
+                rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
+                    // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
+                    bool evicted = false;
+                    {
+                        std::lock_guard<std::mutex> lock(sched_mutex_);
+                        evicted = evict_one_cached_sequence();
+                    }
+                    if (!evicted) break;
+                    rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                }
             }
         }
 
@@ -3430,7 +3777,34 @@ void LlamaEngine::scheduler_loop() const {
                     }
                     if (sidx < slot_t_after_prefill_.size()) slot_t_after_prefill_[sidx] = sl.t_after_prefill;
                 }
-                if (!is_quiet_log() && req->prompt.size() >= 64) {
+                if (prof_decode && sl.prof_steps > 0) {
+            if (sl.prof_in_verify_step) {
+                sl.prof_verify_cpu_ms += std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - sl.prof_verify_t0)
+                                             .count();
+                sl.prof_in_verify_step = false;
+            }
+            const double steps_d = static_cast<double>(sl.prof_steps);
+            const double total_prof_ms = sl.prof_propose_ms + sl.prof_target_submit_ms +
+                                         sl.prof_target_gpu_wait_ms + sl.prof_verify_cpu_ms +
+                                         sl.prof_mtp_catchup_ms;
+            std::ostringstream poss;
+            poss << std::fixed << std::setprecision(2)
+                 << "[profile] steps=" << sl.prof_steps
+                 << " gen=" << req->result.token_ids.size()
+                 << " sub/st=" << (static_cast<double>(sl.prof_tokens_submitted) / steps_d)
+                 << " com/st=" << (static_cast<double>(sl.prof_tokens_committed) / steps_d)
+                 << " acc=" << sl.prof_accepted << "/" << sl.prof_drafted
+                 << " | sum=" << total_prof_ms << "ms (" << (total_prof_ms / steps_d) << "ms/st)"
+                 << " | propose=" << sl.prof_propose_ms << "ms (" << (sl.prof_propose_ms / steps_d) << ")"
+                 << " | submit=" << sl.prof_target_submit_ms << "ms (" << (sl.prof_target_submit_ms / steps_d) << ")"
+                 << " | gpu_wait=" << sl.prof_target_gpu_wait_ms << "ms (" << (sl.prof_target_gpu_wait_ms / steps_d) << ")"
+                 << " | verify_cpu=" << sl.prof_verify_cpu_ms << "ms (" << (sl.prof_verify_cpu_ms / steps_d) << ")"
+                 << " | mtp_catchup=" << sl.prof_mtp_catchup_ms << "ms (" << (sl.prof_mtp_catchup_ms / steps_d) << ")\n";
+            std::cerr << poss.str() << std::flush;
+        }
+
+        if (!is_quiet_log() && req->prompt.size() >= 64) {
                     const size_t new_toks = (req->prompt.size() > req->result.stats.cached_prompt_tokens)
                                                 ? (req->prompt.size() - req->result.stats.cached_prompt_tokens)
                                                 : 0;
@@ -3496,9 +3870,30 @@ void LlamaEngine::scheduler_loop() const {
                 }
 
                 int32_t bidx = plan.output_batch_indices.front();
-                llama_token next_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
-                if (sl.filter_sampler) {
-                    llama_sampler_accept(sl.filter_sampler, next_id);
+                llama_token next_id = 0;
+                if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
+                    const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                    next_id = (raw_logits && n_vocab > 0)
+                                  ? fast_greedy_argmax(raw_logits, n_vocab)
+                                  : llama_sampler_sample(sl.sampler, ctx_, bidx);
+                    llama_sampler_accept(sl.sampler, next_id);
+                    if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
+                } else if (req->params.temperature > 0.0f && sl.filter_sampler &&
+                           !has_stateful_filters(req->params) && req->params.top_k > 0) {
+                    const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                    compute_sparse_filtered_probs(
+                        sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch);
+                    if (!target_probs_scratch.empty()) {
+                        next_id = sample_from_sparse_weights(target_probs_scratch, sl.spec_rng);
+                        llama_sampler_accept(sl.sampler, next_id);
+                        llama_sampler_accept(sl.filter_sampler, next_id);
+                    } else {
+                        next_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        llama_sampler_accept(sl.filter_sampler, next_id);
+                    }
+                } else {
+                    next_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                    if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
                 }
 
                 bool alive = false;
@@ -3509,6 +3904,7 @@ void LlamaEngine::scheduler_loop() const {
                 if (alive) {
                     sl.has_next_token = true;
                     sl.next_token = next_id;
+                    prefetch_ple_for_slot_next_token(sl);
                 }
                 continue;
             }
@@ -3518,6 +3914,20 @@ void LlamaEngine::scheduler_loop() const {
                 // `submitted_tokens[1..]` are forced wrap-up tokens that now enter KV cache & stream!
                 sl.mtp_step0_cached = false;
                 sl.mtp_prop0_ready = false;
+                if (!sl.mtp_deferred_toks.empty()) {
+                    if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced) {
+                        mtp_catchup_tokens(
+                            sl, mtp_batch,
+                            sl.mtp_deferred_toks.data(),
+                            sl.mtp_deferred_toks.size(),
+                            sl.mtp_deferred_start_pos,
+                            sl.mtp_deferred_h.data(),
+                            false,
+                            0);
+                    }
+                    sl.mtp_deferred_toks.clear();
+                    sl.mtp_deferred_h.clear();
+                }
                 if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
                     gather_h_rows(plan.submitted_batch_indices, plan.submitted_tokens.size())) {
                     mtp_catchup_tokens(sl, mtp_batch, plan.submitted_tokens.data(),
@@ -3555,6 +3965,7 @@ void LlamaEngine::scheduler_loop() const {
                     if (still_alive) {
                         sl.has_next_token = true;
                         sl.next_token = next_id;
+                        prefetch_ple_for_slot_next_token(sl);
                     }
                 } else if (!sl.forced_tokens.empty()) {
                     // Continue feeding remaining forced tokens in next batch
@@ -3570,12 +3981,17 @@ void LlamaEngine::scheduler_loop() const {
                     if (still_alive) {
                         sl.has_next_token = true;
                         sl.next_token = next_forced;
+                        prefetch_ple_for_slot_next_token(sl);
                     }
                 }
                 continue;
             }
 
             // StepKind::DecodeVerify (handles both m == 0 single-token decode and m > 0 speculative verification)
+            if (prof_decode) {
+                sl.prof_in_verify_step = true;
+                sl.prof_verify_t0 = std::chrono::steady_clock::now();
+            }
             const size_t m = plan.drafts.size();
             size_t accepted_in_step = 0;
             size_t committed_count = 1;
@@ -3593,8 +4009,31 @@ void LlamaEngine::scheduler_loop() const {
 
                 if (k == m) {
                     // Either m == 0 (standard decode) or ALL m drafts matched -> sample 1 bonus token!
-                    llama_token bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
-                    if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
+                    llama_token bonus_id = 0;
+                    if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
+                        const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                        bonus_id = (raw_logits && n_vocab > 0)
+                                       ? fast_greedy_argmax(raw_logits, n_vocab)
+                                       : llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        llama_sampler_accept(sl.sampler, bonus_id);
+                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
+                    } else if (req->params.temperature > 0.0f && sl.filter_sampler &&
+                               !has_stateful_filters(req->params) && req->params.top_k > 0) {
+                        const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                        compute_sparse_filtered_probs(
+                            sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch);
+                        if (!target_probs_scratch.empty()) {
+                            bonus_id = sample_from_sparse_weights(target_probs_scratch, sl.spec_rng);
+                            llama_sampler_accept(sl.sampler, bonus_id);
+                            llama_sampler_accept(sl.filter_sampler, bonus_id);
+                        } else {
+                            bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                            llama_sampler_accept(sl.filter_sampler, bonus_id);
+                        }
+                    } else {
+                        bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
+                    }
                     bool alive = false;
                     {
                         std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -3603,6 +4042,9 @@ void LlamaEngine::scheduler_loop() const {
                     if (alive) {
                         sl.has_next_token = true;
                         sl.next_token = bonus_id;
+                    }
+                    if (prof_decode) {
+                        ++sl.prof_tokens_committed;
                     }
                     break;
                 }
@@ -3613,18 +4055,34 @@ void LlamaEngine::scheduler_loop() const {
 
                 if (req->params.temperature <= 0.0f || !sl.filter_sampler) {
                     // Exact Greedy + Penalties + GBNF Verification
-                    llama_token target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                    llama_token target_tok = 0;
+                    if (!has_stateful_filters(req->params)) {
+                        const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                        target_tok = (raw_logits && n_vocab > 0)
+                                         ? fast_greedy_argmax(raw_logits, n_vocab)
+                                         : llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        llama_sampler_accept(sl.sampler, target_tok);
+                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, target_tok);
+                    } else {
+                        target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                    }
                     if (target_tok == draft_tok) {
                         ++accepted_in_step;
                         bool alive = false;
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
                             ++req->result.stats.accepted_draft_tokens;
+                            if (prof_decode) {
+                                ++sl.prof_accepted;
+                            }
                             alive = emit_and_track_token(sl, target_tok, /*is_forced_wrapup=*/false);
                             if (alive && sl.forced_tokens.empty()) {
                                 // Draft token k's KV entry at `sl.n_pos` is valid and will be attended to by k+1
                                 ++sl.n_pos;
                                 ++committed_count;
+                                if (prof_decode) {
+                                    ++sl.prof_tokens_committed;
+                                }
                                 if (opts_.enable_prefix_cache) {
                                     sl.cached_tokens.push_back(static_cast<uint32_t>(draft_tok));
                                 }
@@ -3653,18 +4111,19 @@ void LlamaEngine::scheduler_loop() const {
                             sl.has_next_token = true;
                             sl.next_token = target_tok;
                         }
+                        if (prof_decode) {
+                            ++sl.prof_tokens_committed;
+                        }
                         break;
                     }
                 } else {
                     // Exact Stochastic Speculative Rejection Sampling (Leviathan et al. / Chen et al.)
                     const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
-                    compute_filtered_probs(
-                        sl.filter_sampler, raw_logits, n_vocab, cand_scratch, target_probs_scratch);
+                    compute_sparse_filtered_probs(
+                        sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch);
 
-                    float p_tgt = (draft_tok >= 0 && draft_tok < n_vocab)
-                                      ? target_probs_scratch[static_cast<size_t>(draft_tok)]
-                                      : 0.0f;
-                    float q_dft = draft.is_point_mass ? 1.0f : draft.q_selected;
+                    const float p_tgt = lookup_sparse_prob(target_probs_scratch, draft_tok);
+                    const float q_dft = draft.is_point_mass ? 1.0f : draft.q_selected;
 
                     std::uniform_real_distribution<float> udist(0.0f, 1.0f);
                     float u = udist(sl.spec_rng);
@@ -3678,10 +4137,16 @@ void LlamaEngine::scheduler_loop() const {
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
                             ++req->result.stats.accepted_draft_tokens;
+                            if (prof_decode) {
+                                ++sl.prof_accepted;
+                            }
                             alive = emit_and_track_token(sl, draft_tok, /*is_forced_wrapup=*/false);
                             if (alive && sl.forced_tokens.empty()) {
                                 ++sl.n_pos;
                                 ++committed_count;
+                                if (prof_decode) {
+                                    ++sl.prof_tokens_committed;
+                                }
                                 if (opts_.enable_prefix_cache) {
                                     sl.cached_tokens.push_back(static_cast<uint32_t>(draft_tok));
                                 }
@@ -3697,24 +4162,11 @@ void LlamaEngine::scheduler_loop() const {
                         }
                         continue;
                     } else {
-                        // Form exact residual distribution max(0, P(x) - Q(x))
-                        residual_weights_scratch.resize(static_cast<size_t>(n_vocab));
-                        double res_sum = 0.0;
-                        for (int32_t v = 0; v < n_vocab; ++v) {
-                            float pv = target_probs_scratch[static_cast<size_t>(v)];
-                            float qv = draft.is_point_mass
-                                           ? (v == draft_tok ? 1.0f : 0.0f)
-                                           : (static_cast<size_t>(v) < draft.q_probs.size()
-                                                  ? draft.q_probs[static_cast<size_t>(v)]
-                                                  : 0.0f);
-                            float w = std::max(0.0f, pv - qv);
-                            residual_weights_scratch[static_cast<size_t>(v)] = w;
-                            res_sum += static_cast<double>(w);
-                        }
-
-                        llama_token res_tok = (res_sum > 1e-12)
-                                                  ? sample_from_weights(residual_weights_scratch, sl.spec_rng)
-                                                  : sample_from_weights(target_probs_scratch, sl.spec_rng);
+                        // Form exact sparse residual distribution max(0, P(x) - Q(x))
+                        llama_token res_tok = !target_probs_scratch.empty()
+                                                  ? sample_sparse_residual(
+                                                        target_probs_scratch, draft, residual_weights_scratch, sl.spec_rng)
+                                                  : llama_sampler_sample(sl.sampler, ctx_, bidx);
                         llama_sampler_accept(sl.sampler, res_tok);
                         llama_sampler_accept(sl.filter_sampler, res_tok);
 
@@ -3728,52 +4180,177 @@ void LlamaEngine::scheduler_loop() const {
                             sl.has_next_token = true;
                             sl.next_token = res_tok;
                         }
+                        if (prof_decode) {
+                            ++sl.prof_tokens_committed;
+                        }
                         break;
                     }
                 }
             }
 
-            if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
-                gather_h_rows(plan.submitted_batch_indices, committed_count)) {
-                const bool can_fuse_step0 =
-                    sl.has_next_token &&
-                    sl.forced_tokens.empty() &&
-                    !sl.stop_triggered &&
-                    sl.req->params.enable_speculative &&
-                    (sl.generated_count + 1 < sl.req->params.max_tokens);
-                if (sl.mtp_step0_cached) {
-                    sl.mtp_step0_cached = false;
-                    sl.mtp_prop0_ready = false;
-                    // step 0 was already processed with (sl.next_token, sl.mtp_pending_h) at plan.step_start_pos
-                    if (sl.mtp_pending_h.size() != mtp_n_embd_) {
-                        sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+            if (prof_decode && sl.prof_in_verify_step) {
+                sl.prof_verify_cpu_ms += std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - sl.prof_verify_t0)
+                                             .count();
+                sl.prof_in_verify_step = false;
+            }
+            const auto tm0 = prof_decode ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+            const bool is_paused_step = (m == 0) && plan.spec_paused_for_step;
+            if (sl.req && sl.has_next_token && !sl.stop_triggered && sl.forced_tokens.empty()) {
+                prefetch_ple_for_slot_next_token(sl);
+            }
+
+            if (is_paused_step) {
+                if (sl.spec_baseline_probes_left > 0) {
+                    --sl.spec_baseline_probes_left;
+                } else if (sl.spec_pause_remaining > 0) {
+                    --sl.spec_pause_remaining;
+                }
+                if (sl.req) {
+                    const double step_ms = std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - plan.step_t0)
+                                               .count();
+                    sl.nospec_ema_ms_per_tok = (sl.nospec_ema_ms_per_tok <= 0.0)
+                                                   ? step_ms
+                                                   : (0.75 * sl.nospec_ema_ms_per_tok + 0.25 * step_ms);
+                }
+                if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
+                    gather_h_rows(plan.submitted_batch_indices, 1)) {
+                    if (sl.mtp_deferred_toks.empty()) {
+                        if (sl.mtp_step0_cached) {
+                            llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(plan.step_start_pos), -1);
+                            sl.mtp_pos = plan.step_start_pos;
+                            sl.mtp_step0_cached = false;
+                            sl.mtp_prop0_ready = false;
+                        }
+                        sl.mtp_deferred_start_pos = plan.step_start_pos;
                     }
-                    std::memcpy(sl.mtp_pending_h.data(),
-                                h_rows_scratch.data(),
-                                static_cast<size_t>(mtp_n_embd_) * sizeof(float));
-                    if (committed_count == 1) {
-                        llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(plan.step_start_pos + 1), -1);
-                        sl.mtp_pos = plan.step_start_pos + 1;
-                    } else {
+                    sl.mtp_deferred_toks.push_back(plan.submitted_tokens[0]);
+                    sl.mtp_deferred_h.insert(sl.mtp_deferred_h.end(),
+                                             h_rows_scratch.begin(),
+                                             h_rows_scratch.begin() + static_cast<ptrdiff_t>(mtp_n_embd_));
+                    if (sl.spec_baseline_probes_left == 0 && sl.spec_pause_remaining == 0 &&
+                        sl.has_next_token && !sl.stop_triggered && sl.forced_tokens.empty()) {
+                        const bool can_fuse_step0 =
+                            sl.req->params.enable_speculative &&
+                            (sl.generated_count + 1 < sl.req->params.max_tokens);
                         mtp_catchup_tokens(
                             sl, mtp_batch,
-                            plan.submitted_tokens.data() + 1,
-                            committed_count - 1,
-                            plan.step_start_pos + 1,
-                            h_rows_scratch.data() + static_cast<size_t>(mtp_n_embd_),
+                            sl.mtp_deferred_toks.data(),
+                            sl.mtp_deferred_toks.size(),
+                            sl.mtp_deferred_start_pos,
+                            sl.mtp_deferred_h.data(),
+                            can_fuse_step0,
+                            sl.next_token);
+                        sl.mtp_deferred_toks.clear();
+                        sl.mtp_deferred_h.clear();
+                        sl.spec_ema_ms_per_tok = 0.0;
+                        sl.spec_steps_in_window = 0;
+                    }
+                } else {
+                    sl.mtp_step0_cached = false;
+                    sl.mtp_prop0_ready = false;
+                    sl.mtp_deferred_toks.clear();
+                    sl.mtp_deferred_h.clear();
+                }
+            } else {
+                if (!sl.mtp_deferred_toks.empty()) {
+                    if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced) {
+                        mtp_catchup_tokens(
+                            sl, mtp_batch,
+                            sl.mtp_deferred_toks.data(),
+                            sl.mtp_deferred_toks.size(),
+                            sl.mtp_deferred_start_pos,
+                            sl.mtp_deferred_h.data(),
+                            false,
+                            0);
+                    }
+                    sl.mtp_deferred_toks.clear();
+                    sl.mtp_deferred_h.clear();
+                }
+                if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
+                    gather_h_rows(plan.submitted_batch_indices, committed_count)) {
+                    const bool can_fuse_step0 =
+                        sl.has_next_token &&
+                        sl.forced_tokens.empty() &&
+                        !sl.stop_triggered &&
+                        sl.req->params.enable_speculative &&
+                        (sl.generated_count + 1 < sl.req->params.max_tokens);
+                    if (sl.mtp_step0_cached) {
+                        sl.mtp_step0_cached = false;
+                        sl.mtp_prop0_ready = false;
+                        // step 0 was already processed with (sl.next_token, sl.mtp_pending_h) at plan.step_start_pos
+                        if (sl.mtp_pending_h.size() != mtp_n_embd_) {
+                            sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                        }
+                        std::memcpy(sl.mtp_pending_h.data(),
+                                    h_rows_scratch.data(),
+                                    static_cast<size_t>(mtp_n_embd_) * sizeof(float));
+                        if (committed_count == 1) {
+                            llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(plan.step_start_pos + 1), -1);
+                            sl.mtp_pos = plan.step_start_pos + 1;
+                        } else {
+                            mtp_catchup_tokens(
+                                sl, mtp_batch,
+                                plan.submitted_tokens.data() + 1,
+                                committed_count - 1,
+                                plan.step_start_pos + 1,
+                                h_rows_scratch.data() + static_cast<size_t>(mtp_n_embd_),
+                                can_fuse_step0,
+                                sl.next_token);
+                        }
+                    } else {
+                        mtp_catchup_tokens(
+                            sl, mtp_batch, plan.submitted_tokens.data(),
+                            committed_count, plan.step_start_pos, h_rows_scratch.data(),
                             can_fuse_step0,
                             sl.next_token);
                     }
                 } else {
-                    mtp_catchup_tokens(
-                        sl, mtp_batch, plan.submitted_tokens.data(),
-                        committed_count, plan.step_start_pos, h_rows_scratch.data(),
-                        can_fuse_step0,
-                        sl.next_token);
+                    sl.mtp_step0_cached = false;
+                    sl.mtp_prop0_ready = false;
                 }
-            } else {
-                sl.mtp_step0_cached = false;
-                sl.mtp_prop0_ready = false;
+
+                if (sl.req && plan.spec_enabled_for_step && adaptive_spec_enabled &&
+                    !sl.stop_triggered && sl.forced_tokens.empty()) {
+                    const double step_ms = std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - plan.step_t0)
+                                               .count();
+                    if (m > 0) {
+                        const double step_ms_per_tok = step_ms / static_cast<double>(accepted_in_step + 1);
+                        const double step_acc = static_cast<double>(accepted_in_step) / static_cast<double>(m);
+                        sl.spec_ema_ms_per_tok = (sl.spec_ema_ms_per_tok <= 0.0)
+                                                     ? step_ms_per_tok
+                                                     : (0.75 * sl.spec_ema_ms_per_tok + 0.25 * step_ms_per_tok);
+                        sl.spec_acc_ema = 0.75 * sl.spec_acc_ema + 0.25 * step_acc;
+                        ++sl.spec_steps_in_window;
+                        if (sl.spec_steps_in_window >= 4u) {
+                            if (sl.nospec_ema_ms_per_tok <= 0.0) {
+                                if (sl.spec_acc_ema < 0.65) {
+                                    sl.spec_baseline_probes_left = 3u;
+                                }
+                            } else if (sl.spec_ema_ms_per_tok > sl.nospec_ema_ms_per_tok * 1.01) {
+                                sl.spec_pause_remaining = sl.spec_pause_length;
+                                sl.spec_pause_length = std::min<uint32_t>(160u, sl.spec_pause_length * 2u);
+                                sl.spec_steps_in_window = 0;
+                            } else {
+                                sl.spec_pause_length = 48u;
+                                sl.spec_steps_in_window = 0;
+                            }
+                        }
+                    } else {
+                        sl.nospec_ema_ms_per_tok = (sl.nospec_ema_ms_per_tok <= 0.0)
+                                                       ? step_ms
+                                                       : (0.75 * sl.nospec_ema_ms_per_tok + 0.25 * step_ms);
+                    }
+                }
+            }
+
+            if (prof_decode) {
+                sl.prof_mtp_catchup_ms += std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - tm0)
+                                              .count();
             }
 
             if (m > 0 && sl.req) {

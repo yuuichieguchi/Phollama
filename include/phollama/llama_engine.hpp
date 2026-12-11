@@ -25,6 +25,11 @@ struct llama_batch_ext;
 
 namespace phollama {
 
+struct TokenProb {
+    int32_t id = 0;
+    float p = 0.0f;
+};
+
 class LlamaEngine final : public InferenceEngine {
 public:
     explicit LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts = {});
@@ -74,7 +79,7 @@ private:
         int32_t token = 0;
         bool is_point_mass = true;
         float q_selected = 1.0f;
-        std::vector<float> q_probs; // Populated only for stochastic draft-model rejection sampling
+        std::vector<TokenProb> q_probs; // Populated for stochastic speculative sampling (sorted ascending by id)
     };
 
     struct RadixEntry {
@@ -143,6 +148,31 @@ private:
 
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_after_prefill;
+
+        // Throughput-aware adaptive speculative controller & deferred batched MTP catchup
+        double spec_ema_ms_per_tok = 0.0;
+        double nospec_ema_ms_per_tok = 0.0;
+        double spec_acc_ema = 0.70;
+        uint32_t spec_steps_in_window = 0;
+        uint32_t spec_baseline_probes_left = 0;
+        uint32_t spec_pause_remaining = 0;
+        uint32_t spec_pause_length = 24;
+        size_t mtp_deferred_start_pos = 0;
+        std::vector<uint32_t> mtp_deferred_toks;
+        std::vector<float> mtp_deferred_h;
+
+        uint64_t prof_steps = 0;
+        uint64_t prof_tokens_submitted = 0;
+        uint64_t prof_tokens_committed = 0;
+        uint64_t prof_drafted = 0;
+        uint64_t prof_accepted = 0;
+        double prof_propose_ms = 0.0;
+        double prof_target_submit_ms = 0.0;
+        double prof_target_gpu_wait_ms = 0.0;
+        double prof_verify_cpu_ms = 0.0;
+        double prof_mtp_catchup_ms = 0.0;
+        bool prof_in_verify_step = false;
+        std::chrono::steady_clock::time_point prof_verify_t0{};
     };
 
     llama_model* model_ = nullptr;
@@ -238,6 +268,14 @@ private:
     size_t find_prefill_checkpoint_pos(const std::vector<uint32_t>& prompt) const;
 
     void scheduler_loop() const;
+    static void build_ple_tail_window(const Slot& sl,
+                                      std::vector<int32_t>& ple_window,
+                                      size_t reserve_extra);
+    static int32_t sample_sparse_residual(const std::vector<TokenProb>& target_p,
+                                          const DraftProposal& draft,
+                                          std::vector<TokenProb>& residual_scratch,
+                                          std::mt19937_64& rng);
+    void prefetch_ple_for_slot_next_token(const Slot& sl) const;
     bool mtp_catchup_tokens(Slot& sl,
                             llama_batch_ext* mtp_batch,
                             const uint32_t* toks,
