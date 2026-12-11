@@ -7,6 +7,8 @@
 
 Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is statically compiled into a single native binary with zero Python or runtime dependencies.
 
+![Phollama Server Monitoring TUI](assets/phollama-server-tui.jpg)
+
 ## Installation
 
 ### Prebuilt Binary (Apple Silicon macOS)
@@ -233,8 +235,6 @@ Ollama requires converting/repacking HuggingFace SafeTensors checkpoints into Mo
 ## Server Monitoring TUI (`serve --tui` & `Phollama top`)
 
 Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex CLI workloads (with zero lock contention on the inference hot path):
-
-![Phollama Server Monitoring TUI](assets/phollama-server-tui.jpg)
 
 ```sh
 # 1. Start the inference server with the integrated live TUI
