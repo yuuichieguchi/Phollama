@@ -2,6 +2,21 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- **Interactive Chat REPL (`Phollama chat` & `Phollama run`)**:
+  - Direct local streaming chat REPL when invoking `Phollama run <model>` without `-p` on a terminal (supporting `.gguf`, raw HuggingFace SafeTensors directories, Ollama manifests, and `.phuf`), preserving backward compatibility for `-p` single-shot and piped execution.
+  - Added `Phollama chat` to attach directly to an already-running `Phollama serve` instance over TCP (`--url` / `--host` / `--port`) or Unix Domain Socket (`--socket`) with zero model reload latency and automatic model discovery via `GET /v1/models`.
+- **Zero-Dependency Raw-Mode UTF-8/CJK Line Editor**:
+  - Proper Enter (`\r` / `\n` / Kitty CSI-u `\x1b[13u` / SS3 `\x1bOM`) submission without `^M` echoing, UTF-8/Japanese editing & Backspace, `←/→` cursor navigation, `Home/End`, `Ctrl-A/E/K/U/W`, `↑/↓` input history, `Shift+Enter`/`Alt+Enter`/`"""`/trailing-`\` multiline input, bracketed paste, `Ctrl-C` non-destructive generation cancellation, and `Ctrl-D` / `/exit` exit.
+- **Live Thinking & Per-Turn Telemetry**:
+  - Streams `<think>` reasoning alongside per-turn Prefill latency, Radix/Disk KV hits (`disk_kv_cache_hit` exposed in `x_phollama_metrics`), Decode `tok/s`, KV footprint, and MTP acceptance metrics.
+  - Added interactive slash commands (`/help`, `/clear`, `/system`, `/think [on|off|hide]`, `/temp`, `/max-tokens`, `/models`, `/model`, `/stats`, `/exit`) and flags (`--no-think`, `--hide-think`, `--no-stats`, `--interactive`).
+
+### Documentation
+- **README Quick Start**: Promoted interactive chat & server+chat workflows to `## Quick Start` right below `## Installation` and standardized Ollama manifest example paths.
+
 ## [0.3.2] - 2026-12-11
 
 ### Added
