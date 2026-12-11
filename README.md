@@ -42,22 +42,11 @@ Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 Gi
 
 ### Prebuilt Binary (Apple Silicon macOS)
 
-Download the latest release from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases):
-
 ```sh
-curl -fsSL https://github.com/yuuichieguchi/Phollama/releases/download/v0.3.0/Phollama-v0.3.0-darwin-arm64.tar.gz -o Phollama.tar.gz
-tar -xzf Phollama.tar.gz
-sudo install -m 755 Phollama /usr/local/bin/Phollama
-Phollama --version
+curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
 
-Or via GitHub CLI (`gh`):
-
-```sh
-gh release download v0.3.0 -R yuuichieguchi/Phollama -p "Phollama-*.tar.gz"
-tar -xzf Phollama-v0.3.0-darwin-arm64.tar.gz
-./Phollama --version
-```
+Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
 
 ### Build From Source
 
@@ -315,7 +304,7 @@ python3 scripts/export_pytorch_to_safetensors.py \
 
 ## Releasing a New Version
 
-1. Update [`VERSION`](VERSION), [`CHANGELOG.md`](CHANGELOG.md) (add `## [<ver>] - YYYY-MM-DD`), and the install version in [`README.md`](README.md) on a worktree branch, then merge into `main` (`git merge --no-ff`).
+1. Update [`VERSION`](VERSION) and [`CHANGELOG.md`](CHANGELOG.md) (add `## [<ver>] - YYYY-MM-DD`) on a worktree branch, then merge into `main` (`git merge --no-ff`).
 2. Publish directly from macOS (builds, runs `make test`, packages `Phollama-v<ver>-darwin-arm64.tar.gz` + `SHA256SUMS.txt`, tags `v<ver>`, pushes, and creates the GitHub Release):
    ```sh
    ./scripts/release.sh <ver> --publish
