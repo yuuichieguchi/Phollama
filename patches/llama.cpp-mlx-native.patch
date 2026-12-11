@@ -500,7 +500,7 @@ index c251c6b..5f29c1f 100644
              if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                  src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d960e94..2753226 100644
+index d960e94..ee3f0b0 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -9,8 +9,23 @@
@@ -527,7 +527,7 @@ index d960e94..2753226 100644
  
  // ggml_compute_forward_dup
  
-@@ -5552,12 +5567,445 @@ static void ggml_compute_forward_get_rows_f32(
+@@ -5552,12 +5567,446 @@ static void ggml_compute_forward_get_rows_f32(
      }
  }
  
@@ -758,9 +758,10 @@ index d960e94..2753226 100644
 +    }
 +#endif
 +    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-+    if (total_ram >= 48ULL * kGiB) return 1024ULL * 1024ULL * 1024ULL;
-+    if (total_ram >= 24ULL * kGiB) return 512ULL * 1024ULL * 1024ULL;
-+    return 128ULL * 1024ULL * 1024ULL;
++    if (total_ram >= 64ULL * kGiB) return 1024ULL * 1024ULL * 1024ULL;
++    if (total_ram >= 48ULL * kGiB) return 512ULL * 1024ULL * 1024ULL;
++    if (total_ram >= 24ULL * kGiB) return 128ULL * 1024ULL * 1024ULL;
++    return 64ULL * 1024ULL * 1024ULL;
 +}
 +
 +MlxShardedRowCache * get_or_init_mlx_row_cache(const ggml_mlx_sharded_table * tab) {
@@ -973,7 +974,7 @@ index d960e94..2753226 100644
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
-@@ -6299,6 +6747,8 @@ void ggml_compute_forward_clamp(
+@@ -6299,6 +6748,8 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_I32:
          case GGML_TYPE_I64:
          case GGML_TYPE_F64:
