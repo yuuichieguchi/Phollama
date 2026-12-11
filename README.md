@@ -7,7 +7,9 @@
 
 Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is statically compiled into a single native binary with zero Python or runtime dependencies.
 
-![Phollama v0.5.0 running Qwen4-35B-A3B at 10+ tok/s on Apple M1 Pro 32GB](assets/phollama-demo.gif)
+![Phollama v0.5.0 runs Qwen4-35B-A3B at 10+ tok/s on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.](assets/phollama-demo.gif)
+
+*Phollama v0.5.0 runs Qwen4-35B-A3B at 10+ tok/s on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.*
 
 ## Installation
 
