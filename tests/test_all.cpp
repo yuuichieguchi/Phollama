@@ -2815,6 +2815,178 @@ void test_ggml_mlx_native_ops() {
                 ::close(fd);
                 ::unlink(dio_path.c_str());
             }
+
+            // Async PLE background prefetch (ggml_mlx_sharded_prefetch_rows) verification
+            {
+                std::string pre_path = "/tmp/phollama_ple_pre_test_" + std::to_string(::getpid()) + ".bin";
+                std::vector<uint8_t> file_bytes;
+                auto append_bytes = [&](const uint8_t* ptr, size_t len) -> uint64_t {
+                    uint64_t off = file_bytes.size();
+                    file_bytes.insert(file_bytes.end(), ptr, ptr + len);
+                    return off;
+                };
+                uint64_t off_pk0 = append_bytes(pk0.data(), pk0.size());
+                uint64_t off_sc0 = append_bytes(sc0.data(), sc0.size());
+                uint64_t off_pk1 = append_bytes(pk1.data(), pk1.size());
+                uint64_t off_sc1 = append_bytes(sc1.data(), sc1.size());
+                uint64_t off_bf2 = append_bytes(reinterpret_cast<const uint8_t*>(bf2.data()), bf2.size() * sizeof(uint16_t));
+                {
+                    FILE* fp = std::fopen(pre_path.c_str(), "wb");
+                    CHECK(fp != nullptr);
+                    CHECK(std::fwrite(file_bytes.data(), 1, file_bytes.size(), fp) == file_bytes.size());
+                    std::fclose(fp);
+                }
+                int fd = ::open(pre_path.c_str(), O_RDONLY);
+                CHECK(fd >= 0);
+#if defined(__APPLE__)
+                ::fcntl(fd, F_NOCACHE, 1);
+                ::fcntl(fd, F_RDAHEAD, 0);
+#endif
+                ggml_mlx_shard_entry pre_entries[3]{};
+                pre_entries[0] = { 0, 4, GGML_TYPE_MLX_NVFP4, nullptr, nullptr, 0.5f, fd, fd, off_pk0, off_sc0, 1 };
+                pre_entries[1] = { 4, 3, GGML_TYPE_MLX_MXFP8, nullptr, nullptr, 1.0f, fd, fd, off_pk1, off_sc1, 1 };
+                pre_entries[2] = { 7, 3, GGML_TYPE_BF16,      nullptr, nullptr, 1.0f, fd, -1, off_bf2, 0,       1 };
+                ggml_mlx_sharded_table pre_tbl = { K, total_rows, 3, pre_entries, nullptr, nullptr };
+
+                ggml_init_params pgp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* pctx = ggml_init(pgp);
+                ggml_tensor* PW = ggml_new_tensor_2d(pctx, GGML_TYPE_MLX_NVFP4, K, total_rows);
+                ggml_tensor* PIDS = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 3);
+                ggml_tensor* POUT = ggml_get_rows(pctx, PW, PIDS);
+                ggml_cgraph* pgf = ggml_new_graph_custom(pctx, 128, false);
+                ggml_build_forward_expand(pgf, POUT);
+
+                alignas(64) uint8_t psentinel[64]{};
+                ggml_backend_buffer_t pwbuf = ggml_backend_cpu_buffer_from_ptr(psentinel, sizeof(psentinel));
+                PW->buffer = pwbuf;
+                PW->data = psentinel;
+                PW->mlx_shards = &pre_tbl;
+
+                std::vector<ggml_tensor*> pdyn = {PIDS, POUT};
+                ggml_backend_buffer_t pcbuf = ggml_backend_buft_alloc_buffer_n(
+                    ggml_backend_cpu_buffer_type(), pdyn.data(), 2);
+                CHECK(pcbuf != nullptr);
+
+                // Prefetch rows {2, 6, 7} asynchronously before any ggml_get_rows compute
+                const int32_t pre_ids[3] = {2, 6, 7};
+                ggml_mlx_sharded_prefetch_rows(PW, pre_ids, 3);
+                CHECK(pre_tbl.row_cache != nullptr);
+                CHECK(pre_tbl.row_cache_free != nullptr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+                // Zero out the backing file so compute MUST read from the prefetched cache
+                {
+                    std::vector<uint8_t> zeros(file_bytes.size(), 0);
+                    FILE* fp = std::fopen(pre_path.c_str(), "r+b");
+                    CHECK(fp != nullptr);
+                    CHECK(std::fwrite(zeros.data(), 1, zeros.size(), fp) == zeros.size());
+                    std::fflush(fp);
+                    std::fclose(fp);
+                }
+
+                std::memcpy(PIDS->data, pre_ids, sizeof(pre_ids));
+                ggml_backend_graph_compute(backend, pgf);
+
+                const float* pgot = static_cast<const float*>(POUT->data);
+                for (size_t ri = 0; ri < 3; ++ri) {
+                    int r = pre_ids[ri];
+                    if (r < 4) {
+                        phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref.data(), K);
+                    } else if (r < 7) {
+                        phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref.data(), K);
+                    } else {
+                        for (int64_t k = 0; k < K; ++k) {
+                            uint32_t bits = static_cast<uint32_t>(bf2[(r - 7) * K + k]) << 16;
+                            std::memcpy(&ref[k], &bits, 4);
+                        }
+                    }
+                    for (int64_t k = 0; k < K; ++k) {
+                        CHECK(std::fabs(pgot[ri * K + k] - ref[k]) < 1e-4f);
+                    }
+                }
+
+                if (pre_tbl.row_cache && pre_tbl.row_cache_free) {
+                    pre_tbl.row_cache_free(pre_tbl.row_cache);
+                    pre_tbl.row_cache = nullptr;
+                }
+                ggml_backend_buffer_free(pcbuf);
+                ggml_backend_buffer_free(pwbuf);
+                ggml_free(pctx);
+                ::close(fd);
+                ::unlink(pre_path.c_str());
+            }
+        }
+
+        // 5. Metal MLX_MXFP8 MMA multi-batch sweep (M = 1..20, large K=2048, plus NaN/scale=255 guards)
+        {
+            struct ShapeCase { int64_t K; int64_t N; std::vector<int64_t> Ms; };
+            const std::vector<ShapeCase> cases = {
+                {256, 64, {1, 2, 3, 4, 5, 6, 9, 12, 16, 20}},
+                {2048, 300, {1, 4, 6, 12, 20}},
+            };
+            for (const auto& scase : cases) {
+                const int64_t K = scase.K;
+                const int64_t N = scase.N;
+                const size_t w_row = ggml_row_size(GGML_TYPE_MLX_MXFP8, K);
+                const size_t s_row = K / 32;
+                std::vector<uint8_t> pk, sc;
+                fill_mxfp8(909 + static_cast<uint32_t>(K), static_cast<size_t>(N), static_cast<size_t>(K), pk, sc);
+                // Exercise edge guards: row 0 block 0 has 0x7F (NaN->0) & 0xFF (-NaN->0); row 1 block 0 has scale 255 (->0)
+                pk[0] = 0x7Fu;
+                pk[1] = 0xFFu;
+                sc[s_row] = 255u;
+
+                std::vector<float> ref_w(static_cast<size_t>(N * K));
+                for (int64_t r = 0; r < N; ++r) {
+                    phollama::dequant_mlx_mxfp8_row(
+                        pk.data() + r * w_row, sc.data() + r * s_row,
+                        ref_w.data() + r * K, K);
+                }
+
+                ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* wctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_2d(wctx, GGML_TYPE_MLX_MXFP8, K, N);
+                ggml_tensor* MS = ggml_new_tensor_2d(wctx, GGML_TYPE_I8, s_row, N);
+                W->mlx_scales = MS;
+                ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+                CHECK(wbuf != nullptr);
+                ggml_backend_tensor_set(W, pk.data(), 0, pk.size());
+                ggml_backend_tensor_set(MS, sc.data(), 0, sc.size());
+
+                for (int64_t M : scase.Ms) {
+                    std::vector<float> x_data(static_cast<size_t>(M * K));
+                    for (size_t i = 0; i < x_data.size(); ++i) {
+                        x_data[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.1f;
+                    }
+                    ggml_context* cctx = ggml_init(gp);
+                    ggml_tensor* X = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, K, M);
+                    ggml_tensor* Y = ggml_mul_mat(cctx, W, X);
+                    ggml_cgraph* gf = ggml_new_graph_custom(cctx, 256, false);
+                    ggml_build_forward_expand(gf, Y);
+                    ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, backend);
+                    CHECK(cbuf != nullptr);
+                    ggml_backend_tensor_set(X, x_data.data(), 0, x_data.size() * sizeof(float));
+                    ggml_backend_graph_compute(backend, gf);
+
+                    std::vector<float> y_out(static_cast<size_t>(M * N));
+                    ggml_backend_tensor_get(Y, y_out.data(), 0, ggml_nbytes(Y));
+                    for (int64_t m = 0; m < M; ++m) {
+                        for (int64_t n = 0; n < N; ++n) {
+                            double acc = 0.0;
+                            for (int64_t k = 0; k < K; ++k) {
+                                acc += static_cast<double>(ref_w[static_cast<size_t>(n * K + k)]) *
+                                       x_data[static_cast<size_t>(m * K + k)];
+                            }
+                            CHECK(std::fabs(y_out[static_cast<size_t>(m * N + n)] - static_cast<float>(acc)) < 2e-2f);
+                        }
+                    }
+                    ggml_backend_buffer_free(cbuf);
+                    ggml_free(cctx);
+                }
+
+                ggml_backend_buffer_free(wbuf);
+                ggml_free(wctx);
+            }
         }
 
         ggml_backend_free(backend);
@@ -4108,18 +4280,30 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
         CHECK(phollama::normalize_moe_quant_mode("Mixed", norm) && norm == "mixed");
         CHECK(phollama::normalize_moe_quant_mode("q2_k", norm) && norm == "q2_k");
         CHECK(phollama::normalize_moe_quant_mode("Q3_K", norm) && norm == "q3_k");
+        CHECK(phollama::normalize_moe_quant_mode("Q4_0", norm) && norm == "q4_0");
+        CHECK(phollama::normalize_moe_quant_mode("IQ3_XXS", norm) && norm == "iq3_xxs");
         CHECK(phollama::normalize_moe_quant_mode("iq2_s", norm) && norm == "iq2_s");
         CHECK(phollama::normalize_moe_quant_mode("iq2_xs", norm) && norm == "iq2_xs");
         CHECK(phollama::normalize_moe_quant_mode("iq2_xxs", norm) && norm == "iq2_xxs");
         CHECK(phollama::normalize_moe_quant_mode("q2_0", norm) && norm == "q2_0");
         CHECK(!phollama::normalize_moe_quant_mode("bad_quant", norm));
 
+        // 1a-dense. Dense quant mode normalization
+        CHECK(phollama::normalize_dense_quant_mode("", norm) && norm == "none");
+        CHECK(phollama::normalize_dense_quant_mode("NONE", norm) && norm == "none");
+        CHECK(phollama::normalize_dense_quant_mode("off", norm) && norm == "none");
+        CHECK(phollama::normalize_dense_quant_mode("Q4_0", norm) && norm == "q4_0");
+        CHECK(phollama::normalize_dense_quant_mode("q4_k", norm) && norm == "q4_k");
+        CHECK(phollama::normalize_dense_quant_mode("Q8_0", norm) && norm == "q8_0");
+        CHECK(!phollama::normalize_dense_quant_mode("q2_k", norm));
+
         // 1b. Memory-aware --moe-quant auto mode selection
         constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
         const uint64_t qwen4_moe_elems = 32212254720ULL;
         const uint64_t qwen4_dense = 5ULL * kGiB;
-        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 24ULL * kGiB, 32ULL * kGiB) == "q3_k");
-        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 11ULL * kGiB, 32ULL * kGiB) == "mixed");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 26ULL * kGiB, 32ULL * kGiB) == "q4_0");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 22ULL * kGiB, 32ULL * kGiB) == "mixed");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 14ULL * kGiB, 32ULL * kGiB) == "mixed");
         CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 6ULL * kGiB, 16ULL * kGiB) == "q2_k");
         CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 0, 0) == "mixed");
 
@@ -4147,15 +4331,17 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
         }
     }
 
-    // 2. Telemetry JSON serialization round-trip for moe_quant
+    // 2. Telemetry JSON serialization round-trip for moe_quant & dense_quant
     {
         phollama::ServerTelemetrySnapshot snap;
         snap.version = "0.4.0";
         snap.engine.moe_quant = "mixed";
+        snap.engine.dense_quant = "q4_0";
         snap.engine.moe_offload_active = false;
         std::string js = phollama::telemetry_to_json(snap).dump();
         phollama::ServerTelemetrySnapshot parsed = phollama::telemetry_from_json(phollama::JsonValue::parse(js));
         CHECK(parsed.engine.moe_quant == "mixed");
+        CHECK(parsed.engine.dense_quant == "q4_0");
         CHECK(!parsed.engine.moe_offload_active);
     }
 
@@ -4168,8 +4354,8 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
     if (gpu_dev != nullptr) devs.push_back(gpu_dev);
 
     const std::vector<ggml_type> qtypes = {
-        GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_IQ2_S,
-        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0
+        GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_IQ3_XXS,
+        GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0
     };
     const int64_t K = 256;
     const int64_t N = 16;
@@ -4473,8 +4659,8 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
             CHECK(threw);
         }
 
-        // Load and generate with auto and iq2_xxs on GPU (or CPU fallback)
-        for (const std::string& mode_req : {std::string("auto"), std::string("iq2_xxs")}) {
+        // Load and generate with auto, mixed, q4_0, and iq2_xxs on GPU (or CPU fallback)
+        for (const std::string& mode_req : {std::string("auto"), std::string("mixed"), std::string("q4_0"), std::string("iq2_xxs")}) {
             phollama::EngineLoadOptions mo;
             mo.n_parallel = 1;
             mo.context_size = 64;
@@ -4484,11 +4670,46 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
             CHECK(eng != nullptr);
             const std::string actual_mode = eng->metadata().extra_details.at("moe_quant").as_string();
             if (mode_req == "auto") {
-                CHECK(actual_mode == "q3_k" || actual_mode == "mixed" || actual_mode == "q2_k");
+                CHECK(actual_mode == "q4_0" || actual_mode == "q3_k" ||
+                      actual_mode == "mixed" || actual_mode == "q2_k");
             } else {
                 CHECK(actual_mode == mode_req);
             }
             CHECK(eng->telemetry_snapshot().moe_quant == actual_mode);
+            CHECK(eng->telemetry_snapshot().dense_quant == "none");
+            auto toks = eng->tokenize("Hi", true);
+            phollama::SamplingParams sp;
+            sp.max_tokens = 4;
+            sp.temperature = 0.0f;
+            auto res = eng->generate(toks, sp);
+            CHECK(!res.token_ids.empty());
+        }
+
+        // Dense quantization modes (q4_0, q4_k, q8_0) + invalid rejection
+        {
+            phollama::EngineLoadOptions bad;
+            bad.n_parallel = 1;
+            bad.context_size = 64;
+            bad.dense_quant = "bad_dense";
+            bool threw = false;
+            try {
+                (void)phollama::load_engine(moe_dir, bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+        }
+        for (const std::string& dq_req : {std::string("q4_0"), std::string("q4_k"), std::string("q8_0")}) {
+            phollama::EngineLoadOptions mo;
+            mo.n_parallel = 1;
+            mo.context_size = 64;
+            mo.moe_quant = "mixed";
+            mo.dense_quant = dq_req;
+            mo.persist_kv_cache = false;
+            auto eng = phollama::load_engine(moe_dir, mo);
+            CHECK(eng != nullptr);
+            CHECK(eng->metadata().extra_details.at("dense_quant").as_string() == dq_req);
+            CHECK(eng->telemetry_snapshot().dense_quant == dq_req);
             auto toks = eng->tokenize("Hi", true);
             phollama::SamplingParams sp;
             sp.max_tokens = 4;

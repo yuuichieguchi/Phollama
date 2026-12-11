@@ -75,8 +75,11 @@ enum GgmlTypeCode : uint32_t {
     kGgmlTypeQ8_0     = 8,
     kGgmlTypeQ2_K     = 10,
     kGgmlTypeQ3_K     = 11,
+    kGgmlTypeQ4_K     = 12,
+    kGgmlTypeQ6_K     = 14,
     kGgmlTypeIQ2_XXS  = 16,
     kGgmlTypeIQ2_XS   = 17,
+    kGgmlTypeIQ3_XXS  = 18,
     kGgmlTypeIQ2_S    = 22,
     kGgmlTypeI64      = 27,
     kGgmlTypeBF16     = 30,
@@ -102,8 +105,11 @@ static_assert(kGgmlTypeQ4_0     == static_cast<uint32_t>(GGML_TYPE_Q4_0), "GGML_
 static_assert(kGgmlTypeQ8_0     == static_cast<uint32_t>(GGML_TYPE_Q8_0), "GGML_TYPE_Q8_0 mismatch");
 static_assert(kGgmlTypeQ2_K     == static_cast<uint32_t>(GGML_TYPE_Q2_K), "GGML_TYPE_Q2_K mismatch");
 static_assert(kGgmlTypeQ3_K     == static_cast<uint32_t>(GGML_TYPE_Q3_K), "GGML_TYPE_Q3_K mismatch");
+static_assert(kGgmlTypeQ4_K     == static_cast<uint32_t>(GGML_TYPE_Q4_K), "GGML_TYPE_Q4_K mismatch");
+static_assert(kGgmlTypeQ6_K     == static_cast<uint32_t>(GGML_TYPE_Q6_K), "GGML_TYPE_Q6_K mismatch");
 static_assert(kGgmlTypeIQ2_XXS  == static_cast<uint32_t>(GGML_TYPE_IQ2_XXS), "GGML_TYPE_IQ2_XXS mismatch");
 static_assert(kGgmlTypeIQ2_XS   == static_cast<uint32_t>(GGML_TYPE_IQ2_XS), "GGML_TYPE_IQ2_XS mismatch");
+static_assert(kGgmlTypeIQ3_XXS  == static_cast<uint32_t>(GGML_TYPE_IQ3_XXS), "GGML_TYPE_IQ3_XXS mismatch");
 static_assert(kGgmlTypeIQ2_S    == static_cast<uint32_t>(GGML_TYPE_IQ2_S), "GGML_TYPE_IQ2_S mismatch");
 static_assert(kGgmlTypeBF16     == static_cast<uint32_t>(GGML_TYPE_BF16), "GGML_TYPE_BF16 mismatch");
 static_assert(kGgmlTypeNVFP4    == static_cast<uint32_t>(GGML_TYPE_NVFP4), "GGML_TYPE_NVFP4 mismatch");
@@ -644,8 +650,11 @@ size_t ggml_row_bytes(uint32_t ggml_type, size_t n_cols) {
         case kGgmlTypeQ8_0:     return (n_cols / 32) * 34;
         case kGgmlTypeQ2_K:     return (n_cols / 256) * 84;
         case kGgmlTypeQ3_K:     return (n_cols / 256) * 110;
+        case kGgmlTypeQ4_K:     return (n_cols / 256) * 144;
+        case kGgmlTypeQ6_K:     return (n_cols / 256) * 210;
         case kGgmlTypeIQ2_XXS:  return (n_cols / 256) * 66;
         case kGgmlTypeIQ2_XS:   return (n_cols / 256) * 74;
+        case kGgmlTypeIQ3_XXS:  return (n_cols / 256) * 98;
         case kGgmlTypeIQ2_S:    return (n_cols / 256) * 82;
         case kGgmlTypeNVFP4:    return (n_cols / 64) * 36;
         case kGgmlTypeQ2_0:     return (n_cols / 64) * 18;
@@ -660,7 +669,18 @@ bool resolve_moe_quant_type(const std::string& normalized_mode,
                             uint32_t& out_ggml_type,
                             size_t& out_blck_size) {
     if (normalized_mode == "mixed") {
-        out_ggml_type = is_down_proj ? kGgmlTypeQ3_K : kGgmlTypeQ2_K;
+        // down_proj in Q4_0 avoids Q3_K's heavy Metal bit-unpacking while improving precision
+        out_ggml_type = is_down_proj ? kGgmlTypeQ4_0 : kGgmlTypeQ2_K;
+        out_blck_size = is_down_proj ? 32 : 256;
+        return true;
+    }
+    if (normalized_mode == "q4_0") {
+        out_ggml_type = kGgmlTypeQ4_0;
+        out_blck_size = 32;
+        return true;
+    }
+    if (normalized_mode == "iq3_xxs") {
+        out_ggml_type = kGgmlTypeIQ3_XXS;
         out_blck_size = 256;
         return true;
     }
@@ -692,6 +712,27 @@ bool resolve_moe_quant_type(const std::string& normalized_mode,
     if (normalized_mode == "q2_0") {
         out_ggml_type = kGgmlTypeQ2_0;
         out_blck_size = 64;
+        return true;
+    }
+    return false;
+}
+
+bool resolve_dense_quant_type(const std::string& normalized_mode,
+                              uint32_t& out_ggml_type,
+                              size_t& out_blck_size) {
+    if (normalized_mode == "q4_0") {
+        out_ggml_type = kGgmlTypeQ4_0;
+        out_blck_size = 32;
+        return true;
+    }
+    if (normalized_mode == "q4_k") {
+        out_ggml_type = kGgmlTypeQ4_K;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "q8_0") {
+        out_ggml_type = kGgmlTypeQ8_0;
+        out_blck_size = 32;
         return true;
     }
     return false;
@@ -1049,6 +1090,7 @@ enum class TensorTransform {
     ConcatColsBF16,         // concatenate bundle and bundle_b along columns (ne[0])
     QuantizeBF16ToQ4_0,     // convert BF16 weight matrix to Q4_0 rows in streaming chunks
     QuantizeMoeExperts,     // stream & quantize MoE routed experts in-memory to compact GGML type
+    QuantizeDense,          // stream & quantize dense weight projection on load
 };
 
 struct VirtualTensorPlan {
@@ -1060,6 +1102,7 @@ struct VirtualTensorPlan {
     bool is_mtp = false;
 
     TensorTransform xform = TensorTransform::None;
+    TensorTransform pre_xform = TensorTransform::None;
     StQuantBundle bundle;
     StQuantBundle bundle_b;          // second input bundle for ConcatColsBF16
     size_t concat_cols_a = 0;
@@ -1151,6 +1194,35 @@ void build_vhead_perm(uint32_t num_k_heads, uint32_t num_v_heads, uint32_t head_
                 size_t old_idx = (k * num_v_per_k + vl) * head_dim + d;
                 size_t new_idx = (vl * num_k_heads + k) * head_dim + d;
                 dst_to_src[new_idx] = old_idx;
+            }
+        }
+    }
+}
+
+void apply_vhead_f32_transform(const VirtualTensorPlan& plan,
+                               TensorTransform xf,
+                               size_t n_rows,
+                               size_t n_cols,
+                               std::vector<float>& f32) {
+    if (xf == TensorTransform::VHeadRowReorderFull ||
+        xf == TensorTransform::VHeadRowReorderTailV) {
+        std::vector<size_t> perm;
+        build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
+        std::vector<float> f32_copy = f32;
+        for (size_t i = 0; i < perm.size(); ++i) {
+            size_t dst_r = plan.v_row_offset + i;
+            size_t src_r = plan.v_row_offset + perm[i];
+            std::memcpy(f32.data() + dst_r * n_cols, f32_copy.data() + src_r * n_cols, n_cols * sizeof(float));
+        }
+    } else if (xf == TensorTransform::VHeadColReorder) {
+        std::vector<size_t> perm;
+        build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
+        std::vector<float> row_tmp(n_cols);
+        for (size_t r = 0; r < n_rows; ++r) {
+            float* row_p = f32.data() + r * n_cols;
+            std::memcpy(row_tmp.data(), row_p, n_cols * sizeof(float));
+            for (size_t c = 0; c < n_cols; ++c) {
+                row_p[c] = row_tmp[perm[c]];
             }
         }
     }
@@ -1311,28 +1383,7 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         for (float& v : f32) v = -std::exp(v);
     }
 
-    if (plan.xform == TensorTransform::VHeadRowReorderFull ||
-        plan.xform == TensorTransform::VHeadRowReorderTailV) {
-        std::vector<size_t> perm;
-        build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
-        std::vector<float> f32_copy = f32;
-        for (size_t i = 0; i < perm.size(); ++i) {
-            size_t dst_r = plan.v_row_offset + i;
-            size_t src_r = plan.v_row_offset + perm[i];
-            std::memcpy(f32.data() + dst_r * n_cols, f32_copy.data() + src_r * n_cols, n_cols * sizeof(float));
-        }
-    } else if (plan.xform == TensorTransform::VHeadColReorder) {
-        std::vector<size_t> perm;
-        build_vhead_perm(plan.v_num_k_heads, plan.v_num_v_heads, plan.v_head_dim, perm);
-        std::vector<float> row_tmp(n_cols);
-        for (size_t r = 0; r < n_rows; ++r) {
-            float* row_p = f32.data() + r * n_cols;
-            std::memcpy(row_tmp.data(), row_p, n_cols * sizeof(float));
-            for (size_t c = 0; c < n_cols; ++c) {
-                row_p[c] = row_tmp[perm[c]];
-            }
-        }
-    }
+    apply_vhead_f32_transform(plan, plan.xform, n_rows, n_cols, f32);
 
     if (plan.ggml_type == kGgmlTypeF32) {
         std::memcpy(out.data(), f32.data(), out.size());
@@ -2502,8 +2553,24 @@ bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out)
         normalized_out = "none";
         return true;
     }
-    if (s == "auto" || s == "mixed" || s == "q2_k" || s == "q3_k" ||
-        s == "iq2_s" || s == "iq2_xs" || s == "iq2_xxs" || s == "q2_0") {
+    if (s == "auto" || s == "mixed" || s == "q4_0" || s == "iq3_xxs" ||
+        s == "q2_k" || s == "q3_k" || s == "iq2_s" || s == "iq2_xs" ||
+        s == "iq2_xxs" || s == "q2_0") {
+        normalized_out = std::move(s);
+        return true;
+    }
+    return false;
+}
+
+bool normalize_dense_quant_mode(std::string_view raw, std::string& normalized_out) {
+    std::string s = ascii_lower(raw);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.empty() || s == "none" || s == "off" || s == "0" || s == "false") {
+        normalized_out = "none";
+        return true;
+    }
+    if (s == "q4_0" || s == "q4_k" || s == "q8_0") {
         normalized_out = std::move(s);
         return true;
     }
@@ -2620,12 +2687,12 @@ std::string select_auto_moe_quant_mode(uint64_t moe_elements,
     constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t k1_5GiB = 1536ULL * 1024ULL * 1024ULL;
     const uint64_t k7_5GiB = 7680ULL * 1024ULL * 1024ULL;
-    const uint64_t q3_k_est = dense_bytes + (moe_elements * 110ULL) / 256ULL + k1_5GiB;
-    const uint64_t mixed_est = dense_bytes + (moe_elements * 93ULL) / 256ULL + k1_5GiB;
+    const uint64_t q4_0_est = dense_bytes + (moe_elements * 18ULL) / 32ULL + k1_5GiB;
+    const uint64_t mixed_est = dense_bytes + (moe_elements * 104ULL) / 256ULL + k1_5GiB;
 
-    if (avail_ram_bytes >= q3_k_est + k1_5GiB ||
-        (total_ram_bytes >= 48ULL * kGiB && avail_ram_bytes >= q3_k_est)) {
-        return "q3_k";
+    if (avail_ram_bytes >= q4_0_est + k1_5GiB ||
+        (total_ram_bytes >= 48ULL * kGiB && avail_ram_bytes >= q4_0_est)) {
+        return "q4_0";
     }
     const uint64_t mixed_floor = (mixed_est > k7_5GiB) ? (mixed_est - k7_5GiB) : 0ULL;
     if (total_ram_bytes >= 24ULL * kGiB && avail_ram_bytes >= mixed_floor) {
@@ -2996,7 +3063,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     const std::string& arch,
     bool native_mlx,
     bool include_mtp,
-    const std::string& moe_quant = "none") {
+    const std::string& moe_quant = "none",
+    const std::string& dense_quant = "none") {
 
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
     uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
@@ -3406,6 +3474,25 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                     p.v_row_offset = static_cast<size_t>(lin_k_heads) * k_hdim * 2;
                 }
             }
+            uint32_t dense_qtype = 0;
+            size_t dense_blck = 0;
+            const bool xf_ok =
+                (xf == TensorTransform::None ||
+                 xf == TensorTransform::VHeadRowReorderFull ||
+                 xf == TensorTransform::VHeadRowReorderTailV ||
+                 xf == TensorTransform::VHeadColReorder);
+            const bool src_quantizable =
+                (b.quant_type == "mxfp8" || b.quant_type == "nvfp4") ||
+                (b.quant_type.empty() &&
+                 (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+            if (native_mlx && !is_norm && !is_gate && xf_ok && src_quantizable &&
+                p.gguf_dims.size() == 2 && p.gguf_dims[0] >= 256 && p.gguf_dims[1] >= 64 &&
+                resolve_dense_quant_type(dense_quant, dense_qtype, dense_blck) &&
+                (p.gguf_dims[0] % dense_blck == 0)) {
+                p.pre_xform = xf;
+                p.xform = TensorTransform::QuantizeDense;
+                p.ggml_type = dense_qtype;
+            }
             std::vector<uint64_t> wdims = p.gguf_dims;
             uint32_t wtype = p.ggml_type;
             push_cur_plan(std::move(p));
@@ -3461,6 +3548,14 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                     eh.gguf_dims = {cols_a + cols_b, rows};
                     eh.ggml_type = kGgmlTypeBF16;
                     eh.xform = TensorTransform::ConcatColsBF16;
+                    uint32_t eh_qtype = 0;
+                    size_t eh_blck = 0;
+                    if (native_mlx && resolve_dense_quant_type(dense_quant, eh_qtype, eh_blck) &&
+                        ((cols_a + cols_b) % eh_blck == 0)) {
+                        eh.pre_xform = TensorTransform::ConcatColsBF16;
+                        eh.xform = TensorTransform::QuantizeDense;
+                        eh.ggml_type = eh_qtype;
+                    }
                     eh.bundle = b;
                     eh.bundle_b = *hidden_b;
                     eh.concat_cols_a = static_cast<size_t>(cols_a);
@@ -4400,12 +4495,19 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
     bool verbose,
-    const std::string& moe_quant) {
+    const std::string& moe_quant,
+    const std::string& dense_quant) {
     std::string norm_moe_quant = "none";
     if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
         throw std::runtime_error(
             "Unsupported --moe-quant mode '" + moe_quant +
-            "' (expected none, auto, mixed, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+            "' (expected none, auto, mixed, q2_k, q3_k, q4_0, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+    }
+    std::string norm_dense_quant = "none";
+    if (!normalize_dense_quant_mode(dense_quant, norm_dense_quant)) {
+        throw std::runtime_error(
+            "Unsupported --dense-quant mode '" + dense_quant +
+            "' (expected none, q4_0, q4_k, q8_0)");
     }
 
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
@@ -4428,8 +4530,23 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                 else if (b.quant_type == "mxfp8") elems *= 4ULL;
                 moe_elements += elems;
             } else {
-                dense_bytes += (b.weight.offset_end - b.weight.offset_begin);
-                if (b.has_scale) dense_bytes += (b.scale.offset_end - b.scale.offset_begin);
+                uint64_t b_bytes = (b.weight.offset_end - b.weight.offset_begin);
+                if (b.has_scale) b_bytes += (b.scale.offset_end - b.scale.offset_begin);
+                if (norm_dense_quant != "none" && b.weight.shape.size() == 2) {
+                    uint64_t ncols = static_cast<uint64_t>(b.weight.shape[1]);
+                    uint64_t nrows = static_cast<uint64_t>(b.weight.shape[0]);
+                    if (b.quant_type == "nvfp4") ncols *= 8ULL;
+                    else if (b.quant_type == "mxfp8") ncols *= 4ULL;
+                    if (ncols >= 256 && nrows >= 64) {
+                        uint64_t elems = nrows * ncols;
+                        if (norm_dense_quant == "q4_0" || norm_dense_quant == "q4_k") {
+                            b_bytes = (elems * 18ULL) / 32ULL;
+                        } else if (norm_dense_quant == "q8_0") {
+                            b_bytes = (elems * 34ULL) / 32ULL;
+                        }
+                    }
+                }
+                dense_bytes += b_bytes;
             }
         }
         uint64_t avail_ram = 0;
@@ -4439,7 +4556,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         if (moe_elements > 0) {
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
             std::fprintf(stderr,
-                         "[phollama] --moe-quant auto: selected %s (avail %.1f / %.1f GiB RAM; override with --moe-quant q3_k|mixed|q2_k)\n",
+                         "[phollama] --moe-quant auto: selected %s (avail %.1f / %.1f GiB RAM; override with --moe-quant q4_0|q3_k|mixed|q2_k)\n",
                          norm_moe_quant.c_str(),
                          static_cast<double>(avail_ram) / kGiB,
                          static_cast<double>(total_ram) / kGiB);
@@ -4460,13 +4577,16 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
 
     GgufCtxKvWriter gkw(gctx);
     std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
-        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant);
+        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant);
 
     std::unordered_map<std::string, const VirtualTensorPlan*> plan_by_name;
     plan_by_name.reserve(plans.size());
     size_t moe_quant_tensor_total = 0;
     uint64_t moe_quant_src_total = 0;
     uint64_t moe_quant_dst_total = 0;
+    size_t dense_quant_tensor_total = 0;
+    uint64_t dense_quant_src_total = 0;
+    uint64_t dense_quant_dst_total = 0;
     for (const auto& p : plans) {
         plan_by_name[p.gguf_name] = &p;
         if (p.xform == TensorTransform::QuantizeMoeExperts) {
@@ -4476,6 +4596,16 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                 moe_quant_src_total += (p.bundle.scale.offset_end - p.bundle.scale.offset_begin);
             }
             moe_quant_dst_total += p.byte_size;
+        } else if (p.xform == TensorTransform::QuantizeDense) {
+            ++dense_quant_tensor_total;
+            dense_quant_src_total += (p.bundle.weight.offset_end - p.bundle.weight.offset_begin);
+            if (p.bundle.has_scale) {
+                dense_quant_src_total += (p.bundle.scale.offset_end - p.bundle.scale.offset_begin);
+            }
+            if (p.pre_xform == TensorTransform::ConcatColsBF16) {
+                dense_quant_src_total += (p.bundle_b.weight.offset_end - p.bundle_b.weight.offset_begin);
+            }
+            dense_quant_dst_total += p.byte_size;
         }
     }
 
@@ -4681,6 +4811,12 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         std::chrono::steady_clock::time_point last_dense_print{};
         llama_progress_callback orig_progress_cb = nullptr;
         void* orig_progress_ud = nullptr;
+        std::string dense_quant_mode;
+        size_t dense_tensor_total = 0;
+        size_t dense_tensor_done = 0;
+        uint64_t dense_src_total = 0;
+        uint64_t dense_dst_total = 0;
+        std::chrono::steady_clock::time_point dense_t_start{};
     } cb_ctx{
         plan_by_name,
         norm_moe_quant,
@@ -4699,7 +4835,13 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         std::chrono::steady_clock::now(),
         std::chrono::steady_clock::time_point{},
         mparams.progress_callback,
-        mparams.progress_callback_user_data
+        mparams.progress_callback_user_data,
+        norm_dense_quant,
+        dense_quant_tensor_total,
+        0,
+        dense_quant_src_total,
+        dense_quant_dst_total,
+        std::chrono::steady_clock::now()
     };
 
     llama_model_params mp_local = mparams;
@@ -5038,6 +5180,201 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             return;
         }
 
+        if (plan.xform == TensorTransform::QuantizeDense) {
+            if (ctx->dense_tensor_done == 0) {
+                ctx->dense_t_start = std::chrono::steady_clock::now();
+            }
+            const size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
+            size_t n_rows = 1;
+            for (size_t i = 1; i < plan.gguf_dims.size(); ++i) {
+                n_rows *= static_cast<size_t>(plan.gguf_dims[i]);
+            }
+            const enum ggml_type target_type = static_cast<enum ggml_type>(plan.ggml_type);
+            ggml_quantize_init(target_type);
+            const size_t q_row_bytes = ggml_row_size(target_type, static_cast<int64_t>(n_cols));
+            if (ggml_nbytes(t) != n_rows * q_row_bytes) {
+                throw std::runtime_error(std::string("Quantized dense tensor size mismatch for ") + name);
+            }
+
+            if (plan.pre_xform == TensorTransform::ConcatColsBF16) {
+                const size_t cols_a = plan.concat_cols_a;
+                const size_t cols_b = plan.concat_cols_b;
+                std::vector<uint8_t> w_a(n_rows * cols_a * 2);
+                std::vector<uint8_t> w_b(n_rows * cols_b * 2);
+                read_file_slice(plan.bundle.weight.file_path,
+                                plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                                w_a.data(), w_a.size());
+                read_file_slice(plan.bundle_b.weight.file_path,
+                                plan.bundle_b.weight.data_start + plan.bundle_b.weight.offset_begin,
+                                w_b.data(), w_b.size());
+                std::vector<uint8_t> bf16(n_rows * (cols_a + cols_b) * 2);
+                concat_cols_bf16(w_a.data(), cols_a, w_b.data(), cols_b, bf16.data(), n_rows);
+                std::vector<float> f32(n_rows * n_cols);
+                const auto* p16 = reinterpret_cast<const uint16_t*>(bf16.data());
+                for (size_t i = 0; i < f32.size(); ++i) f32[i] = bf16_to_f32(p16[i]);
+                std::vector<uint8_t> q_buf(n_rows * q_row_bytes);
+                parallel_for_rows(n_rows, 64, [&](size_t r0, size_t r1) {
+                    const size_t written = ggml_quantize_chunk(
+                        target_type,
+                        f32.data() + r0 * n_cols,
+                        q_buf.data() + r0 * q_row_bytes,
+                        0,
+                        static_cast<int64_t>(r1 - r0),
+                        static_cast<int64_t>(n_cols),
+                        nullptr);
+                    if (written != (r1 - r0) * q_row_bytes) {
+                        throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                    }
+                });
+                ggml_backend_tensor_set(t, q_buf.data(), 0, q_buf.size());
+            } else if (plan.pre_xform == TensorTransform::VHeadRowReorderFull ||
+                       plan.pre_xform == TensorTransform::VHeadRowReorderTailV ||
+                       plan.pre_xform == TensorTransform::VHeadColReorder) {
+                std::vector<float> f32 = load_bundle_as_f32(plan.bundle, n_rows, n_cols);
+                apply_vhead_f32_transform(plan, plan.pre_xform, n_rows, n_cols, f32);
+                std::vector<uint8_t> q_buf(n_rows * q_row_bytes);
+                parallel_for_rows(n_rows, 64, [&](size_t r0, size_t r1) {
+                    const size_t written = ggml_quantize_chunk(
+                        target_type,
+                        f32.data() + r0 * n_cols,
+                        q_buf.data() + r0 * q_row_bytes,
+                        0,
+                        static_cast<int64_t>(r1 - r0),
+                        static_cast<int64_t>(n_cols),
+                        nullptr);
+                    if (written != (r1 - r0) * q_row_bytes) {
+                        throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                    }
+                });
+                ggml_backend_tensor_set(t, q_buf.data(), 0, q_buf.size());
+            } else {
+                float global_scale = 1.0f;
+                if (plan.bundle.quant_type == "nvfp4" && plan.bundle.has_global_scale) {
+                    const size_t gs_bytes = static_cast<size_t>(
+                        plan.bundle.global_scale.offset_end - plan.bundle.global_scale.offset_begin);
+                    if (gs_bytes >= sizeof(float)) {
+                        read_file_slice(plan.bundle.global_scale.file_path,
+                                        plan.bundle.global_scale.data_start + plan.bundle.global_scale.offset_begin,
+                                        &global_scale, sizeof(float));
+                    }
+                }
+                size_t pk_row = 0;
+                size_t sc_row = 0;
+                int src_fmt = 0;
+                if (plan.bundle.quant_type == "nvfp4") {
+                    src_fmt = 0;
+                    pk_row = n_cols / 2;
+                    sc_row = n_cols / 16;
+                } else if (plan.bundle.quant_type == "mxfp8") {
+                    src_fmt = 1;
+                    pk_row = n_cols;
+                    sc_row = n_cols / 32;
+                } else if (plan.bundle.weight.dtype == "BF16") {
+                    src_fmt = 2;
+                    pk_row = n_cols * 2;
+                } else if (plan.bundle.weight.dtype == "F16") {
+                    src_fmt = 3;
+                    pk_row = n_cols * 2;
+                } else if (plan.bundle.weight.dtype == "F32") {
+                    src_fmt = 4;
+                    pk_row = n_cols * 4;
+                } else {
+                    throw std::runtime_error("Unsupported source dtype for QuantizeDense: " + plan.bundle.weight.dtype);
+                }
+                const uint64_t w_base = plan.bundle.weight.data_start + plan.bundle.weight.offset_begin;
+                const uint64_t s_base = plan.bundle.scale.data_start + plan.bundle.scale.offset_begin;
+#if !defined(_WIN32)
+                ScopedNoCacheFd w_fd(plan.bundle.weight.file_path);
+                std::unique_ptr<ScopedNoCacheFd> s_fd;
+                if (sc_row > 0) {
+                    s_fd = std::make_unique<ScopedNoCacheFd>(plan.bundle.scale.file_path);
+                }
+#endif
+                constexpr size_t kChunkRows = 4096;
+                const size_t max_chunk = std::min<size_t>(kChunkRows, n_rows);
+                std::vector<uint8_t> pk_chunk(max_chunk * pk_row);
+                std::vector<uint8_t> sc_chunk(max_chunk * sc_row);
+                std::vector<float> f32_chunk(max_chunk * n_cols);
+                std::vector<uint8_t> q_chunk(max_chunk * q_row_bytes);
+
+                for (size_t row0 = 0; row0 < n_rows; row0 += kChunkRows) {
+                    const size_t cur_rows = std::min<size_t>(kChunkRows, n_rows - row0);
+#if !defined(_WIN32)
+                    w_fd.pread_exact(w_base + static_cast<uint64_t>(row0) * pk_row,
+                                     pk_chunk.data(), cur_rows * pk_row);
+                    if (s_fd && sc_row > 0) {
+                        s_fd->pread_exact(s_base + static_cast<uint64_t>(row0) * sc_row,
+                                          sc_chunk.data(), cur_rows * sc_row);
+                    }
+#else
+                    read_file_slice(plan.bundle.weight.file_path,
+                                    w_base + static_cast<uint64_t>(row0) * pk_row,
+                                    pk_chunk.data(), cur_rows * pk_row);
+                    if (sc_row > 0) {
+                        read_file_slice(plan.bundle.scale.file_path,
+                                        s_base + static_cast<uint64_t>(row0) * sc_row,
+                                        sc_chunk.data(), cur_rows * sc_row);
+                    }
+#endif
+                    parallel_for_rows(cur_rows, 64, [&](size_t r0, size_t r1) {
+                        for (size_t r = r0; r < r1; ++r) {
+                            float* dst_f = f32_chunk.data() + r * n_cols;
+                            if (src_fmt == 0) {
+                                dequant_mlx_nvfp4_row(pk_chunk.data() + r * pk_row,
+                                                      sc_chunk.data() + r * sc_row,
+                                                      global_scale, dst_f, n_cols);
+                            } else if (src_fmt == 1) {
+                                dequant_mlx_mxfp8_row(pk_chunk.data() + r * pk_row,
+                                                      sc_chunk.data() + r * sc_row,
+                                                      dst_f, n_cols);
+                            } else if (src_fmt == 2) {
+                                const auto* p16 = reinterpret_cast<const uint16_t*>(pk_chunk.data() + r * pk_row);
+                                for (size_t i = 0; i < n_cols; ++i) dst_f[i] = bf16_to_f32(p16[i]);
+                            } else if (src_fmt == 3) {
+                                const auto* p16 = reinterpret_cast<const uint16_t*>(pk_chunk.data() + r * pk_row);
+                                for (size_t i = 0; i < n_cols; ++i) dst_f[i] = f16_to_f32(p16[i]);
+                            } else {
+                                std::memcpy(dst_f, pk_chunk.data() + r * pk_row, n_cols * sizeof(float));
+                            }
+                        }
+                        const size_t written = ggml_quantize_chunk(
+                            target_type,
+                            f32_chunk.data() + r0 * n_cols,
+                            q_chunk.data() + r0 * q_row_bytes,
+                            0,
+                            static_cast<int64_t>(r1 - r0),
+                            static_cast<int64_t>(n_cols),
+                            nullptr);
+                        if (written != (r1 - r0) * q_row_bytes) {
+                            throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                        }
+                    });
+                    ggml_backend_tensor_set(t, q_chunk.data(), row0 * q_row_bytes, cur_rows * q_row_bytes);
+                }
+            }
+
+            ++ctx->dense_tensor_done;
+            if (ctx->dense_tensor_done == ctx->dense_tensor_total) {
+                const double elapsed_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - ctx->dense_t_start).count();
+                const double src_gib = static_cast<double>(ctx->dense_src_total) / (1024.0 * 1024.0 * 1024.0);
+                const double dst_gib = static_cast<double>(ctx->dense_dst_total) / (1024.0 * 1024.0 * 1024.0);
+                if (ctx->is_tty) {
+                    std::fprintf(stderr,
+                                 "\r\x1b[2K[phollama] Dense (%s): %zu/%zu tensors (%.2f -> %.2f GiB) in %.1fs\n",
+                                 ctx->dense_quant_mode.c_str(), ctx->dense_tensor_done, ctx->dense_tensor_total,
+                                 src_gib, dst_gib, elapsed_s);
+                } else {
+                    std::fprintf(stderr,
+                                 "[phollama] Dense (%s): %zu/%zu tensors (%.2f -> %.2f GiB) in %.1fs\n",
+                                 ctx->dense_quant_mode.c_str(), ctx->dense_tensor_done, ctx->dense_tensor_total,
+                                 src_gib, dst_gib, elapsed_s);
+                }
+                std::fflush(stderr);
+            }
+            return;
+        }
+
         std::vector<uint8_t> bytes = materialize_tensor_bytes(plan);
         ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
     };
@@ -5059,6 +5396,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     res.resolved_name = std::move(src.display_name);
     res.chat_template_override = std::move(src.chat_template);
     res.resolved_moe_quant = norm_moe_quant;
+    res.resolved_dense_quant = norm_dense_quant;
     return res;
 }
 #endif

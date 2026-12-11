@@ -88,6 +88,7 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     bool verbose = false);
 
 bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out);
+bool normalize_dense_quant_mode(std::string_view raw, std::string& normalized_out);
 
 std::string format_moe_quant_progress(const std::string& mode,
                                       size_t done_tensors,
@@ -110,6 +111,7 @@ struct ExplicitEngineOptions {
     bool cache_type_k = false;
     bool cache_type_v = false;
     bool moe_quant = false;
+    bool dense_quant = false;
     bool lazy_mode = false;
     bool cpu_moe = false;
     bool n_cpu_moe = false;
@@ -141,13 +143,15 @@ struct NativeSafeTensorsLoadResult {
     std::string resolved_name;
     std::string chat_template_override;
     std::string resolved_moe_quant = "none";
+    std::string resolved_dense_quant = "none";
 };
 
 NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
     bool verbose = false,
-    const std::string& moe_quant = "none");
+    const std::string& moe_quant = "none",
+    const std::string& dense_quant = "none");
 #endif
 
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)

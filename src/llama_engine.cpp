@@ -21,6 +21,7 @@
 #include <thread>
 
 #if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -462,7 +463,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!normalize_moe_quant_mode(opts_.moe_quant, resolved_moe_quant)) {
         throw std::runtime_error(
             "Unsupported --moe-quant mode '" + opts_.moe_quant +
-            "' (expected none, auto, mixed, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+            "' (expected none, auto, mixed, q4_0, iq3_xxs, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+    }
+    std::string resolved_dense_quant = "none";
+    if (!normalize_dense_quant_mode(opts_.dense_quant, resolved_dense_quant)) {
+        throw std::runtime_error(
+            "Unsupported --dense-quant mode '" + opts_.dense_quant +
+            "' (expected none, q4_0, q4_k, q8_0)");
     }
 
     ggml_type req_type_k = parse_kv_ggml_type(opts_.cache_type_k);
@@ -536,12 +543,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     auto load_model_with_params = [&](const llama_model_params& mp) -> llama_model* {
         if (use_native_safetensors) {
             NativeSafeTensorsLoadResult res = load_safetensors_model_native(
-                model_path, mp, opts_.verbose, resolved_moe_quant);
+                model_path, mp, opts_.verbose, resolved_moe_quant, resolved_dense_quant);
             virtual_weight_bytes = res.total_weight_bytes;
             virtual_trunk_n_elements = res.trunk_n_elements;
             virtual_trunk_n_bytes = res.trunk_n_bytes;
             if (!res.resolved_moe_quant.empty()) {
                 resolved_moe_quant = res.resolved_moe_quant;
+            }
+            if (!res.resolved_dense_quant.empty()) {
+                resolved_dense_quant = res.resolved_dense_quant;
             }
             return res.model;
         }
@@ -599,10 +609,22 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                 : std::min<uint32_t>(n_ctx_train_, 8192u);
     if (per_slot_ctx < 32) per_slot_ctx = 32;
 
+    auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
+        if (!mdl || !opts_.enable_mtp || !opts_.draft_model_path.empty()) return 0u;
+        if (llama_model_n_layer_nextn(mdl) <= 0) return 0u;
+        if (!llama_model_is_recurrent(mdl) && !llama_model_is_hybrid(mdl)) return 0u;
+        return std::max<uint32_t>(6u, opts_.spec_draft_max + 2u);
+    };
+
     uint32_t total_ctx = per_slot_ctx * n_slots_;
     uint32_t target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
     if (target_batch < n_slots_) target_batch = n_slots_;
-    uint32_t logical_batch = std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
+    uint32_t req_rs_seq = compute_req_rs_seq(model_);
+    // When unmasked NextN embeddings are active, keep n_batch bounded to target_batch (e.g. 512)
+    // so llama_context::embd_nextn does not allocate and zero-fill 128 MiB for huge logical batches.
+    uint32_t logical_batch = (req_rs_seq > 0)
+                                 ? target_batch
+                                 : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
 
     uint32_t optimal_thr = detect_optimal_cpu_threads();
     uint32_t n_thr = (opts_.n_threads > 0) ? opts_.n_threads : optimal_thr;
@@ -613,13 +635,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
     size_t req_moe_cache_bytes = opts_.moe_cache_mib * 1024ULL * 1024ULL;
     float clamped_moe_cpu_share = std::clamp(opts_.moe_cache_cpu_share, 0.0f, 1.0f);
-
-    auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
-        if (!mdl || !opts_.enable_mtp || !opts_.draft_model_path.empty()) return 0u;
-        if (llama_model_n_layer_nextn(mdl) <= 0) return 0u;
-        if (!llama_model_is_recurrent(mdl) && !llama_model_is_hybrid(mdl)) return 0u;
-        return std::max<uint32_t>(6u, opts_.spec_draft_max + 2u);
-    };
 
     auto make_ctx_params = [&](uint32_t ctx_sz,
                                uint32_t batch_sz,
@@ -656,7 +671,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_type active_tk = req_type_k;
     ggml_type active_tv = req_type_v;
     size_t active_moe_bytes = (req_gpu_layers > 0) ? req_moe_cache_bytes : 0;
-    uint32_t req_rs_seq = compute_req_rs_seq(model_);
 
     ctx_ = llama_init_from_model(
         model_,
@@ -948,6 +962,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["moe_cache_mib"] = static_cast<int64_t>(effective_moe_cache_bytes_ / (1024ULL * 1024ULL));
     extra["moe_cache_cpu_share"] = static_cast<double>(clamped_moe_cpu_share);
     extra["moe_quant"] = resolved_moe_quant;
+    extra["dense_quant"] = resolved_dense_quant;
     extra["load_mode"] = load_mode_str_;
     extra["lazy_mode"] = lazy_mode_str_;
     if (!mmap_cache_path_.empty()) {
@@ -979,6 +994,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (resolved_moe_quant != "none") {
             const std::string mq_tag = "|moe_quant=" + resolved_moe_quant;
             fp = KvDiskCache::fnv1a64_append(fp, mq_tag.data(), mq_tag.size());
+        }
+        if (resolved_dense_quant != "none") {
+            const std::string dq_tag = "|dense_quant=" + resolved_dense_quant;
+            fp = KvDiskCache::fnv1a64_append(fp, dq_tag.data(), dq_tag.size());
         }
         model_fingerprint_ = fp;
 
@@ -1053,6 +1072,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         live_telemetry_.moe_offload_active = moe_offload_active_;
         live_telemetry_.moe_cache_bytes = effective_moe_cache_bytes_;
         live_telemetry_.moe_quant = resolved_moe_quant;
+        live_telemetry_.dense_quant = resolved_dense_quant;
         live_telemetry_.mtp_enabled = (mtp_ctx_ != nullptr);
         live_telemetry_.spec_ngram = opts_.spec_ngram;
         live_telemetry_.draft_model_enabled = (draft_ctx_ != nullptr);
@@ -1572,6 +1592,35 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         }
     }
 
+    // Build tail token window for asynchronous PLE SSD prefetch during MTP GPU steps.
+    std::vector<llama_token> ple_window;
+    {
+        constexpr size_t kPleCtx = 8;
+        if (!sl.cached_tokens.empty()) {
+            const size_t n = sl.cached_tokens.size();
+            const size_t beg = (n > kPleCtx) ? (n - kPleCtx) : 0;
+            ple_window.reserve((n - beg) + max_draft + 1);
+            for (size_t i = beg; i < n; ++i) {
+                ple_window.push_back(static_cast<llama_token>(sl.cached_tokens[i]));
+            }
+        } else {
+            const size_t p_end = std::min(sl.prompt_cursor, sl.req->prompt.size());
+            const size_t g_cnt = sl.req->result.token_ids.size();
+            const size_t tot = p_end + g_cnt;
+            const size_t beg = (tot > kPleCtx) ? (tot - kPleCtx) : 0;
+            ple_window.reserve((tot - beg) + max_draft + 1);
+            for (size_t i = beg; i < tot; ++i) {
+                const uint32_t tok = (i < p_end) ? sl.req->prompt[i] : sl.req->result.token_ids[i - p_end];
+                ple_window.push_back(static_cast<llama_token>(tok));
+            }
+            if (!ple_window.empty() && ple_window.back() == cur_tok) {
+                ple_window.pop_back();
+            }
+        }
+        ple_window.push_back(cur_tok);
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
+    }
+
     for (uint32_t step = 0; step < max_draft; ++step) {
         llama_batch_ext_clear(mtp_batch);
         const int32_t bidx = llama_batch_ext_add_token(mtp_batch, sl.seq_id, cur_tok);
@@ -1602,23 +1651,34 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         // handles temperature > 0 and GBNF via once-compiled sl.filter_sampler with is_point_mass = true).
         int32_t best_id = 0;
         float best_val = d_logits[0];
+#if defined(__APPLE__)
+        vDSP_Length v_idx = 0;
+        vDSP_maxvi(d_logits, 1, &best_val, &v_idx, static_cast<vDSP_Length>(n_vocab));
+        best_id = static_cast<int32_t>(v_idx);
+#else
         for (int32_t v = 1; v < n_vocab; ++v) {
             if (d_logits[v] > best_val) {
                 best_val = d_logits[v];
                 best_id = v;
             }
         }
-        double sum_exp = 0.0;
-        const float cutoff = best_val - 20.0f;
-        for (int32_t v = 0; v < n_vocab; ++v) {
-            if (d_logits[v] > cutoff) {
-                sum_exp += std::exp(static_cast<double>(d_logits[v] - best_val));
+#endif
+        if (p_min > 0.0f) {
+            const float inv_p_min = 1.0f / p_min;
+            const float cutoff = best_val - 12.0f;
+            float sum_exp = 0.0f;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                const float l = d_logits[v];
+                if (l > cutoff) {
+                    sum_exp += std::exp(l - best_val);
+                    if (sum_exp > inv_p_min) {
+                        break;
+                    }
+                }
             }
-        }
-        const float top1_p = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 1.0f;
-
-        if (top1_p < p_min) {
-            break;
+            if (sum_exp > inv_p_min) {
+                break;
+            }
         }
 
         DraftProposal prop;
@@ -1628,6 +1688,9 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
 
         const llama_token chosen = static_cast<llama_token>(prop.token);
         proposals.push_back(std::move(prop));
+
+        ple_window.push_back(chosen);
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
 
         if (llama_vocab_is_eog(vocab_, chosen) || step + 1 >= max_draft) {
             break;
@@ -3476,6 +3539,11 @@ std::string LlamaEngine::inspect_report() const {
         << (effective_moe_cache_bytes_ > 0
                 ? (" + " + format_bytes_human(effective_moe_cache_bytes_) + " GPU hot-expert cache")
                 : "")
+        << "\n"
+        << "Quantization Mode  : moe_quant="
+        << (metadata_.extra_details.count("moe_quant") ? metadata_.extra_details.at("moe_quant").as_string_or("none") : std::string("none"))
+        << ", dense_quant="
+        << (metadata_.extra_details.count("dense_quant") ? metadata_.extra_details.at("dense_quant").as_string_or("none") : std::string("none"))
         << "\n"
         << "MMap / Lazy        : load_mode=" << load_mode_str_ << ", lazy_mode=" << lazy_mode_str_
         << (!mmap_cache_path_.empty()

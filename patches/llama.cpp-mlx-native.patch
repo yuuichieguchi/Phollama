@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index a223d69..be23a6b 100644
+index a223d69..c003fd9 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,7 +260,9 @@ extern "C" {
@@ -68,12 +68,13 @@ index a223d69..be23a6b 100644
      };
  
      static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
-@@ -651,6 +692,9 @@ extern "C" {
+@@ -651,6 +692,10 @@ extern "C" {
  
      GGML_API bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes);
  
 +    GGML_API void ggml_dequantize_row_mlx_nvfp4(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k);
 +    GGML_API void ggml_dequantize_row_mlx_mxfp8(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k);
++    GGML_API void ggml_mlx_sharded_prefetch_rows(const struct ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 +
      // main
  
@@ -499,28 +500,34 @@ index c251c6b..5f29c1f 100644
              if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                  src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d960e94..1206128 100644
+index d960e94..2753226 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -9,8 +9,17 @@
+@@ -9,8 +9,23 @@
  #include "vec.h"
  
  #include <algorithm>
 +#include <cerrno>
  #include <cfloat>
  #include <cmath>
++#include <condition_variable>
 +#include <cstdlib>
 +#include <cstring>
++#include <deque>
 +#include <mutex>
++#include <thread>
 +#include <unordered_map>
 +#include <vector>
 +#if !defined(_WIN32)
 +#include <unistd.h>
 +#endif
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#endif
  
  // ggml_compute_forward_dup
  
-@@ -5552,12 +5561,312 @@ static void ggml_compute_forward_get_rows_f32(
+@@ -5552,12 +5567,445 @@ static void ggml_compute_forward_get_rows_f32(
      }
  }
  
@@ -572,14 +579,34 @@ index d960e94..1206128 100644
 +class MlxShardedRowCache {
 +public:
 +    static constexpr size_t kBuckets = 64;
++    static constexpr size_t kMaxPendingPrefetch = 256;
 +
-+    MlxShardedRowCache(size_t entry_bytes, size_t cap_bytes)
-+        : entry_bytes_(std::max<size_t>(entry_bytes, 16u)) {
++    MlxShardedRowCache(const ggml_mlx_sharded_table * tab, size_t entry_bytes, size_t cap_bytes)
++        : tab_(tab), entry_bytes_(std::max<size_t>(entry_bytes, 16u)) {
 +        size_t total_slots = cap_bytes / entry_bytes_;
 +        slots_per_bucket_ = std::max<size_t>(1u, total_slots / kBuckets);
 +    }
 +
++    ~MlxShardedRowCache() {
++        {
++            std::lock_guard<std::mutex> lk(pf_mtx_);
++            pf_stop_ = true;
++        }
++        pf_cv_.notify_all();
++        for (auto & th : pf_workers_) {
++            if (th.joinable()) {
++                th.join();
++            }
++        }
++    }
++
 +    size_t entry_bytes() const { return entry_bytes_; }
++
++    bool contains(int64_t row_id) {
++        Bucket & b = buckets_[static_cast<size_t>(row_id) & (kBuckets - 1)];
++        std::lock_guard<std::mutex> lk(b.mtx);
++        return b.map.find(row_id) != b.map.end();
++    }
 +
 +    bool lookup(int64_t row_id, uint8_t * dst, size_t len) {
 +        if (len > entry_bytes_) return false;
@@ -615,7 +642,84 @@ index d960e94..1206128 100644
 +        std::memcpy(b.slab.data() + static_cast<size_t>(slot) * entry_bytes_, src, len);
 +    }
 +
++    void enqueue_prefetch(const int32_t * rows, size_t n_rows) {
++        if (!tab_ || !tab_->shards || tab_->n_shards <= 0 || !rows || n_rows == 0) {
++            return;
++        }
++        std::lock_guard<std::mutex> lk(pf_mtx_);
++        if (pf_stop_) return;
++        if (!pf_started_) {
++            pf_started_ = true;
++            for (int w = 0; w < 2; ++w) {
++                pf_workers_.emplace_back(&MlxShardedRowCache::prefetch_worker_loop, this);
++            }
++        }
++        for (size_t i = 0; i < n_rows; ++i) {
++            const int64_t row_id = rows[i];
++            if (row_id < 0 || row_id >= tab_->n_rows) continue;
++            if (contains(row_id)) continue;
++            if (pf_queue_.size() >= kMaxPendingPrefetch) {
++                pf_queue_.pop_front();
++            }
++            pf_queue_.push_back(row_id);
++        }
++        if (!pf_queue_.empty()) {
++            pf_cv_.notify_all();
++        }
++    }
++
 +private:
++    void prefetch_worker_loop() {
++        std::vector<uint8_t> row_buf(entry_bytes_);
++        while (true) {
++            int64_t row_id = -1;
++            {
++                std::unique_lock<std::mutex> lk(pf_mtx_);
++                pf_cv_.wait(lk, [this]() { return pf_stop_ || !pf_queue_.empty(); });
++                if (pf_stop_) break;
++                row_id = pf_queue_.front();
++                pf_queue_.pop_front();
++            }
++            if (row_id < 0 || row_id >= tab_->n_rows || contains(row_id)) {
++                continue;
++            }
++            int lo = 0;
++            int hi = tab_->n_shards - 1;
++            int found = -1;
++            while (lo <= hi) {
++                int mid = lo + (hi - lo) / 2;
++                const ggml_mlx_shard_entry & sh = tab_->shards[mid];
++                if (row_id < sh.row_start) {
++                    hi = mid - 1;
++                } else if (row_id >= sh.row_start + sh.row_count) {
++                    lo = mid + 1;
++                } else {
++                    found = mid;
++                    break;
++                }
++            }
++            if (found < 0) continue;
++            const ggml_mlx_shard_entry & sh = tab_->shards[found];
++            if (sh.use_direct_io == 0 || sh.weight_fd < 0) continue;
++            const int64_t local_row = row_id - sh.row_start;
++            size_t w_row = 0;
++            size_t s_row = 0;
++            const size_t total_row = mlx_shard_row_bytes(sh.type, tab_->n_cols, w_row, s_row);
++            if (total_row == 0 || total_row > row_buf.size() || (s_row > 0 && sh.scale_fd < 0)) {
++                continue;
++            }
++            bool ok = mlx_pread_full(sh.weight_fd, row_buf.data(), w_row,
++                                     sh.weight_file_offset + static_cast<uint64_t>(local_row) * w_row);
++            if (ok && s_row > 0) {
++                ok = mlx_pread_full(sh.scale_fd, row_buf.data() + w_row, s_row,
++                                    sh.scale_file_offset + static_cast<uint64_t>(local_row) * s_row);
++            }
++            if (ok) {
++                insert(row_id, row_buf.data(), total_row);
++            }
++        }
++    }
++
 +    struct Bucket {
 +        std::mutex mtx;
 +        std::unordered_map<int64_t, uint32_t> map;
@@ -624,13 +728,39 @@ index d960e94..1206128 100644
 +        size_t next_evict = 0;
 +    };
 +
++    const ggml_mlx_sharded_table * tab_;
 +    size_t entry_bytes_;
 +    size_t slots_per_bucket_;
 +    Bucket buckets_[kBuckets];
++
++    std::mutex pf_mtx_;
++    std::condition_variable pf_cv_;
++    std::deque<int64_t> pf_queue_;
++    std::vector<std::thread> pf_workers_;
++    bool pf_started_ = false;
++    bool pf_stop_ = false;
 +};
 +
 +void destroy_mlx_sharded_row_cache(void * p) {
 +    delete static_cast<MlxShardedRowCache *>(p);
++}
++
++size_t detect_default_ple_cache_bytes() {
++    uint64_t total_ram = 0;
++#if defined(__APPLE__)
++    size_t sz = sizeof(total_ram);
++    ::sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0);
++#elif !defined(_WIN32)
++    const long pg = ::sysconf(_SC_PAGESIZE);
++    const long phys = ::sysconf(_SC_PHYS_PAGES);
++    if (pg > 0 && phys > 0) {
++        total_ram = static_cast<uint64_t>(pg) * static_cast<uint64_t>(phys);
++    }
++#endif
++    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
++    if (total_ram >= 48ULL * kGiB) return 1024ULL * 1024ULL * 1024ULL;
++    if (total_ram >= 24ULL * kGiB) return 512ULL * 1024ULL * 1024ULL;
++    return 128ULL * 1024ULL * 1024ULL;
 +}
 +
 +MlxShardedRowCache * get_or_init_mlx_row_cache(const ggml_mlx_sharded_table * tab) {
@@ -644,7 +774,7 @@ index d960e94..1206128 100644
 +            if (mib <= 0) return 0;
 +            return static_cast<size_t>(mib) * 1024ULL * 1024ULL;
 +        }
-+        return 64ULL * 1024ULL * 1024ULL;
++        return detect_default_ple_cache_bytes();
 +    }();
 +    if (cap_bytes == 0) {
 +        return nullptr;
@@ -665,13 +795,23 @@ index d960e94..1206128 100644
 +            return nullptr;
 +        }
 +        auto * mutable_tab = const_cast<ggml_mlx_sharded_table *>(tab);
-+        mutable_tab->row_cache = new MlxShardedRowCache(max_bytes, cap_bytes);
++        mutable_tab->row_cache = new MlxShardedRowCache(tab, max_bytes, cap_bytes);
 +        mutable_tab->row_cache_free = &destroy_mlx_sharded_row_cache;
 +    }
 +    return static_cast<MlxShardedRowCache *>(tab->row_cache);
 +}
 +
 +} // namespace
++
++void ggml_mlx_sharded_prefetch_rows(const struct ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
++    if (!tensor || !tensor->mlx_shards || !rows || n_rows == 0) {
++        return;
++    }
++    MlxShardedRowCache * cache = get_or_init_mlx_row_cache(tensor->mlx_shards);
++    if (cache) {
++        cache->enqueue_prefetch(rows, n_rows);
++    }
++}
 +
 +static void ggml_compute_forward_get_rows_mlx(
 +        const ggml_compute_params * params,
@@ -833,7 +973,7 @@ index d960e94..1206128 100644
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
-@@ -6299,6 +6608,8 @@ void ggml_compute_forward_clamp(
+@@ -6299,6 +6747,8 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_I32:
          case GGML_TYPE_I64:
          case GGML_TYPE_F64:
@@ -876,6 +1016,47 @@ index 587ff56..f30e7ff 100644
  )
  
  if (GGML_METAL_EMBED_LIBRARY)
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 60a6f6d..927b69c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -59,7 +59,7 @@ static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
+ static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
+ 
+ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt) {
+-    if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
++    if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_MLX_MXFP8) {
+         return GGML_METAL_MMA_KIND_BLK;
+     }
+     return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
+@@ -99,6 +99,7 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
+         case GGML_TYPE_IQ4_XS:
+         case GGML_TYPE_TQ2_0:
+         case GGML_TYPE_F8_E4M3:
++        case GGML_TYPE_MLX_MXFP8:
+             return true;
+         default:
+             return false;
+@@ -109,7 +110,7 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
+     if (!ggml_metal_mul_mv_mma_type_supported(type)) {
+         return 0;
+     }
+-    if (type == GGML_TYPE_F8_E4M3) {
++    if (type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_MLX_MXFP8) {
+         return 32;
+     }
+     return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
+@@ -157,6 +158,10 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+     // the batch shape goes into int16 function constants
+     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+ 
++    if (src0->type == GGML_TYPE_MLX_MXFP8 && (src0->mlx_scales == nullptr || (src0->nb[1] & 31u) != 0)) {
++        return false;
++    }
++
+     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
+         ((uintptr_t) src0->data) % 2 == 0 &&
+         src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
 index b538b1a..1e4b8b3 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.h
@@ -1277,10 +1458,29 @@ index b350677..82e8001 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..7362e35 100644
+index 91eeb28..194a433 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1319,6 +1319,108 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -917,7 +917,8 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+     }
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
+ 
+-    const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, op->src[0]->type == GGML_TYPE_F8_E4M3);
++    const bool needs_lut256 = (op->src[0]->type == GGML_TYPE_F8_E4M3 || op->src[0]->type == GGML_TYPE_MLX_MXFP8);
++    const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, needs_lut256);
+     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
+     res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
+ 
+@@ -972,7 +973,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+     }
+ 
+     res.nsg  = nsg;
+-    res.smem = ggml_metal_mul_mv_mma_smem(nsg, nt, rt, tsrc0 == GGML_TYPE_F8_E4M3);
++    res.smem = ggml_metal_mul_mv_mma_smem(nsg, nt, rt, tsrc0 == GGML_TYPE_F8_E4M3 || tsrc0 == GGML_TYPE_MLX_MXFP8);
+ 
+     res.nr0 = GGML_METAL_MMA_TILE*nt;
+     res.nr1 = GGML_METAL_MMA_TILE*rt;
+@@ -1319,6 +1320,108 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -1718,7 +1918,7 @@ index 79c0c49..b4ae8cd 100644
 +
  #endif // GGML_METAL_IMPL
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index a5010b9..05b0689 100644
+index a5010b9..29f71fc 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -31,6 +31,13 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
@@ -1776,11 +1976,27 @@ index a5010b9..05b0689 100644
      auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
  
      ggml_metal_kargs_get_rows args = {
-@@ -2831,6 +2872,98 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2693,6 +2734,9 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
++    if (op->src[0]->type == GGML_TYPE_MLX_MXFP8) {
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_mlx_scales_buffer_id(op->src[0]), 5);
++    }
+ 
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+@@ -2831,6 +2875,106 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
  
      const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
  
 +    if (ggml_type_is_mlx(op->src[0]->type)) {
++        if (op->src[0]->type == GGML_TYPE_MLX_MXFP8 &&
++            props_dev->has_simdgroup_mm &&
++            ggml_metal_op_mul_mat_use_mma(op)) {
++            return ggml_metal_op_mul_mat_mma(ctx, idx);
++        }
++
 +        GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
 +        GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
 +        GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1828,7 +2044,9 @@ index a5010b9..05b0689 100644
 +            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 +            ggml_metal_encoder_dispatch_threadgroups(enc, (ne11 + pipeline.nr1 - 1) / pipeline.nr1, (ne01 + pipeline.nr0 - 1) / pipeline.nr0, ne12 * ne13, 32, pipeline.nsg, 1);
 +        } else {
-+            const bool use_ksplit = (op->src[0]->type == GGML_TYPE_MLX_MXFP8 && ne01 <= 64 && ne00 >= 512);
++            const bool use_ksplit = (op->src[0]->type == GGML_TYPE_MLX_MXFP8 &&
++                                     ((ne01 <= 64 && ne00 >= 512) ||
++                                      (ne11 == 1 && ne01 <= 256 && ne00 >= 2048)));
 +            const bool use_batched = (!use_ksplit && op->src[0]->type == GGML_TYPE_MLX_MXFP8 && ne11 >= 2 && ne11 <= 4 && (nb11 % sizeof(float)) == 0);
 +            auto pipeline = use_ksplit
 +                ? ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit(lib)
@@ -1875,7 +2093,7 @@ index a5010b9..05b0689 100644
      if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
          return ggml_metal_op_fwht(ctx, idx);
      }
-@@ -3160,6 +3293,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3160,6 +3304,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
          ggml_metal_op_concurrency_reset(ctx);
  
          {
@@ -1917,7 +2135,7 @@ index a5010b9..05b0689 100644
              auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
  
              ggml_metal_kargs_mul_mm_id args = {
-@@ -3199,6 +3367,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3199,6 +3378,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
          }
      } else {
@@ -2788,6 +3006,153 @@ index 0000000..b4b8df0
 +typedef decltype(kernel_get_rows_mlx<true>) kernel_get_rows_mlx_t;
 +template [[host_name("kernel_get_rows_mlx_nvfp4")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<true>;
 +template [[host_name("kernel_get_rows_mlx_mxfp8")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<false>;
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+index 623de66..1e6eb15 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -449,6 +449,142 @@ template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt1_rt2")]] kernel mul_mv_mm
+ template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt2_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<2, 2>;
+ template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt4_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<4, 2>;
+ 
++// MLX MXFP8: identical packed FP8 E4M3 data to block_f8_e4m3, plus external per-block UE8M0 scales in buffer(5).
++template<short NT, short RT>
++kernel void kernel_mul_mv_mma_mlx_mxfp8(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    using Q = mul_mv_mma_f8_e4m3;
++
++    const short NSG = FC_mul_mv_mma_nsg;
++
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
++
++    threadgroup half * lut = (threadgroup half *)(shmem + NSG*NT*RT*64*sizeof(float));
++    for (int i = sgitg*32 + tiisg; i < 256; i += NSG*32) {
++        lut[i] = ((i & 0x7Fu) == 0x7Fu) ? half(0.0f) : (half) f8_e4m3_to_fp32((uint8_t) i);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const ushort  * x[NT];
++    device const uint8_t * s_row[NT];
++    const uint64_t s_off0 = tile.offset0 >> 5;
++    const uint64_t s_nb01 = args.nb01 >> 5;
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        x[t] = (device const ushort *) mul_mv_mma_src0_row(tile, args, src0, t) + Q::a_off(tile.fn);
++        const int r = min(tile.i01 + 8*t + tile.fm, args.ne01 - 1);
++        s_row[t] = (device const uint8_t *) scales + s_off0 + (uint64_t) r * s_nb01;
++    }
++
++    device const float2 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            y[rt][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, rt, e) + Q::b_off(tile.fm));
++        }
++    }
++
++    float acc[RT][NT][2] = {};
++
++    const int nb = FC_mul_mv_mma_ne00/Q::qk;
++    constexpr short us_blk = sizeof(block_f8_e4m3)/2;
++
++    Q::quants q[NT];
++    float  d[NT];
++    float2 b0[RT][2];
++    float2 b1[RT][2];
++
++    const int ib0 = min((int) sgitg, nb - 1);
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        device const ushort * qs = x[t] + ib0*us_blk;
++        q[t] = Q::load(qs);
++        const uint8_t sb = s_row[t][ib0];
++        d[t] = (sb == 255u) ? 0.0f : e8m0_to_fp32(sb);
++    }
++    load_mma_blk_b<Q, RT>(y, ib0, b0, b1);
++
++    for (int ib = sgitg; ib < nb; ib += NSG) {
++        Q::quants qc[NT];
++        float  dc[NT];
++        float2 b0c[RT][2];
++        float2 b1c[RT][2];
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            qc[t] = Q::prep(q[t]);
++            dc[t] = d[t];
++        }
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            FOR_UNROLL (short e = 0; e < 2; ++e) {
++                b0c[rt][e] = b0[rt][e];
++                b1c[rt][e] = Q::prep_b1(b1[rt][e]);
++            }
++        }
++
++        const int ibn = min(ib + NSG, nb - 1);
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            device const ushort * qs = x[t] + ibn*us_blk;
++            q[t] = Q::load(qs);
++            const uint8_t sb = s_row[t][ibn];
++            d[t] = (sb == 255u) ? 0.0f : e8m0_to_fp32(sb);
++        }
++        load_mma_blk_b<Q, RT>(y, ibn, b0, b1);
++
++        simdgroup_float8x8 mp[RT][NT];
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                mp[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++            }
++        }
++
++        FOR_UNROLL (short s = 0; s < 4; ++s) {
++            simdgroup_float8x8 mb[RT];
++            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                const float2 v0 = Q::b1_step(s) ? b1c[rt][0] : b0c[rt][0];
++                const float2 v1 = Q::b1_step(s) ? b1c[rt][1] : b0c[rt][1];
++                mb[rt].thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
++                mb[rt].thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
++            }
++
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                const half2 h = Q::frag(qc[t], s, lut);
++
++                simdgroup_half8x8 ma;
++                ma.thread_elements()[0] = h.x;
++                ma.thread_elements()[1] = h.y;
++
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    simdgroup_multiply_accumulate(mp[rt][t], ma, mb[rt], mp[rt][t]);
++                }
++            }
++        }
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                acc[rt][t][0] = fma(dc[t], mp[rt][t].thread_elements()[0], acc[rt][t][0]);
++                acc[rt][t][1] = fma(dc[t], mp[rt][t].thread_elements()[1], acc[rt][t][1]);
++            }
++        }
++    }
++
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++typedef decltype(kernel_mul_mv_mma_mlx_mxfp8<4, 1>) mul_mv_mma_mlx_mxfp8_t;
++
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt1_rt1")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<1, 1>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt2_rt1")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<2, 1>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt4_rt1")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<4, 1>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt1_rt2")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<1, 2>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt2_rt2")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<2, 2>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt4_rt2")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<4, 2>;
++
+ typedef decltype(kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q4_0>) mul_mv_mma_t;
+ 
+ template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<1, 1, mul_mv_mma_q4_0>;
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
 index 40ffe1e..58bf923 100644
 --- a/ggml/src/ggml-quants.c
@@ -2916,7 +3281,7 @@ index dff1f31..37f60db 100644
  
  void ggml_quantize_init(enum ggml_type type) {
 diff --git a/include/llama.h b/include/llama.h
-index 893602b..a9e5e8d 100644
+index 893602b..db83a55 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -534,6 +534,41 @@ extern "C" {
@@ -2961,7 +3326,19 @@ index 893602b..a9e5e8d 100644
      // Load a model from a file
      // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
      // If the split file name does not follow this pattern, use llama_model_load_from_splits
-@@ -956,6 +991,23 @@ extern "C" {
+@@ -602,6 +637,11 @@ extern "C" {
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
++    LLAMA_API void    llama_model_prefetch_ple_ngrams(
++            const struct llama_model * model,
++            const llama_token * recent_tokens,
++            size_t n_recent,
++            size_t n_tail);
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
+@@ -956,6 +996,23 @@ extern "C" {
                      llama_seq_id   dest_seq_id,
             llama_state_seq_flags   flags);
  
@@ -3032,7 +3409,7 @@ index f46bb65..677cb49 100644
  };
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e44..22e9dba 100644
+index 4485e44..06448d2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -11,6 +11,10 @@
@@ -3147,7 +3524,41 @@ index 4485e44..22e9dba 100644
  
      if (layer_inp_dev && ev_layer_inp_written) {
          ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-@@ -3175,7 +3223,7 @@ ggml_status llama_context::graph_compute(
+@@ -2709,6 +2757,24 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+         (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+         (                                                                         backend_token_count) * sizeof(llama_token);
+ 
++    // Pre-reserve speculative output slots when NextN embeddings are enabled so MTP ramp-up
++    // from 1..8 outputs does not trigger repeated buffer reallocations and zero-fills.
++    size_t alloc_size = new_size;
++    if ((!buf_output || prev_size < new_size) && has_embd_nextn && n_outputs_max < std::min<int64_t>(cparams.n_outputs_max, 8)) {
++        const int64_t res_out = std::min<int64_t>(cparams.n_outputs_max, 8);
++        const size_t res_logits = has_logits ? static_cast<size_t>(n_vocab) * static_cast<size_t>(res_out) : 0;
++        const size_t res_embd   = has_embd   ? static_cast<size_t>(n_embd_out) * static_cast<size_t>(res_out) : 0;
++        const size_t res_nextn  = (has_embd_nextn && cparams.embeddings_nextn_masked)
++            ? static_cast<size_t>(n_embd_out) * static_cast<size_t>(res_out)
++            : embd_nextn.size;
++        const size_t res_bf = has_sampling ? static_cast<size_t>(2 * n_vocab * res_out) : 0;
++        const size_t res_bt = has_sampling ? static_cast<size_t>((1 + n_vocab) * res_out) : 0;
++        const size_t cand_size =
++            (res_logits + res_embd + res_nextn + embd_layer_inp_float_count + res_bf) * sizeof(float) +
++            res_bt * sizeof(llama_token);
++        alloc_size = std::max(alloc_size, cand_size);
++    }
++
+     // alloc only when more than the current capacity is required
+     // TODO: also consider shrinking the buffer
+     if (!buf_output || prev_size < new_size) {
+@@ -2736,7 +2802,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+         if (output_dev_host_buft) {
+             buft = output_dev_host_buft;
+         }
+-        buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
++        buf_output.reset(ggml_backend_buft_alloc_buffer(buft, alloc_size));
+         if (buf_output == nullptr) {
+             LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
+             return 0;
+@@ -3175,7 +3241,7 @@ ggml_status llama_context::graph_compute(
      copy_experts.reset();
  
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -3156,7 +3567,7 @@ index 4485e44..22e9dba 100644
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
  
-@@ -3192,19 +3240,65 @@ ggml_status llama_context::graph_compute(
+@@ -3192,19 +3258,65 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -3227,7 +3638,7 @@ index 4485e44..22e9dba 100644
          return false;
      }
  
-@@ -3241,6 +3335,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3241,6 +3353,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  
      // group consecutive experts and copy them together
      for (int64_t first = 0; first < n_expert; ) {
@@ -3237,7 +3648,7 @@ index 4485e44..22e9dba 100644
          if (!st.used[first]) {
              first++;
              continue;
-@@ -3253,13 +3350,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3253,13 +3368,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          // the experts in the MoE cache are copied from device memory, the others are uploaded
          int64_t next = first;
          for (int64_t e = first; e <= last && lctx->moe_cache; ) {
@@ -3267,7 +3678,7 @@ index 4485e44..22e9dba 100644
              }
              e   += n;
              next = e;
-@@ -3270,14 +3382,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3270,14 +3400,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
          const size_t size    = (last + 1 - next)*expert_size + padding;
          if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
@@ -3296,7 +3707,7 @@ index 4485e44..22e9dba 100644
      }
  
      return true;
-@@ -4154,6 +4278,629 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
+@@ -4154,6 +4296,629 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
      return io.n_bytes();
  }
  
@@ -3926,7 +4337,7 @@ index 4485e44..22e9dba 100644
  //
  // perf
  //
-@@ -4711,6 +5458,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
+@@ -4711,6 +5476,22 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
      ctx->set_abort_callback(abort_callback, abort_callback_data);
  }
  
@@ -4254,16 +4665,20 @@ index 4406399..5a5821c 100644
      //
      // inputs
 diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
-index 9c39c92..b6df098 100644
+index 9c39c92..8a9fae8 100644
 --- a/src/llama-impl.cpp
 +++ b/src/llama-impl.cpp
-@@ -26,15 +26,61 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
+@@ -26,15 +26,65 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
  
      GGML_ASSERT(ggml_is_matrix(tensor));
  
 +    if (tensor->mlx_shards != nullptr) {
 +        const auto * tbl = tensor->mlx_shards;
-+        if (!tbl->shards || tbl->n_shards <= 0 || tbl->shards[0].use_direct_io != 0) {
++        if (!tbl->shards || tbl->n_shards <= 0) {
++            return;
++        }
++        if (tbl->shards[0].use_direct_io != 0) {
++            ggml_mlx_sharded_prefetch_rows(tensor, rows, n_rows);
 +            return;
 +        }
 +        std::vector<llama_memory_range> mr;
@@ -5793,7 +6208,7 @@ index e2db739..4854816 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index feb0388..9209b57 100644
+index feb0388..10a5c1e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,6 +26,7 @@
@@ -6602,6 +7017,59 @@ index feb0388..9209b57 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
+@@ -4464,3 +5203,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+ 
+     return n_tokens * (uint32_t) tensor->ne[0];
+ }
++
++void llama_model_prefetch_ple_ngrams(
++        const struct llama_model * model,
++        const llama_token * recent_tokens,
++        size_t n_recent,
++        size_t n_tail) {
++    if (!model || !model->per_layer_tok_embd || !model->per_layer_tok_embd->mlx_shards ||
++        !recent_tokens || n_recent == 0 || n_tail == 0) {
++        return;
++    }
++    const auto & hparams = model->hparams;
++    if (hparams.ple_n_heads == 0 || hparams.ple_ngram_size < 2) {
++        return;
++    }
++    const size_t tail_count = std::min(n_tail, n_recent);
++    const size_t n_gram = hparams.ple_ngram_size;
++    const size_t n_heads = hparams.ple_n_heads;
++    const size_t per_gram = hparams.ple_heads_per_ngram;
++    const int64_t eos = hparams.ple_eos_token_id;
++
++    std::vector<int32_t> idx;
++    idx.reserve(tail_count * n_heads);
++    std::vector<int64_t> ctx_toks(n_gram);
++
++    for (size_t k = n_recent - tail_count; k < n_recent; ++k) {
++        ctx_toks[0] = recent_tokens[k];
++        bool cut = false;
++        for (size_t s = 1; s < n_gram; ++s) {
++            const llama_token t = (!cut && k >= s) ? recent_tokens[k - s] : LLAMA_TOKEN_NULL;
++            cut = cut || t < 0 || t == eos;
++            ctx_toks[s] = cut ? eos : t;
++        }
++        for (size_t n = 2; n <= n_gram; ++n) {
++            uint64_t mixed = static_cast<uint64_t>(ctx_toks[0]) * hparams.ple_layer_multipliers[0];
++            for (size_t j = 1; j < n; ++j) {
++                mixed ^= static_cast<uint64_t>(ctx_toks[j]) * hparams.ple_layer_multipliers[j];
++            }
++            const size_t base = (n - 2) * per_gram;
++            for (size_t g = 0; g < per_gram; ++g) {
++                const size_t h_i = base + g;
++                idx.push_back(static_cast<int32_t>(
++                    mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]));
++            }
++        }
++    }
++    if (!idx.empty()) {
++        ggml_mlx_sharded_prefetch_rows(model->per_layer_tok_embd, idx.data(), idx.size());
++    }
++}
 diff --git a/src/llama-model.h b/src/llama-model.h
 index 8b2edcf..7b9ff4a 100644
 --- a/src/llama-model.h
