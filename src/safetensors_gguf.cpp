@@ -25,6 +25,10 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -2495,15 +2499,83 @@ bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out)
         normalized_out = "none";
         return true;
     }
-    if (s == "auto") {
-        normalized_out = "q3_k";
-        return true;
-    }
-    if (s == "mixed" || s == "q2_k" || s == "q3_k" || s == "iq2_s" || s == "iq2_xs" || s == "iq2_xxs" || s == "q2_0") {
+    if (s == "auto" || s == "mixed" || s == "q2_k" || s == "q3_k" ||
+        s == "iq2_s" || s == "iq2_xs" || s == "iq2_xxs" || s == "q2_0") {
         normalized_out = std::move(s);
         return true;
     }
     return false;
+}
+
+std::string format_moe_quant_progress(const std::string& mode,
+                                      size_t done_tensors,
+                                      size_t total_tensors,
+                                      uint64_t src_bytes_done,
+                                      uint64_t src_bytes_total,
+                                      uint64_t dst_bytes_done,
+                                      uint64_t dst_bytes_total,
+                                      double elapsed_sec) {
+    const size_t safe_total = std::max<size_t>(1, total_tensors);
+    const size_t clamped_done = std::min(done_tensors, safe_total);
+    const double ratio = static_cast<double>(clamped_done) / static_cast<double>(safe_total);
+    const int pct = static_cast<int>(std::round(ratio * 100.0));
+
+    constexpr int kBarWidth = 20;
+    const int filled = static_cast<int>(std::round(ratio * kBarWidth));
+    std::string bar(kBarWidth, ' ');
+    for (int i = 0; i < kBarWidth; ++i) {
+        if (i < filled) bar[static_cast<size_t>(i)] = '=';
+        else if (i == filled && clamped_done < safe_total) bar[static_cast<size_t>(i)] = '>';
+    }
+
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    const double src_done_g = static_cast<double>(src_bytes_done) / kGiB;
+    const double src_tot_g = static_cast<double>(src_bytes_total) / kGiB;
+    const double dst_done_g = static_cast<double>(dst_bytes_done) / kGiB;
+    const double dst_tot_g = static_cast<double>(dst_bytes_total) / kGiB;
+    const double mb_s = (elapsed_sec > 0.05 && src_bytes_done > 0)
+        ? (static_cast<double>(src_bytes_done) / kMiB / elapsed_sec)
+        : 0.0;
+
+    char buf[256];
+    if (clamped_done > 0 && clamped_done < safe_total && elapsed_sec > 0.05) {
+        const double eta_s = elapsed_sec * static_cast<double>(safe_total - clamped_done) / static_cast<double>(clamped_done);
+        std::snprintf(buf, sizeof(buf),
+                      "[phollama] moe-quant (%s) [%s] %zu/%zu (%d%%) | %.2f/%.2f GiB -> %.2f/%.2f GiB | %.0f MB/s | ETA %.0fs",
+                      mode.c_str(), bar.c_str(), clamped_done, safe_total, pct,
+                      src_done_g, src_tot_g, dst_done_g, dst_tot_g, mb_s, eta_s);
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "[phollama] moe-quant (%s) [%s] %zu/%zu (%d%%) | %.2f/%.2f GiB -> %.2f/%.2f GiB | %.0f MB/s",
+                      mode.c_str(), bar.c_str(), clamped_done, safe_total, pct,
+                      src_done_g, src_tot_g, dst_done_g, dst_tot_g, mb_s);
+    }
+    return std::string(buf);
+}
+
+std::string select_auto_moe_quant_mode(uint64_t moe_elements,
+                                       uint64_t dense_bytes,
+                                       uint64_t avail_ram_bytes,
+                                       uint64_t total_ram_bytes) {
+    if (total_ram_bytes == 0) {
+        return "mixed";
+    }
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t k1_5GiB = 1536ULL * 1024ULL * 1024ULL;
+    const uint64_t k7_5GiB = 7680ULL * 1024ULL * 1024ULL;
+    const uint64_t q3_k_est = dense_bytes + (moe_elements * 110ULL) / 256ULL + k1_5GiB;
+    const uint64_t mixed_est = dense_bytes + (moe_elements * 93ULL) / 256ULL + k1_5GiB;
+
+    if (avail_ram_bytes >= q3_k_est + k1_5GiB ||
+        (total_ram_bytes >= 48ULL * kGiB && avail_ram_bytes >= q3_k_est)) {
+        return "q3_k";
+    }
+    const uint64_t mixed_floor = (mixed_est > k7_5GiB) ? (mixed_est - k7_5GiB) : 0ULL;
+    if (total_ram_bytes >= 24ULL * kGiB && avail_ram_bytes >= mixed_floor) {
+        return "mixed";
+    }
+    return "q2_k";
 }
 
 bool is_huggingface_safetensors_dir(const std::string& path) {
@@ -4168,6 +4240,63 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
     std::string arch = resolve_arch_name(src.config, src.text_config);
 
+    if (norm_moe_quant == "auto") {
+        uint64_t moe_elements = 0;
+        uint64_t dense_bytes = 0;
+        for (const auto& [raw_name, b] : src.bundles) {
+            bool skipped = false;
+            std::string s = strip_model_prefixes(raw_name, skipped);
+            if (skipped || starts_with(s, "mtp.")) continue;
+            if (s.find("per_layer_token_embd") != std::string::npos) continue;
+            if (s.find("mlp.experts.") != std::string::npos) {
+                uint64_t elems = 1;
+                for (int64_t d : b.weight.shape) {
+                    if (d > 0) elems *= static_cast<uint64_t>(d);
+                }
+                if (b.quant_type == "nvfp4") elems *= 8ULL;
+                else if (b.quant_type == "mxfp8") elems *= 4ULL;
+                moe_elements += elems;
+            } else {
+                dense_bytes += (b.weight.offset_end - b.weight.offset_begin);
+                if (b.has_scale) dense_bytes += (b.scale.offset_end - b.scale.offset_begin);
+            }
+        }
+        uint64_t avail_ram = 0;
+        uint64_t total_ram = 0;
+#if defined(__APPLE__)
+        size_t sz = sizeof(total_ram);
+        ::sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0);
+        vm_size_t page_sz = 16384;
+        ::host_page_size(::mach_host_self(), &page_sz);
+        vm_statistics64_data_t vm{};
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
+                               reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
+            avail_ram = (static_cast<uint64_t>(vm.free_count) +
+                         static_cast<uint64_t>(vm.inactive_count) +
+                         static_cast<uint64_t>(vm.speculative_count) +
+                         static_cast<uint64_t>(vm.purgeable_count)) *
+                        static_cast<uint64_t>(page_sz);
+        }
+#elif !defined(_WIN32)
+        const long pg_sz = ::sysconf(_SC_PAGESIZE);
+        const long phys_pg = ::sysconf(_SC_PHYS_PAGES);
+        const long av_pg = ::sysconf(_SC_AVPHYS_PAGES);
+        if (pg_sz > 0 && phys_pg > 0) total_ram = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(phys_pg);
+        if (pg_sz > 0 && av_pg > 0) avail_ram = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(av_pg);
+#endif
+        norm_moe_quant = select_auto_moe_quant_mode(moe_elements, dense_bytes, avail_ram, total_ram);
+        if (moe_elements > 0) {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[phollama] --moe-quant auto: selected %s (avail %.1f / %.1f GiB RAM; override with --moe-quant q3_k|mixed|q2_k)\n",
+                         norm_moe_quant.c_str(),
+                         static_cast<double>(avail_ram) / kGiB,
+                         static_cast<double>(total_ram) / kGiB);
+            std::fflush(stderr);
+        }
+    }
+
     struct gguf_context* gctx = gguf_init_empty();
     if (!gctx) {
         throw std::runtime_error("Failed to allocate empty gguf_context for native SafeTensors load");
@@ -4391,19 +4520,39 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         const std::unordered_map<std::string, const VirtualTensorPlan*>& plan_by_name;
         std::string moe_quant_mode;
         bool verbose = false;
+        bool is_tty = false;
         size_t moe_tensor_total = 0;
         size_t moe_tensor_done = 0;
         uint64_t moe_src_total = 0;
+        uint64_t moe_src_done = 0;
         uint64_t moe_dst_total = 0;
+        uint64_t moe_dst_done = 0;
         std::chrono::steady_clock::time_point moe_t_start{};
-    } cb_ctx{plan_by_name, norm_moe_quant, verbose, moe_quant_tensor_total, 0, moe_quant_src_total, moe_quant_dst_total, {}};
+    } cb_ctx{
+        plan_by_name,
+        norm_moe_quant,
+        verbose,
+#if !defined(_WIN32)
+        (::isatty(STDERR_FILENO) != 0),
+#else
+        false,
+#endif
+        moe_quant_tensor_total,
+        0,
+        moe_quant_src_total,
+        0,
+        moe_quant_dst_total,
+        0,
+        std::chrono::steady_clock::now()
+    };
 
     if (moe_quant_tensor_total > 0) {
         const double src_gib = static_cast<double>(moe_quant_src_total) / (1024.0 * 1024.0 * 1024.0);
         const double dst_gib = static_cast<double>(moe_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
         std::fprintf(stderr,
-                     "[phollama] streaming MoE quantization (--moe-quant %s): %zu tensors (%.2f GiB -> %.2f GiB)\n",
+                     "[phollama] loading dense weights & allocating Metal buffers (--moe-quant %s: %zu MoE tensors, %.2f GiB -> %.2f GiB)...\n",
                      norm_moe_quant.c_str(), moe_quant_tensor_total, src_gib, dst_gib);
+        std::fflush(stderr);
     }
 
     auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {
@@ -4594,22 +4743,40 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             if (first_err) std::rethrow_exception(first_err);
 
             ++ctx->moe_tensor_done;
-            if (ctx->moe_tensor_done == ctx->moe_tensor_total ||
-                (ctx->moe_tensor_done % 20 == 0)) {
-                const double elapsed_s = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - ctx->moe_t_start).count();
-                if (ctx->moe_tensor_done == ctx->moe_tensor_total) {
-                    const double src_gib = static_cast<double>(ctx->moe_src_total) / (1024.0 * 1024.0 * 1024.0);
-                    const double dst_gib = static_cast<double>(ctx->moe_dst_total) / (1024.0 * 1024.0 * 1024.0);
-                    std::fprintf(stderr,
-                                 "[phollama] MoE quantization complete (%s): %zu/%zu tensors, %.2f GiB -> %.2f GiB in %.2fs\n",
-                                 ctx->moe_quant_mode.c_str(), ctx->moe_tensor_done, ctx->moe_tensor_total,
-                                 src_gib, dst_gib, elapsed_s);
-                } else {
-                    std::fprintf(stderr,
-                                 "[phollama] MoE quantization progress: %zu/%zu tensors (%.1fs)\n",
-                                 ctx->moe_tensor_done, ctx->moe_tensor_total, elapsed_s);
-                }
+            ctx->moe_src_done += (plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
+            if (plan.bundle.has_scale) {
+                ctx->moe_src_done += (plan.bundle.scale.offset_end - plan.bundle.scale.offset_begin);
+            }
+            ctx->moe_dst_done += plan.byte_size;
+
+            const double elapsed_s = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - ctx->moe_t_start).count();
+            const std::string line = format_moe_quant_progress(
+                ctx->moe_quant_mode,
+                ctx->moe_tensor_done,
+                ctx->moe_tensor_total,
+                ctx->moe_src_done,
+                ctx->moe_src_total,
+                ctx->moe_dst_done,
+                ctx->moe_dst_total,
+                elapsed_s);
+            if (ctx->is_tty) {
+                std::fprintf(stderr, "\r\x1b[2K%s%s", line.c_str(),
+                             (ctx->moe_tensor_done == ctx->moe_tensor_total) ? "\n" : "");
+                std::fflush(stderr);
+            } else if (ctx->moe_tensor_done == 1 ||
+                       (ctx->moe_tensor_done % 10 == 0) ||
+                       ctx->moe_tensor_done == ctx->moe_tensor_total) {
+                std::fprintf(stderr, "%s\n", line.c_str());
+                std::fflush(stderr);
+            }
+            if (ctx->moe_tensor_done == ctx->moe_tensor_total) {
+                const double src_gib = static_cast<double>(ctx->moe_src_total) / (1024.0 * 1024.0 * 1024.0);
+                const double dst_gib = static_cast<double>(ctx->moe_dst_total) / (1024.0 * 1024.0 * 1024.0);
+                std::fprintf(stderr,
+                             "[phollama] MoE quantization complete (%s): %zu/%zu tensors, %.2f GiB -> %.2f GiB in %.2fs\n",
+                             ctx->moe_quant_mode.c_str(), ctx->moe_tensor_done, ctx->moe_tensor_total,
+                             src_gib, dst_gib, elapsed_s);
                 std::fflush(stderr);
             }
             return;
@@ -4696,6 +4863,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     res.resolved_arch = std::move(arch);
     res.resolved_name = std::move(src.display_name);
     res.chat_template_override = std::move(src.chat_template);
+    res.resolved_moe_quant = norm_moe_quant;
     return res;
 }
 #endif
