@@ -25,7 +25,7 @@ Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INS
 Phollama update
 ```
 
-Check for a new release without installing via `Phollama update --check` (or `sudo Phollama update` if installed in `/usr/local/bin`).
+Check for a new release without installing via `Phollama update --check` (or `sudo Phollama update` if installed in `/usr/local/bin`). Safe to run while `Phollama serve` is active (uses atomic binary replacement); restart `serve` when ready to apply the new version to the running server.
 
 ### Build From Source
 
