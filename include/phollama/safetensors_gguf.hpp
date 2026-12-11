@@ -89,6 +89,20 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
 
 bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out);
 
+std::string format_moe_quant_progress(const std::string& mode,
+                                      size_t done_tensors,
+                                      size_t total_tensors,
+                                      uint64_t src_bytes_done,
+                                      uint64_t src_bytes_total,
+                                      uint64_t dst_bytes_done,
+                                      uint64_t dst_bytes_total,
+                                      double elapsed_sec);
+
+std::string select_auto_moe_quant_mode(uint64_t moe_elements,
+                                       uint64_t dense_bytes,
+                                       uint64_t avail_ram_bytes,
+                                       uint64_t total_ram_bytes);
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 struct NativeSafeTensorsLoadResult {
     llama_model* model = nullptr;
@@ -98,6 +112,7 @@ struct NativeSafeTensorsLoadResult {
     std::string resolved_arch;
     std::string resolved_name;
     std::string chat_template_override;
+    std::string resolved_moe_quant = "none";
 };
 
 NativeSafeTensorsLoadResult load_safetensors_model_native(

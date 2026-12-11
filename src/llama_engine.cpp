@@ -540,6 +540,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             virtual_weight_bytes = res.total_weight_bytes;
             virtual_trunk_n_elements = res.trunk_n_elements;
             virtual_trunk_n_bytes = res.trunk_n_bytes;
+            if (!res.resolved_moe_quant.empty()) {
+                resolved_moe_quant = res.resolved_moe_quant;
+            }
             return res.model;
         }
         return llama_model_load_from_file(actual_gguf_path.c_str(), mp);

@@ -89,15 +89,15 @@ Phollama chat --url http://127.0.0.1:11435
 
 ## GPU-Resident Streaming MoE Quantization (`--moe-quant`): Up to 6x Faster 35B Decode From External USB SSD
 
-When a 35B MoE model (`qwen4:35b-a3b`, `33.43 GiB`) lives on an external USB SSD, even a 4 GiB hot-expert cache hits a `~169 MB/s` random-read SSD ceiling (`2.60–2.85 tok/s` decode). `--moe-quant` eliminates that bottleneck **without duplicating model files on disk**: at load time it streams routed MoE expert tensors via `F_NOCACHE=1` `pread` directly into compact Metal GPU buffers (`q3_k`, `mixed`, `q2_k`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `q2_0`) using fast analytical multi-core quantizers, while keeping dense attention/MTP layers lossless and the `10.72 GiB` PLE table lazy-streamed via Direct I/O.
+When a 35B MoE model (`qwen4:35b-a3b`, `33.43 GiB`) lives on an external USB SSD, even a 4 GiB hot-expert cache hits a `~169 MB/s` random-read SSD ceiling (`2.60–2.85 tok/s` decode). `--moe-quant` eliminates that bottleneck **without duplicating model files on disk**: at load time it inspects available RAM (`--moe-quant auto` dynamically picks `q3_k`, `mixed`, or `q2_k` to avoid macOS memory compression stalls) and streams routed MoE expert tensors via `F_NOCACHE=1` `pread` directly into compact Metal GPU buffers with a live per-tensor progress bar (`done/total`, `GB`, `MB/s`, `ETA`), while keeping dense attention/MTP layers lossless and the `10.72 GiB` PLE table lazy-streamed via Direct I/O.
 
 Measured on **Apple M1 Pro (32 GiB Unified Memory)** with `qwen4:35b-a3b` on an **external USB SSD** (`--lazy-mode on --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 4096 --parallel 1`):
 
 | Mode | MoE Experts | Peak Footprint | Streaming Load | Short Prefill | Decode Speed | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Lossless NVFP4 (`--cpu-moe --moe-cache-mib 4096`) | `17.28 GiB` (SSD + Cache) | `9.50 GiB` | `~71 s` | `9.5–22.9 s` | `2.60–2.85 tok/s` | Baseline (`~169 MB/s` SSD reads) |
-| **`--moe-quant q3_k`** (**`auto` default**) | **`12.89 GiB` GPU** | `16.73 GiB` | `71.2 s` | **`1.24 s`** (`31` tok) | **`13.17 tok/s`** (**4.6x–5.1x**) | Preserves coding & Japanese precision (`0` SSD decode reads) |
-| **`--moe-quant mixed`** (`Q2_K` up + `Q3_K` down) | **`10.86 GiB` GPU** | **`14.70 GiB`** | `68.1 s` | **`0.82–0.95 s`** | **`14.21–15.98 tok/s`** (**5.5x–6.0x**) | Recommended when desktop/IDE apps use >15 GiB RAM |
+| **`--moe-quant q3_k`** (`auto` w/ high free RAM) | **`12.89 GiB` GPU** | `16.73 GiB` | `71.2 s` | **`1.24 s`** (`31` tok) | **`13.17 tok/s`** (**4.6x–5.1x**) | Preserves coding & Japanese precision (`0` SSD decode reads) |
+| **`--moe-quant mixed`** (`auto` w/ shared 32 GiB RAM) | **`10.86 GiB` GPU** | **`14.70 GiB`** | `68.1–71.8 s` | **`0.80–0.95 s`** | **`14.21–16.27 tok/s`** (**5.5x–6.0x**) | Auto-selected when desktop/IDE apps hold ~15 GiB RAM |
 | **`--moe-quant q2_k`** | **`9.84 GiB` GPU** | **`13.68 GiB`** | `67.2 s` | **`0.69 s`** | **`16.03 tok/s`** (**5.6x–6.2x**) | Lowest footprint (`<14 GiB` peak) |
 
 ## Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB Mac, 12-Tool Coding-Agent GBNF)

@@ -4104,7 +4104,7 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
         CHECK(phollama::normalize_moe_quant_mode("", norm) && norm == "none");
         CHECK(phollama::normalize_moe_quant_mode("NONE", norm) && norm == "none");
         CHECK(phollama::normalize_moe_quant_mode("off", norm) && norm == "none");
-        CHECK(phollama::normalize_moe_quant_mode("auto", norm) && norm == "q3_k");
+        CHECK(phollama::normalize_moe_quant_mode("auto", norm) && norm == "auto");
         CHECK(phollama::normalize_moe_quant_mode("Mixed", norm) && norm == "mixed");
         CHECK(phollama::normalize_moe_quant_mode("q2_k", norm) && norm == "q2_k");
         CHECK(phollama::normalize_moe_quant_mode("Q3_K", norm) && norm == "q3_k");
@@ -4113,6 +4113,27 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
         CHECK(phollama::normalize_moe_quant_mode("iq2_xxs", norm) && norm == "iq2_xxs");
         CHECK(phollama::normalize_moe_quant_mode("q2_0", norm) && norm == "q2_0");
         CHECK(!phollama::normalize_moe_quant_mode("bad_quant", norm));
+
+        // 1b. Memory-aware --moe-quant auto mode selection
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t qwen4_moe_elems = 32212254720ULL;
+        const uint64_t qwen4_dense = 5ULL * kGiB;
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 24ULL * kGiB, 32ULL * kGiB) == "q3_k");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 11ULL * kGiB, 32ULL * kGiB) == "mixed");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 6ULL * kGiB, 16ULL * kGiB) == "q2_k");
+        CHECK(phollama::select_auto_moe_quant_mode(qwen4_moe_elems, qwen4_dense, 0, 0) == "mixed");
+
+        // 1c. Streaming progress bar formatting
+        const std::string p50 = phollama::format_moe_quant_progress(
+            "mixed", 40, 80, 8ULL * kGiB, 16ULL * kGiB, 5ULL * kGiB, 10ULL * kGiB, 32.0);
+        CHECK(p50.find("40/80") != std::string::npos);
+        CHECK(p50.find("50%") != std::string::npos);
+        CHECK(p50.find("MB/s") != std::string::npos);
+        CHECK(p50.find("ETA") != std::string::npos);
+        const std::string p100 = phollama::format_moe_quant_progress(
+            "mixed", 80, 80, 16ULL * kGiB, 16ULL * kGiB, 10ULL * kGiB, 10ULL * kGiB, 64.0);
+        CHECK(p100.find("80/80") != std::string::npos);
+        CHECK(p100.find("100%") != std::string::npos);
     }
 
     // 2. Telemetry JSON serialization round-trip for moe_quant
@@ -4441,7 +4462,7 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
             CHECK(threw);
         }
 
-        // Load and generate with auto (q3_k) and iq2_xxs on GPU (or CPU fallback)
+        // Load and generate with auto and iq2_xxs on GPU (or CPU fallback)
         for (const std::string& mode_req : {std::string("auto"), std::string("iq2_xxs")}) {
             phollama::EngineLoadOptions mo;
             mo.n_parallel = 1;
@@ -4450,9 +4471,13 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
             mo.persist_kv_cache = false;
             auto eng = phollama::load_engine(moe_dir, mo);
             CHECK(eng != nullptr);
-            const std::string expected_mode = (mode_req == "auto") ? "q3_k" : mode_req;
-            CHECK(eng->metadata().extra_details.at("moe_quant").as_string() == expected_mode);
-            CHECK(eng->telemetry_snapshot().moe_quant == expected_mode);
+            const std::string actual_mode = eng->metadata().extra_details.at("moe_quant").as_string();
+            if (mode_req == "auto") {
+                CHECK(actual_mode == "q3_k" || actual_mode == "mixed" || actual_mode == "q2_k");
+            } else {
+                CHECK(actual_mode == mode_req);
+            }
+            CHECK(eng->telemetry_snapshot().moe_quant == actual_mode);
             auto toks = eng->tokenize("Hi", true);
             phollama::SamplingParams sp;
             sp.max_tokens = 4;
