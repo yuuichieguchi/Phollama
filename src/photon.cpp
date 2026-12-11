@@ -50,6 +50,7 @@ PhotonEngine::PhotonEngine(const PhufFile& model_file)
     }
     bind_weights();
     init_metadata(0, "");
+    init_rope_tables();
 }
 
 PhotonEngine::PhotonEngine(std::unique_ptr<PhufFile> owned_file,
@@ -64,6 +65,7 @@ PhotonEngine::PhotonEngine(std::unique_ptr<PhufFile> owned_file,
     }
     bind_weights();
     init_metadata(context_override, alias);
+    init_rope_tables();
 }
 
 void PhotonEngine::init_metadata(uint32_t context_override, const std::string& alias) {
@@ -212,6 +214,54 @@ void PhotonEngine::bind_weights() {
     lm_head_ = model_file_.get_weight_2d("lm_head.weight", cfg_.vocab_size, cfg_.levels[0].d_model);
 }
 
+void PhotonEngine::PrecomputedRopeTable::ensure(size_t required_pos) {
+    if (required_pos <= capacity_pos || half_dim == 0) return;
+    const size_t new_cap = std::max(required_pos, std::max<size_t>(64, capacity_pos * 2));
+    cos_data.resize(new_cap * half_dim);
+    sin_data.resize(new_cap * half_dim);
+    const float head_dim_f = static_cast<float>(half_dim * 2);
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 1.0f;
+    std::vector<float> freqs(half_dim);
+    for (size_t i = 0; i < half_dim; ++i) {
+        freqs[i] = 1.0f / std::pow(theta, static_cast<float>(2 * i) / head_dim_f);
+    }
+    for (size_t p = capacity_pos; p < new_cap; ++p) {
+        const float pos = static_cast<float>(p) * inv_scale;
+        float* c_row = cos_data.data() + p * half_dim;
+        float* s_row = sin_data.data() + p * half_dim;
+        for (size_t i = 0; i < half_dim; ++i) {
+            const float angle = pos * freqs[i];
+            c_row[i] = std::cos(angle);
+            s_row[i] = std::sin(angle);
+        }
+    }
+    capacity_pos = new_cap;
+}
+
+void PhotonEngine::init_rope_tables() {
+    const size_t L = cfg_.levels.size();
+    enc_rope_tables_.resize(L);
+    dec_rope_tables_.resize(L);
+    const size_t max_ctx = std::max<size_t>(cfg_.max_context_tokens, 512);
+    for (size_t idx = 0; idx < L; ++idx) {
+        const auto& lv = cfg_.levels[idx];
+        const size_t stride = cfg_.cumulative_chunk_size(idx + 1);
+        const size_t enc_cap = std::max<size_t>(64, (max_ctx + stride - 1) / stride + 16);
+        enc_rope_tables_[idx].half_dim = lv.head_dim / 2;
+        enc_rope_tables_[idx].theta = effective_rope_theta(idx);
+        enc_rope_tables_[idx].scale = effective_rope_scale(idx);
+        enc_rope_tables_[idx].ensure(enc_cap);
+
+        const uint32_t d_target = (idx == 0) ? lv.d_model : cfg_.levels[idx - 1].d_model;
+        const uint32_t dec_head_dim = d_target / lv.n_heads;
+        const size_t dec_cap = static_cast<size_t>(lv.converter_tokens) + lv.chunk_size + 16;
+        dec_rope_tables_[idx].half_dim = dec_head_dim / 2;
+        dec_rope_tables_[idx].theta = effective_rope_theta(idx);
+        dec_rope_tables_[idx].scale = 1.0f;
+        dec_rope_tables_[idx].ensure(dec_cap);
+    }
+}
+
 MemoryEstimate PhotonEngine::estimate_kv_memory(size_t context_tokens) const {
     MemoryEstimate est;
     est.context_tokens = context_tokens;
@@ -243,6 +293,24 @@ MemoryEstimate PhotonEngine::estimate_kv_memory(size_t context_tokens) const {
     return est;
 }
 
+namespace {
+
+struct PhotonStackScratch {
+    std::vector<float> cur;
+    std::vector<float> normed;
+    std::vector<float> q;
+    std::vector<float> k;
+    std::vector<float> v;
+    std::vector<float> attn_out;
+    std::vector<float> proj_out;
+    std::vector<float> gate;
+    std::vector<float> up;
+    std::vector<float> swiglu;
+    std::vector<float> scores;
+};
+
+} // namespace
+
 void PhotonEngine::run_transformer_stack(const float* x_in,
                                          size_t seq_len,
                                          uint32_t d_model,
@@ -252,6 +320,7 @@ void PhotonEngine::run_transformer_stack(const float* x_in,
                                          uint32_t head_dim,
                                          float rope_theta,
                                          float rope_scale,
+                                         PrecomputedRopeTable* rope_tab,
                                          const std::vector<TransformerLayerWeights>& layers,
                                          const float* final_norm,
                                          KVCache& kv_cache,
@@ -264,73 +333,97 @@ void PhotonEngine::run_transformer_stack(const float* x_in,
     const uint32_t group_size = n_heads / n_kv_heads;
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    std::vector<float> cur(x_in, x_in + seq_len * d_model);
-    std::vector<float> normed(seq_len * d_model);
-    std::vector<float> q(seq_len * q_dim);
-    std::vector<float> k(seq_len * kv_dim);
-    std::vector<float> v(seq_len * kv_dim);
-    std::vector<float> attn_out(seq_len * q_dim);
-    std::vector<float> proj_out(seq_len * d_model);
-    std::vector<float> gate(seq_len * d_ff);
-    std::vector<float> up(seq_len * d_ff);
-    std::vector<float> swiglu(seq_len * d_ff);
-    std::vector<float> scores(total_len);
+    static thread_local PhotonStackScratch sc;
+    const size_t n_cur = seq_len * d_model;
+    const size_t n_q   = seq_len * q_dim;
+    const size_t n_kv  = seq_len * kv_dim;
+    const size_t n_ff  = seq_len * d_ff;
+
+    if (sc.cur.size() < n_cur) sc.cur.resize(n_cur);
+    if (sc.normed.size() < n_cur) sc.normed.resize(n_cur);
+    if (sc.q.size() < n_q) sc.q.resize(n_q);
+    if (sc.k.size() < n_kv) sc.k.resize(n_kv);
+    if (sc.v.size() < n_kv) sc.v.resize(n_kv);
+    if (sc.attn_out.size() < n_q) sc.attn_out.resize(n_q);
+    if (sc.proj_out.size() < n_cur) sc.proj_out.resize(n_cur);
+    if (sc.gate.size() < n_ff) sc.gate.resize(n_ff);
+    if (sc.up.size() < n_ff) sc.up.resize(n_ff);
+    if (sc.swiglu.size() < n_ff) sc.swiglu.resize(n_ff);
+    if (sc.scores.size() < total_len * group_size) sc.scores.resize(total_len * group_size);
+
+    std::memcpy(sc.cur.data(), x_in, n_cur * sizeof(float));
+
+    const float* cos_rows = nullptr;
+    const float* sin_rows = nullptr;
+    if (rope_tab != nullptr && rope_tab->half_dim == head_dim / 2 && total_len <= rope_tab->capacity_pos) {
+        cos_rows = rope_tab->cos_data.data() + start_pos * rope_tab->half_dim;
+        sin_rows = rope_tab->sin_data.data() + start_pos * rope_tab->half_dim;
+    }
 
     for (size_t l = 0; l < layers.size(); ++l) {
         const auto& lw = layers[l];
-        rmsnorm_forward(cur.data(), lw.attn_norm, seq_len, d_model, cfg_.rms_norm_eps, normed.data());
+        rmsnorm_forward(sc.cur.data(), lw.attn_norm, seq_len, d_model, cfg_.rms_norm_eps, sc.normed.data());
 
-        linear_forward(normed.data(), seq_len, d_model, lw.wq, lw.bq, q.data());
-        linear_forward(normed.data(), seq_len, d_model, lw.wk, lw.bk, k.data());
-        linear_forward(normed.data(), seq_len, d_model, lw.wv, lw.bv, v.data());
+        linear_forward(sc.normed.data(), seq_len, d_model, lw.wq, lw.bq, sc.q.data());
+        linear_forward(sc.normed.data(), seq_len, d_model, lw.wk, lw.bk, sc.k.data());
+        linear_forward(sc.normed.data(), seq_len, d_model, lw.wv, lw.bv, sc.v.data());
 
-        rope_inplace(q.data(), seq_len, n_heads, head_dim, start_pos, rope_theta, rope_scale);
-        rope_inplace(k.data(), seq_len, n_kv_heads, head_dim, start_pos, rope_theta, rope_scale);
+        if (cos_rows != nullptr) {
+            rope_inplace_precomputed(sc.q.data(), seq_len, n_heads, head_dim, cos_rows, sin_rows);
+            rope_inplace_precomputed(sc.k.data(), seq_len, n_kv_heads, head_dim, cos_rows, sin_rows);
+        } else {
+            rope_inplace(sc.q.data(), seq_len, n_heads, head_dim, start_pos, rope_theta, rope_scale);
+            rope_inplace(sc.k.data(), seq_len, n_kv_heads, head_dim, start_pos, rope_theta, rope_scale);
+        }
 
         auto& k_cache = kv_cache.keys[l];
         auto& v_cache = kv_cache.values[l];
-        k_cache.insert(k_cache.end(), k.begin(), k.end());
-        v_cache.insert(v_cache.end(), v.begin(), v.end());
+        const size_t old_kv_sz = k_cache.size();
+        k_cache.resize(old_kv_sz + n_kv);
+        v_cache.resize(old_kv_sz + n_kv);
+        std::memcpy(k_cache.data() + old_kv_sz, sc.k.data(), n_kv * sizeof(float));
+        std::memcpy(v_cache.data() + old_kv_sz, sc.v.data(), n_kv * sizeof(float));
 
         for (size_t s = 0; s < seq_len; ++s) {
-            size_t causal_limit = start_pos + s + 1;
-            for (uint32_t h = 0; h < n_heads; ++h) {
-                uint32_t kv_h = h / group_size;
-                const float* q_vec = q.data() + (s * n_heads + h) * head_dim;
-
+            const size_t causal_limit = start_pos + s + 1;
+            for (uint32_t kv_h = 0; kv_h < n_kv_heads; ++kv_h) {
+                const uint32_t h_base = kv_h * group_size;
                 for (size_t t = 0; t < causal_limit; ++t) {
                     const float* k_vec = k_cache.data() + (t * n_kv_heads + kv_h) * head_dim;
-                    float dot = 0.0f;
-                    for (uint32_t d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
-                    scores[t] = dot * inv_sqrt_d;
+                    for (uint32_t g = 0; g < group_size; ++g) {
+                        const float* q_vec = sc.q.data() + (s * n_heads + h_base + g) * head_dim;
+                        sc.scores[g * causal_limit + t] = dot_f32_fast(q_vec, k_vec, head_dim) * inv_sqrt_d;
+                    }
                 }
-                softmax_inplace(scores.data(), causal_limit);
-
-                float* out_vec = attn_out.data() + (s * n_heads + h) * head_dim;
-                std::fill(out_vec, out_vec + head_dim, 0.0f);
+                for (uint32_t g = 0; g < group_size; ++g) {
+                    softmax_inplace(sc.scores.data() + g * causal_limit, causal_limit);
+                    float* out_vec = sc.attn_out.data() + (s * n_heads + h_base + g) * head_dim;
+                    std::memset(out_vec, 0, head_dim * sizeof(float));
+                }
                 for (size_t t = 0; t < causal_limit; ++t) {
-                    float w = scores[t];
                     const float* v_vec = v_cache.data() + (t * n_kv_heads + kv_h) * head_dim;
-                    for (uint32_t d = 0; d < head_dim; ++d) {
-                        out_vec[d] += w * v_vec[d];
+                    for (uint32_t g = 0; g < group_size; ++g) {
+                        const float w = sc.scores[g * causal_limit + t];
+                        float* out_vec = sc.attn_out.data() + (s * n_heads + h_base + g) * head_dim;
+                        axpy_f32_fast(w, v_vec, out_vec, head_dim);
                     }
                 }
             }
         }
 
-        linear_forward(attn_out.data(), seq_len, q_dim, lw.wo, lw.bo, proj_out.data());
-        for (size_t i = 0; i < cur.size(); ++i) cur[i] += proj_out[i];
+        linear_forward(sc.attn_out.data(), seq_len, q_dim, lw.wo, lw.bo, sc.proj_out.data());
+        add_inplace_f32_fast(sc.cur.data(), sc.proj_out.data(), n_cur);
 
-        rmsnorm_forward(cur.data(), lw.ffn_norm, seq_len, d_model, cfg_.rms_norm_eps, normed.data());
-        linear_forward(normed.data(), seq_len, d_model, lw.w_gate, nullptr, gate.data());
-        linear_forward(normed.data(), seq_len, d_model, lw.w_up, nullptr, up.data());
-        swiglu_forward(gate.data(), up.data(), seq_len * d_ff, swiglu.data());
-        linear_forward(swiglu.data(), seq_len, d_ff, lw.w_down, nullptr, proj_out.data());
-        for (size_t i = 0; i < cur.size(); ++i) cur[i] += proj_out[i];
+        rmsnorm_forward(sc.cur.data(), lw.ffn_norm, seq_len, d_model, cfg_.rms_norm_eps, sc.normed.data());
+        linear_forward(sc.normed.data(), seq_len, d_model, lw.w_gate, nullptr, sc.gate.data());
+        linear_forward(sc.normed.data(), seq_len, d_model, lw.w_up, nullptr, sc.up.data());
+        swiglu_forward(sc.gate.data(), sc.up.data(), n_ff, sc.swiglu.data());
+        linear_forward(sc.swiglu.data(), seq_len, d_ff, lw.w_down, nullptr, sc.proj_out.data());
+        add_inplace_f32_fast(sc.cur.data(), sc.proj_out.data(), n_cur);
     }
 
     kv_cache.length = total_len;
-    rmsnorm_forward(cur.data(), final_norm, seq_len, d_model, cfg_.rms_norm_eps, x_out);
+    rmsnorm_forward(sc.cur.data(), final_norm, seq_len, d_model, cfg_.rms_norm_eps, x_out);
 }
 
 void PhotonEngine::apply_chunker(size_t level_idx, const float* chunk_inputs, size_t num_chunks, float* out) const {
@@ -383,6 +476,7 @@ void PhotonEngine::prefill_multi_resolution(const std::vector<uint32_t>& prompt_
         apply_chunker(idx, cur_stream.data(), n_chunks, chunked.data());
 
         std::vector<float> contextualized(n_chunks * lv.d_model);
+        enc_rope_tables_[idx].ensure(enc_caches[idx].length + n_chunks);
         run_transformer_stack(chunked.data(),
                               n_chunks,
                               lv.d_model,
@@ -392,6 +486,7 @@ void PhotonEngine::prefill_multi_resolution(const std::vector<uint32_t>& prompt_
                               lv.head_dim,
                               effective_rope_theta(idx),
                               effective_rope_scale(idx),
+                              &enc_rope_tables_[idx],
                               ew.layers,
                               ew.norm,
                               enc_caches[idx],
@@ -455,6 +550,7 @@ void PhotonEngine::encode_meta_contexts(const uint32_t* tokens,
         apply_chunker(idx, cur_stream.data(), next_units, chunked.data());
 
         std::vector<float> contextualized(next_units * lv.d_model);
+        enc_rope_tables_[idx].ensure(enc_caches[idx].length + next_units);
         run_transformer_stack(chunked.data(),
                               next_units,
                               lv.d_model,
@@ -464,6 +560,7 @@ void PhotonEngine::encode_meta_contexts(const uint32_t* tokens,
                               lv.head_dim,
                               effective_rope_theta(idx),
                               effective_rope_scale(idx),
+                              &enc_rope_tables_[idx],
                               ew.layers,
                               ew.norm,
                               enc_caches[idx],
@@ -673,6 +770,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                   dec_head_dim,
                                   effective_rope_theta(0),
                                   1.0f, // Local bounded window never needs global position scaling
+                                  &dec_rope_tables_[0],
                                   dw.layers,
                                   dw.norm,
                                   local_kv,
@@ -681,7 +779,8 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
             std::vector<float> last_hidden(
                 prefix_out.data() + static_cast<size_t>(lv.converter_tokens - 1) * d_target,
                 prefix_out.data() + static_cast<size_t>(lv.converter_tokens) * d_target);
-            std::vector<float> logits(cfg_.vocab_size);
+            static thread_local std::vector<float> logits;
+            if (logits.size() < cfg_.vocab_size) logits.resize(cfg_.vocab_size);
             std::vector<float> tok_emb(d_target);
 
             for (uint32_t j = 0; j < lv.chunk_size; ++j) {
@@ -807,6 +906,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                           dec_head_dim,
                                           effective_rope_theta(0),
                                           1.0f,
+                                          &dec_rope_tables_[0],
                                           dw.layers,
                                           dw.norm,
                                           local_kv,
@@ -834,6 +934,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                               dec_head_dim,
                               effective_rope_theta(level_idx),
                               1.0f,
+                              &dec_rope_tables_[level_idx],
                               dw.layers,
                               dw.norm,
                               local_kv,
@@ -875,6 +976,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                       dec_head_dim,
                                       effective_rope_theta(level_idx),
                                       1.0f,
+                                      &dec_rope_tables_[level_idx],
                                       dw.layers,
                                       dw.norm,
                                       local_kv,
@@ -926,6 +1028,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
             apply_chunker(L - 1, bottleneck_recon.data(), 1, a_hat.data());
             const auto& top_lv = cfg_.levels[L - 1];
             const auto& top_ew = encoders_[L - 1];
+            enc_rope_tables_[L - 1].ensure(enc_caches[L - 1].length + 1);
             run_transformer_stack(a_hat.data(),
                                   1,
                                   top_lv.d_model,
@@ -935,6 +1038,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                   top_lv.head_dim,
                                   effective_rope_theta(L - 1),
                                   effective_rope_scale(L - 1),
+                                  &enc_rope_tables_[L - 1],
                                   top_ew.layers,
                                   top_ew.norm,
                                   enc_caches[L - 1],
@@ -1044,7 +1148,7 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
         std::vector<float> prefix_out(u_prefix.size());
         run_transformer_stack(u_prefix.data(), lv.converter_tokens, d_target, lv.d_ff,
                               lv.n_heads, lv.n_kv_heads, dec_head_dim,
-                              effective_rope_theta(level_idx), 1.0f,
+                              effective_rope_theta(level_idx), 1.0f, &dec_rope_tables_[level_idx],
                               dw.layers, dw.norm, local_kv, prefix_out.data());
 
         if (level_idx == 0) {
@@ -1059,7 +1163,7 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
                 if (j + 1 < lv.chunk_size) {
                     decode_weight_row(dw.token_embed, tok, emb.data());
                     run_transformer_stack(emb.data(), 1, d_target, lv.d_ff, lv.n_heads, lv.n_kv_heads,
-                                          dec_head_dim, effective_rope_theta(0), 1.0f,
+                                          dec_head_dim, effective_rope_theta(0), 1.0f, &dec_rope_tables_[0],
                                           dw.layers, dw.norm, local_kv, last_h.data());
                 }
             }
@@ -1073,7 +1177,7 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
                                                     : (prefix_out.data() + (lv.converter_tokens - 1) * d_target))
                                     : (lower.data() + (j - 1) * d_target);
             run_transformer_stack(q_in, 1, d_target, lv.d_ff, lv.n_heads, lv.n_kv_heads,
-                                  dec_head_dim, effective_rope_theta(level_idx), 1.0f,
+                                  dec_head_dim, effective_rope_theta(level_idx), 1.0f, &dec_rope_tables_[level_idx],
                                   dw.layers, dw.norm, local_kv, lower.data() + j * d_target);
         }
         if (recon_out) std::memcpy(recon_out, lower.data(), lower.size() * sizeof(float));
@@ -1093,9 +1197,10 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
             apply_chunker(L - 1, bottleneck_recon.data(), 1, a_hat.data());
             const auto& top_lv = cfg_.levels[L - 1];
             const auto& top_ew = encoders_[L - 1];
+            enc_rope_tables_[L - 1].ensure(enc_caches[L - 1].length + 1);
             run_transformer_stack(a_hat.data(), 1, top_lv.d_model, top_lv.d_ff,
                                   top_lv.n_heads, top_lv.n_kv_heads, top_lv.head_dim,
-                                  effective_rope_theta(L - 1), effective_rope_scale(L - 1),
+                                  effective_rope_theta(L - 1), effective_rope_scale(L - 1), &enc_rope_tables_[L - 1],
                                   top_ew.layers, top_ew.norm, enc_caches[L - 1], prev_latents[L - 1].data());
         } else {
             encode_meta_contexts(meta_tokens.data(), 1, enc_caches, prev_latents);

@@ -2905,6 +2905,28 @@ void test_ggml_mlx_native_ops() {
                     }
                 }
 
+                // Zero-Split Host Gather (`ggml_mlx_gather_sharded_rows_f32`) with pre_tbl still zeroed on disk (proves cache hit + post_scale)
+                for (float pscale : {1.0f, 0.5f}) {
+                    std::vector<float> gathered(static_cast<size_t>(3 * K), 0.0f);
+                    ggml_mlx_gather_sharded_rows_f32(PW, pre_ids, 3, gathered.data(), pscale);
+                    for (size_t ri = 0; ri < 3; ++ri) {
+                        int r = pre_ids[ri];
+                        if (r < 4) {
+                            phollama::dequant_mlx_nvfp4_row(pk0.data() + r * (K / 2), sc0.data() + r * (K / 16), 0.5f, ref.data(), K);
+                        } else if (r < 7) {
+                            phollama::dequant_mlx_mxfp8_row(pk1.data() + (r - 4) * K, sc1.data() + (r - 4) * (K / 32), ref.data(), K);
+                        } else {
+                            for (int64_t k = 0; k < K; ++k) {
+                                uint32_t bits = static_cast<uint32_t>(bf2[(r - 7) * K + k]) << 16;
+                                std::memcpy(&ref[k], &bits, 4);
+                            }
+                        }
+                        for (int64_t k = 0; k < K; ++k) {
+                            CHECK(std::fabs(gathered[ri * K + k] - ref[k] * pscale) < 1e-4f);
+                        }
+                    }
+                }
+
                 if (pre_tbl.row_cache && pre_tbl.row_cache_free) {
                     pre_tbl.row_cache_free(pre_tbl.row_cache);
                     pre_tbl.row_cache = nullptr;
@@ -2987,6 +3009,93 @@ void test_ggml_mlx_native_ops() {
                 ggml_backend_buffer_free(wbuf);
                 ggml_free(wctx);
             }
+        }
+
+        // 6. Expert-Coalesced MUL_MAT_ID MMA sweep (MLX_NVFP4 & MLX_MXFP8, n_tokens = 2, 4, 8, 12)
+        for (ggml_type wtype : {GGML_TYPE_MLX_NVFP4, GGML_TYPE_MLX_MXFP8}) {
+            const int64_t K = 256;
+            const int64_t N_exp = 64;
+            const int64_t n_exp = 4;
+            const int64_t n_used = 2;
+            const size_t w_row = ggml_row_size(wtype, K);
+            const size_t s_row = (wtype == GGML_TYPE_MLX_NVFP4) ? (K / 16) : (K / 32);
+            std::vector<uint8_t> pk3, sc3;
+            if (wtype == GGML_TYPE_MLX_NVFP4) fill_nvfp4(555, static_cast<size_t>(n_exp * N_exp), static_cast<size_t>(K), pk3, sc3);
+            else fill_mxfp8(666, static_cast<size_t>(n_exp * N_exp), static_cast<size_t>(K), pk3, sc3);
+
+            std::vector<float> exp_gs = {0.5f, 1.25f, 0.75f, 1.5f};
+            std::vector<float> ref3(static_cast<size_t>(n_exp * N_exp * K));
+            for (int64_t e = 0; e < n_exp; ++e) {
+                for (int64_t r = 0; r < N_exp; ++r) {
+                    const size_t gr = static_cast<size_t>(e * N_exp + r);
+                    if (wtype == GGML_TYPE_MLX_NVFP4) {
+                        phollama::dequant_mlx_nvfp4_row(pk3.data() + gr * w_row, sc3.data() + gr * s_row, exp_gs[static_cast<size_t>(e)],
+                                                        ref3.data() + gr * K, K);
+                    } else {
+                        phollama::dequant_mlx_mxfp8_row(pk3.data() + gr * w_row, sc3.data() + gr * s_row,
+                                                        ref3.data() + gr * K, K);
+                    }
+                }
+            }
+
+            ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+            ggml_context* wctx = ggml_init(gp);
+            ggml_tensor* W = ggml_new_tensor_3d(wctx, wtype, K, N_exp, n_exp);
+            ggml_tensor* MS = ggml_new_tensor_3d(wctx, GGML_TYPE_I8, s_row, N_exp, n_exp);
+            W->mlx_scales = MS;
+            ggml_tensor* S = (wtype == GGML_TYPE_MLX_NVFP4) ? ggml_new_tensor_1d(wctx, GGML_TYPE_F32, n_exp) : nullptr;
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
+            CHECK(wbuf != nullptr);
+            ggml_backend_tensor_set(W, pk3.data(), 0, pk3.size());
+            ggml_backend_tensor_set(MS, sc3.data(), 0, sc3.size());
+            if (S) {
+                ggml_backend_tensor_set(S, exp_gs.data(), 0, exp_gs.size() * sizeof(float));
+            }
+
+            for (int64_t n_tok : {2, 4, 8, 12}) {
+                ggml_context* cctx = ggml_init(gp);
+                ggml_tensor* B = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, K, n_used, n_tok);
+                ggml_tensor* IDS = ggml_new_tensor_2d(cctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor* OUT = S ? ggml_mul_mat_id_ext(cctx, W, B, IDS, S, nullptr) : ggml_mul_mat_id(cctx, W, B, IDS);
+                ggml_cgraph* gf = ggml_new_graph_custom(cctx, 256, false);
+                ggml_build_forward_expand(gf, OUT);
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, backend);
+                CHECK(cbuf != nullptr);
+
+                std::vector<float> b_data(static_cast<size_t>(n_tok * n_used * K));
+                for (size_t i = 0; i < b_data.size(); ++i) {
+                    b_data[i] = std::sin(static_cast<float>(i) * 0.11f) * 0.1f;
+                }
+                std::vector<int32_t> id_data(static_cast<size_t>(n_tok * n_used));
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    id_data[static_cast<size_t>(t * n_used + 0)] = static_cast<int32_t>((t * 3 + 1) % n_exp);
+                    id_data[static_cast<size_t>(t * n_used + 1)] = static_cast<int32_t>((t * 3 + 2) % n_exp);
+                }
+                ggml_backend_tensor_set(B, b_data.data(), 0, b_data.size() * sizeof(float));
+                ggml_backend_tensor_set(IDS, id_data.data(), 0, id_data.size() * sizeof(int32_t));
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> out_data(static_cast<size_t>(n_tok * n_used * N_exp));
+                ggml_backend_tensor_get(OUT, out_data.data(), 0, ggml_nbytes(OUT));
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int64_t u = 0; u < n_used; ++u) {
+                        const int64_t e = id_data[static_cast<size_t>(t * n_used + u)];
+                        for (int64_t r = 0; r < N_exp; ++r) {
+                            double acc = 0.0;
+                            for (int64_t k = 0; k < K; ++k) {
+                                acc += static_cast<double>(ref3[static_cast<size_t>((e * N_exp + r) * K + k)]) *
+                                       b_data[static_cast<size_t>((t * n_used + u) * K + k)];
+                            }
+                            CHECK(std::fabs(out_data[static_cast<size_t>((t * n_used + u) * N_exp + r)] -
+                                            static_cast<float>(acc)) < 2e-2f);
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(cctx);
+            }
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
         }
 
         ggml_backend_free(backend);
@@ -4470,43 +4579,61 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
             if (!is_cpu && backend == nullptr) continue;
             CHECK(backend != nullptr);
 
-            ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
-            ggml_context* ctx = ggml_init(gp);
-            ggml_tensor* W = ggml_new_tensor_3d(ctx, qt, K, N, n_experts);
-            ggml_tensor* X = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 1);
-            ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
-            ggml_tensor* Y = ggml_mul_mat_id(ctx, W, X, IDS);
-            ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
-            ggml_build_forward_expand(gf, Y);
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-            CHECK(buf != nullptr);
+            const std::vector<int64_t> n_toks_list =
+                (qt == GGML_TYPE_Q2_K || qt == GGML_TYPE_Q4_0)
+                    ? std::vector<int64_t>{1, 2, 4, 8, 12}
+                    : std::vector<int64_t>{1};
+            for (int64_t n_tok : n_toks_list) {
+                ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* ctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_3d(ctx, qt, K, N, n_experts);
+                ggml_tensor* X = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
+                ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor* Y = ggml_mul_mat_id(ctx, W, X, IDS);
+                ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+                ggml_build_forward_expand(gf, Y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                CHECK(buf != nullptr);
 
-            ggml_backend_tensor_set(W, qbytes.data(), 0, qbytes.size());
-            ggml_backend_tensor_set(X, x_vec.data(), 0, x_vec.size() * sizeof(float));
-            int32_t ids[2] = {1, 3};
-            ggml_backend_tensor_set(IDS, ids, 0, sizeof(ids));
-
-            ggml_backend_graph_compute(backend, gf);
-            std::vector<float> y_out(static_cast<size_t>(N * n_used));
-            ggml_backend_tensor_get(Y, y_out.data(), 0, y_out.size() * sizeof(float));
-            for (int64_t ui = 0; ui < n_used; ++ui) {
-                const int64_t e = ids[ui];
-                for (int64_t r = 0; r < N; ++r) {
-                    double ref = 0.0;
+                ggml_backend_tensor_set(W, qbytes.data(), 0, qbytes.size());
+                std::vector<float> x_batch(static_cast<size_t>(n_tok * K));
+                std::vector<int32_t> id_batch(static_cast<size_t>(n_tok * n_used));
+                for (int64_t t = 0; t < n_tok; ++t) {
                     for (int64_t k = 0; k < K; ++k) {
-                        ref += static_cast<double>(deq[static_cast<size_t>((e * N + r) * K + k)]) * x_vec[static_cast<size_t>(k)];
+                        x_batch[static_cast<size_t>(t * K + k)] =
+                            x_vec[static_cast<size_t>(k)] * (1.0f + 0.05f * static_cast<float>(t));
                     }
-                    const double diff = std::fabs(y_out[static_cast<size_t>(ui * N + r)] - static_cast<float>(ref));
-                    if (diff >= 0.05) {
-                        std::fprintf(stderr, "MUL_MAT_ID mismatch qt=%s cpu=%d ui=%lld r=%lld got=%g ref=%g diff=%g\n",
-                                     ggml_type_name(qt), is_cpu ? 1 : 0, (long long)ui, (long long)r,
-                                     y_out[static_cast<size_t>(ui * N + r)], ref, diff);
-                    }
-                    CHECK(diff < 0.05);
+                    id_batch[static_cast<size_t>(t * n_used + 0)] = static_cast<int32_t>((t + 1) % n_experts);
+                    id_batch[static_cast<size_t>(t * n_used + 1)] = static_cast<int32_t>((t + 3) % n_experts);
                 }
+                ggml_backend_tensor_set(X, x_batch.data(), 0, x_batch.size() * sizeof(float));
+                ggml_backend_tensor_set(IDS, id_batch.data(), 0, id_batch.size() * sizeof(int32_t));
+
+                ggml_backend_graph_compute(backend, gf);
+                std::vector<float> y_out(static_cast<size_t>(n_tok * n_used * N));
+                ggml_backend_tensor_get(Y, y_out.data(), 0, y_out.size() * sizeof(float));
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int64_t ui = 0; ui < n_used; ++ui) {
+                        const int64_t e = id_batch[static_cast<size_t>(t * n_used + ui)];
+                        for (int64_t r = 0; r < N; ++r) {
+                            double ref = 0.0;
+                            for (int64_t k = 0; k < K; ++k) {
+                                ref += static_cast<double>(deq[static_cast<size_t>((e * N + r) * K + k)]) *
+                                       x_batch[static_cast<size_t>(t * K + k)];
+                            }
+                            const double diff = std::fabs(y_out[static_cast<size_t>((t * n_used + ui) * N + r)] - static_cast<float>(ref));
+                            if (diff >= 0.05) {
+                                std::fprintf(stderr, "MUL_MAT_ID mismatch qt=%s cpu=%d n_tok=%lld t=%lld ui=%lld r=%lld got=%g ref=%g diff=%g\n",
+                                             ggml_type_name(qt), is_cpu ? 1 : 0, (long long)n_tok, (long long)t, (long long)ui, (long long)r,
+                                             y_out[static_cast<size_t>((t * n_used + ui) * N + r)], ref, diff);
+                            }
+                            CHECK(diff < 0.05);
+                        }
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
             }
-            ggml_backend_buffer_free(buf);
-            ggml_free(ctx);
             ggml_backend_free(backend);
         }
     }

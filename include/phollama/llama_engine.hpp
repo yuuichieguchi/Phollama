@@ -105,11 +105,31 @@ private:
         bool stop_triggered = false;
         uint32_t adaptive_draft_cap = 0;
 
-        // Built-in MTP draft state
+        // Built-in MTP draft state & fused catchup+step0 cache
         std::vector<float> mtp_pending_h;
         size_t mtp_pos = 0;
         bool mtp_kv_synced = true;
         bool mtp_step0_cached = false;
+        bool mtp_prop0_ready = false;
+        int32_t mtp_prop0_input_tok = -1;
+        size_t mtp_prop0_pos = 0;
+        int32_t mtp_prop0_tok = 0;
+        float mtp_prop0_conf = 0.0f;
+        std::vector<float> mtp_prop0_next_h;
+
+        // O(1) incremental rolling-hash suffix table & adaptive precision gate for N-gram speculation
+        static constexpr size_t kNgramBuckets = 1024;
+        struct NgramBucket {
+            uint32_t pos[4] = {0, 0, 0, 0};
+            uint8_t count = 0;
+            uint8_t head = 0;
+        };
+        std::vector<NgramBucket> ngram_buckets;
+        size_t ngram_indexed_len = 0;
+        uint64_t ngram_prefix_sig = 0;
+        uint32_t ngram_consec_rejects = 0;
+        uint32_t ngram_hit_streak = 0;
+        bool last_draft_was_pure_ngram = false;
 
         // Thinking budget state
         bool in_think = false;
@@ -223,7 +243,9 @@ private:
                             const uint32_t* toks,
                             size_t n_toks,
                             size_t start_pos,
-                            const float* h_rows) const;
+                            const float* h_rows,
+                            bool fuse_next_step0 = false,
+                            int32_t next_tok_for_step0 = 0) const;
     std::vector<DraftProposal> propose_mtp_tokens(Slot& sl,
                                                   llama_batch_ext* mtp_batch,
                                                   uint32_t max_draft) const;
