@@ -234,6 +234,8 @@ Ollama requires converting/repacking HuggingFace SafeTensors checkpoints into Mo
 
 Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex CLI workloads (with zero lock contention on the inference hot path):
 
+![Phollama Server Monitoring TUI](assets/phollama-server-tui.jpg)
+
 ```sh
 # 1. Start the inference server with the integrated live TUI
 ./build/Phollama serve \
