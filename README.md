@@ -7,6 +7,78 @@
 
 Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is statically compiled into a single native binary with zero Python or runtime dependencies.
 
+## Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB Mac, 12-Tool Coding-Agent GBNF)
+
+Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 GiB` unified memory) with the `qwen4:35b-a3b` (`qwen4exp`) weights stored on an **external USB SSD**, running a real 12-tool MomongaAI GBNF coding-agent workload (`temp=0`, `max_tokens=128`):
+
+- **Phollama (`--moe-cache-mib 4096`)**: Serves Ollama's original **`17.28 GiB` lossless `mlx_nvfp4` experts** directly from SafeTensors blobs with zero repackaging.
+- **Strata (`v0.1.77-metal`)**: Repacks experts into an **`8.00 GiB` lossy compact Q2/Q3** pack (`--expert-cache 64 --mmap-experts --prefill auto --spec 2 --max-context 32768 --ple-io mmap`).
+
+![Phollama vs Strata Latency Comparison (Seconds, Lower is Faster)](assets/phollama-vs-strata-benchmark.png)
+
+| Metric | Strata (`v0.1.77-metal`, 8 GiB Lossy Q2/Q3) | Phollama (`17.28 GiB` Lossless NVFP4) | Speedup / Improvement |
+| :--- | :--- | :--- | :--- |
+| **Server Boot (Cold / Restart)** | `161.33 s` / `108.03 s` | **`72.60 s`** / **`71.08 s`** | **2.22x / 1.52x faster** |
+| **Cold Prefill (`CASE_A_COLD`)** | `160.22 s` (`31.1 tok/s`, `4,976` tok) | **`60.97 s`** (**`74.3 tok/s`**, `4,531` tok) | **2.63x faster prefill** |
+| **Cold Decode (`CASE_A_COLD`)** | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | **Faster decode even at 2.16x larger NVFP4 weights** |
+| **Cold Turn Wall Time (`CASE_A_COLD`)** | `200.36 s` | **`99.84 s`** | **2.01x faster end-to-end** |
+| **Warm Differential Prefill (`CASE_B_WARM`)** | `34.66 s` (`3.1 tok/s`, `+109` new tok) | **`13.38 s`** (**`3.8 tok/s`**, `+51` new tok) | **2.59x faster warm prefill** |
+| **Warm Multi-Turn Decode (`CASE_B_WARM`)** | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | **2.27x faster warm decode** |
+| **Warm Turn Wall Time (`CASE_B_WARM`)** | `131.76 s` | **`56.48 s`** | **2.33x faster end-to-end** |
+| **Process-Restart Disk KV Resume (`CASE_C`)** | `192.45 s` prefill (`0` cached, full recompute; `199.78 s` wall) | **`18.38 s`** prefill (`4,506/4,534` tok disk hit) + `41.54 s` (`3.08 tok/s`) decode = **`60.26 s`** wall | **10.5x faster restart prefill / 3.32x faster wall** |
+| **System VM Swapouts** | `13,436,590` | **`238,296`** (across 2 boots + all 3 turns) | **> 56x lower swap pressure** |
+
+> Exact Phollama command used for all measurements above (and recommended for 32 GiB Macs):
+> ```sh
+> ./build/Phollama serve \
+>   --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+>   --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
+>   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+>   --cache-type-k q8_0 --cache-type-v q8_0 \
+>   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096
+> ```
+
+## Installation
+
+### Prebuilt Binary (Apple Silicon macOS)
+
+Download the latest release from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases):
+
+```sh
+curl -fsSL https://github.com/yuuichieguchi/Phollama/releases/download/v0.3.0/Phollama-v0.3.0-darwin-arm64.tar.gz -o Phollama.tar.gz
+tar -xzf Phollama.tar.gz
+sudo install -m 755 Phollama /usr/local/bin/Phollama
+Phollama --version
+```
+
+Or via GitHub CLI (`gh`):
+
+```sh
+gh release download v0.3.0 -R yuuichieguchi/Phollama -p "Phollama-*.tar.gz"
+tar -xzf Phollama-v0.3.0-darwin-arm64.tar.gz
+./Phollama --version
+```
+
+### Build From Source
+
+Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
+
+```sh
+git clone --recursive https://github.com/yuuichieguchi/Phollama.git
+cd Phollama
+make -j
+make test
+```
+
+Zero-dependency PHOTON-only build (no `llama.cpp` required):
+
+```sh
+make photon-only
+make test-photon-only
+# or via CMake:
+cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
+```
+
 ## Key Performance Features
 
 Ordered from highest impact on cold prefill latency, warm start, and memory bandwidth:
@@ -42,74 +114,16 @@ Ordered from highest impact on cold prefill latency, warm start, and memory band
 8. **Native PHOTON Hierarchical Engine (`Accelerate` AMX/BLAS + ARM NEON)**
    - High-throughput `.phuf` `mmap` execution (`F32`/`F16`/`Q8_0`) for `RecGen` and `HierGen` hierarchical models.
 
-## Build & Test
+## Additional Benchmarks (Apple M1 Pro, 32 GiB)
 
-Install prebuilt Apple Silicon release binary from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases):
-
-```sh
-curl -fsSL https://github.com/yuuichieguchi/Phollama/releases/latest/download/Phollama-v0.3.0-darwin-arm64.tar.gz -o Phollama.tar.gz
-tar -xzf Phollama.tar.gz
-./Phollama --version
-```
-
-Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
-
-```sh
-git submodule update --init --recursive
-make -j
-make test
-```
-
-Zero-dependency PHOTON-only build (no `llama.cpp` required):
-
-```sh
-make photon-only
-make test-photon-only
-# or via CMake:
-cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
-```
-
-## Benchmarks (Apple M1 Pro, 32 GiB)
-
-### 1. Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB RAM, 12-Tool Coding-Agent GBNF)
-
-Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 GiB` unified memory) with the `qwen4:35b-a3b` (`qwen4exp`) weights stored on an **external USB SSD**, running a real 12-tool MomongaAI GBNF coding-agent workload (`temp=0`, `max_tokens=128`):
-
-- **Phollama (`--moe-cache-mib 4096`)**: Serves Ollama's original **`17.28 GiB` lossless `mlx_nvfp4` experts** directly from SafeTensors blobs with zero repackaging.
-- **Strata (`v0.1.77-metal`)**: Repacks experts into an **`8.00 GiB` lossy compact Q2/Q3** pack (`--expert-cache 64 --mmap-experts --prefill auto --spec 2 --max-context 32768 --ple-io mmap`).
-
-![Phollama vs Strata Latency Comparison (Seconds, Lower is Faster)](assets/phollama-vs-strata-benchmark.png)
-
-| Metric | Strata (`v0.1.77-metal`, 8 GiB Lossy Q2/Q3) | Phollama (`17.28 GiB` Lossless NVFP4) | Speedup / Improvement |
-| :--- | :--- | :--- | :--- |
-| **Server Boot (Cold / Restart)** | `161.33 s` / `108.03 s` | **`72.60 s`** / **`71.08 s`** | **2.22x / 1.52x faster** |
-| **Cold Prefill (`CASE_A_COLD`)** | `160.22 s` (`31.1 tok/s`, `4,976` tok) | **`60.97 s`** (**`74.3 tok/s`**, `4,531` tok) | **2.63x faster prefill** |
-| **Cold Decode (`CASE_A_COLD`)** | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | **Faster decode even at 2.16x larger NVFP4 weights** |
-| **Cold Turn Wall Time (`CASE_A_COLD`)** | `200.36 s` | **`99.84 s`** | **2.01x faster end-to-end** |
-| **Warm Differential Prefill (`CASE_B_WARM`)** | `34.66 s` (`3.1 tok/s`, `+109` new tok) | **`13.38 s`** (**`3.8 tok/s`**, `+51` new tok) | **2.59x faster warm prefill** |
-| **Warm Multi-Turn Decode (`CASE_B_WARM`)** | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | **2.27x faster warm decode** |
-| **Warm Turn Wall Time (`CASE_B_WARM`)** | `131.76 s` | **`56.48 s`** | **2.33x faster end-to-end** |
-| **Process-Restart Disk KV Resume (`CASE_C`)** | `192.45 s` prefill (`0` cached, full recompute; `199.78 s` wall) | **`18.38 s`** prefill (`4,506/4,534` tok disk hit) + `41.54 s` (`3.08 tok/s`) decode = **`60.26 s`** wall | **10.5x faster restart prefill / 3.32x faster wall** |
-| **System VM Swapouts** | `13,436,590` | **`238,296`** (across 2 boots + all 3 turns) | **> 56x lower swap pressure** |
-
-> Exact Phollama command used for all measurements above (and recommended for 32 GiB Macs):
-> ```sh
-> ./build/Phollama serve \
->   --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
->   --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
->   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
->   --cache-type-k q8_0 --cache-type-v q8_0 \
->   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096
-> ```
-
-### 2. Native Ollama SafeTensors Small/Medium Models (Metal GPU, Apple M1 Pro 32 GiB)
+### 1. Native Ollama SafeTensors Small/Medium Models (Metal GPU, Apple M1 Pro 32 GiB)
 
 | Model & Scenario | Configuration | Prefill Latency | Decode Speed | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **`qwen3.5:4b`** (`nvfp4`, `3.68 GiB`) | Native `mmap` SafeTensors | `7.00 ms` | **`31.05 tok/s`** | Zero GGUF conversion |
 | **`gemma4:12b`** (`nvfp4`, `7.12 GiB`) | Metal + `<\|channel>thought` chat | `376.95 ms` | **`11.29 tok/s`** | Native `nvfp4` + F32 `.scale` |
 
-### 3. KV Quantization, Radix Prefix Cache & Speculative Decoding (CPU Backend Isolation, Apple M1 Pro)
+### 2. KV Quantization, Radix Prefix Cache & Speculative Decoding (CPU Backend Isolation, Apple M1 Pro)
 
 Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draft `Qwen2.5-Coder-0.5B-Instruct-Q4_K_M` (`468.64 MiB`) on the **CPU backend (`Accelerate` AMX + ARM NEON)** to isolate P-core scheduling, quantized KV bandwidth, and speculative acceptance behavior (Metal GPU offload activates automatically in standard terminal sessions):
 
@@ -122,7 +136,7 @@ Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draf
 | **N-gram Speculative (`run` C++20 edit)** (`--spec-ngram`) | `468.88 ms` | Cold (`0` of `157` tok) | **`132.65 tok/s`** | `77` of `96` accepted (**80.2%**, **2.45x** vs `54.13 tok/s`) |
 | **Companion Draft (`0.5B -> 1.5B`)** (`--draft-model`) | `517.99 ms` | `33.91 ms` (**15.3x faster**) | `68.27 tok/s` | `78` of `85` to `80` of `81` accepted (**91.8%–98.8%**) |
 
-### 4. Apple Silicon P-Core Thread Scaling (`256` prompt + `64` gen, `f16` KV)
+### 3. Apple Silicon P-Core Thread Scaling (`256` prompt + `64` gen, `f16` KV)
 
 | Thread Setting | Core Allocation on M1 Pro (8P + 2E) | Cold Prefill | Prefix Cached Prefill | Decode (Cold / Warm) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -132,7 +146,7 @@ Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draf
 | `--threads 4` | 4 P-cores | `1069.12 ms` | `36.16 ms` | `60.22` / `57.88 tok/s` |
 | **Auto Default (`6`)** | **6 P-cores + 2 P-cores OS & IO headroom** | **`753.17 ms`** | **`24.14 ms` (31.2x)** | **`70.91` / `73.15 tok/s`** |
 
-### 5. Per-Slot KV-Cache Footprint Scaling (`Qwen2.5-Coder-1.5B`, GQA `2` KV heads)
+### 4. Per-Slot KV-Cache Footprint Scaling (`Qwen2.5-Coder-1.5B`, GQA `2` KV heads)
 
 | Context Window | Standard `F16` KV | `K=q8_0, V=q8_0` (1.88x) | `K=q8_0, V=q4_0` (2.46x) |
 | :--- | :--- | :--- | :--- |
@@ -224,6 +238,28 @@ Ollama requires converting/repacking HuggingFace SafeTensors checkpoints into Mo
   --cache-type-k q8_0 --cache-type-v q8_0
 ```
 
+## Server Monitoring TUI (`serve --tui` & `Phollama top`)
+
+Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex CLI workloads (with zero lock contention on the inference hot path):
+
+```sh
+# 1. Start the inference server with the integrated live TUI
+./build/Phollama serve \
+  --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
+  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
+  --tui
+
+# 2. Or attach to an already-running `Phollama serve` instance anytime
+./build/Phollama top --url http://127.0.0.1:11435
+```
+
+- **Live Telemetry**: Prefill progress & `tok/s`, Decode `tok/s` sparkline, active `--parallel` slots, Radix & Disk KV (`PHKV0001`) hit rates, MoE cache + SSD read `MB/s`, MTP acceptance `%`, Unified Memory & VM `swapouts` delta, per-request log, and captured `llama.cpp` / `stderr` engine logs.
+- **Interactive Controls**: `[1]` Overview, `[2]` Requests detail, `[3]` Models & Disk KV Cache, `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
+- **JSON Telemetry Endpoint**: `GET /v1/telemetry` exposes the full snapshot for external tools and scripts.
+
 ## Quick Start
 
 ### 1. Run a 35B MoE (`33+ GiB`) on 32 GB RAM With Persistent Disk KV Across Process Restarts
@@ -277,27 +313,14 @@ python3 scripts/export_pytorch_to_safetensors.py \
 ./build/Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical context compression."
 ```
 
-## Server Monitoring TUI (`serve --tui` & `Phollama top`)
+## Releasing a New Version
 
-Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex CLI workloads (with zero lock contention on the inference hot path):
-
-```sh
-# 1. Start the inference server with the integrated live TUI
-./build/Phollama serve \
-  --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
-  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
-  --cache-type-k q8_0 --cache-type-v q8_0 \
-  --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
-  --tui
-
-# 2. Or attach to an already-running `Phollama serve` instance anytime
-./build/Phollama top --url http://127.0.0.1:11435
-```
-
-- **Live Telemetry**: Prefill progress & `tok/s`, Decode `tok/s` sparkline, active `--parallel` slots, Radix & Disk KV (`PHKV0001`) hit rates, MoE cache + SSD read `MB/s`, MTP acceptance `%`, Unified Memory & VM `swapouts` delta, per-request log, and captured `llama.cpp` / `stderr` engine logs.
-- **Interactive Controls**: `[1]` Overview, `[2]` Requests detail, `[3]` Models & Disk KV Cache, `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
-- **JSON Telemetry Endpoint**: `GET /v1/telemetry` exposes the full snapshot for external tools and scripts.
+1. Update [`VERSION`](VERSION), [`CHANGELOG.md`](CHANGELOG.md) (add `## [<ver>] - YYYY-MM-DD`), and the install version in [`README.md`](README.md) on a worktree branch, then merge into `main` (`git merge --no-ff`).
+2. Publish directly from macOS (builds, runs `make test`, packages `Phollama-v<ver>-darwin-arm64.tar.gz` + `SHA256SUMS.txt`, tags `v<ver>`, pushes, and creates the GitHub Release):
+   ```sh
+   ./scripts/release.sh <ver> --publish
+   ```
+   Or push the annotated tag (`git tag -a v<ver> -m "Phollama v<ver>" && git push origin main v<ver>`) to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically on `macos-15`.
 
 ## License
 
