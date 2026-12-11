@@ -6,6 +6,7 @@
 #include "phollama/registry.hpp"
 #include "phollama/server.hpp"
 #include "phollama/tui.hpp"
+#include "phollama/updater.hpp"
 #include "phollama/version.hpp"
 
 #include <algorithm>
@@ -277,6 +278,7 @@ Usage:
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--cpu-moe]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
+  Phollama update [--check] [--version <tag>] [--force] [--target <path>]
   Phollama --version
 
 Endpoints served by `Phollama serve`:
@@ -327,6 +329,37 @@ int main(int argc, char** argv) {
         if (cmd == "-v" || cmd == "--version" || cmd == "version") {
             std::cout << "Phollama v" << phollama::version_string()
                       << " (" << phollama::git_sha_string() << ")\n";
+            return 0;
+        }
+
+        if (cmd == "update") {
+            phollama::UpdateOptions uopts;
+            for (int i = 2; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--check") uopts.check_only = true;
+                else if (arg == "--force") uopts.force = true;
+                else if (arg == "--version" && i + 1 < argc) uopts.requested_version = argv[++i];
+                else if (arg == "--target" && i + 1 < argc) uopts.target_path = argv[++i];
+                else throw std::runtime_error("Unknown argument for update: " + arg);
+            }
+            auto res = phollama::run_self_update(uopts, [](std::string_view msg) {
+                std::cerr << msg << "\n";
+            });
+            if (uopts.check_only) {
+                if (res.update_available) {
+                    std::cout << "Update available: " << res.current_version
+                              << " -> " << res.latest_version << "\n"
+                              << "Run `Phollama update` to install.\n";
+                } else {
+                    std::cout << "Phollama is already up to date (" << res.current_version << ").\n";
+                }
+            } else if (res.updated) {
+                std::cout << "Updated Phollama: " << res.current_version
+                          << " -> " << res.latest_version
+                          << " (" << res.target_path << ")\n";
+            } else {
+                std::cout << "Phollama is already up to date (" << res.current_version << ").\n";
+            }
             return 0;
         }
 

@@ -13,6 +13,7 @@
 #include "phollama/tensor.hpp"
 #include "phollama/tokenizer.hpp"
 #include "phollama/tui.hpp"
+#include "phollama/updater.hpp"
 #include "phollama/version.hpp"
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -3598,6 +3600,132 @@ void test_version_telemetry_and_tui(const std::string& cli_bin, const std::strin
     }
 }
 
+void test_self_updater(const std::string& tmp_dir) {
+    std::cout << "[29/29] Testing SemVer parser, SHA-256 verifier, and offline file:// Phollama update...\n";
+
+    // 1. SemVer parsing & comparison
+    {
+        phollama::SemVer a{}, b{}, c{}, pre{};
+        CHECK(phollama::parse_semver("v0.3.1", a));
+        CHECK(a.major == 0 && a.minor == 3 && a.patch == 1 && a.prerelease.empty());
+        CHECK(phollama::parse_semver("0.3.10", b));
+        CHECK(phollama::compare_semver(a, b) < 0);
+        CHECK(phollama::compare_semver(b, a) > 0);
+        CHECK(phollama::parse_semver("1.0.0", c));
+        CHECK(phollama::parse_semver("v1.0.0-rc1", pre));
+        CHECK(phollama::compare_semver(c, pre) > 0);
+        CHECK(phollama::compare_semver(c, c) == 0);
+        phollama::SemVer bad{};
+        CHECK(!phollama::parse_semver("invalid", bad));
+    }
+
+    // 2. SHA-256 NIST vector ("abc") & SHA256SUMS.txt parsing
+    {
+        std::string abc_path = tmp_dir + "/sha256_abc.bin";
+        {
+            std::ofstream ofs(abc_path, std::ios::binary);
+            ofs << "abc";
+        }
+        CHECK(phollama::sha256_file_hex(abc_path) ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        std::string sums =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Phollama-v9.9.9-darwin-arm64.tar.gz\n"
+            "0000000000000000000000000000000000000000000000000000000000000000 *other.tar.gz\n";
+        CHECK(phollama::parse_sha256sums_for_file(sums, "Phollama-v9.9.9-darwin-arm64.tar.gz") ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        CHECK(phollama::parse_sha256sums_for_file(sums, "missing.tar.gz").empty());
+    }
+
+#if defined(PHOLLAMA_HAS_CURL)
+    // 3. Full offline file:// E2E self-update test (check, tampered checksum rejection, valid atomic replace)
+    {
+        std::string upd_dir = tmp_dir + "/updater_e2e";
+        std::string dl_dir = upd_dir + "/dl";
+        std::string stage_dir = upd_dir + "/stage";
+        std::filesystem::create_directories(dl_dir);
+        std::filesystem::create_directories(stage_dir);
+
+        const std::string new_payload = "#!/bin/sh\necho Phollama v9.9.9\n";
+        {
+            std::ofstream ofs(stage_dir + "/Phollama", std::ios::binary);
+            ofs << new_payload;
+        }
+        const std::string pkg_name = "Phollama-v9.9.9-darwin-arm64.tar.gz";
+        const std::string pkg_path = dl_dir + "/" + pkg_name;
+        std::string tar_cmd = "tar -C \"" + stage_dir + "\" -czf \"" + pkg_path + "\" Phollama";
+        CHECK(std::system(tar_cmd.c_str()) == 0);
+
+        std::string pkg_sha = phollama::sha256_file_hex(pkg_path);
+        std::string api_json_path = upd_dir + "/latest.json";
+        {
+            std::ofstream ofs(api_json_path, std::ios::binary);
+            ofs << R"({"tag_name":"v9.9.9"})";
+        }
+
+        std::string target_bin = upd_dir + "/Phollama";
+        {
+            std::ofstream ofs(target_bin, std::ios::binary);
+            ofs << "OLD_BINARY";
+        }
+        ::chmod(target_bin.c_str(), 0755);
+
+        phollama::UpdateOptions opts;
+        opts.api_base_url = "file://" + api_json_path;
+        opts.download_base_url = "file://" + dl_dir;
+        opts.target_path = target_bin;
+
+        // 3a. Check only -> reports v9.9.9 available without altering target
+        opts.check_only = true;
+        auto chk = phollama::run_self_update(opts);
+        CHECK(chk.latest_version == "v9.9.9");
+        CHECK(chk.update_available);
+        CHECK(!chk.updated);
+        {
+            std::ifstream ifs(target_bin, std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(cur == "OLD_BINARY");
+        }
+
+        // 3b. Tampered SHA256SUMS.txt -> must reject and leave target untouched
+        {
+            std::ofstream ofs(dl_dir + "/SHA256SUMS.txt", std::ios::binary);
+            ofs << "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  " << pkg_name << "\n";
+        }
+        opts.check_only = false;
+        bool threw = false;
+        try {
+            (void)phollama::run_self_update(opts);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+        {
+            std::ifstream ifs(target_bin, std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(cur == "OLD_BINARY");
+        }
+
+        // 3c. Valid SHA256SUMS.txt -> atomically replaces target with 0755 permissions
+        {
+            std::ofstream ofs(dl_dir + "/SHA256SUMS.txt", std::ios::binary);
+            ofs << pkg_sha << "  " << pkg_name << "\n";
+        }
+        auto upd = phollama::run_self_update(opts);
+        CHECK(upd.updated);
+        CHECK(upd.latest_version == "v9.9.9");
+        {
+            std::ifstream ifs(target_bin, std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(cur == new_payload);
+        }
+        struct stat st{};
+        CHECK(::stat(target_bin.c_str(), &st) == 0);
+        CHECK((st.st_mode & 0111) != 0);
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3664,6 +3792,7 @@ int main(int argc, char** argv) {
     test_mtp_helpers_and_engine_flag(tmp_dir);
 #endif
     test_version_telemetry_and_tui(argc >= 2 ? argv[1] : "", tmp_dir);
+    test_self_updater(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

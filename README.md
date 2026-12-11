@@ -19,6 +19,14 @@ curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install
 
 Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
 
+### Updating
+
+```sh
+Phollama update
+```
+
+Check for a new release without installing via `Phollama update --check` (or `sudo Phollama update` if installed in `/usr/local/bin`).
+
 ### Build From Source
 
 Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
