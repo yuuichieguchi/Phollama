@@ -65,7 +65,8 @@ Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 Gi
 >   --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
 >   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
 >   --cache-type-k q8_0 --cache-type-v q8_0 \
->   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096
+>   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
+>   --tui
 > ```
 
 ## Key Performance Features
@@ -169,7 +170,8 @@ Ollama attempts to materialize weights + full runtime buffers across memory, tri
   --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --kv-cache-dir ~/.cache/phollama/kv \
-  --kv-cache-max-mib 4096
+  --kv-cache-max-mib 4096 \
+  --tui
 ```
 
 ### 2. Ultra-Long Context (`32K`) Multi-Slot Coding Agents on 16–32 GB RAM (Asymmetric `q8_0/q4_0` KV + 24-Branch Radix + Disk KV)
@@ -186,7 +188,7 @@ Standard 4-slot serving in Ollama duplicates full `32K` KV buffers and re-prefil
   --radix-seqs 24 \
   --spec-ngram --spec-draft-max 8 \
   --reasoning-budget 2048 --answer-room-tokens 512 \
-  --ollama-compat --warmup
+  --ollama-compat --warmup --tui
 ```
 
 - **Claude Code & Anthropic SDK clients**: Point base URL to `http://localhost:11435` (`/v1/messages`, `/v1/messages/count_tokens`).
@@ -206,7 +208,7 @@ Ollama has no companion draft-model speculative decoding. Phollama pairs a light
   --ctx-size 16384 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --radix-seqs 16 \
-  --warmup
+  --warmup --tui
 ```
 
 ### 4. Direct Zero-Conversion Serving of Raw HuggingFace SafeTensors Directories (No GGUF Conversion, No 2x Disk Duplication)
@@ -224,7 +226,8 @@ Ollama requires converting/repacking HuggingFace SafeTensors checkpoints into Mo
   --cpu-moe \
   --moe-cache-mib 4096 \
   --lazy-mode on \
-  --cache-type-k q8_0 --cache-type-v q8_0
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --tui
 ```
 
 ## Server Monitoring TUI (`serve --tui` & `Phollama top`)
