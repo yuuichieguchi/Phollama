@@ -85,15 +85,15 @@ Phollama chat
 
 `v0.6.0` eliminates the single-token memory-bandwidth and CPU↔GPU synchronization walls across **SafeTensors (`MLX_NVFP4` / `MLX_MXFP8`), GGUF Dense & MoE, Hybrid Recurrent/SSM (`qwen3.5` / `qwen4exp`), and Native PHOTON (`.phuf`)** models with zero hardware-specific hacks:
 
-1. **Few-Row Hardware Simdgroup MMA (`ne11 = 2..16`) & Expert-Coalesced Multi-Token MoE MMA (`2 <= ne21 < 32`)**:
+1. **Few-Row Hardware Simdgroup MMA (`ne11 = 2..16`) & Collision-Aware Coalesced MoE MMA (`2 <= ne21 < 32`)**:
    - `kernel_mul_mv_mma_mlx` (`RT=1, 2`) reads dense attention, shared-expert, and 248k-vocab LM-head weights **once** across up to `16` speculative verification tokens via hardware `simdgroup_multiply_accumulate` instead of `N` sequential `mul_mv` passes.
-   - `kernel_mul_mv_id_mma_mlx` (`MLX_NVFP4` / `MLX_MXFP8`) and `kernel_mul_mv_id_mma_gen` (all **22 standard GGUF quant types**: `f32`, `f16`, `bf16`, `q2_0`–`q8_0`, `mxfp4`, `nvfp4`, `q2_K`–`q6_K`, `iq2_*`–`iq4_*`) group tokens routed to the same MoE expert via `kernel_mul_mm_id_map0`, reading each active expert's weights **once** per verification burst.
+   - `kernel_mul_mv_id_mma_mlx` (`MLX_NVFP4` / `MLX_MXFP8`) and `kernel_mul_mv_id_mma_gen` (all **22 standard GGUF quant types**: `f32`, `f16`, `bf16`, `q2_0`–`q8_0`, `mxfp4`, `nvfp4`, `q2_K`–`q6_K`, `iq2_*`–`iq4_*`) apply a collision-aware dispatch threshold (`ne02 <= 32 ? 4 : 8` for coalesced MMA) and group tokens routed to the same MoE expert via `kernel_mul_mm_id_map0`, avoiding `concurrency_reset` barrier stalls on 256-expert MoEs.
 2. **Branchless IEEE-754 ALU MLX Decoders, 128-bit `uint4` Vectorized `mul_mv` & Universal K-Split**:
    - Eliminates shared-memory FP8 LUTs and threadgroup barriers (`mlx_f8_e4m3_to_half`, `mlx_ue4m3_to_fp32_x16384`), pairs 128-bit `uint4` loads (`32` NVFP4 / `16` MXFP8 weights per lane) with 256-thread K-split `kernel_mul_mv_mlx_ksplit` across both `MLX_NVFP4` and `MLX_MXFP8` small-row gates/routers.
-3. **Zero-Split Host Sharded PLE Gather & Default `mmap` Random-Access (`qwen4exp`)**:
-   - Replaces per-step `ggml_get_rows` CPU↔Metal graph splits (`n_splits > 1 -> 1`) on `10+ GiB` sharded PLE tables with zero-copy `mmap` (`POSIX_MADV_RANDOM`) + host batch gather (`ggml_mlx_gather_sharded_rows_f32`, `256 MiB` row cache, multi-threaded for `>= 256` rows) uploaded as a single `F32` GPU graph input.
-4. **Fused MTP Catchup+Step0 Batching, 16-Wide SIMD Confidence & Default-ON O(1) Hybrid Speculation**:
-   - Fuses post-verification `mtp_catchup_tokens` and the next step's MTP Step-0 draft into **one** `llama_process(mtp_ctx_)` batch, computes 248k-vocab Top-1 logit confidence via two-stage 16-wide SIMD argmax + masked `exp`, enables O(1) rolling-hash suffix N-gram + MTP tail chaining out of the box (`spec_ngram = true`, `spec_draft_max = 12`, opt-out `--no-spec-ngram`), and unlocks `n_rs_seq` ring-checkpoint rollback across all hybrid recurrent models (`qwen3.5`, `qwen4exp`).
+3. **Zero-Split Host Sharded PLE Gather, 4-Worker Async `mmap` Prefetch & Parallel GCD Gather (`qwen4exp`)**:
+   - Replaces per-step `ggml_get_rows` CPU↔Metal graph splits (`n_splits > 1 -> 1`) on `10+ GiB` sharded PLE tables with zero-copy `mmap` (`POSIX_MADV_RANDOM`), lock-free 4-worker async page-fault prefetching, and parallel GCD `dispatch_apply_f` row gathers (`ggml_mlx_gather_sharded_rows_f32`) uploaded as a single `F32` GPU graph input.
+4. **Sparse Top-K NEON Stochastic Verify, Zero-Copy `rs_replay` & Adaptive Speculative Controller**:
+   - Computes 248k-vocab Top-1/Top-K stochastic probabilities with a 16-wide NEON sparse min-heap (`verify_cpu`: `26.86 -> 0.24 ms/step`), uses a single-token zero-copy in-place `rs_replay` GDN path, fuses MTP Catchup+Step0 (`llama_process(mtp_ctx_)`), and pairs a throughput-aware adaptive speculative controller + deferred batched MTP catchup with O(1) N-gram + `n_rs_seq` ring-checkpoint rollback.
 5. **Non-Stalling 8-Slot Metal Command-Buffer Ring & Zero-Allocation 4-Row SIMD PHOTON Engine**:
    - Replaces 256-node `[prev_prev_cb waitUntilCompleted]` command-encoding stalls under `abort_callback` with a 512-node chunked 8-slot `inflight_cb[8]` ring (zero CPU↔GPU stalls up to `4,096` graph nodes), and accelerates Native `.phuf` models with precomputed RoPE tables, zero-allocation `thread_local` workspaces, stack NEON `Q8_0` quantization, and 4-row register-blocked SIMD GEMV/GQA.
 
@@ -117,7 +117,8 @@ Config: `--prompt-tokens 128 --gen-tokens 128 --lazy-mode on --cache-type-k q8_0
 | Baseline (`--cpu-moe --moe-cache-mib 4096`) | `17.28 GiB` (SSD + Cache) | `3.40 GiB` (lossless) | — | — | `2.60–2.85 tok/s` *(chat)* | `~169 MB/s` SSD bottleneck |
 | Prior `--moe-quant mixed` (`Q2_K+Q4_0`, pre-coalesced MMA) | `12.19 GiB` | `3.40 GiB` (lossless) | `19.87 tok/s` | `23.94 tok/s` | `29.97 tok/s` (`71.8%` spec) | Pre-coalesced MoE MMA / zero-split PLE baseline |
 | **Default Dense (`--moe-quant q2_k`, 32 GiB `auto` safe)** | **`9.84 GiB` GPU** | **`3.40 GiB` (lossless)** | **`37.02 tok/s`** | **`25.24 tok/s`** | **`30.43 tok/s`** (`57.6%` spec, `1.21x`) | Coalesced MoE MMA + zero-split PLE + fused MTP (`79.5%` cold spec) |
-| **Fast Mode (`--fast --moe-quant q2_k`, 32 GiB `auto`)** | **`9.84 GiB` GPU** | **`1.48 GiB` (`Q4_0`)** | **`36.35 tok/s`** | **`34.40 tok/s`** | **`39.72 tok/s`** (`66.2%` spec, `1.15x`) | Zero swap risk (`11.32 GiB` weights), `617 ms` cached prefill |
+| **Fast Mode (`--fast --moe-quant q2_k`, 32 GiB `auto`)** | **`9.84 GiB` GPU** | **`1.48 GiB` (`Q4_0`)** | **`40.61 tok/s`** | **`35.07 tok/s`** | **`44.46 tok/s`** (`63.3%` spec, `1.27x`) | Zero swap risk (`11.32 GiB` weights), `619 ms` prefill (up from `39.72 tok/s`) |
+| **Fast Mode Real-Chat (`--chat`, 384 tok)** | **`9.84 GiB` GPU** | **`1.48 GiB` (`Q4_0`)** | — | **`30.01 tok/s`** *(`--no-mtp`)* | **`27.36 tok/s`** *(`temp=0.7`)* / **`28.23 tok/s`** *(`temp=0.0`)* | Up from `21.28` / `20.70` / `26.82 tok/s` (`+28.6%` / `+36.4%` / `+11.9%`) |
 | **Fast Mode Peak (`--fast --moe-quant mixed`)** | **`12.19 GiB` GPU** (`mixed`) | **`1.48 GiB` (`Q4_0`)** | **`34.75 tok/s`** | **`35.38 tok/s`** | **`42.25 tok/s`** (`67.4%` spec, `1.19x`) | Max throughput (`+47.8%` no-spec, `1.75x` cold vs prior baseline) |
 
 Per-mode load & footprint comparison (`--moe-quant q3_k|mixed|q2_k`, interactive chat):
