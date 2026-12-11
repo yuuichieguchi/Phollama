@@ -4134,6 +4134,17 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
             "mixed", 80, 80, 16ULL * kGiB, 16ULL * kGiB, 10ULL * kGiB, 10ULL * kGiB, 64.0);
         CHECK(p100.find("80/80") != std::string::npos);
         CHECK(p100.find("100%") != std::string::npos);
+
+        // Width clamping guarantees zero TTY line wrap
+        const std::string p_narrow = phollama::format_moe_quant_progress(
+            "mixed", 40, 80, 8ULL * kGiB, 16ULL * kGiB, 5ULL * kGiB, 10ULL * kGiB, 32.0, 50);
+        CHECK(p_narrow.size() <= 50);
+        const std::string p_split = phollama::format_moe_quant_progress(
+            "mixed", 40, 80, 8ULL * kGiB, 16ULL * kGiB, 5ULL * kGiB, 10ULL * kGiB, 32.0, 79);
+        CHECK(p_split.size() <= 79);
+        for (unsigned char c : p_split) {
+            CHECK(c >= 0x20 && c <= 0x7E);
+        }
     }
 
     // 2. Telemetry JSON serialization round-trip for moe_quant

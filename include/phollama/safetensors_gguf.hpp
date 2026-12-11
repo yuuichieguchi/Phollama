@@ -96,7 +96,8 @@ std::string format_moe_quant_progress(const std::string& mode,
                                       uint64_t src_bytes_total,
                                       uint64_t dst_bytes_done,
                                       uint64_t dst_bytes_total,
-                                      double elapsed_sec);
+                                      double elapsed_sec,
+                                      size_t max_cols = 0);
 
 std::string select_auto_moe_quant_mode(uint64_t moe_elements,
                                        uint64_t dense_bytes,
