@@ -7,6 +7,36 @@
 
 Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is statically compiled into a single native binary with zero Python or runtime dependencies.
 
+## Installation
+
+### Prebuilt Binary (Apple Silicon macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
+```
+
+Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
+
+### Build From Source
+
+Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
+
+```sh
+git clone --recursive https://github.com/yuuichieguchi/Phollama.git
+cd Phollama
+make -j
+make test
+```
+
+Zero-dependency PHOTON-only build (no `llama.cpp` required):
+
+```sh
+make photon-only
+make test-photon-only
+# or via CMake:
+cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
+```
+
 ## Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB Mac, 12-Tool Coding-Agent GBNF)
 
 Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 GiB` unified memory) with the `qwen4:35b-a3b` (`qwen4exp`) weights stored on an **external USB SSD**, running a real 12-tool MomongaAI GBNF coding-agent workload (`temp=0`, `max_tokens=128`):
@@ -37,36 +67,6 @@ Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 Gi
 >   --cache-type-k q8_0 --cache-type-v q8_0 \
 >   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096
 > ```
-
-## Installation
-
-### Prebuilt Binary (Apple Silicon macOS)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
-```
-
-Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
-
-### Build From Source
-
-Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
-
-```sh
-git clone --recursive https://github.com/yuuichieguchi/Phollama.git
-cd Phollama
-make -j
-make test
-```
-
-Zero-dependency PHOTON-only build (no `llama.cpp` required):
-
-```sh
-make photon-only
-make test-photon-only
-# or via CMake:
-cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
-```
 
 ## Key Performance Features
 
