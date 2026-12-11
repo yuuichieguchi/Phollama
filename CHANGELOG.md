@@ -2,6 +2,13 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.3.1] - 2026-12-11
+
+### Added & Changed
+- **TUI Left/Right Tab Navigation**: Added `←` / `→`, `h` / `l`, `Shift+Tab`, and footer tab mouse clicks to switch between `Overview`, `Requests`, and `Models & Cache`.
+- **One-Line Installer (`install.sh`)**: Added `curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` with SHA-256 checksum verification.
+- **README & Release Flow**: Placed the TUI screenshot, `## Installation`, and Strata comparison at the top of `README.md`; updated `scripts/release.sh <ver> --publish` to auto-bump `VERSION` and `CHANGELOG.md`.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

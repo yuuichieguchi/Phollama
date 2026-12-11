@@ -6,7 +6,7 @@ cd "${ROOT_DIR}"
 
 if [ $# -lt 1 ]; then
     echo "Usage: $0 <version> [--package-only | --publish]"
-    echo "Example: $0 0.3.0 --publish"
+    echo "Example: $0 0.3.1 --publish"
     exit 1
 fi
 
@@ -15,10 +15,69 @@ VER="${RAW_VER#v}"
 TAG="v${VER}"
 MODE="${2:---package-only}"
 
-FILE_VER="$(tr -d ' \t\r\n' < VERSION)"
-if [ "${FILE_VER}" != "${VER}" ]; then
-    echo "ERROR: VERSION file contains '${FILE_VER}', expected '${VER}'" >&2
+if [ "${MODE}" != "--package-only" ] && [ "${MODE}" != "--publish" ]; then
+    echo "ERROR: Unknown option '${MODE}' (expected --package-only or --publish)" >&2
     exit 1
+fi
+
+FILE_VER="$(tr -d ' \t\r\n' < VERSION)"
+
+if [ "${MODE}" = "--publish" ]; then
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "ERROR: Working tree is dirty; commit changes before --publish." >&2
+        exit 1
+    fi
+
+    BUMPED=0
+    if [ "${FILE_VER}" != "${VER}" ]; then
+        printf '%s\n' "${VER}" > VERSION
+        BUMPED=1
+    fi
+
+    if ! grep -qE "^## \[${VER//./\\.}\]" CHANGELOG.md; then
+        PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+        if [ -n "${PREV_TAG}" ]; then
+            COMMITS="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s")"
+        else
+            COMMITS="$(git log -n 20 --no-merges --pretty=format:"- %s")"
+        fi
+        if [ -z "${COMMITS}" ]; then
+            COMMITS="- Release ${TAG}"
+        fi
+
+        TODAY="$(date +%Y-%m-%d)"
+        TMP_CL="$(mktemp)"
+        awk -v ver="${VER}" -v dt="${TODAY}" -v commits="${COMMITS}" '
+            !inserted && /^## \[/ {
+                print "## [" ver "] - " dt
+                print ""
+                print "### Changes"
+                print commits
+                print ""
+                inserted=1
+            }
+            { print }
+            END {
+                if (!inserted) {
+                    print ""
+                    print "## [" ver "] - " dt
+                    print ""
+                    print "### Changes"
+                    print commits
+                }
+            }
+        ' CHANGELOG.md > "${TMP_CL}"
+        mv "${TMP_CL}" CHANGELOG.md
+        BUMPED=1
+    fi
+
+    if [ "${BUMPED}" -eq 1 ] && [ -n "$(git status --porcelain VERSION CHANGELOG.md)" ]; then
+        echo "==> Bumping VERSION & CHANGELOG.md to ${TAG}..."
+        git add VERSION CHANGELOG.md
+        git commit -m "chore(release): bump version to ${TAG}"
+    fi
+elif [ "${FILE_VER}" != "${VER}" ]; then
+    echo "NOTE: VERSION is '${FILE_VER}' (use --publish to auto-bump to '${VER}'); packaging '${FILE_VER}'." >&2
 fi
 
 echo "==> Building & testing Phollama ${TAG}..."
@@ -50,16 +109,6 @@ cat dist/SHA256SUMS.txt
 
 if [ "${MODE}" = "--package-only" ]; then
     exit 0
-fi
-
-if [ "${MODE}" != "--publish" ]; then
-    echo "ERROR: Unknown option '${MODE}' (expected --package-only or --publish)" >&2
-    exit 1
-fi
-
-if [ -n "$(git status --porcelain)" ]; then
-    echo "ERROR: Working tree is dirty; commit changes before --publish." >&2
-    exit 1
 fi
 
 if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
