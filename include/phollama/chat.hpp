@@ -128,6 +128,26 @@ std::unique_ptr<ChatBackend> make_remote_chat_backend(const RemoteChatConfig& cf
 
 std::string format_chat_turn_stats(const ChatTurnStats& st);
 
+enum class ChatLineStatus {
+    Submitted,
+    Interrupted,
+    Eof,
+};
+
+struct ChatLineEditorState {
+    std::string buf;
+    size_t cursor = 0;
+    std::vector<std::string> history;
+    size_t history_idx = 0;
+    std::string draft_backup;
+    bool in_bracketed_paste = false;
+};
+
+bool chat_line_editor_apply_bytes(ChatLineEditorState& st,
+                                  std::string& pending_in,
+                                  ChatLineStatus& status_out,
+                                  bool allow_incomplete_esc = false);
+
 int run_chat_repl(ChatBackend& backend,
                   ChatSessionOptions opts,
                   std::istream& in = std::cin,

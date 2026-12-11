@@ -3981,6 +3981,117 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
         CHECK(cli_out.find("Cleared conversation history") != std::string::npos);
         CHECK(cli_out.find("RecGen") != std::string::npos);
     }
+
+    // 7. Raw-mode line editor unit tests (CR/LF/Kitty Enter, UTF-8 editing, Shift+Enter, paste, history, Ctrl-C/D)
+    {
+        auto feed_seq = [](phollama::ChatLineEditorState& st, std::string in,
+                           phollama::ChatLineStatus& stat_out, bool allow_inc = false) -> bool {
+            return phollama::chat_line_editor_apply_bytes(st, in, stat_out, allow_inc);
+        };
+
+        // 7a. CR (\r), LF (\n), Kitty CSI-u (\x1b[13u), SS3 numpad (\x1bOM)
+        for (const char* enter_seq : {"\r", "\n", "\r\n", "\x1b[13u", "\x1bOM"}) {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, std::string("Hello") + enter_seq, ls));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "Hello");
+        }
+
+        // 7b. UTF-8 Japanese backspace & cursor insertion & Ctrl-A/E/K/U/W
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "こんにちは\x7f\r", ls));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "こんにち");
+        }
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "ac\x1b[Db\r", ls));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "abc");
+        }
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "hello world foo\x17\x01!\x05?\r", ls));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "!hello world ?");
+        }
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "abcd\x1b[D\x1b[D\x0b" "12\r", ls));
+            CHECK(st.buf == "ab12");
+        }
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "abcd\x1b[D\x15xyz\r", ls));
+            CHECK(st.buf == "xyz d" ? false : st.buf == "xyzd");
+        }
+
+        // 7c. Shift+Enter, Alt+Enter, and Bracketed Paste
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "line1\x1b[13;2uline2\x1b\rline3\r", ls));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "line1\nline2\nline3");
+        }
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(feed_seq(st, "\x1b[200~a\r\nb\rc\x1b[201~\r", ls));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "a\nb\nc");
+        }
+
+        // 7d. Split escape sequence with allow_incomplete_esc=true
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            std::string chunk = "ac\x1b[";
+            CHECK(!phollama::chat_line_editor_apply_bytes(st, chunk, ls, true));
+            CHECK(chunk == "\x1b[");
+            chunk += "Db\r";
+            CHECK(phollama::chat_line_editor_apply_bytes(st, chunk, ls, true));
+            CHECK(ls == phollama::ChatLineStatus::Submitted);
+            CHECK(st.buf == "abc");
+        }
+
+        // 7e. Up/Down history navigation with draft backup
+        {
+            phollama::ChatLineEditorState st;
+            st.history = {"first cmd", "second cmd"};
+            st.history_idx = st.history.size();
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Eof;
+            CHECK(!feed_seq(st, "draft", ls));
+            CHECK(!feed_seq(st, "\x1b[A", ls));
+            CHECK(st.buf == "second cmd");
+            CHECK(!feed_seq(st, "\x1b[A", ls));
+            CHECK(st.buf == "first cmd");
+            CHECK(!feed_seq(st, "\x1b[B\x1b[B", ls));
+            CHECK(st.buf == "draft");
+        }
+
+        // 7f. Ctrl-C (Interrupted) and Ctrl-D (Eof on empty buffer)
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Submitted;
+            CHECK(feed_seq(st, "typed\x03", ls));
+            CHECK(ls == phollama::ChatLineStatus::Interrupted);
+            CHECK(st.buf.empty());
+        }
+        {
+            phollama::ChatLineEditorState st;
+            phollama::ChatLineStatus ls = phollama::ChatLineStatus::Submitted;
+            CHECK(feed_seq(st, "\x04", ls));
+            CHECK(ls == phollama::ChatLineStatus::Eof);
+        }
+    }
 }
 
 } // namespace
