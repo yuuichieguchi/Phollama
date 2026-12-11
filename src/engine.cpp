@@ -433,6 +433,19 @@ std::vector<std::string> supported_backends() {
     return out;
 }
 
+EngineTelemetry InferenceEngine::telemetry_snapshot() const {
+    EngineTelemetry t;
+    const auto& m = metadata();
+    t.model_name = m.model_name;
+    t.architecture = m.architecture;
+    t.backend = m.is_photon ? "photon" : "llama.cpp";
+    t.quantization = m.quantization;
+    t.is_photon = m.is_photon;
+    t.n_slots = 1;
+    t.n_ctx_per_slot = m.max_context_tokens;
+    return t;
+}
+
 std::string format_bytes_human(size_t bytes) {
     char buf[64];
     if (bytes >= 1024ULL * 1024 * 1024) {

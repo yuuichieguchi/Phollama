@@ -1,6 +1,7 @@
 #pragma once
 
 #include "phollama/json.hpp"
+#include "phollama/telemetry.hpp"
 #include "phollama/tokenizer.hpp"
 
 #include <atomic>
@@ -182,6 +183,10 @@ public:
         const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const = 0;
 
     virtual std::string inspect_report() const = 0;
+
+    virtual EngineTelemetry telemetry_snapshot() const;
+    virtual void clear_prefix_cache() const {}
+    virtual void cancel_active_requests() const {}
 
     // Async-signal-safe hint to abort in-flight compute as soon as possible.
     virtual void request_abort_async_safe() noexcept {}

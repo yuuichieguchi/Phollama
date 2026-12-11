@@ -5,6 +5,8 @@
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/server.hpp"
+#include "phollama/tui.hpp"
+#include "phollama/version.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #if !defined(_WIN32)
 #include <sys/resource.h>
@@ -246,7 +249,7 @@ Supports PHOTON (.phuf), GGUF, HuggingFace SafeTensors directories, and Ollama m
 
 Usage:
   Phollama serve (--model <path> [--model <path> ...] | --models-dir <dir>)
-                 [--host 127.0.0.1] [--port 11435] [--socket <uds.sock>] [--stdio] [--ollama-compat]
+                 [--host 127.0.0.1] [--port 11435] [--socket <uds.sock>] [--stdio] [--tui] [--ollama-compat]
                  [--api-key <token>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
@@ -257,6 +260,8 @@ Usage:
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
+  Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
+               [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
   Phollama run <model> [-p <prompt>] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
@@ -272,9 +277,13 @@ Usage:
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--cpu-moe]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
+  Phollama --version
 
 Endpoints served by `Phollama serve`:
-  GET  /health                     Readiness, active backends, supported APIs & loaded model counts
+  GET  /health                     Readiness, version, uptime, active backends & loaded model counts
+  GET  /v1/telemetry               Live runtime telemetry (slots, KV/Radix/Disk/MoE/MTP, memory, requests)
+  POST /v1/cache/clear             Clear in-memory Radix prefix KV cache
+  POST /v1/cancel                  Cancel active inference requests
   GET  /v1/models                  OpenAI-compatible model list (PHUF & GGUF)
   POST /v1/models/pull             Download & live-register a model into the running server
   POST /v1/chat/completions        OpenAI Chat Completions (SSE, reasoning_content, GBNF tools, Radix KV, Speculative)
@@ -314,6 +323,40 @@ int main(int argc, char** argv) {
         if (cmd == "-h" || cmd == "--help" || cmd == "help") {
             print_usage();
             return 0;
+        }
+        if (cmd == "-v" || cmd == "--version" || cmd == "version") {
+            std::cout << "Phollama v" << phollama::version_string()
+                      << " (" << phollama::git_sha_string() << ")\n";
+            return 0;
+        }
+
+        if (cmd == "top") {
+            phollama::RemoteTuiConfig tcfg;
+            for (int i = 2; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--host" && i + 1 < argc) tcfg.host = argv[++i];
+                else if (arg == "--port" && i + 1 < argc) tcfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
+                else if (arg == "--socket" && i + 1 < argc) tcfg.socket_path = argv[++i];
+                else if (arg == "--api-key" && i + 1 < argc) tcfg.api_key = argv[++i];
+                else if (arg == "--interval-ms" && i + 1 < argc) tcfg.refresh_ms = std::stoi(argv[++i]);
+                else if (arg == "--url" && i + 1 < argc) {
+                    std::string u = argv[++i];
+                    if (u.rfind("http://", 0) == 0) u = u.substr(7);
+                    else if (u.rfind("https://", 0) == 0) u = u.substr(8);
+                    size_t slash = u.find('/');
+                    if (slash != std::string::npos) u = u.substr(0, slash);
+                    size_t colon = u.rfind(':');
+                    if (colon != std::string::npos) {
+                        tcfg.host = u.substr(0, colon);
+                        tcfg.port = static_cast<uint16_t>(std::stoi(u.substr(colon + 1)));
+                    } else if (!u.empty()) {
+                        tcfg.host = u;
+                    }
+                } else {
+                    throw std::runtime_error("Unknown argument for top: " + arg);
+                }
+            }
+            return phollama::run_remote_tui(tcfg);
         }
 
         if (cmd == "init-toy") {
@@ -476,6 +519,7 @@ int main(int argc, char** argv) {
             phollama::ServerConfig scfg;
             phollama::EngineLoadOptions lopts;
             size_t max_loaded = 2;
+            bool enable_tui = false;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
@@ -489,6 +533,7 @@ int main(int argc, char** argv) {
                 else if (arg == "--port" && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
                 else if (arg == "--socket" && i + 1 < argc) scfg.unix_socket_path = argv[++i];
                 else if (arg == "--stdio") scfg.stdio_mode = true;
+                else if (arg == "--tui") enable_tui = true;
                 else if (arg == "--ollama-compat") scfg.ollama_compat = true;
                 else if (arg == "--mode" && i + 1 < argc) scfg.default_mode = parse_mode(argv[++i]);
                 else if (arg == "--max-loaded-models" && i + 1 < argc) max_loaded = std::max<size_t>(1, std::stoull(argv[++i]));
@@ -519,8 +564,26 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("No valid PHUF, GGUF, SafeTensors, or Ollama models registered");
             }
 
+            if (enable_tui && scfg.stdio_mode) {
+                throw std::runtime_error("--tui cannot be combined with --stdio");
+            }
+
+            if (enable_tui && (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))) {
+                std::cerr << "Warning: --tui ignored because stdin/stdout is not an interactive TTY.\n";
+                enable_tui = false;
+            }
+
             phollama::HttpServer server(registry, scfg);
             ActiveServerGuard server_guard(&server);
+
+            if (enable_tui) {
+                server.bind_listener();
+                std::thread srv_thread([&server]() { server.run(); });
+                int rc = phollama::run_server_tui(server);
+                server.stop();
+                if (srv_thread.joinable()) srv_thread.join();
+                return rc;
+            }
 
             if (!scfg.stdio_mode) {
                 server.bind_listener();

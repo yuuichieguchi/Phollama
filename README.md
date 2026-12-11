@@ -44,6 +44,14 @@ Ordered from highest impact on cold prefill latency, warm start, and memory band
 
 ## Build & Test
 
+Install prebuilt Apple Silicon release binary from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases):
+
+```sh
+curl -fsSL https://github.com/yuuichieguchi/Phollama/releases/latest/download/Phollama-v0.3.0-darwin-arm64.tar.gz -o Phollama.tar.gz
+tar -xzf Phollama.tar.gz
+./Phollama --version
+```
+
 Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
 
 ```sh
@@ -268,6 +276,28 @@ python3 scripts/export_pytorch_to_safetensors.py \
 ./build/Phollama convert --in ./photon_hf_dir --out ./photon-model-q8.phuf --quant q8_0
 ./build/Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical context compression."
 ```
+
+## Server Monitoring TUI (`serve --tui` & `Phollama top`)
+
+Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex CLI workloads (with zero lock contention on the inference hot path):
+
+```sh
+# 1. Start the inference server with the integrated live TUI
+./build/Phollama serve \
+  --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
+  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
+  --tui
+
+# 2. Or attach to an already-running `Phollama serve` instance anytime
+./build/Phollama top --url http://127.0.0.1:11435
+```
+
+- **Live Telemetry**: Prefill progress & `tok/s`, Decode `tok/s` sparkline, active `--parallel` slots, Radix & Disk KV (`PHKV0001`) hit rates, MoE cache + SSD read `MB/s`, MTP acceptance `%`, Unified Memory & VM `swapouts` delta, per-request log, and captured `llama.cpp` / `stderr` engine logs.
+- **Interactive Controls**: `[1]` Overview, `[2]` Requests detail, `[3]` Models & Disk KV Cache, `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
+- **JSON Telemetry Endpoint**: `GET /v1/telemetry` exposes the full snapshot for external tools and scripts.
 
 ## License
 

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos-full:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Phollama (Full Metal + llama.cpp)
+        run: make -j
+
+      - name: Run Unit & E2E Tests
+        run: make test
+
+      - name: Check CLI Version
+        run: ./build/Phollama --version
+
+  ubuntu-photon-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Phollama (PHOTON-only)
+        run: make photon-only BUILD_DIR=build_photon_only
+
+      - name: Run PHOTON-only Tests
+        run: ./build_photon_only/test_all ./build_photon_only/Phollama

@@ -2,6 +2,7 @@
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/pull.hpp"
+#include "phollama/version.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -1163,7 +1164,9 @@ size_t longest_suffix_prefix_len(std::string_view text, std::string_view target)
 } // namespace
 
 HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
-    : registry_(registry), cfg_(std::move(cfg)) {
+    : registry_(registry),
+      cfg_(std::move(cfg)),
+      start_time_(std::chrono::steady_clock::now()) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1173,7 +1176,8 @@ HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
 HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
     : owned_registry_(std::make_unique<ModelRegistry>()),
       registry_(*owned_registry_),
-      cfg_(std::move(cfg)) {
+      cfg_(std::move(cfg)),
+      start_time_(std::chrono::steady_clock::now()) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1182,6 +1186,136 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
         const_cast<PhotonEngine*>(&engine),
         [](InferenceEngine*) {});
     registry_.register_external_engine(std::move(non_owning));
+}
+
+std::string HttpServer::endpoint_description() const {
+    if (cfg_.stdio_mode) return "stdio";
+    if (!cfg_.unix_socket_path.empty()) return "unix:" + cfg_.unix_socket_path;
+    uint16_t port = (bound_port_ != 0) ? bound_port_ : cfg_.port;
+    return "http://" + cfg_.host + ":" + std::to_string(port);
+}
+
+void HttpServer::clear_all_prefix_caches() const {
+    for (const auto& eng : registry_.loaded_engines()) {
+        if (eng) eng->clear_prefix_cache();
+    }
+    push_engine_log("[tui] cleared prefix KV cache");
+}
+
+void HttpServer::cancel_active_inference() const {
+    for (const auto& eng : registry_.loaded_engines()) {
+        if (eng) eng->cancel_active_requests();
+    }
+    push_engine_log("[tui] requested cancellation of active inference");
+}
+
+void HttpServer::record_request_telemetry(std::string method,
+                                          std::string path,
+                                          std::string model,
+                                          int http_status,
+                                          const GenerationStats& stats,
+                                          double total_ms,
+                                          std::string finish_reason,
+                                          std::string error_summary) const {
+    RequestLogEntry entry;
+    entry.id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
+    entry.timestamp_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+    entry.method = std::move(method);
+    entry.path = std::move(path);
+    entry.model = std::move(model);
+    entry.http_status = http_status;
+    entry.prompt_tokens = stats.prompt_tokens;
+    entry.cached_prompt_tokens = stats.cached_prompt_tokens;
+    entry.completion_tokens = stats.completion_tokens;
+    entry.thinking_tokens = stats.thinking_tokens;
+    entry.disk_kv_hit = stats.disk_kv_cache_hit;
+    entry.radix_hit = stats.radix_cache_hit;
+    entry.prefill_ms = stats.prefill_ms;
+    entry.decode_ms = stats.decode_ms;
+    entry.total_ms = total_ms;
+    entry.decode_tok_per_sec = stats.tokens_per_sec();
+    entry.drafted_tokens = stats.drafted_tokens;
+    entry.accepted_draft_tokens = stats.accepted_draft_tokens;
+    entry.finish_reason = std::move(finish_reason);
+    entry.error_summary = std::move(error_summary);
+
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    recent_requests_.push_front(std::move(entry));
+    while (recent_requests_.size() > 64) {
+        recent_requests_.pop_back();
+    }
+    if (stats.tokens_per_sec() > 0.0) {
+        decode_tps_history_.push_back(stats.tokens_per_sec());
+        while (decode_tps_history_.size() > 60) {
+            decode_tps_history_.pop_front();
+        }
+    }
+}
+
+ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
+    ServerTelemetrySnapshot snap;
+    snap.version = std::string(version_string());
+    snap.git_sha = std::string(git_sha_string());
+    snap.endpoint = endpoint_description();
+    snap.default_model = registry_.default_model_id();
+    snap.uptime_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
+    snap.ollama_compat = cfg_.ollama_compat;
+    snap.backends = supported_backends();
+    snap.models_registered = registry_.model_count();
+    snap.models_loaded = registry_.loaded_count();
+    snap.active_http_connections = active_connections_.load(std::memory_order_relaxed);
+
+    snap.system = sys_sampler_.sample();
+
+    auto loaded = registry_.loaded_engines();
+    if (!loaded.empty() && loaded.front()) {
+        snap.engine = loaded.front()->telemetry_snapshot();
+    } else if (!snap.default_model.empty()) {
+        RegisteredModelInfo def_info;
+        if (registry_.get_model_info(snap.default_model, def_info)) {
+            snap.engine.model_name = def_info.id;
+            snap.engine.architecture = def_info.meta.architecture;
+            snap.engine.quantization = def_info.meta.quantization;
+            snap.engine.is_photon = def_info.meta.is_photon;
+            snap.engine.n_ctx_per_slot = def_info.meta.max_context_tokens;
+        }
+    }
+
+    for (const auto& info : registry_.list_models()) {
+        ModelSummary ms;
+        ms.id = info.id;
+        ms.architecture = info.meta.architecture;
+        ms.format = info.meta.format;
+        ms.quantization = info.meta.quantization;
+        ms.max_context_tokens = info.meta.max_context_tokens;
+        ms.weight_bytes = info.meta.weight_bytes;
+        ms.loaded = info.loaded;
+        ms.path = info.path;
+        snap.models.push_back(std::move(ms));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        double live_decode_tps = 0.0;
+        for (const auto& sl : snap.engine.slots) {
+            if (sl.phase == SlotPhase::Decode && sl.current_tok_per_sec > 0.0) {
+                live_decode_tps += sl.current_tok_per_sec;
+            }
+        }
+        if (live_decode_tps > 0.0) {
+            decode_tps_history_.push_back(live_decode_tps);
+            while (decode_tps_history_.size() > 60) {
+                decode_tps_history_.pop_front();
+            }
+        }
+        snap.recent_requests.assign(recent_requests_.begin(), recent_requests_.end());
+        snap.decode_tps_history.assign(decode_tps_history_.begin(), decode_tps_history_.end());
+    }
+
+    snap.recent_logs = snapshot_engine_logs(100);
+    return snap;
 }
 
 HttpServer::~HttpServer() {
@@ -1465,6 +1599,17 @@ void HttpServer::stop() {
 }
 
 bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
+    struct ScopedActiveConn {
+        std::atomic<uint32_t>& counter;
+        explicit ScopedActiveConn(std::atomic<uint32_t>& c) : counter(c) {
+            counter.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~ScopedActiveConn() {
+            counter.fetch_sub(1, std::memory_order_relaxed);
+        }
+    };
+    ScopedActiveConn conn_guard(active_connections_);
+
     std::string carry_buf;
     bool handled_any = false;
 
@@ -1474,6 +1619,10 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             break;
         }
         handled_any = true;
+        const auto req_t0 = std::chrono::steady_clock::now();
+        auto elapsed_ms = [&req_t0]() -> double {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0).count();
+        };
 
         auto conn_it = req.headers.find("connection");
         bool req_wants_close = (conn_it != req.headers.end() && to_lower(conn_it->second) == "close");
@@ -1511,6 +1660,9 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             JsonObject h;
             h["status"] = "ok";
             h["engine"] = "Phollama";
+            h["version"] = std::string(version_string());
+            h["git_sha"] = std::string(git_sha_string());
+            h["uptime_sec"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
             h["backends"] = std::move(backends);
             h["apis"] = std::move(apis);
             h["architecture"] = def_arch;
@@ -1533,6 +1685,30 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                                   "Invalid or missing API key",
                                   "authentication_error", "invalid_api_key", stay_alive);
             }
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/telemetry") {
+            send_json_response(out_fd, 200, "OK", telemetry_to_json(telemetry_snapshot()), stay_alive);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/cache/clear") {
+            clear_all_prefix_caches();
+            JsonObject resp;
+            resp["status"] = "ok";
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/cancel") {
+            cancel_active_inference();
+            JsonObject resp;
+            resp["status"] = "ok";
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
             if (!stay_alive) break;
             continue;
         }
@@ -1920,11 +2096,17 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 try {
                     gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
+                                             GenerationStats{}, elapsed_ms(), "error", e.what());
                     send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
-                if (req_cancelled) break;
+                if (req_cancelled) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                             gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                    break;
+                }
 
                 std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
                 ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
@@ -1995,6 +2177,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 root["x_phollama_metrics"] = std::move(metrics);
 
                 send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                         gen.stats, elapsed_ms(), stop_reason);
                 if (!stay_alive) break;
                 continue;
             }
@@ -2251,6 +2435,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                         gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
                 break;
             }
 
@@ -2294,6 +2480,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 ev["type"] = "message_stop";
                 send_anth_sse("message_stop", std::move(ev));
             }
+            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                     gen.stats, elapsed_ms(), stop_reason);
             break;
         }
 
@@ -2455,17 +2643,26 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 try {
                     gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
+                                             GenerationStats{}, elapsed_ms(), "error", e.what());
                     send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                       "invalid_request_error", "generation_failed", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
-                if (req_cancelled) break;
+                if (req_cancelled) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                             gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                    break;
+                }
 
                 std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
                 ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
                 JsonObject root = build_response_object(gen, parsed, "completed");
                 send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                         gen.stats, elapsed_ms(),
+                                         parsed.tool_calls.empty() ? gen.finish_reason : "tool_calls");
                 if (!stay_alive) break;
                 continue;
             }
@@ -2725,6 +2922,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                         gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
                 break;
             }
 
@@ -2803,6 +3002,9 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             JsonObject comp_ev;
             comp_ev["response"] = std::move(final_resp);
             send_resp_sse("response.completed", std::move(comp_ev));
+            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                     gen.stats, elapsed_ms(),
+                                     final_parsed.tool_calls.empty() ? gen.finish_reason : "tool_calls");
             break;
         }
 
@@ -2861,7 +3063,11 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 if (!stream) {
                     bool req_cancelled = false;
                     GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
-                    if (req_cancelled) break;
+                    if (req_cancelled) {
+                        record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                                 gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                        break;
+                    }
                     JsonObject resp;
                     resp["model"] = mmeta.model_name;
                     resp["response"] = gen.text;
@@ -2869,6 +3075,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     resp["prompt_eval_count"] = static_cast<int64_t>(gen.stats.prompt_tokens);
                     resp["eval_count"] = static_cast<int64_t>(gen.stats.completion_tokens);
                     send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                             gen.stats, elapsed_ms(), gen.finish_reason);
                     if (!stay_alive) break;
                     continue;
                 }
@@ -2896,7 +3104,11 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     }
                     return true;
                 });
-                if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
+                if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                             gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                    break;
+                }
                 JsonObject done_obj;
                 done_obj["model"] = mmeta.model_name;
                 done_obj["response"] = "";
@@ -2904,13 +3116,19 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 done_obj["prompt_eval_count"] = static_cast<int64_t>(gen.stats.prompt_tokens);
                 done_obj["eval_count"] = static_cast<int64_t>(gen.stats.completion_tokens);
                 write_all(out_fd, JsonValue(std::move(done_obj)).dump() + "\n");
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                         gen.stats, elapsed_ms(), gen.finish_reason);
                 break;
             }
 
             if (!stream) {
                 bool req_cancelled = false;
                 GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
-                if (req_cancelled) break;
+                if (req_cancelled) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                             gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                    break;
+                }
                 JsonObject choice;
                 choice["index"] = 0;
                 choice["text"] = gen.text;
@@ -2930,6 +3148,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     root["x_photon_metrics"] = make_photon_metrics_json(gen.stats);
                 }
                 send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                         gen.stats, elapsed_ms(), gen.finish_reason);
                 if (!stay_alive) break;
                 continue;
             }
@@ -2986,6 +3206,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
             send_cmpl_chunk("", JsonValue(gen.finish_reason), JsonValue(make_usage_json(gen.stats)));
             write_all(out_fd, "data: [DONE]\n\n");
+            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                     gen.stats, elapsed_ms(), gen.finish_reason);
             break;
         }
 
@@ -3087,7 +3309,11 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 if (!stream) {
                     bool req_cancelled = false;
                     GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
-                    if (req_cancelled) break;
+                    if (req_cancelled) {
+                        record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                                 gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                        break;
+                    }
                     JsonObject msg;
                     msg["role"] = "assistant";
                     msg["content"] = gen.text;
@@ -3098,6 +3324,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     resp["prompt_eval_count"] = static_cast<int64_t>(gen.stats.prompt_tokens);
                     resp["eval_count"] = static_cast<int64_t>(gen.stats.completion_tokens);
                     send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                             gen.stats, elapsed_ms(), gen.finish_reason);
                     if (!stay_alive) break;
                     continue;
                 }
@@ -3128,7 +3356,11 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                     }
                     return true;
                 });
-                if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
+                if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                             gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                    break;
+                }
 
                 JsonObject final_msg;
                 final_msg["role"] = "assistant";
@@ -3140,6 +3372,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 done_obj["prompt_eval_count"] = static_cast<int64_t>(gen.stats.prompt_tokens);
                 done_obj["eval_count"] = static_cast<int64_t>(gen.stats.completion_tokens);
                 write_all(out_fd, JsonValue(std::move(done_obj)).dump() + "\n");
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                         gen.stats, elapsed_ms(), gen.finish_reason);
                 break;
             }
 
@@ -3149,12 +3383,18 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 try {
                     gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
+                                             GenerationStats{}, elapsed_ms(), "error", e.what());
                     send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                       "invalid_request_error", "generation_failed", stay_alive);
                     if (!stay_alive) break;
                     continue;
                 }
-                if (req_cancelled) break;
+                if (req_cancelled) {
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                             gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
+                    break;
+                }
                 std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
                 ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
 
@@ -3192,6 +3432,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 }
 
                 send_json_response(out_fd, 200, "OK", JsonValue(std::move(root)), stay_alive);
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                         gen.stats, elapsed_ms(), gen.finish_reason);
                 if (!stay_alive) break;
                 continue;
             }
@@ -3374,6 +3616,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
+                                         gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
                 break;
             }
 
@@ -3404,6 +3648,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             }
 
             write_all(out_fd, "data: [DONE]\n\n");
+            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                     gen.stats, elapsed_ms(), gen.finish_reason);
             break;
         }
 

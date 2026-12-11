@@ -51,12 +51,14 @@ public:
         const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const override;
 
     std::string inspect_report() const override;
+    EngineTelemetry telemetry_snapshot() const override;
 
     void request_abort_async_safe() noexcept override;
     void request_shutdown() override;
 
     // Clears cached prefix KV states across all active/idle slots and virtual Radix cache nodes
-    void clear_prefix_cache() const;
+    void clear_prefix_cache() const override;
+    void cancel_active_requests() const override;
 
     // Returns number of resident virtual Radix KV cache snapshots
     size_t radix_cache_entry_count() const;
@@ -178,6 +180,14 @@ private:
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
     mutable std::atomic<bool> abort_requested_{false};
+    mutable std::mutex telemetry_mutex_;
+    mutable EngineTelemetry live_telemetry_;
+    mutable std::vector<std::chrono::steady_clock::time_point> slot_t_start_;
+    mutable std::vector<std::chrono::steady_clock::time_point> slot_t_after_prefill_;
+    mutable std::atomic<size_t> radix_entry_count_atomic_{0};
+    mutable std::atomic<size_t> pending_count_atomic_{0};
+    size_t radix_capacity_ = 0;
+    size_t kv_pool_bytes_ = 0;
     struct AbortContext {
         const std::atomic<bool>* global_abort = nullptr;
         std::atomic<const std::atomic<bool>*> req_cancel{nullptr};

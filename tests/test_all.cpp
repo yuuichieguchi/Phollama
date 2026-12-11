@@ -9,8 +9,11 @@
 #include "phollama/registry.hpp"
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/server.hpp"
+#include "phollama/telemetry.hpp"
 #include "phollama/tensor.hpp"
 #include "phollama/tokenizer.hpp"
+#include "phollama/tui.hpp"
+#include "phollama/version.hpp"
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 #include "ggml.h"
@@ -3356,6 +3359,209 @@ void test_mtp_helpers_and_engine_flag(const std::string& tmp_dir) {
 }
 #endif
 
+void test_version_telemetry_and_tui(const std::string& cli_bin, const std::string& tmp_dir) {
+    std::cout << "[27/27] Testing version CLI, /v1/telemetry, control endpoints, KvDiskCache::list_entries, and TUI rendering...\n";
+
+    // 1. CLI --version output check
+    if (!cli_bin.empty()) {
+        std::string cmd = "\"" + cli_bin + "\" --version";
+        FILE* fp = ::popen(cmd.c_str(), "r");
+        CHECK(fp != nullptr);
+        char buf[256]{};
+        std::string out;
+        while (std::fgets(buf, sizeof(buf), fp) != nullptr) {
+            out += buf;
+        }
+        int rc = ::pclose(fp);
+        CHECK(rc == 0);
+        std::string expected = std::string("Phollama v") + std::string(phollama::version_string());
+        CHECK(out.find(expected) != std::string::npos);
+    }
+
+    // 2. KvDiskCache::list_entries ordering
+    {
+        std::string kv_dir = tmp_dir + "/kv_list_test";
+        phollama::KvDiskCache cache(kv_dir, 0x123456789ABCDEF0ULL, 1024ULL * 1024ULL);
+        CHECK(cache.save_entry({1, 2, 3}, {10, 20}, false));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(cache.save_entry({1, 2, 3, 4, 5}, {30, 40, 50}, true));
+        auto entries = cache.list_entries(10);
+        CHECK(entries.size() == 2);
+        CHECK(entries[0].tokens.size() == 5);
+        CHECK(entries[0].is_hybrid_recurrent == true);
+        CHECK(entries[1].tokens.size() == 3);
+    }
+
+    // 3. /health, /v1/telemetry JSON round-trip, request history & auth on /v1/cache/clear and /v1/cancel
+    {
+        std::string phuf_path = tmp_dir + "/tui_test.phuf";
+        phollama::create_toy_phuf_model(phuf_path, phollama::DType::F32, 77);
+        phollama::ModelRegistry reg;
+        reg.register_model(phuf_path, "tui-toy", true);
+
+        phollama::ServerConfig cfg;
+        cfg.api_key = "secret-tui-key";
+        phollama::HttpServer srv(reg, cfg);
+
+        // /health is unauthenticated and includes version + uptime_sec
+        std::string health_raw = http_request_socketpair(srv,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        CHECK(health_raw.find("200 OK") != std::string::npos);
+        size_t hbody_pos = health_raw.find("\r\n\r\n");
+        CHECK(hbody_pos != std::string::npos);
+        phollama::JsonValue health_json = phollama::JsonValue::parse(health_raw.substr(hbody_pos + 4));
+        CHECK(health_json.at_or_null("version").as_string() == phollama::version_string());
+        CHECK(health_json.at_or_null("uptime_sec").as_double(-1.0) >= 0.0);
+
+        // Unauthorized /v1/telemetry, /v1/cache/clear, /v1/cancel return 401
+        std::string unauth_tel = http_request_socketpair(srv,
+            "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        CHECK(unauth_tel.find("401 Unauthorized") != std::string::npos);
+        std::string unauth_clr = http_request_socketpair(srv,
+            "POST /v1/cache/clear HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        CHECK(unauth_clr.find("401 Unauthorized") != std::string::npos);
+        std::string unauth_can = http_request_socketpair(srv,
+            "POST /v1/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        CHECK(unauth_can.find("401 Unauthorized") != std::string::npos);
+
+        // Authorized POST /v1/cache/clear and POST /v1/cancel
+        std::string auth_hdr = "Authorization: Bearer secret-tui-key\r\n";
+        std::string ok_clr = http_request_socketpair(srv,
+            "POST /v1/cache/clear HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        CHECK(ok_clr.find("200 OK") != std::string::npos);
+        std::string ok_can = http_request_socketpair(srv,
+            "POST /v1/cancel HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        CHECK(ok_can.find("200 OK") != std::string::npos);
+
+        // Run a /v1/chat/completions and /v1/messages request and verify both appear in /v1/telemetry
+        std::string chat_body = R"({"model":"tui-toy","messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"temperature":0})";
+        std::string chat_resp = http_request_socketpair(srv,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr +
+            "Content-Type: application/json\r\nContent-Length: " + std::to_string(chat_body.size()) +
+            "\r\nConnection: close\r\n\r\n" + chat_body);
+        CHECK(chat_resp.find("200 OK") != std::string::npos);
+
+        std::string msg_body = R"({"model":"tui-toy","messages":[{"role":"user","content":"Hello"}],"max_tokens":4,"temperature":0})";
+        std::string msg_resp = http_request_socketpair(srv,
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr +
+            "Content-Type: application/json\r\nContent-Length: " + std::to_string(msg_body.size()) +
+            "\r\nConnection: close\r\n\r\n" + msg_body);
+        CHECK(msg_resp.find("200 OK") != std::string::npos);
+
+        std::string tel_raw = http_request_socketpair(srv,
+            "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + "Connection: close\r\n\r\n");
+        CHECK(tel_raw.find("200 OK") != std::string::npos);
+        size_t tbody_pos = tel_raw.find("\r\n\r\n");
+        CHECK(tbody_pos != std::string::npos);
+        phollama::JsonValue tel_json = phollama::JsonValue::parse(tel_raw.substr(tbody_pos + 4));
+        phollama::ServerTelemetrySnapshot snap = phollama::telemetry_from_json(tel_json);
+
+        CHECK(snap.version == phollama::version_string());
+        CHECK(snap.default_model == "tui-toy");
+        CHECK(snap.models_registered == 1);
+        CHECK(snap.models_loaded == 1);
+        CHECK(snap.models.size() == 1);
+        CHECK(snap.recent_requests.size() == 2);
+        CHECK(snap.recent_requests[0].path == "/v1/messages");
+        CHECK(snap.recent_requests[1].path == "/v1/chat/completions");
+        CHECK(snap.system.sys_mem_total_bytes > 0 || snap.system.rss_bytes > 0);
+
+        // JSON round-trip equivalence
+        phollama::JsonValue rt_json = phollama::telemetry_to_json(snap);
+        phollama::ServerTelemetrySnapshot snap2 = phollama::telemetry_from_json(rt_json);
+        CHECK(snap2.version == snap.version);
+        CHECK(snap2.recent_requests.size() == snap.recent_requests.size());
+        CHECK(snap2.models.size() == snap.models.size());
+    }
+
+    // 4. ScreenBuffer UTF-8/CJK width & diff ANSI tests
+    {
+        CHECK(phollama::utf8_display_width("abc") == 3);
+        CHECK(phollama::utf8_display_width("日本語") == 6);
+        CHECK(phollama::utf8_display_width("┌─┐") == 3);
+
+        phollama::ScreenBuffer b1(40, 10);
+        phollama::ScreenBuffer b2(40, 10);
+        b1.put_text(1, 1, 20, "日本語テストABC");
+        b2.put_text(1, 1, 20, "日本語テストABC");
+        CHECK(b1.diff_ansi(b2).empty());
+        CHECK(b1.to_plain_text().find("日本語テストABC") != std::string::npos);
+
+        b2.put_text(1, 2, 10, "CHANGED");
+        std::string diff = b2.diff_ansi(b1);
+        CHECK(!diff.empty());
+        CHECK(diff.find("CHANGED") != std::string::npos);
+    }
+
+    // 5. Headless render_server_tui_frame across all 3 tabs and sizes (140x40, 80x24, 60x18)
+    {
+        phollama::ServerTelemetrySnapshot snap;
+        snap.version = std::string(phollama::version_string());
+        snap.endpoint = "http://127.0.0.1:11435";
+        snap.default_model = "qwen4:35b-a3b";
+        snap.uptime_sec = 3725.0;
+        snap.models_registered = 1;
+        snap.models_loaded = 1;
+        snap.system.sys_mem_total_bytes = 32ULL * 1024 * 1024 * 1024;
+        snap.system.sys_mem_used_bytes = 22ULL * 1024 * 1024 * 1024;
+        snap.system.phys_footprint_bytes = 12ULL * 1024 * 1024 * 1024;
+        snap.system.rss_bytes = 11ULL * 1024 * 1024 * 1024;
+        snap.system.vm_swapouts_delta = 0;
+        snap.system.disk_read_mb_per_sec = 1240.5;
+        snap.engine.model_name = "qwen4:35b-a3b";
+        snap.engine.architecture = "qwen4exp";
+        snap.engine.backend = "Metal + llama.cpp";
+        snap.engine.quantization = "NVFP4";
+        snap.engine.n_slots = 1;
+        snap.engine.active_slots = 1;
+        snap.engine.n_ctx_per_slot = 32768;
+        snap.engine.cache_type_k = "q8_0";
+        snap.engine.cache_type_v = "q8_0";
+        snap.engine.kv_bytes = 476ULL * 1024 * 1024;
+        snap.engine.radix_entries = 2;
+        snap.engine.radix_capacity = 16;
+        snap.engine.disk_kv_enabled = true;
+        snap.engine.disk_kv_dir = "/tmp/kv";
+        snap.engine.disk_kv_entries = 1;
+        snap.engine.disk_kv_bytes = 512ULL * 1024 * 1024;
+        snap.engine.disk_kv_max_bytes = 4096ULL * 1024 * 1024;
+        snap.engine.moe_offload_active = true;
+        snap.engine.moe_cache_bytes = 4096ULL * 1024 * 1024;
+        snap.engine.mtp_enabled = true;
+        snap.engine.total_drafted_tokens = 100;
+        snap.engine.total_accepted_draft_tokens = 88;
+        snap.engine.last_prefill_tps = 74.3;
+        snap.engine.last_decode_tps = 3.30;
+        snap.engine.slots.push_back({0, phollama::SlotPhase::Prefill, 4531, 4506, 4518, 4518, 32768, 0, 128, 0, true, true, 12000.0, 0.0, 74.3, 0, 0});
+        snap.engine.disk_kv_list.push_back({"abcd_4506.kvcache", 4506, 512ULL * 1024 * 1024, true});
+        snap.models.push_back({"qwen4:35b-a3b", "qwen4exp", "ollama", "NVFP4", 32768, 17ULL * 1024 * 1024 * 1024, true, "/Volumes/AI/models/qwen4"});
+        snap.recent_requests.push_back({1, 1700000000000LL, "POST", "/v1/messages", "qwen4:35b-a3b", 200, 4531, 4506, 128, 42, true, true, 18380.0, 41540.0, 60260.0, 3.08, 78, 71, "tool_use", ""});
+        snap.decode_tps_history = {2.8, 3.1, 3.3, 3.08};
+        snap.recent_logs = {"10:02:14 [phollama] req: prompt=4531 tok (cached=4506 (disk))"};
+
+        for (auto tab : {phollama::TuiTab::Overview, phollama::TuiTab::Requests, phollama::TuiTab::ModelsCache}) {
+            for (auto sz : std::vector<std::pair<int, int>>{{140, 40}, {80, 24}, {60, 18}}) {
+                phollama::ScreenBuffer sbuf(sz.first, sz.second);
+                phollama::TuiState tst;
+                tst.active_tab = tab;
+                tst.toast_message = "OK";
+                phollama::render_server_tui_frame(sbuf, snap, tst);
+                std::string plain = sbuf.to_plain_text();
+                CHECK(plain.find("Phollama v") != std::string::npos);
+                CHECK(plain.find("[1]Overview") != std::string::npos);
+                if (tab == phollama::TuiTab::Overview) {
+                    CHECK(plain.find("PREFILL") != std::string::npos);
+                    CHECK(plain.find("Swap +0") != std::string::npos);
+                } else if (tab == phollama::TuiTab::Requests) {
+                    CHECK(plain.find("/v1/messages") != std::string::npos);
+                } else {
+                    CHECK(plain.find("abcd_4506.kvcache") != std::string::npos);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3421,6 +3627,7 @@ int main(int argc, char** argv) {
     test_layer_major_prefill_equivalence(tmp_dir);
     test_mtp_helpers_and_engine_flag(tmp_dir);
 #endif
+    test_version_telemetry_and_tui(argc >= 2 ? argv[1] : "", tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
