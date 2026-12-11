@@ -16,7 +16,7 @@ All notable changes to Phollama are documented in this file.
   - Added non-blocking `LlamaEngine::telemetry_snapshot()` and `KvDiskCache::list_entries()`.
 - **Version Management & GitHub Release Automation**:
   - Added `VERSION`, `include/phollama/version.hpp`, and `Phollama --version` / `-v` / `version`.
-  - Added `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `scripts/release.sh` for automated Apple Silicon release packaging and SHA-256 checksums.
+  - Added `scripts/release.sh` for automated Apple Silicon release packaging, SHA-256 checksums, tagging, and GitHub Release publishing.
 
 ## [0.2.0] - 2026-12-11
 

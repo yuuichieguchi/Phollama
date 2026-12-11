@@ -309,7 +309,6 @@ python3 scripts/export_pytorch_to_safetensors.py \
    ```sh
    ./scripts/release.sh <ver> --publish
    ```
-   Or push the annotated tag (`git tag -a v<ver> -m "Phollama v<ver>" && git push origin main v<ver>`) to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically on `macos-15`.
 
 ## License
 
