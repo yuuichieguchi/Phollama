@@ -3559,6 +3559,42 @@ void test_version_telemetry_and_tui(const std::string& cli_bin, const std::strin
                 }
             }
         }
+
+        // 6. Left/Right, h/l, Shift+Tab, SS3 arrows, and footer mouse tab clicks
+        phollama::TuiState nav;
+        CHECK(nav.active_tab == phollama::TuiTab::Overview);
+        std::string seq = "\x1b[C"; // Right arrow -> Requests
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::Requests);
+        seq = "\x1bOC"; // SS3 Right -> ModelsCache
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::ModelsCache);
+        seq = "l"; // l -> wraps to Overview
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::Overview);
+        seq = "\x1b[D"; // Left arrow -> wraps to ModelsCache
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::ModelsCache);
+        seq = "\x1bOD"; // SS3 Left -> Requests
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::Requests);
+        seq = "h"; // h -> Overview
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::Overview);
+        seq = "\x1b[Z"; // Shift+Tab -> wraps to ModelsCache
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::ModelsCache);
+
+        // SGR mouse click on footer row (row 24): [2]Requests (mx=15), [3]Models&Cache (mx=30), [1]Overview (mx=5)
+        seq = "\x1b[<0;15;24M";
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::Requests);
+        seq = "\x1b[<0;30;24M";
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::ModelsCache);
+        seq = "\x1b[<0;5;24M";
+        CHECK(phollama::tui_apply_key_sequence_for_test(seq, nav, snap, 24));
+        CHECK(nav.active_tab == phollama::TuiTab::Overview);
     }
 }
 

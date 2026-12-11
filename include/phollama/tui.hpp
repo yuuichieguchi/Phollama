@@ -101,6 +101,11 @@ void render_server_tui_frame(ScreenBuffer& buf,
                              const ServerTelemetrySnapshot& snap,
                              const TuiState& state);
 
+bool tui_apply_key_sequence_for_test(std::string& buf,
+                                     TuiState& state,
+                                     const ServerTelemetrySnapshot& snap,
+                                     int rows = 24);
+
 int run_server_tui(HttpServer& server, int refresh_ms = 100);
 int run_remote_tui(const RemoteTuiConfig& cfg);
 

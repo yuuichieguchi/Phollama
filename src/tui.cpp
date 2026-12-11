@@ -228,6 +228,7 @@ enum class KeyAction {
     Tab2,
     Tab3,
     TabNext,
+    TabPrev,
     ClearCache,
     CancelActive,
     TogglePause,
@@ -237,7 +238,7 @@ enum class KeyAction {
     PageDown,
 };
 
-KeyAction parse_key_sequence(std::string& buf) {
+KeyAction parse_key_sequence(std::string& buf, int rows = 0) {
     if (buf.empty()) return KeyAction::None;
     unsigned char c = static_cast<unsigned char>(buf[0]);
     if (c == 3 || c == 'q' || c == 'Q') { // Ctrl+C or q
@@ -248,6 +249,8 @@ KeyAction parse_key_sequence(std::string& buf) {
     if (c == '2') { buf.erase(0, 1); return KeyAction::Tab2; }
     if (c == '3') { buf.erase(0, 1); return KeyAction::Tab3; }
     if (c == '\t') { buf.erase(0, 1); return KeyAction::TabNext; }
+    if (c == 'h' || c == 'H') { buf.erase(0, 1); return KeyAction::TabPrev; }
+    if (c == 'l' || c == 'L') { buf.erase(0, 1); return KeyAction::TabNext; }
     if (c == 'c' || c == 'C') { buf.erase(0, 1); return KeyAction::ClearCache; }
     if (c == 'x' || c == 'X') { buf.erase(0, 1); return KeyAction::CancelActive; }
     if (c == 'p' || c == 'P') { buf.erase(0, 1); return KeyAction::TogglePause; }
@@ -256,6 +259,16 @@ KeyAction parse_key_sequence(std::string& buf) {
 
     if (c == '\x1b') {
         if (buf.size() == 1) return KeyAction::None; // wait briefly or single ESC
+        if (buf[1] == 'O') {
+            if (buf.size() < 3) return KeyAction::None;
+            char code = buf[2];
+            buf.erase(0, 3);
+            if (code == 'A') return KeyAction::Up;
+            if (code == 'B') return KeyAction::Down;
+            if (code == 'C') return KeyAction::TabNext;
+            if (code == 'D') return KeyAction::TabPrev;
+            return KeyAction::None;
+        }
         if (buf[1] == '[') {
             // SGR mouse: \x1b[<btn;x;yM
             if (buf.size() >= 3 && buf[2] == '<') {
@@ -264,12 +277,19 @@ KeyAction parse_key_sequence(std::string& buf) {
                     if (buf.size() > 32) buf.clear();
                     return KeyAction::None;
                 }
+                char term_ch = buf[end];
                 std::string body = buf.substr(3, end - 3);
                 buf.erase(0, end + 1);
-                int btn = 0;
-                if (std::sscanf(body.c_str(), "%d", &btn) == 1) {
+                int btn = 0, mx = 0, my = 0;
+                int parsed = std::sscanf(body.c_str(), "%d;%d;%d", &btn, &mx, &my);
+                if (parsed >= 1) {
                     if (btn == 64) return KeyAction::Up;
                     if (btn == 65) return KeyAction::Down;
+                    if (parsed == 3 && btn == 0 && term_ch == 'M' && rows > 0 && my == rows) {
+                        if (mx >= 2 && mx <= 12) return KeyAction::Tab1;
+                        if (mx >= 14 && mx <= 24) return KeyAction::Tab2;
+                        if (mx >= 26 && mx <= 40) return KeyAction::Tab3;
+                    }
                 }
                 return KeyAction::None;
             }
@@ -277,6 +297,9 @@ KeyAction parse_key_sequence(std::string& buf) {
                 char code = buf[2];
                 if (code == 'A') { buf.erase(0, 3); return KeyAction::Up; }
                 if (code == 'B') { buf.erase(0, 3); return KeyAction::Down; }
+                if (code == 'C') { buf.erase(0, 3); return KeyAction::TabNext; }
+                if (code == 'D') { buf.erase(0, 3); return KeyAction::TabPrev; }
+                if (code == 'Z') { buf.erase(0, 3); return KeyAction::TabPrev; }
                 if (code == '5' && buf.size() >= 4 && buf[3] == '~') { buf.erase(0, 4); return KeyAction::PageUp; }
                 if (code == '6' && buf.size() >= 4 && buf[3] == '~') { buf.erase(0, 4); return KeyAction::PageDown; }
                 if (std::isdigit(static_cast<unsigned char>(code))) {
@@ -310,6 +333,9 @@ void apply_nav_action(KeyAction act, TuiState& state, const ServerTelemetrySnaps
         case KeyAction::Tab3: state.active_tab = TuiTab::ModelsCache; break;
         case KeyAction::TabNext:
             state.active_tab = static_cast<TuiTab>((static_cast<int>(state.active_tab) + 1) % 3);
+            break;
+        case KeyAction::TabPrev:
+            state.active_tab = static_cast<TuiTab>((static_cast<int>(state.active_tab) + 2) % 3);
             break;
         case KeyAction::TogglePause:
             state.paused = !state.paused;
@@ -828,7 +854,7 @@ void render_header_and_footer(ScreenBuffer& buf,
     put_tab(TuiTab::Requests, "[2]Requests");
     put_tab(TuiTab::ModelsCache, "[3]Models&Cache");
 
-    std::string actions = "[c]ClearKV [x]Cancel [p]" + std::string(state.paused ? "Resume" : "Pause") + " [q]Quit";
+    std::string actions = "[←/→]Tab [c]ClearKV [x]Cancel [p]" + std::string(state.paused ? "Resume" : "Pause") + " [q]Quit";
     if (cx + 2 < W) {
         buf.put_text(cx, fy, W - cx, actions, kColMuted, kColHeaderBg, 0);
         cx += static_cast<int>(utf8_display_width(actions)) + 1;
@@ -1371,6 +1397,16 @@ void render_server_tui_frame(ScreenBuffer& buf,
     }
 }
 
+bool tui_apply_key_sequence_for_test(std::string& buf,
+                                     TuiState& state,
+                                     const ServerTelemetrySnapshot& snap,
+                                     int rows) {
+    KeyAction act = parse_key_sequence(buf, rows);
+    if (act == KeyAction::None) return false;
+    apply_nav_action(act, state, snap);
+    return true;
+}
+
 int run_server_tui(HttpServer& server, int refresh_ms) {
     refresh_ms = std::clamp(refresh_ms, 50, 2000);
     ScopedStderrCapture stderr_capture;
@@ -1409,7 +1445,7 @@ int run_server_tui(HttpServer& server, int refresh_ms) {
             if (n > 0) {
                 input_buf.append(rbuf, static_cast<size_t>(n));
                 while (!input_buf.empty()) {
-                    KeyAction act = parse_key_sequence(input_buf);
+                    KeyAction act = parse_key_sequence(input_buf, rows);
                     if (act == KeyAction::None) break;
                     if (act == KeyAction::Quit) {
                         return 0;
@@ -1513,7 +1549,7 @@ int run_remote_tui(const RemoteTuiConfig& cfg) {
             if (n > 0) {
                 input_buf.append(rbuf, static_cast<size_t>(n));
                 while (!input_buf.empty()) {
-                    KeyAction act = parse_key_sequence(input_buf);
+                    KeyAction act = parse_key_sequence(input_buf, rows);
                     if (act == KeyAction::None) break;
                     if (act == KeyAction::Quit) return 0;
                     if (act == KeyAction::ClearCache) {
