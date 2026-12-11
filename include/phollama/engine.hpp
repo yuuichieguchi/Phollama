@@ -135,6 +135,7 @@ struct EngineLoadOptions {
     int32_t n_cpu_moe = 0;            // Keep first N layers' MoE routed experts on CPU (0 = off)
     size_t moe_cache_mib = 0;         // Adaptive GPU VRAM hot-expert cache size in MiB (0 = off)
     float moe_cache_cpu_share = 0.5f; // Fraction [0..1] of MoE cache misses computed in-place on CPU in parallel
+    std::string moe_quant = "none";   // In-memory MoE expert quantization (none, auto, mixed, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)
     std::vector<std::string> tensor_buft_overrides; // Custom <regex>=<buft> tensor placement overrides
     std::string load_mode = "auto";   // auto, mmap, mlock, mmap+mlock, dio, none
     std::string lazy_mode = "auto";   // auto, on, off (on-demand SSD row reads for large lookup tensors)

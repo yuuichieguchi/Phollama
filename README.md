@@ -57,7 +57,12 @@ Omit `-p` on a terminal to launch an interactive streaming chat REPL with `.gguf
 # Any GGUF or HuggingFace SafeTensors model directory
 Phollama run ./models/model.gguf
 
-# Or a 35B MoE (`qwen4:35b-a3b`, 17.28 GiB lossless NVFP4) on a 32 GiB Mac
+# Or a 35B MoE (`qwen4:35b-a3b`, 33.43 GiB) GPU-resident on a 32 GiB Mac (5x–6x faster decode, 0 MB/s SSD reads)
+Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --moe-quant auto --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 4096 --parallel 1
+
+# Or lossless 17.28 GiB NVFP4 with MoE CPU+GPU cache if RAM is shared heavily
 Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048
@@ -66,11 +71,11 @@ Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
 ### 2. Run the Server + Live TUI & Attach Chat Without Reloading (`Phollama serve` + `Phollama chat`)
 
 ```sh
-# Terminal 1: Start inference server + live monitoring TUI
+# Terminal 1: Start GPU-resident 35B MoE server + live monitoring TUI (13.2–16.0 tok/s, zero disk duplication)
 Phollama serve \
   --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
-  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --port 11435 --ollama-compat --parallel 1 --ctx-size 4096 \
+  --moe-quant auto --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
   --tui
@@ -81,6 +86,19 @@ Phollama chat --url http://127.0.0.1:11435
 
 - **Controls & Output**: Streams live `<think>` reasoning + per-turn Radix/Disk KV hit, decode `tok/s`, and MTP metrics; supports UTF-8 editing, `Shift+Enter` / `"""` multiline input, `Ctrl-C` to cancel generation without exiting, and `Ctrl-D` or `/exit` to quit.
 - **Slash Commands & Flags**: `/clear` (reset history + Radix KV cache), `/system [text|off]`, `/think [on|off|hide]`, `/temp <f>`, `/max-tokens <n>`, `/models`, `/model <id>` (server mode), `/stats [on|off]`, `/exit`; flags `--no-think`, `--hide-think`, `--no-stats`, `--socket <uds.sock>`, `--interactive`.
+
+## GPU-Resident Streaming MoE Quantization (`--moe-quant`): Up to 6x Faster 35B Decode From External USB SSD
+
+When a 35B MoE model (`qwen4:35b-a3b`, `33.43 GiB`) lives on an external USB SSD, even a 4 GiB hot-expert cache hits a `~169 MB/s` random-read SSD ceiling (`2.60–2.85 tok/s` decode). `--moe-quant` eliminates that bottleneck **without duplicating model files on disk**: at load time it streams routed MoE expert tensors via `F_NOCACHE=1` `pread` directly into compact Metal GPU buffers (`q3_k`, `mixed`, `q2_k`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `q2_0`) using fast analytical multi-core quantizers, while keeping dense attention/MTP layers lossless and the `10.72 GiB` PLE table lazy-streamed via Direct I/O.
+
+Measured on **Apple M1 Pro (32 GiB Unified Memory)** with `qwen4:35b-a3b` on an **external USB SSD** (`--lazy-mode on --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 4096 --parallel 1`):
+
+| Mode | MoE Experts | Peak Footprint | Streaming Load | Short Prefill | Decode Speed | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Lossless NVFP4 (`--cpu-moe --moe-cache-mib 4096`) | `17.28 GiB` (SSD + Cache) | `9.50 GiB` | `~71 s` | `9.5–22.9 s` | `2.60–2.85 tok/s` | Baseline (`~169 MB/s` SSD reads) |
+| **`--moe-quant q3_k`** (**`auto` default**) | **`12.89 GiB` GPU** | `16.73 GiB` | `71.2 s` | **`1.24 s`** (`31` tok) | **`13.17 tok/s`** (**4.6x–5.1x**) | Preserves coding & Japanese precision (`0` SSD decode reads) |
+| **`--moe-quant mixed`** (`Q2_K` up + `Q3_K` down) | **`10.86 GiB` GPU** | **`14.70 GiB`** | `68.1 s` | **`0.82–0.95 s`** | **`14.21–15.98 tok/s`** (**5.5x–6.0x**) | Recommended when desktop/IDE apps use >15 GiB RAM |
+| **`--moe-quant q2_k`** | **`9.84 GiB` GPU** | **`13.68 GiB`** | `67.2 s` | **`0.69 s`** | **`16.03 tok/s`** (**5.6x–6.2x**) | Lowest footprint (`<14 GiB` peak) |
 
 ## Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB Mac, 12-Tool Coding-Agent GBNF)
 
@@ -116,37 +134,41 @@ Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 Gi
 
 ## Key Performance Features
 
-Ordered from highest impact on cold prefill latency, warm start, and memory bandwidth:
+Ordered from highest impact on decode throughput, cold prefill latency, warm start, and memory bandwidth:
 
-1. **Weight-Stationary (Layer-Major) Single-Pass Cold Prefill**
+1. **In-Memory Streaming MoE Quantization (`--moe-quant <auto|q3_k|mixed|q2_k|iq2_s|iq2_xs|iq2_xxs|q2_0>`)**
+   - Streams routed MoE experts from SafeTensors blobs with `F_NOCACHE=1` `pread` and fast analytical quantizers directly into Metal GPU unified memory—zero GGUF conversion, zero disk duplication, and zero OS page-cache bloat.
+   - Fits all 10,240 experts of `qwen4:35b-a3b` inside 32 GiB Unified Memory (`13.68–16.73 GiB` peak footprint), boosting external-SSD decode from `2.60–2.85 tok/s` to **`13.17–16.03 tok/s`** (`0.0 MB/s` decode SSD reads) while keeping dense attention/MTP lossless.
+
+2. **Weight-Stationary (Layer-Major) Single-Pass Cold Prefill**
    - Splits long multi-microbatch prompts (`--batch-size <ubatch>`, logical `n_batch` up to `32,768`) into a 3-stage pipeline (`PRELUDE` → layer-by-layer `SINGLE` with a reusable GPU `stationary_buf` → `EPILOGUE`) for `qwen4exp` and `qwen3moe`.
    - Reads and uploads each layer's routed MoE expert weights **once** across all prompt microbatches instead of once per microbatch, paired with async `L+1` layer prefetch while preserving bit-exact greedy equivalence (toggleable via `PHOLLAMA_LAYER_MAJOR_PREFILL=0`).
 
-2. **Persistent Disk-Backed Radix KV Cache & Cross-Slot Prefix Sharing**
+3. **Persistent Disk-Backed Radix KV Cache & Cross-Slot Prefix Sharing**
    - **Cross-Process Disk Persistence (`PHKV0001`)**: Automatically saves prefilled prompt KV/state blobs to `~/.cache/phollama/kv` (configurable via `--kv-cache-dir`, `--kv-cache-max-mib`, `--no-persist-kv`) using FNV-1a integrity checksums, atomic `fsync` + `rename` writes, and directory-wide LRU eviction.
    - **System-Prompt Boundary Checkpointing**: For non-rollbackable hybrid recurrent models (`qwen4exp`), captures clean prefix checkpoints at conversation turn boundaries (`llama_set_prefill_checkpoint`) so subsequent restarts skip cold prefill on shared system prompts with `(disk)` cache hits.
    - **In-Memory Zero-Copy Radix Forking (`llama_memory_seq_cp`)**: Shares common system prompts and multi-turn prefixes across concurrent/idle slots and a virtual Radix pool (`--radix-seqs <N>`) with cold-start coalescing and automatic LRU eviction.
 
-3. **macOS Direct-I/O Expert Streaming, Zero-Copy Metal Staging & Predictive MoE Caching**
+4. **macOS Direct-I/O Expert Streaming, Zero-Copy Metal Staging & Predictive MoE Caching**
    - Keeps dense attention, routers, and quantized KV on Metal GPU while pinning cold MoE expert tensors to `mmap` host RAM (`--cpu-moe`, `--moe-cache-mib <MiB>`, `--lazy-mode on`).
    - Streams cold experts on macOS with **Selective Direct I/O (`F_NOCACHE=1` on prefill & cached-slot misses, `F_NOCACHE=0` on transient GPU scratch misses)** via an 8-thread parallel `pread` pool (`32 × 2 MiB` pinned slots), paired with Metal mapped host-pointer zero-copy staging, transient GPU scratch slots for `max_batch=64` warm prefill batching, score-ordered prefill seeding from the stationary GPU buffer, and host-RAM capture of small `<=64 KiB/expert` `down_scales`.
    - Overlaps GPU execution with **HC-aware next-layer expert predictive prefetch** (`>76%–80%` hit rate during decode/MTP verification) and streams `10+ GiB` sharded PLE embedding tables (`per_layer_token_embd.weight`) via Direct I/O (`F_NOCACHE=1` `pread` + `64 MiB` striped row cache) without polluting the OS page cache.
 
-4. **Native Zero-Copy SafeTensors & Embedded Metal MLX Kernels (`MLX_NVFP4` / `MLX_MXFP8`)**
+5. **Native Zero-Copy SafeTensors & Embedded Metal MLX Kernels (`MLX_NVFP4` / `MLX_MXFP8`)**
    - Directly discovers and `mmap`s HuggingFace SafeTensors directories and Ollama SafeTensors stores (`manifests/`・`manifests-v2/` + `blobs/`) with **zero GGUF conversion** and **zero disk duplication**.
    - Executes quantized `nvfp4` (`GGML_TYPE_MLX_NVFP4`) and `mxfp8` (`GGML_TYPE_MLX_MXFP8`) weights natively in compiled Metal GPU shaders (`GGML_METAL_EMBED_LIBRARY=ON`: `kernel_mul_mv_mlx_*`, coalesced threadgroup FP8 LUT, `ksplit`, and multi-token `ne11=2..4` batched `kernel_mul_mv_mlx_mxfp8_n*_f32`).
 
-5. **Native MTP Self-Speculative Decoding + Adaptive Speculation (`--draft-model`, `--spec-ngram`)**
+6. **Native MTP Self-Speculative Decoding + Adaptive Speculation (`--draft-model`, `--spec-ngram`)**
    - **Built-in MTP (`nextn`) Self-Speculation**: Runs `qwen4exp`'s GPU-resident MTP layer without breaking single-pass layer-major prefill or Disk KV compatibility (`PHKV0001`), using pre-temperature router/logit confidence gating and once-compiled GBNF verification (`84%–91%` draft acceptance on coding-agent tool prompts).
    - **N-gram Prompt Lookup (`--spec-ngram`)** and **Companion Draft Model (`--draft-model <path>`)** with per-slot adaptive draft window scaling (`--spec-draft-max`) and exact greedy/stochastic verification.
 
-6. **KV Cache Quantization, Automatic FlashAttention & Request Cancellation**
+7. **KV Cache Quantization, Automatic FlashAttention & Request Cancellation**
    - Supports `f16`, `bf16`, `f32`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, and `f8_e4m3`, cutting KV memory and attention traffic by `1.88x–2.46x` with automatic FlashAttention and per-request HTTP disconnect cancellation.
 
-7. **Continuous Batching & Apple Silicon P-Core Auto-Scheduling**
+8. **Continuous Batching & Apple Silicon P-Core Auto-Scheduling**
    - Concurrent multi-slot scheduler (`--parallel <N>`) plus automatic `hw.perflevel0.physicalcpu` detection that pins worker threads strictly to Performance cores with OS/IO headroom, eliminating Efficiency-core barrier stalls (`3x–5x` faster than naive thread counts).
 
-8. **Native PHOTON Hierarchical Engine (`Accelerate` AMX/BLAS + ARM NEON)**
+9. **Native PHOTON Hierarchical Engine (`Accelerate` AMX/BLAS + ARM NEON)**
    - High-throughput `.phuf` `mmap` execution (`F32`/`F16`/`Q8_0`) for `RecGen` and `HierGen` hierarchical models.
 
 ## Additional Benchmarks (Apple M1 Pro, 32 GiB)
@@ -202,6 +224,21 @@ Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draf
 Ollama attempts to materialize weights + full runtime buffers across memory, triggering OOM or swap thrashing on `32 GB` unified memory—and on external SSDs, multi-pass prefill repeatedly re-reads multi-gigabyte expert weights until agent clients hit 300s timeouts while restarts wipe prompt KV state. Phollama pins cold experts to `mmap` + Direct I/O (`F_NOCACHE`), runs Weight-Stationary single-pass prefill (`--batch-size 2048`), streams `10+ GiB` PLE tables on demand (`--lazy-mode on`), and restores shared system prompts in seconds from Persistent Disk KV Cache:
 
 ```sh
+# Option A: GPU-resident 13.2–16.0 tok/s with streaming in-memory MoE quantization (--moe-quant auto or mixed)
+./build/Phollama serve \
+  --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --port 11435 \
+  --ollama-compat \
+  --parallel 1 \
+  --ctx-size 4096 \
+  --moe-quant auto \
+  --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --kv-cache-dir ~/.cache/phollama/kv \
+  --kv-cache-max-mib 4096 \
+  --tui
+
+# Option B: Lossless 17.28 GiB NVFP4 with MoE CPU+GPU hot cache (~9.5 GiB footprint)
 ./build/Phollama serve \
   --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --port 11435 \

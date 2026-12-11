@@ -458,6 +458,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     : opts_(opts) {
     ensure_llama_backend(opts_.verbose);
 
+    std::string resolved_moe_quant = "none";
+    if (!normalize_moe_quant_mode(opts_.moe_quant, resolved_moe_quant)) {
+        throw std::runtime_error(
+            "Unsupported --moe-quant mode '" + opts_.moe_quant +
+            "' (expected none, auto, mixed, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+    }
+
     ggml_type req_type_k = parse_kv_ggml_type(opts_.cache_type_k);
     ggml_type req_type_v = parse_kv_ggml_type(opts_.cache_type_v);
     llama_load_mode resolved_load_mode = parse_llama_load_mode(opts_.load_mode, opts_.use_mmap);
@@ -529,7 +536,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     auto load_model_with_params = [&](const llama_model_params& mp) -> llama_model* {
         if (use_native_safetensors) {
             NativeSafeTensorsLoadResult res = load_safetensors_model_native(
-                model_path, mp, opts_.verbose);
+                model_path, mp, opts_.verbose, resolved_moe_quant);
             virtual_weight_bytes = res.total_weight_bytes;
             virtual_trunk_n_elements = res.trunk_n_elements;
             virtual_trunk_n_bytes = res.trunk_n_bytes;
@@ -937,6 +944,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["moe_cpu_offload"] = moe_offload_active_;
     extra["moe_cache_mib"] = static_cast<int64_t>(effective_moe_cache_bytes_ / (1024ULL * 1024ULL));
     extra["moe_cache_cpu_share"] = static_cast<double>(clamped_moe_cpu_share);
+    extra["moe_quant"] = resolved_moe_quant;
     extra["load_mode"] = load_mode_str_;
     extra["lazy_mode"] = lazy_mode_str_;
     if (!mmap_cache_path_.empty()) {
@@ -965,6 +973,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         fp = KvDiskCache::fnv1a64_append(fp, &metadata_.vocab_size, sizeof(metadata_.vocab_size));
         const uint8_t partial_rm_b = supports_partial_seq_rm_ ? 1 : 0;
         fp = KvDiskCache::fnv1a64_append(fp, &partial_rm_b, sizeof(partial_rm_b));
+        if (resolved_moe_quant != "none") {
+            const std::string mq_tag = "|moe_quant=" + resolved_moe_quant;
+            fp = KvDiskCache::fnv1a64_append(fp, mq_tag.data(), mq_tag.size());
+        }
         model_fingerprint_ = fp;
 
         auto push_unique_tok = [&](int32_t tid) {
@@ -1037,6 +1049,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         live_telemetry_.disk_kv_max_bytes = opts_.kv_cache_max_mib * 1024ULL * 1024ULL;
         live_telemetry_.moe_offload_active = moe_offload_active_;
         live_telemetry_.moe_cache_bytes = effective_moe_cache_bytes_;
+        live_telemetry_.moe_quant = resolved_moe_quant;
         live_telemetry_.mtp_enabled = (mtp_ctx_ != nullptr);
         live_telemetry_.spec_ngram = opts_.spec_ngram;
         live_telemetry_.draft_model_enabled = (draft_ctx_ != nullptr);

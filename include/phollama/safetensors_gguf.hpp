@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -86,6 +87,8 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     const std::string& cache_dir_override = "",
     bool verbose = false);
 
+bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out);
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 struct NativeSafeTensorsLoadResult {
     llama_model* model = nullptr;
@@ -100,7 +103,8 @@ struct NativeSafeTensorsLoadResult {
 NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
-    bool verbose = false);
+    bool verbose = false,
+    const std::string& moe_quant = "none");
 #endif
 
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)
@@ -134,5 +138,16 @@ void quantize_bf16_rows_to_q4_0(const uint8_t* src_bf16,
                                  uint8_t* dst_q4_0,
                                  size_t n_rows,
                                  size_t n_cols);
+
+// Fast analytical GGML Q2_K (84 bytes / 256 elements) and Q3_K (110 bytes / 256 elements) quantizers.
+void quantize_rows_q2_K_fast(const float* src,
+                             uint8_t* dst,
+                             size_t n_rows,
+                             size_t n_cols);
+
+void quantize_rows_q3_K_fast(const float* src,
+                             uint8_t* dst,
+                             size_t n_rows,
+                             size_t n_cols);
 
 } // namespace phollama

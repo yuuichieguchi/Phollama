@@ -4094,6 +4094,376 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
     }
 }
 
+void test_moe_quant_streaming(const std::string& tmp_dir) {
+    std::cout << "[28/28] Testing streaming MoE expert quantization & GPU-resident execution...\n";
+    (void)tmp_dir;
+
+    // 1. Mode normalization
+    {
+        std::string norm;
+        CHECK(phollama::normalize_moe_quant_mode("", norm) && norm == "none");
+        CHECK(phollama::normalize_moe_quant_mode("NONE", norm) && norm == "none");
+        CHECK(phollama::normalize_moe_quant_mode("off", norm) && norm == "none");
+        CHECK(phollama::normalize_moe_quant_mode("auto", norm) && norm == "q3_k");
+        CHECK(phollama::normalize_moe_quant_mode("Mixed", norm) && norm == "mixed");
+        CHECK(phollama::normalize_moe_quant_mode("q2_k", norm) && norm == "q2_k");
+        CHECK(phollama::normalize_moe_quant_mode("Q3_K", norm) && norm == "q3_k");
+        CHECK(phollama::normalize_moe_quant_mode("iq2_s", norm) && norm == "iq2_s");
+        CHECK(phollama::normalize_moe_quant_mode("iq2_xs", norm) && norm == "iq2_xs");
+        CHECK(phollama::normalize_moe_quant_mode("iq2_xxs", norm) && norm == "iq2_xxs");
+        CHECK(phollama::normalize_moe_quant_mode("q2_0", norm) && norm == "q2_0");
+        CHECK(!phollama::normalize_moe_quant_mode("bad_quant", norm));
+    }
+
+    // 2. Telemetry JSON serialization round-trip for moe_quant
+    {
+        phollama::ServerTelemetrySnapshot snap;
+        snap.version = "0.4.0";
+        snap.engine.moe_quant = "mixed";
+        snap.engine.moe_offload_active = false;
+        std::string js = phollama::telemetry_to_json(snap).dump();
+        phollama::ServerTelemetrySnapshot parsed = phollama::telemetry_from_json(phollama::JsonValue::parse(js));
+        CHECK(parsed.engine.moe_quant == "mixed");
+        CHECK(!parsed.engine.moe_offload_active);
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    // 3. Quantization math & Metal MUL_MAT_ID verification across all supported MoE target dtypes
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    CHECK(cpu_dev != nullptr);
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    std::vector<ggml_backend_dev_t> devs = {cpu_dev};
+    if (gpu_dev != nullptr) devs.push_back(gpu_dev);
+
+    const std::vector<ggml_type> qtypes = {
+        GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0
+    };
+    const int64_t K = 256;
+    const int64_t N = 16;
+    const int64_t n_experts = 4;
+    const int64_t n_used = 2;
+
+    std::vector<float> src_w(static_cast<size_t>(n_experts * N * K));
+    std::mt19937 rng(42);
+    std::normal_distribution<float> ndist(0.0f, 0.25f);
+    for (float& v : src_w) v = ndist(rng);
+    std::vector<float> x_vec(static_cast<size_t>(K));
+    for (int64_t k = 0; k < K; ++k) x_vec[static_cast<size_t>(k)] = std::sin(static_cast<float>(k) * 0.07f);
+
+    for (ggml_type qt : qtypes) {
+        ggml_quantize_init(qt);
+        std::vector<float> imat;
+        const float* imat_ptr = nullptr;
+        if (ggml_quantize_requires_imatrix(qt)) {
+            imat.assign(static_cast<size_t>(K), 1.0f);
+            imat_ptr = imat.data();
+        }
+        const size_t row_bytes = ggml_row_size(qt, K);
+        std::vector<uint8_t> qbytes(static_cast<size_t>(n_experts * N) * row_bytes);
+        const size_t written = ggml_quantize_chunk(qt, src_w.data(), qbytes.data(), 0, n_experts * N, K, imat_ptr);
+        CHECK(written == qbytes.size());
+
+        // Reference dequantized dot product for expert 1 and 3
+        const auto* traits = ggml_get_type_traits(qt);
+        CHECK(traits && traits->to_float != nullptr);
+        std::vector<float> deq(static_cast<size_t>(n_experts * N * K));
+        for (int64_t r = 0; r < n_experts * N; ++r) {
+            traits->to_float(qbytes.data() + static_cast<size_t>(r) * row_bytes,
+                             deq.data() + static_cast<size_t>(r) * static_cast<size_t>(K),
+                             K);
+        }
+        // Check cosine similarity vs original float matrix (> 0.90 for all 2-bit/3-bit quants)
+        double dot_orig = 0.0, n_orig = 0.0, n_deq = 0.0;
+        for (size_t i = 0; i < src_w.size(); ++i) {
+            dot_orig += static_cast<double>(src_w[i]) * deq[i];
+            n_orig += static_cast<double>(src_w[i]) * src_w[i];
+            n_deq += static_cast<double>(deq[i]) * deq[i];
+        }
+        double cos_sim = dot_orig / std::sqrt(n_orig * n_deq);
+        const double min_cos = (qt == GGML_TYPE_Q2_0) ? 0.75 : 0.93;
+        CHECK(cos_sim > min_cos);
+
+        // Also verify fast analytical quantizers for Q2_K and Q3_K match layout & accuracy
+        if (qt == GGML_TYPE_Q2_K || qt == GGML_TYPE_Q3_K) {
+            std::vector<uint8_t> fast_q(qbytes.size());
+            if (qt == GGML_TYPE_Q2_K) {
+                phollama::quantize_rows_q2_K_fast(src_w.data(), fast_q.data(), static_cast<size_t>(n_experts * N), static_cast<size_t>(K));
+            } else {
+                phollama::quantize_rows_q3_K_fast(src_w.data(), fast_q.data(), static_cast<size_t>(n_experts * N), static_cast<size_t>(K));
+            }
+            std::vector<float> fast_deq(static_cast<size_t>(n_experts * N * K));
+            for (int64_t r = 0; r < n_experts * N; ++r) {
+                traits->to_float(fast_q.data() + static_cast<size_t>(r) * row_bytes,
+                                 fast_deq.data() + static_cast<size_t>(r) * static_cast<size_t>(K),
+                                 K);
+            }
+            double fdot = 0.0, fnd = 0.0;
+            for (size_t i = 0; i < src_w.size(); ++i) {
+                fdot += static_cast<double>(src_w[i]) * fast_deq[i];
+                fnd += static_cast<double>(fast_deq[i]) * fast_deq[i];
+            }
+            const double fast_cos = fdot / std::sqrt(n_orig * fnd);
+            const double req_fast_cos = (qt == GGML_TYPE_Q2_K) ? 0.94 : 0.98;
+            CHECK(fast_cos > req_fast_cos);
+
+            // Verify fast-quantized buffers execute accurately on CPU & Metal GPU MUL_MAT_ID
+            for (ggml_backend_dev_t dev : devs) {
+                const bool is_cpu = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+                if (!is_cpu && backend == nullptr) continue;
+                CHECK(backend != nullptr);
+                ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+                ggml_context* ctx = ggml_init(gp);
+                ggml_tensor* W = ggml_new_tensor_3d(ctx, qt, K, N, n_experts);
+                ggml_tensor* X = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 1);
+                ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+                ggml_tensor* Y = ggml_mul_mat_id(ctx, W, X, IDS);
+                ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+                ggml_build_forward_expand(gf, Y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                CHECK(buf != nullptr);
+                ggml_backend_tensor_set(W, fast_q.data(), 0, fast_q.size());
+                ggml_backend_tensor_set(X, x_vec.data(), 0, x_vec.size() * sizeof(float));
+                int32_t ids[2] = {1, 3};
+                ggml_backend_tensor_set(IDS, ids, 0, sizeof(ids));
+                ggml_backend_graph_compute(backend, gf);
+                std::vector<float> y_out(static_cast<size_t>(N * n_used));
+                ggml_backend_tensor_get(Y, y_out.data(), 0, y_out.size() * sizeof(float));
+                for (int64_t ui = 0; ui < n_used; ++ui) {
+                    const int64_t e = ids[ui];
+                    for (int64_t r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int64_t k = 0; k < K; ++k) {
+                            ref += static_cast<double>(fast_deq[static_cast<size_t>((e * N + r) * K + k)]) * x_vec[static_cast<size_t>(k)];
+                        }
+                        CHECK(std::fabs(y_out[static_cast<size_t>(ui * N + r)] - static_cast<float>(ref)) < 0.05);
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                ggml_backend_free(backend);
+            }
+        }
+
+        for (ggml_backend_dev_t dev : devs) {
+            const bool is_cpu = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+            if (!is_cpu && backend == nullptr) continue;
+            CHECK(backend != nullptr);
+
+            ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+            ggml_context* ctx = ggml_init(gp);
+            ggml_tensor* W = ggml_new_tensor_3d(ctx, qt, K, N, n_experts);
+            ggml_tensor* X = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 1);
+            ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+            ggml_tensor* Y = ggml_mul_mat_id(ctx, W, X, IDS);
+            ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+            ggml_build_forward_expand(gf, Y);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            CHECK(buf != nullptr);
+
+            ggml_backend_tensor_set(W, qbytes.data(), 0, qbytes.size());
+            ggml_backend_tensor_set(X, x_vec.data(), 0, x_vec.size() * sizeof(float));
+            int32_t ids[2] = {1, 3};
+            ggml_backend_tensor_set(IDS, ids, 0, sizeof(ids));
+
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> y_out(static_cast<size_t>(N * n_used));
+            ggml_backend_tensor_get(Y, y_out.data(), 0, y_out.size() * sizeof(float));
+            for (int64_t ui = 0; ui < n_used; ++ui) {
+                const int64_t e = ids[ui];
+                for (int64_t r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        ref += static_cast<double>(deq[static_cast<size_t>((e * N + r) * K + k)]) * x_vec[static_cast<size_t>(k)];
+                    }
+                    const double diff = std::fabs(y_out[static_cast<size_t>(ui * N + r)] - static_cast<float>(ref));
+                    if (diff >= 0.05) {
+                        std::fprintf(stderr, "MUL_MAT_ID mismatch qt=%s cpu=%d ui=%lld r=%lld got=%g ref=%g diff=%g\n",
+                                     ggml_type_name(qt), is_cpu ? 1 : 0, (long long)ui, (long long)r,
+                                     y_out[static_cast<size_t>(ui * N + r)], ref, diff);
+                    }
+                    CHECK(diff < 0.05);
+                }
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            ggml_backend_free(backend);
+        }
+    }
+
+    // 4. End-to-end synthetic Qwen3.5-MoE NVFP4 SafeTensors load & inference with --moe-quant mixed and iq2_xxs
+    std::string moe_dir = tmp_dir + "/hf_toy_qwen35moe";
+    ::mkdir(moe_dir.c_str(), 0755);
+    {
+        const uint32_t n_vocab = 261;
+        const uint32_t n_embd = 256;
+        const uint32_t n_head = 4;
+        const uint32_t n_kv = 2;
+        const uint32_t head_dim = 64;
+        const uint32_t n_exp = 4;
+        const uint32_t n_ff_exp = 256;
+        const uint32_t n_ff_sh = 256;
+
+        phollama::JsonObject vocab_obj;
+        vocab_obj["<unk>"] = 0;
+        vocab_obj["<s>"] = 1;
+        vocab_obj["</s>"] = 2;
+        vocab_obj["<|im_end|>"] = 3;
+        vocab_obj[" "] = 4;
+        for (uint32_t b = 0; b < 256; ++b) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+            vocab_obj[std::string(buf)] = static_cast<int64_t>(5 + b);
+        }
+        phollama::JsonArray added_toks;
+        {
+            phollama::JsonObject a;
+            a["id"] = 3;
+            a["content"] = "<|im_end|>";
+            a["special"] = true;
+            added_toks.emplace_back(std::move(a));
+        }
+        phollama::JsonArray merges_arr;
+        merges_arr.emplace_back(phollama::JsonArray{"<0x48>", "<0x69>"});
+        phollama::JsonObject mod_obj;
+        mod_obj["type"] = "BPE";
+        mod_obj["vocab"] = std::move(vocab_obj);
+        mod_obj["merges"] = std::move(merges_arr);
+        phollama::JsonObject tok_root;
+        tok_root["version"] = "1.0";
+        tok_root["model"] = std::move(mod_obj);
+        tok_root["added_tokens"] = std::move(added_toks);
+        std::ofstream(moe_dir + "/tokenizer.json") << phollama::JsonValue(std::move(tok_root)).dump();
+
+        std::ofstream(moe_dir + "/config.json") << R"({
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "vocab_size": 261,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 256,
+                "shared_expert_intermediate_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "full_attention_interval": 1,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "max_position_embeddings": 512,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 1.0,
+                    "mrope_section": [8, 12, 12]
+                },
+                "layer_types": ["full_attention"]
+            }
+        })";
+        std::ofstream(moe_dir + "/tokenizer_config.json") << R"({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "chat_template": "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+        })";
+
+        auto make_f32_bytes = [](size_t n, float val) {
+            std::vector<uint8_t> out(n * 4);
+            std::vector<float> f(n, val);
+            std::memcpy(out.data(), f.data(), out.size());
+            return out;
+        };
+        auto add_nvfp4_2d = [&](std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& ts,
+                                const std::string& name, int64_t rows, int64_t cols) {
+            std::vector<uint8_t> pk(static_cast<size_t>(rows * cols / 2), 0x32);
+            std::vector<uint8_t> sc(static_cast<size_t>(rows * cols / 16), 0x38);
+            std::vector<uint8_t> gs(4);
+            float g = 0.02f;
+            std::memcpy(gs.data(), &g, 4);
+            ts.emplace_back(name, "U32", std::vector<int64_t>{rows, cols / 8}, std::move(pk));
+            ts.emplace_back(name + ".scale", "U8", std::vector<int64_t>{rows, cols / 16}, std::move(sc));
+            ts.emplace_back(name + ".global_scale", "F32", std::vector<int64_t>{}, std::move(gs));
+        };
+        auto add_nvfp4_3d = [&](std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& ts,
+                                const std::string& name, int64_t exps, int64_t rows, int64_t cols) {
+            std::vector<uint8_t> pk(static_cast<size_t>(exps * rows * cols / 2), 0x41);
+            std::vector<uint8_t> sc(static_cast<size_t>(exps * rows * cols / 16), 0x38);
+            std::vector<uint8_t> gs(static_cast<size_t>(exps * 4));
+            for (int64_t e = 0; e < exps; ++e) {
+                float g = 0.01f * static_cast<float>(e + 1);
+                std::memcpy(gs.data() + e * 4, &g, 4);
+            }
+            ts.emplace_back(name, "U32", std::vector<int64_t>{exps, rows, cols / 8}, std::move(pk));
+            ts.emplace_back(name + ".scale", "U8", std::vector<int64_t>{exps, rows, cols / 16}, std::move(sc));
+            ts.emplace_back(name + ".global_scale", "F32", std::vector<int64_t>{exps}, std::move(gs));
+        };
+
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        add_nvfp4_2d(ts, "model.embed_tokens.weight", n_vocab, n_embd);
+        ts.emplace_back("model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_bytes(n_embd, 1.0f));
+        ts.emplace_back("lm_head.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32_bytes(n_vocab * n_embd, 0.01f));
+        ts.emplace_back("model.layers.0.input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_bytes(n_embd, 1.0f));
+        ts.emplace_back("model.layers.0.post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_bytes(n_embd, 1.0f));
+        add_nvfp4_2d(ts, "model.layers.0.self_attn.q_proj.weight", n_head * head_dim * 2, n_embd);
+        add_nvfp4_2d(ts, "model.layers.0.self_attn.k_proj.weight", n_kv * head_dim, n_embd);
+        add_nvfp4_2d(ts, "model.layers.0.self_attn.v_proj.weight", n_kv * head_dim, n_embd);
+        add_nvfp4_2d(ts, "model.layers.0.self_attn.o_proj.weight", n_embd, n_head * head_dim);
+        ts.emplace_back("model.layers.0.self_attn.q_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32_bytes(head_dim, 1.0f));
+        ts.emplace_back("model.layers.0.self_attn.k_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32_bytes(head_dim, 1.0f));
+        ts.emplace_back("model.layers.0.mlp.gate.weight", "F32", std::vector<int64_t>{n_exp, n_embd}, make_f32_bytes(n_exp * n_embd, 0.05f));
+        add_nvfp4_3d(ts, "model.layers.0.mlp.experts.gate_up_proj.weight", n_exp, n_ff_exp * 2, n_embd);
+        add_nvfp4_3d(ts, "model.layers.0.mlp.experts.down_proj.weight", n_exp, n_embd, n_ff_exp);
+        ts.emplace_back("model.layers.0.mlp.shared_expert_gate.weight", "F32", std::vector<int64_t>{1, n_embd}, make_f32_bytes(n_embd, 0.1f));
+        add_nvfp4_2d(ts, "model.layers.0.mlp.shared_expert.gate_proj.weight", n_ff_sh, n_embd);
+        add_nvfp4_2d(ts, "model.layers.0.mlp.shared_expert.up_proj.weight", n_ff_sh, n_embd);
+        add_nvfp4_2d(ts, "model.layers.0.mlp.shared_expert.down_proj.weight", n_embd, n_ff_sh);
+        write_safetensors_single(moe_dir + "/model.safetensors", "nvfp4", ts);
+
+        // Invalid moe_quant must throw a clear error
+        {
+            phollama::EngineLoadOptions bad;
+            bad.n_parallel = 1;
+            bad.context_size = 64;
+            bad.moe_quant = "bad_qtype";
+            bool threw = false;
+            try {
+                (void)phollama::load_engine(moe_dir, bad);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+        }
+
+        // Load and generate with auto (q3_k) and iq2_xxs on GPU (or CPU fallback)
+        for (const std::string& mode_req : {std::string("auto"), std::string("iq2_xxs")}) {
+            phollama::EngineLoadOptions mo;
+            mo.n_parallel = 1;
+            mo.context_size = 64;
+            mo.moe_quant = mode_req;
+            mo.persist_kv_cache = false;
+            auto eng = phollama::load_engine(moe_dir, mo);
+            CHECK(eng != nullptr);
+            const std::string expected_mode = (mode_req == "auto") ? "q3_k" : mode_req;
+            CHECK(eng->metadata().extra_details.at("moe_quant").as_string() == expected_mode);
+            CHECK(eng->telemetry_snapshot().moe_quant == expected_mode);
+            auto toks = eng->tokenize("Hi", true);
+            phollama::SamplingParams sp;
+            sp.max_tokens = 4;
+            sp.temperature = 0.0f;
+            auto res = eng->generate(toks, sp);
+            CHECK(!res.token_ids.empty());
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4162,6 +4532,7 @@ int main(int argc, char** argv) {
     test_version_telemetry_and_tui(argc >= 2 ? argv[1] : "", tmp_dir);
     test_self_updater(tmp_dir);
     test_interactive_chat_repl(argc >= 2 ? argv[1] : "", tmp_dir);
+    test_moe_quant_streaming(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
