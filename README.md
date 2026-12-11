@@ -47,6 +47,41 @@ make test-photon-only
 cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
 ```
 
+## Quick Start
+
+### 1. Start Interactive Chat Directly (`Phollama run`)
+
+Omit `-p` on a terminal to launch an interactive streaming chat REPL with `.gguf`, raw HuggingFace SafeTensors directories, or Ollama manifests:
+
+```sh
+# Any GGUF or HuggingFace SafeTensors model directory
+Phollama run ./models/model.gguf
+
+# Or a 35B MoE (`qwen4:35b-a3b`, 17.28 GiB lossless NVFP4) on a 32 GiB Mac
+Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048
+```
+
+### 2. Run the Server + Live TUI & Attach Chat Without Reloading (`Phollama serve` + `Phollama chat`)
+
+```sh
+# Terminal 1: Start inference server + live monitoring TUI
+Phollama serve \
+  --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
+  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 \
+  --tui
+
+# Terminal 2: Attach interactive chat to the running server with zero model reload latency
+Phollama chat --url http://127.0.0.1:11435
+```
+
+- **Controls & Output**: Streams live `<think>` reasoning + per-turn Radix/Disk KV hit, decode `tok/s`, and MTP metrics; supports UTF-8 editing, `Shift+Enter` / `"""` multiline input, `Ctrl-C` to cancel generation without exiting, and `Ctrl-D` or `/exit` to quit.
+- **Slash Commands & Flags**: `/clear` (reset history + Radix KV cache), `/system [text|off]`, `/think [on|off|hide]`, `/temp <f>`, `/max-tokens <n>`, `/models`, `/model <id>` (server mode), `/stats [on|off]`, `/exit`; flags `--no-think`, `--hide-think`, `--no-stats`, `--socket <uds.sock>`, `--interactive`.
+
 ## Phollama vs Strata: `qwen4:35b-a3b` on External USB SSD (32 GiB Mac, 12-Tool Coding-Agent GBNF)
 
 Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 GiB` unified memory) with the `qwen4:35b-a3b` (`qwen4exp`) weights stored on an **external USB SSD**, running a real 12-tool MomongaAI GBNF coding-agent workload (`temp=0`, `max_tokens=128`):
@@ -262,24 +297,7 @@ Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex
 - **Interactive Controls**: `[←/→]` / `[h/l]` / `[Tab]` / `[Shift+Tab]` / mouse click or `[1]`/`[2]`/`[3]` to switch tabs (`Overview`, `Requests`, `Models & Cache`), `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
 - **JSON Telemetry Endpoint**: `GET /v1/telemetry` exposes the full snapshot for external tools and scripts.
 
-## Interactive Chat (`Phollama chat` & `Phollama run`)
-
-Lightweight zero-dependency C++20 streaming chat REPL with live `<think>` display, per-turn Radix/Disk KV hit + decode `tok/s` + MTP metrics, `Ctrl-C` generation cancel without exiting, and `"""` multiline input:
-
-```sh
-# 1. Attach to an already-running `Phollama serve --tui` instance (zero reload latency)
-./build/Phollama chat --url http://127.0.0.1:11435
-
-# 2. Or launch a direct local interactive REPL (`run` without `-p` on a TTY)
-./build/Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
-  --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
-  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048
-```
-
-- **Slash Commands**: `/clear` (reset history + Radix KV cache), `/system [text|off]`, `/think [on|off|hide]`, `/temp <f>`, `/max-tokens <n>`, `/models`, `/model <id>` (server mode), `/stats [on|off]`, `/exit`.
-- **Flags**: `--no-think` (`reasoning_budget_tokens=0`), `--hide-think`, `--no-stats`, `--socket <uds.sock>`, `--interactive`.
-
-## Quick Start
+## CLI Recipes (Single-Shot, SafeTensors, Speculative & PHOTON)
 
 ### 1. Run a 35B MoE (`33+ GiB`) on 32 GB RAM With Persistent Disk KV Across Process Restarts
 
