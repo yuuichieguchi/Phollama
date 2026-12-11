@@ -7,7 +7,7 @@
 
 Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is statically compiled into a single native binary with zero Python or runtime dependencies.
 
-![Phollama Server Monitoring TUI](assets/phollama-server-tui.jpg)
+![Phollama v0.5.0 running Qwen4-35B-A3B at 10+ tok/s on Apple M1 Pro 32GB](assets/phollama-demo.gif)
 
 ## Installation
 
