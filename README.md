@@ -309,11 +309,13 @@ python3 scripts/export_pytorch_to_safetensors.py \
 
 ## Releasing a New Version
 
-1. Update [`VERSION`](VERSION) and [`CHANGELOG.md`](CHANGELOG.md) (add `## [<ver>] - YYYY-MM-DD`) on a worktree branch, then merge into `main` (`git merge --no-ff`).
-2. Publish directly from macOS (builds, runs `make test`, packages `Phollama-v<ver>-darwin-arm64.tar.gz` + `SHA256SUMS.txt`, tags `v<ver>`, pushes, and creates the GitHub Release):
-   ```sh
-   ./scripts/release.sh <ver> --publish
-   ```
+From a clean `main` branch on macOS, run:
+
+```sh
+./scripts/release.sh <ver> --publish
+```
+
+This automatically updates [`VERSION`](VERSION) and [`CHANGELOG.md`](CHANGELOG.md) if needed, builds and runs `make test`, packages `Phollama-v<ver>-darwin-arm64.tar.gz` + `SHA256SUMS.txt`, tags `v<ver>`, pushes `main` and the tag, and publishes the GitHub Release.
 
 ## License
 
