@@ -2,6 +2,13 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.3.2] - 2026-12-11
+
+### Added
+- **Native Self-Update (`Phollama update`)**:
+  - Added `Phollama update [--check] [--version <tag>] [--force] [--target <path>]` using built-in `libcurl` + pure C++20 SemVer & SHA-256 verification + `posix_spawn` tar extraction + atomic `rename` binary replacement.
+  - Documented `Phollama update` under `## Installation -> ### Updating` in `README.md`.
+
 ## [0.3.1] - 2026-12-11
 
 ### Added & Changed
