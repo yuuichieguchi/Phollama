@@ -2,6 +2,26 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Added & Performance
+- **Zero-Split Host Sharded PLE Gather & Default `mmap` Random-Access (`qwen4exp`)**:
+  - Eliminated per-step CPU↔Metal compute-graph splits (`n_splits > 1 -> 1`) on `per_layer_tok_embd` (`mlx_shards`) by gathering and dequantizing PLE rows on the host (`ggml_mlx_gather_sharded_rows_f32` with `256 MiB` row cache and automatic multi-threading for `>= 256` rows) and feeding a single `F32` input tensor directly into the unified GPU graph.
+  - Switched sharded PLE loading to default to zero-copy `mmap` (`POSIX_MADV_RANDOM`) instead of uncached Direct I/O `pread()` unless `--load-mode dio` or `PHOLLAMA_PLE_DIRECT_IO=1` is requested.
+- **Branchless IEEE-754 ALU MLX Decoders, 128-bit Vectorized `mul_mv`, K-Split & Few-Row Simdgroup MMA (`ne11 = 2..16`)**:
+  - Replaced shared-memory FP8 LUTs and threadgroup barriers in `mlx.metal` with exact branchless IEEE-754 ALU decoders (`mlx_f8_e4m3_to_half`, `mlx_ue4m3_to_fp32_x16384`), 128-bit `uint4` loads (`32` NVFP4 / `16` MXFP8 weights per lane), and 256-thread K-split `kernel_mul_mv_mlx_ksplit` for both `MLX_NVFP4` and `MLX_MXFP8`.
+  - Added hardware `simdgroup_multiply_accumulate` `kernel_mul_mv_mma_mlx` (`RT=1` for `2..8`, `RT=2` for `9..16`) so multi-token speculative verification reads dense attention, shared-expert, and 248k-vocab LM-head weights **once** across up to `16` tokens.
+- **Expert-Coalesced Multi-Token MoE Simdgroup MMA (`2 <= ne21 < 32`) Across MLX & All 22 GGML Quants**:
+  - Added `kernel_mul_mv_id_mma_mlx` (`MLX_NVFP4` / `MLX_MXFP8`) and `kernel_mul_mv_id_mma_gen` (`f32`, `f16`, `bf16`, `q2_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `mxfp4`, `nvfp4`, `q2_K`–`q6_K`, `iq2_*`–`iq4_*`) paired with `kernel_mul_mm_id_map0` expert grouping, reading each active MoE expert's weights once across routed tokens during speculative verification.
+- **Fused MTP Catchup+Step0 Batching, 16-Wide SIMD Confidence & Default-ON O(1) Hybrid Speculative Decoding**:
+  - Fused post-verification `mtp_catchup_tokens` and the next step's MTP Step-0 proposal into a single `llama_process(mtp_ctx_)` batch and replaced scalar 248k-vocab `exp` confidence loops with two-stage 16-wide SIMD argmax + masked `exp`.
+  - Enabled O(1) rolling-hash suffix-table N-gram speculation (`1024` buckets × 4-way recency ring, adaptive zero-regret precision gating, and MTP+N-gram hybrid tail chaining) by default (`spec_ngram = true`, `spec_draft_max = 12`, opt-out via `--no-spec-ngram`), and unlocked `n_rs_seq` ring-checkpoint speculative rollback across all hybrid recurrent models (`qwen3.5`, `qwen4exp`).
+  - Boosts out-of-the-box `Phollama bench` decode throughput on `Qwen2.5-Coder-1.5B-Q4_K_M` (`KV q8_0`, CPU backend alone) from `67.68 tok/s` (`v0.5.0` default) to **`178.56 tok/s`** (`89.5%` acceptance, **2.64x faster** with zero extra flags) and `Qwen2.5-Coder-0.5B-Q4_K_M` to **`227.04 tok/s`** (`83.5%` acceptance).
+- **Non-Stalling 8-Slot Metal Command-Buffer Ring (`ggml-metal-context.m`)**:
+  - Replaced 256-node `[prev_prev_cb waitUntilCompleted]` synchronous encoding stalls under `abort_callback` with a 512-node chunked 8-slot `inflight_cb[8]` ring, eliminating CPU↔GPU pipeline bubbles on `<= 4,096`-node decode & verification graphs while keeping cancellation instant.
+- **Native PHOTON (`.phuf`) Zero-Allocation Workspace, Precomputed RoPE & 4-Row Register-Blocked SIMD GEMV/GQA**:
+  - Added per-level precomputed RoPE `cos`/`sin` tables, `thread_local` zero-allocation transformer workspaces, stack-allocated NEON `Q8_0` activation quantization, 4-row register-blocked `F32`/`F16`/`Q8_0` SIMD GEMV, and KV-head-grouped SIMD GQA—reaching **`65,482.93 tok/s`** (`RecGen`) and **`55,689.49 tok/s`** (`HierGen`) on `Q8_0` `.phuf` models.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added

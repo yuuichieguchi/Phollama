@@ -25,6 +25,10 @@
 #include <sys/sysctl.h>
 #endif
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -1533,43 +1537,102 @@ inline float resolve_mtp_p_min(bool moe_offload_active) {
     return p_min;
 }
 
-// Accelerate vDSP_maxvi + early-break expf Top-1 confidence over large vocabularies
+// Two-stage SIMD argmax + 16-wide masked expf + early-break Top-1 confidence over large (150k-256k) vocabularies
 inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, float p_min, int32_t& out_best_id) {
     if (n_vocab <= 0) {
         out_best_id = 0;
         return 0.0f;
     }
-    int32_t best_id = 0;
+    int32_t best_id = -1;
     float best_val = d_logits[0];
 #if defined(__APPLE__)
     vDSP_Length v_idx = 0;
     vDSP_maxvi(d_logits, 1, &best_val, &v_idx, static_cast<vDSP_Length>(n_vocab));
     best_id = static_cast<int32_t>(v_idx);
 #else
-    for (int32_t v = 1; v < n_vocab; ++v) {
+    int32_t v = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (n_vocab >= 16) {
+        float32x4_t m0 = vld1q_f32(d_logits);
+        float32x4_t m1 = vld1q_f32(d_logits + 4);
+        float32x4_t m2 = vld1q_f32(d_logits + 8);
+        float32x4_t m3 = vld1q_f32(d_logits + 12);
+        v = 16;
+        for (; v + 16 <= n_vocab; v += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(d_logits + v));
+            m1 = vmaxq_f32(m1, vld1q_f32(d_logits + v + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(d_logits + v + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(d_logits + v + 12));
+        }
+        best_val = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    }
+#endif
+    for (; v < n_vocab; ++v) {
         if (d_logits[v] > best_val) {
             best_val = d_logits[v];
-            best_id = v;
         }
     }
 #endif
-    out_best_id = best_id;
     if (p_min <= 0.0f) {
+        if (best_id < 0) {
+            best_id = 0;
+            for (int32_t j = 1; j < n_vocab; ++j) {
+                if (d_logits[j] >= best_val) { best_id = j; break; }
+            }
+        }
+        out_best_id = best_id;
         return 1.0f;
     }
-    const float inv_p_min = 1.0f / p_min;
-    const float cutoff = best_val - 12.0f;
-    float sum_exp = 0.0f;
-    for (int32_t v = 0; v < n_vocab; ++v) {
-        const float l = d_logits[v];
-        if (l > cutoff) {
-            sum_exp += std::exp(l - best_val);
-            if (sum_exp > inv_p_min) {
+
+    const double inv_p_min = 1.0 / static_cast<double>(p_min);
+    double sum_exp = 0.0;
+    const float cutoff = best_val - 16.0f;
+    int32_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x4_t vcut = vdupq_n_f32(cutoff);
+    for (; i + 16 <= n_vocab; i += 16) {
+        uint32x4_t c0 = vcgtq_f32(vld1q_f32(d_logits + i),      vcut);
+        uint32x4_t c1 = vcgtq_f32(vld1q_f32(d_logits + i + 4),  vcut);
+        uint32x4_t c2 = vcgtq_f32(vld1q_f32(d_logits + i + 8),  vcut);
+        uint32x4_t c3 = vcgtq_f32(vld1q_f32(d_logits + i + 12), vcut);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3))) != 0u) {
+            for (int32_t j = i; j < i + 16; ++j) {
+                const float lv = d_logits[j];
+                if (lv > cutoff) {
+                    if (best_id < 0 && lv >= best_val) {
+                        best_id = j;
+                    }
+                    sum_exp += static_cast<double>(std::exp(lv - best_val));
+                    if (best_id >= 0 && sum_exp > inv_p_min) {
+                        out_best_id = best_id;
+                        return 0.0f;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    for (; i < n_vocab; ++i) {
+        const float lv = d_logits[i];
+        if (lv > cutoff) {
+            if (best_id < 0 && lv >= best_val) {
+                best_id = i;
+            }
+            sum_exp += static_cast<double>(std::exp(lv - best_val));
+            if (best_id >= 0 && sum_exp > inv_p_min) {
+                out_best_id = best_id;
                 return 0.0f;
             }
         }
     }
-    return (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
+    if (best_id < 0) {
+        best_id = 0;
+        for (int32_t j = 1; j < n_vocab; ++j) {
+            if (d_logits[j] >= best_val) { best_id = j; break; }
+        }
+    }
+    out_best_id = best_id;
+    return (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 1.0f;
 }
 
 inline uint64_t hash_ngram_tokens(const uint32_t* p, uint32_t n) {
@@ -2006,6 +2069,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
     if (use_ngram && proposals.size() < max_draft && history.size() >= std::max<size_t>(2, opts_.spec_ngram_min + 1)) {
         const size_t H_real = history.size();
 
+        // Incrementally maintain per-slot O(1) 4-way recent-position hash table over history[0 .. H_real - 1]
         uint64_t sig = 0xCBF29CE484222325ULL;
         const size_t sig_n = std::min<size_t>(H_real, 8);
         for (size_t i = 0; i < sig_n; ++i) {
@@ -2021,13 +2085,15 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
 
         const uint32_t idx_n_min = std::max<uint32_t>(1u, std::min<uint32_t>(opts_.spec_ngram_min, 4u));
         const uint32_t idx_n_max = std::min<uint32_t>(std::max<uint32_t>(idx_n_min, opts_.spec_ngram_max), 4u);
+        // Index all positions pos whose n-gram PLUS at least 1 continuation token lies inside history[0..H_real-1]
         for (uint32_t n = idx_n_min; n <= idx_n_max; ++n) {
             if (H_real <= n) continue;
-            const size_t max_pos = H_real - n;
+            const size_t max_pos = H_real - n; // pos < max_pos guarantees pos + n < H_real
             const size_t start_pos = (sl.ngram_indexed_len > n) ? (sl.ngram_indexed_len - n) : 0;
             for (size_t pos = start_pos; pos < max_pos; ++pos) {
                 const uint64_t h = hash_ngram_tokens(history.data() + pos, n);
                 auto& b = sl.ngram_buckets[h & (Slot::kNgramBuckets - 1)];
+                // Avoid duplicate insertion when re-visiting the overlap boundary
                 bool dup = false;
                 for (uint8_t c = 0; c < b.count; ++c) {
                     if (b.pos[c] == static_cast<uint32_t>(pos)) { dup = true; break; }
@@ -2041,6 +2107,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
         }
         sl.ngram_indexed_len = H_real;
 
+        // If MTP already drafted k > 0 tokens, append them virtually to form the lookup suffix
         const size_t existing_mtp = proposals.size();
         if (existing_mtp > 0) {
             for (const auto& mp : proposals) {
@@ -2051,6 +2118,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
 
         uint32_t n_min = std::max<uint32_t>(1u, opts_.spec_ngram_min);
         uint32_t n_max = std::max<uint32_t>(n_min, opts_.spec_ngram_max);
+        // Require >=3-gram high-precision suffix match when chaining onto MTP or after 2 consecutive 2-gram misses
         if (existing_mtp > 0 && n_max >= 3u) {
             n_min = std::max<uint32_t>(n_min, 3u);
         } else if (existing_mtp == 0 && n_min == 2u && n_max >= 3u && sl.ngram_consec_rejects >= 2u) {
@@ -2068,6 +2136,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
                 if (n <= 4u) {
                     const uint64_t h = hash_ngram_tokens(needle, n);
                     const auto& b = sl.ngram_buckets[h & (Slot::kNgramBuckets - 1)];
+                    // Probe from newest to oldest recorded occurrence
                     for (uint8_t step = 0; step < b.count; ++step) {
                         const uint8_t slot_idx = static_cast<uint8_t>((b.head + 4u - 1u - step) & 3u);
                         const size_t cand_pos = b.pos[slot_idx];

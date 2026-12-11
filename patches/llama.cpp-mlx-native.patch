@@ -1194,6 +1194,47 @@ index 587ff56..f30e7ff 100644
  )
  
  if (GGML_METAL_EMBED_LIBRARY)
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 60a6f6d..927b69c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -59,7 +59,7 @@ static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
+ static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
+ 
+ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt) {
+-    if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
++    if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_MLX_MXFP8) {
+         return GGML_METAL_MMA_KIND_BLK;
+     }
+     return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
+@@ -99,6 +99,7 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
+         case GGML_TYPE_IQ4_XS:
+         case GGML_TYPE_TQ2_0:
+         case GGML_TYPE_F8_E4M3:
++        case GGML_TYPE_MLX_MXFP8:
+             return true;
+         default:
+             return false;
+@@ -109,7 +110,7 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
+     if (!ggml_metal_mul_mv_mma_type_supported(type)) {
+         return 0;
+     }
+-    if (type == GGML_TYPE_F8_E4M3) {
++    if (type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_MLX_MXFP8) {
+         return 32;
+     }
+     return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
+@@ -157,6 +158,10 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+     // the batch shape goes into int16 function constants
+     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+ 
++    if (src0->type == GGML_TYPE_MLX_MXFP8 && (src0->mlx_scales == nullptr || (src0->nb[1] & 31u) != 0)) {
++        return false;
++    }
++
+     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
+         ((uintptr_t) src0->data) % 2 == 0 &&
+         src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
 index b538b1a..1e4b8b3 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.h
@@ -1598,10 +1639,29 @@ index b350677..8e20c0c 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..a7507dd 100644
+index 91eeb28..5a9467a 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1319,6 +1319,159 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -917,7 +917,8 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+     }
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
+ 
+-    const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, op->src[0]->type == GGML_TYPE_F8_E4M3);
++    const bool needs_lut256 = (op->src[0]->type == GGML_TYPE_F8_E4M3 || op->src[0]->type == GGML_TYPE_MLX_MXFP8);
++    const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, needs_lut256);
+     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
+     res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
+ 
+@@ -972,7 +973,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+     }
+ 
+     res.nsg  = nsg;
+-    res.smem = ggml_metal_mul_mv_mma_smem(nsg, nt, rt, tsrc0 == GGML_TYPE_F8_E4M3);
++    res.smem = ggml_metal_mul_mv_mma_smem(nsg, nt, rt, tsrc0 == GGML_TYPE_F8_E4M3 || tsrc0 == GGML_TYPE_MLX_MXFP8);
+ 
+     res.nr0 = GGML_METAL_MMA_TILE*nt;
+     res.nr1 = GGML_METAL_MMA_TILE*rt;
+@@ -1319,6 +1320,159 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -2107,7 +2167,7 @@ index 79c0c49..1dc5e7a 100644
 +
  #endif // GGML_METAL_IMPL
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index a5010b9..c1aa35d 100644
+index a5010b9..c41e8dd 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -31,6 +31,13 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
@@ -2165,11 +2225,27 @@ index a5010b9..c1aa35d 100644
      auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
  
      ggml_metal_kargs_get_rows args = {
-@@ -2831,6 +2872,145 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2693,6 +2734,9 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
++    if (op->src[0]->type == GGML_TYPE_MLX_MXFP8) {
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_mlx_scales_buffer_id(op->src[0]), 5);
++    }
+ 
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+@@ -2831,6 +2875,153 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
  
      const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
  
 +    if (ggml_type_is_mlx(op->src[0]->type)) {
++        if (op->src[0]->type == GGML_TYPE_MLX_MXFP8 &&
++            props_dev->has_simdgroup_mm &&
++            ggml_metal_op_mul_mat_use_mma(op)) {
++            return ggml_metal_op_mul_mat_mma(ctx, idx);
++        }
++
 +        GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
 +        GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
 +        GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -2264,7 +2340,9 @@ index a5010b9..c1aa35d 100644
 +            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 +            ggml_metal_encoder_dispatch_threadgroups(enc, (ne11 + pipeline.nr1 - 1) / pipeline.nr1, (ne01 + pipeline.nr0 - 1) / pipeline.nr0, ne12 * ne13, 32, pipeline.nsg, 1);
 +        } else {
-+            const bool use_ksplit = (ne11 == 1 && ((ne01 <= 128 && ne00 >= 512) || (ne01 <= 256 && ne00 >= 2048)));
++            const bool use_ksplit =
++                (ne01 <= 64 && ne00 >= 512) ||
++                (ne11 == 1 && ((ne01 <= 128 && ne00 >= 512) || (ne01 <= 256 && ne00 >= 2048)));
 +            const bool use_batched = (!use_ksplit && op->src[0]->type == GGML_TYPE_MLX_MXFP8 && ne11 >= 2 && ne11 <= 4 && (nb11 % sizeof(float)) == 0);
 +            auto pipeline = use_ksplit
 +                ? ggml_metal_library_get_pipeline_mul_mv_mlx_ksplit(lib, op->src[0]->type)
@@ -2311,7 +2389,7 @@ index a5010b9..c1aa35d 100644
      if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
          return ggml_metal_op_fwht(ctx, idx);
      }
-@@ -3090,6 +3270,173 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3090,6 +3281,173 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
      const uint32_t r2 = 1;
      const uint32_t r3 = 1;
  
@@ -2485,7 +2563,7 @@ index a5010b9..c1aa35d 100644
      if (ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm)) {
          // some Metal matrix data types require aligned pointers
          // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
-@@ -3160,6 +3507,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3160,6 +3518,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
          ggml_metal_op_concurrency_reset(ctx);
  
          {
@@ -2527,7 +2605,7 @@ index a5010b9..c1aa35d 100644
              auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
  
              ggml_metal_kargs_mul_mm_id args = {
-@@ -3199,6 +3581,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3199,6 +3592,45 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
          }
      } else {
@@ -3805,10 +3883,153 @@ index 0000000..a9b9c2c
 +template [[host_name("kernel_get_rows_mlx_nvfp4")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<true>;
 +template [[host_name("kernel_get_rows_mlx_mxfp8")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<false>;
 diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
-index 623de66..e6547c8 100644
+index 623de66..0e5ddfb 100644
 --- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
 +++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
-@@ -774,3 +774,207 @@ MUL_MV_MMA_GEN("iq4_xs",  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
+@@ -449,6 +449,142 @@ template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt1_rt2")]] kernel mul_mv_mm
+ template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt2_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<2, 2>;
+ template [[host_name("kernel_mul_mv_mma_f8_e4m3_f32_nt4_rt2")]] kernel mul_mv_mma_f8_t kernel_mul_mv_mma_f8<4, 2>;
+ 
++// MLX MXFP8: identical packed FP8 E4M3 data to block_f8_e4m3, plus external per-block UE8M0 scales in buffer(5).
++template<short NT, short RT>
++kernel void kernel_mul_mv_mma_mlx_mxfp8(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        device const char * scales,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    using Q = mul_mv_mma_f8_e4m3;
++
++    const short NSG = FC_mul_mv_mma_nsg;
++
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
++
++    threadgroup half * lut = (threadgroup half *)(shmem + NSG*NT*RT*64*sizeof(float));
++    for (int i = sgitg*32 + tiisg; i < 256; i += NSG*32) {
++        lut[i] = ((i & 0x7Fu) == 0x7Fu) ? half(0.0f) : (half) f8_e4m3_to_fp32((uint8_t) i);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const ushort  * x[NT];
++    device const uint8_t * s_row[NT];
++    const uint64_t s_off0 = tile.offset0 >> 5;
++    const uint64_t s_nb01 = args.nb01 >> 5;
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        x[t] = (device const ushort *) mul_mv_mma_src0_row(tile, args, src0, t) + Q::a_off(tile.fn);
++        const int r = min(tile.i01 + 8*t + tile.fm, args.ne01 - 1);
++        s_row[t] = (device const uint8_t *) scales + s_off0 + (uint64_t) r * s_nb01;
++    }
++
++    device const float2 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            y[rt][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, rt, e) + Q::b_off(tile.fm));
++        }
++    }
++
++    float acc[RT][NT][2] = {};
++
++    const int nb = FC_mul_mv_mma_ne00/Q::qk;
++    constexpr short us_blk = sizeof(block_f8_e4m3)/2;
++
++    Q::quants q[NT];
++    float  d[NT];
++    float2 b0[RT][2];
++    float2 b1[RT][2];
++
++    const int ib0 = min((int) sgitg, nb - 1);
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        device const ushort * qs = x[t] + ib0*us_blk;
++        q[t] = Q::load(qs);
++        const uint8_t sb = s_row[t][ib0];
++        d[t] = (sb == 255u) ? 0.0f : e8m0_to_fp32(sb);
++    }
++    load_mma_blk_b<Q, RT>(y, ib0, b0, b1);
++
++    for (int ib = sgitg; ib < nb; ib += NSG) {
++        Q::quants qc[NT];
++        float  dc[NT];
++        float2 b0c[RT][2];
++        float2 b1c[RT][2];
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            qc[t] = Q::prep(q[t]);
++            dc[t] = d[t];
++        }
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            FOR_UNROLL (short e = 0; e < 2; ++e) {
++                b0c[rt][e] = b0[rt][e];
++                b1c[rt][e] = Q::prep_b1(b1[rt][e]);
++            }
++        }
++
++        const int ibn = min(ib + NSG, nb - 1);
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            device const ushort * qs = x[t] + ibn*us_blk;
++            q[t] = Q::load(qs);
++            const uint8_t sb = s_row[t][ibn];
++            d[t] = (sb == 255u) ? 0.0f : e8m0_to_fp32(sb);
++        }
++        load_mma_blk_b<Q, RT>(y, ibn, b0, b1);
++
++        simdgroup_float8x8 mp[RT][NT];
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                mp[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++            }
++        }
++
++        FOR_UNROLL (short s = 0; s < 4; ++s) {
++            simdgroup_float8x8 mb[RT];
++            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                const float2 v0 = Q::b1_step(s) ? b1c[rt][0] : b0c[rt][0];
++                const float2 v1 = Q::b1_step(s) ? b1c[rt][1] : b0c[rt][1];
++                mb[rt].thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
++                mb[rt].thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
++            }
++
++            FOR_UNROLL (short t = 0; t < NT; ++t) {
++                const half2 h = Q::frag(qc[t], s, lut);
++
++                simdgroup_half8x8 ma;
++                ma.thread_elements()[0] = h.x;
++                ma.thread_elements()[1] = h.y;
++
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    simdgroup_multiply_accumulate(mp[rt][t], ma, mb[rt], mp[rt][t]);
++                }
++            }
++        }
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                acc[rt][t][0] = fma(dc[t], mp[rt][t].thread_elements()[0], acc[rt][t][0]);
++                acc[rt][t][1] = fma(dc[t], mp[rt][t].thread_elements()[1], acc[rt][t][1]);
++            }
++        }
++    }
++
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++typedef decltype(kernel_mul_mv_mma_mlx_mxfp8<4, 1>) mul_mv_mma_mlx_mxfp8_t;
++
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt1_rt1")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<1, 1>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt2_rt1")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<2, 1>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt4_rt1")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<4, 1>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt1_rt2")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<1, 2>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt2_rt2")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<2, 2>;
++template [[host_name("kernel_mul_mv_mma_mlx_mxfp8_f32_nt4_rt2")]] kernel mul_mv_mma_mlx_mxfp8_t kernel_mul_mv_mma_mlx_mxfp8<4, 2>;
++
+ typedef decltype(kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q4_0>) mul_mv_mma_t;
+ 
+ template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<1, 1, mul_mv_mma_q4_0>;
+@@ -774,3 +910,207 @@ MUL_MV_MMA_GEN("iq4_xs",  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
  MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
  
  #undef MUL_MV_MMA_GEN
@@ -7071,7 +7292,7 @@ index e2db739..4854816 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index feb0388..aada5b1 100644
+index feb0388..e5ce32e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,7 +26,11 @@
@@ -7174,7 +7395,7 @@ index feb0388..aada5b1 100644
      ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -2193,6 +2255,690 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2193,6 +2255,711 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -7562,8 +7783,29 @@ index feb0388..aada5b1 100644
 +            void * sentinel_base = ggml_backend_buffer_get_base(sbuf);
 +            bufs.emplace_back(sbuf);
 +
++            size_t sharded_total_bytes = 0;
++            for (ggml_tensor * t : sharded_tensors) {
++                const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++                for (const auto & sh : ext.shards) {
++                    sharded_total_bytes += (size_t) sh.row_count * ggml_row_size(sh.type, t->ne[0]);
++                    if (!sh.scale_file.empty() && ggml_type_is_mlx(sh.type)) {
++                        sharded_total_bytes += (size_t) sh.row_count * ((size_t) t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type));
++                    }
++                }
++            }
++            size_t host_ram_free = 0;
++            size_t host_ram_total = 0;
++            if (ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
++                ggml_backend_dev_memory(cdev, &host_ram_free, &host_ram_total);
++            }
++            constexpr size_t k_ple_mmap_headroom = 4ull * 1024 * 1024 * 1024;
++            const bool auto_needs_dio = (host_ram_free > 0 && sharded_total_bytes + k_ple_mmap_headroom > host_ram_free);
++
 +            const char * env_ple_dio = std::getenv("PHOLLAMA_PLE_DIRECT_IO");
-+            const bool ple_direct_io = !(env_ple_dio && std::strcmp(env_ple_dio, "0") == 0);
++            const bool ple_direct_io = (env_ple_dio != nullptr && env_ple_dio[0] != '\0')
++                ? (std::strcmp(env_ple_dio, "0") != 0)
++                : (params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO ||
++                   (params.load_mode == LLAMA_LOAD_MODE_AUTO && auto_needs_dio));
 +            auto open_nocache_fd = [&](const std::string & fpath) -> int {
 +#if !defined(_WIN32)
 +                if (!ple_direct_io || fpath.empty()) return -1;
@@ -7865,7 +8107,7 @@ index feb0388..aada5b1 100644
      if (per_layer_tok_embd_s) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
-@@ -2554,7 +3300,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2554,7 +3321,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
          return t;
      }
@@ -7876,7 +8118,7 @@ index feb0388..aada5b1 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -3746,6 +4494,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3746,6 +4515,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -7887,7 +8129,7 @@ index feb0388..aada5b1 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3768,6 +4520,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3768,6 +4541,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -7901,7 +8143,7 @@ index feb0388..aada5b1 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -4464,3 +5223,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4464,3 +5244,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
