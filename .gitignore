@@ -8,3 +8,4 @@ models/
 *.d
 .DS_Store
 compile_commands.json
+dist/

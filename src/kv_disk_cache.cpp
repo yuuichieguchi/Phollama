@@ -470,6 +470,18 @@ size_t KvDiskCache::total_bytes() const {
     return total_bytes_;
 }
 
+std::vector<DiskKvEntryMeta> KvDiskCache::list_entries(size_t max_entries) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DiskKvEntryMeta> out = entries_;
+    std::sort(out.begin(), out.end(), [](const DiskKvEntryMeta& a, const DiskKvEntryMeta& b) {
+        return a.last_used_ns > b.last_used_ns;
+    });
+    if (max_entries > 0 && out.size() > max_entries) {
+        out.resize(max_entries);
+    }
+    return out;
+}
+
 namespace {
 constexpr uint32_t kPhmtFooterMagic = 0x544D4850u; // 'PHMT' little-endian
 constexpr size_t kPhmtFooterTailBytes = sizeof(uint64_t) * 2 + sizeof(uint32_t);

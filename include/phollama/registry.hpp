@@ -38,6 +38,7 @@ public:
     bool get_model_info(const std::string& requested_model, RegisteredModelInfo& out) const;
     std::vector<RegisteredModelInfo> list_models() const;
     std::vector<RegisteredModelInfo> list_loaded_models() const;
+    std::vector<std::shared_ptr<InferenceEngine>> loaded_engines() const;
 
     std::string default_model_id() const;
     bool has_model(const std::string& requested_model) const;

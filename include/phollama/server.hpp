@@ -3,9 +3,12 @@
 #include "phollama/engine.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/registry.hpp"
+#include "phollama/telemetry.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,6 +54,12 @@ public:
 
     uint16_t bound_port() const { return bound_port_; }
     const std::string& unix_socket_path() const { return cfg_.unix_socket_path; }
+    std::string endpoint_description() const;
+    bool is_stop_requested() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
+
+    ServerTelemetrySnapshot telemetry_snapshot() const;
+    void clear_all_prefix_caches() const;
+    void cancel_active_inference() const;
 
 private:
     struct WorkerEntry {
@@ -58,6 +67,15 @@ private:
         std::atomic<bool> finished{false};
         std::thread thread;
     };
+
+    void record_request_telemetry(std::string method,
+                                  std::string path,
+                                  std::string model,
+                                  int http_status,
+                                  const GenerationStats& stats,
+                                  double total_ms,
+                                  std::string finish_reason,
+                                  std::string error_summary = "") const;
 
     void init_wake_pipe();
     void close_wake_pipe();
@@ -80,6 +98,14 @@ private:
     std::atomic<int> wake_write_fd_{-1};
     mutable std::mutex workers_mutex_;
     std::vector<std::unique_ptr<WorkerEntry>> workers_;
+
+    std::chrono::steady_clock::time_point start_time_;
+    mutable std::atomic<uint32_t> active_connections_{0};
+    mutable std::mutex telemetry_mutex_;
+    mutable std::deque<RequestLogEntry> recent_requests_;
+    mutable std::deque<double> decode_tps_history_;
+    mutable std::atomic<uint64_t> next_request_id_{1};
+    mutable SystemMetricsSampler sys_sampler_;
 };
 
 } // namespace phollama

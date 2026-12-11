@@ -1,5 +1,8 @@
+VERSION := $(shell cat VERSION 2>/dev/null || echo 0.3.0)
+GIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+
 CXX ?= clang++
-CXXFLAGS ?= -std=c++20 -O3 -Wall -Wextra -Wpedantic -MMD -MP -pthread -Iinclude
+CXXFLAGS ?= -std=c++20 -O3 -Wall -Wextra -Wpedantic -MMD -MP -pthread -Iinclude -DPHOLLAMA_VERSION=\"$(VERSION)\" -DPHOLLAMA_GIT_SHA=\"$(GIT_SHA)\"
 
 PATH := /opt/homebrew/bin:/usr/local/bin:$(PATH)
 UNAME_S := $(shell uname -s)
@@ -16,7 +19,8 @@ NINJA_BIN := $(shell command -v ninja 2>/dev/null)
 HAS_LLAMACPP := $(wildcard third_party/llama.cpp/CMakeLists.txt)
 
 LIB_SRCS := src/json.cpp src/tensor.cpp src/tokenizer.cpp src/phuf.cpp src/photon.cpp \
-            src/grammar.cpp src/safetensors_gguf.cpp src/engine.cpp src/llama_engine.cpp src/pull.cpp src/registry.cpp src/server.cpp
+            src/grammar.cpp src/safetensors_gguf.cpp src/engine.cpp src/kv_disk_cache.cpp src/llama_engine.cpp \
+            src/pull.cpp src/registry.cpp src/telemetry.cpp src/tui.cpp src/server.cpp
 LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 MAIN_OBJ := $(BUILD_DIR)/main.o
 TEST_OBJ := $(BUILD_DIR)/test_all.o

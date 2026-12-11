@@ -319,6 +319,17 @@ std::vector<RegisteredModelInfo> ModelRegistry::list_loaded_models() const {
     return out;
 }
 
+std::vector<std::shared_ptr<InferenceEngine>> ModelRegistry::loaded_engines() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::shared_ptr<InferenceEngine>> out;
+    for (const auto& e : entries_) {
+        if (e.engine) {
+            out.push_back(e.engine);
+        }
+    }
+    return out;
+}
+
 std::string ModelRegistry::default_model_id() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (entries_.empty()) return "";

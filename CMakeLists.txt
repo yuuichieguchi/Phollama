@@ -1,5 +1,26 @@
 cmake_minimum_required(VERSION 3.20)
-project(Phollama VERSION 0.2.0 LANGUAGES C CXX)
+
+set(PHOLLAMA_VERSION_STR "0.3.0")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" PHOLLAMA_VERSION_RAW LIMIT_COUNT 1)
+    if(PHOLLAMA_VERSION_RAW)
+        string(STRIP "${PHOLLAMA_VERSION_RAW}" PHOLLAMA_VERSION_STR)
+    endif()
+endif()
+
+execute_process(
+    COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE PHOLLAMA_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE PHOLLAMA_GIT_RES
+)
+if(NOT PHOLLAMA_GIT_RES EQUAL 0 OR NOT PHOLLAMA_GIT_SHA)
+    set(PHOLLAMA_GIT_SHA "unknown")
+endif()
+
+project(Phollama VERSION ${PHOLLAMA_VERSION_STR} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,11 +48,17 @@ add_library(phollama_core STATIC
     src/llama_engine.cpp
     src/pull.cpp
     src/registry.cpp
+    src/telemetry.cpp
+    src/tui.cpp
     src/server.cpp
 )
 
 target_include_directories(phollama_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(phollama_core PUBLIC Threads::Threads)
+target_compile_definitions(phollama_core PUBLIC
+    PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
+    PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
+)
 target_compile_options(phollama_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(APPLE)

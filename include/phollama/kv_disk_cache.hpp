@@ -42,6 +42,7 @@ public:
 
     size_t entry_count() const;
     size_t total_bytes() const;
+    std::vector<DiskKvEntryMeta> list_entries(size_t max_entries = 32) const;
     const std::string& cache_dir() const { return cache_dir_; }
 
 private:
