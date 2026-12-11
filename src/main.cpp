@@ -287,6 +287,10 @@ bool try_parse_engine_opt(int& i, int argc, char** argv, phollama::EngineLoadOpt
         lopts.moe_cache_cpu_share = std::stof(argv[++i]);
         return true;
     }
+    if (arg == "--moe-quant" && i + 1 < argc) {
+        lopts.moe_quant = argv[++i];
+        return true;
+    }
     if (arg == "--override-tensor" && i + 1 < argc) {
         lopts.tensor_buft_overrides.emplace_back(argv[++i]);
         return true;
@@ -343,6 +347,7 @@ Usage:
                  [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--radix-seqs <n>]
                  [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--spec-draft-max <n>]
                  [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-cpu-share <0..1>]
+                 [--moe-quant <none|auto|mixed|q2_k|q3_k|iq2_s|iq2_xs|iq2_xxs|q2_0>]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
@@ -358,15 +363,16 @@ Usage:
                [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>]
-               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--gguf-cache-dir <dir>] [--no-gguf-cache]
+               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-quant <mode>]
+               [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--ctx-size <n>] [--gpu-layers <n>]
   Phollama pull <spec> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
-  Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe]
+  Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--cache-type-k <dtype>]
-                 [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--cpu-moe]
+                 [--cache-type-v <dtype>] [--spec-ngram] [--no-mtp] [--draft-model <gguf>] [--cpu-moe] [--moe-quant <mode>]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
   Phollama update [--check] [--version <tag>] [--force] [--target <path>]

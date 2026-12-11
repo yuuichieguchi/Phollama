@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -65,9 +66,15 @@ enum GgmlTypeCode : uint32_t {
     kGgmlTypeF16      = 1,
     kGgmlTypeQ4_0     = 2,
     kGgmlTypeQ8_0     = 8,
+    kGgmlTypeQ2_K     = 10,
+    kGgmlTypeQ3_K     = 11,
+    kGgmlTypeIQ2_XXS  = 16,
+    kGgmlTypeIQ2_XS   = 17,
+    kGgmlTypeIQ2_S    = 22,
     kGgmlTypeI64      = 27,
     kGgmlTypeBF16     = 30,
     kGgmlTypeNVFP4    = 40,
+    kGgmlTypeQ2_0     = 42,
     kGgmlTypeMlxNvfp4 = 44,
     kGgmlTypeMlxMxfp8 = 45,
 };
@@ -86,8 +93,14 @@ static_assert(kGgmlTypeF32      == static_cast<uint32_t>(GGML_TYPE_F32), "GGML_T
 static_assert(kGgmlTypeF16      == static_cast<uint32_t>(GGML_TYPE_F16), "GGML_TYPE_F16 mismatch");
 static_assert(kGgmlTypeQ4_0     == static_cast<uint32_t>(GGML_TYPE_Q4_0), "GGML_TYPE_Q4_0 mismatch");
 static_assert(kGgmlTypeQ8_0     == static_cast<uint32_t>(GGML_TYPE_Q8_0), "GGML_TYPE_Q8_0 mismatch");
+static_assert(kGgmlTypeQ2_K     == static_cast<uint32_t>(GGML_TYPE_Q2_K), "GGML_TYPE_Q2_K mismatch");
+static_assert(kGgmlTypeQ3_K     == static_cast<uint32_t>(GGML_TYPE_Q3_K), "GGML_TYPE_Q3_K mismatch");
+static_assert(kGgmlTypeIQ2_XXS  == static_cast<uint32_t>(GGML_TYPE_IQ2_XXS), "GGML_TYPE_IQ2_XXS mismatch");
+static_assert(kGgmlTypeIQ2_XS   == static_cast<uint32_t>(GGML_TYPE_IQ2_XS), "GGML_TYPE_IQ2_XS mismatch");
+static_assert(kGgmlTypeIQ2_S    == static_cast<uint32_t>(GGML_TYPE_IQ2_S), "GGML_TYPE_IQ2_S mismatch");
 static_assert(kGgmlTypeBF16     == static_cast<uint32_t>(GGML_TYPE_BF16), "GGML_TYPE_BF16 mismatch");
 static_assert(kGgmlTypeNVFP4    == static_cast<uint32_t>(GGML_TYPE_NVFP4), "GGML_TYPE_NVFP4 mismatch");
+static_assert(kGgmlTypeQ2_0     == static_cast<uint32_t>(GGML_TYPE_Q2_0), "GGML_TYPE_Q2_0 mismatch");
 static_assert(kGgmlTypeMlxNvfp4 == static_cast<uint32_t>(GGML_TYPE_MLX_NVFP4), "GGML_TYPE_MLX_NVFP4 mismatch");
 static_assert(kGgmlTypeMlxMxfp8 == static_cast<uint32_t>(GGML_TYPE_MLX_MXFP8), "GGML_TYPE_MLX_MXFP8 mismatch");
 #endif
@@ -97,26 +110,61 @@ constexpr float kE2M1Lut[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
+inline const std::array<float, 256>& ue4m3_lut() {
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> t{};
+        for (size_t u = 0; u < 256; ++u) {
+            if (u == 0 || u == 0x7F) {
+                t[u] = 0.0f;
+            } else {
+                const int e = static_cast<int>((u >> 3) & 0xFu);
+                const int m = static_cast<int>(u & 0x7u);
+                if (e == 0) {
+                    t[u] = std::ldexp(static_cast<float>(m), -9);
+                } else {
+                    t[u] = std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+                }
+            }
+        }
+        return t;
+    }();
+    return lut;
+}
+
+inline const std::array<float, 256>& f8_e4m3_lut() {
+    static const std::array<float, 256> lut = []() {
+        const auto& u = ue4m3_lut();
+        std::array<float, 256> t{};
+        for (size_t b = 0; b < 256; ++b) {
+            const float v = u[b & 0x7Fu];
+            t[b] = (b & 0x80u) ? -v : v;
+        }
+        return t;
+    }();
+    return lut;
+}
+
+inline const std::array<float, 256>& ue8m0_lut() {
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> t{};
+        for (size_t e = 0; e < 256; ++e) {
+            t[e] = (e == 255) ? 0.0f : std::ldexp(1.0f, static_cast<int>(e) - 127);
+        }
+        return t;
+    }();
+    return lut;
+}
+
 inline float ue4m3_to_f32(uint8_t u) {
-    if (u == 0 || u == 0x7F) return 0.0f;
-    const int e = (u >> 3) & 0xF;
-    const int m = u & 0x7;
-    if (e == 0) {
-        return std::ldexp(static_cast<float>(m), -9); // (m / 8) * 2^-6
-    }
-    return std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+    return ue4m3_lut()[u];
 }
 
 inline float f8_e4m3_to_f32(uint8_t b) {
-    const uint8_t ax = b & 0x7F;
-    if (ax == 0x7F) return 0.0f;
-    const float v = ue4m3_to_f32(ax);
-    return (b & 0x80) ? -v : v;
+    return f8_e4m3_lut()[b];
 }
 
 inline float ue8m0_to_f32(uint8_t e) {
-    if (e == 255) return 0.0f;
-    return std::ldexp(1.0f, static_cast<int>(e) - 127);
+    return ue8m0_lut()[e];
 }
 
 inline float bf16_to_f32(uint16_t b) {
@@ -271,6 +319,45 @@ void read_file_slice(const std::string& path, uint64_t offset, void* dst, size_t
     }
 #endif
 }
+
+#if !defined(_WIN32)
+struct ScopedNoCacheFd {
+    int fd = -1;
+    std::string path;
+
+    ScopedNoCacheFd() = default;
+    explicit ScopedNoCacheFd(const std::string& p) : path(p) {
+        fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("Cannot open file for streaming read: " + p);
+        }
+#if defined(__APPLE__)
+        // Bypass macOS unified buffer cache so streaming multi-GB experts never causes swap.
+        ::fcntl(fd, F_NOCACHE, 1);
+        ::fcntl(fd, F_RDAHEAD, 1);
+#endif
+    }
+    ~ScopedNoCacheFd() {
+        if (fd >= 0) ::close(fd);
+    }
+    ScopedNoCacheFd(const ScopedNoCacheFd&) = delete;
+    ScopedNoCacheFd& operator=(const ScopedNoCacheFd&) = delete;
+
+    void pread_exact(uint64_t offset, void* dst, size_t nbytes) const {
+        if (nbytes == 0) return;
+        size_t done = 0;
+        while (done < nbytes) {
+            const ssize_t r = ::pread(
+                fd, static_cast<char*>(dst) + done, nbytes - done, static_cast<off_t>(offset + done));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                throw std::runtime_error("Failed streaming pread from: " + path);
+            }
+            done += static_cast<size_t>(r);
+        }
+    }
+};
+#endif
 
 std::string digest_to_blob_name(const std::string& digest) {
     std::string out = digest;
@@ -543,16 +630,64 @@ void quantize_f32_rows(uint32_t ggml_type, const float* src, uint8_t* dst, size_
 
 size_t ggml_row_bytes(uint32_t ggml_type, size_t n_cols) {
     switch (ggml_type) {
-        case kGgmlTypeF32:   return n_cols * 4;
-        case kGgmlTypeF16:   return n_cols * 2;
-        case kGgmlTypeBF16:  return n_cols * 2;
-        case kGgmlTypeQ4_0:  return (n_cols / 32) * 18;
+        case kGgmlTypeF32:      return n_cols * 4;
+        case kGgmlTypeF16:      return n_cols * 2;
+        case kGgmlTypeBF16:     return n_cols * 2;
+        case kGgmlTypeQ4_0:     return (n_cols / 32) * 18;
         case kGgmlTypeQ8_0:     return (n_cols / 32) * 34;
+        case kGgmlTypeQ2_K:     return (n_cols / 256) * 84;
+        case kGgmlTypeQ3_K:     return (n_cols / 256) * 110;
+        case kGgmlTypeIQ2_XXS:  return (n_cols / 256) * 66;
+        case kGgmlTypeIQ2_XS:   return (n_cols / 256) * 74;
+        case kGgmlTypeIQ2_S:    return (n_cols / 256) * 82;
         case kGgmlTypeNVFP4:    return (n_cols / 64) * 36;
+        case kGgmlTypeQ2_0:     return (n_cols / 64) * 18;
         case kGgmlTypeMlxNvfp4: return (n_cols / 16) * 8;
         case kGgmlTypeMlxMxfp8: return (n_cols / 32) * 32;
         default: throw std::runtime_error("Unsupported GGML type code: " + std::to_string(ggml_type));
     }
+}
+
+bool resolve_moe_quant_type(const std::string& normalized_mode,
+                            bool is_down_proj,
+                            uint32_t& out_ggml_type,
+                            size_t& out_blck_size) {
+    if (normalized_mode == "mixed") {
+        out_ggml_type = is_down_proj ? kGgmlTypeQ3_K : kGgmlTypeQ2_K;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "q2_k") {
+        out_ggml_type = kGgmlTypeQ2_K;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "q3_k") {
+        out_ggml_type = kGgmlTypeQ3_K;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "iq2_s") {
+        out_ggml_type = kGgmlTypeIQ2_S;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "iq2_xs") {
+        out_ggml_type = kGgmlTypeIQ2_XS;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "iq2_xxs") {
+        out_ggml_type = kGgmlTypeIQ2_XXS;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "q2_0") {
+        out_ggml_type = kGgmlTypeQ2_0;
+        out_blck_size = 64;
+        return true;
+    }
+    return false;
 }
 
 // SafeTensors file / blob metadata structures
@@ -674,6 +809,9 @@ void add_bundle_from_entries(const std::string& base_name_hint,
         }
         if (b.quant_type.empty() && b.has_scale && ent.dtype == "U32") {
             b.quant_type = b.has_global_scale ? "nvfp4" : "mxfp8";
+        }
+        if ((b.quant_type == "nvfp4" || b.quant_type == "mxfp8") && (!b.has_scale || ent.dtype != "U32")) {
+            b.quant_type.clear();
         }
         std::string key = tname.empty() ? base_name_hint : tname;
         bundles[key] = std::move(b);
@@ -903,6 +1041,7 @@ enum class TensorTransform {
     ConcatShardsQ4_0,       // multi-shard PLE table streamed one shard at a time
     ConcatColsBF16,         // concatenate bundle and bundle_b along columns (ne[0])
     QuantizeBF16ToQ4_0,     // convert BF16 weight matrix to Q4_0 rows in streaming chunks
+    QuantizeMoeExperts,     // stream & quantize MoE routed experts in-memory to compact GGML type
 };
 
 struct VirtualTensorPlan {
@@ -2348,6 +2487,25 @@ uint32_t choose_ggml_type(const StQuantBundle& b,
 
 } // namespace
 
+bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out) {
+    std::string s = ascii_lower(raw);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.empty() || s == "none" || s == "off" || s == "0" || s == "false") {
+        normalized_out = "none";
+        return true;
+    }
+    if (s == "auto") {
+        normalized_out = "q3_k";
+        return true;
+    }
+    if (s == "mixed" || s == "q2_k" || s == "q3_k" || s == "iq2_s" || s == "iq2_xs" || s == "iq2_xxs" || s == "q2_0") {
+        normalized_out = std::move(s);
+        return true;
+    }
+    return false;
+}
+
 bool is_huggingface_safetensors_dir(const std::string& path) {
     if (!is_dir(path)) return false;
     if (!is_regular_file(join_path(path, "config.json"))) return false;
@@ -2594,7 +2752,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     const LoadedSourceModel& src,
     const std::string& arch,
     bool native_mlx,
-    bool include_mtp) {
+    bool include_mtp,
+    const std::string& moe_quant = "none") {
 
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
     uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
@@ -3293,31 +3452,40 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             make_std(pfx + "ple_conv1d.weight", TensorTransform::SqueezeTo2D, true, false, false, true);
         } else if (tail == "mlp.gate.weight") {
             make_std(pfx + "ffn_gate_inp.weight", TensorTransform::None, false, false, true);
-        } else if (tail == "mlp.experts.gate_up_proj.weight" || tail == "mlp.experts.gate_up_proj") {
+        } else if (tail == "mlp.experts.gate_up_proj.weight" || tail == "mlp.experts.gate_up_proj" ||
+                   tail == "mlp.experts.down_proj.weight" || tail == "mlp.experts.down_proj") {
+            const bool is_down_proj =
+                (tail == "mlp.experts.down_proj.weight" || tail == "mlp.experts.down_proj");
+            const std::string exps_name = pfx + (is_down_proj ? "ffn_down_exps.weight" : "ffn_gate_up_exps.weight");
+            uint32_t moe_qtype = 0;
+            size_t moe_blck = 0;
+            const std::vector<uint64_t> exps_dims = gguf_dims_for_bundle(b);
+            const bool src_quantizable =
+                (b.quant_type == "nvfp4" || b.quant_type == "mxfp8") ||
+                (b.quant_type.empty() &&
+                 (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+
             if (is_mtp_layer && b.quant_type.empty() && b.weight.dtype == "BF16" &&
                 !b.weight.shape.empty() && (b.weight.shape.back() % 32 == 0)) {
                 VirtualTensorPlan qp;
-                qp.gguf_name = pfx + "ffn_gate_up_exps.weight";
-                qp.gguf_dims = gguf_dims_for_bundle(b);
+                qp.gguf_name = exps_name;
+                qp.gguf_dims = exps_dims;
                 qp.ggml_type = kGgmlTypeQ4_0;
                 qp.xform = TensorTransform::QuantizeBF16ToQ4_0;
                 qp.bundle = b;
                 push_cur_plan(std::move(qp));
-            } else {
-                make_std(pfx + "ffn_gate_up_exps.weight");
-            }
-        } else if (tail == "mlp.experts.down_proj.weight" || tail == "mlp.experts.down_proj") {
-            if (is_mtp_layer && b.quant_type.empty() && b.weight.dtype == "BF16" &&
-                !b.weight.shape.empty() && (b.weight.shape.back() % 32 == 0)) {
+            } else if (native_mlx && !is_mtp_layer && src_quantizable &&
+                       resolve_moe_quant_type(moe_quant, is_down_proj, moe_qtype, moe_blck) &&
+                       !exps_dims.empty() && (exps_dims[0] % moe_blck == 0)) {
                 VirtualTensorPlan qp;
-                qp.gguf_name = pfx + "ffn_down_exps.weight";
-                qp.gguf_dims = gguf_dims_for_bundle(b);
-                qp.ggml_type = kGgmlTypeQ4_0;
-                qp.xform = TensorTransform::QuantizeBF16ToQ4_0;
+                qp.gguf_name = exps_name;
+                qp.gguf_dims = exps_dims;
+                qp.ggml_type = moe_qtype;
+                qp.xform = TensorTransform::QuantizeMoeExperts;
                 qp.bundle = b;
                 push_cur_plan(std::move(qp));
             } else {
-                make_std(pfx + "ffn_down_exps.weight");
+                make_std(exps_name);
             }
         } else if (tail == "mlp.shared_expert.gate_proj.weight") {
             make_std(pfx + "ffn_gate_shexp.weight");
@@ -3728,12 +3896,275 @@ void quantize_bf16_rows_to_q4_0(const uint8_t* src_bf16,
     quantize_f32_rows(kGgmlTypeQ4_0, f32.data(), dst_q4_0, n_rows, n_cols);
 }
 
+void quantize_rows_q2_K_fast(const float* src,
+                             uint8_t* dst,
+                             size_t n_rows,
+                             size_t n_cols) {
+    if (n_cols % 256 != 0) {
+        throw std::runtime_error("Q2_K quantization requires n_cols divisible by 256");
+    }
+    if (n_rows == 0 || n_cols == 0) return;
+
+    const size_t nb = n_cols / 256;
+    constexpr size_t kBlockBytes = 84; // 16 scales + 64 qs + 2 d + 2 dmin
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        const float* x_row = src + r * n_cols;
+        uint8_t* y_row = dst + r * nb * kBlockBytes;
+        for (size_t i = 0; i < nb; ++i) {
+            const float* x = x_row + i * 256;
+            uint8_t* blk = y_row + i * kBlockBytes;
+
+            float scales[16];
+            float mins[16];
+            float max_scale = 0.0f;
+            float max_min = 0.0f;
+
+            for (int j = 0; j < 16; ++j) {
+                const float* xb = x + j * 16;
+                float min_v = xb[0];
+                float max_v = xb[0];
+                for (int l = 1; l < 16; ++l) {
+                    if (xb[l] < min_v) min_v = xb[l];
+                    if (xb[l] > max_v) max_v = xb[l];
+                }
+                if (min_v > 0.0f) min_v = 0.0f;
+                if (max_v <= min_v) {
+                    scales[j] = 0.0f;
+                    mins[j] = -min_v;
+                } else {
+                    const float span = max_v - min_v;
+                    const float iscale = 3.0f / span;
+                    float sum_w = 0.0f;
+                    float sum_wx = 0.0f;
+                    float sum_wl = 0.0f;
+                    float sum_wl2 = 0.0f;
+                    float sum_wxl = 0.0f;
+                    for (int l = 0; l < 16; ++l) {
+                        const float v = xb[l];
+                        const float w = std::fabs(v);
+                        int q = static_cast<int>(std::lrintf((v - min_v) * iscale));
+                        q = std::clamp(q, 0, 3);
+                        const float fq = static_cast<float>(q);
+                        sum_w += w;
+                        sum_wx += w * v;
+                        sum_wl += w * fq;
+                        sum_wl2 += w * fq * fq;
+                        sum_wxl += w * v * fq;
+                    }
+                    float sc = span / 3.0f;
+                    float mn_neg = -min_v;
+                    const float denom = sum_w * sum_wl2 - sum_wl * sum_wl;
+                    if (denom > 1e-12f && sum_wl2 > 0.0f) {
+                        float sc_ls = (sum_w * sum_wxl - sum_wx * sum_wl) / denom;
+                        float min_ls = (sum_wl2 * sum_wx - sum_wl * sum_wxl) / denom;
+                        if (min_ls > 0.0f) {
+                            min_ls = 0.0f;
+                            sc_ls = sum_wxl / sum_wl2;
+                        }
+                        if (std::isfinite(sc_ls) && std::isfinite(min_ls) && sc_ls > 0.0f) {
+                            sc = sc_ls;
+                            mn_neg = -min_ls;
+                        }
+                    }
+                    scales[j] = sc;
+                    mins[j] = mn_neg;
+                }
+                if (scales[j] > max_scale) max_scale = scales[j];
+                if (mins[j] > max_min) max_min = mins[j];
+            }
+
+            uint8_t* blk_scales = blk;
+            uint8_t* blk_qs = blk + 16;
+
+            uint16_t d16 = 0;
+            if (max_scale > 0.0f) {
+                const float iscale = 15.0f / max_scale;
+                for (int j = 0; j < 16; ++j) {
+                    int ls = static_cast<int>(std::lrintf(iscale * scales[j]));
+                    blk_scales[j] = static_cast<uint8_t>(std::clamp(ls, 0, 15));
+                }
+                d16 = f32_to_f16(max_scale / 15.0f);
+            } else {
+                std::memset(blk_scales, 0, 16);
+                d16 = f32_to_f16(0.0f);
+            }
+
+            uint16_t dm16 = 0;
+            if (max_min > 0.0f) {
+                const float iscale = 15.0f / max_min;
+                for (int j = 0; j < 16; ++j) {
+                    int lm = static_cast<int>(std::lrintf(iscale * mins[j]));
+                    blk_scales[j] |= static_cast<uint8_t>(std::clamp(lm, 0, 15) << 4);
+                }
+                dm16 = f32_to_f16(max_min / 15.0f);
+            } else {
+                dm16 = f32_to_f16(0.0f);
+            }
+
+            std::memcpy(blk + 80, &d16, 2);
+            std::memcpy(blk + 82, &dm16, 2);
+            const float d_base = f16_to_f32(d16);
+            const float dm_base = f16_to_f32(dm16);
+
+            uint8_t L[256];
+            for (int j = 0; j < 16; ++j) {
+                const float dj = d_base * static_cast<float>(blk_scales[j] & 0x0Fu);
+                const float dmj = dm_base * static_cast<float>(blk_scales[j] >> 4);
+                const float* xb = x + j * 16;
+                uint8_t* lb = L + j * 16;
+                if (dj <= 0.0f) {
+                    std::memset(lb, 0, 16);
+                } else {
+                    const float inv_dj = 1.0f / dj;
+                    for (int ii = 0; ii < 16; ++ii) {
+                        int q = static_cast<int>(std::lrintf((xb[ii] + dmj) * inv_dj));
+                        lb[ii] = static_cast<uint8_t>(std::clamp(q, 0, 3));
+                    }
+                }
+            }
+
+            for (int l = 0; l < 32; ++l) {
+                blk_qs[l]      = static_cast<uint8_t>(L[l]       | (L[l + 32]  << 2) | (L[l + 64]  << 4) | (L[l + 96]  << 6));
+                blk_qs[32 + l] = static_cast<uint8_t>(L[128 + l] | (L[160 + l] << 2) | (L[192 + l] << 4) | (L[224 + l] << 6));
+            }
+        }
+    }
+}
+
+void quantize_rows_q3_K_fast(const float* src,
+                             uint8_t* dst,
+                             size_t n_rows,
+                             size_t n_cols) {
+    if (n_cols % 256 != 0) {
+        throw std::runtime_error("Q3_K quantization requires n_cols divisible by 256");
+    }
+    if (n_rows == 0 || n_cols == 0) return;
+
+    const size_t nb = n_cols / 256;
+    constexpr size_t kBlockBytes = 110; // 32 hmask + 64 qs + 12 scales + 2 d
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        const float* x_row = src + r * n_cols;
+        uint8_t* y_row = dst + r * nb * kBlockBytes;
+        for (size_t i = 0; i < nb; ++i) {
+            const float* x = x_row + i * 256;
+            uint8_t* blk = y_row + i * kBlockBytes;
+            uint8_t* blk_hmask = blk;
+            uint8_t* blk_qs = blk + 32;
+            uint8_t* blk_scales = blk + 96;
+
+            float scales[16];
+            float max_scale = 0.0f;
+            float amax = 0.0f;
+
+            for (int j = 0; j < 16; ++j) {
+                const float* xb = x + j * 16;
+                float a_max = 0.0f;
+                float s_max = 0.0f;
+                for (int l = 0; l < 16; ++l) {
+                    const float av = std::fabs(xb[l]);
+                    if (av > a_max) {
+                        a_max = av;
+                        s_max = xb[l];
+                    }
+                }
+                if (a_max == 0.0f) {
+                    scales[j] = 0.0f;
+                } else {
+                    const float iscale = -4.0f / s_max;
+                    float sum_xl = 0.0f;
+                    float sum_l2 = 0.0f;
+                    for (int l = 0; l < 16; ++l) {
+                        int q = static_cast<int>(std::lrintf(xb[l] * iscale));
+                        q = std::clamp(q, -4, 3);
+                        const float fq = static_cast<float>(q);
+                        sum_xl += xb[l] * fq;
+                        sum_l2 += fq * fq;
+                    }
+                    scales[j] = (sum_l2 > 0.0f) ? (sum_xl / sum_l2) : (-s_max * 0.25f);
+                    const float asc = std::fabs(scales[j]);
+                    if (asc > amax) {
+                        amax = asc;
+                        max_scale = scales[j];
+                    }
+                }
+            }
+
+            std::memset(blk_scales, 0, 12);
+            uint16_t d16 = 0;
+            if (max_scale != 0.0f) {
+                const float iscale = -32.0f / max_scale;
+                for (int j = 0; j < 16; ++j) {
+                    int8_t l = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(iscale * scales[j])), -32, 31) + 32);
+                    if (j < 8) {
+                        blk_scales[j] = static_cast<uint8_t>(l & 0x0F);
+                    } else {
+                        blk_scales[j - 8] |= static_cast<uint8_t>((l & 0x0F) << 4);
+                    }
+                    const int top2 = (l >> 4) & 0x03;
+                    blk_scales[(j % 4) + 8] |= static_cast<uint8_t>(top2 << (2 * (j / 4)));
+                }
+                d16 = f32_to_f16(1.0f / iscale);
+            } else {
+                d16 = f32_to_f16(0.0f);
+            }
+            std::memcpy(blk + 108, &d16, 2);
+            const float d_base = f16_to_f32(d16);
+
+            uint8_t L[256];
+            for (int j = 0; j < 16; ++j) {
+                int sc = (j < 8) ? (blk_scales[j] & 0x0F) : (blk_scales[j - 8] >> 4);
+                sc = (sc | (((blk_scales[8 + (j % 4)] >> (2 * (j / 4))) & 0x03) << 4)) - 32;
+                const float dj = d_base * static_cast<float>(sc);
+                const float* xb = x + j * 16;
+                uint8_t* lb = L + j * 16;
+                if (dj == 0.0f) {
+                    std::memset(lb, 4, 16);
+                } else {
+                    const float inv_dj = 1.0f / dj;
+                    for (int ii = 0; ii < 16; ++ii) {
+                        int q = static_cast<int>(std::lrintf(xb[ii] * inv_dj));
+                        lb[ii] = static_cast<uint8_t>(std::clamp(q, -4, 3) + 4);
+                    }
+                }
+            }
+
+            std::memset(blk_hmask, 0, 32);
+            int m = 0;
+            uint8_t hm = 1;
+            for (int j = 0; j < 256; ++j) {
+                if (L[j] > 3) {
+                    blk_hmask[m] |= hm;
+                    L[j] -= 4;
+                }
+                if (++m == 32) {
+                    m = 0;
+                    hm = static_cast<uint8_t>(hm << 1);
+                }
+            }
+
+            for (int l = 0; l < 32; ++l) {
+                blk_qs[l]      = static_cast<uint8_t>(L[l]       | (L[l + 32]  << 2) | (L[l + 64]  << 4) | (L[l + 96]  << 6));
+                blk_qs[32 + l] = static_cast<uint8_t>(L[128 + l] | (L[160 + l] << 2) | (L[192 + l] << 4) | (L[224 + l] << 6));
+            }
+        }
+    }
+}
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
-    bool verbose) {
-    (void)verbose;
+    bool verbose,
+    const std::string& moe_quant) {
+    std::string norm_moe_quant = "none";
+    if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
+        throw std::runtime_error(
+            "Unsupported --moe-quant mode '" + moe_quant +
+            "' (expected none, auto, mixed, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+    }
+
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
     std::string arch = resolve_arch_name(src.config, src.text_config);
 
@@ -3749,12 +4180,24 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     } gguard{gctx};
 
     GgufCtxKvWriter gkw(gctx);
-    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(gkw, src, arch, true, mparams.load_mtp);
+    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
+        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant);
 
     std::unordered_map<std::string, const VirtualTensorPlan*> plan_by_name;
     plan_by_name.reserve(plans.size());
+    size_t moe_quant_tensor_total = 0;
+    uint64_t moe_quant_src_total = 0;
+    uint64_t moe_quant_dst_total = 0;
     for (const auto& p : plans) {
         plan_by_name[p.gguf_name] = &p;
+        if (p.xform == TensorTransform::QuantizeMoeExperts) {
+            ++moe_quant_tensor_total;
+            moe_quant_src_total += (p.bundle.weight.offset_end - p.bundle.weight.offset_begin);
+            if (p.bundle.has_scale) {
+                moe_quant_src_total += (p.bundle.scale.offset_end - p.bundle.scale.offset_begin);
+            }
+            moe_quant_dst_total += p.byte_size;
+        }
     }
 
     std::vector<llama_external_tensor_source> sources;
@@ -3944,14 +4387,233 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         }
     }
 
+    struct NativeCallbackCtx {
+        const std::unordered_map<std::string, const VirtualTensorPlan*>& plan_by_name;
+        std::string moe_quant_mode;
+        bool verbose = false;
+        size_t moe_tensor_total = 0;
+        size_t moe_tensor_done = 0;
+        uint64_t moe_src_total = 0;
+        uint64_t moe_dst_total = 0;
+        std::chrono::steady_clock::time_point moe_t_start{};
+    } cb_ctx{plan_by_name, norm_moe_quant, verbose, moe_quant_tensor_total, 0, moe_quant_src_total, moe_quant_dst_total, {}};
+
+    if (moe_quant_tensor_total > 0) {
+        const double src_gib = static_cast<double>(moe_quant_src_total) / (1024.0 * 1024.0 * 1024.0);
+        const double dst_gib = static_cast<double>(moe_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "[phollama] streaming MoE quantization (--moe-quant %s): %zu tensors (%.2f GiB -> %.2f GiB)\n",
+                     norm_moe_quant.c_str(), moe_quant_tensor_total, src_gib, dst_gib);
+    }
+
     auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {
-        const auto* map = static_cast<const std::unordered_map<std::string, const VirtualTensorPlan*>*>(userdata);
+        auto* ctx = static_cast<NativeCallbackCtx*>(userdata);
         const char* name = ggml_get_name(t);
-        auto it = map->find(name);
-        if (it == map->end()) {
+        auto it = ctx->plan_by_name.find(name);
+        if (it == ctx->plan_by_name.end()) {
             throw std::runtime_error(std::string("Native SafeTensors callback missing plan for tensor: ") + name);
         }
         const VirtualTensorPlan& plan = *it->second;
+
+        if (plan.xform == TensorTransform::QuantizeMoeExperts) {
+            if (ctx->moe_tensor_done == 0) {
+                ctx->moe_t_start = std::chrono::steady_clock::now();
+            }
+            const size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
+            const size_t rows_per_exp = static_cast<size_t>((plan.gguf_dims.size() >= 2) ? plan.gguf_dims[1] : 1);
+            size_t n_experts = 1;
+            for (size_t i = 2; i < plan.gguf_dims.size(); ++i) {
+                n_experts *= static_cast<size_t>(plan.gguf_dims[i]);
+            }
+
+            const enum ggml_type target_type = static_cast<enum ggml_type>(plan.ggml_type);
+            ggml_quantize_init(target_type);
+
+            std::vector<float> uniform_imatrix;
+            const float* imatrix_ptr = nullptr;
+            if (ggml_quantize_requires_imatrix(target_type)) {
+                uniform_imatrix.assign(n_cols, 1.0f);
+                imatrix_ptr = uniform_imatrix.data();
+            }
+
+            std::vector<float> gs(n_experts, 1.0f);
+            if (plan.bundle.quant_type == "nvfp4" && plan.bundle.has_global_scale) {
+                const size_t gs_bytes = static_cast<size_t>(
+                    plan.bundle.global_scale.offset_end - plan.bundle.global_scale.offset_begin);
+                const size_t gs_n = gs_bytes / sizeof(float);
+                if (gs_n > 0) {
+                    std::vector<float> raw_gs(gs_n, 1.0f);
+                    read_file_slice(plan.bundle.global_scale.file_path,
+                                    plan.bundle.global_scale.data_start + plan.bundle.global_scale.offset_begin,
+                                    raw_gs.data(), gs_n * sizeof(float));
+                    if (gs_n == 1) {
+                        std::fill(gs.begin(), gs.end(), raw_gs[0]);
+                    } else {
+                        for (size_t e = 0; e < std::min(n_experts, gs_n); ++e) {
+                            gs[e] = raw_gs[e];
+                        }
+                    }
+                }
+            }
+
+            size_t pk_row = 0;
+            size_t sc_row = 0;
+            int src_fmt = 0; // 0=nvfp4, 1=mxfp8, 2=BF16, 3=F16, 4=F32
+            if (plan.bundle.quant_type == "nvfp4") {
+                src_fmt = 0;
+                pk_row = n_cols / 2;
+                sc_row = n_cols / 16;
+            } else if (plan.bundle.quant_type == "mxfp8") {
+                src_fmt = 1;
+                pk_row = n_cols;
+                sc_row = n_cols / 32;
+            } else if (plan.bundle.weight.dtype == "BF16") {
+                src_fmt = 2;
+                pk_row = n_cols * 2;
+            } else if (plan.bundle.weight.dtype == "F16") {
+                src_fmt = 3;
+                pk_row = n_cols * 2;
+            } else if (plan.bundle.weight.dtype == "F32") {
+                src_fmt = 4;
+                pk_row = n_cols * 4;
+            } else {
+                throw std::runtime_error("Unsupported source dtype for QuantizeMoeExperts: " + plan.bundle.weight.dtype);
+            }
+
+            const size_t w_exp_bytes = rows_per_exp * pk_row;
+            const size_t s_exp_bytes = rows_per_exp * sc_row;
+            const size_t q_row_bytes = ggml_row_size(target_type, static_cast<int64_t>(n_cols));
+            const size_t q_exp_bytes = rows_per_exp * q_row_bytes;
+            if (ggml_nbytes(t) != n_experts * q_exp_bytes) {
+                throw std::runtime_error(std::string("Quantized tensor size mismatch for ") + name);
+            }
+
+            const uint64_t w_base = plan.bundle.weight.data_start + plan.bundle.weight.offset_begin;
+            const uint64_t s_base = plan.bundle.scale.data_start + plan.bundle.scale.offset_begin;
+#if !defined(_WIN32)
+            ScopedNoCacheFd w_fd(plan.bundle.weight.file_path);
+            std::unique_ptr<ScopedNoCacheFd> s_fd;
+            if (s_exp_bytes > 0) {
+                s_fd = std::make_unique<ScopedNoCacheFd>(plan.bundle.scale.file_path);
+            }
+#endif
+
+            const size_t hw_thr = std::max<size_t>(1, std::thread::hardware_concurrency());
+            const size_t n_threads = std::min<size_t>(n_experts, std::min<size_t>(8, hw_thr));
+            std::atomic<size_t> next_exp{0};
+            std::mutex tensor_set_mtx;
+            std::mutex err_mtx;
+            std::exception_ptr first_err;
+
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t wi = 0; wi < n_threads; ++wi) {
+                workers.emplace_back([&]() {
+                    try {
+                        std::vector<uint8_t> pk_buf(w_exp_bytes);
+                        std::vector<uint8_t> sc_buf(s_exp_bytes);
+                        std::vector<float> f32_buf(rows_per_exp * n_cols);
+                        std::vector<uint8_t> q_buf(q_exp_bytes);
+
+                        while (true) {
+                            const size_t e = next_exp.fetch_add(1, std::memory_order_relaxed);
+                            if (e >= n_experts) break;
+
+#if !defined(_WIN32)
+                            w_fd.pread_exact(w_base + static_cast<uint64_t>(e) * w_exp_bytes, pk_buf.data(), w_exp_bytes);
+                            if (s_fd && s_exp_bytes > 0) {
+                                s_fd->pread_exact(s_base + static_cast<uint64_t>(e) * s_exp_bytes, sc_buf.data(), s_exp_bytes);
+                            }
+#else
+                            read_file_slice(plan.bundle.weight.file_path,
+                                            w_base + static_cast<uint64_t>(e) * w_exp_bytes,
+                                            pk_buf.data(), w_exp_bytes);
+                            if (s_exp_bytes > 0) {
+                                read_file_slice(plan.bundle.scale.file_path,
+                                                s_base + static_cast<uint64_t>(e) * s_exp_bytes,
+                                                sc_buf.data(), s_exp_bytes);
+                            }
+#endif
+
+                            if (src_fmt == 0) {
+                                const float g = gs[e];
+                                for (size_t r = 0; r < rows_per_exp; ++r) {
+                                    dequant_mlx_nvfp4_row(pk_buf.data() + r * pk_row,
+                                                          sc_buf.data() + r * sc_row,
+                                                          g,
+                                                          f32_buf.data() + r * n_cols,
+                                                          n_cols);
+                                }
+                            } else if (src_fmt == 1) {
+                                for (size_t r = 0; r < rows_per_exp; ++r) {
+                                    dequant_mlx_mxfp8_row(pk_buf.data() + r * pk_row,
+                                                          sc_buf.data() + r * sc_row,
+                                                          f32_buf.data() + r * n_cols,
+                                                          n_cols);
+                                }
+                            } else if (src_fmt == 2) {
+                                const auto* p16 = reinterpret_cast<const uint16_t*>(pk_buf.data());
+                                const size_t total = rows_per_exp * n_cols;
+                                for (size_t i = 0; i < total; ++i) f32_buf[i] = bf16_to_f32(p16[i]);
+                            } else if (src_fmt == 3) {
+                                const auto* p16 = reinterpret_cast<const uint16_t*>(pk_buf.data());
+                                const size_t total = rows_per_exp * n_cols;
+                                for (size_t i = 0; i < total; ++i) f32_buf[i] = f16_to_f32(p16[i]);
+                            } else {
+                                std::memcpy(f32_buf.data(), pk_buf.data(), rows_per_exp * n_cols * sizeof(float));
+                            }
+
+                            if (target_type == GGML_TYPE_Q2_K) {
+                                quantize_rows_q2_K_fast(f32_buf.data(), q_buf.data(), rows_per_exp, n_cols);
+                            } else if (target_type == GGML_TYPE_Q3_K) {
+                                quantize_rows_q3_K_fast(f32_buf.data(), q_buf.data(), rows_per_exp, n_cols);
+                            } else {
+                                const size_t written = ggml_quantize_chunk(
+                                    target_type,
+                                    f32_buf.data(),
+                                    q_buf.data(),
+                                    0,
+                                    static_cast<int64_t>(rows_per_exp),
+                                    static_cast<int64_t>(n_cols),
+                                    imatrix_ptr);
+                                if (written != q_exp_bytes) {
+                                    throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                                }
+                            }
+
+                            std::lock_guard<std::mutex> lk(tensor_set_mtx);
+                            ggml_backend_tensor_set(t, q_buf.data(), e * q_exp_bytes, q_exp_bytes);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+            if (first_err) std::rethrow_exception(first_err);
+
+            ++ctx->moe_tensor_done;
+            if (ctx->moe_tensor_done == ctx->moe_tensor_total ||
+                (ctx->moe_tensor_done % 20 == 0)) {
+                const double elapsed_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - ctx->moe_t_start).count();
+                if (ctx->moe_tensor_done == ctx->moe_tensor_total) {
+                    const double src_gib = static_cast<double>(ctx->moe_src_total) / (1024.0 * 1024.0 * 1024.0);
+                    const double dst_gib = static_cast<double>(ctx->moe_dst_total) / (1024.0 * 1024.0 * 1024.0);
+                    std::fprintf(stderr,
+                                 "[phollama] MoE quantization complete (%s): %zu/%zu tensors, %.2f GiB -> %.2f GiB in %.2fs\n",
+                                 ctx->moe_quant_mode.c_str(), ctx->moe_tensor_done, ctx->moe_tensor_total,
+                                 src_gib, dst_gib, elapsed_s);
+                } else {
+                    std::fprintf(stderr,
+                                 "[phollama] MoE quantization progress: %zu/%zu tensors (%.1fs)\n",
+                                 ctx->moe_tensor_done, ctx->moe_tensor_total, elapsed_s);
+                }
+                std::fflush(stderr);
+            }
+            return;
+        }
 
         if ((plan.ggml_type == kGgmlTypeMlxNvfp4 || plan.ggml_type == kGgmlTypeMlxMxfp8) &&
             (plan.bundle.quant_type == "nvfp4" || plan.bundle.quant_type == "mxfp8")) {
@@ -4023,7 +4685,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         sources.data(),
         sources.size(),
         set_tensor_cb,
-        &plan_by_name,
+        &cb_ctx,
         mparams);
 
     NativeSafeTensorsLoadResult res;

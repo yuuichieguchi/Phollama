@@ -1076,9 +1076,13 @@ void render_memory_box(ScreenBuffer& buf, int x, int y, int w, int h,
     // MoE Cache + Direct I/O read rate
     {
         std::ostringstream oss;
+        const bool has_moe_quant = !eng.moe_quant.empty() && eng.moe_quant != "none";
         if (eng.moe_offload_active || eng.moe_cache_bytes > 0) {
             oss << (eng.moe_offload_active ? "CPU+GPU " : "")
                 << format_bytes_human(eng.moe_cache_bytes);
+            if (has_moe_quant) oss << " (" << eng.moe_quant << ")";
+        } else if (has_moe_quant) {
+            oss << "GPU-resident (" << eng.moe_quant << ")";
         } else {
             oss << "resident";
         }

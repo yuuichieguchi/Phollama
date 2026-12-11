@@ -197,6 +197,7 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     eo["disk_kv_max_bytes"] = eng.disk_kv_max_bytes;
     eo["moe_offload_active"] = eng.moe_offload_active;
     eo["moe_cache_bytes"] = eng.moe_cache_bytes;
+    eo["moe_quant"] = eng.moe_quant;
     eo["mtp_enabled"] = eng.mtp_enabled;
     eo["spec_ngram"] = eng.spec_ngram;
     eo["draft_model_enabled"] = eng.draft_model_enabled;
@@ -333,6 +334,7 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         eng.disk_kv_max_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("disk_kv_max_bytes").as_int(0)));
         eng.moe_offload_active = eo.at_or_null("moe_offload_active").as_bool(false);
         eng.moe_cache_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("moe_cache_bytes").as_int(0)));
+        eng.moe_quant = eo.at_or_null("moe_quant").as_string_or("none");
         eng.mtp_enabled = eo.at_or_null("mtp_enabled").as_bool(false);
         eng.spec_ngram = eo.at_or_null("spec_ngram").as_bool(false);
         eng.draft_model_enabled = eo.at_or_null("draft_model_enabled").as_bool(false);

@@ -91,6 +91,7 @@ struct EngineTelemetry {
 
     bool moe_offload_active = false;
     size_t moe_cache_bytes = 0;
+    std::string moe_quant = "none";
 
     bool mtp_enabled = false;
     bool spec_ngram = false;
