@@ -1088,6 +1088,7 @@ enum class TensorTransform {
     MlxScaleTensor,         // read global_scale from F32 blob (or fallback 1.0f)
     ConcatShardsQ4_0,       // multi-shard PLE table streamed one shard at a time
     ConcatColsBF16,         // concatenate bundle and bundle_b along columns (ne[0])
+    ConcatRows,             // concatenate bundle and bundle_b along rows (ne[1])
     QuantizeBF16ToQ4_0,     // convert BF16 weight matrix to Q4_0 rows in streaming chunks
     QuantizeMoeExperts,     // stream & quantize MoE routed experts in-memory to compact GGML type
     QuantizeDense,          // stream & quantize dense weight projection on load
@@ -1104,9 +1105,11 @@ struct VirtualTensorPlan {
     TensorTransform xform = TensorTransform::None;
     TensorTransform pre_xform = TensorTransform::None;
     StQuantBundle bundle;
-    StQuantBundle bundle_b;          // second input bundle for ConcatColsBF16
+    StQuantBundle bundle_b;          // second input bundle for ConcatColsBF16 / ConcatRows
     size_t concat_cols_a = 0;
     size_t concat_cols_b = 0;
+    size_t concat_rows_a = 0;
+    size_t concat_rows_b = 0;
 
     // Extra parameters for transforms
     size_t split_row_begin = 0;
@@ -1371,7 +1374,16 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         return out;
     }
 
-    std::vector<float> f32 = load_bundle_as_f32(plan.bundle, src_rows, n_cols);
+    std::vector<float> f32;
+    if (plan.xform == TensorTransform::ConcatRows) {
+        std::vector<float> f32_a = load_bundle_as_f32(plan.bundle, plan.concat_rows_a, n_cols);
+        std::vector<float> f32_b = load_bundle_as_f32(plan.bundle_b, plan.concat_rows_b, n_cols);
+        f32.resize(n_rows * n_cols);
+        std::memcpy(f32.data(), f32_a.data(), f32_a.size() * sizeof(float));
+        std::memcpy(f32.data() + f32_a.size(), f32_b.data(), f32_b.size() * sizeof(float));
+    } else {
+        f32 = load_bundle_as_f32(plan.bundle, src_rows, n_cols);
+    }
 
     if (plan.xform == TensorTransform::SplitRowRange) {
         std::vector<float> sliced(n_rows * n_cols);
@@ -3481,6 +3493,59 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         push_plan(std::move(plep));
     }
 
+    // Index non-skipped bundles by stripped SafeTensors name for O(1) paired tensor merges.
+    std::unordered_map<std::string, const StQuantBundle*> stripped_bundles;
+    stripped_bundles.reserve(src.bundles.size());
+    for (const auto& [raw_name, b_ent] : src.bundles) {
+        bool sk = false;
+        std::string s_ent = strip_model_prefixes(raw_name, sk);
+        if (!sk) {
+            stripped_bundles.emplace(std::move(s_ent), &b_ent);
+        }
+    }
+
+    auto can_merge_hc_down_inject = [&](const StQuantBundle& b_down,
+                                        const StQuantBundle& b_inj,
+                                        bool& out_use_dense_quant,
+                                        uint32_t& out_ggml_type) -> bool {
+        out_use_dense_quant = false;
+        out_ggml_type = kGgmlTypeF32;
+        if (!native_mlx) return false;
+        auto dims_a = gguf_dims_for_bundle(b_down);
+        auto dims_b = gguf_dims_for_bundle(b_inj);
+        if (dims_a.size() != 2 || dims_b.size() != 2 || dims_a[0] != dims_b[0]) {
+            return false;
+        }
+        const uint64_t n_cols = dims_a[0];
+        const uint64_t total_rows = dims_a[1] + dims_b[1];
+        auto is_quantizable = [](const StQuantBundle& xb) {
+            return (xb.quant_type == "mxfp8" || xb.quant_type == "nvfp4") ||
+                   (xb.quant_type.empty() &&
+                    (xb.weight.dtype == "BF16" || xb.weight.dtype == "F16" || xb.weight.dtype == "F32"));
+        };
+        uint32_t dense_qtype = 0;
+        size_t dense_blck = 0;
+        if (n_cols >= 256 && total_rows >= 64 &&
+            resolve_dense_quant_type(dense_quant, dense_qtype, dense_blck) &&
+            (n_cols % dense_blck == 0) &&
+            is_quantizable(b_down) && is_quantizable(b_inj)) {
+            out_use_dense_quant = true;
+            out_ggml_type = dense_qtype;
+            return true;
+        }
+        if (b_down.quant_type == "mxfp8" && b_inj.quant_type == "mxfp8" && (n_cols % 32 == 0)) {
+            out_ggml_type = kGgmlTypeMlxMxfp8;
+            return true;
+        }
+        if (b_down.quant_type.empty() && b_inj.quant_type.empty() &&
+            b_down.weight.dtype == b_inj.weight.dtype &&
+            (b_down.weight.dtype == "BF16" || b_down.weight.dtype == "F16" || b_down.weight.dtype == "F32")) {
+            out_ggml_type = choose_ggml_type(b_down, false, false, false, native_mlx, 1);
+            return true;
+        }
+        return false;
+    };
+
     for (const auto& [raw_name, b] : src.bundles) {
         bool skipped = false;
         std::string s = strip_model_prefixes(raw_name, skipped);
@@ -3788,20 +3853,54 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         // Qwen4Exp Hyper-Connections, Indexer, PLE, MoE
         else if (tail == "attn_hyper_connection.hc_norm.weight") {
             make_std(pfx + "hc_attn_norm.weight", TensorTransform::NormPlusOne, true);
-        } else if (tail == "attn_hyper_connection.input_mix_weight_down.weight") {
-            make_std(pfx + "hc_attn_down.weight");
+        } else if (tail == "attn_hyper_connection.input_mix_weight_down.weight" ||
+                   tail == "mlp_hyper_connection.input_mix_weight_down.weight") {
+            const bool is_attn_hc = (tail[0] == 'a');
+            const std::string hc_mod = is_attn_hc ? "attn_hyper_connection" : "mlp_hyper_connection";
+            const std::string inj_key = s.substr(0, s.size() - tail.size()) + hc_mod + ".block_inject_weight.weight";
+            const auto inj_it = stripped_bundles.find(inj_key);
+            bool use_dq = false;
+            uint32_t merged_type = kGgmlTypeF32;
+            if (inj_it != stripped_bundles.end() &&
+                can_merge_hc_down_inject(b, *inj_it->second, use_dq, merged_type)) {
+                auto dims_a = gguf_dims_for_bundle(b);
+                auto dims_b = gguf_dims_for_bundle(*inj_it->second);
+                VirtualTensorPlan mp;
+                mp.gguf_name = pfx + (is_attn_hc ? "hc_attn_down_inject.weight" : "hc_ffn_down_inject.weight");
+                mp.gguf_dims = {dims_a[0], dims_a[1] + dims_b[1]};
+                mp.ggml_type = merged_type;
+                mp.bundle = b;
+                mp.bundle_b = *inj_it->second;
+                mp.concat_rows_a = static_cast<size_t>(dims_a[1]);
+                mp.concat_rows_b = static_cast<size_t>(dims_b[1]);
+                if (use_dq) {
+                    mp.pre_xform = TensorTransform::ConcatRows;
+                    mp.xform = TensorTransform::QuantizeDense;
+                } else {
+                    mp.xform = TensorTransform::ConcatRows;
+                }
+                push_cur_plan(std::move(mp));
+            } else {
+                make_std(pfx + (is_attn_hc ? "hc_attn_down.weight" : "hc_ffn_down.weight"));
+            }
         } else if (tail == "attn_hyper_connection.input_mix_weight_up.weight") {
             make_std(pfx + "hc_attn_up.weight");
-        } else if (tail == "attn_hyper_connection.block_inject_weight.weight") {
-            make_std(pfx + "hc_attn_inject.weight");
+        } else if (tail == "attn_hyper_connection.block_inject_weight.weight" ||
+                   tail == "mlp_hyper_connection.block_inject_weight.weight") {
+            const bool is_attn_hc = (tail[0] == 'a');
+            const std::string hc_mod = is_attn_hc ? "attn_hyper_connection" : "mlp_hyper_connection";
+            const std::string down_key = s.substr(0, s.size() - tail.size()) + hc_mod + ".input_mix_weight_down.weight";
+            const auto down_it = stripped_bundles.find(down_key);
+            bool use_dq = false;
+            uint32_t merged_type = kGgmlTypeF32;
+            if (down_it == stripped_bundles.end() ||
+                !can_merge_hc_down_inject(*down_it->second, b, use_dq, merged_type)) {
+                make_std(pfx + (is_attn_hc ? "hc_attn_inject.weight" : "hc_ffn_inject.weight"));
+            }
         } else if (tail == "mlp_hyper_connection.hc_norm.weight") {
             make_std(pfx + "hc_ffn_norm.weight", TensorTransform::NormPlusOne, true);
-        } else if (tail == "mlp_hyper_connection.input_mix_weight_down.weight") {
-            make_std(pfx + "hc_ffn_down.weight");
         } else if (tail == "mlp_hyper_connection.input_mix_weight_up.weight") {
             make_std(pfx + "hc_ffn_up.weight");
-        } else if (tail == "mlp_hyper_connection.block_inject_weight.weight") {
-            make_std(pfx + "hc_ffn_inject.weight");
         } else if (tail == "self_attn.indexer.index_qk_proj.weight") {
             size_t n_q = static_cast<size_t>(q4_idx_n_head) * q4_idx_hdim;
             auto base_dims = gguf_dims_for_bundle(b);
@@ -4667,8 +4766,12 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             if (p.bundle.has_scale) {
                 dense_quant_src_total += (p.bundle.scale.offset_end - p.bundle.scale.offset_begin);
             }
-            if (p.pre_xform == TensorTransform::ConcatColsBF16) {
+            if (p.pre_xform == TensorTransform::ConcatColsBF16 ||
+                p.pre_xform == TensorTransform::ConcatRows) {
                 dense_quant_src_total += (p.bundle_b.weight.offset_end - p.bundle_b.weight.offset_begin);
+                if (p.bundle_b.has_scale) {
+                    dense_quant_src_total += (p.bundle_b.scale.offset_end - p.bundle_b.scale.offset_begin);
+                }
             }
             dense_quant_dst_total += p.byte_size;
         }
@@ -5244,14 +5347,37 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             const size_t pk_row = ggml_row_bytes(plan.ggml_type, n_cols);
             const size_t sc_row = (plan.ggml_type == kGgmlTypeMlxNvfp4) ? (n_cols / 16) : (n_cols / 32);
 
-            std::vector<uint8_t> pk(plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
-            read_file_slice(plan.bundle.weight.file_path,
-                            plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
-                            pk.data(), pk.size());
-            std::vector<uint8_t> sc(plan.bundle.scale.offset_end - plan.bundle.scale.offset_begin);
-            read_file_slice(plan.bundle.scale.file_path,
-                            plan.bundle.scale.data_start + plan.bundle.scale.offset_begin,
-                            sc.data(), sc.size());
+            std::vector<uint8_t> pk;
+            std::vector<uint8_t> sc;
+            if (plan.xform == TensorTransform::ConcatRows) {
+                const size_t w_a = static_cast<size_t>(plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
+                const size_t w_b = static_cast<size_t>(plan.bundle_b.weight.offset_end - plan.bundle_b.weight.offset_begin);
+                const size_t s_a = static_cast<size_t>(plan.bundle.scale.offset_end - plan.bundle.scale.offset_begin);
+                const size_t s_b = static_cast<size_t>(plan.bundle_b.scale.offset_end - plan.bundle_b.scale.offset_begin);
+                pk.resize(w_a + w_b);
+                sc.resize(s_a + s_b);
+                read_file_slice(plan.bundle.weight.file_path,
+                                plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                                pk.data(), w_a);
+                read_file_slice(plan.bundle_b.weight.file_path,
+                                plan.bundle_b.weight.data_start + plan.bundle_b.weight.offset_begin,
+                                pk.data() + w_a, w_b);
+                read_file_slice(plan.bundle.scale.file_path,
+                                plan.bundle.scale.data_start + plan.bundle.scale.offset_begin,
+                                sc.data(), s_a);
+                read_file_slice(plan.bundle_b.scale.file_path,
+                                plan.bundle_b.scale.data_start + plan.bundle_b.scale.offset_begin,
+                                sc.data() + s_a, s_b);
+            } else {
+                pk.resize(plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
+                read_file_slice(plan.bundle.weight.file_path,
+                                plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                                pk.data(), pk.size());
+                sc.resize(plan.bundle.scale.offset_end - plan.bundle.scale.offset_begin);
+                read_file_slice(plan.bundle.scale.file_path,
+                                plan.bundle.scale.data_start + plan.bundle.scale.offset_begin,
+                                sc.data(), sc.size());
+            }
 
             if (plan.xform == TensorTransform::VHeadRowReorderFull ||
                 plan.xform == TensorTransform::VHeadRowReorderTailV) {
@@ -5327,6 +5453,27 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                 std::vector<float> f32(n_rows * n_cols);
                 const auto* p16 = reinterpret_cast<const uint16_t*>(bf16.data());
                 for (size_t i = 0; i < f32.size(); ++i) f32[i] = bf16_to_f32(p16[i]);
+                std::vector<uint8_t> q_buf(n_rows * q_row_bytes);
+                parallel_for_rows(n_rows, 64, [&](size_t r0, size_t r1) {
+                    const size_t written = ggml_quantize_chunk(
+                        target_type,
+                        f32.data() + r0 * n_cols,
+                        q_buf.data() + r0 * q_row_bytes,
+                        0,
+                        static_cast<int64_t>(r1 - r0),
+                        static_cast<int64_t>(n_cols),
+                        nullptr);
+                    if (written != (r1 - r0) * q_row_bytes) {
+                        throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                    }
+                });
+                ggml_backend_tensor_set(t, q_buf.data(), 0, q_buf.size());
+            } else if (plan.pre_xform == TensorTransform::ConcatRows) {
+                std::vector<float> f32_a = load_bundle_as_f32(plan.bundle, plan.concat_rows_a, n_cols);
+                std::vector<float> f32_b = load_bundle_as_f32(plan.bundle_b, plan.concat_rows_b, n_cols);
+                std::vector<float> f32(n_rows * n_cols);
+                std::memcpy(f32.data(), f32_a.data(), f32_a.size() * sizeof(float));
+                std::memcpy(f32.data() + f32_a.size(), f32_b.data(), f32_b.size() * sizeof(float));
                 std::vector<uint8_t> q_buf(n_rows * q_row_bytes);
                 parallel_for_rows(n_rows, 64, [&](size_t r0, size_t r1) {
                     const size_t written = ggml_quantize_chunk(
