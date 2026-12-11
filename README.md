@@ -71,7 +71,7 @@ Measured head-to-head on an **Apple M1 Pro** (`10` CPU cores = `8P + 2E`, `32 Gi
 > Exact Phollama command used for all measurements above (and recommended for 32 GiB Macs):
 > ```sh
 > ./build/Phollama serve \
->   --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+>   --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
 >   --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
 >   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
 >   --cache-type-k q8_0 --cache-type-v q8_0 \
@@ -168,7 +168,7 @@ Ollama attempts to materialize weights + full runtime buffers across memory, tri
 
 ```sh
 ./build/Phollama serve \
-  --model /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --port 11435 \
   --ollama-compat \
   --parallel 1 \
@@ -247,7 +247,7 @@ Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex
 ```sh
 # 1. Start the inference server with the integrated live TUI
 ./build/Phollama serve \
-  --model /Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --model manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --port 11435 --ollama-compat --parallel 1 --ctx-size 32768 --batch-size 2048 \
   --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
@@ -268,13 +268,13 @@ Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex
 
 ```sh
 # Process 1 (cold): single-pass Weight-Stationary prefill + saves system-prompt checkpoint to ~/.cache/phollama/kv
-./build/Phollama run /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+./build/Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --chat --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
   --system "$(cat system_prompt.txt)" -p "Summarize the architecture."
 
 # Process 2 (fresh restart, different question): restores shared system KV directly from disk (3.3x faster prefill)
-./build/Phollama run /path/to/ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+./build/Phollama run manifests/registry.ollama.ai/library/qwen4/35b-a3b \
   --chat --load-mode mmap --cpu-moe --moe-cache-mib 4096 --lazy-mode on \
   --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 32768 --batch-size 2048 \
   --system "$(cat system_prompt.txt)" -p "List potential bottlenecks."
