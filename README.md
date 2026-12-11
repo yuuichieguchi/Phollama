@@ -249,7 +249,7 @@ Zero-dependency C++20 live runtime monitor for MomongaCode / Claude Code / Codex
 ```
 
 - **Live Telemetry**: Prefill progress & `tok/s`, Decode `tok/s` sparkline, active `--parallel` slots, Radix & Disk KV (`PHKV0001`) hit rates, MoE cache + SSD read `MB/s`, MTP acceptance `%`, Unified Memory & VM `swapouts` delta, per-request log, and captured `llama.cpp` / `stderr` engine logs.
-- **Interactive Controls**: `[1]` Overview, `[2]` Requests detail, `[3]` Models & Disk KV Cache, `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
+- **Interactive Controls**: `[←/→]` / `[h/l]` / `[Tab]` / `[Shift+Tab]` / mouse click or `[1]`/`[2]`/`[3]` to switch tabs (`Overview`, `Requests`, `Models & Cache`), `[c]` Clear Prefix KV (`POST /v1/cache/clear`), `[x]` Cancel Active Inference (`POST /v1/cancel`), `[p]` Pause, `[q]` Quit.
 - **JSON Telemetry Endpoint**: `GET /v1/telemetry` exposes the full snapshot for external tools and scripts.
 
 ## Quick Start
