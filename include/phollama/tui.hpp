@@ -106,7 +106,7 @@ bool tui_apply_key_sequence_for_test(std::string& buf,
                                      const ServerTelemetrySnapshot& snap,
                                      int rows = 24);
 
-int run_server_tui(HttpServer& server, int refresh_ms = 100);
+int run_server_tui(HttpServer& server, int refresh_ms = 250);
 int run_remote_tui(const RemoteTuiConfig& cfg);
 
 } // namespace phollama

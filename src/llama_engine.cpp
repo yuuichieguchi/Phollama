@@ -1407,13 +1407,22 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
     snap.pending_requests = pending_count_atomic_.load(std::memory_order_relaxed);
     snap.radix_entries = radix_entry_count_atomic_.load(std::memory_order_relaxed);
     if (kv_disk_cache_) {
-        snap.disk_kv_entries = kv_disk_cache_->entry_count();
-        snap.disk_kv_bytes = kv_disk_cache_->total_bytes();
-        auto disk_entries = kv_disk_cache_->list_entries(24);
-        snap.disk_kv_list.reserve(disk_entries.size());
-        for (const auto& de : disk_entries) {
-            snap.disk_kv_list.push_back({de.filename, de.tokens.size(), de.file_bytes, de.is_hybrid_recurrent});
+        std::lock_guard<std::mutex> dl(disk_kv_snap_mutex_);
+        const uint64_t gen = kv_disk_cache_->mutation_gen();
+        if (gen != cached_disk_kv_gen_) {
+            cached_disk_kv_entries_ = kv_disk_cache_->entry_count();
+            cached_disk_kv_bytes_ = kv_disk_cache_->total_bytes();
+            auto disk_entries = kv_disk_cache_->list_entries(24);
+            cached_disk_kv_list_.clear();
+            cached_disk_kv_list_.reserve(disk_entries.size());
+            for (const auto& de : disk_entries) {
+                cached_disk_kv_list_.push_back({de.filename, de.tokens.size(), de.file_bytes, de.is_hybrid_recurrent});
+            }
+            cached_disk_kv_gen_ = gen;
         }
+        snap.disk_kv_entries = cached_disk_kv_entries_;
+        snap.disk_kv_bytes = cached_disk_kv_bytes_;
+        snap.disk_kv_list = cached_disk_kv_list_;
     }
     return snap;
 }

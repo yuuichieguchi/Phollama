@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -42,6 +43,7 @@ public:
 
     size_t entry_count() const;
     size_t total_bytes() const;
+    uint64_t mutation_gen() const noexcept { return mutation_gen_.load(std::memory_order_acquire); }
     std::vector<DiskKvEntryMeta> list_entries(size_t max_entries = 32) const;
     const std::string& cache_dir() const { return cache_dir_; }
 
@@ -65,6 +67,7 @@ private:
     std::vector<DiskKvEntryMeta> entries_;
     std::vector<TrackedFile> all_files_;
     size_t total_bytes_ = 0;
+    std::atomic<uint64_t> mutation_gen_{1};
 };
 
 // Append / extract optional MTP pending hidden state + MTP sequence KV state footer ('PHMT') on disk KV blobs

@@ -164,6 +164,7 @@ void KvDiskCache::scan_directory() {
     }
 
     evict_if_needed_locked();
+    mutation_gen_.fetch_add(1, std::memory_order_release);
 }
 
 void KvDiskCache::remove_file_locked(const std::string& filename) {
@@ -188,6 +189,7 @@ void KvDiskCache::remove_file_locked(const std::string& filename) {
             break;
         }
     }
+    mutation_gen_.fetch_add(1, std::memory_order_release);
 }
 
 void KvDiskCache::evict_if_needed_locked(const std::string& protect_filename) {
@@ -340,6 +342,7 @@ bool KvDiskCache::load_payload(const std::string& filename,
     }
     std::error_code ec;
     fs::last_write_time(p, fs::file_time_type::clock::now(), ec);
+    mutation_gen_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -369,6 +372,7 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
                         break;
                     }
                 }
+                mutation_gen_.fetch_add(1, std::memory_order_release);
                 return true;
             }
         }
@@ -457,6 +461,7 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
     total_bytes_ += static_cast<size_t>(total_file_bytes);
 
     evict_if_needed_locked(fname);
+    mutation_gen_.fetch_add(1, std::memory_order_release);
     return true;
 }
 

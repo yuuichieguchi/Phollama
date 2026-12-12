@@ -268,6 +268,11 @@ private:
         bool is_hybrid_recurrent = false;
     };
     mutable std::unique_ptr<KvDiskCache> kv_disk_cache_;
+    mutable std::mutex disk_kv_snap_mutex_;
+    mutable uint64_t cached_disk_kv_gen_ = 0;
+    mutable size_t cached_disk_kv_entries_ = 0;
+    mutable size_t cached_disk_kv_bytes_ = 0;
+    mutable std::vector<DiskKvEntrySummary> cached_disk_kv_list_;
     mutable std::mutex kv_writer_mutex_;
     mutable std::condition_variable kv_writer_cv_;
     mutable std::deque<KvSaveJob> kv_writer_queue_;

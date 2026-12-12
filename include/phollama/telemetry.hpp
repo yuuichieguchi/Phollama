@@ -193,6 +193,8 @@ private:
     uint64_t prev_disk_read_bytes_ = 0;
     double smoothed_read_mb_s_ = 0.0;
     std::chrono::steady_clock::time_point prev_time_{};
+    SystemMetrics cached_metrics_{};
+    std::chrono::steady_clock::time_point last_sample_time_{};
 };
 
 void set_log_capture_enabled(bool enabled);
