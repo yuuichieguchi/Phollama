@@ -4,38 +4,157 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-BIN_PATH="${PHOLLAMA_BIN:-${ROOT_DIR}/build/Phollama}"
-MODEL_PATH="${PHOLLAMA_MODEL:-/Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b}"
-PORT="${PHOLLAMA_DEMO_PORT:-11437}"
-
-REC_JSON="${ROOT_DIR}/dist/demo/recording-v0.6.0.json"
-MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v0.6.0.mp4"
-GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v0.6.0.gif"
-README_GIF="${ROOT_DIR}/assets/phollama-demo.gif"
-
-RENDER_ONLY=0
-if [ "${1:-}" = "--render-only" ]; then
-    RENDER_ONLY=1
-    if [ -n "${2:-}" ]; then
-        REC_JSON="$2"
-    fi
-elif [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    echo "Usage: $0 [--render-only <recording.json>]"
-    exit 0
+DEFAULT_VER="0.6.0"
+if [ -f "${ROOT_DIR}/VERSION" ]; then
+    DEFAULT_VER="$(tr -d ' \t\r\n' < "${ROOT_DIR}/VERSION")"
+    DEFAULT_VER="${DEFAULT_VER#v}"
 fi
+
+VER="${DEFAULT_VER}"
+CONFIG_PATH="${ROOT_DIR}/scripts/demo/config.json"
+BIN_PATH="${PHOLLAMA_BIN:-${ROOT_DIR}/build/Phollama}"
+MODEL_PATH="${PHOLLAMA_MODEL:-}"
+MODEL_LABEL=""
+PORT="${PHOLLAMA_DEMO_PORT:-11437}"
+SERVE_ARGS=""
+PROMPTS=()
+RENDER_ONLY=0
+CUSTOM_REC_JSON=""
+NO_README_GIF=0
+NO_SUMMARY=0
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/demo-video.sh [options]
+
+Record a 1.0x real-time split-pane Phollama (serve --tui + chat) session and render
+1080p MP4 (for X/SNS announcements) + palette-optimized README GIF.
+
+Options:
+  --version <ver>            Version label (default: contents of VERSION)
+  --config <path>            Config JSON (default: scripts/demo/config.json)
+  --bin <path>               Phollama binary (default: ./build/Phollama or $PHOLLAMA_BIN)
+  --model <path>             Model path/manifest override (or $PHOLLAMA_MODEL)
+  --model-label <str>        Display model name in titlebar & summary card
+  --port <port>              Server port (default: 11437 or $PHOLLAMA_DEMO_PORT)
+  --serve-args "<args>"      Extra serve flags override (e.g. "--fast --moe-quant q2_k")
+  --prompt <text>            Prompt to type (repeatable; overrides config prompts)
+  --render-only [<json>]     Re-render MP4/GIF from existing recording JSON without recording
+  --no-readme-gif            Write MP4/GIF to dist/demo/ only (do not overwrite assets/phollama-demo.gif)
+  --no-summary               Omit trailing benchmark summary card
+  -h, --help                 Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version)
+            VER="${2#v}"
+            shift 2
+            ;;
+        --config)
+            CONFIG_PATH="$2"
+            shift 2
+            ;;
+        --bin)
+            BIN_PATH="$2"
+            shift 2
+            ;;
+        --model)
+            MODEL_PATH="$2"
+            shift 2
+            ;;
+        --model-label)
+            MODEL_LABEL="$2"
+            shift 2
+            ;;
+        --port)
+            PORT="$2"
+            shift 2
+            ;;
+        --serve-args)
+            SERVE_ARGS="$2"
+            shift 2
+            ;;
+        --prompt)
+            PROMPTS+=("$2")
+            shift 2
+            ;;
+        --render-only)
+            RENDER_ONLY=1
+            if [ $# -gt 1 ] && [[ "$2" != -* ]]; then
+                CUSTOM_REC_JSON="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --no-readme-gif)
+            NO_README_GIF=1
+            shift
+            ;;
+        --no-summary)
+            NO_SUMMARY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}.json}"
+MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}.mp4"
+GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}.gif"
+README_GIF="${ROOT_DIR}/assets/phollama-demo.gif"
 
 mkdir -p "${ROOT_DIR}/dist/demo"
 
 if [ "${RENDER_ONLY}" -eq 0 ]; then
-    python3 "${ROOT_DIR}/scripts/demo/record.py" \
-        --bin "${BIN_PATH}" \
-        --model "${MODEL_PATH}" \
-        --port "${PORT}" \
+    REC_CMD=(
+        python3 "${ROOT_DIR}/scripts/demo/record.py"
+        --config "${CONFIG_PATH}"
+        --bin "${BIN_PATH}"
+        --port "${PORT}"
+        --version "${VER}"
         --out "${REC_JSON}"
+    )
+    if [ -n "${MODEL_PATH}" ]; then
+        REC_CMD+=(--model "${MODEL_PATH}")
+    fi
+    if [ -n "${MODEL_LABEL}" ]; then
+        REC_CMD+=(--model-label "${MODEL_LABEL}")
+    fi
+    if [ -n "${SERVE_ARGS}" ]; then
+        REC_CMD+=(--serve-args "${SERVE_ARGS}")
+    fi
+    if [ "${#PROMPTS[@]}" -gt 0 ]; then
+        for p in "${PROMPTS[@]}"; do
+            REC_CMD+=(--prompt "${p}")
+        done
+    fi
+    "${REC_CMD[@]}"
 fi
 
-node "${ROOT_DIR}/scripts/demo/render.mjs" \
-    --recording "${REC_JSON}" \
-    --mp4 "${MP4_OUT}" \
-    --gif "${GIF_OUT}" \
-    --update-readme-gif "${README_GIF}"
+RENDER_CMD=(
+    node "${ROOT_DIR}/scripts/demo/render.mjs"
+    --recording "${REC_JSON}"
+    --config "${CONFIG_PATH}"
+    --version "${VER}"
+    --mp4 "${MP4_OUT}"
+    --gif "${GIF_OUT}"
+)
+if [ "${NO_README_GIF}" -eq 0 ]; then
+    RENDER_CMD+=(--update-readme-gif "${README_GIF}")
+fi
+if [ "${NO_SUMMARY}" -eq 1 ]; then
+    RENDER_CMD+=(--no-summary)
+fi
+
+"${RENDER_CMD[@]}"

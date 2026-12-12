@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -29,16 +29,27 @@ const DEFAULT_CHROME_CANDIDATES = [
 ];
 
 function parseArgs(argv) {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const defaultConfig = path.join(scriptDir, 'config.json');
   const args = {
     recording: 'dist/demo/recording.json',
-    mp4: 'dist/demo/phollama-v0.6.0.mp4',
-    gif: 'dist/demo/phollama-v0.6.0.gif',
+    config: fs.existsSync(defaultConfig) ? defaultConfig : '',
+    version: '',
+    noSummary: false,
+    mp4: '',
+    gif: '',
     updateReadmeGif: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--recording' && i + 1 < argv.length) {
       args.recording = argv[++i];
+    } else if (a === '--config' && i + 1 < argv.length) {
+      args.config = argv[++i];
+    } else if (a === '--version' && i + 1 < argv.length) {
+      args.version = argv[++i];
+    } else if (a === '--no-summary') {
+      args.noSummary = true;
     } else if (a === '--mp4' && i + 1 < argv.length) {
       args.mp4 = argv[++i];
     } else if (a === '--gif' && i + 1 < argv.length) {
@@ -47,7 +58,7 @@ function parseArgs(argv) {
       args.updateReadmeGif = argv[++i];
     } else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node render.mjs --recording <json> [--mp4 <out.mp4>] [--gif <out.gif>] [--update-readme-gif <assets/phollama-demo.gif>]',
+        'Usage: node render.mjs --recording <json> [--config <config.json>] [--version <ver>] [--no-summary] [--mp4 <out.mp4>] [--gif <out.gif>] [--update-readme-gif <assets/phollama-demo.gif>]',
       );
       process.exit(0);
     } else {
@@ -55,6 +66,32 @@ function parseArgs(argv) {
     }
   }
   return args;
+}
+
+function readRepoVersion() {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const verFile = path.join(repoRoot, 'VERSION');
+  if (fs.existsSync(verFile)) {
+    const val = fs.readFileSync(verFile, 'utf8').trim().replace(/^v/, '');
+    if (val) return val;
+  }
+  return '0.6.0';
+}
+
+function deriveShortModel(modelPath) {
+  if (!modelPath) return 'qwen4/35b-a3b';
+  const parts = String(modelPath).split('/').filter(Boolean);
+  if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  return parts[0] || String(modelPath);
+}
+
+function applyTemplate(template, vars) {
+  return String(template || '')
+    .replaceAll('{version}', vars.version)
+    .replaceAll('{modelLabel}', vars.modelLabel)
+    .replaceAll('{flags}', vars.flags)
+    .replaceAll('{recorded_tps}', vars.recorded_tps)
+    .replaceAll('{recorded_mem}', vars.recorded_mem);
 }
 
 function resolveChromeBinary() {
@@ -112,11 +149,32 @@ function escapeHtml(text) {
     .replaceAll('"', '&quot;');
 }
 
-function buildCompositorHtml(recording) {
+function buildCompositorHtml(recording, opts = {}) {
+  const cfg = opts.cfg || {};
+  const meta = recording.meta || {};
   const metrics = recording.metrics || {};
-  const t1 = Number(metrics.turn1_decode_tps || 0);
-  const t2 = Number(metrics.turn2_decode_tps || 0);
-  const recordedValues = [t1, t2].filter((v) => v > 0);
+  const ver = String(opts.version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const shortModel = String(meta.short_model || deriveShortModel(meta.model));
+  const modelLabel = String(meta.model_label || cfg.modelLabel || 'Qwen4-35B-A3B');
+
+  let serveFlags = '';
+  if (Array.isArray(meta.serve_args) && meta.serve_args.length) {
+    serveFlags = meta.serve_args.filter((x) => x !== '--tui').join(' ');
+  } else if (typeof meta.flags === 'string' && meta.flags.trim()) {
+    serveFlags = meta.flags.replace(/(?:^|\s)--tui(?=\s|$)/g, ' ').replace(/\s+/g, ' ').trim();
+  } else if (Array.isArray(cfg.serveArgs)) {
+    serveFlags = cfg.serveArgs.filter((x) => x !== '--tui').join(' ');
+  } else {
+    serveFlags = '--fast --moe-quant q2_k';
+  }
+  const serveFlagsWithTui = serveFlags ? `${serveFlags} --tui` : '--tui';
+
+  let recordedValues = [];
+  if (Array.isArray(recording.turns) && recording.turns.length) {
+    recordedValues = recording.turns.map((t) => Number(t.decode_tps || 0)).filter((v) => v > 0);
+  } else {
+    recordedValues = [Number(metrics.turn1_decode_tps || 0), Number(metrics.turn2_decode_tps || 0)].filter((v) => v > 0);
+  }
   const minTps = recordedValues.length ? Math.min(...recordedValues) : 33.6;
   const maxTps = recordedValues.length ? Math.max(...recordedValues) : 37.1;
   const realChatSpeed =
@@ -125,35 +183,46 @@ function buildCompositorHtml(recording) {
       : `${maxTps.toFixed(2)} tok/s`;
   const memLabel = `${Number(metrics.process_mem_gib || 13.05).toFixed(2)} GiB · Swap ${metrics.swap_delta ?? 0}`;
 
-  const summaryRows = [
-    {
-      label: 'Baseline (--cpu-moe 4 GiB cache)',
-      speed: '2.60–2.85 tok/s',
-      detail: '~169 MB/s SSD',
-      highlight: false,
-    },
-    {
-      label: 'v0.5.0 (--moe-quant q2_k)',
-      speed: '16.03 tok/s',
-      detail: '0 MB/s SSD',
-      highlight: false,
-    },
-    {
-      label: 'v0.6.0 (--fast --moe-quant q2_k, serve --tui + chat)',
-      speed: realChatSpeed,
-      detail: memLabel,
-      highlight: true,
-    },
-    {
-      label: 'v0.6.0 (--fast --moe-quant q2_k, bench + MTP)',
-      speed: '50.87 tok/s',
-      detail: '73.1% MTP',
-      highlight: true,
-    },
+  const tplVars = {
+    version: ver,
+    modelLabel,
+    flags: serveFlags,
+    recorded_tps: realChatSpeed,
+    recorded_mem: memLabel,
+  };
+
+  const sumCfg = cfg.summary || {};
+  const summaryTitle = applyTemplate(
+    sumCfg.title || 'Phollama v{version} · {modelLabel} Real-Time Speedup',
+    tplVars,
+  );
+  const summarySubtitle = applyTemplate(
+    sumCfg.subtitle || 'Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Zero Disk Duplication',
+    tplVars,
+  );
+  const summaryBadge = applyTemplate(sumCfg.badge || 'UP TO 50.9 tok/s', tplVars);
+  const summaryInstall = applyTemplate(
+    sumCfg.installCommand || 'curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh',
+    tplVars,
+  );
+
+  const defaultRows = [
+    { label: 'Baseline (--cpu-moe 4 GiB cache)', speed: '2.60–2.85 tok/s', detail: '~169 MB/s SSD', highlight: false },
+    { label: 'v0.5.0 (--moe-quant q2_k)', speed: '16.03 tok/s', detail: '0 MB/s SSD', highlight: false },
+    { label: 'v{version} ({flags}, serve --tui + chat)', speed: '{recorded_tps}', detail: '{recorded_mem}', highlight: true },
+    { label: 'v{version} ({flags}, bench + MTP)', speed: '50.87 tok/s', detail: '73.1% MTP', highlight: true },
   ];
+  const rawRows = Array.isArray(sumCfg.rows) && sumCfg.rows.length ? sumCfg.rows : defaultRows;
+  const summaryRows = rawRows.map((r) => ({
+    label: applyTemplate(r.label, tplVars),
+    speed: applyTemplate(r.speed, tplVars),
+    detail: applyTemplate(r.detail, tplVars),
+    highlight: Boolean(r.highlight),
+  }));
 
   const payload = {
-    meta: recording.meta || { version: '0.6.0', duration_ms: 15000 },
+    meta: { ...meta, version: ver, duration_ms: meta.duration_ms || 15000 },
+    turns: Array.isArray(recording.turns) ? recording.turns : [],
     events: recording.events || {},
     metrics,
     cols: recording.cols || 80,
@@ -161,7 +230,8 @@ function buildCompositorHtml(recording) {
     snapshots: recording.snapshots || [],
     fps: VIDEO_FPS,
     supersample: SUPERSAMPLE,
-    summarySec: SUMMARY_CARD_SEC,
+    summarySec: opts.noSummary ? 0 : SUMMARY_CARD_SEC,
+    summaryBadge,
     xfadeSec: XFADE_SEC,
   };
   const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
@@ -175,8 +245,6 @@ function buildCompositorHtml(recording) {
       </div>`,
     )
     .join('\n');
-
-  const ver = escapeHtml((recording.meta && recording.meta.version) || '0.6.0');
 
   return `<!doctype html>
 <html lang="en">
@@ -425,7 +493,7 @@ function buildCompositorHtml(recording) {
           <div class="traffic yellow"></div>
           <div class="traffic green"></div>
         </div>
-        <div class="titlebar-center">Phollama v${ver} · Qwen4-35B-A3B (--fast --moe-quant q2_k)</div>
+        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · ${escapeHtml(modelLabel)}${serveFlags ? ' (' + escapeHtml(serveFlags) + ')' : ''}</div>
         <div class="titlebar-right">
           <div class="pill" id="pill-time">1.0x REAL-TIME · 00:00.0</div>
           <div class="pill pill-tps" id="pill-tps">IDLE</div>
@@ -434,7 +502,7 @@ function buildCompositorHtml(recording) {
       <div class="window-content">
         <div class="pane-headers" id="pane-headers">
           <div class="pane-hdr-left">
-            <span>./build/Phollama serve .../qwen4/35b-a3b --fast --moe-quant q2_k --tui</span>
+            <span>./build/Phollama serve .../${escapeHtml(shortModel)} ${escapeHtml(serveFlagsWithTui)}</span>
             <span class="pane-tag">TUI</span>
           </div>
           <div class="pane-hdr-div"></div>
@@ -447,15 +515,15 @@ function buildCompositorHtml(recording) {
         <div class="pane-divider" id="pane-divider"></div>
         <canvas class="term-pane" id="canvas-right" width="${884 * SUPERSAMPLE}" height="${908 * SUPERSAMPLE}"></canvas>
         <div class="summary-layer" id="summary-layer">
-          <div class="sum-title sum-item">Phollama v${ver} · Qwen4-35B-A3B Real-Time Speedup</div>
-          <div class="sum-sub sum-item">Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Zero Disk Duplication</div>
+          <div class="sum-title sum-item">${escapeHtml(summaryTitle)}</div>
+          <div class="sum-sub sum-item">${escapeHtml(summarySubtitle)}</div>
           <div class="sum-row head sum-item">
             <span>Configuration</span>
             <span>Decode Speed</span>
             <span>Footprint / I/O</span>
           </div>
           ${summaryRowsHtml}
-          <div class="sum-install sum-item">curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh</div>
+          <div class="sum-install sum-item">${escapeHtml(summaryInstall)}</div>
         </div>
       </div>
     </div>
@@ -707,21 +775,28 @@ const snapshotAt = (tMs) => {
 
 const durationMs = Math.max(1000, Number(DATA.meta.duration_ms || 15000));
 const termFrames = Math.ceil((durationMs / 1000) * DATA.fps);
-const summaryFrames = Math.ceil(DATA.summarySec * DATA.fps);
-const xfadeFrames = Math.max(2, Math.round(DATA.xfadeSec * DATA.fps));
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
 window.__totalFrames = termFrames + summaryFrames;
 
 const ev = DATA.events || {};
-const t1Done = Number(ev.turn1_done_ms || durationMs * 0.45);
-const t2Done = Number(ev.turn2_done_ms || durationMs * 0.85);
+const turns = Array.isArray(DATA.turns) && DATA.turns.length
+  ? DATA.turns
+  : [
+      { done_ms: Number(ev.turn1_done_ms || durationMs * 0.45), stats_row: Number(ev.turn1_stats_row || 14), next_type_start_ms: ev.turn2_type_start_ms },
+      { done_ms: Number(ev.turn2_done_ms || durationMs * 0.85), stats_row: Number(ev.turn2_stats_row || 18) },
+    ];
+const t1Done = Number(turns[0].done_ms || durationMs * 0.45);
+const tLastDone = Number(turns[turns.length - 1].done_ms || durationMs * 0.85);
 const cellHRight = PANE_H / DATA.rows;
-const t1Row = Math.max(4, Math.min(DATA.rows - 4, Number(ev.turn1_stats_row || 14)));
+const t1Row = Math.max(4, Math.min(DATA.rows - 4, Number(turns[0].stats_row || 14)));
+const nextTypeMs = turns.length > 1 ? Number(turns[1].type_start_ms || turns[0].next_type_start_ms || t1Done + 2000) : (t1Done + 2000);
 
 const applyCameraAt = (tMs) => {
   // Smooth 1.0x -> zoom onto Turn 1 stats -> 1.0x -> zoom onto TUI Request Log -> 1.0x
   const z1Start = t1Done + 150;
-  const z1End = Math.min(z1Start + 1900, (ev.turn2_type_start_ms || z1Start + 1900) - 100);
-  const z2Start = t2Done + 200;
+  const z1End = Math.min(z1Start + 1900, nextTypeMs - 100);
+  const z2Start = turns.length > 1 ? tLastDone + 200 : -1;
   const z2End = durationMs - 250;
 
   let zoom = 1.0;
@@ -797,8 +872,8 @@ window.__renderFrame = (frameIndex) => {
       pillTps.className = 'pill pill-tps';
     }
 
-    const fadeStart = termFrames - xfadeFrames;
-    if (frameIndex >= fadeStart) {
+    if (xfadeFrames > 0 && frameIndex >= termFrames - xfadeFrames) {
+      const fadeStart = termFrames - xfadeFrames;
       const alpha = easeOutCubic((frameIndex - fadeStart) / xfadeFrames);
       summaryLayer.style.opacity = String(alpha);
       applySummaryReveal(alpha * 0.25);
@@ -813,7 +888,7 @@ window.__renderFrame = (frameIndex) => {
   const sumSec = (frameIndex - termFrames) / DATA.fps;
   applySummaryReveal(0.25 + sumSec);
   pillTime.textContent = '1.0x VERIFIED BENCHMARKS';
-  pillTps.textContent = 'UP TO 50.9 tok/s';
+  pillTps.textContent = DATA.summaryBadge || 'UP TO 50.9 tok/s';
   pillTps.className = 'pill pill-tps active';
 };
 
@@ -905,10 +980,16 @@ async function encodeGifPass(ffmpeg, mp4Path, gifPath, width, height, fps, maxCo
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const recPath = path.resolve(args.recording);
-  const mp4Path = path.resolve(args.mp4);
-  const gifPath = path.resolve(args.gif);
-
   const recording = JSON.parse(fs.readFileSync(recPath, 'utf8'));
+
+  let cfg = {};
+  if (args.config && fs.existsSync(args.config)) {
+    cfg = JSON.parse(fs.readFileSync(path.resolve(args.config), 'utf8'));
+  }
+
+  const ver = String(args.version || recording.meta?.version || readRepoVersion()).replace(/^v/, '');
+  const mp4Path = path.resolve(args.mp4 || `dist/demo/phollama-v${ver}.mp4`);
+  const gifPath = path.resolve(args.gif || `dist/demo/phollama-v${ver}.gif`);
   const chrome = resolveChromeBinary();
   const ffmpeg = resolveFfmpegBinary();
 
@@ -918,7 +999,7 @@ async function main() {
   const tmpMp4 = path.join(workRoot, 'output.mp4');
   const tmpGif = path.join(workRoot, 'output.gif');
   fs.mkdirSync(chromeProfile, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(htmlPath, buildCompositorHtml(recording), 'utf8');
+  fs.writeFileSync(htmlPath, buildCompositorHtml(recording, { version: ver, cfg, noSummary: args.noSummary }), 'utf8');
 
   const chromeChild = spawn(
     chrome,

@@ -13,6 +13,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import signal
 import struct
 import subprocess
@@ -673,20 +674,64 @@ def http_get_json(url: str, timeout: float = 0.6) -> dict[str, Any] | None:
         return None
 
 
+def read_repo_version() -> str:
+    ver_file = Path(__file__).resolve().parents[2] / "VERSION"
+    if ver_file.is_file():
+        val = ver_file.read_text(encoding="utf-8").strip().lstrip("v")
+        if val:
+            return val
+    return "0.6.0"
+
+
+def derive_short_model(model_path: str) -> str:
+    parts = [p for p in Path(model_path).parts if p and p != "/"]
+    if len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return parts[-1] if parts else model_path
+
+
 def main() -> int:
+    default_config_path = Path(__file__).resolve().with_name("config.json")
     parser = argparse.ArgumentParser(description="Record real-time Phollama TUI + chat demo session.")
+    parser.add_argument("--config", default=str(default_config_path) if default_config_path.is_file() else "", help="Path to demo config JSON")
     parser.add_argument("--bin", default="./build/Phollama", help="Path to Phollama binary")
-    parser.add_argument(
-        "--model",
-        default="/Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b",
-        help="Model path or manifest",
-    )
+    parser.add_argument("--model", default="", help="Model path or manifest (overrides config)")
+    parser.add_argument("--model-label", default="", help="Human-readable model name (overrides config)")
+    parser.add_argument("--serve-args", default="", help="Extra serve flags as shell string (overrides config)")
+    parser.add_argument("--prompt", action="append", default=[], help="Prompt to type (repeatable; overrides config)")
+    parser.add_argument("--version", default="", help="Override release version string (e.g. 0.6.0)")
     parser.add_argument("--port", type=int, default=11437, help="Server port")
     parser.add_argument("--out", default="dist/demo/recording.json", help="Output recording JSON path")
     parser.add_argument("--cols", type=int, default=80, help="Columns per pane")
     parser.add_argument("--rows", type=int, default=34, help="Rows per pane")
     parser.add_argument("--fps", type=int, default=30, help="Sampling rate (Hz)")
     args = parser.parse_args()
+
+    cfg: dict[str, Any] = {}
+    if args.config:
+        cfg_file = Path(args.config)
+        if cfg_file.is_file():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+
+    model_path = args.model or str(cfg.get("model") or "/Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b")
+    model_label = args.model_label or str(cfg.get("modelLabel") or derive_short_model(model_path))
+    short_model = derive_short_model(model_path)
+
+    if args.serve_args:
+        serve_args = shlex.split(args.serve_args)
+    else:
+        raw_sa = cfg.get("serveArgs")
+        if isinstance(raw_sa, list):
+            serve_args = [str(x) for x in raw_sa]
+        elif isinstance(raw_sa, str):
+            serve_args = shlex.split(raw_sa)
+        else:
+            serve_args = ["--fast", "--moe-quant", "q2_k"]
+
+    prompts = list(args.prompt) if args.prompt else [str(p) for p in (cfg.get("prompts") or ["Hi", "Show a 2-line Python mmap snippet."])]
+    if not prompts:
+        print("ERROR: At least one prompt is required.", file=sys.stderr)
+        return 1
 
     bin_path = str(Path(args.bin).resolve())
     if not os.path.exists(bin_path):
@@ -701,18 +746,18 @@ def main() -> int:
     env["COLORTERM"] = "truecolor"
     env["LANG"] = "en_US.UTF-8"
 
-    serve_cmd = [
-        bin_path,
-        "serve",
-        args.model,
-        "--fast",
-        "--moe-quant",
-        "q2_k",
-        "--port",
-        str(args.port),
-        "--tui",
-    ]
+    serve_cmd = [bin_path, "serve", model_path, *serve_args]
+    if "--port" not in serve_args:
+        serve_cmd.extend(["--port", str(args.port)])
+    if "--tui" not in serve_args:
+        serve_cmd.append("--tui")
     chat_cmd = [bin_path, "chat", "--port", str(args.port)]
+
+    base_flags_str = " ".join(serve_args)
+    flags_with_tui = f"{base_flags_str} --tui".strip() if "--tui" not in serve_args else base_flags_str
+
+    repo_ver = read_repo_version()
+    cli_ver = args.version.strip().lstrip("v") if args.version else ""
 
     left_pty: PtyProcess | None = None
     right_pty: PtyProcess | None = None
@@ -722,7 +767,7 @@ def main() -> int:
         "live_tps": 0.0,
         "last_decode_tps": 0.0,
         "phase": "idle",
-        "version": "0.6.0",
+        "version": cli_ver or repo_ver,
         "total_requests": 0,
         "active_slots": 0,
         "process_mem_gib": 0.0,
@@ -750,7 +795,7 @@ def main() -> int:
                     telemetry_state["live_tps"] = round(live, 2)
                     telemetry_state["last_decode_tps"] = round(last_tps, 2)
                     telemetry_state["phase"] = phase
-                    telemetry_state["version"] = str(data.get("version") or "0.6.0")
+                    telemetry_state["version"] = cli_ver or str(data.get("version") or repo_ver)
                     telemetry_state["total_requests"] = int(eng.get("total_requests") or 0)
                     telemetry_state["active_slots"] = int(eng.get("active_slots") or 0)
                     if phys_gib > 0:
@@ -893,27 +938,35 @@ def main() -> int:
         # Hold initial idle ready state
         time.sleep(0.6)
 
-        turn1_prompt = "Hi"
-        turn1_type_start_ms = int(round((time.monotonic() - t0) * 1000.0))
-        right_pty.type_text(turn1_prompt, delay_ms=28.0)
-        turn1_submit_ms = int(round((time.monotonic() - t0) * 1000.0))
-        right_pty.send(b"\r")
+        turns: list[dict[str, Any]] = []
+        prev_sig: str | None = None
+        for idx_turn, prompt_text in enumerate(prompts, start=1):
+            type_start_ms = int(round((time.monotonic() - t0) * 1000.0))
+            right_pty.type_text(prompt_text, delay_ms=28.0)
+            submit_ms = int(round((time.monotonic() - t0) * 1000.0))
+            right_pty.send(b"\r")
 
-        turn1_row, m1, sig1 = wait_for_turn_done(1, prev_sig=None, timeout_s=120.0)
-        turn1_done_ms = int(round((time.monotonic() - t0) * 1000.0))
-        print(f"[demo:record] Turn 1 done: decode {m1.group(4)} tok/s (spec {m1.group(5)}%)", flush=True)
-        time.sleep(2.1)
-
-        turn2_prompt = "Show a 2-line Python mmap snippet."
-        turn2_type_start_ms = int(round((time.monotonic() - t0) * 1000.0))
-        right_pty.type_text(turn2_prompt, delay_ms=28.0)
-        turn2_submit_ms = int(round((time.monotonic() - t0) * 1000.0))
-        right_pty.send(b"\r")
-
-        turn2_row, m2, _ = wait_for_turn_done(2, prev_sig=sig1, timeout_s=120.0)
-        turn2_done_ms = int(round((time.monotonic() - t0) * 1000.0))
-        print(f"[demo:record] Turn 2 done: decode {m2.group(4)} tok/s (spec {m2.group(5)}%)", flush=True)
-        time.sleep(2.4)
+            stats_row, m_turn, sig_turn = wait_for_turn_done(idx_turn, prev_sig=prev_sig, timeout_s=120.0)
+            prev_sig = sig_turn
+            done_ms = int(round((time.monotonic() - t0) * 1000.0))
+            tps_val = float(m_turn.group(4))
+            spec_val = float(m_turn.group(5))
+            prefill_str = f"{m_turn.group(1)} {m_turn.group(2)}"
+            print(f"[demo:record] Turn {idx_turn} done: decode {tps_val:.2f} tok/s (spec {spec_val:.1f}%)", flush=True)
+            turns.append(
+                {
+                    "turn": idx_turn,
+                    "prompt": prompt_text,
+                    "type_start_ms": type_start_ms,
+                    "submit_ms": submit_ms,
+                    "done_ms": done_ms,
+                    "stats_row": stats_row,
+                    "prefill": prefill_str,
+                    "decode_tps": tps_val,
+                    "spec_pct": spec_val,
+                }
+            )
+            time.sleep(2.4 if idx_turn == len(prompts) else 2.1)
 
         duration_ms = int(round((time.monotonic() - t0) * 1000.0))
         capture_stop.set()
@@ -923,34 +976,44 @@ def main() -> int:
         with telemetry_lock:
             tel_copy = dict(telemetry_state)
 
+        t1 = turns[0]
+        t2 = turns[1] if len(turns) >= 2 else turns[0]
+        tps_list = [float(t["decode_tps"]) for t in turns]
+
         payload = {
             "meta": {
                 "version": tel_copy["version"],
-                "model": args.model,
-                "flags": "--fast --moe-quant q2_k --tui",
+                "model": model_path,
+                "model_label": model_label,
+                "short_model": short_model,
+                "serve_args": serve_args,
+                "flags": flags_with_tui,
                 "cols": args.cols,
                 "rows": args.rows,
                 "fps": args.fps,
                 "duration_ms": duration_ms,
                 "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
+            "turns": turns,
             "events": {
-                "turn1_type_start_ms": turn1_type_start_ms,
-                "turn1_submit_ms": turn1_submit_ms,
-                "turn1_done_ms": turn1_done_ms,
-                "turn1_stats_row": turn1_row,
-                "turn2_type_start_ms": turn2_type_start_ms,
-                "turn2_submit_ms": turn2_submit_ms,
-                "turn2_done_ms": turn2_done_ms,
-                "turn2_stats_row": turn2_row,
+                "turn1_type_start_ms": t1["type_start_ms"],
+                "turn1_submit_ms": t1["submit_ms"],
+                "turn1_done_ms": t1["done_ms"],
+                "turn1_stats_row": t1["stats_row"],
+                "turn2_type_start_ms": t2["type_start_ms"],
+                "turn2_submit_ms": t2["submit_ms"],
+                "turn2_done_ms": t2["done_ms"],
+                "turn2_stats_row": t2["stats_row"],
             },
             "metrics": {
-                "turn1_prefill": f"{m1.group(1)} {m1.group(2)}",
-                "turn1_decode_tps": float(m1.group(4)),
-                "turn1_spec_pct": float(m1.group(5)),
-                "turn2_prefill": f"{m2.group(1)} {m2.group(2)}",
-                "turn2_decode_tps": float(m2.group(4)),
-                "turn2_spec_pct": float(m2.group(5)),
+                "turn1_prefill": t1["prefill"],
+                "turn1_decode_tps": t1["decode_tps"],
+                "turn1_spec_pct": t1["spec_pct"],
+                "turn2_prefill": t2["prefill"],
+                "turn2_decode_tps": t2["decode_tps"],
+                "turn2_spec_pct": t2["spec_pct"],
+                "min_decode_tps": min(tps_list),
+                "max_decode_tps": max(tps_list),
                 "process_mem_gib": tel_copy["process_mem_gib"],
                 "rss_gib": tel_copy["rss_gib"],
                 "swap_delta": tel_copy["swap_delta"],

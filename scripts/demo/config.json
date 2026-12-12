@@ -1,0 +1,45 @@
+{
+  "model": "/Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b",
+  "modelLabel": "Qwen4-35B-A3B",
+  "serveArgs": [
+    "--fast",
+    "--moe-quant",
+    "q2_k"
+  ],
+  "prompts": [
+    "Hi",
+    "Show a 2-line Python mmap snippet."
+  ],
+  "summary": {
+    "title": "Phollama v{version} · {modelLabel} Real-Time Speedup",
+    "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Zero Disk Duplication",
+    "badge": "UP TO 50.9 tok/s",
+    "installCommand": "curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh",
+    "rows": [
+      {
+        "label": "Baseline (--cpu-moe 4 GiB cache)",
+        "speed": "2.60–2.85 tok/s",
+        "detail": "~169 MB/s SSD",
+        "highlight": false
+      },
+      {
+        "label": "v0.5.0 (--moe-quant q2_k)",
+        "speed": "16.03 tok/s",
+        "detail": "0 MB/s SSD",
+        "highlight": false
+      },
+      {
+        "label": "v{version} ({flags}, serve --tui + chat)",
+        "speed": "{recorded_tps}",
+        "detail": "{recorded_mem}",
+        "highlight": true
+      },
+      {
+        "label": "v{version} ({flags}, bench + MTP)",
+        "speed": "50.87 tok/s",
+        "detail": "73.1% MTP",
+        "highlight": true
+      }
+    ]
+  }
+}
