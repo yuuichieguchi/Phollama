@@ -1999,7 +1999,7 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
                     sl.mtp_prop0_next_h.clear();
                 }
                 sl.mtp_prop0_ready = true;
-                const float ple_conf_thresh = moe_offload_active_ ? p_min : 0.75f;
+                const float ple_conf_thresh = p_min;
                 if (model_ && sl.req && sl.has_next_token && conf0 >= ple_conf_thresh) {
                     std::vector<int32_t> ple_window;
                     build_ple_tail_window(sl, ple_window, 1);
@@ -4533,7 +4533,6 @@ void LlamaEngine::scheduler_loop() const {
                     sl.mtp_deferred_toks.clear();
                     sl.mtp_deferred_h.clear();
                 }
-                prefetch_ple_for_slot_next_token(sl);
                 if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
                     gather_h_rows(plan.submitted_batch_indices, committed_count)) {
                     const bool can_fuse_step0 =
