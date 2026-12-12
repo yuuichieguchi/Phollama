@@ -11,6 +11,8 @@ Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is
 
 *Phollama v0.6.0 running Qwen4-35B-A3B (`--fast --moe-quant q2_k --tui`) at 1.0x real-time (`30.9–33.3 tok/s` live `serve` + `chat`, `12.91 GiB` RAM, `0` swap; up to `50.87 tok/s` in `bench`) on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.*
 
+> **Latest (`v0.6.1`)**: Real interactive `serve --fast --moe-quant q2_k --tui` + `chat` throughput improved by **`+5.2–5.3 tok/s`** on multi-turn generation (**`39.51 / 36.29 / 35.51 tok/s`** across Turns 1–3, `Process Mem 13.00 GiB`, `0` swap; up to **`46.04 tok/s`** headless) via Metal kernel fusions, `float4` GDN, `Q4_0` `r2` batching, QSA mask reuse, and Layer `0–1` async PLE overlap.
+
 ## Installation
 
 ### Prebuilt Binary (Apple Silicon macOS)
@@ -119,7 +121,7 @@ Config: `--prompt-tokens 128 --gen-tokens 128 --lazy-mode on --cache-type-k q8_0
 | Prior `--moe-quant mixed` (`Q2_K+Q4_0`, pre-coalesced MMA) | `12.19 GiB` | `3.40 GiB` (lossless) | `19.87 tok/s` | `23.94 tok/s` | `29.97 tok/s` (`71.8%` spec) | Pre-coalesced MoE MMA / zero-split PLE baseline |
 | **Default Dense (`--moe-quant q2_k`, 32 GiB `auto` safe)** | **`9.84 GiB` GPU** | **`3.40 GiB` (lossless)** | **`37.02 tok/s`** | **`25.24 tok/s`** | **`30.43 tok/s`** (`57.6%` spec, `1.21x`) | Coalesced MoE MMA + zero-split PLE + fused MTP (`79.5%` cold spec) |
 | **Fast Mode (`--fast --moe-quant q2_k`, 32 GiB `auto`)** | **`9.84 GiB` GPU** | **`1.49 GiB` (`Q4_0`)** | **`44.24 tok/s`** | **`35.82 tok/s`** | **`50.87 tok/s`** (`73.1%` spec, `1.42x`) | Metal `Q2_K`/`Q4_0` + merged `hc_down_inject` + gated `DSV4_HC_POST` + zero-RAM `mmap` PLE (`11.33 GiB` weights) |
-| **Fast Mode Real-Chat (`--chat`, 384 tok)** | **`9.84 GiB` GPU** | **`1.49 GiB` (`Q4_0`)** | — | **`29.99 tok/s`** *(`--no-mtp`)* | **`29.36 tok/s`** *(`temp=0.7`)* / **`29.44 tok/s`** *(`temp=0.0`)* | Async SSE + `TCP_NODELAY`, `temp >= 0.25` MTP tuning, `1`-slot Hybrid Radix (`37.05 / 33.65 / 33.61 tok/s` across 3 `serve --tui` + `chat` turns, `Process Mem 13.05 GiB`, `0` swap) |
+| **Fast Mode Real-Chat (`--chat`, 384 tok)** | **`9.84 GiB` GPU** | **`1.49 GiB` (`Q4_0`)** | — | **`29.99 tok/s`** *(`--no-mtp`)* | **`29.36 tok/s`** *(`temp=0.7`)* / **`29.44 tok/s`** *(`temp=0.0`)* | Async SSE + `TCP_NODELAY`, Metal fusions, QSA reuse & async PLE overlap (`v0.6.1`: **`39.51 / 36.29 / 35.51 tok/s`** across 3 `serve --tui` + `chat` turns, `Process Mem 13.00 GiB`, `0` swap; **`46.04 tok/s`** headless Turn 3) |
 | **Fast Mode Peak (`--fast --moe-quant mixed`)** | **`12.19 GiB` GPU** (`mixed`) | **`1.48 GiB` (`Q4_0`)** | **`34.75 tok/s`** | **`35.38 tok/s`** | **`42.25 tok/s`** (`67.4%` spec, `1.19x`) | Max throughput (`+47.8%` no-spec, `1.75x` cold vs prior baseline) |
 
 Per-mode load & footprint comparison (`--moe-quant q3_k|mixed|q2_k`, interactive chat):
