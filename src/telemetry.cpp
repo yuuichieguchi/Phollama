@@ -417,8 +417,12 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
 
 SystemMetrics SystemMetricsSampler::sample() {
     std::lock_guard<std::mutex> lock(mutex_);
-    SystemMetrics m;
     const auto now = std::chrono::steady_clock::now();
+    if (initialized_ && (now - last_sample_time_) < std::chrono::milliseconds(1000)) {
+        return cached_metrics_;
+    }
+
+    SystemMetrics m;
 
 #if defined(__APPLE__)
     task_vm_info_data_t vm_info{};
@@ -428,21 +432,28 @@ SystemMetrics SystemMetricsSampler::sample() {
         m.rss_bytes = static_cast<uint64_t>(vm_info.resident_size);
     }
 
-    uint64_t mem_total = 0;
-    size_t sz = sizeof(mem_total);
-    if (::sysctlbyname("hw.memsize", &mem_total, &sz, nullptr, 0) == 0) {
-        m.sys_mem_total_bytes = mem_total;
-    }
+    static const uint64_t s_mem_total = []() {
+        uint64_t mem_total = 0;
+        size_t sz = sizeof(mem_total);
+        if (::sysctlbyname("hw.memsize", &mem_total, &sz, nullptr, 0) == 0) {
+            return mem_total;
+        }
+        return uint64_t{0};
+    }();
+    m.sys_mem_total_bytes = s_mem_total;
 
-    vm_size_t page_size = 4096;
-    ::host_page_size(mach_host_self(), &page_size);
+    static const vm_size_t s_page_size = []() {
+        vm_size_t page_size = 4096;
+        ::host_page_size(mach_host_self(), &page_size);
+        return page_size;
+    }();
     vm_statistics64_data_t host_vm{};
     mach_msg_type_number_t host_count = HOST_VM_INFO64_COUNT;
     if (::host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&host_vm), &host_count) == KERN_SUCCESS) {
         uint64_t used_pages = static_cast<uint64_t>(host_vm.active_count) +
                               static_cast<uint64_t>(host_vm.wire_count) +
                               static_cast<uint64_t>(host_vm.compressor_page_count);
-        m.sys_mem_used_bytes = used_pages * static_cast<uint64_t>(page_size);
+        m.sys_mem_used_bytes = used_pages * static_cast<uint64_t>(s_page_size);
         m.vm_swapouts_total = static_cast<uint64_t>(host_vm.swapouts);
     }
 
@@ -505,6 +516,8 @@ SystemMetrics SystemMetricsSampler::sample() {
         m.disk_read_mb_per_sec = smoothed_read_mb_s_;
     }
 
+    last_sample_time_ = now;
+    cached_metrics_ = m;
     return m;
 }
 

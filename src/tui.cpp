@@ -1481,7 +1481,6 @@ int run_server_tui(HttpServer& server, int refresh_ms) {
                     state.selected_request_idx = snap.recent_requests.size() - 1;
                 }
             }
-            query_terminal_size(cols, rows);
             curr.resize(cols, rows);
             render_server_tui_frame(curr, snap, state);
             std::string ansi = curr.diff_ansi(prev);

@@ -6479,6 +6479,59 @@ void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
                     }
                     CHECK(max_err < 1e-3f);
                 }
+
+                // 8N. Additional Test 8N coverage: 50% overlap (4 shared) + asymmetric duplicates + -1 in token 0 only
+                const std::vector<std::array<int32_t, 16>> extra_patterns = {
+                    {0, 2, 4, 6, 8, 10, 12, 14,  14, 12, 10, 8, 1, 3, 5, 7},
+                    {4, 4, 4, 1, 2, 3, 5, 6,     4, 7, 8, 9, 1, 1, 10, 11},
+                    {-1, 5, -1, 7, 9, -1, 11, 13, 5, 1, 7, 2, 9, 3, 11, 4},
+                };
+                for (size_t pi = 0; pi < extra_patterns.size(); ++pi) {
+                    ggml_init_params gp = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true};
+                    ggml_context* ctx = ggml_init(gp);
+                    ggml_tensor* W   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q2_K, tc.K, tc.N, tc.n_exp);
+                    ggml_tensor* B   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.K, tc.ne11, 2);
+                    ggml_tensor* IDS = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tc.n_used, 2);
+                    ggml_tensor* OUT = ggml_mul_mat_id(ctx, W, B, IDS);
+                    ggml_cgraph* gf  = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(gf, OUT);
+
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu_be);
+                    CHECK(buf != nullptr);
+                    ggml_backend_tensor_set(W, w_q2k.data(), 0, w_q2k.size());
+                    ggml_backend_tensor_set(B, b_f32.data(), 0, b_f32.size() * sizeof(float));
+                    ggml_backend_tensor_set(IDS, extra_patterns[pi].data(), 0, extra_patterns[pi].size() * sizeof(int32_t));
+
+                    ggml_backend_graph_compute(gpu_be, gf);
+
+                    std::vector<float> gpu_res(static_cast<size_t>(ggml_nelements(OUT)));
+                    ggml_backend_tensor_get(OUT, gpu_res.data(), 0, gpu_res.size() * sizeof(float));
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(ctx);
+
+                    float max_err = 0.0f;
+                    for (int64_t tok = 0; tok < 2; ++tok) {
+                        for (int64_t u = 0; u < tc.n_used; ++u) {
+                            const int32_t exp_id = extra_patterns[pi][static_cast<size_t>(tok * tc.n_used + u)];
+                            const int64_t b_slot = u % tc.ne11;
+                            const float * b_ptr = b_f32.data() + static_cast<size_t>((tok * tc.ne11 + b_slot) * tc.K);
+                            for (int64_t row = 0; row < tc.N; ++row) {
+                                float ref = 0.0f;
+                                if (exp_id >= 0) {
+                                    const float * w_ptr = w_deq.data() + static_cast<size_t>((exp_id * tc.N + row) * tc.K);
+                                    double sum = 0.0;
+                                    for (int64_t k = 0; k < tc.K; ++k) {
+                                        sum += static_cast<double>(w_ptr[k]) * static_cast<double>(b_ptr[k]);
+                                    }
+                                    ref = static_cast<float>(sum);
+                                }
+                                const size_t out_idx = static_cast<size_t>((tok * tc.n_used + u) * tc.N + row);
+                                max_err = std::max(max_err, std::fabs(gpu_res[out_idx] - ref));
+                            }
+                        }
+                    }
+                    CHECK(max_err < 1e-2f);
+                }
             }
         }
 
