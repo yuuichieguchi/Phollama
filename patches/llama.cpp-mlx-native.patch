@@ -1722,10 +1722,23 @@ index b538b1a..1e4b8b3 100644
  void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
  bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b350677..735065d 100644
+index b350677..0b53975 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
-@@ -82,8 +82,54 @@
+@@ -57,6 +57,12 @@
+     // first node of each extra command buffer, then the end of the graph
+     int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+ 
++    // The scheduler assigns a new nonzero UID whenever it rebuilds a split.
++    uint64_t chunk_uid;
++    int chunk_end[GGML_METAL_MAX_COMMAND_BUFFERS];
++    int cached_ple_first_use;
++    const struct ggml_tensor * cached_ple_target;
++
+     struct ggml_cgraph * gf;
+ 
+     // the callback given to the thread pool
+@@ -82,8 +88,54 @@
      // error state - set when a command buffer fails during synchronize
      // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
      bool has_error;
@@ -1780,7 +1793,7 @@ index b350677..735065d 100644
  ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
      GGML_LOG_INFO("%s: allocating\n", __func__);
  
-@@ -195,6 +241,22 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+@@ -195,6 +247,22 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
  void ggml_metal_free(ggml_metal_t ctx) {
      GGML_LOG_INFO("%s: deallocating\n", __func__);
  
@@ -1803,7 +1816,7 @@ index b350677..735065d 100644
      for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
          if (ctx->cmd_bufs[i].obj) {
              [ctx->cmd_bufs[i].obj release];
-@@ -252,6 +314,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
+@@ -252,6 +320,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
  }
  
  void ggml_metal_synchronize(ggml_metal_t ctx) {
@@ -1812,7 +1825,7 @@ index b350677..735065d 100644
      // wait for any backend operations to finish
      if (ctx->cmd_buf_last) {
          [ctx->cmd_buf_last waitUntilCompleted];
-@@ -310,6 +374,14 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+@@ -310,6 +380,14 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
  
      @autoreleasepool {
          [ctx->buf_refs removeAllObjects];
@@ -1827,7 +1840,7 @@ index b350677..735065d 100644
      }
  }
  
-@@ -323,54 +395,138 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+@@ -323,54 +401,138 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
      return ggml_metal_buffer_get_id(buffer->context, t);
  }
  
@@ -1995,7 +2008,7 @@ index b350677..735065d 100644
          id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
          id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
                                                            length:size
-@@ -379,11 +535,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+@@ -379,11 +541,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
  
          GGML_ASSERT(buf_dst);
  
@@ -2007,7 +2020,7 @@ index b350677..735065d 100644
          bid_src.offs += offset;
  
          // queue the copy operation into the queue of the Metal context
-@@ -424,6 +575,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+@@ -424,6 +581,32 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
              return false;
          }
  
@@ -2040,7 +2053,7 @@ index b350677..735065d 100644
          id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
          id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
  
-@@ -471,6 +648,36 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+@@ -471,6 +654,36 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
      }
  }
  
@@ -2077,7 +2090,7 @@ index b350677..735065d 100644
  enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
      if (ctx->has_error) {
          GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
-@@ -481,6 +688,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -481,6 +694,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          return GGML_STATUS_SUCCESS;
      }
  
@@ -2090,7 +2103,31 @@ index b350677..735065d 100644
      // number of nodes encoded by the main thread (empirically determined)
      const int n_main = MAX(64, 0.1*gf->n_nodes);
  
-@@ -524,6 +737,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -500,30 +719,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+     @autoreleasepool {
+         ctx->gf = gf;
+ 
+-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
+-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+-        // into and the encoders fuse the same nodes as with a single command buffer
+-        {
+-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+-
+-            int i = 0;
+-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+-                while (i < target) {
+-                    i += ggml_metal_fusion_max(gf, i);
+-                }
+-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+-            }
+-            ctx->cb_start[n_cb] = gf->n_nodes;
+-        }
+-
+         if (ctx->capture_compute >= 0) {
+             ctx->capture_compute--;
+         }
  
          const bool use_capture = ctx->capture_compute == 0;
          if (use_capture) {
@@ -2098,7 +2135,7 @@ index b350677..735065d 100644
              // make sure all previous computations have finished before starting the capture
              if (ctx->cmd_buf_last) {
                  [ctx->cmd_buf_last waitUntilCompleted];
-@@ -563,17 +777,205 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -563,19 +765,220 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // short-hand
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
  
@@ -2257,32 +2294,41 @@ index b350677..735065d 100644
 -        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
 -            const int n_nodes_chunk = 256;
 +        if (n_cb == 1 && !use_capture) {
-+            const int n_nodes_chunk = 512;
-+            id<MTLCommandBuffer> inflight_cb[8] = { nil };
++            id<MTLCommandBuffer> inflight_cb[GGML_METAL_MAX_COMMAND_BUFFERS] = { nil };
 +            int cb_count = 0;
 +
 +            const struct ggml_tensor * ple_target = ggml_mlx_ple_async_target();
-+            int ple_first_use = gf->n_nodes;
-+            if (ple_target != NULL) {
-+                for (int k = 0; k < gf->n_nodes; ++k) {
-+                    const struct ggml_tensor * nd = gf->nodes[k];
-+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
-+                        if (nd->src[s] == ple_target || (nd->src[s] && nd->src[s]->view_src == ple_target)) {
-+                            ple_first_use = k;
++            if (!gf->uid || ctx->chunk_uid != gf->uid || ctx->cached_ple_target != ple_target) {
++                ctx->chunk_uid = gf->uid;
++                ctx->cached_ple_target = ple_target;
++                memset(ctx->chunk_end, 0, sizeof(ctx->chunk_end));
++                int pfu = gf->n_nodes;
++                if (ple_target != NULL) {
++                    for (int k = 0; k < gf->n_nodes; ++k) {
++                        const struct ggml_tensor * nd = gf->nodes[k];
++                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                            if (nd->src[s] == ple_target || (nd->src[s] && nd->src[s]->view_src == ple_target)) {
++                                pfu = k;
++                                break;
++                            }
++                        }
++                        if (pfu < gf->n_nodes) {
 +                            break;
 +                        }
 +                    }
-+                    if (ple_first_use < gf->n_nodes) {
-+                        break;
-+                    }
 +                }
++                ctx->cached_ple_first_use = pfu;
 +            }
++            const int ple_first_use = ctx->cached_ple_first_use;
  
              for (int i0 = 0; i0 < gf->n_nodes; ) {
-+                // Throttle only when > 8 chunks (> 4096 nodes, e.g. large prefill) are in flight,
-+                // eliminating CPU<->GPU encoding stalls on decode graphs while keeping abort responsive.
-+                if (cb_count >= 8 && ctx->abort_callback != NULL && inflight_cb[cb_count & 7] != nil) {
-+                    [inflight_cb[cb_count & 7] waitUntilCompleted];
+-                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+-                int i1 = i0;
+-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
+-                    i1 += ggml_metal_fusion_max(gf, i1);
++                const int slot = cb_count % GGML_METAL_MAX_COMMAND_BUFFERS;
++                if (ctx->abort_callback && inflight_cb[slot] != nil) {
++                    [inflight_cb[slot] waitUntilCompleted];
 +                }
 +                if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
 +                    if (ple_target != NULL) {
@@ -2292,23 +2338,32 @@ index b350677..735065d 100644
 +                    ggml_metal_synchronize(ctx);
 +                    return GGML_STATUS_ABORTED;
 +                }
-                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-+                const int chunk_limit = (ple_target != NULL && i0 < ple_first_use)
-+                    ? MIN(i0 + n_nodes_chunk, ple_first_use)
-+                    : MIN(i0 + n_nodes_chunk, gf->n_nodes);
-                 int i1 = i0;
--                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
--                    i1 += ggml_metal_fusion_max(gf, i1);
-+                while (i1 < chunk_limit) {
-+                    const int step = ggml_metal_fusion_max(gf, i1);
-+                    if (ple_target != NULL && i0 < ple_first_use && i1 + step > ple_first_use && i1 > i0) {
-+                        break;
++                const bool cacheable = cb_count < GGML_METAL_MAX_COMMAND_BUFFERS;
++                int i1 = cacheable ? ctx->chunk_end[cb_count] : 0;
++                if (i1 == 0) {
++                    const int chunk = (i0 == 0 && gf->n_nodes > 512) ? 128 : 512;
++                    // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
++                    const int chunk_limit = (ple_target != NULL && i0 < ple_first_use)
++                        ? MIN(i0 + chunk, ple_first_use)
++                        : MIN(i0 + chunk, gf->n_nodes);
++                    i1 = i0;
++                    while (i1 < chunk_limit) {
++                        const int step = ggml_metal_fusion_max(gf, i1);
++                        if (ple_target != NULL && i0 < ple_first_use && i1 + step > ple_first_use && i1 > i0) {
++                            break;
++                        }
++                        i1 += step;
 +                    }
-+                    i1 += step;
++                    i1 = MIN(i1, gf->n_nodes);
++                    if (cacheable) {
++                        ctx->chunk_end[cb_count] = i1;
++                    }
                  }
-                 i1 = MIN(i1, gf->n_nodes);
+-                i1 = MIN(i1, gf->n_nodes);
  
-@@ -595,19 +997,33 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                 [cmd_buf retain];
+@@ -595,19 +998,51 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
  
                  ggml_metal_op_free(ctx_op);
  
@@ -2323,7 +2378,7 @@ index b350677..735065d 100644
                  [ctx->cmd_bufs_ext addObject:cmd_buf];
  
                  ctx->cmd_buf_last = cmd_buf;
-+                inflight_cb[cb_count & 7] = cmd_buf;
++                inflight_cb[slot] = cmd_buf;
 +                cb_count++;
  
                  i0 = i1;
@@ -2337,12 +2392,30 @@ index b350677..735065d 100644
              return GGML_STATUS_SUCCESS;
          }
  
++        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
++        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
++        // into and the encoders fuse the same nodes as with a single command buffer
++        {
++            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
++            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
++
++            int i = 0;
++            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
++                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
++                while (i < target) {
++                    i += ggml_metal_fusion_max(gf, i);
++                }
++                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
++            }
++            ctx->cb_start[n_cb] = gf->n_nodes;
++        }
++
 +        ggml_mlx_ple_async_wait();
 +
          // the main thread commits the first few commands immediately
          // cmd_buf[n_cb]
          {
-@@ -738,6 +1154,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+@@ -738,6 +1173,16 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
  
  void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -2359,7 +2432,7 @@ index b350677..735065d 100644
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
-@@ -754,6 +1180,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+@@ -754,6 +1199,7 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
  
  void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
      @autoreleasepool {
@@ -2368,7 +2441,7 @@ index b350677..735065d 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..40a4b25 100644
+index 91eeb28..a9b08eb 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -98,6 +98,33 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy(ggml_metal_l
@@ -2455,7 +2528,7 @@ index 91eeb28..40a4b25 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_metal_library_t lib, const ggml_tensor * op, bool tail)  {
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
  
-@@ -917,7 +980,8 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+@@ -917,27 +980,37 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
      }
      res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
  
@@ -2465,7 +2538,16 @@ index 91eeb28..40a4b25 100644
      const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
      res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
  
-@@ -925,19 +989,19 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
++    // For short Q4_0 verification batches, prefer fewer K reductions once
++    // there are enough independent row tiles to occupy the device.
++    if (type == GGML_TYPE_Q4_0 && res.rt == 1 && ne01 >= 512) {
++        res.nsg = std::min(res.nsg, 8);
++        if (ne00 <= 512) {
++            res.nt = std::min(res.nt, 2);
++        }
++    }
++
+     return res;
  }
  
  // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
@@ -2489,7 +2571,7 @@ index 91eeb28..40a4b25 100644
      char base[256];
      char name[256];
  
-@@ -953,7 +1017,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+@@ -953,7 +1026,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
      const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
  
      snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
@@ -2498,7 +2580,7 @@ index 91eeb28..40a4b25 100644
  
      ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
      if (!res.pipeline) {
-@@ -965,6 +1029,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+@@ -965,6 +1038,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
          ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MV_MMA + 2);
          ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_MMA + 3);
          ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
@@ -2506,7 +2588,7 @@ index 91eeb28..40a4b25 100644
  
          res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
  
-@@ -972,7 +1037,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+@@ -972,7 +1046,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
      }
  
      res.nsg  = nsg;
@@ -2515,7 +2597,7 @@ index 91eeb28..40a4b25 100644
  
      res.nr0 = GGML_METAL_MMA_TILE*nt;
      res.nr1 = GGML_METAL_MMA_TILE*rt;
-@@ -1067,7 +1132,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+@@ -1067,7 +1141,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
      return res;
  }
  
@@ -2524,7 +2606,7 @@ index 91eeb28..40a4b25 100644
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
      GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
  
-@@ -1118,8 +1183,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1118,8 +1192,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
              } break;
          case GGML_TYPE_Q4_0:
              {
@@ -2542,7 +2624,7 @@ index 91eeb28..40a4b25 100644
              } break;
          case GGML_TYPE_Q4_1:
              {
-@@ -1293,8 +1365,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1293,8 +1374,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      const int16_t r2 = (int16_t) (ne12 / ne02);
      const int16_t r3 = (int16_t) (ne13 / ne03);
  
@@ -2558,7 +2640,7 @@ index 91eeb28..40a4b25 100644
  
      ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
      if (!res.pipeline) {
-@@ -1305,6 +1383,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1305,6 +1392,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
          ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
          ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
          ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
@@ -2568,7 +2650,7 @@ index 91eeb28..40a4b25 100644
  
          res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
  
-@@ -1319,6 +1400,242 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1319,6 +1409,242 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -2811,7 +2893,7 @@ index 91eeb28..40a4b25 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
      char base[256];
      char name[256];
-@@ -1478,8 +1795,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1478,8 +1804,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
              } break;
          case GGML_TYPE_Q2_K:
              {
@@ -2832,7 +2914,7 @@ index 91eeb28..40a4b25 100644
              } break;
          case GGML_TYPE_Q3_K:
              {
-@@ -2266,6 +2593,41 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
+@@ -2266,6 +2602,41 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
      return res;
  }
  
@@ -2874,7 +2956,7 @@ index 91eeb28..40a4b25 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_metal_library_t lib, ggml_op op) {
      char base[256];
      char name[256];
-@@ -2385,9 +2747,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
+@@ -2385,9 +2756,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
              } break;
          case GGML_OP_RMS_NORM:
              switch (n_fuse) {
@@ -11512,7 +11594,7 @@ index e2db739..4854816 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index feb0388..c6bd0d2 100644
+index feb0388..00cb9df 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,7 +26,11 @@
@@ -11615,7 +11697,7 @@ index feb0388..c6bd0d2 100644
      ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -2193,6 +2255,703 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2193,6 +2255,696 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -12004,17 +12086,10 @@ index feb0388..c6bd0d2 100644
 +            bufs.emplace_back(sbuf);
 +
 +            const char * env_ple_dio = std::getenv("PHOLLAMA_PLE_DIRECT_IO");
-+#if defined(__APPLE__)
-+            const bool ple_use_row_cache_fd = (env_ple_dio != nullptr && env_ple_dio[0] != '\0')
-+                ? (std::strcmp(env_ple_dio, "0") != 0)
-+                : true;
-+            const bool ple_nocache = ple_use_row_cache_fd;
-+#else
 +            const bool ple_use_row_cache_fd = (env_ple_dio != nullptr && env_ple_dio[0] != '\0')
 +                ? (std::strcmp(env_ple_dio, "0") != 0)
 +                : (params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 +            const bool ple_nocache = ple_use_row_cache_fd;
-+#endif
 +            auto open_nocache_fd = [&](const std::string & fpath) -> int {
 +#if !defined(_WIN32)
 +                if (!ple_use_row_cache_fd || fpath.empty()) return -1;
@@ -12319,7 +12394,7 @@ index feb0388..c6bd0d2 100644
      if (per_layer_tok_embd_s) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
-@@ -2554,7 +3313,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2554,7 +3306,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
          return t;
      }
@@ -12330,7 +12405,7 @@ index feb0388..c6bd0d2 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -3746,6 +4507,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3746,6 +4500,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -12341,7 +12416,7 @@ index feb0388..c6bd0d2 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3768,6 +4533,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3768,6 +4526,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -12355,7 +12430,7 @@ index feb0388..c6bd0d2 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -4464,3 +5236,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4464,3 +5229,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
@@ -14791,7 +14866,7 @@ index 53e2304..97f2b98 100644
      ggml_tensor * inpL;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 215b78a..dd7a451 100644
+index 215b78a..18ad168 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -5,6 +5,8 @@
@@ -14978,6 +15053,15 @@ index 215b78a..dd7a451 100644
      ggml_tensor * ple_emb = nullptr;
      if (hparams.ple_n_heads > 0) {
          ple_emb = build_inp_ple(mctx_hyb);
+@@ -494,7 +613,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = n_outputs == n_tokens ? nullptr : build_inp_out_ids();
+ 
+     // the wide residual starts as hc identical copies of the embedding
+     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
 @@ -553,7 +672,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  il);
          cur = ffn_mix.cur;
@@ -15004,7 +15088,40 @@ index 215b78a..dd7a451 100644
          cb(cur, "ffn_out", il);
  
          res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-@@ -769,6 +905,7 @@ public:
+@@ -637,7 +773,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = n_outputs == n_tokens ? nullptr : build_inp_out_ids();
+ 
+     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+@@ -658,13 +794,22 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
++    // MTP catch-up needs every KV write, but only requested output rows
++    // reach the per-token FFN when the next hidden state is masked.
++    if (inp_out_ids && cparams.embeddings_nextn_masked && n_outputs > 0) {
++        ggml_tensor * selected = ggml_get_rows(ctx0,
++                ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens), inp_out_ids);
++        res_hc = ggml_reshape_3d(ctx0, selected, n_embd, hc, selected->ne[1]);
++        inp_out_ids = nullptr;
++    }
++
+     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+     cur    = ffn_mix.cur;
+     cur    = build_layer_ffn(cur, il);
+     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
+     // the next draft step reads this residual as its h
+-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
++    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+     ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+     cb(res->t_h_nextn, "h_nextn", il);
+@@ -769,6 +914,7 @@ public:
      ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
      ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
      ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
@@ -15012,7 +15129,7 @@ index 215b78a..dd7a451 100644
  
      const llama_memory_hybrid_idx_context * mctx;
      const uint32_t kpool;
-@@ -870,6 +1007,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -870,6 +1016,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
@@ -15023,7 +15140,7 @@ index 215b78a..dd7a451 100644
      ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
      cb(pooled, "indexer_k", il);
-@@ -902,6 +1043,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -902,6 +1052,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
          ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
          res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
          cb(sel, "indexer_sel", il);
@@ -15033,7 +15150,7 @@ index 215b78a..dd7a451 100644
  
          return sel;
      }
-@@ -955,6 +1099,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -955,6 +1108,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
      sel = ggml_cont(ctx0, sel);
      cb(sel, "indexer_sel", il);
@@ -15043,7 +15160,7 @@ index 215b78a..dd7a451 100644
  
      return sel;
  }
-@@ -1164,15 +1311,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1164,15 +1320,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
              conv_kernel_size - 1, conv_channels, il);
  
@@ -15064,7 +15181,7 @@ index 215b78a..dd7a451 100644
  
      ggml_tensor * conv_qkv_mix = conv_output_silu;
  
-@@ -1228,7 +1376,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1228,7 +1385,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -15073,7 +15190,7 @@ index 215b78a..dd7a451 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1251,7 +1399,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1251,7 +1408,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              LLM_FFN_SILU, true,
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
@@ -15083,7 +15200,7 @@ index 215b78a..dd7a451 100644
      cb(moe_out, "ffn_moe_out", il);
  
      // shared experts, as in the Qwen3Next reference
-@@ -1298,10 +1447,16 @@ public:
+@@ -1298,10 +1456,16 @@ public:
  
      bool can_reuse(const llm_graph_params & params) override {
          mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
@@ -15102,7 +15219,7 @@ index 215b78a..dd7a451 100644
  
      const llama_model & model;
  
-@@ -1310,6 +1465,8 @@ public:
+@@ -1310,6 +1474,8 @@ public:
  
      // scratch, reused across set_input() calls
      std::vector<llama_token> prev;
@@ -15111,7 +15228,7 @@ index 215b78a..dd7a451 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1333,7 +1490,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1333,7 +1499,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      const int64_t eos      = hparams.ple_eos_token_id;
      const int64_t n_prev   = n_gram - 1;
  
@@ -15121,7 +15238,7 @@ index 215b78a..dd7a451 100644
  
      GGML_ASSERT(mctx != nullptr);
  
-@@ -1373,9 +1531,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1373,9 +1540,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -15149,7 +15266,7 @@ index 215b78a..dd7a451 100644
          const bool prefetch = model.can_prefetch.count(ple);
          if (prefetch) {
              llama_prefetch_rows(ple, idx.data(), idx.size());
-@@ -1427,6 +1601,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1427,6 +1610,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      // the attention cells see every ubatch regardless of the layer types
      auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
  
