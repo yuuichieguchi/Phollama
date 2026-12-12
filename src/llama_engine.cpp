@@ -1990,7 +1990,7 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
                     sl.mtp_prop0_next_h.clear();
                 }
                 sl.mtp_prop0_ready = true;
-                const float ple_conf_thresh = moe_offload_active_ ? p_min : 0.05f;
+                const float ple_conf_thresh = moe_offload_active_ ? p_min : 0.75f;
                 if (model_ && sl.req && sl.has_next_token && conf0 >= ple_conf_thresh) {
                     std::vector<int32_t> ple_window;
                     build_ple_tail_window(sl, ple_window, 1);
@@ -2124,13 +2124,12 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         }
         proposals.push_back(std::move(prop0));
 
-        ple_window.push_back(chosen0);
-        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
-
         if (llama_vocab_is_eog(vocab_, chosen0) || max_draft <= 1 ||
             sl.mtp_prop0_next_h.size() != mtp_n_embd_) {
             return proposals;
         }
+        ple_window.push_back(chosen0);
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
         cur_h = sl.mtp_prop0_next_h;
         cur_tok = chosen0;
         start_step = 1;
@@ -2183,12 +2182,11 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         }
         proposals.push_back(std::move(prop));
 
-        ple_window.push_back(chosen);
-        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
-
         if (llama_vocab_is_eog(vocab_, chosen) || step + 1 >= max_draft) {
             break;
         }
+        ple_window.push_back(chosen);
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
 
         const float* h_next = llama_get_embeddings_nextn_ith(mtp_ctx_, bidx);
         if (!h_next) {
