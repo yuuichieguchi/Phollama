@@ -2441,7 +2441,7 @@ index b350677..0b53975 100644
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 91eeb28..a9b08eb 100644
+index 91eeb28..89c1bbd 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -98,6 +98,33 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy(ggml_metal_l
@@ -2905,7 +2905,7 @@ index 91eeb28..a9b08eb 100644
 +                    suffix = "_nb2";
 +                } else if (tsrc1 == GGML_TYPE_F32 && ne00 == 2048) {
 +                    nsg = 4;
-+                    nr0 = 8;
++                    nr0 = 16;
 +                    suffix = "_nb8";
 +                } else {
 +                    nsg = N_SG_Q2_K;
@@ -6714,7 +6714,7 @@ index 0000000..a9b9c2c
 +template [[host_name("kernel_get_rows_mlx_nvfp4")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<true>;
 +template [[host_name("kernel_get_rows_mlx_mxfp8")]] kernel kernel_get_rows_mlx_t kernel_get_rows_mlx<false>;
 diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
-index f0081dd..4339deb 100644
+index f0081dd..90090b2 100644
 --- a/ggml/src/ggml-metal/kernels/mul_mv.metal
 +++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
 @@ -89,16 +89,58 @@ inline float block_q_n_dot_y(device const block_q4_0 * qb_curr, float sumy, thre
@@ -7548,7 +7548,7 @@ index f0081dd..4339deb 100644
 +        uint3  tgpig[[threadgroup_position_in_grid]],
 +        ushort tiisg[[thread_index_in_simdgroup]],
 +        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-+    constexpr short NR0 = 8;
++    constexpr short NR0 = 16;
 +    constexpr short NSG = 4;
 +
 +    const int iid1 = tgpig.z / args.nei0;
