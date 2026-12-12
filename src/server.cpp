@@ -10,12 +10,17 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fcntl.h>
 #include <mutex>
 #include <netinet/in.h>
+#if !defined(_WIN32)
+#include <netinet/tcp.h>
+#endif
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -47,6 +52,94 @@ bool write_all(int fd, std::string_view data) {
     }
     return true;
 }
+
+class AsyncSseWriter {
+public:
+    AsyncSseWriter(int out_fd,
+                   std::mutex& write_mtx,
+                   std::shared_ptr<std::atomic<bool>> cancel_flag)
+        : out_fd_(out_fd),
+          write_mtx_(write_mtx),
+          cancel_flag_(std::move(cancel_flag)) {
+        writer_thread_ = std::thread([this]() { run_loop(); });
+    }
+
+    ~AsyncSseWriter() {
+        finish();
+    }
+
+    AsyncSseWriter(const AsyncSseWriter&) = delete;
+    AsyncSseWriter& operator=(const AsyncSseWriter&) = delete;
+
+    bool enqueue(std::string wire) {
+        if (failed_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            if (closed_) {
+                return false;
+            }
+            queue_.push_back(std::move(wire));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            if (!closed_) {
+                closed_ = true;
+            }
+        }
+        cv_.notify_all();
+        if (writer_thread_.joinable()) {
+            writer_thread_.join();
+        }
+    }
+
+private:
+    void run_loop() {
+        std::deque<std::string> local;
+        std::string batch;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(q_mtx_);
+                cv_.wait(lk, [this]() { return !queue_.empty() || closed_; });
+                if (queue_.empty() && closed_) {
+                    break;
+                }
+                local.swap(queue_);
+            }
+            batch.clear();
+            for (const auto& s : local) {
+                batch += s;
+            }
+            local.clear();
+            if (batch.empty()) continue;
+
+            std::lock_guard<std::mutex> wlk(write_mtx_);
+            if (!write_all(out_fd_, batch)) {
+                failed_.store(true, std::memory_order_release);
+                if (cancel_flag_) {
+                    cancel_flag_->store(true, std::memory_order_release);
+                }
+                break;
+            }
+        }
+    }
+
+    int out_fd_ = -1;
+    std::mutex& write_mtx_;
+    std::shared_ptr<std::atomic<bool>> cancel_flag_;
+    std::mutex q_mtx_;
+    std::condition_variable cv_;
+    std::deque<std::string> queue_;
+    bool closed_ = false;
+    std::atomic<bool> failed_{false};
+    std::thread writer_thread_;
+};
 
 class ClientDisconnectWatcher {
 public:
@@ -1541,6 +1634,12 @@ void HttpServer::run() {
 #ifdef SO_NOSIGPIPE
         int one = 1;
         ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#if !defined(_WIN32) && defined(TCP_NODELAY)
+        if (cfg_.unix_socket_path.empty()) {
+            int nodelay = 1;
+            ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        }
 #endif
         std::lock_guard<std::mutex> lock(workers_mutex_);
         if (stop_requested_.load(std::memory_order_acquire)) {
@@ -3453,6 +3552,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             }
             std::mutex sse_write_mtx;
             std::atomic<bool> first_token_seen{false};
+            AsyncSseWriter sse_writer(out_fd, sse_write_mtx, sp.cancel_flag);
 
             auto send_sse_chunk = [&](JsonObject delta, const JsonValue& finish_reason,
                                       const JsonValue& usage_val = JsonValue(nullptr),
@@ -3477,12 +3577,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 if (!phollama_metrics.is_null()) ev["x_phollama_metrics"] = phollama_metrics;
 
                 std::string wire = "data: " + JsonValue(std::move(ev)).dump() + "\n\n";
-                std::lock_guard<std::mutex> lk(sse_write_mtx);
-                if (!write_all(out_fd, wire)) {
-                    sp.cancel_flag->store(true, std::memory_order_release);
-                    return false;
-                }
-                return true;
+                return sse_writer.enqueue(std::move(wire));
             };
 
             {
@@ -3617,6 +3712,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
+                sse_writer.finish();
                 record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
                                          gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
                 break;
@@ -3648,7 +3744,8 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                                JsonValue(make_phollama_metrics_json(gen.stats)));
             }
 
-            write_all(out_fd, "data: [DONE]\n\n");
+            sse_writer.enqueue("data: [DONE]\n\n");
+            sse_writer.finish();
             record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
                                      gen.stats, elapsed_ms(), gen.finish_reason);
             break;

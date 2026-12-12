@@ -247,7 +247,7 @@ private:
     mutable std::atomic<size_t> pending_count_atomic_{0};
     size_t radix_capacity_ = 0;
     size_t hybrid_radix_capacity_ = 0;
-    size_t hybrid_radix_max_bytes_ = 256ULL * 1024ULL * 1024ULL;
+    size_t hybrid_radix_max_bytes_ = 96ULL * 1024ULL * 1024ULL;
     size_t kv_pool_bytes_ = 0;
     struct AbortContext {
         const std::atomic<bool>* global_abort = nullptr;

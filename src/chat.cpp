@@ -13,6 +13,10 @@
 #include <cstring>
 #include <iomanip>
 #include <netdb.h>
+#if !defined(_WIN32)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#endif
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -150,6 +154,10 @@ int connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, 
                 ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             }
             if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+#if !defined(_WIN32) && defined(TCP_NODELAY)
+                int nodelay = 1;
+                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#endif
                 break;
             }
             ::close(fd);
