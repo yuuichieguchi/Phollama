@@ -2,6 +2,23 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.6.2] - 2026-12-12
+
+### Fixed & Performance (`40.6–43.8 tok/s` Cold Unseen / `46.7–56.5 tok/s` Standard Live `--tui` Chat on `qwen4:35b-a3b`)
+- **Fixed `v0.6.1` PLE Direct-I/O Regression & Non-Blocking Parallel `mmap` Prefetch**:
+  - Restored default zero-copy `mmap` (`POSIX_MADV_RANDOM`) for sharded PLE tables on Apple platforms unless `--load-mode dio` or `PHOLLAMA_PLE_DIRECT_IO=1` is requested, fixing the uncached `F_NOCACHE=1` SSD read stall introduced in `v0.6.1`.
+  - Converted `llama_prefetch` on Apple platforms to non-blocking GCD parallel pre-fault (`dispatch_group_async_f` + `dispatch_apply_f`) with automatic stale-generation cancellation and a bounded `256 MiB` (`16,384`-page) `MADV_DONTNEED` RSS cap ring, removing synchronous `madvise` stalls during MTP catch-up and keeping `Process Mem` under `13 GiB` (`Swap +0`).
+  - Removed duplicate `prefetch_ple_for_slot_next_token` before `mtp_catchup` and aligned `ple_conf_thresh` to `p_min`.
+- **Metal Compute & Command-Buffer Scheduling**:
+  - Halved threadgroup count in `Q2_K` `nb8` MoE mat-vec (`NR0=16`, `th_max=1024`).
+  - Cached Metal command-buffer chunk boundaries and async PLE sync points across decode steps, and restored early `128`-node first-chunk submission while preserving Layer `0–1` PLE overlap.
+  - Cropped `res_hc` via `inp_out_ids` before FFN in `graph_mtp` (`qwen4exp`) and capped `Q4_0` MMA tiling (`nsg <= 8`, `nt <= 2` for `ne00 <= 512`).
+- **Lower `--tui` & Telemetry Overhead**:
+  - Cached static macOS sysctls (`hw.memsize`, `host_page_size`), rate-limited `SystemMetricsSampler::sample()` OS syscalls to `1000 ms`, defaulted TUI refresh to `250 ms` without per-tick terminal size queries, and cached `KvDiskCache` metadata via an atomic `mutation_gen_` counter.
+- **Verified Live `--tui` Benchmarks (`qwen4:35b-a3b`, Apple M1 Pro 32 GiB, external USB SSD, `Phollama serve --fast --moe-quant q2_k --tui` + `Phollama chat`, `temp=0.7`)**:
+  - **Cold Unseen 3-turn prompts**: **`40.62 / 43.26 / 43.76 tok/s`** (avg **`42.55 tok/s`**, spec `68.6% / 71.0% / 70.7%`), `Process Mem 12.92 GiB`, `RSS 14.64 GiB`, `Swap +0`.
+  - **Standard 3-turn prompts**: **`56.46 / 51.25 / 46.70 tok/s`** (spec `100.0% / 78.8% / 68.5%`), `Process Mem 12.93 GiB`, `RSS 13.27 GiB`, `Swap +0`.
+
 ## [0.6.1] - 2026-12-12
 
 ### Performance (`+5.2–5.3 tok/s` on `qwen4:35b-a3b` Real Chat vs `v0.6.0`)
