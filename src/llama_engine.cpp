@@ -1813,6 +1813,45 @@ inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, fl
     return (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 1.0f;
 }
 
+inline bool build_mtp_draft_proposal(const float* d_logits,
+                                     int32_t n_vocab,
+                                     const SamplingParams& params,
+                                     llama_sampler* d_filter,
+                                     std::vector<llama_token_data>& cand_scratch,
+                                     std::mt19937_64& rng,
+                                     float p_min,
+                                     int32_t& out_tok,
+                                     bool& out_is_point_mass,
+                                     float& out_q_selected,
+                                     std::vector<TokenProb>& out_q_probs,
+                                     float& out_conf) {
+    if (!d_logits || n_vocab <= 0) {
+        return false;
+    }
+    if (params.temperature <= 0.0f || d_filter == nullptr) {
+        int32_t best_id = 0;
+        out_conf = fast_top1_and_confidence(d_logits, n_vocab, p_min, best_id);
+        out_tok = best_id;
+        out_is_point_mass = true;
+        out_q_selected = 1.0f;
+        out_q_probs.clear();
+        return true;
+    }
+    compute_sparse_filtered_probs(d_filter, d_logits, n_vocab, params, cand_scratch, out_q_probs);
+    if (out_q_probs.empty()) {
+        return false;
+    }
+    out_tok = sample_from_sparse_weights(out_q_probs, rng);
+    out_is_point_mass = false;
+    out_q_selected = lookup_sparse_prob(out_q_probs, out_tok);
+    float max_q = 0.0f;
+    for (const auto& tp : out_q_probs) {
+        if (tp.p > max_q) max_q = tp.p;
+    }
+    out_conf = max_q;
+    return true;
+}
+
 inline uint64_t hash_ngram_tokens(const uint32_t* p, uint32_t n) {
     uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(n) * 0xBF58476D1CE4E5B9ULL);
     for (uint32_t i = 0; i < n; ++i) {
@@ -1916,21 +1955,51 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
         const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
         const float* d_logits = llama_get_logits_ith(mtp_ctx_, fused_step0_bidx);
         if (d_logits != nullptr && n_vocab > 0) {
-            int32_t best_id = 0;
-            const float req_temp = sl.req ? sl.req->params.temperature : 0.0f;
+            const SamplingParams default_sp{};
+            const SamplingParams& params = sl.req ? sl.req->params : default_sp;
+            const float req_temp = params.temperature;
             const float p_min = resolve_mtp_p_min(moe_offload_active_, req_temp);
-            const float conf = fast_top1_and_confidence(d_logits, n_vocab, p_min, best_id);
-            sl.mtp_prop0_tok = best_id;
-            sl.mtp_prop0_conf = conf;
-            sl.mtp_prop0_input_tok = next_tok_for_step0;
-            sl.mtp_prop0_pos = start_pos + n_toks;
-            const float* h_next = llama_get_embeddings_nextn_ith(mtp_ctx_, fused_step0_bidx);
-            if (h_next != nullptr) {
-                sl.mtp_prop0_next_h.assign(h_next, h_next + mtp_n_embd_);
-            } else {
-                sl.mtp_prop0_next_h.clear();
+            const bool stateful = has_stateful_filters(params);
+            std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
+            llama_sampler* d_filter = nullptr;
+            if (req_temp > 0.0f) {
+                if (!stateful && sl.filter_sampler != nullptr) {
+                    d_filter = sl.filter_sampler;
+                } else {
+                    std::string d_err;
+                    owned_filter.reset(create_filter_only_chain(vocab_, params, d_err));
+                    d_filter = owned_filter.get();
+                }
             }
-            sl.mtp_prop0_ready = true;
+            DraftProposal prop0;
+            float conf0 = 0.0f;
+            std::vector<llama_token_data> cand_scratch;
+            if (build_mtp_draft_proposal(d_logits, n_vocab, params, d_filter, cand_scratch, sl.spec_rng, p_min,
+                                         prop0.token, prop0.is_point_mass, prop0.q_selected, prop0.q_probs, conf0)) {
+                sl.mtp_prop0_tok = prop0.token;
+                sl.mtp_prop0_conf = conf0;
+                sl.mtp_prop0_is_point_mass = prop0.is_point_mass;
+                sl.mtp_prop0_q_selected = prop0.q_selected;
+                sl.mtp_prop0_q_probs = std::move(prop0.q_probs);
+                sl.mtp_prop0_input_tok = next_tok_for_step0;
+                sl.mtp_prop0_pos = start_pos + n_toks;
+                const float* h_next = llama_get_embeddings_nextn_ith(mtp_ctx_, fused_step0_bidx);
+                if (h_next != nullptr) {
+                    sl.mtp_prop0_next_h.assign(h_next, h_next + mtp_n_embd_);
+                } else {
+                    sl.mtp_prop0_next_h.clear();
+                }
+                sl.mtp_prop0_ready = true;
+                const float ple_conf_thresh = moe_offload_active_ ? p_min : 0.75f;
+                if (model_ && sl.req && sl.has_next_token && conf0 >= ple_conf_thresh) {
+                    std::vector<int32_t> ple_window;
+                    build_ple_tail_window(sl, ple_window, 1);
+                    if (!ple_window.empty()) {
+                        ple_window.push_back(prop0.token);
+                        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
+                    }
+                }
+            }
         }
     }
     return true;
@@ -1996,8 +2065,30 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         return proposals;
     }
 
-    const float req_temp = sl.req ? sl.req->params.temperature : 0.0f;
+    const SamplingParams& params = sl.req->params;
+    const float req_temp = params.temperature;
     const float p_min = resolve_mtp_p_min(moe_offload_active_, req_temp);
+    const char* env_p_min = std::getenv("PHOLLAMA_MTP_P_MIN");
+    const bool has_env_p_min = (env_p_min != nullptr && *env_p_min != '\0');
+    const float p_min_step0 = (req_temp > 0.0f && !has_env_p_min)
+                                  ? (moe_offload_active_ ? std::min(p_min, 0.45f) : 0.05f)
+                                  : p_min;
+    const float p_min_later = (req_temp > 0.0f && !has_env_p_min)
+                                  ? (moe_offload_active_ ? std::max(p_min, 0.65f) : 0.85f)
+                                  : p_min;
+    const bool stateful = has_stateful_filters(params);
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
+    llama_sampler* d_filter = nullptr;
+    if (req_temp > 0.0f) {
+        if (!stateful && sl.filter_sampler != nullptr) {
+            d_filter = sl.filter_sampler;
+        } else {
+            std::string d_err;
+            owned_filter.reset(create_filter_only_chain(vocab_, params, d_err));
+            d_filter = owned_filter.get();
+        }
+    }
+    std::vector<llama_token_data> cand_scratch;
 
     // Build tail token window for asynchronous PLE SSD prefetch during MTP GPU steps.
     std::vector<int32_t> ple_window;
@@ -2018,28 +2109,33 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         sl.mtp_step0_cached = true;
         llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(sl.n_pos + 1), -1);
 
-        if (sl.mtp_prop0_conf < p_min) {
+        if (sl.mtp_prop0_conf < p_min_step0) {
+            sl.mtp_prop0_q_probs.clear();
             return proposals;
         }
         DraftProposal prop0;
         prop0.token = sl.mtp_prop0_tok;
-        prop0.is_point_mass = true;
-        prop0.q_selected = 1.0f;
+        prop0.is_point_mass = sl.mtp_prop0_is_point_mass;
+        prop0.q_selected = sl.mtp_prop0_q_selected;
+        prop0.q_probs = std::move(sl.mtp_prop0_q_probs);
         const llama_token chosen0 = static_cast<llama_token>(prop0.token);
+        if (d_filter != nullptr && stateful) {
+            llama_sampler_accept(d_filter, chosen0);
+        }
         proposals.push_back(std::move(prop0));
-
-        ple_window.push_back(chosen0);
-        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
 
         if (llama_vocab_is_eog(vocab_, chosen0) || max_draft <= 1 ||
             sl.mtp_prop0_next_h.size() != mtp_n_embd_) {
             return proposals;
         }
+        ple_window.push_back(chosen0);
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
         cur_h = sl.mtp_prop0_next_h;
         cur_tok = chosen0;
         start_step = 1;
     } else {
         sl.mtp_prop0_ready = false;
+        sl.mtp_prop0_q_probs.clear();
         sl.mtp_step0_cached = false;
         llama_memory_seq_rm(mtp_mem, sl.seq_id, static_cast<llama_pos>(sl.n_pos), -1);
         cur_h = sl.mtp_pending_h;
@@ -2069,26 +2165,28 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
             break;
         }
 
-        int32_t best_id = 0;
-        const float top1_p = fast_top1_and_confidence(d_logits, n_vocab, p_min, best_id);
-        if (top1_p < p_min) {
+        DraftProposal prop;
+        float conf = 0.0f;
+        if (!build_mtp_draft_proposal(d_logits, n_vocab, params, d_filter, cand_scratch, sl.spec_rng, p_min,
+                                      prop.token, prop.is_point_mass, prop.q_selected, prop.q_probs, conf)) {
+            break;
+        }
+        const float step_p_min = (step == 0) ? p_min_step0 : p_min_later;
+        if (conf < step_p_min) {
             break;
         }
 
-        DraftProposal prop;
-        prop.token = best_id;
-        prop.is_point_mass = true;
-        prop.q_selected = 1.0f;
-
         const llama_token chosen = static_cast<llama_token>(prop.token);
+        if (d_filter != nullptr && stateful) {
+            llama_sampler_accept(d_filter, chosen);
+        }
         proposals.push_back(std::move(prop));
-
-        ple_window.push_back(chosen);
-        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
 
         if (llama_vocab_is_eog(vocab_, chosen) || step + 1 >= max_draft) {
             break;
         }
+        ple_window.push_back(chosen);
+        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
 
         const float* h_next = llama_get_embeddings_nextn_ith(mtp_ctx_, bidx);
         if (!h_next) {
@@ -2117,7 +2215,12 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
 
     // 0. Built-in MTP Self-Speculative Proposer (GPU-resident draft layer, 0 SSD reads)
     if (mtp_ctx_ != nullptr && mtp_batch != nullptr) {
-        const uint32_t neural_cap = std::min<uint32_t>(max_draft, effective_mtp_neural_cap(moe_offload_active_));
+        uint32_t neural_cap = std::min<uint32_t>(max_draft, effective_mtp_neural_cap(moe_offload_active_));
+        const char* env_md = std::getenv("PHOLLAMA_MTP_MAX_DRAFT");
+        if (sl.req->params.temperature > 0.0f && (env_md == nullptr || *env_md == '\0')) {
+            const uint32_t stoch_cap = (!moe_offload_active_) ? 1u : ((sl.spec_acc_ema >= 0.72) ? 2u : 1u);
+            neural_cap = std::min<uint32_t>(max_draft, stoch_cap);
+        }
         proposals = propose_mtp_tokens(sl, mtp_batch, neural_cap);
         if (!proposals.empty()) {
             if (!use_ngram || proposals.size() >= max_draft ||
@@ -2420,6 +2523,8 @@ void LlamaEngine::scheduler_loop() const {
         return !(env != nullptr && env[0] == '0');
     }();
     const uint32_t mtp_cap_cfg = effective_mtp_neural_cap(moe_offload_active_);
+    const char* env_md = std::getenv("PHOLLAMA_MTP_MAX_DRAFT");
+    const bool has_env_max_draft = (env_md != nullptr && *env_md != '\0');
     auto effective_wanted_draft = [&](const ActiveRequest& r) -> uint32_t {
         uint32_t wanted = (r.params.spec_n_draft >= 0)
                               ? static_cast<uint32_t>(r.params.spec_n_draft)
@@ -2427,6 +2532,10 @@ void LlamaEngine::scheduler_loop() const {
         const bool ngram_on = opts_.spec_ngram || r.params.spec_ngram_override;
         if (mtp_ctx_ != nullptr && !ngram_on) {
             wanted = std::min<uint32_t>(wanted, mtp_cap_cfg);
+        }
+        if (mtp_ctx_ != nullptr && !moe_offload_active_ && r.params.temperature > 0.0f &&
+            r.params.spec_n_draft < 0 && !r.params.spec_ngram_override && !has_env_max_draft) {
+            wanted = std::min<uint32_t>(wanted, 1u);
         }
         return wanted;
     };
@@ -2673,12 +2782,14 @@ void LlamaEngine::scheduler_loop() const {
             sl.mtp_deferred_toks.clear();
             sl.mtp_deferred_h.clear();
             sl.spec_ema_ms_per_tok = 0.0;
+            sl.spec_ema_step_ms = 0.0;
+            sl.spec_ema_toks = 0.0;
             sl.nospec_ema_ms_per_tok = 0.0;
-            sl.spec_acc_ema = 0.70;
+            sl.spec_acc_ema = 0.75;
             sl.spec_steps_in_window = 0;
             sl.spec_baseline_probes_left = 0;
             sl.spec_pause_remaining = 0;
-            sl.spec_pause_length = 24;
+            sl.spec_pause_length = 12;
             req->error_msg = err_msg;
         }
 
@@ -2964,12 +3075,14 @@ void LlamaEngine::scheduler_loop() const {
                             sl.mtp_deferred_h.clear();
                         }
                         sl.spec_ema_ms_per_tok = 0.0;
+                        sl.spec_ema_step_ms = 0.0;
+                        sl.spec_ema_toks = 0.0;
                         sl.nospec_ema_ms_per_tok = 0.0;
-                        sl.spec_acc_ema = 0.70;
+                        sl.spec_acc_ema = 0.75;
                         sl.spec_steps_in_window = 0;
                         sl.spec_baseline_probes_left = 0;
                         sl.spec_pause_remaining = 0;
-                        sl.spec_pause_length = 48;
+                        sl.spec_pause_length = 12;
                     }
                 }
                 for (const auto& entry : radix_entries_) {
@@ -3355,12 +3468,14 @@ void LlamaEngine::scheduler_loop() const {
                 sl.ngram_hit_streak = 0;
                 sl.last_draft_was_pure_ngram = false;
                 sl.spec_ema_ms_per_tok = 0.0;
+                sl.spec_ema_step_ms = 0.0;
+                sl.spec_ema_toks = 0.0;
                 sl.nospec_ema_ms_per_tok = 0.0;
-                sl.spec_acc_ema = 0.70;
+                sl.spec_acc_ema = 0.75;
                 sl.spec_steps_in_window = 0;
                 sl.spec_baseline_probes_left = 0;
                 sl.spec_pause_remaining = 0;
-                sl.spec_pause_length = 32;
+                sl.spec_pause_length = 12;
                 sl.mtp_deferred_start_pos = 0;
                 sl.mtp_deferred_toks.clear();
                 sl.mtp_deferred_h.clear();
@@ -4381,6 +4496,8 @@ void LlamaEngine::scheduler_loop() const {
                         sl.mtp_deferred_toks.clear();
                         sl.mtp_deferred_h.clear();
                         sl.spec_ema_ms_per_tok = 0.0;
+                        sl.spec_ema_step_ms = 0.0;
+                        sl.spec_ema_toks = 0.0;
                         sl.spec_steps_in_window = 0;
                     }
                 } else {
@@ -4407,6 +4524,7 @@ void LlamaEngine::scheduler_loop() const {
                     sl.mtp_deferred_toks.clear();
                     sl.mtp_deferred_h.clear();
                 }
+                prefetch_ple_for_slot_next_token(sl);
                 if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
                     gather_h_rows(plan.submitted_batch_indices, committed_count)) {
                     const bool can_fuse_step0 =
@@ -4456,40 +4574,28 @@ void LlamaEngine::scheduler_loop() const {
                                                std::chrono::steady_clock::now() - plan.step_t0)
                                                .count();
                     if (m > 0) {
-                        const double step_ms_per_tok = step_ms / static_cast<double>(accepted_in_step + 1);
+                        const double toks_in_step = static_cast<double>(accepted_in_step + 1);
                         const double step_acc = static_cast<double>(accepted_in_step) / static_cast<double>(m);
-                        sl.spec_ema_ms_per_tok = (sl.spec_ema_ms_per_tok <= 0.0)
-                                                     ? step_ms_per_tok
-                                                     : (0.75 * sl.spec_ema_ms_per_tok + 0.25 * step_ms_per_tok);
+                        sl.spec_ema_step_ms = (sl.spec_ema_step_ms <= 0.0)
+                                                  ? step_ms
+                                                  : (0.85 * sl.spec_ema_step_ms + 0.15 * step_ms);
+                        sl.spec_ema_toks = (sl.spec_ema_toks <= 0.0)
+                                               ? toks_in_step
+                                               : (0.85 * sl.spec_ema_toks + 0.15 * toks_in_step);
+                        sl.spec_ema_ms_per_tok = sl.spec_ema_step_ms / std::max(1.0, sl.spec_ema_toks);
                         sl.spec_acc_ema = 0.75 * sl.spec_acc_ema + 0.25 * step_acc;
                         ++sl.spec_steps_in_window;
-                        if (sl.spec_steps_in_window >= 3u) {
+                        if (sl.spec_steps_in_window >= 16u) {
                             if (sl.nospec_ema_ms_per_tok <= 0.0) {
-                                if (sl.spec_acc_ema < 0.65) {
+                                if (sl.spec_acc_ema < 0.25) {
                                     sl.spec_baseline_probes_left = 2u;
                                 }
-                            } else if (sl.spec_ema_ms_per_tok > sl.nospec_ema_ms_per_tok * 1.01) {
-                                if (sl.req->params.temperature >= 0.25f) {
-                                    sl.spec_pause_remaining = sl.req->params.max_tokens;
-                                    sl.mtp_kv_synced = false;
-                                    sl.mtp_step0_cached = false;
-                                    sl.mtp_prop0_ready = false;
-                                    sl.mtp_deferred_toks.clear();
-                                    sl.mtp_deferred_h.clear();
-                                } else {
-                                    sl.spec_pause_remaining = sl.spec_pause_length;
-                                    sl.spec_pause_length = std::min<uint32_t>(160u, sl.spec_pause_length * 2u);
-                                    if (sl.spec_pause_remaining > 32u) {
-                                        sl.mtp_kv_synced = false;
-                                        sl.mtp_step0_cached = false;
-                                        sl.mtp_prop0_ready = false;
-                                        sl.mtp_deferred_toks.clear();
-                                        sl.mtp_deferred_h.clear();
-                                    }
-                                }
+                            } else if (sl.spec_ema_ms_per_tok > sl.nospec_ema_ms_per_tok * 1.08) {
+                                sl.spec_pause_remaining = std::min<uint32_t>(12u, sl.spec_pause_length);
+                                sl.spec_pause_length = 12u;
                                 sl.spec_steps_in_window = 0;
                             } else {
-                                sl.spec_pause_length = 32u;
+                                sl.spec_pause_length = 12u;
                                 sl.spec_steps_in_window = 0;
                             }
                         }
@@ -4521,12 +4627,14 @@ void LlamaEngine::scheduler_loop() const {
                         sl.adaptive_draft_cap =
                             std::min<uint32_t>(wanted, std::max<uint32_t>(2u, sl.adaptive_draft_cap * 2u));
                     } else if (accepted_in_step > 0) {
+                        const uint32_t next_pad =
+                            (req->params.temperature > 0.0f && effective_gpu_layers_ > 0) ? 1u : 2u;
                         sl.adaptive_draft_cap =
-                            std::clamp<uint32_t>(static_cast<uint32_t>(accepted_in_step + 2), 2u, wanted);
+                            std::clamp<uint32_t>(static_cast<uint32_t>(accepted_in_step + next_pad), 1u, wanted);
                     } else {
                         sl.adaptive_draft_cap =
                             (effective_gpu_layers_ > 0)
-                                ? std::max<uint32_t>(2u, sl.adaptive_draft_cap / 2u)
+                                ? std::max<uint32_t>(1u, sl.adaptive_draft_cap / 2u)
                                 : 1u;
                     }
                 }

@@ -2,6 +2,22 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.6.1] - 2026-12-12
+
+### Performance (`+5.2–5.3 tok/s` on `qwen4:35b-a3b` Real Chat vs `v0.6.0`)
+- **Metal Compute & Dispatch Fusions**:
+  - Fused `CONV_REPLAY_SILU`, `CPY_4`, and `RMS_NORM_MUL_SIGMOID_MUL` in Metal kernels (`ggml-metal-common.cpp` / `ggml-metal-ops.cpp`), eliminating intermediate dispatches per decode step.
+  - Added `Q4_0` `r2` batched mat-vec kernel (`kernel_mul_mv_q4_0_f32_r2` via `block_q4_0_dot_y2`) and `F32` `nxpsg=8` optimization for `M=2` MTP verify steps.
+  - Vectorized `gated_delta_net` (`NSG == 4`) with `float4` loads/stores and moved scalar `ls` read out of the vectorized path.
+  - Zero-copy `spk` / `spv` / `spgb` tensor aliasing and exact QSA `all_pools` `full_sel` mask sharing across layers (reducing `LIGHTNING_INDEXER` / `TOP_K` / `TOP_K_MASK` dispatches from `10` to `1` per step).
+- **Async PLE Host Gather & Prefetch Pipeline**:
+  - Restored `F_NOCACHE=1` (`ple_nocache = ple_use_row_cache_fd`) on Apple platforms and cleared pending stale prefetch items (`clear_pending_prefetch()`) in `MlxShardedRowCache` (`n_workers = 4`) to eliminate duplicate external-SSD reads.
+  - Overlapped PLE host gather and Metal upload asynchronously (`ggml_mlx_ple_async_start` / `target` / `wait`) with Metal Layers `0–1`, cutting PLE gather stall time from `7.19 ms/call` to `4.07 ms/call`.
+  - Tightened `ple_conf_thresh` to `0.75f` when `!moe_offload_active_` and skipped redundant final-draft PLE prefetch before `submit`.
+- **Verified Benchmarks (`qwen4:35b-a3b`, Apple M1 Pro 32 GiB, external USB SSD, `--fast --moe-quant q2_k`, `temp=0.7`)**:
+  - Live `Phollama serve --tui` + `Phollama chat` (`3` turns): **`39.51 / 36.29 / 35.51 tok/s`** (Turn 2 `+5.22 tok/s`, Turn 3 `+5.32 tok/s` vs `v0.6.0` `38.03 / 31.07 / 30.19 tok/s`), `Process Mem 13.00 GiB`, `Swap +0`.
+  - Headless (`Phollama serve` API): up to **`46.04 tok/s`** on Turn 3 (`661 tok`).
+
 ## [0.6.0] - 2026-12-12
 
 ### Added & Performance

@@ -128,6 +128,9 @@ private:
         size_t mtp_prop0_pos = 0;
         int32_t mtp_prop0_tok = 0;
         float mtp_prop0_conf = 0.0f;
+        bool mtp_prop0_is_point_mass = true;
+        float mtp_prop0_q_selected = 1.0f;
+        std::vector<TokenProb> mtp_prop0_q_probs;
         std::vector<float> mtp_prop0_next_h;
 
         // O(1) incremental rolling-hash suffix table & adaptive precision gate for N-gram speculation
@@ -159,8 +162,10 @@ private:
 
         // Throughput-aware adaptive speculative controller & deferred batched MTP catchup
         double spec_ema_ms_per_tok = 0.0;
+        double spec_ema_step_ms = 0.0;
+        double spec_ema_toks = 0.0;
         double nospec_ema_ms_per_tok = 0.0;
-        double spec_acc_ema = 0.70;
+        double spec_acc_ema = 0.75;
         uint32_t spec_steps_in_window = 0;
         uint32_t spec_baseline_probes_left = 0;
         uint32_t spec_pause_remaining = 0;
