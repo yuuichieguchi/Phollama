@@ -2086,9 +2086,26 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
     const float p_min_step0 = (req_temp > 0.0f && !has_env_p_min)
                                   ? (moe_offload_active_ ? std::min(p_min, 0.45f) : 0.05f)
                                   : p_min;
-    const float p_min_later = (req_temp > 0.0f && !has_env_p_min)
-                                  ? (moe_offload_active_ ? std::max(p_min, 0.65f) : 0.85f)
-                                  : p_min;
+    const char* env_max_draft = std::getenv("PHOLLAMA_MTP_MAX_DRAFT");
+    const bool has_env_max_draft = (env_max_draft != nullptr && *env_max_draft != '\0');
+    float p_min_later = (req_temp > 0.0f && !has_env_p_min)
+                            ? (moe_offload_active_ ? std::max(p_min, 0.65f) : (has_env_max_draft ? 0.55f : 0.85f))
+                            : p_min;
+    if (const char* env_p_later = std::getenv("PHOLLAMA_MTP_P_MIN_LATER");
+        env_p_later != nullptr && *env_p_later != '\0') {
+        try {
+            p_min_later = std::clamp(std::stof(env_p_later), 0.0f, 0.99f);
+        } catch (...) {
+        }
+    }
+    float p_min_chain = 0.55f;
+    if (const char* env_p_chain = std::getenv("PHOLLAMA_MTP_P_CHAIN");
+        env_p_chain != nullptr && *env_p_chain != '\0') {
+        try {
+            p_min_chain = std::clamp(std::stof(env_p_chain), 0.0f, 0.99f);
+        } catch (...) {
+        }
+    }
     const bool stateful = has_stateful_filters(params);
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
     llama_sampler* d_filter = nullptr;
@@ -2145,6 +2162,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         proposals.push_back(std::move(prop0));
 
         if (llama_vocab_is_eog(vocab_, chosen0) || max_draft <= 1 ||
+            sl.mtp_prop0_conf < p_min_chain ||
             sl.mtp_prop0_next_h.size() != mtp_n_embd_) {
             return proposals;
         }
@@ -2213,7 +2231,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
             ple_window.push_back(chosen);
             llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
         }
-        if (is_eog || step + 1 >= max_draft) {
+        if (is_eog || step + 1 >= max_draft || conf < p_min_chain) {
             break;
         }
 
