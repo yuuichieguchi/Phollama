@@ -2,6 +2,21 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.6.3] - 2026-12-12
+
+### Performance (`49.18 tok/s` Avg Genuinely Cold Unseen Multilingual `--tui` Chat on `qwen4:35b-a3b`)
+- **RAM-Resident PLE Scales + 4 KiB Sector-Aligned Direct-IO Weight Cache & Single-Flight Prefetch**:
+  - Loads `1.19 GiB` PLE `.scale` slices into RAM in parallel (`dispatch_apply_f`) on Apple Macs with `>= 24 GiB` RAM (raising soft `RLIMIT_NOFILE` to `4096`; override via `PHOLLAMA_PLE_RAM_SCALES=0|1`), switching `.weight` reads to 4 KiB sector-aligned `F_NOCACHE=1` direct `pread` with a `256 MiB` row cache and 8 async prefetch workers.
+  - Added single-flight in-flight deduplication in `MlxShardedRowCache` so gather waits on in-flight prefetch reads instead of issuing duplicate SSD reads, cutting cold PLE gather from `9.02 ms/call` to `2.85–3.15 ms/call` (`~65%` cache hit rate).
+- **Metal Decode Kernel & Build Improvements**:
+  - Added quarter-block `Q4_0` `r2`/`r3` (`NSG=4`, `float4` aligned `y`, 32-bit `q32` loads; `NR0=8` on `ne01 >= 65536` / `r3 ne01 >= 2048`, `NR0=2` on `r3 ne01 <= 512`) and `ksplit_r2`/`ksplit_r3` (`NR0=4`), register-only zero-smem `Q2_K nb2` (`NR0=16`), `Q2_K nb8` (`NR0=32`), and single-pass `F32` router `kernel_mul_mv_f32_f32_4_r2`.
+  - Added `CMAKE_CONFIGURE_DEPENDS` on `patches/llama.cpp-mlx-native.patch` so patch edits always trigger reconfigure, and added `PHOLLAMA_MTP_P_CHAIN` / `PHOLLAMA_MTP_P_MIN_LATER` confidence gates for multi-step MTP.
+- **Verified Live `--tui` Benchmark (Genuinely Cold Unseen Multilingual `Japanese + English` 3-Turn, `qwen4:35b-a3b`, Apple M1 Pro 32 GiB, external USB SSD, `Phollama serve --fast --moe-quant q2_k --tui` + `Phollama chat`, `temp=0.7`)**:
+  - Turn 1 (Japanese): **`45.43 tok/s`** (`spec 66.6%`, prefill `324.7 ms`)
+  - Turn 2 (Japanese): **`53.24 tok/s`** (`spec 90.9%`, prefill `1.71 s`)
+  - Turn 3 (English): **`48.87 tok/s`** (`spec 83.1%`, prefill `7.30 s`)
+  - 3-Turn Average: **`49.18 tok/s`**, `Process Mem 14.98 GiB` (`RSS 15.11 GiB`), `Swap +0`.
+
 ## [0.6.2] - 2026-12-12
 
 ### Fixed & Performance (`40.6–43.8 tok/s` Cold Unseen / `46.7–56.5 tok/s` Standard Live `--tui` Chat on `qwen4:35b-a3b`)
