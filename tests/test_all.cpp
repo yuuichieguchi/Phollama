@@ -466,14 +466,29 @@ void test_http_server(const std::string& tmp_dir) {
         phollama::ServerConfig cfg;
         phollama::HttpServer mock_srv(mock_reg, cfg);
 
-        std::string body = R"({"model":"mock-tool-model","messages":[{"role":"user","content":"Read main.cpp"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],"stream":true})";
+        std::string body = R"({"model":"mock-tool-model","messages":[{"role":"user","content":"Read main.cpp"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],"stream":true,"stream_options":{"include_usage":true}})";
         std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
                           std::to_string(body.size()) + "\r\n\r\n" + body;
         std::string raw = http_request_socketpair(mock_srv, req);
         CHECK(raw.find("Content-Type: text/event-stream") != std::string::npos);
-        CHECK(raw.find("\"tool_calls\"") != std::string::npos);
-        CHECK(raw.find("\"read_file\"") != std::string::npos);
-        CHECK(raw.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        size_t p_role = raw.find(R"("role":"assistant")");
+        size_t p_text1 = raw.find(R"("content":"Let me ")");
+        size_t p_text2 = raw.find(R"("content":"check that.")");
+        size_t p_tc = raw.find(R"("tool_calls")");
+        size_t p_fn = raw.find(R"("read_file")");
+        size_t p_text3 = raw.find(R"("content":"Done.")");
+        size_t p_fin = raw.find(R"("finish_reason":"tool_calls")");
+        size_t p_usage = raw.find(R"("usage")");
+        size_t p_done = raw.find("data: [DONE]\n\n");
+        CHECK(p_role != std::string::npos);
+        CHECK(p_text1 != std::string::npos && p_role < p_text1);
+        CHECK(p_text2 != std::string::npos && p_text1 < p_text2);
+        CHECK(p_tc != std::string::npos && p_text2 < p_tc);
+        CHECK(p_fn != std::string::npos && p_tc < p_fn);
+        CHECK(p_text3 != std::string::npos && p_fn < p_text3);
+        CHECK(p_fin != std::string::npos && p_text3 < p_fin);
+        CHECK(p_usage != std::string::npos && p_fin < p_usage);
+        CHECK(p_done != std::string::npos && p_usage < p_done);
         // Ensure raw <tool_call> opening tag was intercepted and did NOT leak into delta.content
         CHECK(raw.find("<tool_call>") == std::string::npos);
     }

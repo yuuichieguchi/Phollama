@@ -1083,7 +1083,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             free_radix_seq_ids_.push_back(static_cast<int32_t>(n_slots_ + r));
         }
     } else if (opts_.enable_prefix_cache && !supports_partial_seq_rm_) {
-        hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(opts_.radix_cache_sequences, 4u), 4u);
+        uint64_t avail_ram = 0;
+        uint64_t total_ram = 0;
+        query_system_ram_bytes(avail_ram, total_ram);
+        constexpr uint64_t k36GiB = 36ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (total_ram > 0 && total_ram <= k36GiB) {
+            hybrid_radix_capacity_ = 1u;
+            hybrid_radix_max_bytes_ = 96ULL * 1024ULL * 1024ULL;
+        } else {
+            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(opts_.radix_cache_sequences, 2u), 4u);
+            hybrid_radix_max_bytes_ = 256ULL * 1024ULL * 1024ULL;
+        }
     }
 
     const char* tmpl = llama_model_chat_template(model_, nullptr);
@@ -1695,8 +1705,7 @@ GenerationResult LlamaEngine::generate(
 namespace {
 
 inline float resolve_mtp_p_min(bool moe_offload_active, float temperature) {
-    (void) temperature;
-    float p_min = moe_offload_active ? 0.55f : 0.25f;
+    float p_min = moe_offload_active ? 0.55f : ((temperature >= 0.25f) ? 0.55f : 0.25f);
     if (const char* env_p = std::getenv("PHOLLAMA_MTP_P_MIN"); env_p != nullptr && *env_p != '\0') {
         try {
             p_min = std::clamp(std::stof(env_p), 0.0f, 0.99f);
@@ -2472,19 +2481,38 @@ void LlamaEngine::scheduler_loop() const {
         radix_entry_count_atomic_.store(radix_entries_.size(), std::memory_order_relaxed);
     };
 
-    auto snapshot_to_hybrid_radix = [&](const Slot& sl, const std::vector<uint32_t>& tokens) {
-        if (!opts_.enable_prefix_cache || supports_partial_seq_rm_ ||
-            hybrid_radix_capacity_ == 0 || tokens.size() < 8) {
+    auto snapshot_prefill_caches = [&](const Slot& sl,
+                                       const std::vector<uint32_t>& tokens,
+                                       size_t cached_prompt_tokens) {
+        if (!opts_.enable_prefix_cache) {
             return;
         }
-        for (auto& entry : hybrid_radix_entries_) {
-            if (entry.tokens == tokens) {
-                entry.last_used_tick = ++radix_tick_;
-                return;
+        bool need_hybrid = false;
+        if (!supports_partial_seq_rm_ && hybrid_radix_capacity_ > 0 && tokens.size() >= 8) {
+            bool already = false;
+            for (auto& entry : hybrid_radix_entries_) {
+                if (entry.tokens == tokens) {
+                    entry.last_used_tick = ++radix_tick_;
+                    already = true;
+                    break;
+                }
             }
+            need_hybrid = !already;
         }
+
+        const size_t min_disk_len = supports_partial_seq_rm_ ? 64u : 32u;
+        const bool need_disk =
+            kv_disk_cache_ &&
+            tokens.size() >= min_disk_len &&
+            tokens.size() >= cached_prompt_tokens + min_disk_len &&
+            !kv_disk_cache_->has_exact_entry(tokens);
+
+        if (!need_hybrid && !need_disk) {
+            return;
+        }
+
         const size_t seq_sz = llama_state_seq_get_size(ctx_, sl.seq_id);
-        if (seq_sz == 0 || seq_sz > hybrid_radix_max_bytes_) {
+        if (seq_sz == 0) {
             return;
         }
         std::vector<uint8_t> ctx_blob(seq_sz);
@@ -2495,42 +2523,60 @@ void LlamaEngine::scheduler_loop() const {
 
         std::vector<uint8_t> mtp_blob;
         std::vector<float> pend_h;
-        if (mtp_ctx_ && sl.mtp_kv_synced && sl.mtp_pending_h.size() == mtp_n_embd_) {
+        const bool mtp_synced_ok = (mtp_ctx_ && sl.mtp_kv_synced);
+        if (mtp_synced_ok) {
             const size_t mtp_sz = llama_state_seq_get_size(mtp_ctx_, sl.seq_id);
             if (mtp_sz > 0) {
                 mtp_blob.resize(mtp_sz);
                 const size_t mgot = llama_state_seq_get_data(mtp_ctx_, mtp_blob.data(), mtp_sz, sl.seq_id);
                 if (mgot != mtp_sz) {
                     mtp_blob.clear();
-                } else {
-                    pend_h = sl.mtp_pending_h;
                 }
+            }
+            if (sl.mtp_pending_h.size() == mtp_n_embd_) {
+                pend_h = sl.mtp_pending_h;
             }
         }
 
-        const size_t new_bytes = ctx_blob.size() + mtp_blob.size();
-        auto calc_total_bytes = [&]() {
-            size_t tot = 0;
-            for (const auto& e : hybrid_radix_entries_) {
-                tot += e.ctx_blob.size() + e.mtp_blob.size();
+        if (need_disk) {
+            if (mtp_synced_ok) {
+                enqueue_kv_disk_save(
+                    tokens,
+                    encode_disk_kv_with_mtp(ctx_blob, sl.mtp_pending_h, mtp_blob),
+                    !supports_partial_seq_rm_);
+            } else if (!need_hybrid || seq_sz > hybrid_radix_max_bytes_) {
+                enqueue_kv_disk_save(tokens, std::move(ctx_blob), !supports_partial_seq_rm_);
+                ctx_blob.clear();
+            } else {
+                enqueue_kv_disk_save(tokens, ctx_blob, !supports_partial_seq_rm_);
             }
-            return tot;
-        };
-        while (!hybrid_radix_entries_.empty() &&
-               (hybrid_radix_entries_.size() >= hybrid_radix_capacity_ ||
-                calc_total_bytes() + new_bytes > hybrid_radix_max_bytes_)) {
-            size_t victim = 0;
-            for (size_t i = 1; i < hybrid_radix_entries_.size(); ++i) {
-                if (hybrid_radix_entries_[i].last_used_tick < hybrid_radix_entries_[victim].last_used_tick) {
-                    victim = i;
-                }
-            }
-            hybrid_radix_entries_.erase(hybrid_radix_entries_.begin() + static_cast<ptrdiff_t>(victim));
         }
 
-        hybrid_radix_entries_.push_back(HybridRadixEntry{
-            tokens, std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob), ++radix_tick_});
-        radix_entry_count_atomic_.store(hybrid_radix_entries_.size(), std::memory_order_relaxed);
+        if (need_hybrid && !ctx_blob.empty() && ctx_blob.size() <= hybrid_radix_max_bytes_) {
+            const size_t new_bytes = ctx_blob.size() + mtp_blob.size();
+            auto calc_total_bytes = [&]() {
+                size_t tot = 0;
+                for (const auto& e : hybrid_radix_entries_) {
+                    tot += e.ctx_blob.size() + e.mtp_blob.size();
+                }
+                return tot;
+            };
+            while (!hybrid_radix_entries_.empty() &&
+                   (hybrid_radix_entries_.size() >= hybrid_radix_capacity_ ||
+                    calc_total_bytes() + new_bytes > hybrid_radix_max_bytes_)) {
+                size_t victim = 0;
+                for (size_t i = 1; i < hybrid_radix_entries_.size(); ++i) {
+                    if (hybrid_radix_entries_[i].last_used_tick < hybrid_radix_entries_[victim].last_used_tick) {
+                        victim = i;
+                    }
+                }
+                hybrid_radix_entries_.erase(hybrid_radix_entries_.begin() + static_cast<ptrdiff_t>(victim));
+            }
+
+            hybrid_radix_entries_.push_back(HybridRadixEntry{
+                tokens, std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob), ++radix_tick_});
+            radix_entry_count_atomic_.store(hybrid_radix_entries_.size(), std::memory_order_relaxed);
+        }
     };
 
     auto evict_one_cached_sequence = [&]() -> bool {
@@ -2587,18 +2633,9 @@ void LlamaEngine::scheduler_loop() const {
             req->result.stats.completion_tokens = req->result.token_ids.size();
 
             if (!sl.mtp_deferred_toks.empty()) {
-                if (mtp_ctx_ && mtp_batch && sl.mtp_kv_synced) {
-                    mtp_catchup_tokens(
-                        sl, mtp_batch,
-                        sl.mtp_deferred_toks.data(),
-                        sl.mtp_deferred_toks.size(),
-                        sl.mtp_deferred_start_pos,
-                        sl.mtp_deferred_h.data(),
-                        false,
-                        0);
-                }
                 sl.mtp_deferred_toks.clear();
                 sl.mtp_deferred_h.clear();
+                sl.mtp_kv_synced = false;
             }
             if (mtp_mem && sl.mtp_pos != sl.n_pos) {
                 sl.mtp_kv_synced = false;
@@ -3323,7 +3360,7 @@ void LlamaEngine::scheduler_loop() const {
                 sl.spec_steps_in_window = 0;
                 sl.spec_baseline_probes_left = 0;
                 sl.spec_pause_remaining = 0;
-                sl.spec_pause_length = 48;
+                sl.spec_pause_length = 32;
                 sl.mtp_deferred_start_pos = 0;
                 sl.mtp_deferred_toks.clear();
                 sl.mtp_deferred_h.clear();
@@ -3872,9 +3909,11 @@ void LlamaEngine::scheduler_loop() const {
                 }
 
                 sl.prefill_done = true;
-                sl.t_after_prefill = std::chrono::steady_clock::now();
+                const auto t_pf_end = std::chrono::steady_clock::now();
                 req->result.stats.prefill_ms =
-                    std::chrono::duration<double, std::milli>(sl.t_after_prefill - sl.t_start).count();
+                    std::chrono::duration<double, std::milli>(t_pf_end - sl.t_start).count();
+                snapshot_prefill_caches(sl, req->prompt, req->result.stats.cached_prompt_tokens);
+                sl.t_after_prefill = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> tl(telemetry_mutex_);
                     size_t sidx = static_cast<size_t>(sl.seq_id);
@@ -3934,36 +3973,6 @@ void LlamaEngine::scheduler_loop() const {
                         push_engine_log(oss.str());
                     } else {
                         std::cerr << oss.str() << std::flush;
-                    }
-                }
-
-                if (!supports_partial_seq_rm_) {
-                    snapshot_to_hybrid_radix(sl, req->prompt);
-                }
-
-                {
-                    const size_t min_disk_len = supports_partial_seq_rm_ ? 64u : 32u;
-                    if (opts_.enable_prefix_cache && kv_disk_cache_ &&
-                        req->prompt.size() >= min_disk_len &&
-                        req->prompt.size() >= req->result.stats.cached_prompt_tokens + min_disk_len &&
-                        !kv_disk_cache_->has_exact_entry(req->prompt)) {
-                        size_t seq_sz = llama_state_seq_get_size(ctx_, sl.seq_id);
-                        if (seq_sz > 0) {
-                            std::vector<uint8_t> seq_blob(seq_sz);
-                            size_t got = llama_state_seq_get_data(ctx_, seq_blob.data(), seq_sz, sl.seq_id);
-                            if (got == seq_sz) {
-                                if (mtp_ctx_ && sl.mtp_kv_synced) {
-                                    size_t mtp_sz = llama_state_seq_get_size(mtp_ctx_, sl.seq_id);
-                                    std::vector<uint8_t> mtp_blob(mtp_sz);
-                                    if (mtp_sz > 0) {
-                                        size_t mgot = llama_state_seq_get_data(mtp_ctx_, mtp_blob.data(), mtp_sz, sl.seq_id);
-                                        if (mgot != mtp_sz) mtp_blob.clear();
-                                    }
-                                    seq_blob = encode_disk_kv_with_mtp(seq_blob, sl.mtp_pending_h, mtp_blob);
-                                }
-                                enqueue_kv_disk_save(req->prompt, std::move(seq_blob), !supports_partial_seq_rm_);
-                            }
-                        }
                     }
                 }
 
@@ -4338,7 +4347,10 @@ void LlamaEngine::scheduler_loop() const {
                                                    ? step_ms
                                                    : (0.75 * sl.nospec_ema_ms_per_tok + 0.25 * step_ms);
                 }
-                if (sl.req && mtp_ctx_ && mtp_batch && sl.mtp_kv_synced &&
+                const bool will_resume_soon =
+                    sl.mtp_kv_synced &&
+                    (sl.spec_baseline_probes_left > 0 || sl.spec_pause_remaining <= 32u);
+                if (sl.req && mtp_ctx_ && mtp_batch && will_resume_soon &&
                     gather_h_rows(plan.submitted_batch_indices, 1)) {
                     if (sl.mtp_deferred_toks.empty()) {
                         if (sl.mtp_step0_cached) {
@@ -4376,6 +4388,9 @@ void LlamaEngine::scheduler_loop() const {
                     sl.mtp_prop0_ready = false;
                     sl.mtp_deferred_toks.clear();
                     sl.mtp_deferred_h.clear();
+                    if (sl.spec_pause_remaining > 32u) {
+                        sl.mtp_kv_synced = false;
+                    }
                 }
             } else {
                 if (!sl.mtp_deferred_toks.empty()) {
@@ -4448,17 +4463,33 @@ void LlamaEngine::scheduler_loop() const {
                                                      : (0.75 * sl.spec_ema_ms_per_tok + 0.25 * step_ms_per_tok);
                         sl.spec_acc_ema = 0.75 * sl.spec_acc_ema + 0.25 * step_acc;
                         ++sl.spec_steps_in_window;
-                        if (sl.spec_steps_in_window >= 4u) {
+                        if (sl.spec_steps_in_window >= 3u) {
                             if (sl.nospec_ema_ms_per_tok <= 0.0) {
                                 if (sl.spec_acc_ema < 0.65) {
-                                    sl.spec_baseline_probes_left = 3u;
+                                    sl.spec_baseline_probes_left = 2u;
                                 }
                             } else if (sl.spec_ema_ms_per_tok > sl.nospec_ema_ms_per_tok * 1.01) {
-                                sl.spec_pause_remaining = sl.spec_pause_length;
-                                sl.spec_pause_length = std::min<uint32_t>(160u, sl.spec_pause_length * 2u);
+                                if (sl.req->params.temperature >= 0.25f) {
+                                    sl.spec_pause_remaining = sl.req->params.max_tokens;
+                                    sl.mtp_kv_synced = false;
+                                    sl.mtp_step0_cached = false;
+                                    sl.mtp_prop0_ready = false;
+                                    sl.mtp_deferred_toks.clear();
+                                    sl.mtp_deferred_h.clear();
+                                } else {
+                                    sl.spec_pause_remaining = sl.spec_pause_length;
+                                    sl.spec_pause_length = std::min<uint32_t>(160u, sl.spec_pause_length * 2u);
+                                    if (sl.spec_pause_remaining > 32u) {
+                                        sl.mtp_kv_synced = false;
+                                        sl.mtp_step0_cached = false;
+                                        sl.mtp_prop0_ready = false;
+                                        sl.mtp_deferred_toks.clear();
+                                        sl.mtp_deferred_h.clear();
+                                    }
+                                }
                                 sl.spec_steps_in_window = 0;
                             } else {
-                                sl.spec_pause_length = 48u;
+                                sl.spec_pause_length = 32u;
                                 sl.spec_steps_in_window = 0;
                             }
                         }
