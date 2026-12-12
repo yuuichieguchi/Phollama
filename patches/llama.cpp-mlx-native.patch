@@ -519,7 +519,7 @@ index c251c6b..5f29c1f 100644
              if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                  src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d960e94..62d8f9c 100644
+index d960e94..884a498 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -1,5 +1,6 @@
@@ -558,7 +558,7 @@ index d960e94..62d8f9c 100644
  
  // ggml_compute_forward_dup
  
-@@ -5552,12 +5573,984 @@ static void ggml_compute_forward_get_rows_f32(
+@@ -5552,12 +5573,1013 @@ static void ggml_compute_forward_get_rows_f32(
      }
  }
  
@@ -572,6 +572,21 @@ index d960e94..62d8f9c 100644
 +    GGML_UNUSED(off);
 +    return false;
 +#else
++#if defined(__APPLE__)
++    if (len > 0 && len <= 4096) {
++        const uint64_t al = off & ~uint64_t(4095);
++        const size_t delta = static_cast<size_t>(off - al);
++        const size_t read_len = (delta + len + 4095) & ~size_t(4095);
++        if (read_len <= 8192) {
++            alignas(4096) uint8_t buf[8192];
++            ssize_t n = ::pread(fd, buf, read_len, static_cast<off_t>(al));
++            if (n >= static_cast<ssize_t>(delta + len)) {
++                std::memcpy(dst, buf + delta, len);
++                return true;
++            }
++        }
++    }
++#endif
 +    size_t done = 0;
 +    while (done < len) {
 +        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
@@ -715,7 +730,7 @@ index d960e94..62d8f9c 100644
 +        if (pf_stop_) return;
 +        if (!pf_started_) {
 +            pf_started_ = true;
-+            const int n_workers = 4;
++            const int n_workers = 8;
 +            for (int w = 0; w < n_workers; ++w) {
 +                pf_workers_.emplace_back(&MlxShardedRowCache::prefetch_worker_loop, this);
 +            }
@@ -771,14 +786,21 @@ index d960e94..62d8f9c 100644
 +            size_t w_row = 0;
 +            size_t s_row = 0;
 +            const size_t total_row = mlx_shard_row_bytes(sh.type, tab_->n_cols, w_row, s_row);
-+            if (total_row == 0 || total_row > row_buf.size() || (s_row > 0 && sh.scale_fd < 0)) {
++            if (total_row == 0 || total_row > row_buf.size() ||
++                (s_row > 0 && sh.scale_fd < 0 && sh.scale_data == nullptr)) {
 +                continue;
 +            }
 +            bool ok = mlx_pread_full(sh.weight_fd, row_buf.data(), w_row,
 +                                     sh.weight_file_offset + static_cast<uint64_t>(local_row) * w_row);
 +            if (ok && s_row > 0) {
-+                ok = mlx_pread_full(sh.scale_fd, row_buf.data() + w_row, s_row,
-+                                    sh.scale_file_offset + static_cast<uint64_t>(local_row) * s_row);
++                if (sh.scale_fd >= 0) {
++                    ok = mlx_pread_full(sh.scale_fd, row_buf.data() + w_row, s_row,
++                                        sh.scale_file_offset + static_cast<uint64_t>(local_row) * s_row);
++                } else {
++                    std::memcpy(row_buf.data() + w_row,
++                                sh.scale_data + static_cast<size_t>(local_row) * s_row,
++                                s_row);
++                }
 +            }
 +            if (ok) {
 +                insert(row_id, row_buf.data(), total_row);
@@ -830,7 +852,7 @@ index d960e94..62d8f9c 100644
 +    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 +    if (total_ram >= 64ULL * kGiB) return 1024ULL * 1024ULL * 1024ULL;
 +    if (total_ram >= 48ULL * kGiB) return 512ULL * 1024ULL * 1024ULL;
-+    if (total_ram >= 24ULL * kGiB) return 128ULL * 1024ULL * 1024ULL;
++    if (total_ram >= 24ULL * kGiB) return 256ULL * 1024ULL * 1024ULL;
 +    return 64ULL * 1024ULL * 1024ULL;
 +}
 +
@@ -1005,13 +1027,20 @@ index d960e94..62d8f9c 100644
 +
 +    const uint8_t * w_ptr = nullptr;
 +    const uint8_t * s_ptr = nullptr;
-+    if (sh.use_direct_io != 0 && sh.weight_fd >= 0 && (s_row == 0 || sh.scale_fd >= 0) &&
++    if (sh.use_direct_io != 0 && sh.weight_fd >= 0 &&
++        (s_row == 0 || sh.scale_fd >= 0 || sh.scale_data != nullptr) &&
 +        total_row > 0 && max_bytes >= total_row) {
 +        bool ok = mlx_pread_full(sh.weight_fd, row_ptr, w_row,
 +                                 sh.weight_file_offset + static_cast<uint64_t>(local_row) * w_row);
 +        if (ok && s_row > 0) {
-+            ok = mlx_pread_full(sh.scale_fd, row_ptr + w_row, s_row,
-+                                sh.scale_file_offset + static_cast<uint64_t>(local_row) * s_row);
++            if (sh.scale_fd >= 0) {
++                ok = mlx_pread_full(sh.scale_fd, row_ptr + w_row, s_row,
++                                    sh.scale_file_offset + static_cast<uint64_t>(local_row) * s_row);
++            } else {
++                std::memcpy(row_ptr + w_row,
++                            sh.scale_data + static_cast<size_t>(local_row) * s_row,
++                            s_row);
++            }
 +        }
 +        if (ok && cache != nullptr) {
 +            cache->insert(i01, row_ptr, total_row);
@@ -1543,7 +1572,7 @@ index d960e94..62d8f9c 100644
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
-@@ -6299,6 +7292,8 @@ void ggml_compute_forward_clamp(
+@@ -6299,6 +7321,8 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_I32:
          case GGML_TYPE_I64:
          case GGML_TYPE_F64:
@@ -1552,7 +1581,7 @@ index d960e94..62d8f9c 100644
          case GGML_TYPE_COUNT:
              {
                  GGML_ABORT("fatal error");
-@@ -11825,6 +12820,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+@@ -11825,6 +12849,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
      const int64_t dr  = (nr + nth - 1) / nth;
      const int64_t ir0 = dr * ith;
      const int64_t ir1 = MIN(ir0 + dr, nr);
@@ -1560,7 +1589,7 @@ index d960e94..62d8f9c 100644
  
      for (int64_t ir = ir0; ir < ir1; ++ir) {
          const int64_t i0     = ir % n_embd;
-@@ -11832,7 +12828,10 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+@@ -11832,7 +12857,10 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
          const int64_t it     = ir / (n_embd * hc);
  
          const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
@@ -11972,7 +12001,7 @@ index e2db739..4854816 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index feb0388..00cb9df 100644
+index feb0388..816a158 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,7 +26,11 @@
@@ -11987,7 +12016,7 @@ index feb0388..00cb9df 100644
  #include <cfloat>
  #include <cstdint>
  #include <cstdlib>
-@@ -40,8 +44,15 @@
+@@ -40,8 +44,20 @@
  #include <sstream>
  #include <stdexcept>
  #include <string>
@@ -11997,13 +12026,18 @@ index feb0388..00cb9df 100644
  
 +#if !defined(_WIN32)
 +#include <fcntl.h>
++#include <sys/resource.h>
 +#include <unistd.h>
++#endif
++#if defined(__APPLE__)
++#include <dispatch/dispatch.h>
++#include <sys/sysctl.h>
 +#endif
 +
  static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
      switch (arch) {
          case LLM_ARCH_CLIP:
-@@ -1465,6 +1476,48 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
+@@ -1465,6 +1481,48 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
      return buft_list;
  }
  
@@ -12052,19 +12086,20 @@ index feb0388..00cb9df 100644
  struct llama_model::impl {
      impl() = default;
      ~impl() {
-@@ -1495,6 +1548,11 @@ struct llama_model::impl {
+@@ -1495,6 +1553,12 @@ struct llama_model::impl {
      std::unordered_map<void *, void (*)(void *)> pinned;
      size_t pinned_bytes = 0;
  
 +    // external sharded tensor tables (declared before ctxs_bufs so ctxs_bufs is destroyed first)
 +    std::unordered_map<std::string, MlxOwnedFd> ext_shard_nocache_fds;
++    std::vector<std::vector<uint8_t>> ext_shard_ram_scales;
 +    std::vector<std::vector<ggml_mlx_shard_entry>> ext_shard_entries;
 +    std::vector<std::unique_ptr<ggml_mlx_sharded_table, MlxShardedTableDeleter>> ext_sharded_tables;
 +
      // contexts where the model tensors metadata is stored as well as the corresponding buffers:
      std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
  
-@@ -2035,6 +2093,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2035,6 +2099,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_prec_policy(ml);
  
@@ -12075,7 +12110,7 @@ index feb0388..00cb9df 100644
      ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -2193,6 +2255,696 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2193,6 +2261,833 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -12455,6 +12490,20 @@ index feb0388..00cb9df 100644
 +        }
 +
 +        if (!sharded_tensors.empty()) {
++#if !defined(_WIN32)
++            {
++                struct rlimit rl{};
++                if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
++                    const rlim_t target = (rl.rlim_max == RLIM_INFINITY)
++                        ? static_cast<rlim_t>(4096)
++                        : std::min<rlim_t>(4096, rl.rlim_max);
++                    if (target > rl.rlim_cur) {
++                        rl.rlim_cur = target;
++                        (void) ::setrlimit(RLIMIT_NOFILE, &rl);
++                    }
++                }
++            }
++#endif
 +            ggml_backend_buffer_t sbuf = ggml_backend_buft_alloc_buffer(llama_model_loader::lazy_read::buft(), 64);
 +            if (!sbuf) {
 +                throw std::runtime_error(format("%s: unable to allocate sharded sentinel host buffer", __func__));
@@ -12463,10 +12512,45 @@ index feb0388..00cb9df 100644
 +            void * sentinel_base = ggml_backend_buffer_get_base(sbuf);
 +            bufs.emplace_back(sbuf);
 +
++            size_t total_scale_bytes = 0;
++            for (ggml_tensor * t : sharded_tensors) {
++                const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++                for (const auto & sh : ext.shards) {
++                    if (!sh.scale_file.empty() && ggml_type_is_mlx(sh.type)) {
++                        const size_t s_row = (size_t) t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type);
++                        total_scale_bytes += (size_t) sh.row_count * s_row;
++                    }
++                }
++            }
++
++            uint64_t total_ram = 0;
++#if defined(__APPLE__)
++            {
++                size_t sz = sizeof(total_ram);
++                ::sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0);
++            }
++#endif
++            const char * env_ram_scales = std::getenv("PHOLLAMA_PLE_RAM_SCALES");
++            const bool default_ram_scales =
++#if defined(__APPLE__)
++                total_scale_bytes > 0 &&
++                total_scale_bytes <= (2ULL << 30) &&
++                total_ram >= (24ULL << 30);
++#else
++                false;
++#endif
++            const bool ple_use_ram_scales = (env_ram_scales != nullptr && env_ram_scales[0] != '\0')
++                ? (std::strcmp(env_ram_scales, "0") != 0)
++                : default_ram_scales;
++
 +            const char * env_ple_dio = std::getenv("PHOLLAMA_PLE_DIRECT_IO");
 +            const bool ple_use_row_cache_fd = (env_ple_dio != nullptr && env_ple_dio[0] != '\0')
 +                ? (std::strcmp(env_ple_dio, "0") != 0)
-+                : (params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
++                : (
++#if defined(__APPLE__)
++                    ple_use_ram_scales ||
++#endif
++                    (params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO));
 +            const bool ple_nocache = ple_use_row_cache_fd;
 +            auto open_nocache_fd = [&](const std::string & fpath) -> int {
 +#if !defined(_WIN32)
@@ -12506,8 +12590,32 @@ index feb0388..00cb9df 100644
 +            auto advise_random_range = [&](const uint8_t *, size_t) {};
 +#endif
 +
++            struct ScaleLoadJob {
++                std::string file;
++                size_t file_offset;
++                const uint8_t * fallback_mmap;
++                uint8_t * dst;
++                size_t len;
++            };
++            std::vector<ScaleLoadJob> scale_load_jobs;
++
 +            for (ggml_tensor * t : sharded_tensors) {
 +                const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++                size_t tensor_scale_bytes = 0;
++                if (ple_use_ram_scales) {
++                    for (const auto & sh : ext.shards) {
++                        if (!sh.scale_file.empty() && ggml_type_is_mlx(sh.type)) {
++                            const size_t s_row = (size_t) t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type);
++                            tensor_scale_bytes += (size_t) sh.row_count * s_row;
++                        }
++                    }
++                }
++                std::vector<uint8_t> ram_scales;
++                if (ple_use_ram_scales && tensor_scale_bytes > 0) {
++                    ram_scales.resize(tensor_scale_bytes);
++                }
++                size_t ram_scale_cursor = 0;
++
 +                std::vector<ggml_mlx_shard_entry> entries;
 +                entries.reserve(ext.shards.size());
 +                for (const auto & sh : ext.shards) {
@@ -12536,18 +12644,31 @@ index feb0388..00cb9df 100644
 +                        const auto & str = file_tracks.at(sh.scale_file);
 +                        GGML_ASSERT(str.mapping && str.mapping->addr());
 +                        GGML_ASSERT(ggml_type_is_mlx(sh.type));
-+                        retained_mapping_paths.insert(sh.scale_file);
 +
 +                        const size_t s_row = (size_t) t->ne[0] >> ggml_mlx_elem_per_scale_shift(sh.type);
 +                        const size_t s_len = (size_t) sh.row_count * s_row;
 +                        GGML_ASSERT(sh.scale_offset + s_len <= str.mapping->size());
-+                        e.scale_data        = (const uint8_t *) str.mapping->addr() + sh.scale_offset;
-+                        e.scale_fd          = open_nocache_fd(sh.scale_file);
-+                        e.scale_file_offset = sh.scale_offset;
-+                        advise_random_range(e.scale_data, s_len);
++                        const uint8_t * mmap_src = (const uint8_t *) str.mapping->addr() + sh.scale_offset;
++                        if (ple_use_ram_scales && !ram_scales.empty()) {
++                            uint8_t * dst_ptr = ram_scales.data() + ram_scale_cursor;
++                            ram_scale_cursor += s_len;
++                            e.scale_data        = dst_ptr;
++                            e.scale_fd          = -1;
++                            e.scale_file_offset = 0;
++                            scale_load_jobs.push_back({sh.scale_file, sh.scale_offset, mmap_src, dst_ptr, s_len});
++                        } else {
++                            retained_mapping_paths.insert(sh.scale_file);
++                            e.scale_data        = mmap_src;
++                            e.scale_fd          = open_nocache_fd(sh.scale_file);
++                            e.scale_file_offset = sh.scale_offset;
++                            advise_random_range(e.scale_data, s_len);
++                        }
 +                    }
-+                    e.use_direct_io = (e.weight_fd >= 0 && (sh.scale_file.empty() || e.scale_fd >= 0)) ? 1 : 0;
++                    e.use_direct_io = (e.weight_fd >= 0 && (sh.scale_file.empty() || e.scale_fd >= 0 || (ple_use_ram_scales && e.scale_data != nullptr))) ? 1 : 0;
 +                    entries.push_back(e);
++                }
++                if (!ram_scales.empty()) {
++                    pimpl->ext_shard_ram_scales.push_back(std::move(ram_scales));
 +                }
 +                std::sort(entries.begin(), entries.end(), [](const ggml_mlx_shard_entry & a, const ggml_mlx_shard_entry & b) {
 +                    return a.row_start < b.row_start;
@@ -12566,6 +12687,57 @@ index feb0388..00cb9df 100644
 +
 +                t->buffer = sbuf;
 +                t->data   = sentinel_base;
++            }
++
++            if (ple_use_ram_scales && !scale_load_jobs.empty()) {
++                auto load_one_scale_job = [](const ScaleLoadJob & job) {
++#if !defined(_WIN32)
++                    int fd = ::open(job.file.c_str(), O_RDONLY);
++                    if (fd >= 0) {
++#if defined(__APPLE__)
++                        ::fcntl(fd, F_RDAHEAD, 1);
++#endif
++                        size_t done = 0;
++                        bool ok = true;
++                        while (done < job.len) {
++                            ssize_t n = ::pread(fd, job.dst + done, job.len - done, static_cast<off_t>(job.file_offset + done));
++                            if (n > 0) {
++                                done += static_cast<size_t>(n);
++                            } else if (n < 0 && errno == EINTR) {
++                                continue;
++                            } else {
++                                ok = false;
++                                break;
++                            }
++                        }
++                        ::close(fd);
++                        if (ok && done == job.len) {
++                            return;
++                        }
++                    }
++#endif
++                    std::memcpy(job.dst, job.fallback_mmap, job.len);
++                };
++#if defined(__APPLE__)
++                struct ScaleLoadCtx {
++                    const std::vector<ScaleLoadJob> * jobs;
++                    decltype(load_one_scale_job) * fn;
++                } lctx{&scale_load_jobs, &load_one_scale_job};
++                dispatch_apply_f(
++                    scale_load_jobs.size(),
++                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
++                    &lctx,
++                    [](void * v, size_t i) {
++                        auto * c = static_cast<ScaleLoadCtx *>(v);
++                        (*c->fn)((*c->jobs)[i]);
++                    });
++#else
++                for (const auto & job : scale_load_jobs) {
++                    load_one_scale_job(job);
++                }
++#endif
++                LLAMA_LOG_INFO("%s: [phollama] PLE: %.2f GiB scales resident in RAM + 4KiB direct-IO weight cache\n",
++                               __func__, (double) total_scale_bytes / (double) (1024ULL * 1024ULL * 1024ULL));
 +            }
 +        }
 +
@@ -12772,7 +12944,7 @@ index feb0388..00cb9df 100644
      if (per_layer_tok_embd_s) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
-@@ -2554,7 +3306,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2554,7 +3449,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
          return t;
      }
@@ -12783,7 +12955,7 @@ index feb0388..00cb9df 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -3746,6 +4500,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3746,6 +4643,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -12794,7 +12966,7 @@ index feb0388..00cb9df 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3768,6 +4526,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3768,6 +4669,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -12808,7 +12980,7 @@ index feb0388..00cb9df 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -4464,3 +5229,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4464,3 +5372,52 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
