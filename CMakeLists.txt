@@ -82,6 +82,8 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     message(STATUS "Phollama: enabling statically linked llama.cpp backend")
     set(PHOLLAMA_LLAMA_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/apply_llama_patches.sh" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/patches/llama.cpp-mlx-native.patch")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/patches/llama.cpp-mlx-native.patch")
         set(PHOLLAMA_LLAMA_PATCHED_DIR "${CMAKE_BINARY_DIR}/_patched_llama.cpp")
         execute_process(
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/apply_llama_patches.sh"
