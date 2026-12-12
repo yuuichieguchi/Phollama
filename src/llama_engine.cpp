@@ -1999,7 +1999,11 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
                     sl.mtp_prop0_next_h.clear();
                 }
                 sl.mtp_prop0_ready = true;
-                const float ple_conf_thresh = p_min;
+                const char* env_p_min_raw = std::getenv("PHOLLAMA_MTP_P_MIN");
+                const bool has_env_p_min = (env_p_min_raw != nullptr && *env_p_min_raw != '\0');
+                const float ple_conf_thresh = (req_temp > 0.0f && !has_env_p_min)
+                                                  ? (moe_offload_active_ ? std::min(p_min, 0.45f) : 0.05f)
+                                                  : p_min;
                 if (model_ && sl.req && sl.has_next_token && conf0 >= ple_conf_thresh) {
                     std::vector<int32_t> ple_window;
                     build_ple_tail_window(sl, ple_window, 1);
@@ -2099,11 +2103,18 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
     }
     std::vector<llama_token_data> cand_scratch;
 
+    const bool prop0_cache_hit =
+        sl.mtp_prop0_ready &&
+        sl.mtp_prop0_input_tok == sl.next_token &&
+        sl.mtp_prop0_pos == sl.n_pos;
+
     // Build tail token window for asynchronous PLE SSD prefetch during MTP GPU steps.
     std::vector<int32_t> ple_window;
-    build_ple_tail_window(sl, ple_window, max_draft);
-    if (!ple_window.empty()) {
-        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
+    if (!prop0_cache_hit) {
+        build_ple_tail_window(sl, ple_window, max_draft);
+        if (!ple_window.empty()) {
+            llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
+        }
     }
 
     llama_memory_t mtp_mem = llama_get_memory(mtp_ctx_);
@@ -2136,6 +2147,9 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         if (llama_vocab_is_eog(vocab_, chosen0) || max_draft <= 1 ||
             sl.mtp_prop0_next_h.size() != mtp_n_embd_) {
             return proposals;
+        }
+        if (ple_window.empty()) {
+            build_ple_tail_window(sl, ple_window, max_draft);
         }
         ple_window.push_back(chosen0);
         llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
@@ -2191,11 +2205,17 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         }
         proposals.push_back(std::move(prop));
 
-        if (llama_vocab_is_eog(vocab_, chosen) || step + 1 >= max_draft) {
+        const bool is_eog = llama_vocab_is_eog(vocab_, chosen);
+        if (!is_eog) {
+            if (ple_window.empty()) {
+                build_ple_tail_window(sl, ple_window, max_draft);
+            }
+            ple_window.push_back(chosen);
+            llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
+        }
+        if (is_eog || step + 1 >= max_draft) {
             break;
         }
-        ple_window.push_back(chosen);
-        llama_model_prefetch_ple_ngrams(model_, ple_window.data(), ple_window.size(), 1);
 
         const float* h_next = llama_get_embeddings_nextn_ith(mtp_ctx_, bidx);
         if (!h_next) {
