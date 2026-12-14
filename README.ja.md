@@ -8,14 +8,22 @@ Web UI は実行ファイルに組み込まれており、モデルを取得し�
 llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors ディレクトリ、Ollama のマニフェストを読み込めます。
 [PHOTON](https://arxiv.org/html/2512.20687v2) エンジンは `.phuf` と `.photon` 形式に対応しています。
 
-## クイックスタート
+![Phollama の Web UI で会話し、コードを表示する様子](assets/phollama-demo.gif)
+
+*外付け USB SSD を接続した M1 Pro 搭載 Mac（メモリ 32 GB）での等速デモです。
+ブラウザでの2ターンの操作を収録しています。
+対話速度の公式計測には、[ベンチマークガイド](docs/BENCHMARKS.md) に記載したターミナルでの英語3ターンの会話を使います。*
+
+## インストール
 
 Apple Silicon 搭載の Mac では、次のコマンドでインストールします。
-インストーラーが `PATH` の設定方法を表示した場合は、そのコマンドも実行してください。
+インストーラーが `PATH` の設定方法を表示した場合は、そのコマンドも実行してください。Windows、Docker、ソースビルド、更新については [その他の環境と更新](#その他の環境と更新) を参照してください。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
+
+## クイックスタート
 
 以下の3つから、手元の環境に合う起動方法を**1つ**選んでください。
 
@@ -51,12 +59,6 @@ Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fas
 ターミナルで会話する場合は、別のターミナルで `Phollama chat` を実行します。
 サーバーを停止するには、起動したターミナルで Ctrl+C を押します。
 
-![Phollama の Web UI で会話し、コードを表示する様子](assets/phollama-demo.gif)
-
-*外付け USB SSD を接続した M1 Pro 搭載 Mac（メモリ 32 GB）での等速デモです。
-ブラウザでの2ターンの操作を収録しています。
-対話速度の公式計測には、[ベンチマークガイド](docs/BENCHMARKS.md) に記載したターミナルでの英語3ターンの会話を使います。*
-
 - **Chat** では会話履歴をブラウザに保存できます。ファイルの添付や HTML、SVG、JavaScript のプレビューにも対応しています。
 - **Models** ではメモリに収まるモデルの目安を確認し、モデルをダウンロードできます。ダウンロードにはネット接続と libcurl 対応ビルドが必要です。
 - **Arena** では2つのモデルに同じ質問を送り、回答を左右に並べて比較できます。起動時に `--model ./a.gguf --model ./b.gguf` を指定して両方を登録します。
@@ -79,7 +81,7 @@ LAN に公開する場合は `--access lan` を指定します。
 `--api-key` を省略すると、起動時に API キーが生成されます。
 監視には `GET /ready`、`GET /metrics`、`GET /v1/telemetry` を使えます。
 
-## インストールと更新
+## その他の環境と更新
 
 - **macOS** では `Phollama update --check` で更新の有無を確認し、`Phollama update` で更新します。
 - **Windows x86-64** 向けは CPU 版です。v0.7.0 の配布物は macOS 版のみです。[リリース](https://github.com/yuuichieguchi/Phollama/releases) に `phollama-windows-x86_64.zip` と対応する `.sha256` がある場合に限り、[PowerShell インストーラー](install.ps1) を使えます。[Windows 版のビルドとテスト](docs/WINDOWS.md) も参照してください。

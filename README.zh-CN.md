@@ -1,18 +1,24 @@
 # Phollama
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [安装](#安装) · [从源码构建](#从源码构建)
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
 
 Phollama 是用 C++20 编写的本地语言模型推理服务器。你可以在浏览器或终端中对话，也可以将编程工具接入本地 HTTP 服务。Web UI 内置于可执行文件中，下载模型后即可离线对话。
 
 llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors 目录和 Ollama 清单。[PHOTON](https://arxiv.org/html/2512.20687v2) 后端支持 `.phuf` 和 `.photon` 模型。
 
-## 快速上手
+![Phollama 内置 Web UI 对话与代码展示](assets/phollama-demo.gif)
 
-在搭载 Apple Silicon 的 Mac 上执行以下命令。如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。
+*这段演示以原速展示了在 M1 Pro Mac（32 GB 内存，外置 USB SSD）上的两轮浏览器对话。正式的对话性能测试在终端中使用三轮英文对话，详见[基准测试指南](docs/BENCHMARKS.md)。*
+
+## 安装
+
+在搭载 Apple Silicon 的 Mac 上执行以下命令。如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。Windows、Docker、从源码构建及更新说明请参见[更新与其他平台](#更新与其他平台)。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
+
+## 快速上手
 
 请根据你的情况**选择一种**启动方式。
 
@@ -45,10 +51,6 @@ Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fas
 
 保持服务器运行，在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)。也可以在另一个终端中执行 `Phollama chat`。要停止服务器，请在启动它的终端中按 Ctrl+C。
 
-![Phollama 内置 Web UI 对话与代码展示](assets/phollama-demo.gif)
-
-*这段演示以原速展示了在 M1 Pro Mac（32 GB 内存，外置 USB SSD）上的两轮浏览器对话。正式的对话性能测试在终端中使用三轮英文对话，详见[基准测试指南](docs/BENCHMARKS.md)。*
-
 - **Chat** 将对话历史保存在浏览器中，支持文件附件以及 HTML、SVG 和 JavaScript 预览。
 - **Models** 可查看模型的预计内存需求和下载进度。下载需要网络连接和支持 libcurl 的构建版本。
 - **Arena** 可并排比较两个模型对同一问题的回答。启动时用 `--model ./a.gguf --model ./b.gguf` 注册两个模型。
@@ -66,7 +68,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 
 如需使用 Ollama 兼容接口，请在启动时加上 `--ollama-compat`。服务器默认监听 `127.0.0.1`。使用 `--access lan` 开放局域网访问时，若未指定 `--api-key`，服务器会自动生成密钥。监控接口包括 `GET /ready`、`GET /metrics` 和 `GET /v1/telemetry`。
 
-## 安装
+## 更新与其他平台
 
 - **macOS** 可用 `Phollama update --check` 检查更新，再执行 `Phollama update` 安装更新。
 - **Windows x86-64** 使用 CPU 版本。v0.7.0 仅发布了 macOS 二进制文件。请先在[发布页](https://github.com/yuuichieguchi/Phollama/releases)确认存在 `phollama-windows-x86_64.zip` 和配套的 `.sha256` 文件，再使用 [PowerShell 安装程序](install.ps1)。也可以参考 [Windows 构建与测试指南](docs/WINDOWS.md)。

@@ -1,18 +1,24 @@
 # Phollama
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Coding agents](docs/CODING_AGENTS.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
 
 Phollama runs language models locally from a single C++20 executable. Chat in a browser or terminal, or connect a coding agent to the local HTTP server. The Web UI is embedded in the executable. Once you have the model, you can chat offline.
 
 The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors directories and Ollama manifests. The PHOTON backend runs [RecGen and HierGen](https://arxiv.org/html/2512.20687v2) models in `.phuf` or `.photon` format. On Apple Silicon, the standard build uses Metal and Accelerate.
 
-## Quick Start
+![Phollama Web UI showing a conversation and code output](assets/phollama-demo.gif)
 
-Install on an Apple Silicon Mac. For Windows, Linux and Docker, see [Installation](#installation).
+*Web UI demo recorded at 1.0× on an M1 Pro Mac with 32 GB of memory and an external USB SSD. The demo shows two browser prompts. See the [benchmark guide](docs/BENCHMARKS.md) for the separate three-turn terminal chat protocol.*
+
+## Installation
+
+Install on an Apple Silicon Mac. For Windows, Linux, Docker and updates, see [Updating and other platforms](#updating-and-other-platforms).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
+
+## Quick Start
 
 Choose **one** of the following ways to start the server. If you already have a model, replace the example path with your GGUF file, SafeTensors directory or Ollama manifest.
 
@@ -34,10 +40,6 @@ Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fas
 ```
 
 Leave the server running and open [http://127.0.0.1:11435/](http://127.0.0.1:11435/). Press Ctrl+C in the server terminal to stop it.
-
-![Phollama Web UI showing a conversation and code output](assets/phollama-demo.gif)
-
-*Web UI demo recorded at 1.0× on an M1 Pro Mac with 32 GB of memory and an external USB SSD. The demo shows two browser prompts. See the [benchmark guide](docs/BENCHMARKS.md) for the separate three-turn terminal chat protocol.*
 
 ## Chat and manage models
 
@@ -114,11 +116,11 @@ Phollama convert --in ./photon_hf_dir --out ./photon-model-q8.phuf --quant q8_0
 Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical context compression."
 ```
 
-## Installation
+## Updating and other platforms
 
 ### Apple Silicon macOS
 
-Use the [Quick Start](#quick-start) installer. If it prints an instruction to update `PATH`, run that command before starting Phollama. Set `PHOLLAMA_VERSION` or `PHOLLAMA_INSTALL_DIR` to override the release or installation directory.
+Use the [Installation](#installation) command above. If it prints an instruction to update `PATH`, run that command before starting Phollama. Set `PHOLLAMA_VERSION` or `PHOLLAMA_INSTALL_DIR` to override the release or installation directory.
 
 Run `Phollama update --check` to check for a new version and `Phollama update` to install it. Restart running servers to use the new executable.
 
@@ -149,6 +151,10 @@ For a PHOTON-only build, use `make photon-only` and `make test-photon-only`.
 ### Docker
 
 From a recursive checkout, put models in `./models` and run `docker compose up --build -d`. The [Compose configuration](docker-compose.yml) mounts that directory at `/models` and publishes port 11435 on the host loopback interface.
+
+## Documentation
+
+[Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Coding agents](docs/CODING_AGENTS.md) · [Windows](docs/WINDOWS.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 
