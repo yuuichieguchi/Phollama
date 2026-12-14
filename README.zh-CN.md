@@ -32,11 +32,11 @@ Phollama serve /path/to/model.gguf --port 11435
 
 ### 首次下载模型
 
-从 Hugging Face 下载小型模型 Qwen2.5-Coder 0.5B Instruct，保存到当前目录，再指定该文件启动服务器。
+将小型模型 Qwen2.5-Coder 0.5B Instruct 下载到 `~/.phollama/models`（或 `$PHOLLAMA_MODELS`），然后启动服务器。
 
 ```sh
-Phollama pull hf://Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M --out ./qwen-coder.gguf
-Phollama serve ./qwen-coder.gguf --port 11435
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --port 11435
 ```
 
 ### 在 32 GB Mac 上运行 35B MoE 模型
@@ -72,7 +72,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 
 - **macOS** 可用 `Phollama update --check` 检查更新，再执行 `Phollama update` 安装更新。
 - **Windows x86-64** 使用 CPU 版本。v0.7.0 仅发布了 macOS 二进制文件。请先在[发布页](https://github.com/yuuichieguchi/Phollama/releases)确认存在 `phollama-windows-x86_64.zip` 和配套的 `.sha256` 文件，再使用 [PowerShell 安装程序](install.ps1)。也可以参考 [Windows 构建与测试指南](docs/WINDOWS.md)。
-- **Docker** 用户可在包含子模块的仓库中将模型放入 `./models`，然后运行 `docker compose up --build -d`。
+- **Docker** 用户可将模型放入 `~/.phollama/models`（或设置 `PHOLLAMA_MODELS`），然后在包含子模块的仓库中运行 `docker compose up --build -d`。
 
 ## 从源码构建
 

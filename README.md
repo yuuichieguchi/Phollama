@@ -26,11 +26,11 @@ Choose **one** of the following ways to start the server. If you already have a 
 Phollama serve /path/to/model.gguf --port 11435
 ```
 
-**No model yet?** Download Qwen2.5-Coder 0.5B Instruct from Hugging Face into the current directory, then serve that file.
+**No model yet?** Download Qwen2.5-Coder 0.5B Instruct into `~/.phollama/models` (or `$PHOLLAMA_MODELS`), then start the server.
 
 ```sh
-Phollama pull hf://Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M --out ./qwen-coder.gguf
-Phollama serve ./qwen-coder.gguf --port 11435
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --port 11435
 ```
 
 **Already have a 35B MoE model on a 32 GB Mac?** This example uses an existing Ollama manifest and quantizes weights at load time. Adjust the path to your model store.
@@ -99,7 +99,7 @@ Run `Phollama --help` for the full option list. These settings depend on the mod
 For example, to serve a directory of models with a persistent KV cache, run
 
 ```sh
-Phollama serve --models-dir ./models --parallel 2 \
+Phollama serve --models-dir ~/.phollama/models --parallel 2 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 --tui
 ```
@@ -150,7 +150,7 @@ For a PHOTON-only build, use `make photon-only` and `make test-photon-only`.
 
 ### Docker
 
-From a recursive checkout, put models in `./models` and run `docker compose up --build -d`. The [Compose configuration](docker-compose.yml) mounts that directory at `/models` and publishes port 11435 on the host loopback interface.
+From a recursive checkout, put models in `~/.phollama/models` (or set `PHOLLAMA_MODELS`) and run `docker compose up --build -d`. The [Compose configuration](docker-compose.yml) mounts that directory at `/models` and publishes port 11435 on the host loopback interface.
 
 ## Documentation
 

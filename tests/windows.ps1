@@ -9,8 +9,10 @@ $dist = (Resolve-Path "$PSScriptRoot/../dist").Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 $previousPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $previousLocal = $env:LOCALAPPDATA
+$previousModels = $env:PHOLLAMA_MODELS
 $previousProcessPath = $env:Path
 $env:LOCALAPPDATA = $root
+$env:PHOLLAMA_MODELS = Join-Path $root 'models'
 $server = $null
 $scenario = 'missing'
 function Invoke-RestMethod {
@@ -67,15 +69,18 @@ try {
     $reply = Microsoft.PowerShell.Utility\Invoke-RestMethod "$base/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $request -TimeoutSec 30
     if (!$reply.choices.Count) { throw 'Missing completion' }
     if ($env:GITHUB_EVENT_NAME -eq 'release') {
-        & $exe pull hf://Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M --out "$root/qwen-coder.gguf"
+        & $exe pull qwen2.5-coder:0.5b
         if ($LASTEXITCODE) { throw 'Quick Start HTTPS pull failed' }
-        & $exe run "$root/qwen-coder.gguf" -p 'Write a Python function to sum two numbers.' --max-tokens 16
+        $gguf = Get-ChildItem -LiteralPath $env:PHOLLAMA_MODELS -Filter '*.gguf' | Select-Object -First 1
+        if (!$gguf) { throw 'Pulled GGUF model not found in PHOLLAMA_MODELS' }
+        & $exe run $gguf.FullName -p 'Write a Python function to sum two numbers.' --max-tokens 16
         if ($LASTEXITCODE) { throw 'GGUF generation failed' }
     }
 } finally {
     if ($server -and !$server.HasExited) { $server.Kill(); $server.WaitForExit() }
     if ($IsWindows) { [Environment]::SetEnvironmentVariable('Path', $previousPath, 'User') }
     $env:LOCALAPPDATA = $previousLocal
+    $env:PHOLLAMA_MODELS = $previousModels
     $env:Path = $previousProcessPath
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

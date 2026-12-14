@@ -37,11 +37,11 @@ Phollama serve /path/to/model.gguf --port 11435
 
 ### 初めてモデルをダウンロードする
 
-Hugging Face から小型モデルの Qwen2.5-Coder 0.5B Instruct を現在のディレクトリに保存し、そのファイルを指定して起動します。
+小型モデルの Qwen2.5-Coder 0.5B Instruct を `~/.phollama/models`（または `$PHOLLAMA_MODELS`）にダウンロードし、サーバーを起動します。
 
 ```sh
-Phollama pull hf://Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M --out ./qwen-coder.gguf
-Phollama serve ./qwen-coder.gguf --port 11435
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --port 11435
 ```
 
 ### 32 GB の Mac で 35B MoE モデルを使う
@@ -85,7 +85,7 @@ LAN に公開する場合は `--access lan` を指定します。
 
 - **macOS** では `Phollama update --check` で更新の有無を確認し、`Phollama update` で更新します。
 - **Windows x86-64** 向けは CPU 版です。v0.7.0 の配布物は macOS 版のみです。[リリース](https://github.com/yuuichieguchi/Phollama/releases) に `phollama-windows-x86_64.zip` と対応する `.sha256` がある場合に限り、[PowerShell インストーラー](install.ps1) を使えます。[Windows 版のビルドとテスト](docs/WINDOWS.md) も参照してください。
-- **Docker** では、サブモジュールを含めて取得したリポジトリの `./models` にモデルを置き、`docker compose up --build -d` を実行します。
+- **Docker** では、`~/.phollama/models`（または `PHOLLAMA_MODELS`）にモデルを置き、サブモジュールを含めて取得したリポジトリで `docker compose up --build -d` を実行します。
 
 macOS と Linux でソースからビルドするには、Git、Make、CMake 3.20 以降、C++20 対応コンパイラ、libcurl の開発用ファイルを用意します。
 

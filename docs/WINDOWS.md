@@ -13,8 +13,8 @@ irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | 
 The installer checks the SHA-256 hash and executable version before copying `Phollama.exe` to `%LOCALAPPDATA%\Phollama\bin` and adding it to your user PATH. Set `$env:PHOLLAMA_VERSION` to a release tag to select a specific version. Close the running program and rerun the installer to update.
 
 ```powershell
-Phollama pull hf://Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M --out .\qwen-coder.gguf
-Phollama serve .\qwen-coder.gguf --port 11435
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --port 11435
 ```
 
 Open [the Web UI](http://127.0.0.1:11435/) or run `Phollama chat` in a second terminal. Use Windows Terminal for interactive sessions.

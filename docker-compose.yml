@@ -9,7 +9,7 @@ services:
     ports:
       - "127.0.0.1:11435:11435"
     volumes:
-      - ./models:/models
+      - ${PHOLLAMA_MODELS:-~/.phollama/models}:/models
       - phollama_cache:/cache
     command:
       - serve
