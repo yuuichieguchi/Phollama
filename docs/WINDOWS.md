@@ -19,15 +19,25 @@ Phollama serve .\qwen-coder.gguf --port 11435
 
 Open [the Web UI](http://127.0.0.1:11435/) or run `Phollama chat` in a second terminal. Use Windows Terminal for interactive sessions.
 
-## Build and test
+## Build and release
 
-The [workflow](../.github/workflows/windows.yml) cross-compiles on macOS and runs the packaged executable on Windows. To reproduce the build on macOS, use a recursive checkout with CMake, Ninja, curl, tar and the [LLVM-MinGW UCRT toolchain](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202) on PATH.
+Cross-compile and package the Windows x86-64 executable directly on macOS using a recursive checkout with CMake, Ninja, curl and tar:
 
 ```sh
 ./scripts/build-windows.sh
 ./scripts/package-windows.sh
 ```
 
-Copy the two `dist/phollama-windows-x86_64.zip*` files to `dist` in the same checkout on Windows. Run `pwsh -NoProfile -File tests/windows.ps1` with port 11435 free. The installation test uses local release files and restores the user PATH on exit. Release runs also download the Quick Start model over HTTPS and run GGUF inference. It checks rejection of incomplete or corrupted packages, installation, version, hardware diagnostics, PHOTON model creation, local pull, Web UI, readiness and an HTTP completion.
+`scripts/build-windows.sh` uses `x86_64-w64-mingw32-clang` if already on `PATH` (or under `build/win-tools/`), and otherwise downloads and SHA-256-verifies the [LLVM-MinGW UCRT toolchain](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202) automatically into the local cache.
 
-Pull requests and manual workflow runs produce downloadable CI artifacts. Publishing a GitHub release with `scripts/release.sh` triggers the same workflow. Only after the Windows test succeeds does the publish job attach the tested ZIP and its checksum to the matching tag. The macOS installer continues to use `SHA256SUMS.txt`.
+To create a full release from macOS, run:
+
+```sh
+./scripts/release.sh <version> --publish
+```
+
+`scripts/release.sh` builds and tests the macOS arm64 binary, cross-compiles and packages the Windows x86-64 binary locally, uploads and verifies all 4 assets (`Phollama-v<version>-darwin-arm64.tar.gz`, `SHA256SUMS.txt`, `phollama-windows-x86_64.zip`, `phollama-windows-x86_64.zip.sha256`) on a draft GitHub Release, pushes `main` and the release tag atomically, and publishes the release in one step—rolling back automatically if any step fails. The macOS installer continues to use `SHA256SUMS.txt`.
+
+### Optional manual smoke test on Windows
+
+If you have a Windows machine available, copy the two `dist/phollama-windows-x86_64.zip*` files to `dist` in the same checkout on Windows and run `pwsh -NoProfile -File tests/windows.ps1` with port 11435 free (not required for releases). The installation test uses local release files and restores the user PATH on exit. It checks rejection of incomplete or corrupted packages, installation, version, hardware diagnostics, PHOTON model creation, local pull, Web UI, readiness and an HTTP completion.
