@@ -41,5 +41,44 @@
         "highlight": true
       }
     ]
+  },
+  "webui": {
+    "thinkBudget": "256",
+    "prompts": [
+      "Why do autumn leaves change color? Answer in two concise sentences.",
+      "Show a 2-line Python mmap snippet."
+    ],
+    "summary": {
+      "title": "Phollama v{version} · {modelLabel} Embedded Web UI",
+      "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Zero Disk Duplication",
+      "badge": "{recorded_tps}",
+      "installCommand": "curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh",
+      "rows": [
+        {
+          "label": "Baseline (--cpu-moe 4 GiB cache)",
+          "speed": "2.60–2.85 tok/s",
+          "detail": "~169 MB/s SSD",
+          "highlight": false
+        },
+        {
+          "label": "v0.5.0 (--moe-quant q2_k)",
+          "speed": "16.03 tok/s",
+          "detail": "0 MB/s SSD",
+          "highlight": false
+        },
+        {
+          "label": "v0.6.0 ({flags}, serve + chat)",
+          "speed": "30.9–33.3 tok/s",
+          "detail": "12.91 GiB · Swap 0",
+          "highlight": false
+        },
+        {
+          "label": "v{version} (Embedded Web UI · {flags})",
+          "speed": "{recorded_tps}",
+          "detail": "{recorded_mem}",
+          "highlight": true
+        }
+      ]
+    }
   }
 }

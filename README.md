@@ -12,13 +12,11 @@
 
 Everything—including Metal shaders, `llama.cpp`, `Accelerate` kernels, and the Embedded Web UI—is statically compiled into a single native binary with zero Python, Electron, or runtime dependencies.
 
-![Phollama v0.6.0 runs Qwen4-35B-A3B at 30.9–33.3 tok/s in real-time (1.0x) chat on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.](assets/phollama-demo.gif)
+![Phollama v0.7.0 Embedded Web UI runs Qwen4-35B-A3B at 45.4–59.7 tok/s in real-time (1.0x) on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.](assets/phollama-demo.gif)
 
-*Phollama v0.6.0 running Qwen4-35B-A3B (`--fast --moe-quant q2_k --tui`) at 1.0x real-time (`30.9–33.3 tok/s` live `serve` + `chat`, `12.91 GiB` RAM, `0` swap; up to `50.87 tok/s` in `bench`) on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.*
+*Phollama v0.7.0 Embedded Web UI running Qwen4-35B-A3B (`--fast --moe-quant q2_k`) at 1.0x real-time (`45.4–59.7 tok/s`, avg `52.52 tok/s`, `78.1%` spec accept, `14.44 GiB` RAM, `0` swap) on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.*
 
 > **Latest (`v0.7.0`)**: Zero-dependency Embedded Web UI (`GET /`, `/ui`) with persistent chat threads, 2-model side-by-side **Arena**, in-browser **Models** catalog & 1-click pull (`GET /v1/catalog`), live telemetry HUD, sandboxed Live Code Preview, `Thinking Budget` + automatic Answer Room, and 8-tool **Connect Agents** modal; plus `Phollama doctor`, `Phollama connect`, `--access lan` security (auto API key, DNS-rebinding defense, opt-in CORS), and Prometheus `GET /metrics` (`v0.6.3` engine achieves **`49.18 tok/s`** avg on genuinely cold unseen multilingual `qwen4:35b-a3b`).
-
-![Phollama v0.7.0 Embedded Web UI running qwen4:35b-a3b at 51.3 tok/s with 91.6% speculative acceptance and live telemetry](assets/phollama-webui.png)
 
 ## Installation
 

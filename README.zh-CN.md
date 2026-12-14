@@ -14,9 +14,7 @@
 
 **Phollama** 是一个零运行时依赖的独立 C++20 本地大模型推理服务器，将静态链接的 `llama.cpp`（Metal / CUDA / Vulkan / HIP）、原生 **PHOTON** 引擎（[arXiv:2512.20687v2](https://arxiv.org/html/2512.20687v2)）、**内置 Web UI（`GET /`）**、**Prometheus `/metrics`**、硬件诊断 **`Phollama doctor`** 以及 8 大编程智能体一键连接器 **`Phollama connect`** 编译进单个原生可执行文件——无 Python、无 Electron、零遥测。
 
-![Phollama v0.7.0 内置 Web UI](assets/phollama-webui.png)
-
-![Phollama v0.6.0 在 Apple M1 Pro 32GB 上以 1.0x 实时运行 Qwen4-35B-A3B](assets/phollama-demo.gif)
+![Phollama v0.7.0 内置 Web UI 在 Apple M1 Pro 32GB 上以 1.0x 实时运行 Qwen4-35B-A3B（45.4–59.7 tok/s）](assets/phollama-demo.gif)
 
 > **`v0.6.3` 实测亮点（`qwen4:35b-a3b` / Apple M1 Pro 32 GiB / 外置 USB SSD）**：
 > 冷启动日英双语 3 轮对话（`Phollama serve --fast --moe-quant q2_k --tui` + `Phollama chat`）达到 **`45.43 / 53.24 / 48.87 tok/s`**（均值 **`49.18 tok/s`**，推测解码接受率 `66.6% / 90.9% / 83.1%`，`Process Mem 14.98 GiB`，`RSS 15.11 GiB`，`Swap +0`）；`Phollama bench` 最高达 **`50.87 tok/s`**。

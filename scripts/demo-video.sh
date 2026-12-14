@@ -16,6 +16,7 @@ BIN_PATH="${PHOLLAMA_BIN:-${ROOT_DIR}/build/Phollama}"
 MODEL_PATH="${PHOLLAMA_MODEL:-}"
 MODEL_LABEL=""
 PORT="${PHOLLAMA_DEMO_PORT:-11437}"
+MODE="tui"
 SERVE_ARGS=""
 PROMPTS=()
 RENDER_ONLY=0
@@ -31,6 +32,8 @@ Record a 1.0x real-time split-pane Phollama (serve --tui + chat) session and ren
 1080p MP4 (for X/SNS announcements) + palette-optimized README GIF.
 
 Options:
+  --mode <tui|webui>         Demo mode: tui (default) or webui (Embedded Web UI)
+  --webui                    Alias for --mode webui
   --version <ver>            Version label (default: contents of VERSION)
   --config <path>            Config JSON (default: scripts/demo/config.json)
   --bin <path>               Phollama binary (default: ./build/Phollama or $PHOLLAMA_BIN)
@@ -48,6 +51,14 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --mode)
+            MODE="$2"
+            shift 2
+            ;;
+        --webui)
+            MODE="webui"
+            shift
+            ;;
         --version)
             VER="${2#v}"
             shift 2
@@ -108,6 +119,54 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "${MODE}" = "webui" ]; then
+    REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}-webui.json}"
+    FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-webui"
+    MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-webui.mp4"
+    GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-webui.gif"
+    README_GIF="${ROOT_DIR}/assets/phollama-demo.gif"
+
+    mkdir -p "${ROOT_DIR}/dist/demo"
+
+    WEBUI_CMD=(
+        node "${ROOT_DIR}/scripts/demo/webui.mjs"
+        --config "${CONFIG_PATH}"
+        --bin "${BIN_PATH}"
+        --port "${PORT}"
+        --version "${VER}"
+        --out "${REC_JSON}"
+        --frames-dir "${FRAMES_DIR}"
+        --mp4 "${MP4_OUT}"
+        --gif "${GIF_OUT}"
+    )
+    if [ -n "${MODEL_PATH}" ]; then
+        WEBUI_CMD+=(--model "${MODEL_PATH}")
+    fi
+    if [ -n "${MODEL_LABEL}" ]; then
+        WEBUI_CMD+=(--model-label "${MODEL_LABEL}")
+    fi
+    if [ -n "${SERVE_ARGS}" ]; then
+        WEBUI_CMD+=(--serve-args "${SERVE_ARGS}")
+    fi
+    if [ "${RENDER_ONLY}" -eq 1 ]; then
+        WEBUI_CMD+=(--render-only)
+    fi
+    if [ "${NO_README_GIF}" -eq 0 ]; then
+        WEBUI_CMD+=(--update-readme-gif "${README_GIF}")
+    fi
+    if [ "${NO_SUMMARY}" -eq 1 ]; then
+        WEBUI_CMD+=(--no-summary)
+    fi
+
+    "${WEBUI_CMD[@]}"
+    exit 0
+fi
+
+if [ "${MODE}" != "tui" ]; then
+    echo "ERROR: Unknown --mode '${MODE}' (expected tui or webui)" >&2
+    exit 1
+fi
 
 REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}.json}"
 MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}.mp4"

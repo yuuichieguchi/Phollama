@@ -4,9 +4,7 @@
 
 **Phollama** は、Python も Electron も外部ランタイムも不要な単一ネイティブ C++20 バイナリのローカル LLM 推論サーバーです。静的リンクされた `llama.cpp`（Metal / CUDA / Vulkan / HIP）、独自 **PHOTON** エンジン（[arXiv:2512.20687v2](https://arxiv.org/html/2512.20687v2)）、内蔵 Web UI（`GET /`）、Prometheus `/metrics`、ハードウェア診断 `Phollama doctor`、8 大コーディングエージェント接続 `Phollama connect` を 1 本に統合しています。
 
-![Phollama v0.7.0 内蔵 Web UI](assets/phollama-webui.png)
-
-![Phollama v0.6.0 デモ](assets/phollama-demo.gif)
+![Phollama v0.7.0 内蔵 Web UI デモ（45.4–59.7 tok/s・1.0x リアルタイム）](assets/phollama-demo.gif)
 
 > **`v0.6.3` 実測ハイライト（`qwen4:35b-a3b` / Apple M1 Pro 32 GiB / 外付け USB SSD）**:
 > コールド 3 ターン日英会話（`Phollama serve --fast --moe-quant q2_k --tui` + `Phollama chat`）で **`45.43 / 53.24 / 48.87 tok/s`**（平均 **`49.18 tok/s`**、推測採択率 `66.6% / 90.9% / 83.1%`、`Process Mem 14.98 GiB`、`RSS 15.11 GiB`、`Swap +0`）。`Phollama bench` では最大 **`50.87 tok/s`**。
