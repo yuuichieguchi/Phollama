@@ -2,6 +2,11 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.7.2] - 2026-12-15
+
+### Changes
+- chore(release): remove GitHub Actions and publish all platforms atomically
+
 ## [0.7.1] - 2026-12-14
 
 ### Changes
