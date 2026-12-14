@@ -1239,6 +1239,45 @@ void test_native_pull_and_live_registration(const std::string& bin_path, const s
     auto s3 = phollama::parse_pull_spec("https://example.com/model.gguf?download=true");
     CHECK(s3.is_direct_url && s3.direct_url == "https://example.com/model.gguf?download=true");
 
+    // `hf:` prefix (returned by `resolve_model_alias`) with and without `:quant` suffix
+    auto s4 = phollama::parse_pull_spec("hf:Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M");
+    CHECK(!s4.is_direct_url && s4.hf_repo == "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF" && s4.quant_hint == "Q4_K_M");
+
+    auto s5 = phollama::parse_pull_spec("hf:Qwen/Qwen2.5-Coder-7B-Instruct-GGUF");
+    CHECK(!s5.is_direct_url && s5.hf_repo == "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF" && s5.quant_hint == "Q4_K_M");
+
+    for (const auto& entry : phollama::curated_catalog()) {
+        auto parsed_alias = phollama::parse_pull_spec(phollama::resolve_model_alias(entry.alias));
+        CHECK(!parsed_alias.is_direct_url);
+        CHECK(parsed_alias.hf_repo.find("hf:") == std::string::npos);
+        CHECK(parsed_alias.hf_repo.find('/') != std::string::npos);
+        CHECK(!parsed_alias.quant_hint.empty());
+    }
+
+    // Verify `default_models_dir()` honors PHOLLAMA_MODELS and falls back to $HOME/.phollama/models
+    {
+        const char* orig_ph_models = std::getenv("PHOLLAMA_MODELS");
+        const char* orig_home = std::getenv("HOME");
+        std::string saved_ph_models = orig_ph_models ? orig_ph_models : "";
+        bool had_ph_models = (orig_ph_models != nullptr);
+        std::string saved_home = orig_home ? orig_home : "";
+        bool had_home = (orig_home != nullptr);
+
+        std::string custom_models_dir = tmp_dir + "/env_models";
+        ::setenv("PHOLLAMA_MODELS", custom_models_dir.c_str(), 1);
+        CHECK(phollama::default_models_dir() == custom_models_dir);
+
+        std::string test_home = tmp_dir + "/env_home";
+        ::unsetenv("PHOLLAMA_MODELS");
+        ::setenv("HOME", test_home.c_str(), 1);
+        CHECK(phollama::default_models_dir() == test_home + "/.phollama/models");
+
+        if (had_ph_models) ::setenv("PHOLLAMA_MODELS", saved_ph_models.c_str(), 1);
+        else ::unsetenv("PHOLLAMA_MODELS");
+        if (had_home) ::setenv("HOME", saved_home.c_str(), 1);
+        else ::unsetenv("HOME");
+    }
+
     if (!phollama::has_pull_support()) {
         std::cout << "  (libcurl disabled; skipping transfer tests)\n";
         return;
@@ -1255,6 +1294,59 @@ void test_native_pull_and_live_registration(const std::string& bin_path, const s
         std::string cmd = "\"" + bin_path + "\" pull \"" + file_url + "\" --models-dir \"" + cli_models_dir + "\" >/dev/null 2>&1";
         CHECK(std::system(cmd.c_str()) == 0);
         CHECK(phollama::detect_model_format(cli_models_dir + "/source-pull.phuf") == phollama::ModelFormat::Phuf);
+
+        // 1b. End-to-end default models dir consistency across `pull`, `models`, and `serve` (no --models-dir)
+        std::string fake_home = tmp_dir + "/fake_home_pull_serve";
+        std::filesystem::create_directories(fake_home);
+        std::string pull_def_cmd = "HOME=\"" + fake_home + "\" PHOLLAMA_MODELS=\"\" \"" + bin_path + "\" pull \"" + file_url + "\" >/dev/null 2>&1";
+        CHECK(std::system(pull_def_cmd.c_str()) == 0);
+        CHECK(phollama::detect_model_format(fake_home + "/.phollama/models/source-pull.phuf") == phollama::ModelFormat::Phuf);
+
+        std::string models_out_path = tmp_dir + "/default_models_out.txt";
+        std::string models_def_cmd = "HOME=\"" + fake_home + "\" PHOLLAMA_MODELS=\"\" \"" + bin_path + "\" models > \"" + models_out_path + "\" 2>&1";
+        CHECK(std::system(models_def_cmd.c_str()) == 0);
+        {
+            std::ifstream ifs(models_out_path);
+            std::string out((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(out.find("photon-toy-2level") != std::string::npos);
+        }
+
+        int in_pipe[2] = {-1, -1};
+        int out_pipe[2] = {-1, -1};
+        CHECK(::pipe(in_pipe) == 0);
+        CHECK(::pipe(out_pipe) == 0);
+        pid_t pid = ::fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            ::setenv("HOME", fake_home.c_str(), 1);
+            ::unsetenv("PHOLLAMA_MODELS");
+            ::dup2(in_pipe[0], STDIN_FILENO);
+            ::dup2(out_pipe[1], STDOUT_FILENO);
+            ::close(in_pipe[0]);
+            ::close(in_pipe[1]);
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+            ::execl(bin_path.c_str(), bin_path.c_str(), "serve", "--stdio", nullptr);
+            std::_Exit(127);
+        }
+        ::close(in_pipe[0]);
+        ::close(out_pipe[1]);
+
+        std::string req = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        CHECK(::write(in_pipe[1], req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+        ::close(in_pipe[1]);
+
+        std::string resp = read_all_fd(out_pipe[0]);
+        ::close(out_pipe[0]);
+
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(resp.rfind("HTTP/1.1 200 OK", 0) == 0);
+        auto srv_models_j = phollama::JsonValue::parse(extract_http_body(resp));
+        const auto& srv_data = srv_models_j.at_or_null("data").as_array();
+        CHECK(srv_data.size() == 1);
+        CHECK(srv_data[0].at_or_null("id").as_string() == "photon-toy-2level");
     }
 
     // 2. Partial `.part` resume verification

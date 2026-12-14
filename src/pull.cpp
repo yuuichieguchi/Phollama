@@ -1,4 +1,5 @@
 #include "phollama/pull.hpp"
+#include "phollama/catalog.hpp"
 #include "phollama/json.hpp"
 
 #include <algorithm>
@@ -67,6 +68,7 @@ ParsedPullSpec parse_pull_spec(const std::string& spec) {
 
     std::string s = spec;
     if (s.rfind("hf://", 0) == 0) s = s.substr(5);
+    else if (s.rfind("hf:", 0) == 0) s = s.substr(3);
     else if (s.rfind("hf.co/", 0) == 0) s = s.substr(6);
     else if (s.rfind("huggingface.co/", 0) == 0) s = s.substr(15);
 
@@ -89,7 +91,7 @@ ParsedPullSpec parse_pull_spec(const std::string& spec) {
     size_t s1 = s.find('/');
     if (s1 == std::string::npos || s1 == 0 || s1 + 1 >= s.size()) {
         throw std::runtime_error("Invalid model spec '" + spec +
-                                 "' (expected hf://org/repo[:quant], org/repo/file.gguf, or http(s):// / file:// URL)");
+                                 "' (expected hf://org/repo[:quant], hf:org/repo[:quant], org/repo/file.gguf, or http(s):// / file:// URL)");
     }
     size_t s2 = s.find('/', s1 + 1);
     if (s2 == std::string::npos) {
@@ -331,7 +333,7 @@ void download_url_to_file(const std::string& url,
 PullResult pull_model(const std::string& spec,
                       const PullOptions& opts,
                       const std::function<bool(const PullProgress&)>& on_progress) {
-    ParsedPullSpec parsed = parse_pull_spec(spec);
+    ParsedPullSpec parsed = parse_pull_spec(resolve_model_alias(spec));
     std::string token = resolve_hf_token(opts);
 
     if (on_progress) {
@@ -356,7 +358,7 @@ PullResult pull_model(const std::string& spec,
 
     std::string dest_path = opts.output_path;
     if (dest_path.empty()) {
-        std::string dir = opts.models_dir.empty() ? "./models" : opts.models_dir;
+        std::string dir = opts.models_dir.empty() ? default_models_dir() : opts.models_dir;
         const std::filesystem::path leaf(filename);
         if (leaf.has_parent_path() || leaf.has_root_name() || leaf == "." || leaf == "..") {
             throw std::runtime_error("Invalid model filename: " + filename);

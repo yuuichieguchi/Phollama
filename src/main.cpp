@@ -723,7 +723,7 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "models") {
-            std::string dir_path = "./models";
+            std::string dir_path = phollama::default_models_dir();
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
                 if (arg == "--models-dir" && i + 1 < argc) dir_path = argv[++i];
@@ -844,8 +844,7 @@ int main(int argc, char** argv) {
                           << "' without --api-key. Consider using '--access lan' for automatic API key protection.\n";
             }
             if (model_paths.empty() && models_dir.empty()) {
-                const char* home = std::getenv("HOME");
-                models_dir = (home && *home) ? (std::string(home) + "/.phollama/models") : "./models";
+                models_dir = phollama::default_models_dir();
                 scfg.models_dir = models_dir;
             }
 

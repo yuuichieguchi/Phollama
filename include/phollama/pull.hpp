@@ -16,7 +16,7 @@ struct PullProgress {
 };
 
 struct PullOptions {
-    std::string models_dir = "./models";
+    std::string models_dir; // Empty = phollama::default_models_dir() (~/.phollama/models or $PHOLLAMA_MODELS)
     std::string output_path; // Optional explicit destination file path
     std::string hf_token;    // Optional; falls back to HF_TOKEN / HUGGING_FACE_HUB_TOKEN env vars
     bool allow_resume = true;

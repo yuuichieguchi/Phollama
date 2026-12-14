@@ -1967,7 +1967,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             spec = resolve_model_alias(spec);
 
             PullOptions popts;
-            popts.models_dir = cfg_.models_dir.empty() ? "./models" : cfg_.models_dir;
+            popts.models_dir = cfg_.models_dir.empty() ? default_models_dir() : cfg_.models_dir;
             if (body_json.contains("token")) popts.hf_token = body_json.at_or_null("token").as_string();
             if (body_json.contains("resume")) popts.allow_resume = body_json.at_or_null("resume").as_bool(true);
             bool stream = body_json.at_or_null("stream").as_bool(req.path == "/api/pull");

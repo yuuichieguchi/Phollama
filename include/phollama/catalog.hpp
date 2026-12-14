@@ -59,6 +59,7 @@ struct LocalModelInfo {
   std::string format;
 };
 
+std::string default_models_dir();
 HardwareProfile detect_hardware(const std::string& models_dir = "");
 const std::vector<CatalogEntry>& curated_catalog();
 std::string resolve_model_alias(std::string_view input);

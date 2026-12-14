@@ -27,7 +27,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     uint16_t port = 11435;
     std::string unix_socket_path; // If non-empty, listens on Unix domain socket instead of TCP
-    std::string models_dir = "./models"; // Directory where pulled models are stored & registered
+    std::string models_dir; // Directory where pulled models are stored & registered (empty = default_models_dir())
     bool stdio_mode = false;      // If true, serves HTTP/1.1 requests sequentially over stdin/stdout pipes
     bool ollama_compat = false;   // If true, also exposes /api/tags, /api/ps, /api/show, /api/chat, /api/generate, /api/pull
     InferenceMode default_mode = InferenceMode::RecGen;

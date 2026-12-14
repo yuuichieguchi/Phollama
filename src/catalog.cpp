@@ -59,21 +59,6 @@ std::string json_escape(std::string_view s) {
   return out;
 }
 
-std::string default_models_dir() {
-  if (const char* env_dir = std::getenv("PHOLLAMA_MODELS")) {
-    if (*env_dir != '\0') return std::string(env_dir);
-  }
-#if defined(_WIN32)
-  const char* home = std::getenv("USERPROFILE");
-#else
-  const char* home = std::getenv("HOME");
-#endif
-  if (home && *home != '\0') {
-    return (std::filesystem::path(home) / ".phollama" / "models").string();
-  }
-  return ".phollama/models";
-}
-
 double bytes_to_gib(uint64_t bytes) {
   return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
 }
@@ -109,6 +94,21 @@ uint64_t sysctl_u64(const char* name) {
 #endif
 
 }  // namespace
+
+std::string default_models_dir() {
+  if (const char* env_dir = std::getenv("PHOLLAMA_MODELS")) {
+    if (*env_dir != '\0') return std::string(env_dir);
+  }
+#if defined(_WIN32)
+  const char* home = std::getenv("USERPROFILE");
+#else
+  const char* home = std::getenv("HOME");
+#endif
+  if (home && *home != '\0') {
+    return (std::filesystem::path(home) / ".phollama" / "models").string();
+  }
+  return ".phollama/models";
+}
 
 HardwareProfile detect_hardware(const std::string& models_dir) {
   HardwareProfile hw;
