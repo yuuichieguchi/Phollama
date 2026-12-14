@@ -28,6 +28,21 @@ curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install
 
 Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
 
+### Prebuilt Binary (Windows x86_64 PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
+```
+
+### Docker
+
+```sh
+docker compose up --build -d
+# or build directly from Dockerfile:
+docker build -t phollama:latest .
+docker run --rm -p 127.0.0.1:11435:11435 -v "$PWD/models:/models" phollama:latest
+```
+
 ### Updating
 
 ```sh
@@ -107,6 +122,36 @@ Phollama chat
 
 - **Controls & Output**: Streams live `<think>` reasoning + per-turn Radix/Disk KV hit, decode `tok/s`, and MTP metrics; supports UTF-8 editing, `Shift+Enter` / `"""` multiline input, `Ctrl-C` to cancel generation without exiting, and `Ctrl-D` or `/exit` to quit.
 - **Slash Commands & Flags**: `/clear` (reset history + Radix KV cache), `/system [text|off]`, `/think [on|off|hide]`, `/temp <f>`, `/max-tokens <n>`, `/models`, `/model <id>` (server mode), `/stats [on|off]`, `/exit`; flags `--no-think`, `--hide-think`, `--no-stats`, `--socket <uds.sock>`, `--interactive`.
+
+## Embedded Web UI, Model Catalog & Agent Connect (`v0.7.0`)
+
+### Embedded Web UI (`GET /`, `/ui`)
+
+Starting `Phollama serve` serves a zero-dependency, offline dark/light Single-Page App compiled straight into the binary (disable with `--no-ui`):
+
+- **Chat & Live Code Preview**: SSE streaming responses, persistent `localStorage` multi-thread sidebar (`+ New Chat`, search, delete), per-message `Copy` / `Edit` / `Regenerate`, drag-and-drop & `+` file attachments (up to `512 KB`), collapsible `<think>` reasoning accordion, Japanese IME-safe `Enter` submission, and Markdown code blocks with `Copy` plus a **Preview** button for `html`, `svg`, `js`, and `javascript` blocks rendered inside a split-pane sandboxed `<iframe>`.
+- **2-Model Side-by-Side Arena**: Click **Arena** in the header to select **Model A** vs. **Model B** and stream the same prompt to both models simultaneously in a 2-column view.
+- **In-Browser Model Manager (`GET /v1/catalog`, `POST /v1/models/pull`)**: Click **Models** to inspect detected local hardware, check RAM-fit rankings (`Optimal` / `Tight` / `TooLarge`) across the curated catalog, and run 1-click streaming downloads (by short alias or HuggingFace repo) with a live progress bar.
+- **Live Telemetry HUD & Controls**: Real-time `Online`/`Offline` connection badge with auto-reconnect, live Decode `tok/s` + SVG sparkline, `Spec Accept %`, `Process Mem`, `Active Slots`, `KV Hits` badge, `Clear KV`, `Stop` (`POST /v1/cancel`), `Thinking Budget` (`Auto (Within Max Tok)`, `Off`, `256`, `1024`, `4096` with automatic `answer_room: true` so reasoning never exhausts `max_tokens` without a reply), `Temp`, `Max Tok`, `System Prompt` presets, and an **Endpoints** reference card (`/v1/chat/completions`, `/v1/messages`, `/api/chat`, `/v1/catalog`, `/metrics`).
+- **Connect Agents Modal**: Click **Connect Agents** for ready-to-copy CLI commands and IDE Base URLs for all 8 supported coding tools.
+
+### Hardware Profiler & 8-Tool Connector CLI (`doctor` / `connect`)
+
+```sh
+# Inspect CPU/RAM/GPU/disk and rank curated models (Optimal / Tight / TooLarge)
+Phollama doctor [--json] [--models-dir <dir>]
+
+# Auto-detect installed tools in PATH and print copy-ready configs (or filter to one tool)
+Phollama connect [tool] [--url http://127.0.0.1:11435] [--model <name>] [--api-key <key>] [--json]
+```
+
+Supported `[tool]` targets: `claude-code` (Claude Code), `codex` (OpenAI Codex CLI), `opencode` (OpenCode), `cursor` (Cursor IDE), `cline` (Cline / Roo Code), `aider` (Aider), `openclaw` (OpenClaw), and `ollama` (Ollama-compatible clients). See [Coding Agents Guide](docs/CODING_AGENTS.md) for setup details.
+
+### LAN Security & Observability
+
+- **Loopback-Only Default & `--access lan`**: Binds to `127.0.0.1` by default; passing `--access lan` auto-generates a cryptographic `phk_...` API key validated via constant-time `Authorization: Bearer` or `x-api-key` comparison.
+- **Browser & Network Hardening**: Rejects unexpected `Host` headers (`403 Forbidden`) to prevent DNS-rebinding attacks and enforces strict opt-in CORS (`--cors-origin <origin>`).
+- **Readiness & Prometheus Metrics**: Exposes `GET /ready` for health/readiness probes and `GET /metrics` in Prometheus OpenMetrics format.
 
 ## Universal 10x-Class Decode Acceleration Engine (`v0.6.0`)
 

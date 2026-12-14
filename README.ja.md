@@ -42,6 +42,36 @@ Phollama serve --port 11435
 Phollama connect
 ```
 
+## 内蔵 Web UI・モデル管理・エージェント連携（`v0.7.0`）
+
+### 内蔵 Web UI（`GET /`, `/ui`、`--no-ui` で無効化可）
+
+`Phollama serve` を起動するだけで、単一バイナリに組み込まれたゼロ依存・完全オフラインのダーク/ライト SPA を利用できます。
+
+- **チャット & Live Code Preview**: SSE ストリーミングチャット、`localStorage` 保存のマルチスレッドサイドバー（新規作成・検索・削除）、メッセージごとの `Copy` / `Edit` / `Regenerate`、ドラッグ＆ドロップ / `+` によるファイル添付（最大 `512 KB`）、折りたたみ式 `<think>` アコーディオン、日本語 IME 対応の `Enter` 送信を搭載。`html` / `svg` / `js` / `javascript` コードブロックは分割ペインのサンドボックス `<iframe>` で **Preview** 表示できます。
+- **2 モデル並列比較（Arena）**: ヘッダーの **Arena** から **Model A** と **Model B** を選び、同じプロンプトを同時に左右 2 カラムで比較できます。
+- **ブラウザ内モデル管理（`GET /v1/catalog`, `POST /v1/models/pull`）**: **Models** モーダルでローカル環境を診断し、厳選カタログの各モデルを RAM 適合度（`Optimal` / `Tight` / `TooLarge`）付きで一覧表示。短いエイリアスや HuggingFace リポジトリ指定で、進捗バー付きの 1 クリックダウンロードが可能です。
+- **ライブテレメトリ HUD & 推論コントロール**: `Online`/`Offline` 接続バッジ、Decode `tok/s` + SVG スパークライン、`Spec Accept %`、`Process Mem`、`Active Slots`、`KV Hits` バッジをリアルタイム表示。`Clear KV`、`Stop`（`POST /v1/cancel`）、`Thinking Budget`（`Auto (Within Max Tok)` / `Off` / `256` / `1024` / `4096`、`answer_room: true` 自動付与で思考による `max_tokens` 枯渇を防止）、`Temp`、`Max Tok`、`System Prompt` プリセットを備えます。
+- **Connect Agents モーダル**: 8 つの主要コーディングツール向け接続コマンド・Base URL をそのままコピーできます。
+
+### ハードウェア診断 & 8 大ツール連携 CLI（`doctor` / `connect`）
+
+```sh
+# CPU / RAM / GPU / ディスク空き容量を検査し、RAM に合うモデルと推奨フラグを提案
+Phollama doctor [--json] [--models-dir <dir>]
+
+# PATH 内のツールを自動検出し、コピペ可能な接続設定を出力
+Phollama connect [tool] [--url http://127.0.0.1:11435] [--model <name>] [--api-key <key>] [--json]
+```
+
+対応 `[tool]`: `claude-code`（Claude Code）、`codex`（OpenAI Codex CLI）、`opencode`（OpenCode）、`cursor`（Cursor IDE）、`cline`（Cline / Roo Code）、`aider`（Aider）、`openclaw`（OpenClaw）、`ollama`（Ollama 互換クライアント）。詳細は [コーディングエージェント接続ガイド (EN)](docs/CODING_AGENTS.md) を参照してください。
+
+### LAN セキュリティ・可観測性・クロスプラットフォーム対応
+
+- **セキュアなデフォルト & `--access lan`**: デフォルトはループバック限定（`127.0.0.1`）。`--access lan` 指定時は暗号学的 API キー（`phk_...`）を自動生成し、定数時間比較（`Authorization: Bearer` / `x-api-key`）で認証します。さらに DNS リバインディング対策の `Host` ヘッダー検証（`403 Forbidden`）およびオプトイン CORS（`--cors-origin <origin>`）を備えます。
+- **ヘルスチェック & Prometheus**: `GET /ready` と OpenMetrics 形式の `GET /metrics` を提供します。
+- **Windows / Docker**: Windows x86_64 向け PowerShell インストーラ [`install.ps1`](install.ps1)（`irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex`）および [`Dockerfile`](Dockerfile) / [`docker-compose.yml`](docker-compose.yml) を同梱しています。
+
 ## ソースからのビルド
 
 ```sh

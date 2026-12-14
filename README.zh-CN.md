@@ -57,6 +57,36 @@ Phollama serve --port 11435
 Phollama connect
 ```
 
+## 内置 Web UI、模型目录与编程智能体连接（`v0.7.0`）
+
+### 内置 Web UI（`GET /`、`/ui`，可通过 `--no-ui` 禁用）
+
+运行 `Phollama serve` 即可访问直接编译进单个二进制文件的零依赖离线深/浅色 SPA：
+
+- **对话与实时代码预览（Live Code Preview）**：支持 SSE 流式输出、`localStorage` 多会话侧边栏（新建、搜索、删除）、单条消息 `Copy` / `Edit` / `Regenerate`、拖拽与 `+` 文件附件（上限 `512 KB`）、可折叠 `<think>` 推理块、输入法友好的 `Enter` 发送，以及支持 `html` / `svg` / `js` / `javascript` 代码块在分栏沙盒 `<iframe>` 中一键 **Preview**。
+- **双模型同屏竞技场（Arena）**：点击顶栏 **Arena** 选择 **Model A** 与 **Model B**，同一提示词同时流式输出并左右分栏对比。
+- **浏览器内模型管理（`GET /v1/catalog`、`POST /v1/models/pull`）**：点击 **Models** 查看本机硬件信息与精选目录的 RAM 适配评级（`Optimal` / `Tight` / `TooLarge`），支持按短别名或 HuggingFace 仓库一键流式拉取并显示进度条。
+- **实时遥测 HUD 与推理控制**：实时展示 `Online`/`Offline` 连接状态、Decode `tok/s` + SVG 折线图、`Spec Accept %`、`Process Mem`、`Active Slots`、`KV Hits` 徽章；提供 `Clear KV`、`Stop`（`POST /v1/cancel`）、`Thinking Budget`（`Auto (Within Max Tok)` / `Off` / `256` / `1024` / `4096`，自动启用 `answer_room: true` 防止思考耗尽 `max_tokens`）、`Temp`、`Max Tok` 与 `System Prompt` 预设。
+- **Connect Agents 弹窗**：直接复制 8 大主流编程智能体与客户端的接入命令和 Base URL。
+
+### 硬件诊断与 8 大工具连接 CLI（`doctor` / `connect`）
+
+```sh
+# 检测 CPU / RAM / GPU / 磁盘并按内存适配度推荐模型与启动参数
+Phollama doctor [--json] [--models-dir <dir>]
+
+# 自动检测 PATH 中的工具并输出可复制配置（或按工具筛选）
+Phollama connect [tool] [--url http://127.0.0.1:11435] [--model <name>] [--api-key <key>] [--json]
+```
+
+支持的 `[tool]`：`claude-code`（Claude Code）、`codex`（OpenAI Codex CLI）、`opencode`（OpenCode）、`cursor`（Cursor IDE）、`cline`（Cline / Roo Code）、`aider`（Aider）、`openclaw`（OpenClaw）与 `ollama`（Ollama 兼容客户端）。详见 [编程智能体连接指南 (EN)](docs/CODING_AGENTS.md)。
+
+### 局域网安全、可观测性与跨平台安装
+
+- **默认本地回环与 `--access lan`**：默认仅监听 `127.0.0.1`；使用 `--access lan` 时自动生成加密 API 密钥（`phk_...`）并进行恒定时间 `Authorization: Bearer` / `x-api-key` 校验，同时提供防 DNS 重绑定的 `Host` 校验（`403 Forbidden`）与严格按需开启的 `--cors-origin <origin>`。
+- **就绪探针与 Prometheus 指标**：提供 `GET /ready` 与 OpenMetrics 格式的 `GET /metrics`。
+- **Windows 与 Docker**：新增 Windows x86_64 PowerShell 安装脚本 [`install.ps1`](install.ps1)（`irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex`）以及 [`Dockerfile`](Dockerfile) / [`docker-compose.yml`](docker-compose.yml)。
+
 ## 安装与从源码构建
 
 ```sh
