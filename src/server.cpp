@@ -1,8 +1,11 @@
 #include "phollama/server.hpp"
+#include "phollama/catalog.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/pull.hpp"
+#include "phollama/security.hpp"
 #include "phollama/version.hpp"
+#include "phollama/webui.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -403,57 +406,69 @@ bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req, const s
     return true;
 }
 
-void send_json_response(int fd, int status, std::string_view status_text,
-                        const JsonValue& payload, bool keep_alive) {
-    std::string body = payload.dump();
+void send_raw_response(int fd, int status, std::string_view status_text,
+                       std::string_view content_type, const std::string& body,
+                       bool keep_alive, std::string_view cors_origin = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-        << "Content-Type: application/json; charset=utf-8\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "X-Content-Type-Options: nosniff\r\n";
+    if (!cors_origin.empty()) {
+        oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
+            << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+            << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            << "Vary: Origin\r\n";
+    }
+    oss << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
         << "Content-Length: " << body.size() << "\r\n\r\n"
         << body;
     write_all(fd, oss.str());
 }
 
+void send_json_response(int fd, int status, std::string_view status_text,
+                        const JsonValue& payload, bool keep_alive,
+                        std::string_view cors_origin = "") {
+    send_raw_response(fd, status, status_text, "application/json; charset=utf-8",
+                      payload.dump(), keep_alive, cors_origin);
+}
+
 void send_openai_error(int fd, int status, std::string_view status_text,
                        std::string_view message, std::string_view type,
-                       std::string_view code, bool keep_alive) {
+                       std::string_view code, bool keep_alive,
+                       std::string_view cors_origin = "") {
     JsonObject err;
     err["message"] = std::string(message);
     err["type"] = std::string(type);
     err["code"] = std::string(code);
     JsonObject root;
     root["error"] = std::move(err);
-    send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive);
+    send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive, cors_origin);
 }
 
 void send_anthropic_error(int fd, int status, std::string_view status_text,
                           std::string_view message, std::string_view err_type,
-                          bool keep_alive) {
+                          bool keep_alive, std::string_view cors_origin = "") {
     JsonObject err;
     err["type"] = std::string(err_type);
     err["message"] = std::string(message);
     JsonObject root;
     root["type"] = "error";
     root["error"] = std::move(err);
-    send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive);
+    send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive, cors_origin);
 }
 
 bool check_api_key_authorized(const HttpRequest& req, const ServerConfig& cfg) {
     if (cfg.api_key.empty()) return true;
     auto xit = req.headers.find("x-api-key");
-    if (xit != req.headers.end() && trim_ws(xit->second) == cfg.api_key) {
+    if (xit != req.headers.end() && constant_time_equals(trim_ws(xit->second), cfg.api_key)) {
         return true;
     }
     auto ait = req.headers.find("authorization");
     if (ait != req.headers.end()) {
         std::string val = trim_ws(ait->second);
-        if (val == cfg.api_key) return true;
+        if (constant_time_equals(val, cfg.api_key)) return true;
         if (val.size() > 7 && to_lower(val.substr(0, 7)) == "bearer ") {
-            if (trim_ws(std::string_view(val).substr(7)) == cfg.api_key) {
+            if (constant_time_equals(trim_ws(std::string_view(val).substr(7)), cfg.api_key)) {
                 return true;
             }
         }
@@ -1728,19 +1743,55 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
         bool req_wants_close = (conn_it != req.headers.end() && to_lower(conn_it->second) == "close");
         bool stay_alive = keep_alive && !req_wants_close;
 
+        std::string req_origin;
+        if (auto oit = req.headers.find("origin"); oit != req.headers.end()) {
+            req_origin = oit->second;
+        }
+        const std::string allowed_cors = sanitize_cors_origin(req_origin, cfg_.cors_origin);
+
+        // DNS-rebinding defense for TCP listeners
+        if (!cfg_.stdio_mode && cfg_.unix_socket_path.empty()) {
+            if (auto hit = req.headers.find("host"); hit != req.headers.end()) {
+                const uint16_t eff_port = bound_port_ ? bound_port_ : cfg_.port;
+                if (!is_allowed_host_header(hit->second, cfg_.host, eff_port)) {
+                    send_openai_error(out_fd, 403, "Forbidden",
+                                      "Host header rejected by DNS-rebinding protection",
+                                      "invalid_request_error", "invalid_host", false);
+                    break;
+                }
+            }
+        }
+
         if (req.method == "OPTIONS") {
             std::ostringstream oss;
-            oss << "HTTP/1.1 204 No Content\r\n"
-                << "Access-Control-Allow-Origin: *\r\n"
-                << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-                << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                << "Connection: close\r\n\r\n";
+            oss << "HTTP/1.1 204 No Content\r\n";
+            if (!allowed_cors.empty()) {
+                oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                    << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    << "Vary: Origin\r\n";
+            }
+            oss << "Connection: close\r\n\r\n";
             write_all(out_fd, oss.str());
             if (!stay_alive) break;
             continue;
         }
 
-        if (req.method == "GET" && req.path == "/health") {
+        if (cfg_.enable_webui && req.method == "GET" && (req.path == "/" || req.path == "/ui")) {
+            send_raw_response(out_fd, 200, "OK", "text/html; charset=utf-8",
+                              webui_index_html(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (cfg_.enable_webui && req.method == "GET" && req.path == "/favicon.svg") {
+            send_raw_response(out_fd, 200, "OK", "image/svg+xml",
+                              webui_favicon_svg(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && (req.path == "/health" || req.path == "/ready")) {
             JsonArray backends;
             for (const auto& b : supported_backends()) backends.emplace_back(b);
 
@@ -1759,6 +1810,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
 
             JsonObject h;
             h["status"] = "ok";
+            h["ready"] = true;
             h["engine"] = "Phollama";
             h["version"] = std::string(version_string());
             h["git_sha"] = std::string(git_sha_string());
@@ -1771,7 +1823,9 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             h["models_registered"] = static_cast<int64_t>(registry_.model_count());
             h["models_loaded"] = static_cast<int64_t>(registry_.loaded_count());
             h["pull_supported"] = has_pull_support();
-            send_json_response(out_fd, 200, "OK", JsonValue(std::move(h)), stay_alive);
+            h["webui_enabled"] = cfg_.enable_webui;
+            h["auth_required"] = !cfg_.api_key.empty();
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(h)), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
         }
@@ -1779,18 +1833,34 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
         if (!check_api_key_authorized(req, cfg_)) {
             if (req.path.rfind("/v1/messages", 0) == 0) {
                 send_anthropic_error(out_fd, 401, "Unauthorized",
-                                     "Invalid or missing API key", "authentication_error", stay_alive);
+                                     "Invalid or missing API key", "authentication_error", stay_alive, allowed_cors);
             } else {
                 send_openai_error(out_fd, 401, "Unauthorized",
                                   "Invalid or missing API key",
-                                  "authentication_error", "invalid_api_key", stay_alive);
+                                  "authentication_error", "invalid_api_key", stay_alive, allowed_cors);
             }
             if (!stay_alive) break;
             continue;
         }
 
+        if (req.method == "GET" && req.path == "/metrics") {
+            send_raw_response(out_fd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8",
+                              format_prometheus_metrics(telemetry_snapshot()), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
         if (req.method == "GET" && req.path == "/v1/telemetry") {
-            send_json_response(out_fd, 200, "OK", telemetry_to_json(telemetry_snapshot()), stay_alive);
+            send_json_response(out_fd, 200, "OK", telemetry_to_json(telemetry_snapshot()), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/catalog") {
+            const auto hw = detect_hardware(cfg_.models_dir);
+            const auto recs = recommend_models(hw);
+            const std::string body = format_doctor_report(hw, recs, {}, true);
+            send_raw_response(out_fd, 200, "OK", "application/json; charset=utf-8", body, stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
         }
@@ -1884,6 +1954,7 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
                 if (!stay_alive) break;
                 continue;
             }
+            spec = resolve_model_alias(spec);
 
             PullOptions popts;
             popts.models_dir = cfg_.models_dir.empty() ? "./models" : cfg_.models_dir;
@@ -2287,10 +2358,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             std::ostringstream hdr_oss;
             hdr_oss << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n"
-                    << "Access-Control-Allow-Origin: *\r\n"
-                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-                    << "Connection: close\r\n\r\n";
+                    << "Cache-Control: no-cache\r\n";
+            if (!allowed_cors.empty()) {
+                hdr_oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+            }
+            hdr_oss << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, hdr_oss.str())) break;
 
             if (!sp.cancel_flag) {
@@ -2771,10 +2844,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             std::ostringstream hdr_oss;
             hdr_oss << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n"
-                    << "Access-Control-Allow-Origin: *\r\n"
-                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-                    << "Connection: close\r\n\r\n";
+                    << "Cache-Control: no-cache\r\n";
+            if (!allowed_cors.empty()) {
+                hdr_oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+            }
+            hdr_oss << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, hdr_oss.str())) break;
 
             if (!sp.cancel_flag) {
@@ -3257,10 +3332,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             std::ostringstream sse_hdr;
             sse_hdr << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n"
-                    << "Access-Control-Allow-Origin: *\r\n"
-                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-                    << "Connection: close\r\n\r\n";
+                    << "Cache-Control: no-cache\r\n";
+            if (!allowed_cors.empty()) {
+                sse_hdr << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+            }
+            sse_hdr << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, sse_hdr.str())) break;
 
             if (!sp.cancel_flag) {
@@ -3541,10 +3618,12 @@ bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
             std::ostringstream sse_hdr;
             sse_hdr << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n"
-                    << "Access-Control-Allow-Origin: *\r\n"
-                    << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-                    << "Connection: close\r\n\r\n";
+                    << "Cache-Control: no-cache\r\n";
+            if (!allowed_cors.empty()) {
+                sse_hdr << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+            }
+            sse_hdr << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, sse_hdr.str())) break;
 
             if (!sp.cancel_flag) {

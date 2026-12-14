@@ -52,6 +52,10 @@ add_library(phollama_core STATIC
     src/tui.cpp
     src/chat.cpp
     src/updater.cpp
+    src/security.cpp
+    src/catalog.cpp
+    src/connect.cpp
+    src/webui.cpp
     src/server.cpp
 )
 
@@ -113,12 +117,24 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
     set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
+    option(PHOLLAMA_ENABLE_CUDA "Enable NVIDIA CUDA backend for llama.cpp" OFF)
+    option(PHOLLAMA_ENABLE_VULKAN "Enable Vulkan backend for llama.cpp" OFF)
+    option(PHOLLAMA_ENABLE_HIP "Enable AMD ROCm/HIP backend for llama.cpp" OFF)
     if(APPLE)
         set(GGML_METAL ON CACHE BOOL "" FORCE)
         set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
         set(GGML_ACCELERATE ON CACHE BOOL "" FORCE)
         set(GGML_BLAS ON CACHE BOOL "" FORCE)
         set(GGML_BLAS_VENDOR "Apple" CACHE STRING "" FORCE)
+    endif()
+    if(PHOLLAMA_ENABLE_CUDA)
+        set(GGML_CUDA ON CACHE BOOL "" FORCE)
+    endif()
+    if(PHOLLAMA_ENABLE_VULKAN)
+        set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+    endif()
+    if(PHOLLAMA_ENABLE_HIP)
+        set(GGML_HIP ON CACHE BOOL "" FORCE)
     endif()
 
     add_subdirectory("${PHOLLAMA_LLAMA_SRC_DIR}" "${CMAKE_BINARY_DIR}/third_party/llama.cpp" EXCLUDE_FROM_ALL)

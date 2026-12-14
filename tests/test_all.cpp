@@ -1,4 +1,6 @@
+#include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
+#include "phollama/connect.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
@@ -9,6 +11,7 @@
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/safetensors_gguf.hpp"
+#include "phollama/security.hpp"
 #include "phollama/server.hpp"
 #include "phollama/telemetry.hpp"
 #include "phollama/tensor.hpp"
@@ -16,6 +19,7 @@
 #include "phollama/tui.hpp"
 #include "phollama/updater.hpp"
 #include "phollama/version.hpp"
+#include "phollama/webui.hpp"
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 #include "ggml.h"
@@ -6771,6 +6775,73 @@ void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
 #endif
 }
 
+void test_strata_surpass_features(const std::string& tmp_dir) {
+    std::cout << "[33/33] Testing WebUI, Security, Prometheus, Catalog & Connect...\n";
+
+    const std::string k1 = phollama::generate_api_key();
+    const std::string k2 = phollama::generate_api_key();
+    CHECK(k1.rfind("phk_", 0) == 0);
+    CHECK(k1.size() == 36);
+    CHECK(k1 != k2);
+    CHECK(phollama::constant_time_equals(k1, k1));
+    CHECK(!phollama::constant_time_equals(k1, k2));
+    CHECK(!phollama::constant_time_equals("abc", "abcd"));
+
+    CHECK(phollama::is_loopback_host("127.0.0.1"));
+    CHECK(phollama::is_loopback_host("localhost"));
+    CHECK(phollama::is_loopback_host("::1"));
+    CHECK(!phollama::is_loopback_host("0.0.0.0"));
+
+    CHECK(phollama::is_allowed_host_header("127.0.0.1:11435", "127.0.0.1", 11435));
+    CHECK(phollama::is_allowed_host_header("localhost:11435", "127.0.0.1", 11435));
+    CHECK(phollama::is_allowed_host_header("[::1]:11435", "127.0.0.1", 11435));
+    CHECK(!phollama::is_allowed_host_header("untrusted.invalid:11435", "127.0.0.1", 11435));
+    CHECK(phollama::is_allowed_host_header("192.168.1.42:11435", "0.0.0.0", 11435));
+
+    CHECK(phollama::sanitize_cors_origin("https://app.test", "").empty());
+    CHECK(phollama::sanitize_cors_origin("https://app.test", "https://app.test") == "https://app.test");
+    CHECK(phollama::sanitize_cors_origin("https://other.test", "https://app.test").empty());
+    CHECK(phollama::sanitize_cors_origin("https://any.test", "*") == "*");
+
+    phollama::ServerTelemetrySnapshot snap;
+    snap.uptime_sec = 42.5;
+    snap.engine.total_requests = 7;
+    snap.engine.total_completion_tokens = 1234;
+    snap.engine.last_decode_tps = 50.87;
+    const std::string prom = phollama::format_prometheus_metrics(snap);
+    CHECK(prom.find("phollama_uptime_seconds") != std::string::npos);
+    CHECK(prom.find("phollama_requests_total 7") != std::string::npos);
+    CHECK(prom.find("phollama_completion_tokens_total 1234") != std::string::npos);
+
+    const auto hw = phollama::detect_hardware(tmp_dir);
+    CHECK(!hw.os_name.empty());
+    CHECK(!hw.arch.empty());
+    CHECK(hw.cpu_cores >= 1);
+    CHECK(hw.total_ram_bytes > 0);
+    const auto& cat = phollama::curated_catalog();
+    CHECK(cat.size() >= 8);
+    CHECK(phollama::resolve_model_alias("Qwen4:35b-a3b") != "Qwen4:35b-a3b");
+    CHECK(phollama::resolve_model_alias("custom/my-repo:Q4_K_M") == "custom/my-repo:Q4_K_M");
+    const auto recs = phollama::recommend_models(hw);
+    CHECK(recs.size() == cat.size());
+    const std::string doc_json = phollama::format_doctor_report(hw, recs, {}, true);
+    CHECK(doc_json.find("\"hardware\"") != std::string::npos);
+    CHECK(doc_json.find("\"recommendations\"") != std::string::npos);
+
+    phollama::ConnectOptions copts;
+    copts.base_url = "http://127.0.0.1:11435";
+    copts.model = "qwen4:35b-a3b";
+    const auto tools = phollama::list_connect_tools(copts);
+    CHECK(tools.size() >= 8);
+    phollama::ConnectToolInfo claude_info;
+    CHECK(phollama::get_connect_tool("claude-code", copts, claude_info));
+    CHECK(claude_info.config_snippet.find("ANTHROPIC_BASE_URL") != std::string::npos);
+    CHECK(phollama::format_connect_output("codex", copts).find("Codex") != std::string::npos);
+
+    CHECK(phollama::webui_index_html().find("Phollama") != std::string::npos);
+    CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6842,6 +6913,7 @@ int main(int argc, char** argv) {
     test_moe_quant_streaming(tmp_dir);
     test_smart_load_defaults();
     test_universal_10x_kernels_and_speculative(tmp_dir);
+    test_strata_surpass_features(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

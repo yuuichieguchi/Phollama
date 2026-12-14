@@ -1,4 +1,6 @@
+#include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
+#include "phollama/connect.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/json.hpp"
 #include "phollama/photon.hpp"
@@ -6,6 +8,7 @@
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/safetensors_gguf.hpp"
+#include "phollama/security.hpp"
 #include "phollama/server.hpp"
 #include "phollama/tui.hpp"
 #include "phollama/updater.hpp"
@@ -16,6 +19,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -416,8 +420,11 @@ void print_usage() {
 Supports PHOTON (.phuf), GGUF, HuggingFace SafeTensors directories, and Ollama manifests (GGUF & SafeTensors/MLX).
 
 Usage:
-  Phollama serve (<path> | --model <path> [--model <path> ...] | --models-dir <dir>)
-                 [--host 127.0.0.1] [--port 11435] [--socket <uds.sock>] [--stdio] [--tui] [--ollama-compat]
+  Phollama doctor [--json] [--models-dir <dir>]
+  Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--model <id>] [--api-key <token>]
+  Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
+                 [--host 127.0.0.1] [--port 11435] [--access local|lan] [--cors-origin <origin>] [--no-ui]
+                 [--socket <uds.sock>] [--stdio] [--tui] [--ollama-compat]
                  [--api-key <token>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
@@ -446,7 +453,7 @@ Usage:
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--ctx-size <n>] [--gpu-layers <n>]
-  Phollama pull <spec> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
+  Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
@@ -459,7 +466,9 @@ Usage:
   Phollama --version
 
 Endpoints served by `Phollama serve`:
-  GET  /health                     Readiness, version, uptime, active backends & loaded model counts
+  GET  / , /ui                     Embedded Phollama Web UI (Chat, Live Code Preview, Telemetry HUD)
+  GET  /health , /ready            Readiness, version, uptime, active backends & loaded model counts
+  GET  /metrics                    Prometheus OpenMetrics text exposition (tok/s, KV, MoE, MTP, RSS)
   GET  /v1/telemetry               Live runtime telemetry (slots, KV/Radix/Disk/MoE/MTP, memory, requests)
   POST /v1/cache/clear             Clear in-memory Radix prefix KV cache
   POST /v1/cancel                  Cancel active inference requests
@@ -507,6 +516,14 @@ int main(int argc, char** argv) {
             std::cout << "Phollama v" << phollama::version_string()
                       << " (" << phollama::git_sha_string() << ")\n";
             return 0;
+        }
+
+        if (cmd == "doctor") {
+            return phollama::run_doctor_cli(argc - 2, argv + 2);
+        }
+
+        if (cmd == "connect") {
+            return phollama::run_connect_cli(argc - 2, argv + 2);
         }
 
         if (cmd == "update") {
@@ -635,7 +652,13 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("Unknown argument for pull: " + arg);
             }
             if (spec.empty()) {
-                throw std::runtime_error("Usage: Phollama pull <spec> [--models-dir <dir>] [--out <path>]");
+                throw std::runtime_error("Usage: Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>]");
+            }
+
+            const std::string resolved_spec = phollama::resolve_model_alias(spec);
+            if (resolved_spec != spec) {
+                std::cerr << "Resolved alias '" << spec << "' -> " << resolved_spec << "\n";
+                spec = resolved_spec;
             }
 
             uint64_t last_pct = 999;
@@ -747,6 +770,9 @@ int main(int argc, char** argv) {
             phollama::ExplicitEngineOptions explicit_opts;
             size_t max_loaded = 2;
             bool enable_tui = false;
+            bool host_explicit = false;
+            std::string access_mode = "local";
+            bool generated_lan_key = false;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
@@ -756,8 +782,19 @@ int main(int argc, char** argv) {
                     models_dir = argv[++i];
                     scfg.models_dir = models_dir;
                 }
-                else if (arg == "--host" && i + 1 < argc) scfg.host = argv[++i];
+                else if (arg == "--host" && i + 1 < argc) {
+                    scfg.host = argv[++i];
+                    host_explicit = true;
+                }
                 else if (arg == "--port" && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
+                else if (arg == "--access" && i + 1 < argc) {
+                    access_mode = argv[++i];
+                    if (access_mode != "local" && access_mode != "lan") {
+                        throw std::runtime_error("Invalid --access value '" + access_mode + "' (expected local or lan)");
+                    }
+                }
+                else if (arg == "--cors-origin" && i + 1 < argc) scfg.cors_origin = argv[++i];
+                else if (arg == "--no-ui") scfg.enable_webui = false;
                 else if (arg == "--socket" && i + 1 < argc) scfg.unix_socket_path = argv[++i];
                 else if (arg == "--stdio") scfg.stdio_mode = true;
                 else if (arg == "--tui") enable_tui = true;
@@ -775,8 +812,20 @@ int main(int argc, char** argv) {
                 else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for serve: " + arg);
             }
+            if (access_mode == "lan") {
+                if (!host_explicit) scfg.host = "0.0.0.0";
+                if (scfg.api_key.empty()) {
+                    scfg.api_key = phollama::generate_api_key();
+                    generated_lan_key = true;
+                }
+            } else if (!phollama::is_loopback_host(scfg.host) && scfg.api_key.empty() && scfg.unix_socket_path.empty() && !scfg.stdio_mode) {
+                std::cerr << "Warning: binding to non-loopback host '" << scfg.host
+                          << "' without --api-key. Consider using '--access lan' for automatic API key protection.\n";
+            }
             if (model_paths.empty() && models_dir.empty()) {
-                throw std::runtime_error("Usage: Phollama serve (<path> | --model <path> | --models-dir <dir>) [--port 11435 | --socket <path> | --stdio]");
+                const char* home = std::getenv("HOME");
+                models_dir = (home && *home) ? (std::string(home) + "/.phollama/models") : "./models";
+                scfg.models_dir = models_dir;
             }
 
             if (model_paths.size() == 1 && models_dir.empty()) {
@@ -789,10 +838,32 @@ int main(int argc, char** argv) {
                 registry.register_model(model_paths[i], "", preload);
             }
             if (!models_dir.empty()) {
+                std::error_code ec;
+                if (!std::filesystem::exists(models_dir, ec)) {
+                    std::filesystem::create_directories(models_dir, ec);
+                    if (ec) {
+                        throw std::runtime_error("Failed to create models directory '" + models_dir + "': " + ec.message());
+                    }
+                }
                 registry.scan_directory(models_dir, true);
             }
-            if (registry.model_count() == 0) {
+            if (registry.model_count() == 0 && model_paths.empty()) {
+                const char* ollama_env = std::getenv("OLLAMA_MODELS");
+                const char* home = std::getenv("HOME");
+                std::string ollama_dir = (ollama_env && *ollama_env)
+                                             ? std::string(ollama_env)
+                                             : ((home && *home) ? (std::string(home) + "/.ollama/models") : "");
+                std::error_code ec;
+                if (!ollama_dir.empty() && std::filesystem::is_directory(ollama_dir, ec)) {
+                    registry.scan_directory(ollama_dir, true);
+                }
+            }
+            if (registry.model_count() == 0 && !model_paths.empty()) {
                 throw std::runtime_error("No valid PHUF, GGUF, SafeTensors, or Ollama models registered");
+            }
+            if (registry.model_count() == 0 && !scfg.stdio_mode) {
+                std::cerr << "Note: 0 local models found in '" << models_dir
+                          << "'. Pull one via `Phollama pull qwen4:35b-a3b` or POST /v1/models/pull.\n";
             }
 
             if (enable_tui && scfg.stdio_mode) {
@@ -832,6 +903,17 @@ int main(int argc, char** argv) {
                     std::cerr << backends[i];
                 }
                 std::cerr << "]" << std::endl;
+                if (scfg.unix_socket_path.empty()) {
+                    if (scfg.enable_webui) {
+                        std::cerr << "  Web UI     : " << endpoint_desc << "/\n";
+                    }
+                    std::cerr << "  Metrics    : " << endpoint_desc << "/metrics\n";
+                    std::cerr << "  Connect    : Phollama connect --url " << endpoint_desc << "\n";
+                }
+                if (generated_lan_key) {
+                    std::cerr << "  LAN API Key: " << scfg.api_key
+                              << " (auto-generated for --access lan; send via Authorization: Bearer <key>)\n";
+                }
             }
             server.run();
             return 0;

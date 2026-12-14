@@ -33,6 +33,8 @@ struct ServerConfig {
     uint32_t default_answer_room_tokens = 0;
     bool anthropic_model_fallback = true;  // Route unregistered claude-* model names to default registered model
     std::string api_key;                   // Optional Bearer / x-api-key authentication token (empty = disabled)
+    std::string cors_origin;               // Optional explicit CORS origin (empty = CORS headers disabled)
+    bool enable_webui = true;              // Serve embedded Phollama Web UI at GET / and GET /ui
 };
 
 class HttpServer {

@@ -2,6 +2,22 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- **Zero-Dependency Embedded Web UI (`GET /`, `/ui`)**:
+  - Offline dark/light SPA compiled directly into the single binary with SSE streaming chat, persistent `localStorage` multi-thread sidebar (`+ New Chat`, search, delete), per-message `Copy` / `Edit` / `Regenerate`, drag-and-drop & `+` file attachments, collapsible `<think>` accordion, Markdown code blocks with copy & split-pane sandboxed `<iframe>` Live Code Preview, and macOS Japanese IME-safe `Enter` submission.
+  - **2-Model Side-by-Side Arena Mode**: Compare two loaded models simultaneously on the same prompt.
+  - **In-Browser Model Manager (`GET /v1/catalog`)**: Displays local hardware specs, RAM-fit rankings (`Optimal` / `Tight` / `TooLarge`), and 1-click streaming `POST /v1/models/pull` with progress bar and alias resolution.
+  - **Live Telemetry HUD & Phollama Controls**: Real-time `Online`/`Offline` connection badge with auto-reconnect, live Decode `tok/s` + SVG sparkline, Speculative Accept %, Process Mem, Active Slots, KV Hits badge, `Clear KV`, `Stop` (`POST /v1/cancel`), `Thinking Budget` (`Auto (Within Max Tok)` + automatic `answer_room: true` so thinking never exhausts `max_tokens` without a reply), `Temp`, `Max Tok`, and `System Prompt` presets.
+  - **Connect Agents Modal**: Copy-ready commands and base URLs for Claude Code, OpenAI Codex CLI, OpenCode, Cursor IDE, Cline / Roo Code, Aider, OpenClaw, and Ollama clients.
+- **Hardware Profiler, Curated Catalog & 8-Tool Connector CLIs**:
+  - Added `Phollama doctor [--json]` (hardware inspection + RAM-fit model recommendations) and `Phollama connect [--tool <name>] [--url <url>]` with short-alias resolution in `Phollama pull` and `POST /v1/models/pull`.
+- **Enterprise Security & Observability**:
+  - Loopback-only default (`127.0.0.1`), `--access lan` with auto-generated cryptographic API key (`phk_...`), constant-time Bearer/`x-api-key` comparison, DNS-rebinding `Host` header protection (`403 Forbidden`), strict opt-in CORS (`--cors-origin`), `GET /ready`, and Prometheus OpenMetrics exposition at `GET /metrics`.
+- **Cross-Platform Packaging & Multilingual Docs**:
+  - Added `Dockerfile`, `docker-compose.yml`, Windows `install.ps1`, `SECURITY.md`, `CONTRIBUTING.md`, `README.ja.md`, and `README.zh-CN.md`.
+
 ## [0.6.3] - 2026-12-12
 
 ### Performance (`49.18 tok/s` Avg Genuinely Cold Unseen Multilingual `--tui` Chat on `qwen4:35b-a3b`)

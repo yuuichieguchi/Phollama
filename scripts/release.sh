@@ -23,7 +23,7 @@ fi
 FILE_VER="$(tr -d ' \t\r\n' < VERSION)"
 
 if [ "${MODE}" = "--publish" ]; then
-    if [ -n "$(git status --porcelain)" ]; then
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
         echo "ERROR: Working tree is dirty; commit changes before --publish." >&2
         exit 1
     fi

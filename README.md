@@ -1,17 +1,24 @@
 # Phollama
 
-**Phollama** (`./build/Phollama`) is a standalone, single-binary C++20 local LLM runtime built for maximum throughput and minimal cold-start latency on Apple Silicon unified memory, combining:
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Coding Agents](docs/CODING_AGENTS.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+**Phollama** (`./build/Phollama`) is a standalone, single-binary C++20 local LLM runtime built for maximum throughput and minimal cold-start latency on Apple Silicon unified memory (plus Linux & Windows cross-platform support), combining:
 
 1. **Statically Linked `llama.cpp` Engine** for `.gguf`, **HuggingFace SafeTensors directories**, and **Ollama manifests** (`nvfp4` / `mxfp8` / GGUF) with **Weight-Stationary (Layer-Major) Single-Pass Prefill**, **Persistent Disk Radix KV Cache**, **macOS Direct-I/O Expert Streaming + Zero-Copy Metal Staging**, **Native Embedded Metal MLX Kernels (`MLX_NVFP4` / `MLX_MXFP8`)**, **Quantized KV Cache + FlashAttention**, **Adaptive Speculative Decoding**, and **Apple Silicon P-Core Auto-Scheduling**.
 2. **Native PHOTON Engine** ([arXiv:2512.20687v2](https://arxiv.org/html/2512.20687v2)) for hierarchical `.phuf` / `.photon` models (`RecGen` & `HierGen`, accelerated via Apple `Accelerate` AMX/BLAS + ARM NEON).
+3. **Zero-Dependency Embedded Web UI (`GET /`, `/ui`)**: 100% offline dark/light SPA with SSE streaming chat, collapsible `<think>` reasoning accordion, Markdown + copy + split-pane sandboxed `<iframe>` Live Code Preview, live `/v1/telemetry` HUD + SVG sparkline, and an 8-tool Coding Agent Connect modal.
+4. **Hardware Profiler, Curated Catalog & 8-Tool Connector**: `Phollama doctor [--json]` inspects CPU/RAM/Metal/CUDA/Vulkan/disk and ranks curated models (`Optimal` / `Tight` / `TooLarge`) with short-alias `Phollama pull` resolution; `Phollama connect` auto-detects and outputs ready-to-paste configs for Claude Code, Codex CLI, OpenCode, Cursor, Cline, Aider, OpenClaw, and Ollama clients.
+5. **Enterprise Security & Observability**: Loopback-only default (`127.0.0.1`), `--access lan` with auto-generated cryptographic API key (`phk_...`), constant-time Bearer/`x-api-key` auth, DNS-rebinding `Host` header protection (`403 Forbidden`), strict opt-in CORS (`--cors-origin`), `GET /ready`, and Prometheus OpenMetrics exposition at `GET /metrics`.
 
-Everything—including Metal shaders, `llama.cpp`, and `Accelerate` kernels—is statically compiled into a single native binary with zero Python or runtime dependencies.
+Everything—including Metal shaders, `llama.cpp`, `Accelerate` kernels, and the Embedded Web UI—is statically compiled into a single native binary with zero Python, Electron, or runtime dependencies.
 
 ![Phollama v0.6.0 runs Qwen4-35B-A3B at 30.9–33.3 tok/s in real-time (1.0x) chat on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.](assets/phollama-demo.gif)
 
 *Phollama v0.6.0 running Qwen4-35B-A3B (`--fast --moe-quant q2_k --tui`) at 1.0x real-time (`30.9–33.3 tok/s` live `serve` + `chat`, `12.91 GiB` RAM, `0` swap; up to `50.87 tok/s` in `bench`) on an Apple M1 Pro (32GB) straight from an external USB SSD, with zero disk duplication.*
 
-> **Latest (`v0.6.3`)**: RAM-resident PLE `.scale` (`1.19 GiB`) + 4 KiB sector-aligned `F_NOCACHE=1` direct-IO PLE `.weight` cache (`256 MiB`, 8 workers, single-flight prefetch coalescing), register-only `Q2_K nb2` (`NR0=16`), `Q2_K nb8` (`NR0=32`), quarter-block `Q4_0` `r2`/`r3`/`ksplit`, and single-pass `F32` router — delivering **`45.43 / 53.24 / 48.87 tok/s`** (avg **`49.18 tok/s`**, spec `66.6% / 90.9% / 83.1%`, `Process Mem 14.98 GiB`, `RSS 15.11 GiB`, `Swap +0`) on genuinely cold unseen multilingual (`Japanese + English`) 3-turn `Phollama serve --fast --moe-quant q2_k --tui` + `Phollama chat` (`qwen4:35b-a3b`, Apple M1 Pro 32 GiB, external USB SSD).
+> **Latest (`v0.7.0`)**: Zero-dependency Embedded Web UI (`GET /`, `/ui`) with persistent chat threads, 2-model side-by-side **Arena**, in-browser **Models** catalog & 1-click pull (`GET /v1/catalog`), live telemetry HUD, sandboxed Live Code Preview, `Thinking Budget` + automatic Answer Room, and 8-tool **Connect Agents** modal; plus `Phollama doctor`, `Phollama connect`, `--access lan` security (auto API key, DNS-rebinding defense, opt-in CORS), and Prometheus `GET /metrics` (`v0.6.3` engine achieves **`49.18 tok/s`** avg on genuinely cold unseen multilingual `qwen4:35b-a3b`).
+
+![Phollama v0.7.0 Embedded Web UI running qwen4:35b-a3b at 51.3 tok/s with 91.6% speculative acceptance and live telemetry](assets/phollama-webui.png)
 
 ## Installation
 
@@ -52,6 +59,26 @@ cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build
 ```
 
 ## Quick Start
+
+### 0. Zero-Config Server, Web UI & Agent Connect (`doctor` / `serve` / `connect`)
+
+Inspect your hardware and get RAM-aware model recommendations:
+
+```sh
+Phollama doctor
+```
+
+Start the server immediately (auto-creates `~/.phollama/models`, auto-discovers existing `~/.ollama/models` if present, and serves the Embedded Web UI at `http://127.0.0.1:11435/` plus Prometheus `/metrics`):
+
+```sh
+Phollama serve --port 11435
+```
+
+Print ready-to-paste configs for Claude Code, Codex CLI, OpenCode, Cursor, Cline, Aider, OpenClaw, and Ollama clients:
+
+```sh
+Phollama connect
+```
 
 ### 1. Start Interactive Chat Directly (`Phollama run`)
 
