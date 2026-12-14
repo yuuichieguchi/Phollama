@@ -2,6 +2,12 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.7.3] - 2026-12-15
+
+### Changes
+- docs: align docker-compose, docs, and Windows test with default ~/.phollama/models and pull aliases
+- docs(readme): clean up top language links, move demo GIF above Installation, and split Installation from Quick Start
+
 ## [0.7.2] - 2026-12-15
 
 ### Changes
