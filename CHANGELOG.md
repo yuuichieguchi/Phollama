@@ -2,6 +2,17 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.7.1] - 2026-12-14
+
+### Changes
+- fix(release): preserve multiline commit subjects on macOS awk
+- fix: support hf: pull specs and unify default models directory
+- feat: port Phollama to Windows x86-64 and automate tested release packaging
+- docs: move Quick Start above full Installation section in README.md
+- docs: simplify Quick Start to Web UI launch only across READMEs
+- docs: document v0.7.0 Web UI, catalog, connect, and security details in READMEs
+- docs(demo): add v0.7.0 Web UI demo mode and update README demo GIF
+
 ## [0.7.0] - 2026-12-14
 
 ### Added
