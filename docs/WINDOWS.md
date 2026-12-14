@@ -4,7 +4,7 @@ The Windows package contains a native x86-64 CPU executable built with LLVM-MinG
 
 ## Install a published package
 
-The v0.7.0 release shipped only a macOS executable. Check [Releases](https://github.com/yuuichieguchi/Phollama/releases) for both `phollama-windows-x86_64.zip` and `phollama-windows-x86_64.zip.sha256` on the same release. From PowerShell, run
+Published Windows x86-64 packages (`phollama-windows-x86_64.zip` and `phollama-windows-x86_64.zip.sha256`) are attached to [Releases](https://github.com/yuuichieguchi/Phollama/releases). From PowerShell, run
 
 ```powershell
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex

@@ -71,7 +71,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 ## 更新与其他平台
 
 - **macOS** 可用 `Phollama update --check` 检查更新，再执行 `Phollama update` 安装更新。
-- **Windows x86-64** 使用 CPU 版本。v0.7.0 仅发布了 macOS 二进制文件。请先在[发布页](https://github.com/yuuichieguchi/Phollama/releases)确认存在 `phollama-windows-x86_64.zip` 和配套的 `.sha256` 文件，再使用 [PowerShell 安装程序](install.ps1)。也可以参考 [Windows 构建与测试指南](docs/WINDOWS.md)。
+- **Windows x86-64** 使用 CPU 版本，可通过 [PowerShell 安装程序](install.ps1) 直接安装（更新时请先关闭 Phollama 再重新运行）。详见 [Windows 安装与构建指南](docs/WINDOWS.md)。
 - **Docker** 用户可将模型放入 `~/.phollama/models`（或设置 `PHOLLAMA_MODELS`），然后在包含子模块的仓库中运行 `docker compose up --build -d`。
 
 ## 从源码构建

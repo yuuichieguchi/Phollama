@@ -126,7 +126,7 @@ Run `Phollama update --check` to check for a new version and `Phollama update` t
 
 ### Windows x86-64
 
-The native Windows build uses the CPU. **The v0.7.0 release contains only the macOS binary.** Check the [release assets](https://github.com/yuuichieguchi/Phollama/releases) for both `phollama-windows-x86_64.zip` and its `.sha256` file before running the PowerShell installer. Close Phollama and rerun the installer to update.
+The native Windows build uses the CPU. Install the latest Windows x86-64 release from PowerShell, and close Phollama before rerunning the installer to update.
 
 ```powershell
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex

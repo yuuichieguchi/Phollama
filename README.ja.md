@@ -84,7 +84,7 @@ LAN に公開する場合は `--access lan` を指定します。
 ## その他の環境と更新
 
 - **macOS** では `Phollama update --check` で更新の有無を確認し、`Phollama update` で更新します。
-- **Windows x86-64** 向けは CPU 版です。v0.7.0 の配布物は macOS 版のみです。[リリース](https://github.com/yuuichieguchi/Phollama/releases) に `phollama-windows-x86_64.zip` と対応する `.sha256` がある場合に限り、[PowerShell インストーラー](install.ps1) を使えます。[Windows 版のビルドとテスト](docs/WINDOWS.md) も参照してください。
+- **Windows x86-64** 向けは CPU 版です。PowerShell から [インストーラー](install.ps1) でインストールできます（更新時は Phollama を終了して再実行）。詳しくは [Windows 版のインストールとビルド](docs/WINDOWS.md) を参照してください。
 - **Docker** では、`~/.phollama/models`（または `PHOLLAMA_MODELS`）にモデルを置き、サブモジュールを含めて取得したリポジトリで `docker compose up --build -d` を実行します。
 
 macOS と Linux でソースからビルドするには、Git、Make、CMake 3.20 以降、C++20 対応コンパイラ、libcurl の開発用ファイルを用意します。
