@@ -17,6 +17,12 @@
 
 namespace phollama {
 
+#ifdef _WIN32
+using StreamHandle = std::intptr_t;
+#else
+using StreamHandle = int;
+#endif
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     uint16_t port = 11435;
@@ -48,7 +54,7 @@ public:
 
     void bind_listener();
     void run();
-    bool serve_stream(int in_fd, int out_fd, bool keep_alive = false) const;
+    bool serve_stream(StreamHandle in_fd, StreamHandle out_fd, bool keep_alive = false) const;
     void stop();
 
     // Async-signal-safe: safe to call from a POSIX signal handler (SIGINT/SIGTERM).
@@ -65,7 +71,7 @@ public:
 
 private:
     struct WorkerEntry {
-        int client_fd = -1;
+        StreamHandle client_fd = -1;
         std::atomic<bool> finished{false};
         std::thread thread;
     };
@@ -90,7 +96,7 @@ private:
     ModelRegistry& registry_;
     ServerConfig cfg_;
     std::mutex listener_mutex_;
-    int listen_fd_ = -1;
+    StreamHandle listen_fd_ = -1;
     bool unix_socket_bound_ = false;
     uint16_t bound_port_ = 0;
     std::atomic<bool> stop_requested_{false};

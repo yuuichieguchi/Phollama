@@ -67,6 +67,11 @@ target_compile_definitions(phollama_core PUBLIC
 )
 target_compile_options(phollama_core PRIVATE -Wall -Wextra -Wpedantic)
 
+if(WIN32)
+    target_compile_definitions(phollama_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 _FILE_OFFSET_BITS=64)
+    target_link_libraries(phollama_core PUBLIC ws2_32)
+endif()
+
 if(APPLE)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
     target_link_libraries(phollama_core PUBLIC "-framework Accelerate")
@@ -149,6 +154,11 @@ target_link_libraries(Phollama PRIVATE phollama_core)
 set_target_properties(Phollama PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 enable_testing()
+if(WIN32)
+    add_test(NAME version COMMAND Phollama --version)
+    add_test(NAME doctor COMMAND Phollama doctor --json)
+    return()
+endif()
 add_executable(phollama_tests tests/test_all.cpp)
 target_link_libraries(phollama_tests PRIVATE phollama_core)
 set_target_properties(phollama_tests PROPERTIES

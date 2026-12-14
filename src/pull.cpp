@@ -9,7 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
-#include <sys/stat.h>
+#include <filesystem>
 
 #if defined(PHOLLAMA_HAS_CURL)
 #include <curl/curl.h>
@@ -46,39 +46,10 @@ std::string extract_filename_from_url(const std::string& url) {
     return name;
 }
 
-void ensure_dir_recursive(const std::string& dir) {
-    if (dir.empty()) return;
-    std::string cur;
-    size_t i = 0;
-    if (dir[0] == '/') {
-        cur = "/";
-        i = 1;
-    }
-    while (i <= dir.size()) {
-        size_t next = dir.find('/', i);
-        std::string part = (next == std::string::npos) ? dir.substr(i) : dir.substr(i, next - i);
-        if (!part.empty()) {
-            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
-            cur += part;
-            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
-                throw std::runtime_error("Failed to create directory: " + cur);
-            }
-        }
-        if (next == std::string::npos) break;
-        i = next + 1;
-    }
-}
-
-std::string parent_dir(const std::string& path) {
-    size_t slash = path.find_last_of('/');
-    if (slash == std::string::npos) return "";
-    return path.substr(0, slash);
-}
-
 uint64_t regular_file_size(const std::string& path) {
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
-    return static_cast<uint64_t>(st.st_size);
+    std::error_code ec;
+    auto size = std::filesystem::file_size(path, ec);
+    return ec ? 0 : size;
 }
 
 } // namespace
@@ -386,13 +357,14 @@ PullResult pull_model(const std::string& spec,
     std::string dest_path = opts.output_path;
     if (dest_path.empty()) {
         std::string dir = opts.models_dir.empty() ? "./models" : opts.models_dir;
-        ensure_dir_recursive(dir);
-        dest_path = dir;
-        if (dest_path.back() != '/') dest_path.push_back('/');
-        dest_path += filename;
-    } else {
-        ensure_dir_recursive(parent_dir(dest_path));
+        const std::filesystem::path leaf(filename);
+        if (leaf.has_parent_path() || leaf.has_root_name() || leaf == "." || leaf == "..") {
+            throw std::runtime_error("Invalid model filename: " + filename);
+        }
+        dest_path = (std::filesystem::path(dir) / leaf).string();
     }
+    auto parent = std::filesystem::path(dest_path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
 
     std::string part_path = dest_path + ".part";
     download_url_to_file(download_url, part_path, filename, token, opts.allow_resume, on_progress);
@@ -408,7 +380,9 @@ PullResult pull_model(const std::string& spec,
         throw std::runtime_error("Downloaded file is neither a valid GGUF nor PHUF model: " + filename);
     }
 
-    if (std::rename(part_path.c_str(), dest_path.c_str()) != 0) {
+    std::error_code ec;
+    std::filesystem::rename(part_path, dest_path, ec);
+    if (ec) {
         throw std::runtime_error("Failed to move downloaded file into place: " + dest_path);
     }
 

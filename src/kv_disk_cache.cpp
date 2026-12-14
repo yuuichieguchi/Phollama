@@ -71,7 +71,11 @@ std::string KvDiskCache::default_cache_dir() {
     if (xdg != nullptr && *xdg != '\0') {
         return (fs::path(xdg) / "phollama" / "kv").string();
     }
+#ifdef _WIN32
+    const char* home = std::getenv("USERPROFILE");
+#else
     const char* home = std::getenv("HOME");
+#endif
     if (home != nullptr && *home != '\0') {
         return (fs::path(home) / ".cache" / "phollama" / "kv").string();
     }
@@ -119,7 +123,7 @@ void KvDiskCache::scan_directory() {
                                         ftime.time_since_epoch())
                                         .count();
 
-        std::FILE* fp = std::fopen(p.c_str(), "rb");
+        std::FILE* fp = std::fopen(p.string().c_str(), "rb");
         if (!fp) {
             continue;
         }
@@ -286,7 +290,7 @@ bool KvDiskCache::load_payload(const std::string& filename,
                                std::vector<uint32_t>& out_tokens,
                                std::vector<uint8_t>& out_payload) {
     fs::path p = fs::path(cache_dir_) / filename;
-    std::FILE* fp = std::fopen(p.c_str(), "rb");
+    std::FILE* fp = std::fopen(p.string().c_str(), "rb");
     if (!fp) {
         std::lock_guard<std::mutex> lock(mutex_);
         remove_file_locked(filename);
@@ -407,7 +411,7 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
             << steady_or_sys_now_ns();
     const fs::path tmp_path = fs::path(cache_dir_) / tmp_oss.str();
 
-    std::FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+    std::FILE* fp = std::fopen(tmp_path.string().c_str(), "wb");
     if (!fp) {
         return false;
     }

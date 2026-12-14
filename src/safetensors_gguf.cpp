@@ -15,6 +15,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -24,7 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
+#include <filesystem>
 #if !defined(_WIN32)
 #include <sys/ioctl.h>
 #endif
@@ -277,7 +278,7 @@ std::string join_path(const std::string& a, const std::string& b) {
 std::string parent_path(const std::string& p) {
     std::string s = p;
     while (s.size() > 1 && s.back() == '/') s.pop_back();
-    size_t slash = s.find_last_of('/');
+    size_t slash = s.find_last_of("/\\");
     if (slash == std::string::npos) return "";
     if (slash == 0) return "/";
     return s.substr(0, slash);
@@ -286,7 +287,7 @@ std::string parent_path(const std::string& p) {
 std::string base_name(const std::string& p) {
     std::string s = p;
     while (s.size() > 1 && s.back() == '/') s.pop_back();
-    size_t slash = s.find_last_of('/');
+    size_t slash = s.find_last_of("/\\");
     return (slash == std::string::npos) ? s : s.substr(slash + 1);
 }
 
@@ -1604,31 +1605,9 @@ std::string sanitize_cache_name(std::string_view s) {
 }
 
 bool mkdir_p(const std::string& dir) {
-    if (dir.empty()) return false;
-    if (is_dir(dir)) return true;
-    std::string cur;
-    cur.reserve(dir.size());
-    size_t i = 0;
-    if (dir[0] == '/') {
-        cur.push_back('/');
-        i = 1;
-    }
-    while (i < dir.size()) {
-        size_t next = dir.find('/', i);
-        std::string part = (next == std::string::npos) ? dir.substr(i) : dir.substr(i, next - i);
-        if (!part.empty()) {
-            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
-            cur += part;
-            if (!is_dir(cur)) {
-                if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
-                    return false;
-                }
-            }
-        }
-        if (next == std::string::npos) break;
-        i = next + 1;
-    }
-    return is_dir(dir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return !ec;
 }
 
 uint64_t dir_free_bytes(const std::string& dir) {
@@ -1638,9 +1617,9 @@ uint64_t dir_free_bytes(const std::string& dir) {
         if (p == cur) break;
         cur = std::move(p);
     }
-    struct statvfs sv {};
-    if (cur.empty() || ::statvfs(cur.c_str(), &sv) != 0) return 0;
-    return static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+    std::error_code ec;
+    auto info = std::filesystem::space(cur, ec);
+    return ec ? 0 : info.available;
 }
 
 bool is_valid_gguf_cache_file(const std::string& path) {
@@ -1666,7 +1645,11 @@ std::vector<std::string> build_cache_dir_candidates(const std::string& cache_dir
             return dirs;
         }
     }
+#ifdef _WIN32
+    if (const char* home = std::getenv("USERPROFILE")) {
+#else
     if (const char* home = std::getenv("HOME")) {
+#endif
         if (home[0] != '\0') {
             dirs.push_back(join_path(home, ".cache/phollama/gguf"));
         }
@@ -1677,7 +1660,7 @@ std::vector<std::string> build_cache_dir_candidates(const std::string& cache_dir
             dirs.push_back(std::move(local_cache));
         }
     }
-    dirs.emplace_back("/tmp/phollama-gguf-cache");
+    dirs.emplace_back((std::filesystem::temp_directory_path() / "phollama-gguf-cache").string());
     return dirs;
 }
 
@@ -4157,7 +4140,11 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     uint64_t best_avail = 0;
     for (const auto& dir : candidates) {
         if (!mkdir_p(dir)) continue;
+#ifdef _WIN32
+        if (::_access(dir.c_str(), 2) != 0) continue;
+#else
         if (::access(dir.c_str(), W_OK | X_OK) != 0) continue;
+#endif
         uint64_t avail = dir_free_bytes(dir);
         best_avail = std::max(best_avail, avail);
         if (avail >= required_bytes) {
@@ -4252,7 +4239,11 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     if (std::fflush(guard.fp) != 0) {
         throw std::runtime_error("Failed flushing GGUF cache file '" + part_path + "': " + std::strerror(errno));
     }
+#ifdef _WIN32
+    ::_commit(fileno(guard.fp));
+#else
     ::fsync(fileno(guard.fp));
+#endif
     std::fclose(guard.fp);
     guard.fp = nullptr;
 

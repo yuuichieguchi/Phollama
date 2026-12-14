@@ -26,7 +26,9 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
-#if !defined(_WIN32)
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/resource.h>
 #endif
 #include <vector>
@@ -37,11 +39,15 @@ std::atomic<phollama::HttpServer*> g_active_server{nullptr};
 std::atomic<phollama::InferenceEngine*> g_active_run_engine{nullptr};
 std::atomic<int> g_received_signal{0};
 std::atomic<int> g_signal_count{0};
+#ifdef _WIN32
+void (*g_prev_sigint)(int) = nullptr;
+void (*g_prev_sigterm)(int) = nullptr;
+#else
 struct sigaction g_prev_sigint{};
 struct sigaction g_prev_sigterm{};
 bool g_sigint_saved = false;
 bool g_sigterm_saved = false;
-
+#endif
 void handle_signal(int sig) {
     g_received_signal.store(sig, std::memory_order_relaxed);
     const int count = g_signal_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -59,15 +65,25 @@ void handle_signal(int sig) {
 void install_signal_handlers() {
     g_received_signal.store(0, std::memory_order_relaxed);
     g_signal_count.store(0, std::memory_order_relaxed);
+#ifdef _WIN32
+    g_prev_sigint = std::signal(SIGINT, handle_signal);
+    g_prev_sigterm = std::signal(SIGTERM, handle_signal);
+#else
     struct sigaction sa{};
     sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0; // Explicitly omit SA_RESTART so blocking syscalls wake cleanly
     g_sigint_saved = (::sigaction(SIGINT, &sa, &g_prev_sigint) == 0);
     g_sigterm_saved = (::sigaction(SIGTERM, &sa, &g_prev_sigterm) == 0);
+#endif
+
 }
 
 void restore_signal_handlers() {
+#ifdef _WIN32
+    if (g_prev_sigint != SIG_ERR) std::signal(SIGINT, g_prev_sigint);
+    if (g_prev_sigterm != SIG_ERR) std::signal(SIGTERM, g_prev_sigterm);
+#else
     if (g_sigint_saved) {
         ::sigaction(SIGINT, &g_prev_sigint, nullptr);
         g_sigint_saved = false;
@@ -76,6 +92,8 @@ void restore_signal_handlers() {
         ::sigaction(SIGTERM, &g_prev_sigterm, nullptr);
         g_sigterm_saved = false;
     }
+#endif
+
 }
 
 struct ActiveServerGuard {
@@ -502,6 +520,9 @@ static void raise_nofile_limit() {
 
 int main(int argc, char** argv) {
     raise_nofile_limit();
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     try {
         if (argc < 2) {
             print_usage();
@@ -849,7 +870,11 @@ int main(int argc, char** argv) {
             }
             if (registry.model_count() == 0 && model_paths.empty()) {
                 const char* ollama_env = std::getenv("OLLAMA_MODELS");
+#ifdef _WIN32
+                const char* home = std::getenv("USERPROFILE");
+#else
                 const char* home = std::getenv("HOME");
+#endif
                 std::string ollama_dir = (ollama_env && *ollama_env)
                                              ? std::string(ollama_env)
                                              : ((home && *home) ? (std::string(home) + "/.ollama/models") : "");

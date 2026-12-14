@@ -7,13 +7,41 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace phollama {
 
 namespace {
+
+void* map_readonly(int fd, size_t size) {
+#ifdef _WIN32
+    auto file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) return nullptr;
+    void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size);
+    CloseHandle(mapping);
+    return view;
+#else
+    void* view = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    return view == MAP_FAILED ? nullptr : view;
+#endif
+}
+
+void unmap_file(void* view, size_t size) {
+#ifdef _WIN32
+    (void)size;
+    UnmapViewOfFile(view);
+#else
+    ::munmap(view, size);
+#endif
+}
 
 constexpr char PHUF_MAGIC[4] = {'P', 'H', 'U', 'F'};
 constexpr uint32_t PHUF_VERSION = 1;
@@ -185,8 +213,8 @@ PhufFile& PhufFile::operator=(PhufFile&& other) noexcept {
 }
 
 void PhufFile::close() {
-    if (mmap_addr_ != nullptr && mmap_addr_ != MAP_FAILED) {
-        ::munmap(mmap_addr_, mmap_size_);
+    if (mmap_addr_ != nullptr) {
+        unmap_file(mmap_addr_, mmap_size_);
     }
     if (fd_ >= 0) {
         ::close(fd_);
@@ -215,8 +243,8 @@ void PhufFile::open(const std::string& path) {
         throw std::runtime_error("Invalid or empty PHUF file: " + path);
     }
     mmap_size_ = static_cast<size_t>(st.st_size);
-    mmap_addr_ = ::mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (mmap_addr_ == MAP_FAILED) {
+    mmap_addr_ = map_readonly(fd_, mmap_size_);
+    if (mmap_addr_ == nullptr) {
         ::close(fd_);
         fd_ = -1;
         mmap_addr_ = nullptr;
@@ -629,8 +657,8 @@ void convert_safetensors_dir_to_phuf(const std::string& in_dir,
         throw std::runtime_error("Invalid safetensors file: " + st_path);
     }
     size_t file_size = static_cast<size_t>(st.st_size);
-    void* addr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (addr == MAP_FAILED) {
+    void* addr = map_readonly(fd, file_size);
+    if (addr == nullptr) {
         ::close(fd);
         throw std::runtime_error("mmap failed on " + st_path);
     }
@@ -690,12 +718,12 @@ void convert_safetensors_dir_to_phuf(const std::string& in_dir,
             raw_tensors.push_back(std::move(rt));
         }
     } catch (...) {
-        ::munmap(addr, file_size);
+        unmap_file(addr, file_size);
         ::close(fd);
         throw;
     }
 
-    ::munmap(addr, file_size);
+    unmap_file(addr, file_size);
     ::close(fd);
 
     write_phuf_file(out_path, cfg, tok, raw_tensors, target_dtype);

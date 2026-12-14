@@ -1,0 +1,67 @@
+name: Windows x86-64
+on:
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and package with LLVM-MinGW
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ninja || brew install ninja
+          compiler=llvm-mingw-20261202-ucrt-macos-universal
+          curl -fsSL --retry 3 "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$compiler.tar.xz" -o "$compiler.tar.xz"
+          echo "cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa  $compiler.tar.xz" | shasum -a 256 -c -
+          tar xf "$compiler.tar.xz"
+          export PATH="$PWD/$compiler/bin:$PATH"
+          ./scripts/build-windows.sh
+          ./scripts/package-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/phollama-windows-x86_64.zip*
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist
+      - shell: pwsh
+        run: ./tests/windows.ps1
+
+  publish:
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+      - name: Attach the tested package to the matching release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum -c phollama-windows-x86_64.zip.sha256
+          gh release upload "$TAG" phollama-windows-x86_64.zip{,.sha256} --repo "$GITHUB_REPOSITORY"

@@ -20,7 +20,7 @@ std::string strip_latest_tag(const std::string& s) {
 }
 
 std::string path_stem(const std::string& path) {
-    size_t slash = path.find_last_of('/');
+    size_t slash = path.find_last_of("/\\");
     std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
     size_t dot = base.find_last_of('.');
     if (dot != std::string::npos && dot > 0) return base.substr(0, dot);
@@ -28,7 +28,7 @@ std::string path_stem(const std::string& path) {
 }
 
 std::string path_basename(const std::string& path) {
-    size_t slash = path.find_last_of('/');
+    size_t slash = path.find_last_of("/\\");
     return (slash == std::string::npos) ? path : path.substr(slash + 1);
 }
 

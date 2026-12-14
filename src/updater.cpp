@@ -14,10 +14,13 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#ifndef _WIN32
 #include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 #include <stdexcept>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -25,11 +28,9 @@
 #include <mach-o/dyld.h>
 #endif
 
-#if defined(PHOLLAMA_HAS_CURL)
+#if defined(PHOLLAMA_HAS_CURL) && !defined(_WIN32)
 #include <curl/curl.h>
 #endif
-
-extern char** environ;
 
 namespace fs = std::filesystem;
 
@@ -169,7 +170,7 @@ struct ScopedTempDir {
     ScopedTempDir& operator=(const ScopedTempDir&) = delete;
 };
 
-#if defined(PHOLLAMA_HAS_CURL)
+#if defined(PHOLLAMA_HAS_CURL) && !defined(_WIN32)
 std::once_flag g_updater_curl_init;
 
 size_t write_string_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -257,6 +258,7 @@ void http_download_file(const std::string& url, const std::string& dest_path) {
 }
 #endif
 
+#ifndef _WIN32
 void extract_tar_gz_member(const std::string& archive_path,
                            const std::string& dest_dir,
                            const std::string& member_name) {
@@ -348,6 +350,7 @@ void install_binary_atomic(const std::string& src_path, const std::string& targe
     }
 }
 
+#endif
 } // namespace
 
 bool parse_semver(std::string_view s, SemVer& out) {
@@ -486,7 +489,11 @@ std::string resolve_self_executable_path() {
 UpdateResult run_self_update(
     const UpdateOptions& opts,
     const std::function<void(std::string_view)>& on_status) {
-#if !defined(PHOLLAMA_HAS_CURL)
+#ifdef _WIN32
+    (void)opts;
+    (void)on_status;
+    throw std::runtime_error("To update on Windows, close Phollama and run install.ps1 again.");
+#elif !defined(PHOLLAMA_HAS_CURL)
     (void)opts;
     (void)on_status;
     throw std::runtime_error(

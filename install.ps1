@@ -1,55 +1,50 @@
-# Phollama Windows Installer (PowerShell)
-$ErrorActionPreference = "Stop"
-
-$Repo = "yuuichieguchi/Phollama"
-$InstallDir = Join-Path $env:LOCALAPPDATA "Phollama\bin"
-$Version = if ($env:PHOLLAMA_VERSION) { $env:PHOLLAMA_VERSION } else { "latest" }
-
-Write-Host "Installing Phollama for Windows x86_64..." -ForegroundColor Cyan
-
-if ($Version -eq "latest") {
-    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "Phollama-Installer" }
-    $Tag = $Release.tag_name
-} else {
-    $Tag = $Version
-}
-
-$Artifact = "phollama-windows-x86_64.zip"
-$DownloadUrl = "https://github.com/$Repo/releases/download/$Tag/$Artifact"
-$SumsUrl = "https://github.com/$Repo/releases/download/$Tag/SHA256SUMS.txt"
-
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("phollama-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
-
-try {
-    $ZipPath = Join-Path $TmpDir $Artifact
-    Write-Host "Downloading $DownloadUrl ..."
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath
-
-    $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
-    Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath
-    $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match [regex]::Escape($Artifact) } | Select-Object -First 1
-    if ($ExpectedLine) {
-        $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
-        $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ActualHash -ne $ExpectedHash) {
-            throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash"
+# Install the native x86-64 CPU build in the current user's profile.
+& {
+    $ErrorActionPreference = 'Stop'
+    $repo = 'yuuichieguchi/Phollama'
+    $artifact = 'phollama-windows-x86_64.zip'
+    $installDir = Join-Path $env:LOCALAPPDATA 'Phollama\bin'
+    $version = $env:PHOLLAMA_VERSION
+    $selector = 'latest'
+    if ($version -and $version -ne 'latest') {
+        if ($version -notmatch '^v?\d+\.\d+\.\d+([+-][\w.-]+)?$') { throw 'Invalid PHOLLAMA_VERSION' }
+        $selector = 'tags/v' + $version.TrimStart('v')
+    }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$selector"
+    $names = @($release.assets.name)
+    if ($names -notcontains $artifact -or $names -notcontains "$artifact.sha256") {
+        throw "Release $($release.tag_name) has no complete Windows package. Check https://github.com/$repo/releases."
+    }
+    $base = "https://github.com/$repo/releases/download/$($release.tag_name)"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp $artifact
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$artifact.sha256" -OutFile "$zip.sha256"
+        $line = (Get-Content -Raw -LiteralPath "$zip.sha256").Trim()
+        if ($line -notmatch ('^([0-9a-f]{64})  ' + [regex]::Escape($artifact) + '$')) {
+            throw 'Invalid Windows checksum file.'
         }
-        Write-Host "SHA-256 verified: $ActualHash" -ForegroundColor Green
+        $expected = $Matches[1]
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$artifact" -OutFile $zip
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Windows package SHA-256 mismatch.'
+        }
+        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+        $exe = Join-Path $tmp 'Phollama.exe'
+        $reported = & $exe --version
+        if ($LASTEXITCODE -ne 0 -or ($reported -split ' ')[1] -ne $release.tag_name) {
+            throw "The downloaded executable did not report $($release.tag_name)."
+        }
+        New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+        Copy-Item -LiteralPath $exe -Destination $installDir -Force
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (($userPath -split ';') -notcontains $installDir) {
+            [Environment]::SetEnvironmentVariable('Path', "$installDir;$userPath", 'User')
+        }
+        if (($env:Path -split ';') -notcontains $installDir) { $env:Path = "$installDir;$env:Path" }
+        Write-Host "Installed $reported in $installDir"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
-
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
-    Copy-Item (Join-Path $TmpDir "Phollama.exe") (Join-Path $InstallDir "Phollama.exe") -Force
-
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not ($UserPath -split ";" | Where-Object { $_ -eq $InstallDir })) {
-        $NewPath = if ([string]::IsNullOrEmpty($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
-        [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-        $env:Path = "$env:Path;$InstallDir"
-    }
-
-    Write-Host "Phollama $Tag installed to $InstallDir\Phollama.exe" -ForegroundColor Green
-} finally {
-    Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

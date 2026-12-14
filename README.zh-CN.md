@@ -1,90 +1,87 @@
-<div align="center">
-
 # Phollama
 
-**单二进制 C++20 本地大模型推理服务器 — 超越 Strata 与 Ollama 的极致性能**
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [安装](#安装) · [从源码构建](#从源码构建)
 
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](#从源码构建)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#安装)
+Phollama 是用 C++20 编写的本地语言模型推理服务器。你可以在浏览器或终端中对话，也可以将编程工具接入本地 HTTP 服务。Web UI 内置于可执行文件中，下载模型后即可离线对话。
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors 目录和 Ollama 清单。[PHOTON](https://arxiv.org/html/2512.20687v2) 后端支持 `.phuf` 和 `.photon` 模型。
 
-</div>
+## 快速上手
 
-**Phollama** 是一个零运行时依赖的独立 C++20 本地大模型推理服务器，将静态链接的 `llama.cpp`（Metal / CUDA / Vulkan / HIP）、原生 **PHOTON** 引擎（[arXiv:2512.20687v2](https://arxiv.org/html/2512.20687v2)）、**内置 Web UI（`GET /`）**、**Prometheus `/metrics`**、硬件诊断 **`Phollama doctor`** 以及 8 大编程智能体一键连接器 **`Phollama connect`** 编译进单个原生可执行文件——无 Python、无 Electron、零遥测。
-
-![Phollama v0.7.0 内置 Web UI 在 Apple M1 Pro 32GB 上以 1.0x 实时运行 Qwen4-35B-A3B（45.4–59.7 tok/s）](assets/phollama-demo.gif)
-
-> **`v0.6.3` 实测亮点（`qwen4:35b-a3b` / Apple M1 Pro 32 GiB / 外置 USB SSD）**：
-> 冷启动日英双语 3 轮对话（`Phollama serve --fast --moe-quant q2_k --tui` + `Phollama chat`）达到 **`45.43 / 53.24 / 48.87 tok/s`**（均值 **`49.18 tok/s`**，推测解码接受率 `66.6% / 90.9% / 83.1%`，`Process Mem 14.98 GiB`，`RSS 15.11 GiB`，`Swap +0`）；`Phollama bench` 最高达 **`50.87 tok/s`**。
-
----
-
-## 核心基准测试：Phollama vs. Strata
-
-![Phollama vs Strata 基准测试对比](assets/phollama-vs-strata-benchmark.png)
-
-Apple M1 Pro（32 GiB 统一内存），外置 USB SSD，12 工具 MomongaAI GBNF 负载（`temp=0`, `max_tokens=128`），对比 **Phollama（`17.28 GiB` 无损 NVFP4, `--moe-cache-mib 4096`）** 与 **Strata（`v0.1.77-metal`, `8.00 GiB` 有损 Q2/Q3）**：
-
-| 指标 | Strata (`v0.1.77-metal`) | Phollama（无损 NVFP4） | Phollama 优势 |
-| :--- | :---: | :---: | :---: |
-| **服务启动（冷启动 / 重启）** | `161.33 s` / `108.03 s` | **`72.60 s`** / **`71.08 s`** | **快 2.22x / 1.52x** |
-| **冷预填充（`CASE_A_COLD`）** | `160.22 s` (`31.1 tok/s`) | **`60.97 s`** (**`74.3 tok/s`**) | **快 2.63x** |
-| **冷解码（`CASE_A_COLD`）** | `39.81 s` (`3.20 tok/s`, MTP `58.8%`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `84.2%`) | **更高精度且更快** |
-| **热增量预填充（`CASE_B_WARM`）** | `34.66 s` (`3.1 tok/s`) | **`13.38 s`** (**`3.8 tok/s`**) | **快 2.59x** |
-| **热解码（`CASE_B_WARM`）** | `96.91 s` (`1.30 tok/s`, MTP `65.4%`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `91.0%`) | **快 2.27x** |
-| **重启磁盘 KV 恢复（`CASE_C`）** | `192.45 s` 预填充（`199.78 s` 总耗时） | **`18.38 s`** 预填充（**`60.26 s`** 总耗时） | **预填充快 10.5x / 总耗时快 3.32x** |
-| **系统 VM 换出次数** | `13,436,590` | **`238,296`** | **降低 > 56x** |
-
----
-
-## 60 秒快速上手
+在搭载 Apple Silicon 的 Mac 上执行以下命令。如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。
 
 ```sh
-Phollama serve
-```
-
-在浏览器打开 **`http://127.0.0.1:11435/`**，选择模型（自动发现 `~/.phollama/models` 与 `~/.ollama/models`，也可在 **Models** 中一键拉取），即可开始对话。
-
-## 内置 Web UI、模型目录与编程智能体连接（`v0.7.0`）
-
-### 内置 Web UI（`GET /`、`/ui`，可通过 `--no-ui` 禁用）
-
-运行 `Phollama serve` 即可访问直接编译进单个二进制文件的零依赖离线深/浅色 SPA：
-
-- **对话与实时代码预览（Live Code Preview）**：支持 SSE 流式输出、`localStorage` 多会话侧边栏（新建、搜索、删除）、单条消息 `Copy` / `Edit` / `Regenerate`、拖拽与 `+` 文件附件（上限 `512 KB`）、可折叠 `<think>` 推理块、输入法友好的 `Enter` 发送，以及支持 `html` / `svg` / `js` / `javascript` 代码块在分栏沙盒 `<iframe>` 中一键 **Preview**。
-- **双模型同屏竞技场（Arena）**：点击顶栏 **Arena** 选择 **Model A** 与 **Model B**，同一提示词同时流式输出并左右分栏对比。
-- **浏览器内模型管理（`GET /v1/catalog`、`POST /v1/models/pull`）**：点击 **Models** 查看本机硬件信息与精选目录的 RAM 适配评级（`Optimal` / `Tight` / `TooLarge`），支持按短别名或 HuggingFace 仓库一键流式拉取并显示进度条。
-- **实时遥测 HUD 与推理控制**：实时展示 `Online`/`Offline` 连接状态、Decode `tok/s` + SVG 折线图、`Spec Accept %`、`Process Mem`、`Active Slots`、`KV Hits` 徽章；提供 `Clear KV`、`Stop`（`POST /v1/cancel`）、`Thinking Budget`（`Auto (Within Max Tok)` / `Off` / `256` / `1024` / `4096`，自动启用 `answer_room: true` 防止思考耗尽 `max_tokens`）、`Temp`、`Max Tok` 与 `System Prompt` 预设。
-- **Connect Agents 弹窗**：直接复制 8 大主流编程智能体与客户端的接入命令和 Base URL。
-
-### 硬件诊断与 8 大工具连接 CLI（`doctor` / `connect`）
-
-```sh
-# 检测 CPU / RAM / GPU / 磁盘并按内存适配度推荐模型与启动参数
-Phollama doctor [--json] [--models-dir <dir>]
-
-# 自动检测 PATH 中的工具并输出可复制配置（或按工具筛选）
-Phollama connect [tool] [--url http://127.0.0.1:11435] [--model <name>] [--api-key <key>] [--json]
-```
-
-支持的 `[tool]`：`claude-code`（Claude Code）、`codex`（OpenAI Codex CLI）、`opencode`（OpenCode）、`cursor`（Cursor IDE）、`cline`（Cline / Roo Code）、`aider`（Aider）、`openclaw`（OpenClaw）与 `ollama`（Ollama 兼容客户端）。详见 [编程智能体连接指南 (EN)](docs/CODING_AGENTS.md)。
-
-### 局域网安全、可观测性与跨平台安装
-
-- **默认本地回环与 `--access lan`**：默认仅监听 `127.0.0.1`；使用 `--access lan` 时自动生成加密 API 密钥（`phk_...`）并进行恒定时间 `Authorization: Bearer` / `x-api-key` 校验，同时提供防 DNS 重绑定的 `Host` 校验（`403 Forbidden`）与严格按需开启的 `--cors-origin <origin>`。
-- **就绪探针与 Prometheus 指标**：提供 `GET /ready` 与 OpenMetrics 格式的 `GET /metrics`。
-- **Windows 与 Docker**：新增 Windows x86_64 PowerShell 安装脚本 [`install.ps1`](install.ps1)（`irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex`）以及 [`Dockerfile`](Dockerfile) / [`docker-compose.yml`](docker-compose.yml)。
-
-## 安装与从源码构建
-
-```sh
-# macOS (Apple Silicon) 预编译安装
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
+```
 
-# 从源码构建
+请根据你的情况**选择一种**启动方式。
+
+### 已有本地模型
+
+将示例路径替换为 GGUF 文件、SafeTensors 目录或 Ollama 清单的实际路径。
+
+```sh
+Phollama serve /path/to/model.gguf --port 11435
+```
+
+### 首次下载模型
+
+从 Hugging Face 下载小型模型 Qwen2.5-Coder 0.5B Instruct，保存到当前目录，再指定该文件启动服务器。
+
+```sh
+Phollama pull hf://Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M --out ./qwen-coder.gguf
+Phollama serve ./qwen-coder.gguf --port 11435
+```
+
+### 在 32 GB Mac 上运行 35B MoE 模型
+
+以下示例直接使用已有的 Ollama 清单，并在加载时量化权重。请按模型的存储位置修改路径。
+
+```sh
+Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
+```
+
+## 开始对话
+
+保持服务器运行，在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)。也可以在另一个终端中执行 `Phollama chat`。要停止服务器，请在启动它的终端中按 Ctrl+C。
+
+![Phollama 内置 Web UI 对话与代码展示](assets/phollama-demo.gif)
+
+*这段演示以原速展示了在 M1 Pro Mac（32 GB 内存，外置 USB SSD）上的两轮浏览器对话。正式的对话性能测试在终端中使用三轮英文对话，详见[基准测试指南](docs/BENCHMARKS.md)。*
+
+- **Chat** 将对话历史保存在浏览器中，支持文件附件以及 HTML、SVG 和 JavaScript 预览。
+- **Models** 可查看模型的预计内存需求和下载进度。下载需要网络连接和支持 libcurl 的构建版本。
+- **Arena** 可并排比较两个模型对同一问题的回答。启动时用 `--model ./a.gguf --model ./b.gguf` 注册两个模型。
+- **Thinking Budget** 用于调整推理预算。监控面板显示内存占用、缓存命中情况和草稿令牌接受率。
+
+## 连接编程工具
+
+`Phollama doctor` 根据硬件配置推荐模型。`Phollama connect` 可显示 Claude Code、Codex CLI、OpenCode、Cursor、Cline、Aider、OpenClaw 和 Ollama 兼容客户端的连接配置。
+
+```sh
+Phollama doctor --json
+Phollama connect
+Phollama connect codex --url http://127.0.0.1:11435
+```
+
+如需使用 Ollama 兼容接口，请在启动时加上 `--ollama-compat`。服务器默认监听 `127.0.0.1`。使用 `--access lan` 开放局域网访问时，若未指定 `--api-key`，服务器会自动生成密钥。监控接口包括 `GET /ready`、`GET /metrics` 和 `GET /v1/telemetry`。
+
+## 安装
+
+- **macOS** 可用 `Phollama update --check` 检查更新，再执行 `Phollama update` 安装更新。
+- **Windows x86-64** 使用 CPU 版本。v0.7.0 仅发布了 macOS 二进制文件。请先在[发布页](https://github.com/yuuichieguchi/Phollama/releases)确认存在 `phollama-windows-x86_64.zip` 和配套的 `.sha256` 文件，再使用 [PowerShell 安装程序](install.ps1)。也可以参考 [Windows 构建与测试指南](docs/WINDOWS.md)。
+- **Docker** 用户可在包含子模块的仓库中将模型放入 `./models`，然后运行 `docker compose up --build -d`。
+
+## 从源码构建
+
+在 macOS 和 Linux 上，请先安装 Git、Make、CMake 3.20 或更高版本、支持 C++20 的编译器和 libcurl 开发文件。
+
+```sh
 git clone --recursive https://github.com/yuuichieguchi/Phollama.git
 cd Phollama
-make -j && make test
+make -j
+make test
+./build/Phollama --version
 ```
+
+[架构](docs/ARCHITECTURE.md) · [编程工具配置](docs/CODING_AGENTS.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE)

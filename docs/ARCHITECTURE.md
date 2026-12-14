@@ -1,0 +1,46 @@
+# Phollama Architecture
+
+Phollama embeds its Web UI and inference engines in a C++20 executable. The standard Apple Silicon build uses Metal and Accelerate. The [Windows build](WINDOWS.md) uses CPU inference, Winsock and Schannel.
+
+## High-Level System Overview
+
+```mermaid
+flowchart TB
+    CLI["CLI: doctor | pull | serve | run | chat | top | connect | bench"]
+    CLI --> Server["HTTP/1.1 + SSE Server (src/server.cpp)"]
+    Server --> Security["Security Layer (src/security.cpp)<br/>DNS-Rebinding Defense · Constant-Time Auth · Strict Opt-In CORS"]
+    Server --> WebUI["Embedded Web UI (src/webui.cpp)<br/>GET / · /ui · /favicon.svg · Sandboxed Live Preview"]
+    Server --> Metrics["Observability (src/telemetry.cpp + src/security.cpp)<br/>GET /metrics (Prometheus) · /v1/telemetry · --tui"]
+    Server --> APIs["Multi-Protocol Router<br/>OpenAI Chat & Responses · Anthropic Messages · Ollama"]
+    APIs --> Registry["ModelRegistry (src/registry.cpp)<br/>LRU Lifecycle · Zero-Copy Manifest Loading"]
+    Registry --> Llama["LlamaEngine (src/llama_engine.cpp)<br/>Metal MLX NVFP4/MXFP8 · Direct-I/O PLE Cache · Disk Radix KV · MTP"]
+    Registry --> Photon["PhotonEngine (src/photon.cpp)<br/>Hierarchical .phuf (RecGen / HierGen) · Accelerate AMX + NEON"]
+```
+
+## Core Subsystems
+
+### 1. Dual Inference Engines
+- **Statically Linked `llama.cpp` Engine (`src/llama_engine.cpp`, `src/safetensors_gguf.cpp`)**:
+  - Loads `.gguf`, HuggingFace SafeTensors directories, and Ollama manifests (`nvfp4` / `mxfp8` / GGUF) for supported model architectures.
+  - **Embedded Metal MLX Kernels**: Native `MLX_NVFP4` and `MLX_MXFP8` dequantization/GEMV/MMA kernels compiled directly into the binary.
+  - **Direct-I/O Expert & PLE Streaming**: Sector-aligned (4 KiB) `F_NOCACHE=1` direct-I/O cache (`256 MiB`, 8 workers, single-flight prefetch coalescing) with RAM-resident PLE `.scale` (`1.19 GiB`) on supported Macs.
+  - **Persistent Disk Radix KV Cache (`src/kv_disk_cache.cpp`)**: Prefix-keyed KV states persisted across server restarts.
+  - **Adaptive Speculative Decoding**: Combines Multi-Token Prediction (MTP) and O(1) N-gram speculative drafting.
+- **Native PHOTON Engine (`src/photon.cpp`, `src/phuf.cpp`)**:
+  - Implements hierarchical multi-resolution autoregressive generation (`RecGen` and `HierGen`, Theorem A.6 equivalence) with Apple `Accelerate` AMX/BLAS and ARM NEON acceleration.
+
+### 2. Embedded Web UI (`src/webui.cpp`)
+- Served directly from `GET /`, `GET /ui`, and `GET /favicon.svg`. Local chat works offline. Remote model downloads require network access.
+- Features: real-time SSE streaming chat, collapsible `<think>` reasoning accordion, Markdown rendering with copy buttons, split-pane **Live Code Preview** in a sandboxed `<iframe sandbox="allow-scripts">`, live `/v1/telemetry` HUD with SVG tok/s sparkline, and an interactive Coding Agent Connect modal.
+
+### 3. Hardware Profiler & Curated Catalog (`src/catalog.cpp`)
+- Cross-platform detection (macOS `sysctl`/Metal unified memory, Linux `/proc/meminfo` & GPU probes, Windows GlobalMemoryStatusEx).
+- Evaluates 9 curated models (`qwen2.5-coder:0.5b` through `deepseek-r1:32b`) against available working memory (`Optimal` / `Tight` / `TooLarge`) and resolves short aliases automatically in `Phollama pull`.
+
+### 4. Security & Observability (`src/security.cpp`, `src/server.cpp`)
+- **Localhost by default**: Binds to `127.0.0.1:11435`.
+- **`--access lan`**: Switches bind address to `0.0.0.0` and auto-generates a 128-bit cryptographic API key (`phk_<32 hex>`).
+- **Constant-Time Auth**: All Bearer and `x-api-key` checks use `constant_time_equals()` to prevent timing side-channels.
+- **DNS-Rebinding Defense**: Validates HTTP `Host` headers against the bound address/loopback aliases, returning `403 Forbidden` on mismatched hosts.
+- **Strict Opt-In CORS**: No `Access-Control-Allow-Origin` header is emitted unless `--cors-origin <origin>` is explicitly configured.
+- **Prometheus `/metrics`**: Exposes OpenMetrics-compatible counters and gauges for request volume, generated tokens, decode throughput, KV cache hits, MoE cache stats, MTP acceptance, and RSS memory.

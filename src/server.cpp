@@ -8,7 +8,6 @@
 #include "phollama/webui.hpp"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -20,20 +19,13 @@
 #include <deque>
 #include <fcntl.h>
 #include <mutex>
-#include <netinet/in.h>
-#if !defined(_WIN32)
-#include <netinet/tcp.h>
-#endif
-#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #if defined(__APPLE__)
 #include <sys/event.h>
 #endif
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <thread>
-#include <unistd.h>
+#include "socket_io.hpp"
 
 namespace phollama {
 
@@ -42,10 +34,10 @@ namespace {
 constexpr const char* kCorsAllowHeaders =
     "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, OpenAI-Beta";
 
-bool write_all(int fd, std::string_view data) {
+bool write_all(Socket fd, std::string_view data) {
     size_t written = 0;
     while (written < data.size()) {
-        ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+        ssize_t n = stream_write(fd, data.data() + written, data.size() - written);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -58,7 +50,7 @@ bool write_all(int fd, std::string_view data) {
 
 class AsyncSseWriter {
 public:
-    AsyncSseWriter(int out_fd,
+    AsyncSseWriter(Socket out_fd,
                    std::mutex& write_mtx,
                    std::shared_ptr<std::atomic<bool>> cancel_flag)
         : out_fd_(out_fd),
@@ -133,7 +125,7 @@ private:
         }
     }
 
-    int out_fd_ = -1;
+    Socket out_fd_ = -1;
     std::mutex& write_mtx_;
     std::shared_ptr<std::atomic<bool>> cancel_flag_;
     std::mutex q_mtx_;
@@ -146,8 +138,8 @@ private:
 
 class ClientDisconnectWatcher {
 public:
-    ClientDisconnectWatcher(int in_fd,
-                            int out_fd,
+    ClientDisconnectWatcher(Socket in_fd,
+                            Socket out_fd,
                             std::shared_ptr<std::atomic<bool>> cancel_flag,
                             std::mutex* out_mtx = nullptr,
                             std::atomic<bool>* first_token_seen = nullptr,
@@ -232,8 +224,10 @@ private:
 #else
             while (!stop_.load(std::memory_order_acquire) &&
                    !cancel_flag_->load(std::memory_order_relaxed)) {
-                struct pollfd pfd{in_fd_, POLLHUP | POLLERR, 0};
-                if (::poll(&pfd, 1, 100) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                pollfd pfd{};
+                pfd.fd = in_fd_;
+                pfd.events = 0;
+                if (poll_sockets(&pfd, 1, 100) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
                     cancel_flag_->store(true, std::memory_order_release);
                     break;
                 }
@@ -249,8 +243,10 @@ private:
         while (!stop_.load(std::memory_order_acquire) &&
                !cancel_flag_->load(std::memory_order_relaxed)) {
             if (!saw_peer_fin) {
-                struct pollfd pfd{in_fd_, POLLIN | POLLHUP | POLLERR, 0};
-                int pr = ::poll(&pfd, 1, 200);
+                pollfd pfd{};
+                pfd.fd = in_fd_;
+                pfd.events = POLLIN;
+                int pr = poll_sockets(&pfd, 1, 200);
                 if (pr > 0) {
                     if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
                         cancel_flag_->store(true, std::memory_order_release);
@@ -258,7 +254,7 @@ private:
                     }
                     if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
                         char b = 0;
-                        ssize_t r = ::recv(in_fd_, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                        ssize_t r = socket_recv(in_fd_, &b, 1, peek_flags);
                         if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                             cancel_flag_->store(true, std::memory_order_release);
                             break;
@@ -302,8 +298,8 @@ private:
         }
     }
 
-    int in_fd_ = -1;
-    int out_fd_ = -1;
+    Socket in_fd_ = -1;
+    Socket out_fd_ = -1;
     bool is_unix_sock_ = false;
     std::shared_ptr<std::atomic<bool>> cancel_flag_;
     std::mutex* out_mtx_ = nullptr;
@@ -336,12 +332,12 @@ struct HttpRequest {
     std::string body;
 };
 
-bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req, const std::atomic<bool>* stop_flag) {
+bool read_http_request(Socket fd, std::string& carry_buf, HttpRequest& req, const std::atomic<bool>* stop_flag) {
     char tmp[4096];
     size_t header_end = carry_buf.find("\r\n\r\n");
 
     while (header_end == std::string::npos) {
-        ssize_t n = ::read(fd, tmp, sizeof(tmp));
+        ssize_t n = stream_read(fd, tmp, sizeof(tmp));
         if (n < 0) {
             if (errno == EINTR) {
                 if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
@@ -389,7 +385,7 @@ bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req, const s
     if (content_length > 64 * 1024 * 1024) return false;
     size_t body_offset = header_end + 4;
     while (carry_buf.size() < body_offset + content_length) {
-        ssize_t n = ::read(fd, tmp, sizeof(tmp));
+        ssize_t n = stream_read(fd, tmp, sizeof(tmp));
         if (n < 0) {
             if (errno == EINTR) {
                 if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
@@ -406,7 +402,7 @@ bool read_http_request(int fd, std::string& carry_buf, HttpRequest& req, const s
     return true;
 }
 
-void send_raw_response(int fd, int status, std::string_view status_text,
+void send_raw_response(Socket fd, int status, std::string_view status_text,
                        std::string_view content_type, const std::string& body,
                        bool keep_alive, std::string_view cors_origin = "") {
     std::ostringstream oss;
@@ -425,14 +421,14 @@ void send_raw_response(int fd, int status, std::string_view status_text,
     write_all(fd, oss.str());
 }
 
-void send_json_response(int fd, int status, std::string_view status_text,
+void send_json_response(Socket fd, int status, std::string_view status_text,
                         const JsonValue& payload, bool keep_alive,
                         std::string_view cors_origin = "") {
     send_raw_response(fd, status, status_text, "application/json; charset=utf-8",
                       payload.dump(), keep_alive, cors_origin);
 }
 
-void send_openai_error(int fd, int status, std::string_view status_text,
+void send_openai_error(Socket fd, int status, std::string_view status_text,
                        std::string_view message, std::string_view type,
                        std::string_view code, bool keep_alive,
                        std::string_view cors_origin = "") {
@@ -445,7 +441,7 @@ void send_openai_error(int fd, int status, std::string_view status_text,
     send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive, cors_origin);
 }
 
-void send_anthropic_error(int fd, int status, std::string_view status_text,
+void send_anthropic_error(Socket fd, int status, std::string_view status_text,
                           std::string_view message, std::string_view err_type,
                           bool keep_alive, std::string_view cors_origin = "") {
     JsonObject err;
@@ -1053,8 +1049,8 @@ GenerationResult run_engine_watched(
     const InferenceEngine& engine,
     const std::vector<uint32_t>& prompt_ids,
     SamplingParams& sp,
-    int in_fd,
-    int out_fd,
+    Socket in_fd,
+    Socket out_fd,
     bool* cancelled_out = nullptr,
     std::mutex* out_mtx = nullptr,
     std::atomic<bool>* first_token_seen = nullptr,
@@ -1435,6 +1431,9 @@ HttpServer::~HttpServer() {
 }
 
 void HttpServer::init_wake_pipe() {
+#ifdef _WIN32
+    // WSAPoll cannot wait on a pipe. The accept loop checks the stop flag every 100 ms.
+#else
     int fds[2] = {-1, -1};
     if (::pipe(fds) == 0) {
         for (int fd : fds) {
@@ -1450,6 +1449,8 @@ void HttpServer::init_wake_pipe() {
         wake_read_fd_ = fds[0];
         wake_write_fd_.store(fds[1], std::memory_order_release);
     }
+#endif
+
 }
 
 void HttpServer::close_wake_pipe() {
@@ -1466,8 +1467,8 @@ void HttpServer::close_wake_pipe() {
 void HttpServer::close_listener() {
     std::lock_guard<std::mutex> lock(listener_mutex_);
     if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
+        ::shutdown(listen_fd_, shutdown_both);
+        close_socket(listen_fd_);
         listen_fd_ = -1;
     }
     if (unix_socket_bound_ && !cfg_.unix_socket_path.empty()) {
@@ -1501,7 +1502,7 @@ void HttpServer::shutdown_active_clients() {
     std::lock_guard<std::mutex> lock(workers_mutex_);
     for (const auto& w : workers_) {
         if (w && w->client_fd >= 0) {
-            ::shutdown(w->client_fd, SHUT_RDWR);
+            ::shutdown(w->client_fd, shutdown_both);
         }
     }
 }
@@ -1526,6 +1527,7 @@ void HttpServer::bind_listener() {
     std::lock_guard<std::mutex> lock(listener_mutex_);
     if (cfg_.stdio_mode || listen_fd_ >= 0) return;
 
+    init_sockets();
     if (!cfg_.unix_socket_path.empty()) {
         ::unlink(cfg_.unix_socket_path.c_str());
         listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1535,13 +1537,13 @@ void HttpServer::bind_listener() {
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         if (cfg_.unix_socket_path.size() >= sizeof(addr.sun_path)) {
-            ::close(listen_fd_);
+            close_socket(listen_fd_);
             listen_fd_ = -1;
             throw std::runtime_error("Unix socket path too long: " + cfg_.unix_socket_path);
         }
         std::strncpy(addr.sun_path, cfg_.unix_socket_path.c_str(), sizeof(addr.sun_path) - 1);
         if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::close(listen_fd_);
+            close_socket(listen_fd_);
             listen_fd_ = -1;
             throw std::runtime_error("bind(AF_UNIX) failed on " + cfg_.unix_socket_path);
         }
@@ -1552,18 +1554,22 @@ void HttpServer::bind_listener() {
             throw std::runtime_error("socket(AF_INET) failed");
         }
         int opt = 1;
+#ifdef _WIN32
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
         ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(cfg_.port);
         if (::inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) != 1) {
-            ::close(listen_fd_);
+            close_socket(listen_fd_);
             listen_fd_ = -1;
             throw std::runtime_error("Invalid IPv4 bind address: " + cfg_.host);
         }
         if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::close(listen_fd_);
+            close_socket(listen_fd_);
             listen_fd_ = -1;
             throw std::runtime_error("bind(AF_INET) failed on " + cfg_.host + ":" + std::to_string(cfg_.port));
         }
@@ -1577,7 +1583,7 @@ void HttpServer::bind_listener() {
     }
 
     if (::listen(listen_fd_, 64) != 0) {
-        ::close(listen_fd_);
+        close_socket(listen_fd_);
         listen_fd_ = -1;
         if (unix_socket_bound_ && !cfg_.unix_socket_path.empty()) {
             ::unlink(cfg_.unix_socket_path.c_str());
@@ -1596,6 +1602,10 @@ void HttpServer::run() {
 
     running_.store(true, std::memory_order_release);
     if (cfg_.stdio_mode) {
+#ifdef _WIN32
+        _setmode(STDIN_FILENO, _O_BINARY);
+        _setmode(STDOUT_FILENO, _O_BINARY);
+#endif
         serve_stream(STDIN_FILENO, STDOUT_FILENO, /*keep_alive=*/true);
         running_.store(false, std::memory_order_release);
         return;
@@ -1605,7 +1615,7 @@ void HttpServer::run() {
     while (!stop_requested_.load(std::memory_order_acquire)) {
         reap_finished_workers();
 
-        int lfd = -1;
+        Socket lfd = -1;
         {
             std::lock_guard<std::mutex> lock(listener_mutex_);
             lfd = listen_fd_;
@@ -1615,14 +1625,14 @@ void HttpServer::run() {
         pollfd pfds[2]{};
         pfds[0].fd = lfd;
         pfds[0].events = POLLIN;
-        nfds_t nfds = 1;
+        unsigned nfds = 1;
         if (wake_read_fd_ >= 0) {
             pfds[1].fd = wake_read_fd_;
             pfds[1].events = POLLIN;
             nfds = 2;
         }
 
-        int pr = ::poll(pfds, nfds, -1);
+        int pr = poll_sockets(pfds, nfds, nfds == 2 ? -1 : 100);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -1641,7 +1651,7 @@ void HttpServer::run() {
             continue;
         }
 
-        int client_fd = ::accept(lfd, nullptr, nullptr);
+        Socket client_fd = ::accept(lfd, nullptr, nullptr);
         if (client_fd < 0) {
             if (stop_requested_.load(std::memory_order_acquire)) break;
             continue;
@@ -1658,7 +1668,7 @@ void HttpServer::run() {
 #endif
         std::lock_guard<std::mutex> lock(workers_mutex_);
         if (stop_requested_.load(std::memory_order_acquire)) {
-            ::close(client_fd);
+            close_socket(client_fd);
             break;
         }
         auto entry = std::make_unique<WorkerEntry>();
@@ -1674,7 +1684,7 @@ void HttpServer::run() {
                 std::lock_guard<std::mutex> lk(workers_mutex_);
                 raw->client_fd = -1;
             }
-            ::close(client_fd);
+            close_socket(client_fd);
             raw->finished.store(true, std::memory_order_release);
         });
     }
@@ -1713,7 +1723,7 @@ void HttpServer::stop() {
     }
 }
 
-bool HttpServer::serve_stream(int in_fd, int out_fd, bool keep_alive) const {
+bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) const {
     struct ScopedActiveConn {
         std::atomic<uint32_t>& counter;
         explicit ScopedActiveConn(std::atomic<uint32_t>& c) : counter(c) {

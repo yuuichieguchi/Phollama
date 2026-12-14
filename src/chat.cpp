@@ -12,19 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
-#include <netdb.h>
 #if !defined(_WIN32)
-#include <netinet/in.h>
 #include <netinet/tcp.h>
 #endif
-#include <poll.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <termios.h>
-#include <unistd.h>
+#include "socket_io.hpp"
+#include "console_io.hpp"
 
 namespace phollama {
 namespace {
@@ -45,16 +39,25 @@ public:
     explicit ScopedChatSigintHandler(bool enable) {
         if (!enable) return;
         g_chat_sigint_idle.store(false, std::memory_order_relaxed);
+#ifdef _WIN32
+        prev_ = std::signal(SIGINT, handle_chat_sigint);
+        installed_ = prev_ != SIG_ERR;
+#else
         struct sigaction sa{};
         sa.sa_handler = handle_chat_sigint;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = 0; // Omit SA_RESTART so blocking stdin reads wake on Ctrl-C
         installed_ = (::sigaction(SIGINT, &sa, &prev_) == 0);
+#endif
     }
 
     ~ScopedChatSigintHandler() {
         if (installed_) {
+#ifdef _WIN32
+            std::signal(SIGINT, prev_);
+#else
             ::sigaction(SIGINT, &prev_, nullptr);
+#endif
         }
     }
 
@@ -62,7 +65,11 @@ public:
     ScopedChatSigintHandler& operator=(const ScopedChatSigintHandler&) = delete;
 
 private:
+#ifdef _WIN32
+    void (*prev_)(int) = nullptr;
+#else
     struct sigaction prev_{};
+#endif
     bool installed_ = false;
 };
 
@@ -103,8 +110,9 @@ size_t trailing_tag_prefix_len(std::string_view buf, std::string_view tag) {
     return 0;
 }
 
-int connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, std::string& err_out) {
-    int fd = -1;
+Socket connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, std::string& err_out) {
+    init_sockets();
+    Socket fd = -1;
     if (!cfg.socket_path.empty()) {
         fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) {
@@ -118,14 +126,14 @@ int connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, 
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         if (cfg.socket_path.size() >= sizeof(addr.sun_path)) {
-            ::close(fd);
+            close_socket(fd);
             err_out = "Unix socket path too long";
             return -1;
         }
         std::strncpy(addr.sun_path, cfg.socket_path.c_str(), sizeof(addr.sun_path) - 1);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             err_out = std::string("connect failed: ") + std::strerror(errno);
-            ::close(fd);
+            close_socket(fd);
             return -1;
         }
     } else {
@@ -146,12 +154,9 @@ int connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, 
             int one = 1;
             ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-            timeval tv{};
-            tv.tv_sec = 2;
-            tv.tv_usec = 0;
-            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            set_timeout(fd, SO_SNDTIMEO, 2);
             if (set_short_timeouts) {
-                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                set_timeout(fd, SO_RCVTIMEO, 2);
             }
             if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
 #if !defined(_WIN32) && defined(TCP_NODELAY)
@@ -160,7 +165,7 @@ int connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, 
 #endif
                 break;
             }
-            ::close(fd);
+            close_socket(fd);
             fd = -1;
         }
         ::freeaddrinfo(res);
@@ -171,15 +176,12 @@ int connect_remote_socket(const RemoteChatConfig& cfg, bool set_short_timeouts, 
     }
 
     if (set_short_timeouts) {
-        timeval tv{};
-        tv.tv_sec = 3;
-        tv.tv_usec = 0;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        set_timeout(fd, SO_RCVTIMEO, 3);
     }
     return fd;
 }
 
-bool send_all_fd(int fd, std::string_view data, std::string& err_out) {
+bool send_all_fd(Socket fd, std::string_view data, std::string& err_out) {
     size_t sent = 0;
     while (sent < data.size()) {
 #ifdef MSG_NOSIGNAL
@@ -187,7 +189,7 @@ bool send_all_fd(int fd, std::string_view data, std::string& err_out) {
 #else
         int flags = 0;
 #endif
-        ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+        ssize_t n = socket_send(fd, data.data() + sent, data.size() - sent, flags);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             err_out = std::string("send failed: ") + std::strerror(errno);
@@ -286,7 +288,7 @@ bool http_request_simple(const RemoteChatConfig& cfg,
     resp_body_out.clear();
     err_out.clear();
 
-    int fd = connect_remote_socket(cfg, true, err_out);
+    Socket fd = connect_remote_socket(cfg, true, err_out);
     if (fd < 0) return false;
 
     std::ostringstream req;
@@ -304,14 +306,14 @@ bool http_request_simple(const RemoteChatConfig& cfg,
     if (!body.empty()) req << body;
 
     if (!send_all_fd(fd, req.str(), err_out)) {
-        ::close(fd);
+        close_socket(fd);
         return false;
     }
 
     std::string raw;
     char buf[8192];
     while (true) {
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        ssize_t n = socket_recv(fd, buf, sizeof(buf), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -320,7 +322,7 @@ bool http_request_simple(const RemoteChatConfig& cfg,
         raw.append(buf, static_cast<size_t>(n));
         if (raw.size() > 8ULL * 1024ULL * 1024ULL) break;
     }
-    ::close(fd);
+    close_socket(fd);
 
     size_t hdr_end = raw.find("\r\n\r\n");
     size_t sep_len = 4;
@@ -578,7 +580,7 @@ public:
         std::string req_body = JsonValue(std::move(payload)).dump();
 
         std::string conn_err;
-        int fd = connect_remote_socket(cfg_, /*set_short_timeouts=*/false, conn_err);
+        Socket fd = connect_remote_socket(cfg_, /*set_short_timeouts=*/false, conn_err);
         if (fd < 0) {
             out.error = conn_err;
             return out;
@@ -597,7 +599,7 @@ public:
         req << "\r\n" << req_body;
 
         if (!send_all_fd(fd, req.str(), conn_err)) {
-            ::close(fd);
+            close_socket(fd);
             out.error = conn_err;
             return out;
         }
@@ -749,8 +751,10 @@ public:
                 break;
             }
 
-            struct pollfd pfd{fd, POLLIN, 0};
-            int pr = ::poll(&pfd, 1, 50);
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = poll_sockets(&pfd, 1, 50);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 out.error = std::string("poll failed: ") + std::strerror(errno);
@@ -758,7 +762,7 @@ public:
             }
             if (pr == 0) continue;
 
-            ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
+            ssize_t n = socket_recv(fd, rbuf, sizeof(rbuf), 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 out.error = std::string("recv failed: ") + std::strerror(errno);
@@ -797,7 +801,7 @@ public:
             }
         }
 
-        ::close(fd);
+        close_socket(fd);
 
         if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
             out.cancelled = true;
@@ -992,6 +996,9 @@ class ScopedChatRawInput {
 public:
     ScopedChatRawInput() {
         if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return;
+#ifdef _WIN32
+        if (!console_.enable()) return;
+#else
         if (::tcgetattr(STDIN_FILENO, &orig_) != 0) return;
 
         termios raw = orig_;
@@ -1000,7 +1007,7 @@ public:
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 0;
         if (::tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return;
-
+#endif
         active_ = true;
         const char* bp_on = "\x1b[?2004h";
         (void)::write(STDOUT_FILENO, bp_on, std::strlen(bp_on));
@@ -1010,7 +1017,9 @@ public:
         if (!active_) return;
         const char* bp_off = "\x1b[?2004l";
         (void)::write(STDOUT_FILENO, bp_off, std::strlen(bp_off));
+#ifndef _WIN32
         ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_);
+#endif
         active_ = false;
     }
 
@@ -1020,16 +1029,27 @@ public:
     ScopedChatRawInput& operator=(const ScopedChatRawInput&) = delete;
 
 private:
+#ifdef _WIN32
+    WindowsConsole console_;
+#else
     termios orig_{};
+#endif
     bool active_ = false;
 };
 
 int query_tty_cols() {
+#ifdef _WIN32
+    int cols = 80, rows = 24;
+    console_size(cols, rows);
+    return cols;
+#else
     struct winsize ws{};
     if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
         return std::max<int>(20, static_cast<int>(ws.ws_col));
     }
     return 80;
+#endif
+
 }
 
 void write_stdout_fd_all(std::string_view s) {
@@ -1179,8 +1199,7 @@ ChatLineStatus read_tty_line(std::string& line_out,
 
     while (!finished) {
         const int timeout_ms = pending.empty() ? -1 : 25;
-        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, timeout_ms);
+        int pr = wait_console(timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             status = ChatLineStatus::Eof;
@@ -1196,7 +1215,7 @@ ChatLineStatus read_tty_line(std::string& line_out,
         }
 
         char rbuf[256];
-        ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof(rbuf));
+        ssize_t n = read_console(rbuf, sizeof(rbuf));
         if (n < 0) {
             if (errno == EINTR) continue;
             status = ChatLineStatus::Eof;

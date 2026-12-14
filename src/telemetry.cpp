@@ -19,8 +19,12 @@
 #include <sys/sysctl.h>
 #endif
 
-#if !defined(_WIN32)
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 namespace phollama {
@@ -461,6 +465,18 @@ SystemMetrics SystemMetricsSampler::sample() {
     if (::proc_pid_rusage(::getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ru)) == 0) {
         m.disk_read_bytes_total = static_cast<uint64_t>(ru.ri_diskio_bytesread);
     }
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS process{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &process, sizeof(process))) {
+        m.rss_bytes = process.WorkingSetSize;
+        m.phys_footprint_bytes = m.rss_bytes;
+    }
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory)) {
+        m.sys_mem_total_bytes = memory.ullTotalPhys;
+        m.sys_mem_used_bytes = memory.ullTotalPhys - memory.ullAvailPhys;
+    }
 #elif defined(__linux__)
     {
         std::ifstream statm("/proc/self/statm");
@@ -562,9 +578,12 @@ void clear_engine_logs() {
 }
 
 ScopedStderrCapture::ScopedStderrCapture() {
-#if !defined(_WIN32)
     int pipefd[2] = {-1, -1};
+#ifdef _WIN32
+    if (::_pipe(pipefd, 4096, _O_BINARY | _O_NOINHERIT) != 0) {
+#else
     if (::pipe(pipefd) != 0) {
+#endif
         return;
     }
     saved_stderr_fd_ = ::dup(STDERR_FILENO);
@@ -615,11 +634,9 @@ ScopedStderrCapture::ScopedStderrCapture() {
         }
         ::close(rfd);
     });
-#endif
 }
 
 ScopedStderrCapture::~ScopedStderrCapture() {
-#if !defined(_WIN32)
     set_log_capture_enabled(false);
     if (active_) {
         std::fflush(stderr);
@@ -633,7 +650,6 @@ ScopedStderrCapture::~ScopedStderrCapture() {
         }
         active_ = false;
     }
-#endif
 }
 
 } // namespace phollama

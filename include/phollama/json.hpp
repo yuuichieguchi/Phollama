@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
@@ -21,10 +22,8 @@ public:
     JsonValue() : data_(nullptr) {}
     JsonValue(std::nullptr_t) : data_(nullptr) {}
     JsonValue(bool b) : data_(b) {}
-    JsonValue(int v) : data_(static_cast<int64_t>(v)) {}
-    JsonValue(int64_t v) : data_(v) {}
-    JsonValue(uint64_t v) : data_(static_cast<int64_t>(v)) {}
-    JsonValue(size_t v) : data_(static_cast<int64_t>(v)) {}
+    template<std::integral T>
+    JsonValue(T v) : data_(static_cast<int64_t>(v)) {}
     JsonValue(double v) : data_(v) {}
     JsonValue(const char* s) : data_(std::string(s)) {}
     JsonValue(std::string s) : data_(std::move(s)) {}

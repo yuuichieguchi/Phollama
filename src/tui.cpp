@@ -13,14 +13,9 @@
 #include <cstring>
 #include <ctime>
 #include <iomanip>
-#include <netdb.h>
-#include <poll.h>
 #include <sstream>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <termios.h>
-#include <unistd.h>
+#include "socket_io.hpp"
+#include "console_io.hpp"
 
 namespace phollama {
 namespace {
@@ -36,11 +31,14 @@ constexpr uint32_t kColHeaderBg = tui_rgb(22, 32, 46);
 constexpr uint32_t kColTabActiveBg = tui_rgb(44, 78, 112);
 constexpr uint32_t kColSelBg = tui_rgb(36, 52, 74);
 
+#ifndef _WIN32
 std::atomic<bool> g_tui_winch{false};
 
 void handle_winch(int) {
     g_tui_winch.store(true, std::memory_order_relaxed);
 }
+
+#endif
 
 int64_t steady_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -117,7 +115,11 @@ std::string fmt_epoch_hms(int64_t epoch_ms) {
     if (epoch_ms <= 0) return "--:--:--";
     std::time_t tt = static_cast<std::time_t>(epoch_ms / 1000);
     std::tm tm_now{};
+#ifdef _WIN32
+    localtime_s(&tm_now, &tt);
+#else
     localtime_r(&tt, &tm_now);
+#endif
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
     return std::string(buf);
@@ -167,6 +169,9 @@ class ScopedTerminalMode {
 public:
     ScopedTerminalMode() {
         if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return;
+#ifdef _WIN32
+        if (!console_.enable()) return;
+#else
         if (::tcgetattr(STDIN_FILENO, &orig_) != 0) return;
 
         termios raw = orig_;
@@ -181,7 +186,7 @@ public:
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = 0;
         winch_saved_ = (::sigaction(SIGWINCH, &sa, &prev_winch_) == 0);
-
+#endif
         active_ = true;
         const char* enter_seq = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
         (void)::write(STDOUT_FILENO, enter_seq, std::strlen(enter_seq));
@@ -191,10 +196,12 @@ public:
         if (!active_) return;
         const char* exit_seq = "\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l";
         (void)::write(STDOUT_FILENO, exit_seq, std::strlen(exit_seq));
+#ifndef _WIN32
         ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_);
         if (winch_saved_) {
             ::sigaction(SIGWINCH, &prev_winch_, nullptr);
         }
+#endif
         active_ = false;
     }
 
@@ -204,13 +211,20 @@ public:
     ScopedTerminalMode& operator=(const ScopedTerminalMode&) = delete;
 
 private:
+#ifdef _WIN32
+    WindowsConsole console_;
+#else
     termios orig_{};
     struct sigaction prev_winch_{};
     bool winch_saved_ = false;
+#endif
     bool active_ = false;
 };
 
 void query_terminal_size(int& cols, int& rows) {
+#ifdef _WIN32
+    console_size(cols, rows);
+#else
     struct winsize ws{};
     if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
         cols = static_cast<int>(ws.ws_col);
@@ -219,6 +233,17 @@ void query_terminal_size(int& cols, int& rows) {
         cols = 100;
         rows = 30;
     }
+#endif
+
+}
+
+bool terminal_resized(int& cols, int& rows) {
+#ifndef _WIN32
+    if (!g_tui_winch.exchange(false, std::memory_order_relaxed)) return false;
+#endif
+    int old_cols = cols, old_rows = rows;
+    query_terminal_size(cols, rows);
+    return old_cols != cols || old_rows != rows;
 }
 
 enum class KeyAction {
@@ -397,7 +422,8 @@ bool http_client_request(const RemoteTuiConfig& cfg,
     body_out.clear();
     err_out.clear();
 
-    int fd = -1;
+    init_sockets();
+    Socket fd = -1;
     if (!cfg.socket_path.empty()) {
         fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) {
@@ -407,14 +433,14 @@ bool http_client_request(const RemoteTuiConfig& cfg,
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         if (cfg.socket_path.size() >= sizeof(addr.sun_path)) {
-            ::close(fd);
+            close_socket(fd);
             err_out = "Unix socket path too long";
             return false;
         }
         std::strncpy(addr.sun_path, cfg.socket_path.c_str(), sizeof(addr.sun_path) - 1);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             err_out = std::string("connect failed: ") + std::strerror(errno);
-            ::close(fd);
+            close_socket(fd);
             return false;
         }
     } else {
@@ -431,15 +457,12 @@ bool http_client_request(const RemoteTuiConfig& cfg,
         for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
             fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
             if (fd < 0) continue;
-            timeval tv{};
-            tv.tv_sec = 1;
-            tv.tv_usec = 0;
-            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            set_timeout(fd, SO_RCVTIMEO, 1);
+            set_timeout(fd, SO_SNDTIMEO, 1);
             if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
                 break;
             }
-            ::close(fd);
+            close_socket(fd);
             fd = -1;
         }
         ::freeaddrinfo(res);
@@ -449,10 +472,7 @@ bool http_client_request(const RemoteTuiConfig& cfg,
         }
     }
 
-    timeval tv{};
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    set_timeout(fd, SO_RCVTIMEO, 2);
 
     std::ostringstream req;
     req << method << " " << path << " HTTP/1.1\r\n"
@@ -468,10 +488,10 @@ bool http_client_request(const RemoteTuiConfig& cfg,
     std::string req_str = req.str();
     size_t sent = 0;
     while (sent < req_str.size()) {
-        ssize_t n = ::send(fd, req_str.data() + sent, req_str.size() - sent, 0);
+        ssize_t n = socket_send(fd, req_str.data() + sent, req_str.size() - sent, 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
-            ::close(fd);
+            close_socket(fd);
             err_out = "send failed";
             return false;
         }
@@ -481,7 +501,7 @@ bool http_client_request(const RemoteTuiConfig& cfg,
     std::string raw;
     char buf[8192];
     while (true) {
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        ssize_t n = socket_recv(fd, buf, sizeof(buf), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -490,7 +510,7 @@ bool http_client_request(const RemoteTuiConfig& cfg,
         raw.append(buf, static_cast<size_t>(n));
         if (raw.size() > 8ULL * 1024ULL * 1024ULL) break;
     }
-    ::close(fd);
+    close_socket(fd);
 
     size_t hdr_end = raw.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
@@ -1435,17 +1455,15 @@ int run_server_tui(HttpServer& server, int refresh_ms) {
 
     std::string input_buf;
     while (!server.is_stop_requested()) {
-        if (g_tui_winch.exchange(false, std::memory_order_relaxed)) {
-            query_terminal_size(cols, rows);
+        if (terminal_resized(cols, rows)) {
             curr.resize(cols, rows);
         }
 
-        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, refresh_ms);
+        int pr = wait_console(refresh_ms);
         bool redraw_now = false;
-        if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+        if (pr > 0) {
             char rbuf[128];
-            ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof(rbuf));
+            ssize_t n = read_console(rbuf, sizeof(rbuf));
             if (n > 0) {
                 input_buf.append(rbuf, static_cast<size_t>(n));
                 while (!input_buf.empty()) {
@@ -1538,17 +1556,15 @@ int run_remote_tui(const RemoteTuiConfig& cfg) {
     std::string input_buf;
     int64_t last_poll_ms = steady_now_ms();
     while (true) {
-        if (g_tui_winch.exchange(false, std::memory_order_relaxed)) {
-            query_terminal_size(cols, rows);
+        if (terminal_resized(cols, rows)) {
             curr.resize(cols, rows);
         }
 
-        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 50);
+        int pr = wait_console(50);
         bool redraw_now = false;
-        if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+        if (pr > 0) {
             char rbuf[128];
-            ssize_t n = ::read(STDIN_FILENO, rbuf, sizeof(rbuf));
+            ssize_t n = read_console(rbuf, sizeof(rbuf));
             if (n > 0) {
                 input_buf.append(rbuf, static_cast<size_t>(n));
                 while (!input_buf.empty()) {

@@ -1,0 +1,97 @@
+# Phollama Benchmarks & Reproduction Guide
+
+## Interactive chat release protocol
+
+Use [record.py](../scripts/demo/record.py) with a cold server, an empty prompt cache and three previously unseen English prompts. Include ordinary conversation and use diverse vocabulary. Supply all three prompts explicitly because the demo configuration uses different prompts.
+
+```sh
+python3 scripts/demo/record.py --model "$MODEL" --serve-args="--fast --moe-quant q2_k" \
+  --prompt "$FIRST_PROMPT" --prompt "$SECOND_PROMPT" --prompt "$THIRD_PROMPT" \
+  --out dist/demo/interactive-chat.json
+```
+
+The recorder starts `Phollama serve --tui` and `Phollama chat`. Check that each answer is complete, natural English without repetition loops. Record each turn's prefill, decode rate and draft acceptance, the three-turn average, Process Mem, RSS and swap delta. Compare like-for-like runs on the same hardware and model. Check per-step latency as well as acceptance. The release threshold is an improvement of at least 2.00 tok/s over the current release on main, with no quality regression and zero additional swap.
+
+## Historical diagnostics
+
+The tables below cover different workloads, models and cache states. Keep these measurements separate from release results. The Web UI demo is a recording of two browser prompts.
+
+## 1. Phollama vs. Strata (Apple M1 Pro 32 GiB, External USB SSD)
+
+Workload: 12-tool MomongaAI GBNF agentic prompt (`temp=0`, `max_tokens=128`), comparing:
+- **Phollama**: `17.28 GiB` lossless NVFP4 (`--moe-cache-mib 4096`)
+- **Strata**: `v0.1.77-metal` (`8.00 GiB` lossy Q2/Q3)
+
+| Metric | Strata (`v0.1.77-metal`) | Phollama (Lossless NVFP4) | Speedup / Reduction |
+| :--- | :---: | :---: | :---: |
+| Server Boot (Cold) | `161.33 s` | **`72.60 s`** | **2.22x faster** |
+| Server Boot (Restart) | `108.03 s` | **`71.08 s`** | **1.52x faster** |
+| Cold Prefill (`CASE_A_COLD`) | `160.22 s` (`31.1 tok/s`, 4,976 tok) | **`60.97 s`** (**`74.3 tok/s`**, 4,531 tok) | **2.63x faster** |
+| Cold Decode (`CASE_A_COLD`) | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | **Higher MTP + faster** |
+| Cold Turn Wall (`CASE_A_COLD`) | `200.36 s` | **`99.84 s`** | **2.01x faster** |
+| Warm Diff Prefill (`CASE_B_WARM`) | `34.66 s` (`3.1 tok/s`, +109 tok) | **`13.38 s`** (**`3.8 tok/s`**, +51 tok) | **2.59x faster** |
+| Warm Decode (`CASE_B_WARM`) | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | **2.27x faster** |
+| Warm Turn Wall (`CASE_B_WARM`) | `131.76 s` | **`56.48 s`** | **2.33x faster** |
+| Restart Disk KV Resume (`CASE_C`) | `192.45 s` prefill (`0` cached, `199.78 s` wall) | **`18.38 s`** prefill (`4,506/4,534` hit, **`60.26 s`** wall) | **10.5x prefill / 3.32x wall** |
+| System VM Swapouts | `13,436,590` | **`238,296`** | **> 56x lower** |
+
+## 2. `v0.6.3` Cold 3-Turn Multilingual Live Chat (`qwen4:35b-a3b`)
+
+Hardware: Apple M1 Pro 32 GiB, external USB SSD.
+Command: `Phollama serve <qwen4:35b-a3b> --fast --moe-quant q2_k --tui` + `Phollama chat` (3 cold unseen Japanese + English turns):
+- Turn decode speeds: **`45.43 / 53.24 / 48.87 tok/s`** (average **`49.18 tok/s`**)
+- Speculative acceptance: **`66.6% / 90.9% / 83.1%`**
+- Memory footprint: **`Process Mem 14.98 GiB`**, **`RSS 15.11 GiB`**, **`Swap +0`**
+
+## 3. `Phollama bench` (`qwen4:35b-a3b`, M1 Pro 32 GiB)
+
+| Configuration | Cold | Warm (No-Spec) | Warm + MTP |
+| :--- | :---: | :---: | :---: |
+| `--fast --moe-quant q2_k` | `44.24 tok/s` | `35.82 tok/s` | **`50.87 tok/s`** (`73.1%` spec, `1.42x`) |
+| Default dense `--moe-quant q2_k` | `37.02 tok/s` | `25.24 tok/s` | `30.43 tok/s` |
+
+## 4. Additional Verified Models
+
+| Model / Engine | Configuration | Throughput |
+| :--- | :--- | :---: |
+| `Qwen2.5-Coder-1.5B-Q4_K_M` | CPU isolation | **`178.56 tok/s`** (`89.5%` N-gram spec, `2.64x` vs v0.5.0) |
+| `Qwen2.5-Coder-0.5B` | Standard | **`227.04 tok/s`** (`83.5%` spec) |
+| `qwen3.5:4b` | Standard | **`31.05 tok/s`** |
+| `gemma4:12b` | Standard | **`11.29 tok/s`** |
+| Native PHOTON `.phuf` (`Q8_0`) | `RecGen` / `HierGen` | **`65,482.93`** / **`55,689.49 tok/s`** |
+
+## CPU and KV cache diagnostics
+
+### KV Quantization, Radix Prefix Cache & Speculative Decoding (CPU Backend Isolation, Apple M1 Pro)
+
+Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draft `Qwen2.5-Coder-0.5B-Instruct-Q4_K_M` (`468.64 MiB`) on the **CPU backend (`Accelerate` AMX + ARM NEON)** to isolate P-core scheduling, quantized KV bandwidth, and speculative acceptance behavior (Metal GPU offload activates automatically in standard terminal sessions):
+
+| Configuration & Workload | Cold Prefill | Radix Prefix Cached | Decode Speed | Active KV & Speculative Metrics |
+| :--- | :--- | :--- | :--- | :--- |
+| **KV `f16` + `f16`** (`256` prompt + `96` gen) | `817.51 ms` | `36.05 ms` (**22.7x faster**) | `65.14 tok/s` | `9.60 MiB` (`1.00x` baseline) |
+| **KV `q8_0` + `q8_0`** (`256` prompt + `96` gen) | `861.02 ms` | `37.58 ms` (**22.9x faster**) | **`67.68 tok/s`** | `5.10 MiB` (**1.88x smaller**) |
+| **KV `q8_0` + `q4_0`** (`256` prompt + `96` gen) | `882.94 ms` | `39.64 ms` (**22.3x faster**) | `59.47 tok/s` | `3.90 MiB` (**2.46x smaller**) |
+| **N-gram Speculative (`bench`)** (`--spec-ngram`) | `440.76 ms` | `34.93 ms` (**12.6x faster**) | **`124.55 tok/s`** | `72` of `96` accepted (**75.0%**, **1.75x** vs `71.03 tok/s`) |
+| **N-gram Speculative (`run` C++20 edit)** (`--spec-ngram`) | `468.88 ms` | Cold (`0` of `157` tok) | **`132.65 tok/s`** | `77` of `96` accepted (**80.2%**, **2.45x** vs `54.13 tok/s`) |
+| **Companion Draft (`0.5B -> 1.5B`)** (`--draft-model`) | `517.99 ms` | `33.91 ms` (**15.3x faster**) | `68.27 tok/s` | `78` of `85` to `80` of `81` accepted (**91.8%–98.8%**) |
+
+### Apple Silicon P-Core Thread Scaling (`256` prompt + `64` gen, `f16` KV)
+
+| Thread Setting | Core Allocation on M1 Pro (8P + 2E) | Cold Prefill | Prefix Cached Prefill | Decode (Cold / Warm) |
+| :--- | :--- | :--- | :--- | :--- |
+| `--threads 10` | 8 P-cores + 2 E-cores (E-core barrier stall) | `1150.21 ms` | `348.99 ms` | `13.63` / `10.75 tok/s` |
+| Untuned Naive Default | `n_threads=8`, `n_threads_batch=10` (spills onto E-cores) | `1187.44 ms` | `96.30 ms` | `41.97` / `52.98 tok/s` |
+| `--threads 8` | All 8 P-cores (contends with OS scheduler) | `739.13 ms` | `38.31 ms` | `53.24` / `45.72 tok/s` |
+| `--threads 4` | 4 P-cores | `1069.12 ms` | `36.16 ms` | `60.22` / `57.88 tok/s` |
+| **Auto Default (`6`)** | **6 P-cores + 2 P-cores OS & IO headroom** | **`753.17 ms`** | **`24.14 ms` (31.2x)** | **`70.91` / `73.15 tok/s`** |
+
+### Per-Slot KV-Cache Footprint Scaling (`Qwen2.5-Coder-1.5B`, GQA `2` KV heads)
+
+| Context Window | Standard `F16` KV | `K=q8_0, V=q8_0` (1.88x) | `K=q8_0, V=q4_0` (2.46x) |
+| :--- | :--- | :--- | :--- |
+| `2,048` tokens | `56.00 MiB` | `29.75 MiB` | **`22.75 MiB`** |
+| `8,192` tokens | `224.00 MiB` | `119.00 MiB` | **`91.00 MiB`** |
+| `32,768` tokens | `896.00 MiB` | `476.00 MiB` | **`364.00 MiB`** |
+| `131,072` tokens | `3.50 GiB` | `1.86 GiB` | **`1.42 GiB`** |
+
+The companion-draft row used a 0.5B draft and a 1.5B target. Larger target models require their own measurements.
