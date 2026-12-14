@@ -18,66 +18,19 @@ Everything—including Metal shaders, `llama.cpp`, `Accelerate` kernels, and the
 
 > **Latest (`v0.7.0`)**: Zero-dependency Embedded Web UI (`GET /`, `/ui`) with persistent chat threads, 2-model side-by-side **Arena**, in-browser **Models** catalog & 1-click pull (`GET /v1/catalog`), live telemetry HUD, sandboxed Live Code Preview, `Thinking Budget` + automatic Answer Room, and 8-tool **Connect Agents** modal; plus `Phollama doctor`, `Phollama connect`, `--access lan` security (auto API key, DNS-rebinding defense, opt-in CORS), and Prometheus `GET /metrics` (`v0.6.3` engine achieves **`49.18 tok/s`** avg on genuinely cold unseen multilingual `qwen4:35b-a3b`).
 
-## Installation
-
-### Prebuilt Binary (Apple Silicon macOS)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
-```
-
-Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
-
-### Prebuilt Binary (Windows x86_64 PowerShell)
-
-```powershell
-irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
-```
-
-### Docker
-
-```sh
-docker compose up --build -d
-# or build directly from Dockerfile:
-docker build -t phollama:latest .
-docker run --rm -p 127.0.0.1:11435:11435 -v "$PWD/models:/models" phollama:latest
-```
-
-### Updating
-
-```sh
-Phollama update
-```
-
-Check for a new release without installing via `Phollama update --check` (or `sudo Phollama update` if installed in `/usr/local/bin`). Safe to run while `Phollama serve` is active (uses atomic binary replacement); restart `serve` when ready to apply the new version to the running server.
-
-### Build From Source
-
-Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
-
-```sh
-git clone --recursive https://github.com/yuuichieguchi/Phollama.git
-cd Phollama
-make -j
-make test
-```
-
-Zero-dependency PHOTON-only build (no `llama.cpp` required):
-
-```sh
-make photon-only
-make test-photon-only
-# or via CMake:
-cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
-```
-
 ## Quick Start
 
 ```sh
+# Install (Apple Silicon macOS)
+curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
+
+# Start the server & Embedded Web UI
 Phollama serve
 ```
 
 Open **`http://127.0.0.1:11435/`** in your browser, select a model (existing `~/.phollama/models` and `~/.ollama/models` are auto-discovered, or pull one in 1 click from **Models**), and start chatting.
+
+> For Windows (`install.ps1`), Docker, `Phollama update`, or building from source, see [Installation](#installation).
 
 ## Embedded Web UI, Model Catalog & Agent Connect (`v0.7.0`)
 
@@ -477,6 +430,59 @@ python3 scripts/export_pytorch_to_safetensors.py \
 
 ./build/Phollama convert --in ./photon_hf_dir --out ./photon-model-q8.phuf --quant q8_0
 ./build/Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical context compression."
+```
+
+## Installation
+
+### Prebuilt Binary (Apple Silicon macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
+```
+
+Optional overrides: `PHOLLAMA_VERSION=v0.3.0` to pin a release, or `PHOLLAMA_INSTALL_DIR=/usr/local/bin` to choose the install directory.
+
+### Prebuilt Binary (Windows x86_64 PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
+```
+
+### Docker
+
+```sh
+docker compose up --build -d
+# or build directly from Dockerfile:
+docker build -t phollama:latest .
+docker run --rm -p 127.0.0.1:11435:11435 -v "$PWD/models:/models" phollama:latest
+```
+
+### Updating
+
+```sh
+Phollama update
+```
+
+Check for a new release without installing via `Phollama update --check` (or `sudo Phollama update` if installed in `/usr/local/bin`). Safe to run while `Phollama serve` is active (uses atomic binary replacement); restart `serve` when ready to apply the new version to the running server.
+
+### Build From Source
+
+Full build (PHOTON + statically linked `llama.cpp` with embedded Metal GPU + `libcurl` pull support):
+
+```sh
+git clone --recursive https://github.com/yuuichieguchi/Phollama.git
+cd Phollama
+make -j
+make test
+```
+
+Zero-dependency PHOTON-only build (no `llama.cpp` required):
+
+```sh
+make photon-only
+make test-photon-only
+# or via CMake:
+cmake -B build_photon_only -DPHOLLAMA_ENABLE_LLAMACPP=OFF && cmake --build build_photon_only -j
 ```
 
 ## Releasing a New Version
