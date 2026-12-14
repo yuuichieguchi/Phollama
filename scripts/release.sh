@@ -29,11 +29,6 @@ if [ "${MODE}" = "--publish" ]; then
     fi
 
     BUMPED=0
-    if [ "${FILE_VER}" != "${VER}" ]; then
-        printf '%s\n' "${VER}" > VERSION
-        BUMPED=1
-    fi
-
     if ! grep -qE "^## \[${VER//./\\.}\]" CHANGELOG.md; then
         PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
         if [ -n "${PREV_TAG}" ]; then
@@ -46,8 +41,11 @@ if [ "${MODE}" = "--publish" ]; then
         fi
 
         TODAY="$(date +%Y-%m-%d)"
-        TMP_CL="$(mktemp)"
-        awk -v ver="${VER}" -v dt="${TODAY}" -v commits="${COMMITS}" '
+        TMP_CL="$(mktemp ./CHANGELOG.md.XXXXXX)"
+        trap 'rm -f "$TMP_CL"' EXIT
+        # macOS awk rejects literal newlines in -v assignments.
+        COMMITS="$COMMITS" awk -v ver="${VER}" -v dt="${TODAY}" '
+            BEGIN { commits = ENVIRON["COMMITS"] }
             !inserted && /^## \[/ {
                 print "## [" ver "] - " dt
                 print ""
@@ -67,7 +65,14 @@ if [ "${MODE}" = "--publish" ]; then
                 }
             }
         ' CHANGELOG.md > "${TMP_CL}"
+        chmod 644 "${TMP_CL}"
         mv "${TMP_CL}" CHANGELOG.md
+        trap - EXIT
+        BUMPED=1
+    fi
+
+    if [ "${FILE_VER}" != "${VER}" ]; then
+        printf '%s\n' "${VER}" > VERSION
         BUMPED=1
     fi
 
