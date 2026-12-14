@@ -42,20 +42,10 @@ Apple M1 Pro（32 GiB 统一内存），外置 USB SSD，12 工具 MomongaAI GBN
 ## 60 秒快速上手
 
 ```sh
-# 1. 检测硬件并获取内存适配的模型推荐
-Phollama doctor
-
-# 2. 使用短别名拉取精选模型（支持断点续传）
-Phollama pull qwen4:35b-a3b
-
-# 3. 启动服务器（内置 Web UI + OpenAI/Anthropic/Ollama API + Prometheus /metrics）
-Phollama serve --port 11435
-
-# 4. 打开内置 Web UI：http://127.0.0.1:11435/
-
-# 5. 一键连接 Claude Code、Codex CLI、OpenCode、Cursor、Cline、Aider、OpenClaw
-Phollama connect
+Phollama serve
 ```
+
+在浏览器打开 **`http://127.0.0.1:11435/`**，选择模型（自动发现 `~/.phollama/models` 与 `~/.ollama/models`，也可在 **Models** 中一键拉取），即可开始对话。
 
 ## 内置 Web UI、模型目录与编程智能体连接（`v0.7.0`）
 

@@ -28,19 +28,10 @@ Apple M1 Pro（32 GiB）、外付け USB SSD、12 ツール MomongaAI GBNF ワ�
 ## クイックスタート
 
 ```sh
-# 1. ハードウェア診断と推奨モデル表示
-Phollama doctor
-
-# 2. エイリアス指定でモデル取得
-Phollama pull qwen4:35b-a3b
-
-# 3. サーバー起動（内蔵 Web UI・OpenAI/Anthropic/Ollama API・Prometheus /metrics）
-Phollama serve --port 11435
-
-# 4. Web UI: http://127.0.0.1:11435/
-# 5. コーディングエージェント接続設定を表示
-Phollama connect
+Phollama serve
 ```
+
+ブラウザで **`http://127.0.0.1:11435/`** を開き、モデルを選択（`~/.phollama/models` や `~/.ollama/models` を自動検出、なければ **Models** から 1 クリックで取得）して会話を始めます。
 
 ## 内蔵 Web UI・モデル管理・エージェント連携（`v0.7.0`）
 
