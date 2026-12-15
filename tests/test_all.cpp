@@ -6934,6 +6934,559 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
 }
 
+void test_deepseek_v41_math_and_formats(const std::string& tmp_dir) {
+    std::cout << "[34/35] Testing DeepSeek-V4.1 math (Engram primes/PCG64/token_map, MXFP4, FP8 block32), 32GB auto-tune, and split-GGUF discovery...\n";
+
+    // 1. Engram primes: strictly unique across layers & ngrams
+    {
+        auto p = phollama::compute_dsv41_engram_primes(2, 3, 2, 16);
+        CHECK(p.size() == 8);
+        std::vector<uint64_t> expected = {17, 19, 17, 19, 23, 29, 23, 29};
+        // Wait: seen is shared globally across all layers & ngrams in deepseek41.py!
+        // So layer 0: (17, 19), (23, 29); layer 1: (31, 37), (41, 43).
+        expected = {17, 19, 23, 29, 31, 37, 41, 43};
+        CHECK(p == expected);
+    }
+
+    // 2. Engram multipliers: exact bit-for-bit NumPy SeedSequence + PCG64 + Lemire match
+    {
+        auto m = phollama::compute_dsv41_engram_multipliers({0, 1, 14, 15}, 4, 129280);
+        CHECK(m.size() == 16);
+        // Layer 0
+        CHECK(m[0] == 45443491765071ULL);
+        CHECK(m[1] == 19247704452697ULL);
+        CHECK(m[2] == 2923221340691ULL);
+        CHECK(m[3] == 1179150149823ULL);
+        // Layer 1
+        CHECK(m[4] == 58737837727525ULL);
+        CHECK(m[5] == 3709723095905ULL);
+        CHECK(m[6] == 27562777300965ULL);
+        CHECK(m[7] == 56710653182447ULL);
+        // Layer 14
+        CHECK(m[8] == 51904348776103ULL);
+        CHECK(m[9] == 39482587155911ULL);
+        CHECK(m[10] == 23700944747927ULL);
+        CHECK(m[11] == 63326921340579ULL);
+        // Layer 15
+        CHECK(m[12] == 22166238923025ULL);
+        CHECK(m[13] == 42939128327945ULL);
+        CHECK(m[14] == 41336139856257ULL);
+        CHECK(m[15] == 25248353063959ULL);
+        for (uint64_t v : m) CHECK((v & 1ULL) == 1ULL);
+    }
+
+    // 3. Engram token map normalization & partial UTF-8 handling
+    {
+        // "\xC3" encoded via ByteLevel: byte 0xC3 = 'Ã' (U+00C3), invalid UTF-8 by itself
+        std::vector<std::string> toks = {
+            "<｜User｜>",   // added special
+            "Hello",        // -> "hello"
+            "Ġhello",       // ByteLevel space + hello -> " hello" -> strip -> "hello" (merges!)
+            "  Foo  ",      // -> "foo"
+            "foo",          // merges with "  Foo  "
+            " ",            // single space preserved distinct from ""
+            "\xC3\x83",     // UTF-8 for U+00C3 (byte 0xC3 -> invalid lone lead byte -> \ufffd -> raw key!)
+            "\xEF\xBB\xBFusing", // leading U+FEFF BOM must stay distinct from "using"
+            "using"
+        };
+        std::vector<uint8_t> is_added = {1, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint32_t cvocab = 0;
+        auto tmap = phollama::compute_dsv41_engram_token_map(toks, is_added, true, &cvocab);
+        CHECK(tmap.size() == toks.size());
+        CHECK(tmap[1] == tmap[2]); // "Hello" and "Ġhello" merge
+        CHECK(tmap[3] == tmap[4]); // "  Foo  " and "foo" merge
+        CHECK(tmap[1] != tmap[3]);
+        CHECK(tmap[5] != tmap[1]); // " " distinct
+        CHECK(tmap[6] != tmap[1] && tmap[6] != tmap[5]); // invalid UTF-8 kept distinct
+        CHECK(tmap[7] != tmap[8]); // "\ufeffusing" stays distinct from "using"
+        CHECK(cvocab == 7);
+    }
+
+    // 4. MXFP4 repack & FP8 block32 E8M0 dequantization
+    {
+        // 32 elements: elem i = i & 0x0F (low nibble even, high nibble odd in packed[16])
+        std::vector<uint8_t> pk(16);
+        for (int i = 0; i < 16; ++i) {
+            uint8_t even = static_cast<uint8_t>((2 * i) & 0x0F);
+            uint8_t odd  = static_cast<uint8_t>((2 * i + 1) & 0x0F);
+            pk[i] = static_cast<uint8_t>(even | (odd << 4));
+        }
+        uint8_t sc[1] = {127}; // exp2(127 - 127) = 1.0
+        uint8_t blk[17]{};
+        phollama::repack_dsv4_mxfp4_to_ggml(pk.data(), sc, blk, 1, 32);
+        CHECK(blk[0] == 127);
+        for (int j = 0; j < 16; ++j) {
+            CHECK((blk[1 + j] & 0x0F) == static_cast<uint8_t>(j));
+            CHECK(((blk[1 + j] >> 4) & 0x0F) == static_cast<uint8_t>((j + 16) & 0x0F));
+        }
+
+        // FP8 block32 on non-multiple shape 40 x 48 (scale grid 2 x 2)
+        // F8_E4M3 0x38 = 1.0f, 0x30 = 0.5f; E8M0 128 = 2.0f, 126 = 0.5f
+        std::vector<uint8_t> fp8(40 * 48, 0x38);
+        fp8[35 * 48 + 40] = 0x30;
+        std::vector<uint8_t> fp8_sc = {128, 126, 127, 129};
+        std::vector<float> f32(40 * 48, 0.0f);
+        phollama::dequant_fp8_block32_e8m0(fp8.data(), fp8_sc.data(), f32.data(), 40, 48, 32, 32);
+        CHECK(std::fabs(f32[0] - 2.0f) < 1e-6f);
+        CHECK(std::fabs(f32[40] - 0.5f) < 1e-6f);
+        CHECK(std::fabs(f32[35 * 48 + 0] - 1.0f) < 1e-6f);
+        CHECK(std::fabs(f32[35 * 48 + 40] - (0.5f * 4.0f)) < 1e-6f);
+    }
+
+    // 5. 32 GB auto-tuning for ultra-large SafeTensors (495 GiB) & split GGUF (246 GiB)
+    {
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 495ULL * kGiB, 32ULL * kGiB);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.moe_quant == "none");
+            CHECK(lo.dense_quant == "q8_0");
+            CHECK(lo.moe_cache_mib == 8192);
+            CHECK(lo.lazy_mode == "on");
+            CHECK(lo.cache_type_k == "q8_0");
+            CHECK(lo.cache_type_v == "q8_0");
+            CHECK(lo.n_parallel == 1);
+            CHECK(lo.context_size == 4096);
+            CHECK(lo.n_batch == 32);
+        }
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, 246ULL * kGiB, 32ULL * kGiB);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.moe_quant == "none");
+            CHECK(lo.moe_cache_mib == 8192);
+            CHECK(lo.lazy_mode == "on");
+            CHECK(lo.cache_type_k == "q8_0");
+            CHECK(lo.n_batch == 32);
+        }
+        {
+            phollama::EngineLoadOptions lo;
+            lo.dense_quant = "none";
+            lo.moe_cache_mib = 4096;
+            lo.n_batch = 64;
+            phollama::ExplicitEngineOptions eo;
+            eo.dense_quant = true;
+            eo.moe_cache_mib = true;
+            eo.n_batch = true;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 495ULL * kGiB, 32ULL * kGiB);
+            CHECK(tr.applied);
+            CHECK(lo.dense_quant == "none");
+            CHECK(lo.moe_cache_mib == 4096);
+            CHECK(lo.n_batch == 64);
+            CHECK(lo.cpu_moe);
+        }
+    }
+
+    // 6. Split-GGUF shard probing + local discovery collapsing + doctor catalog
+    {
+        const std::string disc_dir = tmp_dir + "/dsv41_discovery";
+        std::filesystem::create_directories(disc_dir + "/MyModelST");
+        auto write_minimal_split_gguf = [](const std::string& path, bool with_meta, uint64_t pad_bytes) {
+            std::ofstream ofs(path, std::ios::binary);
+            const uint32_t magic = 0x46554747u;
+            const uint32_t ver = 3;
+            uint64_t tcnt = with_meta ? 1ULL : 0ULL;
+            uint64_t kvcnt = with_meta ? 3ULL : 0ULL;
+            ofs.write(reinterpret_cast<const char*>(&magic), 4);
+            ofs.write(reinterpret_cast<const char*>(&ver), 4);
+            ofs.write(reinterpret_cast<const char*>(&tcnt), 8);
+            ofs.write(reinterpret_cast<const char*>(&kvcnt), 8);
+            auto wstr = [&](const std::string& s) {
+                uint64_t l = s.size();
+                ofs.write(reinterpret_cast<const char*>(&l), 8);
+                ofs.write(s.data(), static_cast<std::streamsize>(l));
+            };
+            if (with_meta) {
+                uint32_t t_str = 8, t_u32 = 4;
+                wstr("general.architecture");
+                ofs.write(reinterpret_cast<const char*>(&t_str), 4);
+                wstr("deepseek41");
+                wstr("deepseek41.expert_count");
+                ofs.write(reinterpret_cast<const char*>(&t_u32), 4);
+                uint32_t ecnt = 384;
+                ofs.write(reinterpret_cast<const char*>(&ecnt), 4);
+                wstr("deepseek41.block_count");
+                ofs.write(reinterpret_cast<const char*>(&t_u32), 4);
+                uint32_t bcnt = 40;
+                ofs.write(reinterpret_cast<const char*>(&bcnt), 4);
+                wstr("blk.0.ffn_gate_exps.weight");
+                uint32_t nd = 3;
+                ofs.write(reinterpret_cast<const char*>(&nd), 4);
+                uint64_t dims[3] = {8, 8, 384};
+                ofs.write(reinterpret_cast<const char*>(dims), 24);
+                uint32_t gt = 39;
+                uint64_t off = 0;
+                ofs.write(reinterpret_cast<const char*>(&gt), 4);
+                ofs.write(reinterpret_cast<const char*>(&off), 8);
+            }
+            std::vector<char> pad(pad_bytes, 0);
+            ofs.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+        };
+        const std::string s1 = disc_dir + "/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00003.gguf";
+        const std::string s2 = disc_dir + "/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00003.gguf";
+        const std::string s3 = disc_dir + "/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00003.gguf";
+        write_minimal_split_gguf(s1, true, 100);
+        write_minimal_split_gguf(s2, false, 200);
+        write_minimal_split_gguf(s3, false, 300);
+
+        {
+            std::ofstream ofs(disc_dir + "/MyModelST/config.json");
+            ofs << "{\"architectures\":[\"DeepseekV41ForCausalLM\"]}";
+        }
+        write_safetensors_single(disc_dir + "/MyModelST/model-00001-of-00002.safetensors", "",
+                                 {{"a", "F32", {4}, std::vector<uint8_t>(16, 0)}});
+        write_safetensors_single(disc_dir + "/MyModelST/model-00002-of-00002.safetensors", "",
+                                 {{"b", "F32", {4}, std::vector<uint8_t>(16, 0)}});
+
+        auto meta = phollama::probe_model_metadata(s1);
+        const uint64_t sz1 = std::filesystem::file_size(s1);
+        const uint64_t sz2 = std::filesystem::file_size(s2);
+        const uint64_t sz3 = std::filesystem::file_size(s3);
+        CHECK(meta.architecture == "deepseek41");
+        CHECK(meta.weight_bytes == sz1 + sz2 + sz3);
+        CHECK(meta.extra_details.count("expert_count") && meta.extra_details.at("expert_count").as_int() == 384);
+        CHECK(meta.extra_details.count("is_moe") && meta.extra_details.at("is_moe").as_bool());
+
+        auto local = phollama::discover_local_models(disc_dir);
+        CHECK(local.size() == 2); // 1 collapsed split GGUF + 1 collapsed SafeTensors dir
+
+        CHECK(phollama::resolve_model_alias("deepseek-v4.1-flash") == "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:safetensors");
+        CHECK(phollama::resolve_model_alias("deepseek-v4.1-flash:iq2_xxs") == "hf:unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ2_XXS");
+        phollama::HardwareProfile hw32 = phollama::detect_hardware(disc_dir);
+        hw32.total_ram_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+        auto doc = phollama::format_doctor_report(hw32, phollama::recommend_models(hw32), local, true);
+        CHECK(doc.find("deepseek-v4.1-flash") != std::string::npos);
+        CHECK(doc.find("--moe-cache-mib 8192") != std::string::npos);
+    }
+}
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+void test_deepseek_v41_e2e_safetensors(const std::string& tmp_dir) {
+    std::cout << "[35/35] Testing end-to-end miniature DeepseekV41ForCausalLM SafeTensors load, Engram, MXFP4 MoE, dense_quant, chat, & decode...\n";
+
+    const std::string st_dir = tmp_dir + "/DeepSeek-V41-Mini";
+    std::filesystem::create_directories(st_dir);
+
+    const uint32_t vocab_size = 265;
+    const uint32_t n_embd = 256;
+    const uint32_t n_layers = 2;
+    const uint32_t n_heads = 4;
+    const uint32_t head_dim = 64;
+    const uint32_t qk_rope_dim = 32;
+    const uint32_t q_lora_rank = 64;
+    const uint32_t o_groups = 2;
+    const uint32_t o_lora_rank = 32;
+    const uint32_t hc_mult = 4;
+    const uint32_t hc_mix_dim = (2 + hc_mult) * hc_mult; // 24
+    const uint32_t hc_dim = hc_mult * n_embd;           // 1024
+    const uint32_t idx_heads = 2;
+    const uint32_t idx_dim = 64;
+    const uint32_t n_experts = 4;
+    const uint32_t moe_ff = 64;
+    const uint32_t engram_dim = 32;
+    const uint32_t engram_rows = 88; // primes for (n_layers=1, max_ngram=3, n_heads=2, engram_vocab=16) = 17+19+23+29
+
+    // Tokenizer with DeepSeek-V4 special tokens + ByteLevel ASCII/bytes
+    phollama::JsonObject vocab_obj;
+    phollama::JsonArray added_arr;
+    auto add_spec = [&](int id, const std::string& tok, bool special) {
+        vocab_obj[tok] = id;
+        phollama::JsonObject ao;
+        ao["id"] = id;
+        ao["content"] = tok;
+        ao["special"] = special;
+        added_arr.emplace_back(std::move(ao));
+    };
+    add_spec(0, "<unk>", true);
+    add_spec(1, "<｜begin▁of▁sentence｜>", true);
+    add_spec(2, "<｜end▁of▁sentence｜>", true);
+    add_spec(3, "<｜User｜>", true);
+    add_spec(4, "<｜Assistant｜>", true);
+    add_spec(5, "<think>", false);
+    add_spec(6, "</think>", false);
+    add_spec(7, "<｜SFT▁end▁of▁sentence｜>", true);
+    add_spec(8, "Ġ", false);
+    for (int i = 9; i < static_cast<int>(vocab_size); ++i) {
+        char ch = static_cast<char>('a' + ((i - 9) % 26));
+        std::string t(1 + ((i - 9) / 26), ch);
+        vocab_obj[t] = i;
+    }
+    uint32_t cvocab_actual = 0;
+    {
+        std::vector<std::string> raw_t(vocab_size);
+        std::vector<uint8_t> is_add(vocab_size, 0);
+        for (const auto& [k, v] : vocab_obj) {
+            int idx = static_cast<int>(v.as_int());
+            raw_t[static_cast<size_t>(idx)] = k;
+        }
+        for (int i = 0; i <= 8; ++i) is_add[static_cast<size_t>(i)] = 1;
+        (void)phollama::compute_dsv41_engram_token_map(raw_t, is_add, true, &cvocab_actual);
+    }
+    phollama::JsonObject tok_root;
+    phollama::JsonObject tok_mod;
+    tok_mod["type"] = "BPE";
+    tok_mod["vocab"] = std::move(vocab_obj);
+    phollama::JsonArray merges_arr;
+    merges_arr.emplace_back("a a");
+    tok_mod["merges"] = std::move(merges_arr);
+    tok_root["model"] = std::move(tok_mod);
+    tok_root["added_tokens"] = std::move(added_arr);
+    phollama::JsonObject dec_obj;
+    dec_obj["type"] = "ByteLevel";
+    tok_root["decoder"] = std::move(dec_obj);
+    {
+        std::ofstream ofs(st_dir + "/tokenizer.json");
+        ofs << phollama::JsonValue(std::move(tok_root)).dump();
+    }
+    {
+        phollama::JsonObject tc;
+        tc["bos_token"] = "<｜begin▁of▁sentence｜>";
+        tc["eos_token"] = "<｜end▁of▁sentence｜>";
+        // Intentionally omit chat_template to verify Phollama's built-in DeepSeek-V4.1 fallback
+        std::ofstream ofs(st_dir + "/tokenizer_config.json");
+        ofs << phollama::JsonValue(std::move(tc)).dump();
+    }
+    {
+        phollama::JsonObject cfg;
+        phollama::JsonArray archs;
+        archs.emplace_back("DeepseekV41ForCausalLM");
+        cfg["architectures"] = std::move(archs);
+        cfg["model_type"] = "deepseek_v41";
+        cfg["vocab_size"] = static_cast<int64_t>(vocab_size);
+        cfg["hidden_size"] = static_cast<int64_t>(n_embd);
+        cfg["num_hidden_layers"] = static_cast<int64_t>(n_layers);
+        cfg["num_attention_heads"] = static_cast<int64_t>(n_heads);
+        cfg["num_key_value_heads"] = 1;
+        cfg["head_dim"] = static_cast<int64_t>(head_dim);
+        cfg["qk_rope_head_dim"] = static_cast<int64_t>(qk_rope_dim);
+        cfg["q_lora_rank"] = static_cast<int64_t>(q_lora_rank);
+        cfg["o_groups"] = static_cast<int64_t>(o_groups);
+        cfg["o_lora_rank"] = static_cast<int64_t>(o_lora_rank);
+        cfg["hc_mult"] = static_cast<int64_t>(hc_mult);
+        cfg["hc_sinkhorn_iters"] = 4;
+        cfg["hc_eps"] = 1e-6;
+        cfg["max_position_embeddings"] = 512;
+        cfg["rms_norm_eps"] = 1e-6;
+        cfg["sliding_window"] = 64;
+        cfg["rope_theta"] = 10000.0;
+        cfg["compress_rope_theta"] = 10000.0;
+        phollama::JsonArray cr;
+        cr.emplace_back(2);
+        cr.emplace_back(2);
+        cfg["compress_ratios"] = std::move(cr);
+        phollama::JsonArray kvs;
+        kvs.emplace_back(0);
+        cfg["kv_source_layer_ids"] = std::move(kvs);
+        phollama::JsonArray idxs;
+        idxs.emplace_back(0);
+        cfg["index_source_layer_ids"] = std::move(idxs);
+        cfg["candidate_source_layer_id"] = -1;
+        cfg["index_n_heads"] = static_cast<int64_t>(idx_heads);
+        cfg["index_head_dim"] = static_cast<int64_t>(idx_dim);
+        cfg["index_topk"] = 16;
+        cfg["n_routed_experts"] = static_cast<int64_t>(n_experts);
+        cfg["num_experts_per_tok"] = 2;
+        cfg["moe_intermediate_size"] = static_cast<int64_t>(moe_ff);
+        cfg["n_shared_experts"] = 1;
+        cfg["routed_scaling_factor"] = 1.0;
+        cfg["norm_topk_prob"] = true;
+        cfg["swiglu_limit"] = 8.0;
+        phollama::JsonArray el;
+        el.emplace_back(1);
+        cfg["engram_layer_ids"] = std::move(el);
+        cfg["engram_max_ngram_size"] = 3;
+        cfg["engram_n_heads"] = 2;
+        cfg["engram_vocab_size"] = 16;
+        cfg["engram_head_dim"] = static_cast<int64_t>(engram_dim);
+        phollama::JsonArray ene;
+        ene.emplace_back(static_cast<int64_t>(engram_rows));
+        cfg["engram_num_embeddings"] = std::move(ene);
+        cfg["engram_pad_token_id"] = 0;
+        cfg["engram_compressed_vocab_size"] = static_cast<int64_t>(cvocab_actual);
+        cfg["bos_token_id"] = 1;
+        cfg["eos_token_id"] = 2;
+        phollama::JsonObject qcfg;
+        phollama::JsonArray wbs;
+        wbs.emplace_back(32);
+        wbs.emplace_back(32);
+        qcfg["weight_block_size"] = std::move(wbs);
+        qcfg["scale_fmt"] = "ue8m0";
+        cfg["quantization_config"] = std::move(qcfg);
+        std::ofstream ofs(st_dir + "/config.json");
+        ofs << phollama::JsonValue(std::move(cfg)).dump();
+    }
+
+    auto make_f32_bytes = [](size_t count, float val) {
+        std::vector<uint8_t> b(count * 4);
+        for (size_t i = 0; i < count; ++i) {
+            float v = val + static_cast<float>((i % 7)) * 0.01f;
+            std::memcpy(b.data() + i * 4, &v, 4);
+        }
+        return b;
+    };
+    auto make_bf16_bytes = [](size_t count, uint16_t val) {
+        std::vector<uint8_t> b(count * 2);
+        for (size_t i = 0; i < count; ++i) {
+            uint16_t v = static_cast<uint16_t>(val + (i & 3u));
+            std::memcpy(b.data() + i * 2, &v, 2);
+        }
+        return b;
+    };
+
+    using StEntryTuple = std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>;
+    std::vector<StEntryTuple> shard0;
+    std::vector<StEntryTuple> shard1;
+
+    auto add_fp8 = [&](std::vector<StEntryTuple>& dst, const std::string& wname, int64_t rows, int64_t cols) {
+        std::vector<uint8_t> w(static_cast<size_t>(rows * cols), 0x30); // F8_E4M3 0.5
+        int64_t sr = (rows + 31) / 32;
+        int64_t sc = (cols + 31) / 32;
+        std::vector<uint8_t> s(static_cast<size_t>(sr * sc), 125); // 2^-2 = 0.25 -> net ~0.125
+        dst.emplace_back(wname, "F8_E4M3", std::vector<int64_t>{rows, cols}, std::move(w));
+        std::string sname = wname.substr(0, wname.size() - 7) + ".scale";
+        dst.emplace_back(sname, "U8", std::vector<int64_t>{sr, sc}, std::move(s));
+    };
+
+    // Root weights & dummy vision weight (must be skipped cleanly) in shard 0
+    shard0.emplace_back("embed.weight", "BF16", std::vector<int64_t>{vocab_size, n_embd}, make_bf16_bytes(vocab_size * n_embd, 0x3D80));
+    shard0.emplace_back("norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_bytes(n_embd, 1.0f));
+    add_fp8(shard0, "head.weight", vocab_size, n_embd);
+    shard0.emplace_back("vision.blocks.0.attn.wo.weight", "BF16", std::vector<int64_t>{64, 64}, make_bf16_bytes(64 * 64, 0x3C00));
+
+    // Engram shard in shard 1
+    shard1.emplace_back("layers.1.engram.embed.weight", "F8_E4M3",
+                        std::vector<int64_t>{engram_rows, engram_dim},
+                        std::vector<uint8_t>(engram_rows * engram_dim, 0x30));
+    shard1.emplace_back("layers.1.engram.embed.scale", "U8",
+                        std::vector<int64_t>{engram_rows, engram_dim / 32},
+                        std::vector<uint8_t>(engram_rows * (engram_dim / 32), 125));
+
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        auto& dst = (il == 0) ? shard0 : shard1;
+        const std::string p = "layers." + std::to_string(il) + ".";
+        dst.emplace_back(p + "attn_norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_bytes(n_embd, 1.0f));
+        dst.emplace_back(p + "ffn_norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_bytes(n_embd, 1.0f));
+        dst.emplace_back(p + "attn.attn_sink", "F32", std::vector<int64_t>{n_heads}, make_f32_bytes(n_heads, 0.0f));
+        add_fp8(dst, p + "attn.wq_a.weight", q_lora_rank, n_embd);
+        dst.emplace_back(p + "attn.q_norm.weight", "F32", std::vector<int64_t>{q_lora_rank}, make_f32_bytes(q_lora_rank, 1.0f));
+        add_fp8(dst, p + "attn.wq_b.weight", n_heads * head_dim, q_lora_rank);
+        add_fp8(dst, p + "attn.wkv.weight", head_dim, n_embd);
+        dst.emplace_back(p + "attn.kv_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32_bytes(head_dim, 1.0f));
+        add_fp8(dst, p + "attn.wo_a.weight", o_groups * o_lora_rank, n_heads * head_dim / o_groups);
+        add_fp8(dst, p + "attn.wo_b.weight", n_embd, o_groups * o_lora_rank);
+
+        dst.emplace_back(p + "hc_attn_fn", "BF16", std::vector<int64_t>{hc_mix_dim, hc_dim}, make_bf16_bytes(hc_mix_dim * hc_dim, 0x3C00));
+        dst.emplace_back(p + "hc_attn_base", "F32", std::vector<int64_t>{hc_mix_dim}, make_f32_bytes(hc_mix_dim, 0.1f));
+        dst.emplace_back(p + "hc_attn_scale", "F32", std::vector<int64_t>{3}, make_f32_bytes(3, 0.5f));
+        dst.emplace_back(p + "hc_ffn_fn", "BF16", std::vector<int64_t>{hc_mix_dim, hc_dim}, make_bf16_bytes(hc_mix_dim * hc_dim, 0x3C00));
+        dst.emplace_back(p + "hc_ffn_base", "F32", std::vector<int64_t>{hc_mix_dim}, make_f32_bytes(hc_mix_dim, 0.1f));
+        dst.emplace_back(p + "hc_ffn_scale", "F32", std::vector<int64_t>{3}, make_f32_bytes(3, 0.5f));
+
+        if (il == 0) {
+            add_fp8(dst, p + "attn.compressor.wkv.weight", head_dim, n_embd);
+            dst.emplace_back(p + "attn.compressor.norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32_bytes(head_dim, 1.0f));
+            add_fp8(dst, p + "attn.compressor.wgate.weight", head_dim, n_embd);
+            add_fp8(dst, p + "attn.indexer.wk.weight", idx_dim, head_dim);
+            dst.emplace_back(p + "attn.indexer.k_norm.weight", "F32", std::vector<int64_t>{idx_dim}, make_f32_bytes(idx_dim, 1.0f));
+            add_fp8(dst, p + "attn.indexer.wq_b.weight", idx_heads * idx_dim, q_lora_rank);
+            dst.emplace_back(p + "attn.indexer.weights_proj.weight", "BF16", std::vector<int64_t>{idx_heads, n_embd}, make_bf16_bytes(idx_heads * n_embd, 0x3C80));
+        }
+        if (il == 1) {
+            add_fp8(dst, p + "engram.wkv.weight", n_embd * (hc_mult + 1), 4 * engram_dim);
+            dst.emplace_back(p + "engram.q_weight", "BF16", std::vector<int64_t>{hc_mult, n_embd}, make_bf16_bytes(hc_mult * n_embd, 0x3C80));
+            dst.emplace_back(p + "engram.k_weight", "BF16", std::vector<int64_t>{hc_mult, n_embd}, make_bf16_bytes(hc_mult * n_embd, 0x3C80));
+        }
+
+        dst.emplace_back(p + "ffn.gate.weight", "F32", std::vector<int64_t>{n_experts, n_embd}, make_f32_bytes(n_experts * n_embd, 0.05f));
+        dst.emplace_back(p + "ffn.gate.bias", "F32", std::vector<int64_t>{n_experts}, make_f32_bytes(n_experts, 0.0f));
+        add_fp8(dst, p + "ffn.shared_experts.w1.weight", moe_ff, n_embd);
+        add_fp8(dst, p + "ffn.shared_experts.w2.weight", n_embd, moe_ff);
+        add_fp8(dst, p + "ffn.shared_experts.w3.weight", moe_ff, n_embd);
+
+        for (uint32_t e = 0; e < n_experts; ++e) {
+            const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
+            dst.emplace_back(ep + "w1.weight", "I8", std::vector<int64_t>{moe_ff, n_embd / 2}, std::vector<uint8_t>(moe_ff * (n_embd / 2), 0x11));
+            dst.emplace_back(ep + "w1.scale", "F8_E8M0", std::vector<int64_t>{moe_ff, n_embd / 32}, std::vector<uint8_t>(moe_ff * (n_embd / 32), 125));
+            dst.emplace_back(ep + "w2.weight", "I8", std::vector<int64_t>{n_embd, moe_ff / 2}, std::vector<uint8_t>(n_embd * (moe_ff / 2), 0x11));
+            dst.emplace_back(ep + "w2.scale", "F8_E8M0", std::vector<int64_t>{n_embd, moe_ff / 32}, std::vector<uint8_t>(n_embd * (moe_ff / 32), 125));
+            dst.emplace_back(ep + "w3.weight", "I8", std::vector<int64_t>{moe_ff, n_embd / 2}, std::vector<uint8_t>(moe_ff * (n_embd / 2), 0x11));
+            dst.emplace_back(ep + "w3.scale", "F8_E8M0", std::vector<int64_t>{moe_ff, n_embd / 32}, std::vector<uint8_t>(moe_ff * (n_embd / 32), 125));
+        }
+    }
+
+    write_safetensors_single(st_dir + "/model-00001-of-00002.safetensors", "", shard0);
+    write_safetensors_single(st_dir + "/model-00002-of-00002.safetensors", "", shard1);
+    {
+        phollama::JsonObject wmap;
+        for (const auto& t : shard0) wmap[std::get<0>(t)] = "model-00001-of-00002.safetensors";
+        for (const auto& t : shard1) wmap[std::get<0>(t)] = "model-00002-of-00002.safetensors";
+        phollama::JsonObject idx;
+        idx["weight_map"] = std::move(wmap);
+        std::ofstream ofs(st_dir + "/model.safetensors.index.json");
+        ofs << phollama::JsonValue(std::move(idx)).dump();
+    }
+
+    // Exercise both dense_quant="none" (streaming BF16 FP8 block32) and dense_quant="q8_0", plus multi-ubatch n_batch=4 & n_batch=64
+    for (const std::string& dquant : {std::string("none"), std::string("q8_0")}) {
+        phollama::EngineLoadOptions lo;
+        lo.context_size = 128;
+        lo.n_batch = (dquant == "none") ? 4 : 64; // Test both multi-ubatch prefill (10 tokens / 4 = 3 ubatches) and single ubatch
+        lo.n_parallel = 1;
+        lo.n_gpu_layers = 999;
+        lo.cpu_moe = true;
+        lo.moe_cache_mib = 32;
+        lo.moe_cache_cpu_share = 0.5f;
+        lo.lazy_mode = "on";
+        lo.cache_type_k = "q8_0";
+        lo.cache_type_v = "q8_0";
+        lo.dense_quant = dquant;
+        lo.enable_mtp = true; // Must auto-disable cleanly for deepseek41
+        lo.enable_prefix_cache = true;
+        lo.kv_cache_dir = tmp_dir + "/kv_dsv41_" + dquant;
+
+        auto eng = phollama::load_engine(st_dir, lo);
+        const auto& meta = eng->metadata();
+        CHECK(meta.architecture == "deepseek41");
+        CHECK(meta.vocab_size == vocab_size);
+        CHECK(!meta.extra_details.at("mtp_enabled").as_bool());
+        CHECK(meta.extra_details.at("dense_quant").as_string() == dquant);
+
+        const auto stops = eng->default_stop_sequences();
+        CHECK(std::find(stops.begin(), stops.end(), "<｜end▁of▁sentence｜>") != stops.end());
+
+        std::string prompt = eng->format_chat({{"user", "hello world"}}, {}, true);
+        CHECK(prompt.find("<｜begin▁of▁sentence｜>") != std::string::npos);
+        CHECK(prompt.find("<｜User｜>hello world") != std::string::npos);
+        CHECK(prompt.find("<｜Assistant｜><think>") != std::string::npos);
+
+        auto toks = eng->tokenize("aaabbbcccdddeeefff", true);
+        CHECK(toks.size() >= 6);
+        phollama::SamplingParams sp;
+        sp.max_tokens = 4;
+        sp.temperature = 0.0f;
+        sp.seed = 42;
+        auto res1 = eng->generate(toks, sp);
+        CHECK(res1.token_ids.size() == 4);
+        CHECK(!res1.text.empty() || !res1.token_ids.empty());
+
+        // Second request sharing prefix exercises Engram + KV cache reuse + multi-turn
+        std::vector<uint32_t> toks2 = toks;
+        toks2.push_back(toks[0]);
+        toks2.push_back(toks[1]);
+        auto res2 = eng->generate(toks2, sp);
+        CHECK(res2.token_ids.size() == 4);
+    }
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7006,6 +7559,10 @@ int main(int argc, char** argv) {
     test_smart_load_defaults();
     test_universal_10x_kernels_and_speculative(tmp_dir);
     test_strata_surpass_features(tmp_dir);
+    test_deepseek_v41_math_and_formats(tmp_dir);
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    test_deepseek_v41_e2e_safetensors(tmp_dir);
+#endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

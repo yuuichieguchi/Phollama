@@ -740,9 +740,21 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
     }
+    bool disable_mtp_arch = false;
+    try {
+        ModelMetadata pre_meta = is_safetensors_origin
+            ? ((input_fmt == ModelFormat::OllamaManifest)
+                ? probe_ollama_manifest_metadata(model_path)
+                : probe_safetensors_metadata(model_path))
+            : probe_model_metadata(actual_gguf_path);
+        if (pre_meta.architecture == "deepseek41") {
+            disable_mtp_arch = true;
+        }
+    } catch (...) {
+    }
     mparams.load_mode = resolved_load_mode;
     mparams.lazy_mode = resolved_lazy_mode;
-    mparams.load_mtp = opts_.enable_mtp && opts_.draft_model_path.empty();
+    mparams.load_mtp = opts_.enable_mtp && opts_.draft_model_path.empty() && !disable_mtp_arch;
     if (!opts_.verbose) {
         mparams.progress_callback = [](float, void*) { return true; };
     }
@@ -779,17 +791,23 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                 : std::min<uint32_t>(n_ctx_train_, 8192u);
     if (per_slot_ctx < 32) per_slot_ctx = 32;
 
-    auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
-        if (!mdl) return 0u;
-        const bool want_spec = opts_.enable_mtp || !opts_.draft_model_path.empty() || opts_.spec_ngram;
-        if (!want_spec) return 0u;
-        if (!llama_model_is_recurrent(mdl) && !llama_model_is_hybrid(mdl)) return 0u;
-        return std::max<uint32_t>(8u, std::min<uint32_t>(32u, opts_.spec_draft_max + 2u));
-    };
-
     uint32_t total_ctx = per_slot_ctx * n_slots_;
     uint32_t target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
     if (target_batch < n_slots_) target_batch = n_slots_;
+
+    auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
+        if (!mdl) return 0u;
+        const bool has_mtp = opts_.enable_mtp && llama_model_n_layer_nextn(mdl) > 0;
+        const bool want_spec = has_mtp || !opts_.draft_model_path.empty() || opts_.spec_ngram;
+        if (!want_spec) return 0u;
+        if (!llama_model_is_recurrent(mdl) && !llama_model_is_hybrid(mdl)) return 0u;
+        uint32_t rs = std::max<uint32_t>(8u, std::min<uint32_t>(32u, opts_.spec_draft_max + 2u));
+        if (target_batch <= rs + 1u) {
+            rs = (target_batch > 2u) ? (target_batch - 2u) : 0u;
+        }
+        return rs;
+    };
+
     uint32_t req_rs_seq = compute_req_rs_seq(model_);
     // When unmasked NextN embeddings are active, keep n_batch bounded to target_batch (e.g. 512)
     // so llama_context::embd_nextn does not allocate and zero-fill 128 MiB for huge logical batches.
@@ -1629,6 +1647,44 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     }
 
     std::string out;
+    if (metadata_.architecture == "deepseek41" || metadata_.architecture == "deepseek4") {
+        std::string sys_prompt;
+        for (const auto& om : owned) {
+            if (om.role == "system") {
+                if (!sys_prompt.empty()) sys_prompt += "\n\n";
+                sys_prompt += om.content;
+            }
+        }
+        if (vocab_ && !llama_vocab_get_add_bos(vocab_)) {
+            out += "<｜begin▁of▁sentence｜>";
+        }
+        out += sys_prompt;
+        bool in_user = false;
+        for (const auto& om : owned) {
+            if (om.role == "system") continue;
+            if (om.role == "user" || om.role == "developer" || om.role == "tool") {
+                if (in_user) {
+                    out += "\n\n";
+                } else {
+                    out += "<｜User｜>";
+                    in_user = true;
+                }
+                if (om.role == "tool") {
+                    out += "<tool_result>" + om.content + "</tool_result>";
+                } else {
+                    out += om.content;
+                }
+            } else if (om.role == "assistant") {
+                in_user = false;
+                out += "<｜Assistant｜></think>" + om.content + "<｜end▁of▁sentence｜>";
+            }
+        }
+        if (add_generation_prompt) {
+            out += "<｜Assistant｜><think>";
+        }
+        return out;
+    }
+
     if (metadata_.architecture == "gemma4") {
         for (const auto& om : owned) {
             std::string r = om.role;
@@ -1656,7 +1712,7 @@ ParsedAssistantReply LlamaEngine::parse_assistant_output(std::string_view raw_te
 }
 
 std::vector<std::string> LlamaEngine::default_stop_sequences() const {
-    return {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>", "</s>"};
+    return {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>", "<｜end▁of▁sentence｜>", "</s>"};
 }
 
 GenerationResult LlamaEngine::generate(

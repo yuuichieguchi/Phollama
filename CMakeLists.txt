@@ -74,7 +74,7 @@ endif()
 
 if(APPLE)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
-    target_link_libraries(phollama_core PUBLIC "-framework Accelerate")
+    target_link_libraries(phollama_core PUBLIC "-framework Accelerate" "-framework CoreFoundation")
 endif()
 
 if(PHOLLAMA_ENABLE_CURL)

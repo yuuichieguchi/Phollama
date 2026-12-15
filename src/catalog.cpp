@@ -8,6 +8,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <sstream>
 #include <thread>
 
@@ -363,6 +365,34 @@ const std::vector<CatalogEntry>& curated_catalog() {
           false,
           "Deep reasoning 32B dense model for 32-64 GiB workstations.",
       },
+      {
+          "deepseek-v4.1-flash",
+          {"deepseek-v4.1", "dsv41", "deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+          "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:safetensors",
+          "DeepSeek-V4.1-Flash (Native SafeTensors)",
+          "DeepSeek-V4.1",
+          "MoE",
+          475.3,
+          24.0,
+          64.0,
+          true,
+          false,
+          "Zero-conversion MXFP4 MoE + Engram SSD-streamed via Direct-I/O (use external SSD via PHOLLAMA_MODELS).",
+      },
+      {
+          "deepseek-v4.1-flash:iq2_xxs",
+          {"dsv41:iq2_xxs", "deepseek-v4.1:iq2_xxs"},
+          "hf:unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ2_XXS",
+          "DeepSeek-V4.1-Flash UD-IQ2_XXS (Split GGUF)",
+          "DeepSeek-V4.1",
+          "MoE",
+          279.8,
+          24.0,
+          64.0,
+          true,
+          false,
+          "Multi-shard IQ2_XXS GGUF (~280 GiB SSD); auto-tunes --cpu-moe and Metal MoE LRU cache on 32 GB Mac.",
+      },
   };
   return kCatalog;
 }
@@ -409,18 +439,32 @@ std::vector<ModelRecommendation> recommend_models(const HardwareProfile& hw) {
     rec.entry = entry;
     rec.fit = evaluate_fit(entry, hw);
 
+    const bool is_ultra_ssd_moe = (entry.is_moe && entry.disk_gib > 64.0);
     if (rec.fit == FitLevel::Optimal) {
       rec.reason = "Fits comfortably in " + fmt_gib(total_gib) + " RAM";
     } else if (rec.fit == FitLevel::Tight) {
-      rec.reason = entry.is_moe
-                       ? "Runs with Phollama MoE SSD streaming (--moe-cache-mib)"
-                       : "Tight fit; close heavy apps or use smaller context";
+      if (is_ultra_ssd_moe) {
+        rec.reason = "Streams via SSD Direct-I/O + GPU MoE cache (needs >=" +
+                     std::to_string(static_cast<int>(entry.disk_gib)) + " GiB SSD)";
+      } else {
+        rec.reason = entry.is_moe
+                         ? "Runs with Phollama MoE SSD streaming (--moe-cache-mib)"
+                         : "Tight fit; close heavy apps or use smaller context";
+      }
     } else {
       rec.reason = "Requires at least " + fmt_gib(entry.min_ram_gib) + " RAM";
     }
 
     std::ostringstream flags;
-    if (entry.is_moe) {
+    if (is_ultra_ssd_moe) {
+      if (total_gib >= 30.0) {
+        flags << "--cpu-moe --moe-cache-mib 8192 --lazy-mode on";
+        if (entry.alias == "deepseek-v4.1-flash") flags << " --dense-quant q8_0";
+      } else {
+        flags << "--cpu-moe --moe-cache-mib 4096 --lazy-mode on";
+        if (entry.alias == "deepseek-v4.1-flash") flags << " --dense-quant q4_0";
+      }
+    } else if (entry.is_moe) {
       if (total_gib >= 30.0) {
         flags << "--moe-cache-mib 4096";
       } else {
@@ -445,13 +489,95 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
   std::error_code ec;
   if (!std::filesystem::exists(models_dir, ec)) return out;
 
+  auto is_hf_st_dir = [&](const std::filesystem::path& dir) -> bool {
+    std::error_code dec;
+    if (!std::filesystem::exists(dir / "config.json", dec)) return false;
+    for (auto dit = std::filesystem::directory_iterator(
+             dir, std::filesystem::directory_options::skip_permission_denied, dec);
+         !dec && dit != std::filesystem::directory_iterator();
+         dit.increment(dec)) {
+      if (dit->is_regular_file(dec) &&
+          to_lower_ascii(dit->path().extension().string()) == ".safetensors") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto parse_split_gguf = [&](const std::filesystem::path& p,
+                              std::string& key_out,
+                              uint32_t& idx_out,
+                              uint32_t& tot_out) -> bool {
+    std::string s = p.filename().string();
+    if (to_lower_ascii(p.extension().string()) != ".gguf" || s.size() < 20) return false;
+    std::string stem = s.substr(0, s.size() - 5);
+    if (stem.size() < 15 || stem.compare(stem.size() - 9, 4, "-of-") != 0) return false;
+    if (stem[stem.size() - 15] != '-') return false;
+    auto is_5 = [](const std::string& v) {
+      if (v.size() != 5) return false;
+      for (char c : v) if (c < '0' || c > '9') return false;
+      return true;
+    };
+    std::string s_idx = stem.substr(stem.size() - 14, 5);
+    std::string s_tot = stem.substr(stem.size() - 5, 5);
+    if (!is_5(s_idx) || !is_5(s_tot)) return false;
+    idx_out = static_cast<uint32_t>(std::stoul(s_idx));
+    tot_out = static_cast<uint32_t>(std::stoul(s_tot));
+    if (tot_out <= 1) return false;
+    key_out = (p.parent_path() / (stem.substr(0, stem.size() - 15) + "-of-" + s_tot)).string();
+    return true;
+  };
+
+  struct SplitGroup {
+    std::string primary_path;
+    uint32_t best_idx = std::numeric_limits<uint32_t>::max();
+    uint32_t expected_total = 0;
+    uint64_t total_bytes = 0;
+  };
+  std::map<std::string, SplitGroup> split_groups;
+
   for (auto it = std::filesystem::recursive_directory_iterator(
            models_dir, std::filesystem::directory_options::skip_permission_denied, ec);
        !ec && it != std::filesystem::recursive_directory_iterator();
        it.increment(ec)) {
+    if (it->is_directory(ec)) {
+      if (is_hf_st_dir(it->path())) {
+        uint64_t sum_bytes = 0;
+        std::error_code dec;
+        for (auto dit = std::filesystem::directory_iterator(
+                 it->path(), std::filesystem::directory_options::skip_permission_denied, dec);
+             !dec && dit != std::filesystem::directory_iterator();
+             dit.increment(dec)) {
+          if (dit->is_regular_file(dec) &&
+              to_lower_ascii(dit->path().extension().string()) == ".safetensors") {
+            sum_bytes += dit->file_size(dec);
+          }
+        }
+        LocalModelInfo info;
+        info.name = it->path().filename().string();
+        info.path = it->path().string();
+        info.size_bytes = sum_bytes;
+        info.format = "safetensors";
+        out.push_back(std::move(info));
+        it.disable_recursion_pending();
+      }
+      continue;
+    }
     if (!it->is_regular_file(ec)) continue;
     const auto ext = to_lower_ascii(it->path().extension().string());
-    if (ext == ".gguf" || ext == ".phuf" || ext == ".safetensors") {
+    if (ext == ".gguf" || ext == ".phuf") {
+      std::string gkey;
+      uint32_t gidx = 0, gtot = 0;
+      if (ext == ".gguf" && parse_split_gguf(it->path(), gkey, gidx, gtot)) {
+        auto& grp = split_groups[gkey];
+        grp.expected_total = gtot;
+        grp.total_bytes += it->file_size(ec);
+        if (gidx < grp.best_idx) {
+          grp.best_idx = gidx;
+          grp.primary_path = it->path().string();
+        }
+        continue;
+      }
       LocalModelInfo info;
       info.name = it->path().filename().string();
       info.path = it->path().string();
@@ -459,6 +585,17 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
       info.format = ext.substr(1);
       out.push_back(std::move(info));
     }
+  }
+
+  for (auto& [gkey, grp] : split_groups) {
+    (void)gkey;
+    if (grp.primary_path.empty()) continue;
+    LocalModelInfo info;
+    info.name = std::filesystem::path(grp.primary_path).filename().string();
+    info.path = std::move(grp.primary_path);
+    info.size_bytes = grp.total_bytes;
+    info.format = "gguf";
+    out.push_back(std::move(info));
   }
 
   std::sort(out.begin(), out.end(),
@@ -563,17 +700,17 @@ std::string format_doctor_report(
   }
 
   oss << "\nRecommended Curated Models:\n";
-  oss << "  " << std::left << std::setw(22) << "ALIAS"
+  oss << "  " << std::left << std::setw(29) << "ALIAS"
       << std::setw(11) << "CATEGORY"
       << std::setw(10) << "DISK"
       << std::setw(10) << "FIT"
       << "SUGGESTED COMMAND / FLAGS\n";
-  oss << "  " << std::string(78, '-') << "\n";
+  oss << "  " << std::string(85, '-') << "\n";
 
   for (const auto& r : recs) {
     std::ostringstream disk;
     disk << std::fixed << std::setprecision(1) << r.entry.disk_gib << " GiB";
-    oss << "  " << std::left << std::setw(22) << r.entry.alias
+    oss << "  " << std::left << std::setw(29) << r.entry.alias
         << std::setw(11) << r.entry.category
         << std::setw(10) << disk.str()
         << std::setw(10) << fit_level_to_string(r.fit)

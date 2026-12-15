@@ -58,6 +58,21 @@ Ollama のマニフェストを指定し、読み込み時に重みを量子化�
 Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
 ```
 
+**M1 Pro（32 GB RAM）＋外付け SSD で `deepseek-ai/DeepSeek-V4.1-Flash-1214` を動かす場合：**
+メモリ容量を超える超大規模 MoE（約 280 GiB の分割 GGUF、または変換不要の約 475 GiB Hugging Face SafeTensors）に対して、`--cpu-moe`・8 GiB Metal ホットエキスパート LRU キャッシュ・`--lazy-mode on`・`F_NOCACHE=1` Direct-I/O（MXFP4 エキスパート & 256 MiB Engram キャッシュ）・KV `q8_0`・`--batch-size 32` が自動適用されます。
+
+```sh
+export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models
+
+# 方法 A: 分割 GGUF（SSD 約 280 GiB）
+Phollama pull deepseek-v4.1-flash:iq2_xxs
+Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-*.gguf --tui
+
+# 方法 B: Hugging Face SafeTensors 直接ストリーミング（SSD 約 475 GiB・GGUF 変換不要）
+Phollama pull deepseek-v4.1-flash
+Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --dense-quant q8_0 --tui
+```
+
 ## チャットを始める
 
 サーバーを起動したまま、ブラウザで [http://127.0.0.1:11435/](http://127.0.0.1:11435/) を開きます。

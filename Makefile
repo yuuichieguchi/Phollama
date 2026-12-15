@@ -10,7 +10,7 @@ LDFLAGS ?= -pthread
 
 ifeq ($(UNAME_S),Darwin)
 	CXXFLAGS += -DPHOLLAMA_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -DPHOLLAMA_HAS_CURL=1
-	LDFLAGS += -framework Accelerate -lcurl
+	LDFLAGS += -framework Accelerate -framework CoreFoundation -lcurl
 endif
 
 BUILD_DIR := build

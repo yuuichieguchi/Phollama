@@ -205,7 +205,93 @@ std::string http_get_text(const std::string& url, const std::string& bearer_toke
     return body;
 }
 
-std::string pick_hf_model_file(const ParsedPullSpec& spec, const std::string& token) {
+struct HfFileEntry {
+    std::string path;
+    uint64_t size_bytes = 0;
+};
+
+struct PullPlan {
+    bool is_safetensors_dir = false;
+    std::string primary_filename;
+    std::string dest_dir; // for SafeTensors dir pull
+    struct FileTarget {
+        std::string url;
+        std::string rel_path;
+        std::string dest_path;
+        uint64_t size_bytes = 0;
+    };
+    std::vector<FileTarget> files;
+    uint64_t total_expected_bytes = 0;
+};
+
+bool try_parse_split_gguf_shard(const std::string& path,
+                                std::string& prefix_out,
+                                uint32_t& shard_idx_out,
+                                uint32_t& shard_total_out) {
+    if (!ends_with_ci(path, ".gguf") || path.size() < 20) return false;
+    std::string stem = path.substr(0, path.size() - 5);
+    if (stem.size() < 15 || stem.compare(stem.size() - 9, 4, "-of-") != 0) return false;
+    if (stem[stem.size() - 15] != '-') return false;
+    auto is_5_digits = [](const std::string& s) {
+        if (s.size() != 5) return false;
+        for (char c : s) if (c < '0' || c > '9') return false;
+        return true;
+    };
+    std::string s_idx = stem.substr(stem.size() - 14, 5);
+    std::string s_tot = stem.substr(stem.size() - 5, 5);
+    if (!is_5_digits(s_idx) || !is_5_digits(s_tot)) return false;
+    shard_idx_out = static_cast<uint32_t>(std::stoul(s_idx));
+    shard_total_out = static_cast<uint32_t>(std::stoul(s_tot));
+    if (shard_total_out <= 1) return false;
+    prefix_out = stem.substr(0, stem.size() - 15);
+    return true;
+}
+
+bool is_hf_safetensors_repo_file(const std::string& p) {
+    std::string lp = to_lower_str(p);
+    if (lp == "config.json" || lp == "tokenizer.json" || lp == "tokenizer_config.json" ||
+        lp == "generation_config.json" || lp == "tokenizer.model" ||
+        lp == "special_tokens_map.json" || lp == "model.safetensors.index.json") {
+        return true;
+    }
+    if (ends_with_ci(p, ".safetensors") || ends_with_ci(p, ".safetensors.index.json")) {
+        return p.find('/') == std::string::npos;
+    }
+    if (lp.rfind("encoding/", 0) == 0 || lp.rfind("tokenizer-compat/", 0) == 0) {
+        return true;
+    }
+    return false;
+}
+
+std::string sanitize_repo_dir_name(const std::string& repo) {
+    size_t slash = repo.find_last_of('/');
+    std::string tail = (slash == std::string::npos) ? repo : repo.substr(slash + 1);
+    for (char& c : tail) {
+        if (c == ':' || c == '\\' || c == ' ') c = '-';
+    }
+    return tail.empty() ? "safetensors-model" : tail;
+}
+
+void ensure_sufficient_disk_space(const std::string& target_dir, uint64_t required_bytes) {
+    if (required_bytes == 0) return;
+    std::error_code ec;
+    auto si = std::filesystem::space(target_dir, ec);
+    if (!ec && si.available > 0 && si.available < required_bytes) {
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Insufficient free disk space in '%s': need %.1f GiB, have %.1f GiB free "
+                      "(set PHOLLAMA_MODELS to an external SSD)",
+                      target_dir.c_str(),
+                      static_cast<double>(required_bytes) / kGiB,
+                      static_cast<double>(si.available) / kGiB);
+        throw std::runtime_error(msg);
+    }
+}
+
+PullPlan resolve_hf_pull_plan(const ParsedPullSpec& spec,
+                              const std::string& base_dir,
+                              const std::string& token) {
     std::string api_url = "https://huggingface.co/api/models/" + spec.hf_repo +
                           "/tree/" + spec.revision + "?recursive=true";
     std::string json_str = http_get_text(api_url, token);
@@ -214,41 +300,129 @@ std::string pick_hf_model_file(const ParsedPullSpec& spec, const std::string& to
         throw std::runtime_error("Unexpected HuggingFace API response for " + spec.hf_repo);
     }
 
-    std::vector<std::string> candidates;
+    std::vector<HfFileEntry> all_files;
+    std::vector<HfFileEntry> model_candidates;
+    bool has_config_json = false;
+    bool has_safetensors = false;
     for (const auto& entry : arr.as_array()) {
         if (!entry.is_object()) continue;
         if (entry.at_or_null("type").as_string() != "file") continue;
         std::string p = entry.at_or_null("path").as_string();
+        uint64_t sz = static_cast<uint64_t>(std::max<int64_t>(0, entry.at_or_null("size").as_int(0)));
+        if (p == "config.json") has_config_json = true;
+        if (ends_with_ci(p, ".safetensors") && p.find('/') == std::string::npos) has_safetensors = true;
+        all_files.push_back({p, sz});
         if (is_model_filename(p)) {
-            candidates.push_back(std::move(p));
+            model_candidates.push_back({p, sz});
         }
     }
-    if (candidates.empty()) {
-        throw std::runtime_error("No .gguf or .phuf model files found in repo '" + spec.hf_repo + "'");
+
+    const bool want_safetensors = (to_lower_str(spec.quant_hint) == "safetensors") ||
+                                  (model_candidates.empty() && has_config_json && has_safetensors);
+    PullPlan plan;
+    if (want_safetensors) {
+        if (!has_config_json || !has_safetensors) {
+            throw std::runtime_error("Repo '" + spec.hf_repo + "' does not appear to be a valid SafeTensors directory");
+        }
+        plan.is_safetensors_dir = true;
+        plan.primary_filename = sanitize_repo_dir_name(spec.hf_repo);
+        plan.dest_dir = (std::filesystem::path(base_dir) / plan.primary_filename).string();
+        for (const auto& fe : all_files) {
+            if (!is_hf_safetensors_repo_file(fe.path)) continue;
+            PullPlan::FileTarget ft;
+            ft.url = "https://huggingface.co/" + spec.hf_repo + "/resolve/" + spec.revision + "/" + fe.path;
+            ft.rel_path = fe.path;
+            ft.dest_path = (std::filesystem::path(plan.dest_dir) / fe.path).string();
+            ft.size_bytes = fe.size_bytes;
+            plan.total_expected_bytes += fe.size_bytes;
+            plan.files.push_back(std::move(ft));
+        }
+        std::sort(plan.files.begin(), plan.files.end(),
+                  [](const PullPlan::FileTarget& a, const PullPlan::FileTarget& b) {
+                      return a.rel_path < b.rel_path;
+                  });
+        return plan;
     }
 
-    auto find_best = [&](const std::string& substr) -> std::string {
-        std::string needle = to_lower_str(substr);
-        std::string fallback_split;
-        for (const auto& c : candidates) {
-            std::string lc = to_lower_str(c);
-            if (lc.find(needle) != std::string::npos) {
-                if (lc.find("-00001-of-") == std::string::npos) return c;
-                if (fallback_split.empty()) fallback_split = c;
+    if (model_candidates.empty()) {
+        throw std::runtime_error("No .gguf, .phuf, or SafeTensors model files found in repo '" + spec.hf_repo + "'");
+    }
+
+    std::string chosen = spec.hf_filename;
+    if (chosen.empty()) {
+        auto find_best = [&](const std::string& substr) -> std::string {
+            std::string needle = to_lower_str(substr);
+            std::string fallback_split;
+            for (const auto& c : model_candidates) {
+                std::string lc = to_lower_str(c.path);
+                if (lc.find(needle) != std::string::npos) {
+                    if (lc.find("-00001-of-") == std::string::npos) return c.path;
+                    if (fallback_split.empty()) fallback_split = c.path;
+                }
+            }
+            return fallback_split;
+        };
+        if (!spec.quant_hint.empty()) {
+            chosen = find_best(spec.quant_hint);
+        }
+        if (chosen.empty()) {
+            for (const char* pref : {"q4_k_m", "q4_k_s", "q8_0", ".phuf", ".photon"}) {
+                chosen = find_best(pref);
+                if (!chosen.empty()) break;
             }
         }
-        return fallback_split;
-    };
+        if (chosen.empty()) {
+            chosen = model_candidates.front().path;
+        }
+    }
 
-    if (!spec.quant_hint.empty()) {
-        std::string match = find_best(spec.quant_hint);
-        if (!match.empty()) return match;
+    std::string split_prefix;
+    uint32_t split_idx = 0;
+    uint32_t split_tot = 0;
+    if (try_parse_split_gguf_shard(chosen, split_prefix, split_idx, split_tot)) {
+        std::vector<HfFileEntry> shards;
+        for (const auto& fe : model_candidates) {
+            std::string p2;
+            uint32_t i2 = 0, t2 = 0;
+            if (try_parse_split_gguf_shard(fe.path, p2, i2, t2) &&
+                p2 == split_prefix && t2 == split_tot) {
+                shards.push_back(fe);
+            }
+        }
+        std::sort(shards.begin(), shards.end(),
+                  [](const HfFileEntry& a, const HfFileEntry& b) { return a.path < b.path; });
+        if (!shards.empty()) {
+            plan.primary_filename = extract_filename_from_url(shards.front().path);
+            for (const auto& sh : shards) {
+                std::string fname = extract_filename_from_url(sh.path);
+                PullPlan::FileTarget ft;
+                ft.url = "https://huggingface.co/" + spec.hf_repo + "/resolve/" + spec.revision + "/" + sh.path;
+                ft.rel_path = sh.path;
+                ft.dest_path = (std::filesystem::path(base_dir) / fname).string();
+                ft.size_bytes = sh.size_bytes;
+                plan.total_expected_bytes += sh.size_bytes;
+                plan.files.push_back(std::move(ft));
+            }
+            return plan;
+        }
     }
-    for (const char* pref : {"q4_k_m", "q4_k_s", "q8_0", ".phuf", ".photon"}) {
-        std::string match = find_best(pref);
-        if (!match.empty()) return match;
+
+    uint64_t chosen_sz = 0;
+    for (const auto& fe : model_candidates) {
+        if (fe.path == chosen) {
+            chosen_sz = fe.size_bytes;
+            break;
+        }
     }
-    return candidates.front();
+    plan.primary_filename = extract_filename_from_url(chosen);
+    PullPlan::FileTarget ft;
+    ft.url = "https://huggingface.co/" + spec.hf_repo + "/resolve/" + spec.revision + "/" + chosen;
+    ft.rel_path = chosen;
+    ft.dest_path = (std::filesystem::path(base_dir) / plan.primary_filename).string();
+    ft.size_bytes = chosen_sz;
+    plan.total_expected_bytes = chosen_sz;
+    plan.files.push_back(std::move(ft));
+    return plan;
 }
 
 void download_url_to_file(const std::string& url,
@@ -342,62 +516,119 @@ PullResult pull_model(const std::string& spec,
         }
     }
 
-    std::string download_url;
-    std::string filename;
+    std::string base_dir = opts.output_path.empty()
+        ? (opts.models_dir.empty() ? default_models_dir() : opts.models_dir)
+        : std::filesystem::path(opts.output_path).parent_path().string();
+    if (base_dir.empty()) base_dir = ".";
+
+    PullPlan plan;
     if (parsed.is_direct_url) {
-        download_url = parsed.direct_url;
-        filename = extract_filename_from_url(download_url);
-    } else {
-        std::string rel_path = parsed.hf_filename.empty()
-                                   ? pick_hf_model_file(parsed, token)
-                                   : parsed.hf_filename;
-        download_url = "https://huggingface.co/" + parsed.hf_repo +
-                       "/resolve/" + parsed.revision + "/" + rel_path;
-        filename = extract_filename_from_url(rel_path);
-    }
-
-    std::string dest_path = opts.output_path;
-    if (dest_path.empty()) {
-        std::string dir = opts.models_dir.empty() ? default_models_dir() : opts.models_dir;
-        const std::filesystem::path leaf(filename);
+        std::string fname = extract_filename_from_url(parsed.direct_url);
+        const std::filesystem::path leaf(fname);
         if (leaf.has_parent_path() || leaf.has_root_name() || leaf == "." || leaf == "..") {
-            throw std::runtime_error("Invalid model filename: " + filename);
+            throw std::runtime_error("Invalid model filename: " + fname);
         }
-        dest_path = (std::filesystem::path(dir) / leaf).string();
+        std::string dpath = opts.output_path.empty()
+            ? (std::filesystem::path(base_dir) / leaf).string()
+            : opts.output_path;
+        plan.primary_filename = fname;
+        plan.files.push_back({parsed.direct_url, fname, dpath, 0});
+    } else if (!parsed.hf_filename.empty()) {
+        std::string sp_pfx;
+        uint32_t sp_i = 0, sp_tot = 0;
+        if (try_parse_split_gguf_shard(parsed.hf_filename, sp_pfx, sp_i, sp_tot)) {
+            plan = resolve_hf_pull_plan(parsed, base_dir, token);
+        } else {
+            std::string fname = extract_filename_from_url(parsed.hf_filename);
+            const std::filesystem::path leaf(fname);
+            if (leaf.has_parent_path() || leaf.has_root_name() || leaf == "." || leaf == "..") {
+                throw std::runtime_error("Invalid model filename: " + fname);
+            }
+            std::string dpath = opts.output_path.empty()
+                ? (std::filesystem::path(base_dir) / leaf).string()
+                : opts.output_path;
+            std::string url = "https://huggingface.co/" + parsed.hf_repo +
+                              "/resolve/" + parsed.revision + "/" + parsed.hf_filename;
+            plan.primary_filename = fname;
+            plan.files.push_back({url, fname, dpath, 0});
+        }
+    } else {
+        plan = resolve_hf_pull_plan(parsed, base_dir, token);
+        if (!opts.output_path.empty() && !plan.is_safetensors_dir && plan.files.size() == 1) {
+            plan.files[0].dest_path = opts.output_path;
+        }
     }
-    auto parent = std::filesystem::path(dest_path).parent_path();
-    if (!parent.empty()) std::filesystem::create_directories(parent);
 
-    std::string part_path = dest_path + ".part";
-    download_url_to_file(download_url, part_path, filename, token, opts.allow_resume, on_progress);
+    uint64_t already_downloaded = 0;
+    for (const auto& ft : plan.files) {
+        uint64_t existing = regular_file_size(ft.dest_path);
+        if (existing > 0) {
+            already_downloaded += existing;
+        } else if (opts.allow_resume) {
+            already_downloaded += regular_file_size(ft.dest_path + ".part");
+        }
+    }
+    const uint64_t needed_bytes = (plan.total_expected_bytes > already_downloaded)
+        ? (plan.total_expected_bytes - already_downloaded)
+        : 0;
+    if (needed_bytes > 0 && !plan.files.empty()) {
+        std::string probe_dir = std::filesystem::path(plan.files.front().dest_path).parent_path().string();
+        if (!probe_dir.empty()) std::filesystem::create_directories(probe_dir);
+        ensure_sufficient_disk_space(probe_dir.empty() ? base_dir : probe_dir, needed_bytes);
+    }
 
+    uint64_t total_downloaded_bytes = 0;
+    for (size_t fi = 0; fi < plan.files.size(); ++fi) {
+        const auto& ft = plan.files[fi];
+        auto parent = std::filesystem::path(ft.dest_path).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent);
+
+        if (ft.size_bytes > 0 && regular_file_size(ft.dest_path) == ft.size_bytes) {
+            total_downloaded_bytes += ft.size_bytes;
+            continue;
+        }
+
+        const std::string label = (plan.files.size() > 1)
+            ? ("[" + std::to_string(fi + 1) + "/" + std::to_string(plan.files.size()) + "] " + ft.rel_path)
+            : ft.rel_path;
+        std::string part_path = ft.dest_path + ".part";
+        download_url_to_file(ft.url, part_path, label, token, opts.allow_resume, on_progress);
+
+        if (opts.verify_magic && !plan.is_safetensors_dir && fi == 0) {
+            ModelFormat f0 = detect_model_format(part_path);
+            if (f0 == ModelFormat::Unknown) {
+                std::remove(part_path.c_str());
+                throw std::runtime_error("Downloaded file is neither a valid GGUF nor PHUF model: " + ft.rel_path);
+            }
+        }
+
+        std::error_code ec;
+        std::filesystem::rename(part_path, ft.dest_path, ec);
+        if (ec) {
+            throw std::runtime_error("Failed to move downloaded file into place: " + ft.dest_path);
+        }
+        total_downloaded_bytes += regular_file_size(ft.dest_path);
+    }
+
+    const std::string final_path = plan.is_safetensors_dir ? plan.dest_dir : plan.files.front().dest_path;
     if (on_progress) {
-        uint64_t sz = regular_file_size(part_path);
-        on_progress(PullProgress{"verifying", filename, sz, sz});
+        on_progress(PullProgress{"verifying", plan.primary_filename, total_downloaded_bytes, total_downloaded_bytes});
     }
 
-    ModelFormat fmt = detect_model_format(part_path);
+    ModelFormat fmt = detect_model_format(final_path);
     if (opts.verify_magic && fmt == ModelFormat::Unknown) {
-        std::remove(part_path.c_str());
-        throw std::runtime_error("Downloaded file is neither a valid GGUF nor PHUF model: " + filename);
+        throw std::runtime_error("Downloaded model failed format verification: " + final_path);
     }
 
-    std::error_code ec;
-    std::filesystem::rename(part_path, dest_path, ec);
-    if (ec) {
-        throw std::runtime_error("Failed to move downloaded file into place: " + dest_path);
-    }
-
-    uint64_t final_bytes = regular_file_size(dest_path);
     if (on_progress) {
-        on_progress(PullProgress{"success", filename, final_bytes, final_bytes});
+        on_progress(PullProgress{"success", plan.primary_filename, total_downloaded_bytes, total_downloaded_bytes});
     }
 
     PullResult res;
-    res.saved_path = dest_path;
-    res.filename = filename;
-    res.resolved_url = download_url;
-    res.total_bytes = final_bytes;
+    res.saved_path = final_path;
+    res.filename = plan.primary_filename;
+    res.resolved_url = plan.files.front().url;
+    res.total_bytes = total_downloaded_bytes;
     res.format = fmt;
     return res;
 }

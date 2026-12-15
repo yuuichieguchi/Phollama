@@ -241,6 +241,8 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     uint32_t ftype = 1024;
     uint32_t ctx_len = 0;
     uint32_t vocab_size = 0;
+    uint32_t expert_count = 0;
+    uint32_t block_count = 0;
 
     auto read_u32_like = [&](uint32_t vtype, uint32_t& out) -> bool {
         if (vtype == 4) return read_val(ifs, out);
@@ -288,6 +290,22 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             } else if (!skip_gguf_value(ifs, vtype)) {
                 throw std::runtime_error("Corrupt GGUF context_length");
             }
+        } else if (key.size() > 13 &&
+                   key.compare(key.size() - 13, 13, ".expert_count") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                expert_count = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF expert_count");
+            }
+        } else if (key.size() > 12 &&
+                   key.compare(key.size() - 12, 12, ".block_count") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                block_count = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF block_count");
+            }
         } else if (key == "tokenizer.ggml.tokens" && vtype == 9) {
             uint32_t elem_type = 0;
             uint64_t arr_len = 0;
@@ -308,6 +326,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     }
 
     uint64_t total_params = 0;
+    uint64_t moe_params = 0;
     for (uint64_t t = 0; t < tensor_count; ++t) {
         std::string tname;
         uint32_t ndim = 0;
@@ -328,7 +347,56 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
         (void)ggml_type;
         (void)offset;
         total_params += elems;
+        if (tname.find("ffn_gate_exps") != std::string::npos ||
+            tname.find("ffn_up_exps") != std::string::npos ||
+            tname.find("ffn_down_exps") != std::string::npos ||
+            tname.find("ffn_gate_up_exps") != std::string::npos) {
+            moe_params += elems;
+        }
     }
+
+    // Aggregate all split GGUF shards matching *-NNNNN-of-MMMMM.gguf if present
+    uint64_t total_file_bytes = get_file_size(path);
+    {
+        const std::string ext = ".gguf";
+        if (path.size() > 19 && path.compare(path.size() - ext.size(), ext.size(), ext) == 0) {
+            const std::string stem = path.substr(0, path.size() - ext.size());
+            if (stem.size() > 15 && stem.compare(stem.size() - 9, 4, "-of-") == 0) {
+                const std::string total_str = stem.substr(stem.size() - 5);
+                const std::string shard_str = stem.substr(stem.size() - 14, 5);
+                auto is_5_digits = [](const std::string& s) {
+                    if (s.size() != 5) return false;
+                    for (char c : s) if (c < '0' || c > '9') return false;
+                    return true;
+                };
+                if (stem[stem.size() - 15] == '-' && is_5_digits(total_str) && is_5_digits(shard_str)) {
+                    const uint32_t total_shards = static_cast<uint32_t>(std::stoul(total_str));
+                    if (total_shards > 1 && total_shards <= 512) {
+                        const std::string prefix = stem.substr(0, stem.size() - 14);
+                        uint64_t sum_bytes = 0;
+                        bool all_found = true;
+                        for (uint32_t s = 1; s <= total_shards; ++s) {
+                            char buf[32];
+                            std::snprintf(buf, sizeof(buf), "%05u-of-%05u.gguf", s, total_shards);
+                            uint64_t sz = get_file_size(prefix + buf);
+                            if (sz == 0) {
+                                all_found = false;
+                                break;
+                            }
+                            sum_bytes += sz;
+                        }
+                        if (all_found && sum_bytes > 0) {
+                            total_file_bytes = sum_bytes;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const uint64_t moe_weight_bytes = (total_params > 0 && moe_params > 0)
+        ? static_cast<uint64_t>((static_cast<unsigned __int128>(total_file_bytes) * moe_params) / total_params)
+        : 0ULL;
 
     ModelMetadata meta;
     meta.model_name = !alias.empty() ? alias : (!gname.empty() ? gname : filename_stem(path));
@@ -339,11 +407,15 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     meta.vocab_size = vocab_size;
     meta.max_context_tokens = (ctx_len > 0) ? ctx_len : 4096;
     meta.parameter_count = total_params;
-    meta.weight_bytes = get_file_size(path);
+    meta.weight_bytes = total_file_bytes;
     meta.is_photon = false;
     meta.supports_prefix_cache = true;
     meta.extra_details["backend"] = "llama.cpp";
     meta.extra_details["gguf_version"] = static_cast<int64_t>(version);
+    if (block_count > 0) meta.extra_details["block_count"] = static_cast<int64_t>(block_count);
+    if (expert_count > 0) meta.extra_details["expert_count"] = static_cast<int64_t>(expert_count);
+    meta.extra_details["is_moe"] = (expert_count > 0 || moe_params > 0);
+    if (moe_weight_bytes > 0) meta.extra_details["moe_weight_bytes"] = static_cast<int64_t>(moe_weight_bytes);
     return meta;
 }
 

@@ -107,6 +107,7 @@ std::string select_auto_moe_quant_mode(uint64_t moe_elements,
 
 struct ExplicitEngineOptions {
     bool context_size = false;
+    bool n_batch = false;
     bool n_parallel = false;
     bool cache_type_k = false;
     bool cache_type_v = false;
@@ -116,6 +117,7 @@ struct ExplicitEngineOptions {
     bool cpu_moe = false;
     bool n_cpu_moe = false;
     bool moe_cache_mib = false;
+    bool moe_cache_cpu_share = false;
     bool tensor_buft_overrides = false;
 };
 
@@ -196,5 +198,34 @@ void quantize_rows_q3_K_fast(const float* src,
                              uint8_t* dst,
                              size_t n_rows,
                              size_t n_cols);
+
+// DeepSeek-V4.1 helpers (exposed for unit tests & native loader)
+std::vector<uint64_t> compute_dsv41_engram_primes(size_t n_layers,
+                                                  size_t max_ngram_size,
+                                                  size_t n_heads,
+                                                  uint64_t engram_vocab_size);
+
+std::vector<uint64_t> compute_dsv41_engram_multipliers(const std::vector<uint32_t>& layer_ids,
+                                                       size_t max_ngram_size,
+                                                       uint64_t compressed_vocab_size);
+
+std::vector<int32_t> compute_dsv41_engram_token_map(const std::vector<std::string>& raw_tokens,
+                                                    const std::vector<uint8_t>& is_added_token,
+                                                    bool is_byte_level,
+                                                    uint32_t* out_compressed_vocab_size = nullptr);
+
+void repack_dsv4_mxfp4_to_ggml(const uint8_t* packed_u8,
+                               const uint8_t* scales_u8,
+                               uint8_t* out_blocks,
+                               size_t n_rows,
+                               size_t n_cols);
+
+void dequant_fp8_block32_e8m0(const uint8_t* fp8_u8,
+                              const uint8_t* scales_u8,
+                              float* out_f32,
+                              size_t n_rows,
+                              size_t n_cols,
+                              size_t block_r = 32,
+                              size_t block_c = 32);
 
 } // namespace phollama

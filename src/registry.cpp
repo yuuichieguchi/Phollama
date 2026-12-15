@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <dirent.h>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -30,6 +31,41 @@ std::string path_stem(const std::string& path) {
 std::string path_basename(const std::string& path) {
     size_t slash = path.find_last_of("/\\");
     return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& path,
+                                                          const ModelMetadata& meta,
+                                                          const EngineLoadOptions& base_opts,
+                                                          const std::string& alias_id) {
+    EngineLoadOptions opts = base_opts;
+    opts.model_alias = alias_id;
+    const EngineLoadOptions def;
+    ExplicitEngineOptions eo;
+    eo.context_size = (base_opts.context_size != def.context_size);
+    eo.n_batch = (base_opts.n_batch != def.n_batch);
+    eo.n_parallel = (base_opts.n_parallel != def.n_parallel);
+    eo.cache_type_k = (base_opts.cache_type_k != def.cache_type_k);
+    eo.cache_type_v = (base_opts.cache_type_v != def.cache_type_v);
+    eo.moe_quant = (base_opts.moe_quant != def.moe_quant);
+    eo.dense_quant = (base_opts.dense_quant != def.dense_quant);
+    eo.lazy_mode = (base_opts.lazy_mode != def.lazy_mode);
+    eo.cpu_moe = (base_opts.cpu_moe != def.cpu_moe);
+    eo.n_cpu_moe = (base_opts.n_cpu_moe != def.n_cpu_moe);
+    eo.moe_cache_mib = (base_opts.moe_cache_mib != def.moe_cache_mib);
+    eo.moe_cache_cpu_share = (base_opts.moe_cache_cpu_share != def.moe_cache_cpu_share);
+    eo.tensor_buft_overrides = (base_opts.tensor_buft_overrides != def.tensor_buft_overrides);
+
+    const ModelFormat fmt = detect_model_format(path);
+    const bool is_st = (fmt == ModelFormat::SafeTensors) ||
+                       (fmt == ModelFormat::OllamaManifest && meta.format == "safetensors");
+    uint64_t avail_ram = 0, total_ram = 0;
+    query_system_ram_bytes(avail_ram, total_ram);
+    (void)avail_ram;
+    auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram);
+    if (tr.applied && opts.verbose) {
+        std::cerr << tr.summary << "\n";
+    }
+    return load_engine(path, opts);
 }
 
 void collect_model_files(const std::string& dir_path, bool recursive, std::vector<std::string>& out) {
@@ -76,7 +112,30 @@ void collect_model_files(const std::string& dir_path, bool recursive, std::vecto
 
     std::sort(files.begin(), files.end());
     std::sort(subdirs.begin(), subdirs.end());
-    for (auto& f : files) out.push_back(std::move(f));
+
+    // Collapse split GGUF shard sequences (*-00001-of-NNNNN.gguf) into their first shard
+    for (const auto& f : files) {
+        const size_t slash = f.find_last_of("/\\");
+        const std::string fname = (slash == std::string::npos) ? f : f.substr(slash + 1);
+        bool keep = true;
+        if (fname.size() >= 20 && fname.compare(fname.size() - 5, 5, ".gguf") == 0) {
+            const std::string stem = fname.substr(0, fname.size() - 5);
+            if (stem.size() > 15 && stem.compare(stem.size() - 9, 4, "-of-") == 0 &&
+                stem[stem.size() - 15] == '-') {
+                const std::string s_idx = stem.substr(stem.size() - 14, 5);
+                const std::string s_tot = stem.substr(stem.size() - 5, 5);
+                auto is_5 = [](const std::string& v) {
+                    if (v.size() != 5) return false;
+                    for (char c : v) if (c < '0' || c > '9') return false;
+                    return true;
+                };
+                if (is_5(s_idx) && is_5(s_tot) && std::stoul(s_tot) > 1 && s_idx != "00001") {
+                    keep = false;
+                }
+            }
+        }
+        if (keep) out.push_back(f);
+    }
     for (const auto& sd : subdirs) collect_model_files(sd, recursive, out);
 }
 
@@ -183,9 +242,8 @@ std::string ModelRegistry::register_model(const std::string& path,
 
     if (preload) {
         evict_if_needed_locked(-1);
-        EngineLoadOptions opts = default_opts_;
-        opts.model_alias = entry.id;
-        std::shared_ptr<InferenceEngine> eng(load_engine(path, opts).release());
+        std::shared_ptr<InferenceEngine> eng(
+            load_with_smart_defaults(path, entry.meta, default_opts_, entry.id).release());
         entry.meta = eng->metadata();
         entry.engine = std::move(eng);
         entry.last_used_tick = ++tick_;
@@ -260,9 +318,8 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
     Entry& entry = entries_[static_cast<size_t>(idx)];
     if (!entry.engine) {
         evict_if_needed_locked(idx);
-        EngineLoadOptions opts = default_opts_;
-        opts.model_alias = entry.id;
-        std::shared_ptr<InferenceEngine> loaded(load_engine(entry.path, opts).release());
+        std::shared_ptr<InferenceEngine> loaded(
+            load_with_smart_defaults(entry.path, entry.meta, default_opts_, entry.id).release());
         entry.meta = loaded->metadata();
         entry.meta.model_name = entry.id;
         entry.engine = std::move(loaded);

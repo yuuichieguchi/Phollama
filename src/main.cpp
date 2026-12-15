@@ -241,6 +241,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--batch-size" && i + 1 < argc) {
         lopts.n_batch = static_cast<uint32_t>(std::stoul(argv[++i]));
+        if (explicit_opts) explicit_opts->n_batch = true;
         return true;
     }
     if (arg == "--parallel" && i + 1 < argc) {
@@ -323,6 +324,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--moe-cache-cpu-share" && i + 1 < argc) {
         lopts.moe_cache_cpu_share = std::stof(argv[++i]);
+        if (explicit_opts) explicit_opts->moe_cache_cpu_share = true;
         return true;
     }
     if (arg == "--moe-quant" && i + 1 < argc) {
