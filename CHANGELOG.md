@@ -2,6 +2,33 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.0] - 2026-12-16
+
+### Added
+- **Experimental `deepseek-ai/DeepSeek-V4.1-Flash-1214` Support (M1 Pro 32 GB)**:
+  - Native Hugging Face SafeTensors direct streaming loader (`deepseek41` architecture) with `F_NOCACHE=1` Direct-I/O for MXFP4 (`"I8"` / `"U8"`) routed experts and 256 MiB Engram lookup cache, FP8 block32 scales, `vision.` prefix skip, and UTF-16 `CFString` normalization preserving leading `U+FEFF` BOM in Engram `token_map`.
+  - RAM-aware 32 GB auto-tune (`--cpu-moe`, `--lazy-mode on`, KV `q8_0`, `--parallel 1`, `--batch-size 32`) plus curated catalog & `Phollama pull` entries (`475.3 GiB` native SafeTensors and `279.8 GiB` Split GGUF `UD-IQ2_XXS` discovery).
+
+### Fixed
+- **External MoE Lazy-Loading & Cache Clamping**:
+  - Skipped `POSIX_MADV_WILLNEED` and zero-copy mapping on mixed Dense+MoE SafeTensors shards in `llama_model_base::load_tensors_external` to prevent page-cache exhaustion and stalls.
+  - Added `llama_moe_cache::ext_moe_max_ubatch()` clamping of `cparams.n_ubatch` / `cparams.n_rs_seq` to prevent `MUL_MAT_ID` null-slot `SIGSEGV` under constrained MoE cache budgets (e.g., `--moe-cache-mib 1024`).
+  - Reordered `llama-context.cpp` initialization so backend setup, `moe_cache`, and `n_ubatch`/`n_rs_seq` clamping run before `model.create_memory(...)`, preventing `GGML_ASSERT(n_ubatch > n_keep_tail)`.
+
+### Verification Notes & Known Limitations
+- **Developer Environment Caveat**: The developer only has an external USB HDD (~50–70 MB/s) on hand, so fast external SSD (NVMe / USB4) throughput (`tok/s`) has **not** been benchmarked yet.
+- **Verified on Real 475.26 GiB Weights (M1 Pro 32 GB + External USB HDD)**:
+  - Model load (`--dense-quant q4_k --moe-cache-mib 1024 --ctx-size 2048`) completed in `152.5s` (`Dense q4_k: 343/343 tensors, 8.87 -> 4.28 GiB`).
+  - 2-turn streaming functional smoke test (`max_tokens=24` / `16`) completed cleanly with coherent English reasoning, **Peak RSS 5.73 GiB**, **Swap delta +0.00 MiB**, and **`vm_swapouts_delta=0`** (no OS crash or swap pressure).
+  - Unit & integration suite (`test_all`) passed all 35 tests (CPU + Metal GPU).
+- **Not Yet Verified**:
+  - Real-world SSD `--tui` inference speed (`tok/s`) and full post-`</think>` EOS completions (HDD test stopped at `max_tokens=24` / `16` due to ~50–70 MB/s disk read limits).
+  - Real-weight execution of the `279.8 GiB` Split GGUF (`deepseek-v4.1-flash:iq2_xxs`) variant (tested via synthetic miniature tests only).
+
+### Docs
+- docs(readme): add concise Why Phollama and benchmark summary across READMEs (`0654919`)
+- docs: remove outdated v0.7.0 macOS-only caveat for Windows (`7484cf5`)
+
 ## [0.7.3] - 2026-12-15
 
 ### Changes
