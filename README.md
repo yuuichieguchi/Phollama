@@ -10,6 +10,11 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 *Web UI demo recorded at 1.0× on an M1 Pro Mac with 32 GB of memory and an external USB SSD. The demo shows two browser prompts. See the [benchmark guide](docs/BENCHMARKS.md) for the separate three-turn terminal chat protocol.*
 
+## Why Phollama?
+
+- **Built for memory-constrained MoE & long prompts**: Streaming MoE/dense quantization, Direct-I/O weight caching, and a persistent disk Radix KV cache that survives restarts.
+- **Verified benchmark (32 GB M1 Pro + external USB SSD, 12-tool agentic prompt)**: Lossless NVFP4 achieved **2.63×** faster cold prefill, **10.5×** faster post-restart KV resume, and **>56×** fewer VM swapouts than Strata `v0.1.77-metal` ([benchmarks](docs/BENCHMARKS.md)).
+
 ## Installation
 
 Install on an Apple Silicon Mac. For Windows, Linux, Docker and updates, see [Updating and other platforms](#updating-and-other-platforms).

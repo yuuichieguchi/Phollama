@@ -10,6 +10,11 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 *这段演示以原速展示了在 M1 Pro Mac（32 GB 内存，外置 USB SSD）上的两轮浏览器对话。正式的对话性能测试在终端中使用三轮英文对话，详见[基准测试指南](docs/BENCHMARKS.md)。*
 
+## 为什么选择 Phollama？
+
+- **面向内存受限的 MoE 与长提示词场景**：支持流式 MoE/Dense 量化、Direct-I/O 权重缓存，以及跨重启保留的持久化磁盘 Radix KV 缓存。
+- **实测基准（32 GB M1 Pro + 外置 USB SSD，12 工具代理提示词）**：无损 NVFP4 相比 Strata `v0.1.77-metal` 实现了 **2.63×** 冷预填充加速、**10.5×** 重启后 KV 恢复加速和 **>56×** VM 交换减少（[基准测试详情](docs/BENCHMARKS.md)）。
+
 ## 安装
 
 在搭载 Apple Silicon 的 Mac 上执行以下命令。如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。Windows、Docker、从源码构建及更新说明请参见[更新与其他平台](#更新与其他平台)。
