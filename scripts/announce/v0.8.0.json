@@ -4,7 +4,15 @@
   "fps": 30,
   "width": 1920,
   "height": 1080,
-  "outroHoldSec": 2.6,
+  "outroHoldSec": 3.8,
+  "camera": {
+    "enabled": true,
+    "typingZoom": 1.54,
+    "replyZoom": 1.44,
+    "smoothness": 6.5,
+    "outroPullbackSec": 1.2,
+    "outroSettleSec": 0.6
+  },
   "header": {
     "badgeVersion": "v0.8.0",
     "statusLabel": "Online",

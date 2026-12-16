@@ -24,6 +24,7 @@ function parseArgs(argv) {
     config: path.join(scriptDir, 'v0.8.0.json'),
     out: '',
     fps: 0,
+    noCamera: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -33,9 +34,11 @@ function parseArgs(argv) {
       args.out = argv[++i];
     } else if (a === '--fps' && i + 1 < argv.length) {
       args.fps = Number(argv[++i]);
+    } else if (a === '--no-camera') {
+      args.noCamera = true;
     } else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: render-webui-chat.mjs --config <scenario.json> [--out <out.mp4>] [--fps <int>]',
+        'Usage: render-webui-chat.mjs --config <scenario.json> [--out <out.mp4>] [--fps <int>] [--no-camera]',
       );
       process.exit(0);
     } else if (!a.startsWith('-')) {
@@ -232,10 +235,19 @@ function buildSchedule(cfg) {
   return { scheduled, totalSec };
 }
 
-function buildHtml(cfg, scheduleInfo, fps, width, height) {
+function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   const header = cfg.header || {};
   const sidebar = cfg.sidebar || {};
   const hud = cfg.hud || {};
+  const camRaw = cfg.camera || {};
+  const cameraCfg = {
+    enabled: noCamera ? false : (camRaw.enabled !== false),
+    typingZoom: Number(camRaw.typingZoom ?? 1.54),
+    replyZoom: Number(camRaw.replyZoom ?? 1.44),
+    smoothness: Number(camRaw.smoothness ?? 6.5),
+    outroPullbackSec: Number(camRaw.outroPullbackSec ?? 1.2),
+    outroSettleSec: Number(camRaw.outroSettleSec ?? 0.6),
+  };
   const pastThreads = Array.isArray(sidebar.pastThreads) ? sidebar.pastThreads : [];
   const metrics = Array.isArray(hud.metrics) ? hud.metrics.slice(0, 4) : [];
   const configRows = Array.isArray(hud.configRows) ? hud.configRows : [];
@@ -346,12 +358,22 @@ function buildHtml(cfg, scheduleInfo, fps, width, height) {
     -webkit-font-smoothing: antialiased;
   }
 
+  #viewport {
+    position: relative;
+    width: ${width}px;
+    height: ${height}px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
   .app {
     display: grid;
     grid-template-rows: 68px 1fr;
     width: ${width}px;
     height: ${height}px;
     background: var(--bg);
+    transform-origin: 0 0;
+    will-change: transform;
   }
 
   header {
@@ -512,6 +534,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height) {
   }
 
   .messages {
+    position: relative;
     flex: 1;
     overflow-y: hidden;
     padding: 24px 36px;
@@ -812,7 +835,8 @@ function buildHtml(cfg, scheduleInfo, fps, width, height) {
 </style>
 </head>
 <body>
-<div class="app">
+<div id="viewport">
+<div class="app" id="app">
   <header>
     <div class="brand">
       <div class="btn sm">☰</div>
@@ -892,13 +916,24 @@ function buildHtml(cfg, scheduleInfo, fps, width, height) {
     </aside>
   </div>
 </div>
+</div>
 
 <script>
   const TOTAL_FRAMES = ${totalFrames};
   const FPS = ${fps};
+  const TOTAL_SEC = TOTAL_FRAMES / FPS;
+  const WIDTH = ${width};
+  const HEIGHT = ${height};
+  const CAM = ${JSON.stringify(cameraCfg)};
   const TURNS = ${scheduleJson};
+  const camState = { fx: WIDTH / 2, fy: HEIGHT / 2, s: 1.0, initialized: false };
 
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+  function easeInOutCubic(t) {
+    t = clamp01(t);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
   function blinkCaret(t) { return (Math.floor(t * 2.6) % 2 === 0) ? '<span class="caret"></span>' : ''; }
   function escapeHtmlJs(s) {
     return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -1058,6 +1093,89 @@ function buildHtml(cfg, scheduleInfo, fps, width, height) {
 
     const msgs = document.getElementById('messages');
     msgs.scrollTop = Math.max(0, msgs.scrollHeight - msgs.clientHeight);
+
+    const appEl = document.getElementById('app');
+    if (CAM.enabled && TURNS.length > 0) {
+      let targetFx = WIDTH / 2;
+      let targetFy = HEIGHT / 2;
+      let targetS = 1.0;
+
+      let activeTurn = null;
+      for (const tr of TURNS) {
+        if (t >= tr.typeStart && t < tr.aiEnd) {
+          activeTurn = tr;
+          break;
+        }
+      }
+
+      const lastTurn = TURNS[TURNS.length - 1];
+      let smoothRate = CAM.smoothness;
+      if (activeTurn) {
+        if (t < activeTurn.submitAt) {
+          targetS = CAM.typingZoom;
+          const p = clamp01((t - activeTurn.typeStart) / Math.max(0.01, activeTurn.typeEnd - activeTurn.typeStart));
+          targetFx = 885 + 65 * p;
+          targetFy = 975;
+        } else if (t < activeTurn.aiStart) {
+          targetS = CAM.replyZoom;
+          const uEl = document.getElementById('u' + activeTurn.index);
+          const topY = 68 + (uEl.offsetTop - msgs.scrollTop);
+          targetFx = 917;
+          targetFy = topY + uEl.offsetHeight * 0.5;
+        } else {
+          targetS = CAM.replyZoom;
+          const aEl = document.getElementById('a' + activeTurn.index);
+          const topY = 68 + (aEl.offsetTop - msgs.scrollTop);
+          const bottomY = topY + aEl.offsetHeight;
+          const visH = HEIGHT / targetS;
+          targetFx = 917;
+          targetFy = (aEl.offsetHeight <= visH * 0.72)
+            ? (topY + bottomY) * 0.5
+            : (bottomY - visH * 0.42);
+        }
+      } else if (t >= lastTurn.aiEnd) {
+        const aLast = document.getElementById('a' + lastTurn.index);
+        const topY = 68 + (aLast.offsetTop - msgs.scrollTop);
+        const bottomY = topY + aLast.offsetHeight;
+        const zoomS = CAM.replyZoom;
+        const visH = HEIGHT / zoomS;
+        const holdFx = 917;
+        const holdFy = (aLast.offsetHeight <= visH * 0.72)
+          ? (topY + bottomY) * 0.5
+          : (bottomY - visH * 0.42);
+        const pullEnd = TOTAL_SEC - CAM.outroSettleSec;
+        const pullStart = pullEnd - CAM.outroPullbackSec;
+        if (CAM.outroPullbackSec > 0 && t >= pullStart) {
+          const pullP = easeInOutCubic((t - pullStart) / CAM.outroPullbackSec);
+          targetFx = holdFx + (WIDTH / 2 - holdFx) * pullP;
+          targetFy = holdFy + (HEIGHT / 2 - holdFy) * pullP;
+          targetS = zoomS + (1.0 - zoomS) * pullP;
+          smoothRate = CAM.smoothness * 2.2;
+        } else {
+          targetFx = holdFx;
+          targetFy = holdFy;
+          targetS = zoomS;
+        }
+      }
+
+      if (!camState.initialized || frameIdx === 0) {
+        camState.fx = targetFx;
+        camState.fy = targetFy;
+        camState.s = targetS;
+        camState.initialized = true;
+      } else {
+        const k = 1 - Math.exp(-smoothRate / FPS);
+        camState.fx += (targetFx - camState.fx) * k;
+        camState.fy += (targetFy - camState.fy) * k;
+        camState.s += (targetS - camState.s) * k;
+      }
+
+      const tx = clamp(WIDTH / 2 - camState.fx * camState.s, WIDTH - WIDTH * camState.s, 0);
+      const ty = clamp(HEIGHT / 2 - camState.fy * camState.s, HEIGHT - HEIGHT * camState.s, 0);
+      appEl.style.transform = 'translate3d(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px,0) scale(' + camState.s.toFixed(5) + ')';
+    } else {
+      appEl.style.transform = 'none';
+    }
   };
 </script>
 </body>
@@ -1084,7 +1202,7 @@ async function main() {
   const htmlPath = path.join(workRoot, 'announce_webui.html');
   const tmpMp4 = path.join(workRoot, 'output.mp4');
   fs.mkdirSync(chromeProfile, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(htmlPath, buildHtml(cfg, scheduleInfo, fps, width, height), 'utf8');
+  fs.writeFileSync(htmlPath, buildHtml(cfg, scheduleInfo, fps, width, height, args.noCamera), 'utf8');
 
   const chromeChild = spawn(
     chrome,
