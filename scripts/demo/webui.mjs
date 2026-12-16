@@ -41,6 +41,8 @@ function parseArgs(argv) {
     modelLabel: '',
     serveArgs: '',
     port: 11437,
+    url: '',
+    turnTimeout: 120000,
     version: '',
     out: '',
     framesDir: '',
@@ -64,6 +66,10 @@ function parseArgs(argv) {
       args.serveArgs = argv[++i];
     } else if (a === '--port' && i + 1 < argv.length) {
       args.port = Number(argv[++i]);
+    } else if (a === '--url' && i + 1 < argv.length) {
+      args.url = argv[++i];
+    } else if (a === '--turn-timeout' && i + 1 < argv.length) {
+      args.turnTimeout = Number(argv[++i]);
     } else if (a === '--version' && i + 1 < argv.length) {
       args.version = argv[++i].replace(/^v/, '');
     } else if (a === '--out' && i + 1 < argv.length) {
@@ -85,7 +91,7 @@ function parseArgs(argv) {
       args.noSummary = true;
     } else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node webui.mjs [--config <config.json>] [--bin <path>] [--model <path>] [--model-label <str>] [--serve-args "<args>"] [--port <int>] [--version <ver>] [--out <recording.json>] [--frames-dir <dir>] [--mp4 <out.mp4>] [--gif <out.gif>] [--update-readme-gif <assets/phollama-demo.gif>] [--render-only] [--no-summary]',
+        'Usage: node webui.mjs [--config <config.json>] [--bin <path>] [--model <path>] [--model-label <str>] [--serve-args "<args>"] [--port <int>] [--url <http://127.0.0.1:PORT>] [--turn-timeout <ms>] [--version <ver>] [--out <recording.json>] [--frames-dir <dir>] [--mp4 <out.mp4>] [--gif <out.gif>] [--update-readme-gif <assets/phollama-demo.gif>] [--render-only] [--no-summary]',
       );
       process.exit(0);
     } else {
@@ -353,9 +359,10 @@ async function stopProcess(proc, label) {
   await once(proc, 'close').catch(() => {});
 }
 
-async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveArgs, port, version, outPath, framesDir }) {
+async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveArgs, port, url, turnTimeout, version, outPath, framesDir }) {
   const chromeBin = resolveChromeBinary();
-  if (!fs.existsSync(binPath)) {
+  const externalUrl = url ? String(url).replace(/\/+$/, '') : '';
+  if (!externalUrl && !fs.existsSync(binPath)) {
     throw new Error(`Phollama binary not found: ${binPath}`);
   }
 
@@ -374,7 +381,7 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
     serveCmd.push('--port', String(port));
   }
 
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const baseUrl = externalUrl || `http://127.0.0.1:${port}`;
   const serverLogs = [];
   const pushLog = (chunk) => {
     for (const line of String(chunk).split(/\r?\n/)) {
@@ -384,12 +391,17 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
     }
   };
 
-  console.log(`[demo:webui] Starting server on port ${port}...`);
-  const serverProc = spawn(binPath, ['serve', modelPath, ...serveCmd], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  serverProc.stdout.setEncoding('utf8').on('data', pushLog);
-  serverProc.stderr.setEncoding('utf8').on('data', pushLog);
+  let serverProc = null;
+  if (externalUrl) {
+    console.log(`[demo:webui] Connecting to existing server at ${baseUrl}...`);
+  } else {
+    console.log(`[demo:webui] Starting server on port ${port}...`);
+    serverProc = spawn(binPath, ['serve', modelPath, ...serveCmd], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    serverProc.stdout.setEncoding('utf8').on('data', pushLog);
+    serverProc.stderr.setEncoding('utf8').on('data', pushLog);
+  }
 
   let chromeSession;
   let captureActive = false;
@@ -400,7 +412,7 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
     const serverDeadline = Date.now() + 180_000;
     let serverReady = false;
     while (Date.now() < serverDeadline) {
-      if (serverProc.exitCode !== null) {
+      if (serverProc && serverProc.exitCode !== null) {
         throw new Error(`Phollama serve exited prematurely (${serverProc.exitCode}):\n${serverLogs.join('\n')}`);
       }
       const health = await httpGetJson(`${baseUrl}/health`, 600);
@@ -523,6 +535,8 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
     await sleep(800);
 
     // 2. Set Thinking Budget (Quick = 256)
+    const turns = [];
+    const events = {};
     events.think_budget_ms = Math.round(performance.now() - t0);
     await evalJs(
       cdp,
@@ -553,13 +567,12 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
           prompt: box('#prompt'),
           sendBtn: box('#sendBtn'),
           hud: box('.hud'),
+          messages: box('#messages'),
         };
       })()`,
     );
     await sleep(400);
 
-    const turns = [];
-    const events = {};
     for (let turnIdx = 0; turnIdx < prompts.length; turnIdx += 1) {
       const promptText = prompts[turnIdx];
       const typeStartMs = Math.round(performance.now() - t0);
@@ -584,18 +597,44 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
 
       await evalJs(cdp, `document.getElementById('sendBtn').click()`);
 
-      const turnDeadline = Date.now() + 120_000;
+      const turnDeadline = Date.now() + (turnTimeout || 120_000);
       let turnCompleted = false;
+      let decodeStartMs = null;
+      let aiStartPt = null;
       while (Date.now() < turnDeadline) {
-        const uiDone = await evalJs(
+        const pollRes = await evalJs(
           cdp,
           `(() => {
             const send = document.getElementById('sendBtn');
             const stop = document.getElementById('stopBtn');
-            return Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none');
+            const msgs = document.querySelectorAll('#messages .msg.assistant');
+            const last = msgs[msgs.length - 1];
+            const body = last ? last.querySelector('.msg-body') : null;
+            const textLen = body ? body.innerText.trim().length : 0;
+            let aiPt = null;
+            if (last && textLen > 0) {
+              const r = last.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                aiPt = {
+                  x: Math.round(60 + (r.left + r.width * 0.5) * 1.25),
+                  y: Math.round(80 + (r.top + Math.min(r.height * 0.5, 220)) * 1.25),
+                };
+              }
+            }
+            return {
+              uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+              textLen,
+              aiPt,
+            };
           })()`,
         );
-        if (uiDone && telemetryState.total_requests >= prevReqs + 1 && telemetryState.active_slots === 0) {
+        if (decodeStartMs === null && (telemetryState.phase === 'decode' || pollRes.textLen > 0)) {
+          decodeStartMs = Math.round(performance.now() - t0);
+        }
+        if (!aiStartPt && pollRes.aiPt) {
+          aiStartPt = pollRes.aiPt;
+        }
+        if (pollRes.uiDone && telemetryState.total_requests >= prevReqs + 1 && telemetryState.active_slots === 0) {
           turnCompleted = true;
           break;
         }
@@ -617,9 +656,17 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
           if (!last) return { error: 'No assistant message found' };
           const metaEl = last.querySelector('.msg-actions span');
           const bodyEl = last.querySelector('.msg-body');
+          const r = last.getBoundingClientRect();
+          const aiEndPt = r.width > 0 && r.height > 0
+            ? {
+                x: Math.round(60 + (r.left + r.width * 0.5) * 1.25),
+                y: Math.round(80 + (r.top + Math.max(r.height * 0.5, r.height - 160)) * 1.25),
+              }
+            : null;
           return {
             ui_meta: metaEl ? metaEl.textContent.trim() : '',
             response_text: bodyEl ? bodyEl.innerText.trim() : '',
+            ai_end_pt: aiEndPt,
           };
         })()`,
       );
@@ -642,7 +689,10 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
         prompt: promptText,
         type_start_ms: typeStartMs,
         submit_ms: submitMs,
+        decode_start_ms: decodeStartMs ?? submitMs + 600,
         done_ms: doneMs,
+        ai_start_pt: aiStartPt,
+        ai_end_pt: turnInspect.ai_end_pt,
         decode_tps: decodeTps,
         spec_pct: specPct,
         drafted_tokens: draftedDelta,
@@ -1094,54 +1144,77 @@ const rects = ev.ui_rects || {};
 const ptThink = rects.thinkBudget ? { x: rects.thinkBudget.x, y: rects.thinkBudget.y } : { x: 1678, y: 510 };
 const ptPrompt = rects.prompt ? { x: rects.prompt.left + 32, y: rects.prompt.y } : { x: 455, y: 1005 };
 const ptSend = rects.sendBtn ? { x: rects.sendBtn.x, y: rects.sendBtn.y } : { x: 1426, y: 1005 };
-const ptHud = rects.hud ? { x: rects.hud.x, y: 290 } : { x: 1660, y: 290 };
-
-const t1Type = Number(turns[0]?.type_start_ms || 1200);
-const t1Submit = Number(turns[0]?.submit_ms || 2900);
-const t1Done = Number(turns[0]?.done_ms || 7200);
-const t2Type = Number(turns[1]?.type_start_ms || 9300);
-const t2Submit = Number(turns[1]?.submit_ms || 10200);
-const t2Done = Number(turns[1]?.done_ms || 17200);
+const msgBox = rects.messages || { x: 960, y: 520, left: 420, right: 1500, top: 140, bottom: 900 };
 const dur = DATA.durationMs;
+const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-const tbClick = Math.min(Number(ev.think_budget_ms || 820), Math.max(500, t1Type - 320));
-const t1PanEnd = Math.max(t1Type + 200, t1Submit - 250);
-const t2PanEnd = Math.max(t2Type + 160, t2Submit - 240);
-const t2Approach = Math.max(t1Submit + 700, t2Type - 310);
+const firstType = Number(turns[0]?.type_start_ms || 1200);
+const tbClick = Math.min(Number(ev.think_budget_ms || 820), Math.max(500, firstType - 320));
 
-const CAM_KEYS = [
-  { t: 0, zoom: 1.0, fx: 960, fy: 540, cx: ptThink.x, cy: ptThink.y, op: 0 },
-  { t: Math.max(200, tbClick - 260), zoom: 1.0, fx: 960, fy: 540, cx: ptThink.x, cy: ptThink.y, op: 0 },
-  { t: tbClick, zoom: 1.45, fx: ptThink.x, fy: ptThink.y, cx: ptThink.x, cy: ptThink.y, op: 1 },
-  { t: tbClick + 140, zoom: 1.45, fx: ptThink.x, fy: ptThink.y, cx: ptThink.x, cy: ptThink.y, op: 1 },
+const CAM_KEYS = [];
+const pushKey = (k) => {
+  const minT = CAM_KEYS.length ? CAM_KEYS[CAM_KEYS.length - 1].t + 1 : 0;
+  CAM_KEYS.push({ ...k, t: Math.max(minT, Math.round(k.t)) });
+};
 
-  // Turn 1: crisp move to #prompt, cursor stays stationary while typing & panning
-  { t: t1Type - 40, zoom: 1.60, fx: 560, fy: 980, cx: ptPrompt.x, cy: ptPrompt.y, op: 1 },
-  { t: t1PanEnd, zoom: 1.60, fx: 1050, fy: 980, cx: ptPrompt.x, cy: ptPrompt.y, op: 1 },
-  { t: t1Submit, zoom: 1.60, fx: 1360, fy: 980, cx: ptSend.x, cy: ptSend.y, op: 1 },
-  { t: t1Submit + 220, zoom: 1.60, fx: 1360, fy: 980, cx: ptSend.x, cy: ptSend.y, op: 1 },
-  { t: t1Submit + 680, zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 1 },
+pushKey({ t: 0, zoom: 1.0, fx: 960, fy: 540, cx: ptThink.x, cy: ptThink.y, op: 0 });
+pushKey({ t: Math.max(200, tbClick - 260), zoom: 1.0, fx: 960, fy: 540, cx: ptThink.x, cy: ptThink.y, op: 0 });
+pushKey({ t: tbClick, zoom: 1.45, fx: ptThink.x, fy: ptThink.y, cx: ptThink.x, cy: ptThink.y, op: 1 });
+pushKey({ t: tbClick + 140, zoom: 1.45, fx: ptThink.x, fy: ptThink.y, cx: ptThink.x, cy: ptThink.y, op: 1 });
 
-  // Stationary at Send while Turn 1 streams, then crisp 270ms move to #prompt
-  { t: t2Approach, zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 1 },
-  { t: t2Type - 40, zoom: 1.60, fx: 560, fy: 980, cx: ptPrompt.x, cy: ptPrompt.y, op: 1 },
-  { t: t2PanEnd, zoom: 1.60, fx: 820, fy: 980, cx: ptPrompt.x, cy: ptPrompt.y, op: 1 },
-  { t: t2Submit, zoom: 1.60, fx: 1360, fy: 980, cx: ptSend.x, cy: ptSend.y, op: 1 },
-  { t: t2Submit + 220, zoom: 1.60, fx: 1360, fy: 980, cx: ptSend.x, cy: ptSend.y, op: 1 },
-  { t: t2Submit + 680, zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 1 },
+const CLICK_EVENTS = [{ t: tbClick, x: ptThink.x, y: ptThink.y }];
+const aiZoom = 1.52;
 
-  // Stay at 1.0x while Turn 2 streams and fade cursor cleanly before Summary Card
-  { t: Math.max(t2Submit + 900, dur - 550), zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 1 },
-  { t: Math.max(t2Submit + 1000, dur - 180), zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 0 },
-];
+turns.forEach((turn, idx) => {
+  const isLast = idx === turns.length - 1;
+  const tType = Number(turn.type_start_ms || (idx === 0 ? 1200 : 9300));
+  const tSubmit = Number(turn.submit_ms || tType + 1200);
+  const tDecode = Number(turn.decode_start_ms || tSubmit + 600);
+  const tDone = Number(turn.done_ms || tDecode + 4000);
+  const panEnd = Math.max(tType + 180, tSubmit - 240);
 
-const CLICK_EVENTS = [
-  { t: tbClick, x: ptThink.x, y: ptThink.y },
-  { t: t1Type - 40, x: ptPrompt.x, y: ptPrompt.y },
-  { t: t1Submit, x: ptSend.x, y: ptSend.y },
-  { t: t2Type - 40, x: ptPrompt.x, y: ptPrompt.y },
-  { t: t2Submit, x: ptSend.x, y: ptSend.y },
-];
+  const fxStart = Math.max(520, ptPrompt.x + 110);
+  const fxPan = Math.min(1180, ptSend.x - 240);
+  const fxSend = Math.min(1380, ptSend.x - 40);
+  const fyPrompt = Math.min(980, ptPrompt.y - 20);
+
+  // Move to #prompt and zoom in for human typing
+  pushKey({ t: tType - 40, zoom: 1.65, fx: fxStart, fy: fyPrompt, cx: ptPrompt.x, cy: ptPrompt.y, op: 1 });
+  pushKey({ t: panEnd, zoom: 1.65, fx: fxPan, fy: fyPrompt, cx: ptPrompt.x, cy: ptPrompt.y, op: 1 });
+  pushKey({ t: tSubmit, zoom: 1.65, fx: fxSend, fy: fyPrompt, cx: ptSend.x, cy: ptSend.y, op: 1 });
+  pushKey({ t: tSubmit + 220, zoom: 1.65, fx: fxSend, fy: fyPrompt, cx: ptSend.x, cy: ptSend.y, op: 1 });
+
+  CLICK_EVENTS.push({ t: tType - 40, x: ptPrompt.x, y: ptPrompt.y });
+  CLICK_EVENTS.push({ t: tSubmit, x: ptSend.x, y: ptSend.y });
+
+  const aiStart = turn.ai_start_pt || { x: msgBox.x, y: msgBox.top + 240 };
+  const aiEnd = turn.ai_end_pt || aiStart;
+  const aiStartFx = clampNum(aiStart.x, 640, 1280);
+  const aiStartFy = clampNum(aiStart.y, 360, 720);
+  const aiEndFx = clampNum(aiEnd.x, 640, 1280);
+  const aiEndFy = clampNum(aiEnd.y, 360, 720);
+
+  // Show full HUD during long prefill, then zoom closely onto AI output during decode
+  if (tDecode - tSubmit > 1400) {
+    pushKey({ t: tSubmit + 680, zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 0.7 });
+    pushKey({ t: Math.max(tSubmit + 800, tDecode - 120), zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 0 });
+  }
+  const zoomInDone = Math.max(tSubmit + 900, tDecode + 450);
+  pushKey({ t: zoomInDone, zoom: aiZoom, fx: aiStartFx, fy: aiStartFy, cx: ptSend.x, cy: ptSend.y, op: 0 });
+  pushKey({ t: Math.max(zoomInDone + 200, tDone - 120), zoom: aiZoom, fx: aiEndFx, fy: aiEndFy, cx: ptSend.x, cy: ptSend.y, op: 0 });
+  pushKey({ t: tDone + 450, zoom: aiZoom, fx: aiEndFx, fy: aiEndFy, cx: ptSend.x, cy: ptSend.y, op: 0 });
+
+  if (!isLast) {
+    const nextType = Number(turns[idx + 1]?.type_start_ms || tDone + 1500);
+    const pullBack = Math.min(tDone + 950, nextType - 350);
+    pushKey({ t: pullBack, zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 1 });
+    pushKey({ t: Math.max(pullBack + 60, nextType - 310), zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 1 });
+  } else {
+    const endZoomOut = Math.max(tDone + 850, dur - 550);
+    pushKey({ t: endZoomOut, zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 0 });
+    pushKey({ t: Math.max(endZoomOut + 80, dur - 180), zoom: 1.0, fx: 960, fy: 540, cx: ptSend.x, cy: ptSend.y, op: 0 });
+  }
+});
 
 const sampleKeys = (tMs) => {
   if (tMs <= CAM_KEYS[0].t) return CAM_KEYS[0];
@@ -1461,6 +1534,8 @@ async function main() {
       modelLabel,
       serveArgs,
       port: args.port,
+      url: args.url,
+      turnTimeout: args.turnTimeout,
       version: ver,
       outPath,
       framesDir,

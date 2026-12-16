@@ -705,6 +705,9 @@ def main() -> int:
     parser.add_argument("--cols", type=int, default=80, help="Columns per pane")
     parser.add_argument("--rows", type=int, default=34, help="Rows per pane")
     parser.add_argument("--fps", type=int, default=30, help="Sampling rate (Hz)")
+    parser.add_argument("--ready-timeout", type=float, default=180.0, help="Timeout seconds waiting for serve --tui readiness")
+    parser.add_argument("--turn-timeout", type=float, default=120.0, help="Timeout seconds waiting for each chat turn")
+    parser.add_argument("--chat-args", default="", help="Extra flags appended to Phollama chat")
     args = parser.parse_args()
 
     cfg: dict[str, Any] = {}
@@ -752,6 +755,8 @@ def main() -> int:
     if "--tui" not in serve_args:
         serve_cmd.append("--tui")
     chat_cmd = [bin_path, "chat", "--port", str(args.port)]
+    if args.chat_args:
+        chat_cmd.extend(shlex.split(args.chat_args))
 
     base_flags_str = " ".join(serve_args)
     flags_with_tui = f"{base_flags_str} --tui".strip() if "--tui" not in serve_args else base_flags_str
@@ -809,7 +814,7 @@ def main() -> int:
         print(f"[demo:record] Starting server on port {args.port} ({args.cols}x{args.rows})...", flush=True)
         left_pty = PtyProcess(serve_cmd, args.cols, args.rows, env, os.getcwd())
 
-        deadline = time.monotonic() + 180.0
+        deadline = time.monotonic() + args.ready_timeout
         ready = False
         while time.monotonic() < deadline:
             if left_pty.proc.poll() is not None:
@@ -889,7 +894,7 @@ def main() -> int:
         cap_thread.start()
 
         stats_re = re.compile(
-            r"prefill\s+([0-9.]+)\s*(ms|s)\s*\|\s*cached\s+([^|]+)\|\s*decode\s+([0-9.]+)\s+tok/s[^|]*\|\s*[^|]*\|\s*spec\s+\d+/\d+\s+\(([0-9.]+)%\)"
+            r"prefill\s+([0-9.]+)\s*(ms|s)\s*\|\s*cached\s+([^|]+)\|\s*decode\s+([0-9.]+)\s+tok/s[^|]*(?:\|\s*[^|]*\|\s*spec\s+\d+/\d+\s+\(([0-9.]+)%\))?"
         )
 
         def find_stats_matches() -> list[tuple[int, re.Match[str]]]:
@@ -946,11 +951,11 @@ def main() -> int:
             submit_ms = int(round((time.monotonic() - t0) * 1000.0))
             right_pty.send(b"\r")
 
-            stats_row, m_turn, sig_turn = wait_for_turn_done(idx_turn, prev_sig=prev_sig, timeout_s=120.0)
+            stats_row, m_turn, sig_turn = wait_for_turn_done(idx_turn, prev_sig=prev_sig, timeout_s=args.turn_timeout)
             prev_sig = sig_turn
             done_ms = int(round((time.monotonic() - t0) * 1000.0))
             tps_val = float(m_turn.group(4))
-            spec_val = float(m_turn.group(5))
+            spec_val = float(m_turn.group(5)) if m_turn.group(5) else 0.0
             prefill_str = f"{m_turn.group(1)} {m_turn.group(2)}"
             print(f"[demo:record] Turn {idx_turn} done: decode {tps_val:.2f} tok/s (spec {spec_val:.1f}%)", flush=True)
             turns.append(

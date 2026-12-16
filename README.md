@@ -57,6 +57,10 @@ Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-*
 # (~4.3 GiB dense weights / ~5.7 GiB RSS / zero swap on a 32 GB Mac with desktop apps open)
 Phollama pull deepseek-v4.1-flash
 Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --dense-quant q4_k --moe-cache-mib 1024 --tui
+
+# Optional: add --moe-cache-aware for guarded L1/L2 MoE cache-aware routing
+# (measured 9.37 tok/s cold 3-turn avg on L4 24 GB + 32 GB RAM + Local NVMe SSD, Swap +0)
+Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --dense-quant q4_k --moe-cache-mib 16384 --moe-cache-aware --tui
 ```
 
 Leave the server running and open [http://127.0.0.1:11435/](http://127.0.0.1:11435/). Press Ctrl+C in the server terminal to stop it.
@@ -111,6 +115,7 @@ Run `Phollama --help` for the full option list. These settings depend on the mod
 | --- | --- |
 | Reduce memory use for supported MoE models | `--moe-quant auto` selects an expert quantization based on memory. `--fast` also quantizes dense weights. Quantization can affect output quality. |
 | Keep experts on the CPU with a GPU cache | `--cpu-moe --moe-cache-mib 4096` |
+| Cache-aware MoE routing (experimental) | `--moe-cache-aware` enables guarded L1/L2 cache-aware expert routing on large MoE models while preserving exact routing on edge layers (off by default). |
 | Reduce KV cache size | `--cache-type-k q8_0 --cache-type-v q4_0` |
 | Reuse prompt prefixes across restarts | `--kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096` |
 | Serve several requests | `--parallel 4 --ctx-size 32768` increases the memory required for context. |

@@ -33,6 +33,11 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#elif defined(PHOLLAMA_HAS_ICU)
+#include <unicode/uchar.h>
+#include <unicode/unorm2.h>
+#include <unicode/ustring.h>
+#include <unicode/utf16.h>
 #endif
 #include <thread>
 #include <unistd.h>
@@ -82,6 +87,7 @@ enum GgmlTypeCode : uint32_t {
     kGgmlTypeIQ2_XXS  = 16,
     kGgmlTypeIQ2_XS   = 17,
     kGgmlTypeIQ3_XXS  = 18,
+    kGgmlTypeIQ1_S    = 19,
     kGgmlTypeIQ2_S    = 22,
     kGgmlTypeI64      = 27,
     kGgmlTypeBF16     = 30,
@@ -113,6 +119,7 @@ static_assert(kGgmlTypeQ6_K     == static_cast<uint32_t>(GGML_TYPE_Q6_K), "GGML_
 static_assert(kGgmlTypeIQ2_XXS  == static_cast<uint32_t>(GGML_TYPE_IQ2_XXS), "GGML_TYPE_IQ2_XXS mismatch");
 static_assert(kGgmlTypeIQ2_XS   == static_cast<uint32_t>(GGML_TYPE_IQ2_XS), "GGML_TYPE_IQ2_XS mismatch");
 static_assert(kGgmlTypeIQ3_XXS  == static_cast<uint32_t>(GGML_TYPE_IQ3_XXS), "GGML_TYPE_IQ3_XXS mismatch");
+static_assert(kGgmlTypeIQ1_S    == static_cast<uint32_t>(GGML_TYPE_IQ1_S), "GGML_TYPE_IQ1_S mismatch");
 static_assert(kGgmlTypeIQ2_S    == static_cast<uint32_t>(GGML_TYPE_IQ2_S), "GGML_TYPE_IQ2_S mismatch");
 static_assert(kGgmlTypeBF16     == static_cast<uint32_t>(GGML_TYPE_BF16), "GGML_TYPE_BF16 mismatch");
 static_assert(kGgmlTypeMXFP4    == static_cast<uint32_t>(GGML_TYPE_MXFP4), "GGML_TYPE_MXFP4 mismatch");
@@ -659,6 +666,7 @@ size_t ggml_row_bytes(uint32_t ggml_type, size_t n_cols) {
         case kGgmlTypeIQ2_XXS:  return (n_cols / 256) * 66;
         case kGgmlTypeIQ2_XS:   return (n_cols / 256) * 74;
         case kGgmlTypeIQ3_XXS:  return (n_cols / 256) * 98;
+        case kGgmlTypeIQ1_S:    return (n_cols / 256) * 50;
         case kGgmlTypeIQ2_S:    return (n_cols / 256) * 82;
         case kGgmlTypeNVFP4:    return (n_cols / 64) * 36;
         case kGgmlTypeMXFP4:    return (n_cols / 32) * 17;
@@ -711,6 +719,11 @@ bool resolve_moe_quant_type(const std::string& normalized_mode,
     }
     if (normalized_mode == "iq2_xxs") {
         out_ggml_type = kGgmlTypeIQ2_XXS;
+        out_blck_size = 256;
+        return true;
+    }
+    if (normalized_mode == "iq1_s") {
+        out_ggml_type = kGgmlTypeIQ1_S;
         out_blck_size = 256;
         return true;
     }
@@ -1643,6 +1656,9 @@ public:
     }
 
     void feed_u64(uint64_t v) { feed(&v, sizeof(v)); }
+
+    uint64_t h1() const { return h1_; }
+    uint64_t h2() const { return h2_; }
 
     std::string hex() const {
         char buf[33];
@@ -2681,7 +2697,7 @@ bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out)
     }
     if (s == "auto" || s == "mixed" || s == "q4_0" || s == "iq3_xxs" ||
         s == "q2_k" || s == "q3_k" || s == "iq2_s" || s == "iq2_xs" ||
-        s == "iq2_xxs" || s == "q2_0") {
+        s == "iq2_xxs" || s == "iq1_s" || s == "q2_0") {
         normalized_out = std::move(s);
         return true;
     }
@@ -4467,7 +4483,16 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 VirtualTensorPlan ep;
                 ep.gguf_name = "blk." + std::to_string(il) + "." + kProjNames[proj];
                 ep.gguf_dims = {one_dims[0], one_dims[1], static_cast<uint64_t>(exps.size())};
-                ep.ggml_type = kGgmlTypeMXFP4;
+                uint32_t ext_qtype = kGgmlTypeMXFP4;
+                size_t ext_blck = 32;
+                const bool is_down_proj = (proj == 1);
+                if (native_mlx && moe_quant != "none" && moe_quant != "auto" &&
+                    resolve_moe_quant_type(moe_quant, is_down_proj, ext_qtype, ext_blck) &&
+                    (one_dims[0] % ext_blck == 0)) {
+                    ep.ggml_type = ext_qtype;
+                } else {
+                    ep.ggml_type = kGgmlTypeMXFP4;
+                }
                 ep.xform = TensorTransform::ExternalMoeMxfp4;
                 ep.experts.reserve(exps.size());
                 for (auto& [eid, eb] : exps) {
@@ -5178,14 +5203,10 @@ std::vector<int32_t> compute_dsv41_engram_token_map(const std::vector<std::strin
         return raw_bytes;
     };
 
-#if defined(__APPLE__)
-    CFCharacterSetRef non_base_set = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
-    CFCharacterSetRef ws_set = CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline);
-    auto normalize_str = [&](const std::string& s) -> std::string {
-        if (s.empty()) return {};
-        // Decode UTF-8 to UTF-16 explicitly so leading U+FEFF BOM is preserved
-        // (CFStringCreateWithBytes(..., kCFStringEncodingUTF8) strips leading BOM).
-        std::vector<UniChar> u16;
+#if defined(__APPLE__) || defined(PHOLLAMA_HAS_ICU)
+    auto decode_utf8_to_u16 = [](const std::string& s) -> std::vector<uint16_t> {
+        // Decode UTF-8 to UTF-16 explicitly so leading U+FEFF BOM is preserved.
+        std::vector<uint16_t> u16;
         u16.reserve(s.size());
         for (size_t i = 0; i < s.size();) {
             uint8_t b0 = static_cast<uint8_t>(s[i]);
@@ -5210,16 +5231,50 @@ std::vector<int32_t> compute_dsv41_engram_token_map(const std::vector<std::strin
                 i += 1;
             }
             if (cp <= 0xFFFFu) {
-                u16.push_back(static_cast<UniChar>(cp));
+                u16.push_back(static_cast<uint16_t>(cp));
             } else {
                 uint32_t v = cp - 0x10000u;
-                u16.push_back(static_cast<UniChar>(0xD800u + (v >> 10)));
-                u16.push_back(static_cast<UniChar>(0xDC00u + (v & 0x3FFu)));
+                u16.push_back(static_cast<uint16_t>(0xD800u + (v >> 10)));
+                u16.push_back(static_cast<uint16_t>(0xDC00u + (v & 0x3FFu)));
             }
         }
+        return u16;
+    };
+    auto collapse_and_strip_ws = [](const std::string& tmp) -> std::string {
+        std::string collapsed;
+        collapsed.reserve(tmp.size());
+        bool in_ws = false;
+        for (char c : tmp) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                if (!in_ws) {
+                    collapsed.push_back(' ');
+                    in_ws = true;
+                }
+            } else {
+                in_ws = false;
+                collapsed.push_back(c);
+            }
+        }
+        if (collapsed == " ") return " ";
+        auto is_strip_ws = [](uint8_t ch) {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+        };
+        size_t b = 0;
+        while (b < collapsed.size() && is_strip_ws(static_cast<uint8_t>(collapsed[b]))) ++b;
+        size_t e = collapsed.size();
+        while (e > b && is_strip_ws(static_cast<uint8_t>(collapsed[e - 1]))) --e;
+        return collapsed.substr(b, e - b);
+    };
+#endif
+
+#if defined(__APPLE__)
+    CFCharacterSetRef non_base_set = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
+    auto normalize_str = [&](const std::string& s) -> std::string {
+        if (s.empty()) return {};
+        std::vector<uint16_t> u16 = decode_utf8_to_u16(s);
         CFStringRef in_cf = CFStringCreateWithCharacters(
             kCFAllocatorDefault,
-            u16.data(),
+            reinterpret_cast<const UniChar*>(u16.data()),
             static_cast<CFIndex>(u16.size()));
         if (!in_cf) return s;
         CFMutableStringRef mut = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, in_cf);
@@ -5228,7 +5283,6 @@ std::vector<int32_t> compute_dsv41_engram_token_map(const std::vector<std::strin
 
         CFStringNormalize(mut, kCFStringNormalizationFormKC);
         CFStringNormalize(mut, kCFStringNormalizationFormD);
-        // Strip non-base combining marks (handle both BMP and surrogate pairs)
         for (CFIndex i = CFStringGetLength(mut) - 1; i >= 0; --i) {
             UniChar c = CFStringGetCharacterAtIndex(mut, i);
             if (c >= 0xDC00u && c <= 0xDFFFu && i > 0) {
@@ -5249,42 +5303,79 @@ std::vector<int32_t> compute_dsv41_engram_token_map(const std::vector<std::strin
         }
         CFStringLowercase(mut, nullptr);
 
-        // Extract UTF-8, collapse [ \t\r\n]+ -> ' ', trim leading/trailing whitespace unless "^ $"
         CFIndex max_bytes = CFStringGetMaximumSizeForEncoding(CFStringGetLength(mut), kCFStringEncodingUTF8) + 1;
         std::string tmp(static_cast<size_t>(max_bytes), '\0');
         CFIndex used = 0;
         CFStringGetBytes(mut, CFRangeMake(0, CFStringGetLength(mut)), kCFStringEncodingUTF8, 0, false,
                          reinterpret_cast<UInt8*>(tmp.data()), max_bytes, &used);
         tmp.resize(static_cast<size_t>(used));
-
-        // Trim leading/trailing Unicode whitespace via mut if not single space after regex collapse
         CFRelease(mut);
-        (void)ws_set;
-
-        std::string collapsed;
-        collapsed.reserve(tmp.size());
-        bool in_ws = false;
-        for (char c : tmp) {
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                if (!in_ws) {
-                    collapsed.push_back(' ');
-                    in_ws = true;
-                }
+        return collapse_and_strip_ws(tmp);
+    };
+#elif defined(PHOLLAMA_HAS_ICU)
+    UErrorCode icu_init_err = U_ZERO_ERROR;
+    const UNormalizer2* icu_nfkc = unorm2_getNFKCInstance(&icu_init_err);
+    const UNormalizer2* icu_nfd = unorm2_getNFDInstance(&icu_init_err);
+    auto normalize_str = [&](const std::string& s) -> std::string {
+        if (s.empty() || !icu_nfkc || !icu_nfd || U_FAILURE(icu_init_err)) return s;
+        std::vector<uint16_t> raw_u16 = decode_utf8_to_u16(s);
+        auto run_norm = [](const UNormalizer2* norm, const std::vector<UChar>& src) -> std::vector<UChar> {
+            UErrorCode err = U_ZERO_ERROR;
+            int32_t cap = std::max<int32_t>(static_cast<int32_t>(src.size()) * 2 + 16, 32);
+            std::vector<UChar> dst(static_cast<size_t>(cap));
+            int32_t need = unorm2_normalize(norm, src.data(), static_cast<int32_t>(src.size()), dst.data(), cap, &err);
+            if (err == U_BUFFER_OVERFLOW_ERROR) {
+                err = U_ZERO_ERROR;
+                dst.resize(static_cast<size_t>(need) + 1);
+                need = unorm2_normalize(norm, src.data(), static_cast<int32_t>(src.size()), dst.data(), need + 1, &err);
+            }
+            if (U_FAILURE(err)) return src;
+            dst.resize(static_cast<size_t>(need));
+            return dst;
+        };
+        std::vector<UChar> src_u16(raw_u16.begin(), raw_u16.end());
+        std::vector<UChar> nfd_u16 = run_norm(icu_nfd, run_norm(icu_nfkc, src_u16));
+        std::vector<UChar> stripped;
+        stripped.reserve(nfd_u16.size());
+        for (int32_t i = 0, n = static_cast<int32_t>(nfd_u16.size()); i < n;) {
+            UChar32 cp = 0;
+            U16_NEXT(nfd_u16.data(), i, n, cp);
+            const int8_t gc = u_charType(cp);
+            if (gc == U_NON_SPACING_MARK || gc == U_COMBINING_SPACING_MARK || gc == U_ENCLOSING_MARK) {
+                continue;
+            }
+            if (U_IS_BMP(cp)) {
+                stripped.push_back(static_cast<UChar>(cp));
             } else {
-                in_ws = false;
-                collapsed.push_back(c);
+                stripped.push_back(U16_LEAD(cp));
+                stripped.push_back(U16_TRAIL(cp));
             }
         }
-        if (collapsed == " ") return " ";
-        // Strip leading & trailing ASCII/UTF-8 whitespace
-        auto is_strip_ws = [](uint8_t ch) {
-            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
-        };
-        size_t b = 0;
-        while (b < collapsed.size() && is_strip_ws(static_cast<uint8_t>(collapsed[b]))) ++b;
-        size_t e = collapsed.size();
-        while (e > b && is_strip_ws(static_cast<uint8_t>(collapsed[e - 1]))) --e;
-        return collapsed.substr(b, e - b);
+        UErrorCode lerr = U_ZERO_ERROR;
+        int32_t lcap = std::max<int32_t>(static_cast<int32_t>(stripped.size()) * 2 + 8, 32);
+        std::vector<UChar> lower_u16(static_cast<size_t>(lcap));
+        int32_t lneed = u_strToLower(lower_u16.data(), lcap, stripped.data(), static_cast<int32_t>(stripped.size()), "", &lerr);
+        if (lerr == U_BUFFER_OVERFLOW_ERROR) {
+            lerr = U_ZERO_ERROR;
+            lower_u16.resize(static_cast<size_t>(lneed) + 1);
+            lneed = u_strToLower(lower_u16.data(), lneed + 1, stripped.data(), static_cast<int32_t>(stripped.size()), "", &lerr);
+        }
+        if (U_FAILURE(lerr)) return s;
+        lower_u16.resize(static_cast<size_t>(lneed));
+
+        UErrorCode uerr = U_ZERO_ERROR;
+        int32_t ucap = std::max<int32_t>(lneed * 4 + 8, 32);
+        std::string utf8(static_cast<size_t>(ucap), '\0');
+        int32_t uneed = 0;
+        u_strToUTF8(utf8.data(), ucap, &uneed, lower_u16.data(), lneed, &uerr);
+        if (uerr == U_BUFFER_OVERFLOW_ERROR) {
+            uerr = U_ZERO_ERROR;
+            utf8.resize(static_cast<size_t>(uneed) + 1);
+            u_strToUTF8(utf8.data(), uneed + 1, &uneed, lower_u16.data(), lneed, &uerr);
+        }
+        if (U_FAILURE(uerr)) return s;
+        utf8.resize(static_cast<size_t>(uneed));
+        return collapse_and_strip_ws(utf8);
     };
 #else
     auto normalize_str = [&](const std::string& s) -> std::string {
@@ -5627,6 +5718,433 @@ void quantize_rows_q3_K_fast(const float* src,
 }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
+namespace {
+
+struct PhdcHeader {
+    char     magic[8];
+    uint64_t key_hi;
+    uint64_t key_lo;
+    uint64_t tensor_count;
+    uint64_t index_offset;
+    uint64_t total_data_bytes;
+    uint8_t  reserved[16];
+};
+static_assert(sizeof(PhdcHeader) == 64, "PhdcHeader must be 64 bytes");
+
+struct PhdcIndexRec {
+    uint64_t name_hash;
+    uint32_t ggml_type;
+    uint32_t name_len;
+    uint64_t byte_size;
+    uint64_t data_offset;
+};
+static_assert(sizeof(PhdcIndexRec) == 32, "PhdcIndexRec must be 32 bytes");
+
+constexpr uint64_t kPhdcDataStart = 4096ULL;
+
+uint64_t phdc_name_hash(std::string_view s) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char c : s) {
+        h = (h ^ c) * 0x100000001b3ULL;
+    }
+    return h;
+}
+
+struct DenseDiskCache {
+    struct WriteEntry {
+        std::string name;
+        uint32_t    ggml_type = 0;
+        uint64_t    byte_size = 0;
+        uint64_t    data_offset = 0;
+    };
+
+    bool hit = false;
+    bool writable = false;
+    std::string final_path;
+    std::string tmp_path;
+    uint64_t key_hi = 0;
+    uint64_t key_lo = 0;
+    std::unordered_map<std::string, uint64_t> read_offsets;
+#if !defined(_WIN32)
+    std::unique_ptr<ScopedNoCacheFd> read_fd;
+    int write_fd = -1;
+#endif
+    uint64_t write_cur_off = kPhdcDataStart;
+    uint64_t write_total_data = 0;
+    uint64_t current_tensor_expected = 0;
+    uint64_t current_tensor_written = 0;
+    std::vector<WriteEntry> write_entries;
+    std::mutex io_mtx;
+
+    ~DenseDiskCache() {
+        cleanup_writer();
+    }
+
+    void cleanup_writer() {
+#if !defined(_WIN32)
+        if (write_fd >= 0) {
+            ::close(write_fd);
+            write_fd = -1;
+        }
+#endif
+        if (!tmp_path.empty()) {
+            ::unlink(tmp_path.c_str());
+            tmp_path.clear();
+        }
+        writable = false;
+    }
+
+    static bool write_all_fd(int fd, const void* buf, size_t nbytes) {
+        const uint8_t* p = static_cast<const uint8_t*>(buf);
+        size_t done = 0;
+        while (done < nbytes) {
+            const ssize_t w = ::write(fd, p + done, nbytes - done);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) return false;
+            done += static_cast<size_t>(w);
+        }
+        return true;
+    }
+
+    void init(const std::string& path_or_manifest,
+              const std::string& arch,
+              const std::string& norm_dense_quant,
+              const std::vector<VirtualTensorPlan>& plans,
+              const std::unordered_map<std::string, const VirtualTensorPlan*>& plan_by_name,
+              size_t dense_quant_tensor_total,
+              uint64_t dense_quant_dst_total) {
+#if defined(_WIN32)
+        (void) path_or_manifest;
+        (void) arch;
+        (void) norm_dense_quant;
+        (void) plans;
+        (void) plan_by_name;
+        (void) dense_quant_tensor_total;
+        (void) dense_quant_dst_total;
+        return;
+#else
+        if (dense_quant_tensor_total == 0 || dense_quant_dst_total == 0) {
+            return;
+        }
+        if (const char* env_dc = std::getenv("PHOLLAMA_DENSE_CACHE")) {
+            if (env_dc[0] != '\0' && std::atoi(env_dc) == 0) {
+                return;
+            }
+        }
+
+        std::string source_cache_anchor;
+        if (is_regular_file(path_or_manifest) && !ends_with(path_or_manifest, ".safetensors")) {
+            OllamaManifestInfo mi;
+            if (parse_ollama_manifest(path_or_manifest, mi, nullptr)) {
+                source_cache_anchor = mi.store_root;
+            }
+        } else {
+            source_cache_anchor = is_dir(path_or_manifest) ? path_or_manifest : parent_path(path_or_manifest);
+        }
+
+        CacheKeyHasher hasher;
+        hasher.feed_str("PHDC_V1");
+        hasher.feed_str(norm_dense_quant);
+        hasher.feed_str(arch);
+
+        std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> file_meta_cache;
+        auto feed_file_ref = [&](const std::string& fpath) {
+            hasher.feed_str(base_name(fpath));
+            auto it = file_meta_cache.find(fpath);
+            if (it == file_meta_cache.end()) {
+                struct stat st{};
+                std::pair<uint64_t, uint64_t> meta{0, 0};
+                if (::stat(fpath.c_str(), &st) == 0) {
+                    meta.first = static_cast<uint64_t>(st.st_size);
+                    meta.second = static_cast<uint64_t>(st.st_mtime);
+                }
+                it = file_meta_cache.emplace(fpath, meta).first;
+            }
+            hasher.feed_u64(it->second.first);
+            hasher.feed_u64(it->second.second);
+        };
+        auto feed_bundle_ref = [&](const StQuantBundle& b) {
+            hasher.feed_str(b.quant_type);
+            hasher.feed_str(b.weight.dtype);
+            feed_file_ref(b.weight.file_path);
+            hasher.feed_u64(b.weight.data_start);
+            hasher.feed_u64(b.weight.offset_begin);
+            hasher.feed_u64(b.weight.offset_end);
+            hasher.feed_u64(b.has_scale ? 1ULL : 0ULL);
+            if (b.has_scale) {
+                feed_file_ref(b.scale.file_path);
+                hasher.feed_u64(b.scale.data_start);
+                hasher.feed_u64(b.scale.offset_begin);
+                hasher.feed_u64(b.scale.offset_end);
+            }
+            hasher.feed_u64(b.has_global_scale ? 1ULL : 0ULL);
+            if (b.has_global_scale) {
+                hasher.feed_u64(b.global_scale.offset_begin);
+                hasher.feed_u64(b.global_scale.offset_end);
+            }
+        };
+
+        for (const auto& p : plans) {
+            if (p.xform != TensorTransform::QuantizeDense) continue;
+            hasher.feed_str(p.gguf_name);
+            hasher.feed_u64(p.ggml_type);
+            hasher.feed_u64(p.byte_size);
+            hasher.feed_u64(static_cast<uint64_t>(p.pre_xform));
+            hasher.feed_u64(p.gguf_dims.size());
+            for (uint64_t d : p.gguf_dims) hasher.feed_u64(d);
+            feed_bundle_ref(p.bundle);
+            if (p.pre_xform == TensorTransform::ConcatColsBF16 ||
+                p.pre_xform == TensorTransform::ConcatRows) {
+                feed_bundle_ref(p.bundle_b);
+            }
+        }
+
+        key_hi = hasher.h1();
+        key_lo = hasher.h2();
+        const std::string fname = "dense-" + sanitize_cache_name(norm_dense_quant) + "-" + hasher.hex() + ".phdc";
+
+        std::vector<std::string> dir_candidates;
+        if (const char* env_dir = std::getenv("PHOLLAMA_DENSE_CACHE_DIR")) {
+            if (env_dir[0] != '\0') {
+                dir_candidates.emplace_back(env_dir);
+            }
+        }
+        if (dir_candidates.empty()) {
+            if (!source_cache_anchor.empty()) {
+                dir_candidates.push_back(join_path(source_cache_anchor, ".phollama-cache/dense"));
+            }
+            if (const char* home = std::getenv("HOME")) {
+                if (home[0] != '\0') {
+                    dir_candidates.push_back(join_path(home, ".cache/phollama/dense"));
+                }
+            }
+        }
+
+        // First check if a valid cache file already exists in any candidate directory.
+        for (const auto& dir : dir_candidates) {
+            const std::string cand = join_path(dir, fname);
+            uint64_t fsz = 0;
+            if (!is_regular_file(cand, &fsz) || fsz < kPhdcDataStart + dense_quant_dst_total) {
+                continue;
+            }
+            if (try_open_hit(cand, fsz, plan_by_name, dense_quant_tensor_total, dense_quant_dst_total)) {
+                final_path = cand;
+                hit = true;
+                return;
+            }
+        }
+
+        // Otherwise open a temporary cache writer in the first writable directory with enough space.
+        const uint64_t min_free = dense_quant_dst_total + (1024ULL * 1024ULL * 1024ULL);
+        for (const auto& dir : dir_candidates) {
+            if (!mkdir_p(dir)) continue;
+            if (dir_free_bytes(dir) < min_free) continue;
+            const std::string cand = join_path(dir, fname);
+            const std::string tmp = cand + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+            int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (fd < 0) continue;
+            std::vector<uint8_t> zeros(kPhdcDataStart, 0);
+            if (!write_all_fd(fd, zeros.data(), zeros.size())) {
+                ::close(fd);
+                ::unlink(tmp.c_str());
+                continue;
+            }
+            final_path = cand;
+            tmp_path = tmp;
+            write_fd = fd;
+            write_cur_off = kPhdcDataStart;
+            write_total_data = 0;
+            write_entries.reserve(dense_quant_tensor_total);
+            writable = true;
+            return;
+        }
+#endif
+    }
+
+    bool try_open_hit(const std::string& path,
+                      uint64_t file_size,
+                      const std::unordered_map<std::string, const VirtualTensorPlan*>& plan_by_name,
+                      size_t dense_quant_tensor_total,
+                      uint64_t dense_quant_dst_total) {
+#if defined(_WIN32)
+        (void) path; (void) file_size; (void) plan_by_name;
+        (void) dense_quant_tensor_total; (void) dense_quant_dst_total;
+        return false;
+#else
+        try {
+            auto fd = std::make_unique<ScopedNoCacheFd>(path);
+            PhdcHeader hdr{};
+            fd->pread_exact(0, &hdr, sizeof(hdr));
+            if (std::memcmp(hdr.magic, "PHDC0001", 8) != 0) return false;
+            if (hdr.key_hi != key_hi || hdr.key_lo != key_lo) return false;
+            if (hdr.tensor_count != dense_quant_tensor_total) return false;
+            if (hdr.total_data_bytes != dense_quant_dst_total) return false;
+            if (hdr.index_offset != kPhdcDataStart + dense_quant_dst_total) return false;
+            if (hdr.index_offset >= file_size) return false;
+
+            const size_t idx_bytes = static_cast<size_t>(file_size - hdr.index_offset);
+            const size_t min_idx_bytes = dense_quant_tensor_total * sizeof(PhdcIndexRec);
+            if (idx_bytes < min_idx_bytes) return false;
+
+            std::vector<uint8_t> idx_buf(idx_bytes);
+            fd->pread_exact(hdr.index_offset, idx_buf.data(), idx_bytes);
+
+            std::unordered_map<std::string, uint64_t> offsets;
+            offsets.reserve(dense_quant_tensor_total);
+            size_t pos = 0;
+            for (size_t i = 0; i < dense_quant_tensor_total; ++i) {
+                if (pos + sizeof(PhdcIndexRec) > idx_bytes) return false;
+                PhdcIndexRec rec{};
+                std::memcpy(&rec, idx_buf.data() + pos, sizeof(rec));
+                pos += sizeof(rec);
+                if (rec.name_len == 0 || pos + rec.name_len > idx_bytes) return false;
+                std::string name(reinterpret_cast<const char*>(idx_buf.data() + pos), rec.name_len);
+                pos += rec.name_len;
+
+                if (phdc_name_hash(name) != rec.name_hash) return false;
+                if (rec.data_offset < kPhdcDataStart ||
+                    rec.data_offset + rec.byte_size > hdr.index_offset) {
+                    return false;
+                }
+                auto pit = plan_by_name.find(name);
+                if (pit == plan_by_name.end()) return false;
+                const VirtualTensorPlan* plan = pit->second;
+                if (plan->xform != TensorTransform::QuantizeDense ||
+                    plan->ggml_type != rec.ggml_type ||
+                    plan->byte_size != rec.byte_size) {
+                    return false;
+                }
+                offsets.emplace(std::move(name), rec.data_offset);
+            }
+            if (offsets.size() != dense_quant_tensor_total) return false;
+            read_offsets = std::move(offsets);
+            read_fd = std::move(fd);
+            return true;
+        } catch (...) {
+            return false;
+        }
+#endif
+    }
+
+    void stream_hit(const std::string& name, struct ggml_tensor* t, size_t nbytes) {
+#if defined(_WIN32)
+        (void) name; (void) t; (void) nbytes;
+#else
+        if (!hit || !read_fd) {
+            throw std::runtime_error("Dense cache stream_hit called without active hit fd");
+        }
+        auto it = read_offsets.find(name);
+        if (it == read_offsets.end()) {
+            throw std::runtime_error("Dense cache missing entry for: " + name);
+        }
+        if (ggml_nbytes(t) != nbytes) {
+            throw std::runtime_error("Dense cache tensor size mismatch for: " + name);
+        }
+        const uint64_t base_off = it->second;
+        constexpr size_t kChunk = 4ULL * 1024ULL * 1024ULL;
+        std::vector<uint8_t> buf(std::min<size_t>(kChunk, std::max<size_t>(1, nbytes)));
+        size_t done = 0;
+        while (done < nbytes) {
+            const size_t cur = std::min<size_t>(kChunk, nbytes - done);
+            read_fd->pread_exact(base_off + static_cast<uint64_t>(done), buf.data(), cur);
+            ggml_backend_tensor_set(t, buf.data(), done, cur);
+            done += cur;
+        }
+#endif
+    }
+
+    void begin_tensor(const std::string& name, uint32_t ggml_type, uint64_t byte_size) {
+#if !defined(_WIN32)
+        if (!writable || write_fd < 0) return;
+        std::lock_guard<std::mutex> lk(io_mtx);
+        write_entries.push_back({ name, ggml_type, byte_size, write_cur_off });
+        current_tensor_expected = byte_size;
+        current_tensor_written = 0;
+#else
+        (void) name; (void) ggml_type; (void) byte_size;
+#endif
+    }
+
+    void write_bytes(const void* data, size_t nbytes) {
+#if !defined(_WIN32)
+        if (!writable || write_fd < 0 || nbytes == 0) return;
+        std::lock_guard<std::mutex> lk(io_mtx);
+        if (!write_all_fd(write_fd, data, nbytes)) {
+            cleanup_writer();
+            return;
+        }
+        write_cur_off += static_cast<uint64_t>(nbytes);
+        write_total_data += static_cast<uint64_t>(nbytes);
+        current_tensor_written += static_cast<uint64_t>(nbytes);
+#else
+        (void) data; (void) nbytes;
+#endif
+    }
+
+    void end_tensor() {
+#if !defined(_WIN32)
+        if (!writable || write_fd < 0) return;
+        std::lock_guard<std::mutex> lk(io_mtx);
+        if (current_tensor_written != current_tensor_expected) {
+            cleanup_writer();
+        }
+#endif
+    }
+
+    bool commit(size_t dense_done, size_t dense_total, uint64_t expected_data_bytes) {
+#if defined(_WIN32)
+        (void) dense_done; (void) dense_total; (void) expected_data_bytes;
+        return false;
+#else
+        if (!writable || write_fd < 0) return false;
+        if (dense_done != dense_total || write_entries.size() != dense_total ||
+            write_total_data != expected_data_bytes) {
+            cleanup_writer();
+            return false;
+        }
+        const uint64_t index_offset = write_cur_off;
+        for (const auto& e : write_entries) {
+            PhdcIndexRec rec{};
+            rec.name_hash = phdc_name_hash(e.name);
+            rec.ggml_type = e.ggml_type;
+            rec.name_len = static_cast<uint32_t>(e.name.size());
+            rec.byte_size = e.byte_size;
+            rec.data_offset = e.data_offset;
+            if (!write_all_fd(write_fd, &rec, sizeof(rec)) ||
+                !write_all_fd(write_fd, e.name.data(), e.name.size())) {
+                cleanup_writer();
+                return false;
+            }
+        }
+        PhdcHeader hdr{};
+        std::memcpy(hdr.magic, "PHDC0001", 8);
+        hdr.key_hi = key_hi;
+        hdr.key_lo = key_lo;
+        hdr.tensor_count = dense_total;
+        hdr.index_offset = index_offset;
+        hdr.total_data_bytes = write_total_data;
+        if (::lseek(write_fd, 0, SEEK_SET) != 0 ||
+            !write_all_fd(write_fd, &hdr, sizeof(hdr))) {
+            cleanup_writer();
+            return false;
+        }
+        ::close(write_fd);
+        write_fd = -1;
+        if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+            ::unlink(tmp_path.c_str());
+            tmp_path.clear();
+            writable = false;
+            return false;
+        }
+        tmp_path.clear();
+        writable = false;
+        return true;
+#endif
+    }
+};
+
+} // namespace
+
 NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
@@ -5637,7 +6155,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
         throw std::runtime_error(
             "Unsupported --moe-quant mode '" + moe_quant +
-            "' (expected none, auto, mixed, q2_k, q3_k, q4_0, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, q2_0)");
+            "' (expected none, auto, mixed, q2_k, q3_k, q4_0, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, iq1_s, q2_0)");
     }
     std::string norm_dense_quant = "none";
     if (!normalize_dense_quant_mode(dense_quant, norm_dense_quant)) {
@@ -5982,6 +6500,13 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         load_label = "dense:" + norm_dense_quant;
     }
 
+    DenseDiskCache dense_cache;
+    if (dense_quant_tensor_total > 0) {
+        dense_cache.init(
+            path_or_manifest, arch, norm_dense_quant, plans, plan_by_name,
+            dense_quant_tensor_total, dense_quant_dst_total);
+    }
+
     struct NativeCallbackCtx {
         const std::unordered_map<std::string, const VirtualTensorPlan*>& plan_by_name;
         std::string moe_quant_mode;
@@ -6010,6 +6535,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         uint64_t load_dst_done = 0;
         double last_ratio = 0.0;
         int last_nontty_bucket = -1;
+        DenseDiskCache* dense_cache = nullptr;
     } cb_ctx{
         plan_by_name,
         norm_moe_quant,
@@ -6041,7 +6567,8 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         load_dst_total,
         0,
         0.0,
-        -1
+        -1,
+        &dense_cache
     };
 
     auto render_load_progress = [](NativeCallbackCtx* ctx, double ratio, bool force_tty) {
@@ -6106,9 +6633,15 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         if (dense_quant_tensor_total > 0) {
             const double src_gib = static_cast<double>(dense_quant_src_total) / (1024.0 * 1024.0 * 1024.0);
             const double dst_gib = static_cast<double>(dense_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
-            std::fprintf(stderr,
-                         "[phollama] Dense (%s): %zu tensors (%.2f -> %.2f GiB)\n",
-                         norm_dense_quant.c_str(), dense_quant_tensor_total, src_gib, dst_gib);
+            if (dense_cache.hit) {
+                std::fprintf(stderr,
+                             "[phollama] Dense (%s): %zu tensors (%.2f GiB) from disk cache\n",
+                             norm_dense_quant.c_str(), dense_quant_tensor_total, dst_gib);
+            } else {
+                std::fprintf(stderr,
+                             "[phollama] Dense (%s): %zu tensors (%.2f -> %.2f GiB)\n",
+                             norm_dense_quant.c_str(), dense_quant_tensor_total, src_gib, dst_gib);
+            }
         }
         if (cb_ctx.is_tty) {
             const size_t max_cols = std::max<size_t>(1, get_stderr_tty_cols() - 1);
@@ -6434,6 +6967,14 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             if (ctx->dense_tensor_done == 0) {
                 ctx->dense_t_start = std::chrono::steady_clock::now();
             }
+            if (ctx->dense_cache && ctx->dense_cache->hit) {
+                ctx->dense_cache->stream_hit(name, t, plan.byte_size);
+                ++ctx->dense_tensor_done;
+                if (ctx->dense_tensor_done == ctx->dense_tensor_total) {
+                    ctx->dense_t_end = std::chrono::steady_clock::now();
+                }
+                return;
+            }
             const size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
             size_t n_rows = 1;
             for (size_t i = 1; i < plan.gguf_dims.size(); ++i) {
@@ -6444,6 +6985,9 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             const size_t q_row_bytes = ggml_row_size(target_type, static_cast<int64_t>(n_cols));
             if (ggml_nbytes(t) != n_rows * q_row_bytes) {
                 throw std::runtime_error(std::string("Quantized dense tensor size mismatch for ") + name);
+            }
+            if (ctx->dense_cache && ctx->dense_cache->writable) {
+                ctx->dense_cache->begin_tensor(name, plan.ggml_type, ggml_nbytes(t));
             }
 
             if (plan.pre_xform == TensorTransform::ConcatColsBF16) {
@@ -6477,6 +7021,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                     }
                 });
                 ggml_backend_tensor_set(t, q_buf.data(), 0, q_buf.size());
+                if (ctx->dense_cache) ctx->dense_cache->write_bytes(q_buf.data(), q_buf.size());
             } else if (plan.pre_xform == TensorTransform::ConcatRows) {
                 std::vector<float> f32_a = load_bundle_as_f32(plan.bundle, plan.concat_rows_a, n_cols);
                 std::vector<float> f32_b = load_bundle_as_f32(plan.bundle_b, plan.concat_rows_b, n_cols);
@@ -6498,6 +7043,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                     }
                 });
                 ggml_backend_tensor_set(t, q_buf.data(), 0, q_buf.size());
+                if (ctx->dense_cache) ctx->dense_cache->write_bytes(q_buf.data(), q_buf.size());
             } else if (plan.pre_xform == TensorTransform::VHeadRowReorderFull ||
                        plan.pre_xform == TensorTransform::VHeadRowReorderTailV ||
                        plan.pre_xform == TensorTransform::VHeadColReorder) {
@@ -6518,6 +7064,7 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                     }
                 });
                 ggml_backend_tensor_set(t, q_buf.data(), 0, q_buf.size());
+                if (ctx->dense_cache) ctx->dense_cache->write_bytes(q_buf.data(), q_buf.size());
             } else {
                 float global_scale = 1.0f;
                 if (plan.bundle.quant_type == "nvfp4" && plan.bundle.has_global_scale) {
@@ -6640,9 +7187,11 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                         }
                     });
                     ggml_backend_tensor_set(t, q_chunk.data(), row0 * q_row_bytes, cur_rows * q_row_bytes);
+                    if (ctx->dense_cache) ctx->dense_cache->write_bytes(q_chunk.data(), cur_rows * q_row_bytes);
                 }
             }
 
+            if (ctx->dense_cache) ctx->dense_cache->end_tensor();
             ++ctx->dense_tensor_done;
             if (ctx->dense_tensor_done == ctx->dense_tensor_total) {
                 ctx->dense_t_end = std::chrono::steady_clock::now();
@@ -6727,6 +7276,17 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
         &prog_dispatch,
         mp_local);
 
+    if (model != nullptr) {
+        if (dense_cache.commit(cb_ctx.dense_tensor_done, cb_ctx.dense_tensor_total, dense_quant_dst_total)) {
+            const double dst_gib = static_cast<double>(dense_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "[phollama] Dense (%s) cache saved: %s (%.2f GiB)\n",
+                         norm_dense_quant.c_str(), dense_cache.final_path.c_str(), dst_gib);
+        }
+    } else {
+        dense_cache.cleanup_writer();
+    }
+
     if (moe_quant_tensor_total > 0 || dense_quant_tensor_total > 0) {
         if (cb_ctx.is_tty) {
             std::fprintf(stderr, "\r\x1b[2K");
@@ -6736,10 +7296,17 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                 cb_ctx.dense_t_end - cb_ctx.dense_t_start).count();
             const double src_gib = static_cast<double>(cb_ctx.dense_src_total) / (1024.0 * 1024.0 * 1024.0);
             const double dst_gib = static_cast<double>(cb_ctx.dense_dst_total) / (1024.0 * 1024.0 * 1024.0);
-            std::fprintf(stderr,
-                         "[phollama] Dense (%s): %zu/%zu tensors (%.2f -> %.2f GiB) in %.1fs\n",
-                         cb_ctx.dense_quant_mode.c_str(), cb_ctx.dense_tensor_done, cb_ctx.dense_tensor_total,
-                         src_gib, dst_gib, elapsed_s);
+            if (dense_cache.hit) {
+                std::fprintf(stderr,
+                             "[phollama] Dense (%s): %zu/%zu tensors (%.2f GiB) loaded from cache in %.1fs\n",
+                             cb_ctx.dense_quant_mode.c_str(), cb_ctx.dense_tensor_done, cb_ctx.dense_tensor_total,
+                             dst_gib, elapsed_s);
+            } else {
+                std::fprintf(stderr,
+                             "[phollama] Dense (%s): %zu/%zu tensors (%.2f -> %.2f GiB) in %.1fs\n",
+                             cb_ctx.dense_quant_mode.c_str(), cb_ctx.dense_tensor_done, cb_ctx.dense_tensor_total,
+                             src_gib, dst_gib, elapsed_s);
+            }
         }
         if (cb_ctx.moe_tensor_done > 0) {
             const double elapsed_s = std::chrono::duration<double>(

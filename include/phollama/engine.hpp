@@ -134,6 +134,7 @@ struct EngineLoadOptions {
     bool cpu_moe = false;             // Keep all MoE routed expert FFN tensors on CPU / System RAM
     int32_t n_cpu_moe = 0;            // Keep first N layers' MoE routed experts on CPU (0 = off)
     size_t moe_cache_mib = 0;         // Adaptive GPU VRAM hot-expert cache size in MiB (0 = off)
+    bool moe_cache_aware = false;     // Enable cache-aware MoE dynamic routing (Mode 4)
     float moe_cache_cpu_share = 0.5f; // Fraction [0..1] of MoE cache misses computed in-place on CPU in parallel
     std::string moe_quant = "none";   // In-memory MoE expert quantization (none, auto, mixed, q4_0, iq3_xxs, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)
     std::string dense_quant = "none"; // In-memory dense projection quantization (none, q4_0, q4_k, q8_0)

@@ -2,6 +2,15 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.1] - 2026-12-17
+
+- **`--moe-cache-aware` Guarded Cache-Aware MoE Routing**: Added opt-in `--moe-cache-aware` (and `--no-moe-cache-aware`) flag enabling Edge-Exact + Guarded Soft L1/L2 Router Bias (`mode 4`: full exact routing on early edge layers, L1-full warmup guard, no consecutive-layer skips, per-token skip cap). Default top-k routing remains untouched when the flag is omitted.
+- **`PHOLLAMA_SPEC_L1` Default Fix**: Set speculative L1 expert prefetch (`PHOLLAMA_SPEC_L1`) default to OFF (`0`) to avoid wasted storage reads during MoE decoding.
+- **Cold 3-Turn GCP Benchmark (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, `475 GiB` SafeTensors on Local NVMe SSD, L4 24 GB + 32 GB RAM)**:
+  - Model load via persistent `.phdc` cache: **`38.07s`** (`VmSwap=0 kB`).
+  - Cold (`drop_caches`) 3-turn average with `--dense-quant q4_k --moe-cache-mib 16384 --ctx-size 2048 --moe-cache-aware`: **`9.37 tok/s`** (Turn 1: `9.31 tok/s`, Turn 2: `9.27 tok/s`, Turn 3: `9.52 tok/s`), peak `VmHWM=26.19 GiB` (`27,458,336 kB`), `VmSwap=0 kB`.
+- **WebUI Demo Capture**: Updated `scripts/demo/webui.mjs` with `--url`, `--turn-timeout`, and dynamic close-up camera framing on both user prompt input and streaming AI output.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added

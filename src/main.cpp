@@ -322,6 +322,16 @@ bool try_parse_engine_opt(int& i,
         if (explicit_opts) explicit_opts->moe_cache_mib = true;
         return true;
     }
+    if (arg == "--moe-cache-aware") {
+        lopts.moe_cache_aware = true;
+        if (explicit_opts) explicit_opts->moe_cache_aware = true;
+        return true;
+    }
+    if (arg == "--no-moe-cache-aware") {
+        lopts.moe_cache_aware = false;
+        if (explicit_opts) explicit_opts->moe_cache_aware = true;
+        return true;
+    }
     if (arg == "--moe-cache-cpu-share" && i + 1 < argc) {
         lopts.moe_cache_cpu_share = std::stof(argv[++i]);
         if (explicit_opts) explicit_opts->moe_cache_cpu_share = true;
@@ -450,7 +460,7 @@ Usage:
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
                  [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--radix-seqs <n>]
                  [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <gguf>] [--spec-draft-max <n>]
-                 [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-cpu-share <0..1>]
+                 [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-cpu-share <0..1>]
                  [--moe-quant <none|auto|mixed|q4_0|iq3_xxs|q2_k|q3_k|iq2_s|iq2_xs|iq2_xxs|q2_0>]
                  [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
@@ -468,7 +478,7 @@ Usage:
                [--answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <gguf>]
-               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-quant <mode>]
+               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
@@ -479,7 +489,7 @@ Usage:
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--cache-type-k <dtype>]
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <gguf>] [--cpu-moe] [--moe-quant <mode>]
-                 [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
+                 [--moe-cache-mib <mib>] [--moe-cache-aware] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
   Phollama update [--check] [--version <tag>] [--force] [--target <path>]

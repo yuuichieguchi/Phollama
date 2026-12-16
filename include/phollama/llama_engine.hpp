@@ -225,6 +225,8 @@ private:
     std::string effective_cache_type_v_str_ = "f16";
     bool supports_partial_seq_rm_ = true;
     bool supports_spec_rollback_ = true;
+    bool l1_self_spec_enabled_ = false;
+    uint32_t l1_self_spec_draft_max_ = 12u;
     bool moe_offload_active_ = false;
     size_t effective_moe_cache_bytes_ = 0;
     std::string load_mode_str_ = "auto";
@@ -308,10 +310,14 @@ private:
     std::vector<DraftProposal> propose_mtp_tokens(Slot& sl,
                                                   llama_batch_ext* mtp_batch,
                                                   uint32_t max_draft) const;
+    std::vector<DraftProposal> propose_l1_self_spec_tokens(Slot& sl,
+                                                             llama_batch_ext* l1_batch,
+                                                             uint32_t max_draft) const;
     std::vector<DraftProposal> propose_draft_tokens(Slot& sl,
                                                     llama_batch_ext* draft_batch,
                                                     llama_batch_ext* mtp_batch,
-                                                    uint32_t max_draft) const;
+                                                    uint32_t max_draft,
+                                                    llama_batch_ext* l1_batch = nullptr) const;
 #endif
 };
 

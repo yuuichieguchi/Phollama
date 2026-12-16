@@ -52,6 +52,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     eo.cpu_moe = (base_opts.cpu_moe != def.cpu_moe);
     eo.n_cpu_moe = (base_opts.n_cpu_moe != def.n_cpu_moe);
     eo.moe_cache_mib = (base_opts.moe_cache_mib != def.moe_cache_mib);
+    eo.moe_cache_aware = (base_opts.moe_cache_aware != def.moe_cache_aware);
     eo.moe_cache_cpu_share = (base_opts.moe_cache_cpu_share != def.moe_cache_cpu_share);
     eo.tensor_buft_overrides = (base_opts.tensor_buft_overrides != def.tensor_buft_overrides);
 
