@@ -1,0 +1,85 @@
+{
+  "version": "0.8.0",
+  "output": "dist/announce/phollama-v0.8.0-announce.mp4",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "outroHoldSec": 2.6,
+  "header": {
+    "badgeVersion": "v0.8.0",
+    "statusLabel": "Online",
+    "extraBadge": "Experimental · HDD Verified",
+    "modelName": "DeepSeek-V4.1-Flash-1214"
+  },
+  "sidebar": {
+    "activeThread": "Phollama v0.8.0 Release 🚀",
+    "pastThreads": [
+      "475.3 GiB SafeTensors 32GB Test",
+      "Engram UTF-16 BOM Parity"
+    ]
+  },
+  "hud": {
+    "metricsTitle": "Verified Metrics",
+    "metricsBadge": "M1 Pro 32 GB",
+    "metrics": [
+      { "label": "SSD Speed", "value": "TBD (Help!)", "tone": "warn" },
+      { "label": "Peak RSS", "value": "5.73 GiB", "tone": "ok" },
+      { "label": "Swap Delta", "value": "+0.00 MiB", "tone": "ok" },
+      { "label": "Active Slots", "value": "0 / 1", "tone": "accent", "isSlots": true }
+    ],
+    "sparkNote": "HDD Smoke Test (50–70 MB/s): 0 swapouts · 475.3 GiB model",
+    "configTitle": "Runtime Config",
+    "configRows": [
+      { "label": "Model Size", "value": "475.26 GiB" },
+      { "label": "--dense-quant", "value": "q4_k (4.28 GiB)" },
+      { "label": "--moe-cache-mib", "value": "1024" },
+      { "label": "Direct-I/O", "value": "F_NOCACHE=1" },
+      { "label": "Unit + Metal GPU", "value": "35 / 35 Passed", "tone": "ok" }
+    ],
+    "repoTitle": "Repository & Binaries",
+    "repoUrl": "https://github.com/yuuichieguchi/Phollama",
+    "repoNote": "macOS arm64 & Windows x86-64 binaries live on GitHub Releases"
+  },
+  "turns": [
+    {
+      "user": "Wait — Phollama v0.8.0 runs 475.3 GiB DeepSeek-V4.1-Flash-1214 on a 32 GB M1 Pro?!",
+      "assistantName": "DeepSeek-V4.1-Flash-1214",
+      "assistantSub": "Phollama v0.8.0",
+      "think": "Streaming MXFP4 experts (F_NOCACHE=1 Direct-I/O) + 256 MiB Engram lookup cache + on-the-fly Q4_K dense weights -> 5.73 GiB peak RSS, 0 swapouts.",
+      "reply": "Yep — zero GGUF conversion needed! v0.8.0 streams MXFP4 experts & Engram tables directly from disk and quantizes dense layers to Q4_K on load.\nVerified on M1 Pro 32 GB: Peak RSS 5.73 GiB · Swap +0.00 MiB.",
+      "doneStatus": "VERIFIED · 5.73 GIB RSS",
+      "userTypeSec": 1.35,
+      "sendHoldSec": 0.25,
+      "thinkSec": 1.50,
+      "replySec": 3.45,
+      "pauseAfterSec": 0.25
+    },
+    {
+      "user": "Nice! So how fast is it on an external NVMe / USB4 SSD?",
+      "assistantName": "DeepSeek-V4.1-Flash-1214",
+      "assistantSub": "Phollama v0.8.0",
+      "reply": "Full transparency: I only have a 5 TB USB HDD (~50–70 MB/s) on hand! 😅\nReal 475.26 GiB weights loaded in 152.5s and passed a 2-turn smoke test (+ 35/35 unit & GPU tests), so I'd love community SSD tok/s numbers!",
+      "doneStatus": "HDD TESTED · SSD TBD",
+      "userTypeSec": 1.05,
+      "sendHoldSec": 0.25,
+      "replySec": 4.65,
+      "pauseAfterSec": 0.25
+    },
+    {
+      "user": "Deal! Give me the commands to benchmark v0.8.0 on my SSD.",
+      "assistantName": "DeepSeek-V4.1-Flash-1214",
+      "assistantSub": "Phollama v0.8.0",
+      "code": {
+        "header": "sh · M1 Pro 32 GB (Zero GGUF Conversion)",
+        "content": "Phollama pull deepseek-v4.1-flash\nPhollama serve \"$PHOLLAMA_MODELS\"/DeepSeek-V4.1-Flash-1214 \\\n  --dense-quant q4_k --moe-cache-mib 1024 --tui"
+      },
+      "tail": "macOS arm64 & Windows x86-64 binaries are up — share your tok/s here:",
+      "ctaUrl": "https://github.com/yuuichieguchi/Phollama",
+      "doneStatus": "READY TO BENCHMARK",
+      "userTypeSec": 1.05,
+      "sendHoldSec": 0.25,
+      "codeSec": 2.25,
+      "tailSec": 1.35
+    }
+  ]
+}
