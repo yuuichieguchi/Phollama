@@ -117,6 +117,7 @@ private:
         int32_t last_emitted_tok = 0;
         bool stop_triggered = false;
         uint32_t adaptive_draft_cap = 0;
+        bool dspark_synced = true;
 
         // Built-in MTP draft state & fused catchup+step0 cache
         std::vector<float> mtp_pending_h;
@@ -197,12 +198,22 @@ private:
     uint32_t mtp_n_embd_ = 0;
     uint32_t n_rs_seq_ = 0;
 
-    // Optional companion draft GGUF model for speculative decoding
+    // Optional companion draft GGUF or native DSpark model for speculative decoding
     llama_model* draft_model_ = nullptr;
     mutable llama_context* draft_ctx_ = nullptr;
     const llama_vocab* draft_vocab_ = nullptr;
     uint32_t draft_n_batch_ = 256;
     uint32_t draft_n_ctx_per_slot_ = 0;
+    bool draft_is_dspark_ = false;
+    bool dspark_sample_from_anchor_ = true;
+    bool dspark_use_dev_features_ = false;
+    uint32_t dspark_block_size_ = 5;
+    int32_t dspark_mask_token_ = 128799;
+    uint32_t dspark_n_embd_dec_ = 0;
+    uint32_t dspark_n_embd_tgt_ = 0;
+    float dspark_p_min_ = 0.30f;
+    std::vector<int32_t> dspark_target_layer_ids_;
+    mutable std::vector<float> dspark_features_scratch_;
 
     // Persistent storage for tensor_buft_overrides regex patterns (must outlive model load)
     std::vector<std::string> owned_override_patterns_;
@@ -299,6 +310,14 @@ private:
                                           std::vector<TokenProb>& residual_scratch,
                                           std::mt19937_64& rng);
     void prefetch_ple_for_slot_next_token(const Slot& sl) const;
+    bool dspark_inject_rows(Slot& sl,
+                            llama_batch_ext* d_batch,
+                            const int32_t* target_bidxs,
+                            size_t start_pos,
+                            size_t count) const;
+    std::vector<DraftProposal> propose_dspark_tokens(Slot& sl,
+                                                     llama_batch_ext* draft_batch,
+                                                     uint32_t max_draft) const;
     bool mtp_catchup_tokens(Slot& sl,
                             llama_batch_ext* mtp_batch,
                             const uint32_t* toks,

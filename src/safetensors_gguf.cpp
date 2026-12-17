@@ -3344,6 +3344,171 @@ struct BuiltVirtualGguf {
     uint64_t total_weight_bytes = 0;
 };
 
+void push_plan_with_bytes(std::vector<VirtualTensorPlan>& plans, VirtualTensorPlan p) {
+    size_t n_cols = static_cast<size_t>(p.gguf_dims.empty() ? 1 : p.gguf_dims[0]);
+    size_t n_rows = 1;
+    for (size_t i = 1; i < p.gguf_dims.size(); ++i) n_rows *= static_cast<size_t>(p.gguf_dims[i]);
+    p.byte_size = static_cast<uint64_t>(n_rows) * ggml_row_bytes(p.ggml_type, n_cols);
+    plans.push_back(std::move(p));
+}
+
+int extract_dspark_stage_index(const std::string& s, std::string& after_stage) {
+    if (!starts_with(s, "mtp.")) return -1;
+    size_t dot = s.find('.', 4);
+    if (dot == std::string::npos || dot == 4) return -1;
+    std::string num = s.substr(4, dot - 4);
+    for (char c : num) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return -1;
+    }
+    after_stage = s.substr(dot + 1);
+    return std::stoi(num);
+}
+
+std::vector<int32_t> get_hparam_i32_array(const LoadedSourceModel& src, const char* key) {
+    std::vector<int32_t> out;
+    const JsonValue& v = src.text_config.at_or_null(key).is_array()
+        ? src.text_config.at_or_null(key)
+        : src.config.at_or_null(key);
+    if (v.is_array()) {
+        for (const auto& e : v.as_array()) {
+            out.push_back(static_cast<int32_t>(e.as_int(0)));
+        }
+    }
+    return out;
+}
+
+void read_fp8_block_size(const LoadedSourceModel& src, size_t& block_r, size_t& block_c) {
+    block_r = 32;
+    block_c = 32;
+    const JsonValue& qcfg = src.text_config.at_or_null("quantization_config").is_object()
+        ? src.text_config.at_or_null("quantization_config")
+        : src.config.at_or_null("quantization_config");
+    if (qcfg.is_object() && qcfg.at_or_null("weight_block_size").is_array()) {
+        const auto& wbs = qcfg.at_or_null("weight_block_size").as_array();
+        if (wbs.size() >= 2) {
+            block_r = static_cast<size_t>(std::max<int64_t>(1, wbs[0].as_int(32)));
+            block_c = static_cast<size_t>(std::max<int64_t>(1, wbs[1].as_int(32)));
+        }
+    }
+}
+
+void append_dsv41_expert_plans(
+    std::vector<VirtualTensorPlan>& plans,
+    std::vector<std::array<std::vector<std::pair<uint32_t, StQuantBundle>>, 3>>& experts_by_layer,
+    bool native_mlx,
+    const std::string& moe_quant) {
+    static constexpr const char* kProjNames[3] = {
+        "ffn_gate_exps.weight",
+        "ffn_down_exps.weight",
+        "ffn_up_exps.weight",
+    };
+    for (size_t il = 0; il < experts_by_layer.size(); ++il) {
+        for (size_t proj = 0; proj < 3; ++proj) {
+            auto& exps = experts_by_layer[il][proj];
+            if (exps.empty()) continue;
+            std::sort(exps.begin(), exps.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            const std::vector<uint64_t> one_dims = gguf_dims_for_bundle(exps.front().second);
+            if (one_dims.size() != 2) {
+                throw std::runtime_error("Unexpected DeepSeek-V4.1 expert tensor rank");
+            }
+            VirtualTensorPlan ep;
+            ep.gguf_name = "blk." + std::to_string(il) + "." + kProjNames[proj];
+            ep.gguf_dims = {one_dims[0], one_dims[1], static_cast<uint64_t>(exps.size())};
+            uint32_t ext_qtype = kGgmlTypeMXFP4;
+            size_t ext_blck = 32;
+            const bool is_down_proj = (proj == 1);
+            if (native_mlx && moe_quant != "none" && moe_quant != "auto" &&
+                resolve_moe_quant_type(moe_quant, is_down_proj, ext_qtype, ext_blck) &&
+                (one_dims[0] % ext_blck == 0)) {
+                ep.ggml_type = ext_qtype;
+            } else {
+                ep.ggml_type = kGgmlTypeMXFP4;
+            }
+            ep.xform = TensorTransform::ExternalMoeMxfp4;
+            ep.experts.reserve(exps.size());
+            for (auto& [eid, eb] : exps) {
+                (void)eid;
+                ep.experts.push_back(std::move(eb));
+            }
+            push_plan_with_bytes(plans, std::move(ep));
+        }
+    }
+}
+
+template <typename EmitStdFn>
+bool emit_dsv41_shared_layer_tail(const std::string& tail,
+                                  const std::string& pfx,
+                                  EmitStdFn&& emit_std) {
+    struct Dsv41TailSpec {
+        const char* st_tail;
+        const char* gguf_suffix;
+        bool is_norm;
+        bool is_gate;
+    };
+    static constexpr Dsv41TailSpec kSpecs[] = {
+        {"hc_attn_fn", "hc_attn_fn.weight", false, false},
+        {"hc_attn_base", "hc_attn_base.weight", true, false},
+        {"hc_attn_scale", "hc_attn_scale.weight", true, false},
+        {"hc_ffn_fn", "hc_ffn_fn.weight", false, false},
+        {"hc_ffn_base", "hc_ffn_base.weight", true, false},
+        {"hc_ffn_scale", "hc_ffn_scale.weight", true, false},
+        {"attn_norm.weight", "attn_norm.weight", true, false},
+        {"ffn_norm.weight", "ffn_norm.weight", true, false},
+        {"attn.attn_sink", "attn_sinks.weight", true, false},
+        {"attn.wq_a.weight", "attn_q_a.weight", false, false},
+        {"attn.q_norm.weight", "attn_q_a_norm.weight", true, false},
+        {"attn.wq_b.weight", "attn_q_b.weight", false, false},
+        {"attn.wkv.weight", "attn_kv.weight", false, false},
+        {"attn.kv_norm.weight", "attn_kv_a_norm.weight", true, false},
+        {"attn.wo_a.weight", "attn_output_a.weight", false, false},
+        {"attn.wo_b.weight", "attn_output_b.weight", false, false},
+        {"attn.compressor.wkv.weight", "attn_compressor_kv.weight", false, false},
+        {"attn.compressor.wgate.weight", "attn_compressor_gate.weight", false, false},
+        {"attn.compressor.norm.weight", "attn_compressor_norm.weight", true, false},
+        {"attn.indexer.wk.weight", "indexer.attn_k.weight", false, false},
+        {"attn.indexer.k_norm.weight", "indexer.k_norm.weight", true, false},
+        {"attn.indexer.wq_b.weight", "indexer.attn_q_b.weight", false, false},
+        {"attn.indexer.weights_proj.weight", "indexer.proj.weight", false, false},
+        {"engram.wkv.weight", "engram_kv.weight", false, false},
+        {"ffn.gate.weight", "ffn_gate_inp.weight", false, true},
+        {"ffn.gate.bias", "exp_probs_b.bias", true, false},
+        {"ffn.shared_experts.w1.weight", "ffn_gate_shexp.weight", false, false},
+        {"ffn.shared_experts.w2.weight", "ffn_down_shexp.weight", false, false},
+        {"ffn.shared_experts.w3.weight", "ffn_up_shexp.weight", false, false},
+    };
+    for (const auto& sp : kSpecs) {
+        if (tail == sp.st_tail) {
+            emit_std(pfx + sp.gguf_suffix, TensorTransform::None, sp.is_norm, false, sp.is_gate, false);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool collect_dsv41_expert_bundle(
+    const std::string& tail,
+    int il,
+    const StQuantBundle& b,
+    std::vector<std::array<std::vector<std::pair<uint32_t, StQuantBundle>>, 3>>& experts_by_layer) {
+    if (!starts_with(tail, "ffn.experts.") || !ends_with(tail, ".weight")) {
+        return false;
+    }
+    const size_t pos_dot = tail.find('.', 12);
+    if (pos_dot != std::string::npos) {
+        const uint32_t eid = static_cast<uint32_t>(std::stoul(tail.substr(12, pos_dot - 12)));
+        const std::string rem = tail.substr(pos_dot + 1);
+        int proj = -1;
+        if (rem == "w1.weight") proj = 0;
+        else if (rem == "w2.weight") proj = 1;
+        else if (rem == "w3.weight") proj = 2;
+        if (proj >= 0 && il >= 0 && static_cast<size_t>(il) < experts_by_layer.size()) {
+            experts_by_layer[static_cast<size_t>(il)][static_cast<size_t>(proj)].emplace_back(eid, b);
+        }
+    }
+    return true;
+}
+
 std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     KvWriter& gw,
     const LoadedSourceModel& src,
@@ -4133,19 +4298,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         std::string pfx = "blk." + std::to_string(il) + ".";
 
         if (arch == "deepseek41") {
-            if (starts_with(tail, "ffn.experts.") && ends_with(tail, ".weight")) {
-                const size_t pos_dot = tail.find('.', 12);
-                if (pos_dot != std::string::npos) {
-                    const uint32_t eid = static_cast<uint32_t>(std::stoul(tail.substr(12, pos_dot - 12)));
-                    const std::string rem = tail.substr(pos_dot + 1);
-                    int proj = -1;
-                    if (rem == "w1.weight") proj = 0;
-                    else if (rem == "w2.weight") proj = 1;
-                    else if (rem == "w3.weight") proj = 2;
-                    if (proj >= 0 && il >= 0 && static_cast<uint32_t>(il) < n_layers) {
-                        dsv41_experts[static_cast<size_t>(il)][static_cast<size_t>(proj)].emplace_back(eid, b);
-                    }
-                }
+            if (collect_dsv41_expert_bundle(tail, il, b, dsv41_experts)) {
                 continue;
             }
             if (tail == "engram.k_weight" || tail == "ffn.gate.bias_vl") continue;
@@ -4166,35 +4319,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 }
                 continue;
             }
-            if (tail == "hc_attn_fn") make_std(pfx + "hc_attn_fn.weight");
-            else if (tail == "hc_attn_base") make_std(pfx + "hc_attn_base.weight", TensorTransform::None, true);
-            else if (tail == "hc_attn_scale") make_std(pfx + "hc_attn_scale.weight", TensorTransform::None, true);
-            else if (tail == "hc_ffn_fn") make_std(pfx + "hc_ffn_fn.weight");
-            else if (tail == "hc_ffn_base") make_std(pfx + "hc_ffn_base.weight", TensorTransform::None, true);
-            else if (tail == "hc_ffn_scale") make_std(pfx + "hc_ffn_scale.weight", TensorTransform::None, true);
-            else if (tail == "attn_norm.weight") make_std(pfx + "attn_norm.weight", TensorTransform::None, true);
-            else if (tail == "ffn_norm.weight") make_std(pfx + "ffn_norm.weight", TensorTransform::None, true);
-            else if (tail == "attn.attn_sink") make_std(pfx + "attn_sinks.weight", TensorTransform::None, true);
-            else if (tail == "attn.wq_a.weight") make_std(pfx + "attn_q_a.weight");
-            else if (tail == "attn.q_norm.weight") make_std(pfx + "attn_q_a_norm.weight", TensorTransform::None, true);
-            else if (tail == "attn.wq_b.weight") make_std(pfx + "attn_q_b.weight");
-            else if (tail == "attn.wkv.weight") make_std(pfx + "attn_kv.weight");
-            else if (tail == "attn.kv_norm.weight") make_std(pfx + "attn_kv_a_norm.weight", TensorTransform::None, true);
-            else if (tail == "attn.wo_a.weight") make_std(pfx + "attn_output_a.weight");
-            else if (tail == "attn.wo_b.weight") make_std(pfx + "attn_output_b.weight");
-            else if (tail == "attn.compressor.wkv.weight") make_std(pfx + "attn_compressor_kv.weight");
-            else if (tail == "attn.compressor.wgate.weight") make_std(pfx + "attn_compressor_gate.weight");
-            else if (tail == "attn.compressor.norm.weight") make_std(pfx + "attn_compressor_norm.weight", TensorTransform::None, true);
-            else if (tail == "attn.indexer.wk.weight") make_std(pfx + "indexer.attn_k.weight");
-            else if (tail == "attn.indexer.k_norm.weight") make_std(pfx + "indexer.k_norm.weight", TensorTransform::None, true);
-            else if (tail == "attn.indexer.wq_b.weight") make_std(pfx + "indexer.attn_q_b.weight");
-            else if (tail == "attn.indexer.weights_proj.weight") make_std(pfx + "indexer.proj.weight");
-            else if (tail == "engram.wkv.weight") make_std(pfx + "engram_kv.weight");
-            else if (tail == "ffn.gate.weight") make_std(pfx + "ffn_gate_inp.weight", TensorTransform::None, false, false, true);
-            else if (tail == "ffn.gate.bias") make_std(pfx + "exp_probs_b.bias", TensorTransform::None, true);
-            else if (tail == "ffn.shared_experts.w1.weight") make_std(pfx + "ffn_gate_shexp.weight");
-            else if (tail == "ffn.shared_experts.w2.weight") make_std(pfx + "ffn_down_shexp.weight");
-            else if (tail == "ffn.shared_experts.w3.weight") make_std(pfx + "ffn_up_shexp.weight");
+            emit_dsv41_shared_layer_tail(tail, pfx, make_std);
             continue;
         }
 
@@ -4465,45 +4590,168 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     }
 
     if (arch == "deepseek41") {
-        static constexpr const char* kProjNames[3] = {
-            "ffn_gate_exps.weight",
-            "ffn_down_exps.weight",
-            "ffn_up_exps.weight",
-        };
-        for (uint32_t il = 0; il < n_layers; ++il) {
-            for (size_t proj = 0; proj < 3; ++proj) {
-                auto& exps = dsv41_experts[il][proj];
-                if (exps.empty()) continue;
-                std::sort(exps.begin(), exps.end(),
-                          [](const auto& a, const auto& b) { return a.first < b.first; });
-                const std::vector<uint64_t> one_dims = gguf_dims_for_bundle(exps.front().second);
-                if (one_dims.size() != 2) {
-                    throw std::runtime_error("Unexpected DeepSeek-V4.1 expert tensor rank");
-                }
-                VirtualTensorPlan ep;
-                ep.gguf_name = "blk." + std::to_string(il) + "." + kProjNames[proj];
-                ep.gguf_dims = {one_dims[0], one_dims[1], static_cast<uint64_t>(exps.size())};
-                uint32_t ext_qtype = kGgmlTypeMXFP4;
-                size_t ext_blck = 32;
-                const bool is_down_proj = (proj == 1);
-                if (native_mlx && moe_quant != "none" && moe_quant != "auto" &&
-                    resolve_moe_quant_type(moe_quant, is_down_proj, ext_qtype, ext_blck) &&
-                    (one_dims[0] % ext_blck == 0)) {
-                    ep.ggml_type = ext_qtype;
-                } else {
-                    ep.ggml_type = kGgmlTypeMXFP4;
-                }
-                ep.xform = TensorTransform::ExternalMoeMxfp4;
-                ep.experts.reserve(exps.size());
-                for (auto& [eid, eb] : exps) {
-                    (void)eid;
-                    ep.experts.push_back(std::move(eb));
-                }
-                push_plan(std::move(ep));
+        append_dsv41_expert_plans(plans, dsv41_experts, native_mlx, moe_quant);
+    }
+
+    return plans;
+}
+
+std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
+    KvWriter& gw,
+    const LoadedSourceModel& src,
+    const std::string& dense_quant = "none") {
+    const std::string arch = "dflash";
+    const uint32_t n_stage = static_cast<uint32_t>(get_hparam_int(src, {"num_nextn_predict_layers"}, 0));
+    const uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
+    const uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
+    const uint32_t exp_ff = static_cast<uint32_t>(get_hparam_int(src, {"moe_intermediate_size"}, 2304));
+    const uint32_t n_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_attention_heads"}, 64));
+    const uint32_t head_dim = static_cast<uint32_t>(get_hparam_int(src, {"head_dim"}, 512));
+    const uint32_t qk_rope = static_cast<uint32_t>(get_hparam_int(src, {"qk_rope_head_dim"}, 64));
+    const uint32_t q_lora_rank = static_cast<uint32_t>(get_hparam_int(src, {"q_lora_rank"}, 1280));
+    const uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
+    double rope_theta = get_hparam_double(src, {"rope_theta"}, 10000.0);
+    const JsonValue& rope_params = src.text_config.at_or_null("rope_parameters");
+    if (rope_params.is_object() && rope_params.contains("rope_theta")) {
+        rope_theta = rope_params.at_or_null("rope_theta").as_double(rope_theta);
+    }
+    const float rms_eps = static_cast<float>(get_hparam_double(src, {"rms_norm_eps"}, 1e-6));
+    const uint32_t swa_win = static_cast<uint32_t>(get_hparam_int(src, {"sliding_window"}, 128));
+    const uint32_t n_exp = static_cast<uint32_t>(get_hparam_int(src, {"dspark_n_routed_experts", "n_routed_experts", "num_experts"}, 128));
+    const uint32_t n_exp_used = static_cast<uint32_t>(get_hparam_int(src, {"dspark_num_experts_per_tok", "num_experts_per_tok"}, 3));
+    const uint32_t n_shexp = static_cast<uint32_t>(get_hparam_int(src, {"n_shared_experts"}, 1));
+    const float routed_scale = static_cast<float>(get_hparam_double(src, {"routed_scaling_factor"}, 1.0));
+    const bool norm_topk = get_hparam_bool(src, {"norm_topk_prob"}, true);
+    const float swiglu_lim = static_cast<float>(get_hparam_double(src, {"swiglu_limit"}, 0.0));
+    const uint32_t o_groups = static_cast<uint32_t>(get_hparam_int(src, {"o_groups"}, 1));
+    const uint32_t o_lora_rank = static_cast<uint32_t>(get_hparam_int(src, {"o_lora_rank"}, 1024));
+    const uint32_t hc_mult = static_cast<uint32_t>(get_hparam_int(src, {"hc_mult"}, 4));
+    const uint32_t hc_sink = static_cast<uint32_t>(get_hparam_int(src, {"hc_sinkhorn_iters"}, 20));
+    const float hc_eps = static_cast<float>(get_hparam_double(src, {"hc_eps"}, 1e-6));
+    const uint32_t block_size = static_cast<uint32_t>(get_hparam_int(src, {"dspark_block_size"}, 5));
+    const uint32_t mask_id = static_cast<uint32_t>(get_hparam_int(src, {"dspark_noise_token_id"}, 128799));
+    const std::vector<int32_t> target_layers = get_hparam_i32_array(src, "dspark_target_layer_ids");
+
+    if (n_stage == 0 || target_layers.empty()) {
+        throw std::runtime_error("DeepSeek-V4.1 DSpark metadata incomplete in SafeTensors config");
+    }
+
+    size_t fp8_block_r = 32;
+    size_t fp8_block_c = 32;
+    read_fp8_block_size(src, fp8_block_r, fp8_block_c);
+
+    gw.add_kv_string("general.architecture", arch);
+    gw.add_kv_string("general.type", "model");
+    gw.add_kv_string("general.name", src.display_name + "-dspark");
+
+    gw.add_kv_u32(arch + ".vocab_size", vocab_size);
+    gw.add_kv_u32(arch + ".block_count", n_stage);
+    gw.add_kv_u32(arch + ".context_length", ctx_len);
+    gw.add_kv_u32(arch + ".embedding_length", n_embd);
+    gw.add_kv_u32(arch + ".feed_forward_length", exp_ff);
+    gw.add_kv_u32(arch + ".attention.head_count", n_heads);
+    gw.add_kv_u32(arch + ".attention.head_count_kv", 1u);
+    gw.add_kv_u32(arch + ".attention.key_length", head_dim);
+    gw.add_kv_u32(arch + ".attention.value_length", head_dim);
+    gw.add_kv_u32(arch + ".rope.dimension_count", qk_rope);
+    gw.add_kv_f32(arch + ".rope.freq_base", static_cast<float>(rope_theta));
+    gw.add_kv_f32(arch + ".attention.layer_norm_rms_epsilon", rms_eps);
+    gw.add_kv_u32(arch + ".attention.q_lora_rank", q_lora_rank);
+    gw.add_kv_u32(arch + ".attention.sliding_window", swa_win);
+    gw.add_kv_u32(arch + ".expert_count", n_exp);
+    gw.add_kv_u32(arch + ".expert_used_count", n_exp_used);
+    gw.add_kv_u32(arch + ".expert_feed_forward_length", exp_ff);
+    gw.add_kv_u32(arch + ".expert_shared_count", n_shexp);
+    gw.add_kv_f32(arch + ".expert_weights_scale", routed_scale);
+    gw.add_kv_bool(arch + ".expert_weights_norm", norm_topk);
+    gw.add_kv_u32(arch + ".expert_gating_func", 4u); // LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS
+    gw.add_kv_array_f32(arch + ".swiglu_clamp_exp", std::vector<float>(n_stage, swiglu_lim));
+    gw.add_kv_array_f32(arch + ".swiglu_clamp_shexp", std::vector<float>(n_stage, swiglu_lim));
+    gw.add_kv_u32(arch + ".attention.output_group_count", o_groups);
+    gw.add_kv_u32(arch + ".attention.output_lora_rank", o_lora_rank);
+    gw.add_kv_array_u32(arch + ".attention.compress_ratios", std::vector<uint32_t>(n_stage, 0u));
+    gw.add_kv_u32(arch + ".hyper_connection.count", hc_mult);
+    gw.add_kv_u32(arch + ".hyper_connection.sinkhorn_iterations", hc_sink);
+    gw.add_kv_f32(arch + ".hyper_connection.epsilon", hc_eps);
+    gw.add_kv_bool(arch + ".hyper_connection.single_pass", true);
+    gw.add_kv_u32(arch + ".block_size", block_size);
+    gw.add_kv_array_i32(arch + ".target_layers", target_layers);
+    gw.add_kv_bool(arch + ".sample_from_anchor", true);
+    gw.add_kv_bool(arch + ".has_confidence_head", true);
+
+    write_tokenizer_kv(gw, src, arch, vocab_size, nullptr);
+    gw.add_kv_u32("tokenizer.ggml.mask_token_id", mask_id);
+
+    std::vector<VirtualTensorPlan> plans;
+    std::vector<std::array<std::vector<std::pair<uint32_t, StQuantBundle>>, 3>> dspark_experts(n_stage);
+
+    for (const auto& [raw_name, b] : src.bundles) {
+        bool skipped = false;
+        std::string s = strip_model_prefixes(raw_name, skipped);
+        if (skipped || !starts_with(s, "mtp.")) continue;
+
+        std::string rest;
+        int stage = extract_dspark_stage_index(s, rest);
+        if (stage < 0 || static_cast<uint32_t>(stage) >= n_stage) continue;
+
+        auto emit_std = [&](const std::string& gname,
+                            TensorTransform xf,
+                            bool is_norm,
+                            bool is_embd,
+                            bool is_gate,
+                            bool squeeze1d) {
+            VirtualTensorPlan p;
+            p.gguf_name = gname;
+            p.gguf_dims = gguf_dims_for_bundle(b, squeeze1d);
+            if (xf == TensorTransform::None && b.quant_type == "fp8_block32") {
+                xf = TensorTransform::DequantFP8Block32;
             }
+            p.ggml_type = choose_ggml_type(b, is_norm, is_embd, is_gate, true, 1);
+            p.xform = xf;
+            p.bundle = b;
+            p.fp8_block_r = fp8_block_r;
+            p.fp8_block_c = fp8_block_c;
+
+            uint32_t dense_qtype = 0;
+            size_t dense_blck = 0;
+            const bool xf_ok = (xf == TensorTransform::None || xf == TensorTransform::DequantFP8Block32);
+            const bool src_quantizable =
+                (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" || b.quant_type == "fp8_block32") ||
+                (b.quant_type.empty() &&
+                 (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+            if (!is_norm && !is_embd && !is_gate && xf_ok && src_quantizable &&
+                p.gguf_dims.size() == 2 && p.gguf_dims[0] >= 256 && p.gguf_dims[1] >= 64 &&
+                resolve_dense_quant_type(dense_quant, dense_qtype, dense_blck) &&
+                (p.gguf_dims[0] % dense_blck == 0)) {
+                p.pre_xform = xf;
+                p.xform = TensorTransform::QuantizeDense;
+                p.ggml_type = dense_qtype;
+            }
+            push_plan_with_bytes(plans, std::move(p));
+        };
+
+        if (rest == "main_proj.weight") {
+            emit_std("fc.weight", TensorTransform::None, false, false, false, false);
+        } else if (rest == "main_norm.weight") {
+            emit_std("enc.output_norm.weight", TensorTransform::None, true, false, false, false);
+        } else if (rest == "norm.weight") {
+            emit_std("output_norm.weight", TensorTransform::None, true, false, false, false);
+        } else if (rest == "markov_head.embed.weight") {
+            emit_std("markov_w1.weight", TensorTransform::None, false, true, false, false);
+        } else if (rest == "markov_head.head.weight") {
+            emit_std("markov_w2.weight", TensorTransform::None, false, true, false, false);
+        } else if (rest == "confidence_head.proj.weight") {
+            emit_std("conf_proj.weight", TensorTransform::None, true, false, false, false);
+        } else if (collect_dsv41_expert_bundle(rest, stage, b, dspark_experts)) {
+            continue;
+        } else if (rest == "ffn.gate.bias_vl") {
+            continue;
+        } else {
+            emit_dsv41_shared_layer_tail(rest, "blk." + std::to_string(stage) + ".", emit_std);
         }
     }
 
+    append_dsv41_expert_plans(plans, dspark_experts, true, "none");
     return plans;
 }
 
@@ -6143,98 +6391,16 @@ struct DenseDiskCache {
     }
 };
 
-} // namespace
-
-NativeSafeTensorsLoadResult load_safetensors_model_native(
+NativeSafeTensorsLoadResult load_native_plans_with_llama(
     const std::string& path_or_manifest,
+    const LoadedSourceModel& src,
+    std::string arch,
+    struct gguf_context* gctx,
+    const std::vector<VirtualTensorPlan>& plans,
     const llama_model_params& mparams,
     bool verbose,
-    const std::string& moe_quant,
-    const std::string& dense_quant) {
-    std::string norm_moe_quant = "none";
-    if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
-        throw std::runtime_error(
-            "Unsupported --moe-quant mode '" + moe_quant +
-            "' (expected none, auto, mixed, q2_k, q3_k, q4_0, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, iq1_s, q2_0)");
-    }
-    std::string norm_dense_quant = "none";
-    if (!normalize_dense_quant_mode(dense_quant, norm_dense_quant)) {
-        throw std::runtime_error(
-            "Unsupported --dense-quant mode '" + dense_quant +
-            "' (expected none, q4_0, q4_k, q8_0)");
-    }
-
-    LoadedSourceModel src = load_source_model(path_or_manifest, true);
-    std::string arch = resolve_arch_name(src.config, src.text_config);
-
-    if (norm_moe_quant == "auto" && arch == "deepseek41") {
-        norm_moe_quant = "none";
-    } else if (norm_moe_quant == "auto") {
-        uint64_t moe_elements = 0;
-        uint64_t dense_bytes = 0;
-        for (const auto& [raw_name, b] : src.bundles) {
-            bool skipped = false;
-            std::string s = strip_model_prefixes(raw_name, skipped);
-            if (skipped || (!mparams.load_mtp && starts_with(s, "mtp."))) continue;
-            if (s.find("per_layer_token_embd") != std::string::npos) continue;
-            if (s.find("mlp.experts.") != std::string::npos) {
-                uint64_t elems = 1;
-                for (int64_t d : b.weight.shape) {
-                    if (d > 0) elems *= static_cast<uint64_t>(d);
-                }
-                if (b.quant_type == "nvfp4") elems *= 8ULL;
-                else if (b.quant_type == "mxfp8") elems *= 4ULL;
-                moe_elements += elems;
-            } else {
-                uint64_t b_bytes = (b.weight.offset_end - b.weight.offset_begin);
-                if (b.has_scale) b_bytes += (b.scale.offset_end - b.scale.offset_begin);
-                if (norm_dense_quant != "none" && b.weight.shape.size() == 2) {
-                    uint64_t ncols = static_cast<uint64_t>(b.weight.shape[1]);
-                    uint64_t nrows = static_cast<uint64_t>(b.weight.shape[0]);
-                    if (b.quant_type == "nvfp4") ncols *= 8ULL;
-                    else if (b.quant_type == "mxfp8") ncols *= 4ULL;
-                    if (ncols >= 256 && nrows >= 64) {
-                        uint64_t elems = nrows * ncols;
-                        if (norm_dense_quant == "q4_0" || norm_dense_quant == "q4_k") {
-                            b_bytes = (elems * 18ULL) / 32ULL;
-                        } else if (norm_dense_quant == "q8_0") {
-                            b_bytes = (elems * 34ULL) / 32ULL;
-                        }
-                    }
-                }
-                dense_bytes += b_bytes;
-            }
-        }
-        uint64_t avail_ram = 0;
-        uint64_t total_ram = 0;
-        query_system_ram_bytes(avail_ram, total_ram);
-        norm_moe_quant = select_auto_moe_quant_mode(moe_elements, dense_bytes, avail_ram, total_ram);
-        if (moe_elements > 0) {
-            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-            std::fprintf(stderr,
-                         "[phollama] --moe-quant auto: selected %s (avail %.1f / %.1f GiB RAM; override with --moe-quant q4_0|q3_k|mixed|q2_k)\n",
-                         norm_moe_quant.c_str(),
-                         static_cast<double>(avail_ram) / kGiB,
-                         static_cast<double>(total_ram) / kGiB);
-            std::fflush(stderr);
-        }
-    }
-
-    struct gguf_context* gctx = gguf_init_empty();
-    if (!gctx) {
-        throw std::runtime_error("Failed to allocate empty gguf_context for native SafeTensors load");
-    }
-    struct GgufGuard {
-        struct gguf_context* ctx = nullptr;
-        ~GgufGuard() {
-            if (ctx) gguf_free(ctx);
-        }
-    } gguard{gctx};
-
-    GgufCtxKvWriter gkw(gctx);
-    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
-        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant);
-
+    const std::string& norm_moe_quant,
+    const std::string& norm_dense_quant) {
     std::unordered_map<std::string, const VirtualTensorPlan*> plan_by_name;
     plan_by_name.reserve(plans.size());
     size_t moe_quant_tensor_total = 0;
@@ -7332,6 +7498,161 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     res.resolved_moe_quant = norm_moe_quant;
     res.resolved_dense_quant = norm_dense_quant;
     return res;
+}
+
+} // namespace
+
+bool safetensors_has_dspark_draft(const std::string& path_or_manifest) {
+    try {
+        LoadedSourceModel src = load_source_model(path_or_manifest, false);
+        if (resolve_arch_name(src.config, src.text_config) != "deepseek41") {
+            return false;
+        }
+        return get_hparam_int(src, {"num_nextn_predict_layers"}, 0) > 0 &&
+               get_hparam_int(src, {"dspark_block_size"}, 0) > 0 &&
+               !get_hparam_i32_array(src, "dspark_target_layer_ids").empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
+    const std::string& path_or_manifest,
+    const llama_model_params& mparams,
+    bool verbose,
+    const std::string& dense_quant) {
+    std::string eff_dense_quant = "q8_0";
+    if (const char* env_dq = std::getenv("PHOLLAMA_DSPARK_DENSE_QUANT"); env_dq != nullptr && *env_dq != '\0') {
+        eff_dense_quant = env_dq;
+    } else if (dense_quant == "none") {
+        eff_dense_quant = "none";
+    }
+    std::string norm_dense_quant = "none";
+    if (!normalize_dense_quant_mode(eff_dense_quant, norm_dense_quant)) {
+        throw std::runtime_error(
+            "Unsupported --dense-quant mode '" + eff_dense_quant +
+            "' (expected none, q4_0, q4_k, q8_0)");
+    }
+
+    LoadedSourceModel src = load_source_model(path_or_manifest, true);
+    if (resolve_arch_name(src.config, src.text_config) != "deepseek41" ||
+        get_hparam_int(src, {"num_nextn_predict_layers"}, 0) <= 0 ||
+        get_hparam_int(src, {"dspark_block_size"}, 0) <= 0) {
+        throw std::runtime_error("Model does not contain DeepSeek-V4.1 DSpark draft weights: " + path_or_manifest);
+    }
+
+    struct gguf_context* gctx = gguf_init_empty();
+    if (!gctx) {
+        throw std::runtime_error("Failed to allocate empty gguf_context for native DSpark load");
+    }
+    struct GgufGuard {
+        struct gguf_context* ctx = nullptr;
+        ~GgufGuard() {
+            if (ctx) gguf_free(ctx);
+        }
+    } gguard{gctx};
+
+    GgufCtxKvWriter gkw(gctx);
+    std::vector<VirtualTensorPlan> plans = populate_dspark_kv_and_plans(gkw, src, norm_dense_quant);
+
+    llama_model_params mp_draft = mparams;
+    mp_draft.load_mtp = false;
+    return load_native_plans_with_llama(
+        path_or_manifest, src, "dflash", gctx, plans, mp_draft, verbose, "none", norm_dense_quant);
+}
+
+NativeSafeTensorsLoadResult load_safetensors_model_native(
+    const std::string& path_or_manifest,
+    const llama_model_params& mparams,
+    bool verbose,
+    const std::string& moe_quant,
+    const std::string& dense_quant) {
+    std::string norm_moe_quant = "none";
+    if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
+        throw std::runtime_error(
+            "Unsupported --moe-quant mode '" + moe_quant +
+            "' (expected none, auto, mixed, q2_k, q3_k, q4_0, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, iq1_s, q2_0)");
+    }
+    std::string norm_dense_quant = "none";
+    if (!normalize_dense_quant_mode(dense_quant, norm_dense_quant)) {
+        throw std::runtime_error(
+            "Unsupported --dense-quant mode '" + dense_quant +
+            "' (expected none, q4_0, q4_k, q8_0)");
+    }
+
+    LoadedSourceModel src = load_source_model(path_or_manifest, true);
+    std::string arch = resolve_arch_name(src.config, src.text_config);
+
+    if (norm_moe_quant == "auto" && arch == "deepseek41") {
+        norm_moe_quant = "none";
+    } else if (norm_moe_quant == "auto") {
+        uint64_t moe_elements = 0;
+        uint64_t dense_bytes = 0;
+        for (const auto& [raw_name, b] : src.bundles) {
+            bool skipped = false;
+            std::string s = strip_model_prefixes(raw_name, skipped);
+            if (skipped || (!mparams.load_mtp && starts_with(s, "mtp."))) continue;
+            if (s.find("per_layer_token_embd") != std::string::npos) continue;
+            if (s.find("mlp.experts.") != std::string::npos) {
+                uint64_t elems = 1;
+                for (int64_t d : b.weight.shape) {
+                    if (d > 0) elems *= static_cast<uint64_t>(d);
+                }
+                if (b.quant_type == "nvfp4") elems *= 8ULL;
+                else if (b.quant_type == "mxfp8") elems *= 4ULL;
+                moe_elements += elems;
+            } else {
+                uint64_t b_bytes = (b.weight.offset_end - b.weight.offset_begin);
+                if (b.has_scale) b_bytes += (b.scale.offset_end - b.scale.offset_begin);
+                if (norm_dense_quant != "none" && b.weight.shape.size() == 2) {
+                    uint64_t ncols = static_cast<uint64_t>(b.weight.shape[1]);
+                    uint64_t nrows = static_cast<uint64_t>(b.weight.shape[0]);
+                    if (b.quant_type == "nvfp4") ncols *= 8ULL;
+                    else if (b.quant_type == "mxfp8") ncols *= 4ULL;
+                    if (ncols >= 256 && nrows >= 64) {
+                        uint64_t elems = nrows * ncols;
+                        if (norm_dense_quant == "q4_0" || norm_dense_quant == "q4_k") {
+                            b_bytes = (elems * 18ULL) / 32ULL;
+                        } else if (norm_dense_quant == "q8_0") {
+                            b_bytes = (elems * 34ULL) / 32ULL;
+                        }
+                    }
+                }
+                dense_bytes += b_bytes;
+            }
+        }
+        uint64_t avail_ram = 0;
+        uint64_t total_ram = 0;
+        query_system_ram_bytes(avail_ram, total_ram);
+        norm_moe_quant = select_auto_moe_quant_mode(moe_elements, dense_bytes, avail_ram, total_ram);
+        if (moe_elements > 0) {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[phollama] --moe-quant auto: selected %s (avail %.1f / %.1f GiB RAM; override with --moe-quant q4_0|q3_k|mixed|q2_k)\n",
+                         norm_moe_quant.c_str(),
+                         static_cast<double>(avail_ram) / kGiB,
+                         static_cast<double>(total_ram) / kGiB);
+            std::fflush(stderr);
+        }
+    }
+
+    struct gguf_context* gctx = gguf_init_empty();
+    if (!gctx) {
+        throw std::runtime_error("Failed to allocate empty gguf_context for native SafeTensors load");
+    }
+    struct GgufGuard {
+        struct gguf_context* ctx = nullptr;
+        ~GgufGuard() {
+            if (ctx) gguf_free(ctx);
+        }
+    } gguard{gctx};
+
+    GgufCtxKvWriter gkw(gctx);
+    std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
+        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant);
+
+    return load_native_plans_with_llama(
+        path_or_manifest, src, std::move(arch), gctx, plans, mparams, verbose, norm_moe_quant, norm_dense_quant);
 }
 #endif
 

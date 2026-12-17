@@ -73,6 +73,12 @@ button.sm{font-size:11px;padding:3px 8px;border-radius:6px}
 details.think{margin:6px 0 10px;padding:8px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)}
 details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:600}
 details.think pre{margin:8px 0 0;white-space:pre-wrap;font-size:12px;color:var(--muted)}
+.typing-indicator{display:inline-flex;align-items:center;gap:6px;padding:6px 2px;color:var(--muted);font-size:12.5px}
+.typing-dots{display:inline-flex;align-items:center;gap:4px}
+.typing-dots span{width:6px;height:6px;border-radius:50%;background:var(--accent);opacity:.35;animation:phPulse 1.2s ease-in-out infinite}
+.typing-dots span:nth-child(2){animation-delay:.2s}
+.typing-dots span:nth-child(3){animation-delay:.4s}
+@keyframes phPulse{0%,80%,100%{transform:scale(.75);opacity:.35}40%{transform:scale(1.1);opacity:1}}
 .code-wrap{margin:10px 0;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--code)}
 .code-head{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;background:var(--panel2);border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
 .code-wrap pre{margin:0;padding:12px;overflow-x:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -380,6 +386,13 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       container.appendChild(det);
     }
     const body = parsed.body;
+    if (isStreaming && !thinkText && !body.trim()) {
+      const wait = document.createElement('div');
+      wait.className = 'typing-indicator';
+      wait.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span><span>Reading prompt...</span>';
+      container.appendChild(wait);
+      return;
+    }
     if (!isStreaming && thinkText && !body.trim()) {
       const note = document.createElement('div');
       note.style.cssText = 'font-size:12px;color:var(--warn);margin-top:4px';

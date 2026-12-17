@@ -155,6 +155,14 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     bool verbose = false,
     const std::string& moe_quant = "none",
     const std::string& dense_quant = "none");
+
+bool safetensors_has_dspark_draft(const std::string& path_or_manifest);
+
+NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
+    const std::string& path_or_manifest,
+    const llama_model_params& mparams,
+    bool verbose = false,
+    const std::string& dense_quant = "none");
 #endif
 
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)
