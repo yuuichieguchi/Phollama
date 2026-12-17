@@ -15181,7 +15181,7 @@ index 17d2c03..2b1d99b 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 2dbca03..18dad12 100644
+index 2dbca03..98d16cf 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -11,12 +11,17 @@
@@ -20876,7 +20876,7 @@ index 2dbca03..18dad12 100644
 +        }
 +        if (has_ext_moe && this->cpu_share <= 0.0f) {
 +            // External per-expert tensors are sentinel-backed on host and must stream to GPU slots.
-+            this->cpu_share = 0.80f;
++            this->cpu_share = 0.50f;
 +        }
 +        is_dspark_draft = (model.hparams.dflash_block_size > 0);
 +        if (is_dspark_draft) {
@@ -20975,22 +20975,22 @@ index 2dbca03..18dad12 100644
 +            if (const char * env_lb1 = getenv("PHOLLAMA_MOE_CA_L1_BIAS"); env_lb1 != nullptr && *env_lb1 != '\0') {
 +                ca_l1_bias = std::clamp((float) atof(env_lb1), 0.0f, 10.0f);
 +            } else {
-+                ca_l1_bias = (cache_aware_mode == 4) ? 0.26f : (cache_aware_mode == 3 ? 0.80f : (cache_aware_mode > 0 ? 0.15f : 0.0f));
++                ca_l1_bias = (cache_aware_mode == 4) ? 0.08f : (cache_aware_mode == 3 ? 0.80f : (cache_aware_mode > 0 ? 0.15f : 0.0f));
 +            }
 +            if (const char * env_lb2 = getenv("PHOLLAMA_MOE_CA_L2_BIAS"); env_lb2 != nullptr && *env_lb2 != '\0') {
 +                ca_l2_bias = std::clamp((float) atof(env_lb2), 0.0f, 10.0f);
 +            } else {
-+                ca_l2_bias = (cache_aware_mode == 4) ? 0.10f : (cache_aware_mode == 3 ? 0.30f : (cache_aware_mode > 0 ? 0.04f : 0.0f));
++                ca_l2_bias = (cache_aware_mode == 4) ? 0.035f : (cache_aware_mode == 3 ? 0.30f : (cache_aware_mode > 0 ? 0.04f : 0.0f));
 +            }
 +            if (const char * env_pfb1 = getenv("PHOLLAMA_MOE_CA_PF_L1_BIAS"); env_pfb1 != nullptr && *env_pfb1 != '\0') {
 +                ca_prefill_l1_bias = std::clamp((float) atof(env_pfb1), 0.0f, 10.0f);
 +            } else {
-+                ca_prefill_l1_bias = (cache_aware_mode == 4) ? 0.20f : 0.0f;
++                ca_prefill_l1_bias = (cache_aware_mode == 4) ? 0.04f : 0.0f;
 +            }
 +            if (const char * env_pfb2 = getenv("PHOLLAMA_MOE_CA_PF_L2_BIAS"); env_pfb2 != nullptr && *env_pfb2 != '\0') {
 +                ca_prefill_l2_bias = std::clamp((float) atof(env_pfb2), 0.0f, 10.0f);
 +            } else {
-+                ca_prefill_l2_bias = (cache_aware_mode == 4) ? 0.12f : 0.0f;
++                ca_prefill_l2_bias = (cache_aware_mode == 4) ? 0.02f : 0.0f;
 +            }
 +            if (const char * env_es = getenv("PHOLLAMA_MOE_CA_EDGE_SCALE"); env_es != nullptr && *env_es != '\0') {
 +                ca_edge_scale = std::clamp((float) atof(env_es), 0.0f, 1.0f);
@@ -21015,7 +21015,7 @@ index 2dbca03..18dad12 100644
 +            if (const char * env_dvf = getenv("PHOLLAMA_MOE_CA_DRAFT_VERIFY_FLOOR"); env_dvf != nullptr && *env_dvf != '\0') {
 +                ca_draft_verify_floor = std::clamp(atoi(env_dvf), 0, n_expert_used);
 +            } else {
-+                ca_draft_verify_floor = (cache_aware_mode == 4) ? std::min(3, ca_verify_floor) : ca_verify_floor;
++                ca_draft_verify_floor = ca_verify_floor;
 +            }
 +            if (const char * env_akd = getenv("PHOLLAMA_MOE_CA_ANCHOR_KDISK"); env_akd != nullptr && *env_akd != '\0') {
 +                ca_anchor_kdisk = std::clamp(atoi(env_akd), 0, n_expert_used);
@@ -23383,7 +23383,7 @@ index 2dbca03..18dad12 100644
 +                }
 +                // Pass 2: guarded disk fallback (protect verify floor >= ca_verify_floor + anchor budget, cap non-floor reads)
 +                const int32_t avg_layer_slots_here = std::max<int32_t>(1, g.n_slots / std::max<int32_t>(1, (int32_t) g.layers.size()));
-+                const size_t max_layer_disk_admit = (size_t) std::clamp(avg_layer_slots_here / 3, 3, 6);
++                const size_t max_layer_disk_admit = (size_t) std::clamp(avg_layer_slots_here / 2, 4, 8);
 +                const size_t batch_disk_cap = (size_t) std::max(ca_k_disk, 0);
 +                size_t tail_disk_picked = n_disk_picked - topk_disk_picked;
 +                for (int64_t it = 0; it < n_tokens; ++it) {
@@ -23398,12 +23398,9 @@ index 2dbca03..18dad12 100644
 +                    const size_t tok_disk_limit = (it == 0)
 +                        ? (size_t) std::max(ca_k_disk, ca_anchor_kdisk)
 +                        : (size_t) std::max(ca_k_disk, 0);
-+                    size_t draft_floor = edge_verify_ca
++                    const size_t draft_floor = edge_verify_ca
 +                        ? (size_t) std::min(std::max(ca_draft_verify_floor, 2), n_used)
 +                        : (size_t) std::min(ca_draft_verify_floor, n_used);
-+                    if (it >= 3) {
-+                        draft_floor = std::min<size_t>(2u, draft_floor);
-+                    }
 +                    const size_t tok_floor = (it == 0)
 +                        ? (eff_cold_l1
 +                            ? (size_t) n_used
@@ -23420,7 +23417,7 @@ index 2dbca03..18dad12 100644
 +                        : draft_floor;
 +                    const size_t tok_min_guard = (it == 0)
 +                        ? (size_t) std::min(4, n_used)
-+                        : ((it <= 2) ? (size_t) std::min(3, n_used) : 2u);
++                        : (size_t) std::min(3, n_used);
 +                    for (int phmc_pass = decode_phmc_mask.empty() ? 1 : 0; phmc_pass < 2 && tok_k < tok_k_target; ++phmc_pass) {
 +                        if (phmc_pass == 1 && phmc_shield && tok_k >= 1) {
 +                            break;
@@ -23681,8 +23678,11 @@ index 2dbca03..18dad12 100644
 +        const int32_t avg_slots_per_layer = g.n_slots / std::max<int32_t>(1, (int32_t) g.layers.size());
 +        const int32_t warm_thresh = std::min<int32_t>(12, std::max<int32_t>(3, (avg_slots_per_layer * 3) / 4));
 +        const bool layer_warm_l1 = (!g.lru.layer_resident.empty() && il < (int32_t) g.lru.layer_resident.size() && g.lru.layer_resident[il] >= warm_thresh);
++        const int32_t warm_topic_bonus = (!is_dspark_draft && reader && reader->phmc_populated_tier() && n_tokens >= 32)
++            ? (int32_t) std::min<int64_t>(8, n_tokens / 32)
++            : 0;
 +        const int32_t prefill_cap_here = layer_warm_l1
-+            ? (is_edge_layer(g, il) ? ca_prefill_warm_edge_cap : ca_prefill_warm_disk_cap)
++            ? ((is_edge_layer(g, il) ? ca_prefill_warm_edge_cap : ca_prefill_warm_disk_cap) + warm_topic_bonus)
 +            : (is_edge_layer(g, il) ? ca_prefill_edge_cap : ca_prefill_disk_cap);
 +        if (cache_aware_mode == 4 && n_tokens > 8 && has_ext_moe && (ca_prefill_disk_cap > 0 || ca_prefill_edge_cap > 0) &&
 +            !l.experts.empty() && model.get_ext_moe_table(l.experts[0]) != nullptr) {

@@ -886,7 +886,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         uint64_t total_ram = 0;
         query_system_ram_bytes(avail_ram, total_ram);
         const bool dspark_pending = want_dspark_native || !opts_.draft_model_path.empty();
-        const size_t kReserveBytes  = dspark_pending ? (3840ULL * 1024ULL * 1024ULL) : (3072ULL * 1024ULL * 1024ULL);
+        const size_t kReserveBytes  = dspark_pending ? (3456ULL * 1024ULL * 1024ULL) : (3072ULL * 1024ULL * 1024ULL);
         constexpr size_t kMinCacheBytes = 2048ULL * 1024ULL * 1024ULL;
         constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
         if (avail_ram > 0) {
@@ -2780,8 +2780,8 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
         }
         if (cost_aware_gate) {
             cum_surv *= conf_val;
-            const float step_min = (prop_count == 0) ? 0.03f : 0.05f;
-            return (conf_val < step_min) || (cum_surv < 0.015f);
+            const float step_min = (prop_count == 0) ? 0.05f : ((prop_count <= 2) ? 0.08f : 0.14f);
+            return (conf_val < step_min) || (cum_surv < 0.025f);
         }
         return (dspark_p_min_ > 0.0f && conf_val < dspark_p_min_);
     };
