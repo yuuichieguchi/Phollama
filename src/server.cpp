@@ -878,6 +878,9 @@ void prepare_prompt_for_thinking(std::string& prompt_str, SamplingParams& sp) {
         sp.prompt_opens_think = false;
     } else {
         sp.prompt_opens_think = true;
+        if (sp.reasoning_budget_tokens < 0 && !sp.enable_answer_room && sp.answer_room_tokens == 0 && sp.max_tokens >= 256) {
+            sp.enable_answer_room = true;
+        }
     }
 }
 
@@ -908,7 +911,9 @@ GenerationResult run_engine_with_budget_guard(
     if (sp.answer_room_tokens > 0) {
         desired_room = sp.answer_room_tokens;
     } else if (sp.enable_answer_room && sp.max_tokens >= 16) {
-        desired_room = std::max<size_t>(4u, sp.max_tokens / 4u);
+        desired_room = (sp.max_tokens >= 256)
+                           ? std::min<size_t>(std::max<size_t>(224u, sp.max_tokens / 4u), sp.max_tokens / 2u)
+                           : std::max<size_t>(4u, sp.max_tokens / 4u);
     }
     size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
 

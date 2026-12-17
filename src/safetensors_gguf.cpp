@@ -3035,11 +3035,22 @@ void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
                            reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
-        avail_ram_out = (static_cast<uint64_t>(vm.free_count) +
-                         static_cast<uint64_t>(vm.inactive_count) +
-                         static_cast<uint64_t>(vm.speculative_count) +
-                         static_cast<uint64_t>(vm.purgeable_count)) *
-                        static_cast<uint64_t>(page_sz);
+        const uint64_t classic_avail = (static_cast<uint64_t>(vm.free_count) +
+                                        static_cast<uint64_t>(vm.inactive_count) +
+                                        static_cast<uint64_t>(vm.speculative_count) +
+                                        static_cast<uint64_t>(vm.purgeable_count)) *
+                                       static_cast<uint64_t>(page_sz);
+        const uint64_t anon_pages = (vm.internal_page_count > vm.purgeable_count)
+                                        ? static_cast<uint64_t>(vm.internal_page_count - vm.purgeable_count)
+                                        : 0ULL;
+        const uint64_t non_evict_bytes = (anon_pages +
+                                          static_cast<uint64_t>(vm.wire_count) +
+                                          static_cast<uint64_t>(vm.compressor_page_count)) *
+                                         static_cast<uint64_t>(page_sz);
+        const uint64_t reclaimable = (total_ram_out > non_evict_bytes)
+                                         ? (total_ram_out - non_evict_bytes)
+                                         : 0ULL;
+        avail_ram_out = std::max(classic_avail, reclaimable);
     }
 #elif !defined(_WIN32)
     const long pg_sz = ::sysconf(_SC_PAGESIZE);
@@ -4599,7 +4610,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
 std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
     KvWriter& gw,
     const LoadedSourceModel& src,
-    const std::string& dense_quant = "none") {
+    const std::string& dense_quant = "none",
+    const std::string& moe_quant = "none") {
     const std::string arch = "dflash";
     const uint32_t n_stage = static_cast<uint32_t>(get_hparam_int(src, {"num_nextn_predict_layers"}, 0));
     const uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
@@ -4739,7 +4751,7 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
         } else if (rest == "markov_head.embed.weight") {
             emit_std("markov_w1.weight", TensorTransform::None, false, true, false, false);
         } else if (rest == "markov_head.head.weight") {
-            emit_std("markov_w2.weight", TensorTransform::None, false, true, false, false);
+            emit_std("markov_w2.weight", TensorTransform::None, false, false, false, false);
         } else if (rest == "confidence_head.proj.weight") {
             emit_std("conf_proj.weight", TensorTransform::None, true, false, false, false);
         } else if (collect_dsv41_expert_bundle(rest, stage, b, dspark_experts)) {
@@ -4751,7 +4763,7 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
         }
     }
 
-    append_dsv41_expert_plans(plans, dspark_experts, true, "none");
+    append_dsv41_expert_plans(plans, dspark_experts, true, moe_quant);
     return plans;
 }
 
@@ -7534,6 +7546,15 @@ NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
             "' (expected none, q4_0, q4_k, q8_0)");
     }
 
+    std::string eff_moe_quant = "none";
+    if (const char* env_mq = std::getenv("PHOLLAMA_DSPARK_MOE_QUANT"); env_mq != nullptr && *env_mq != '\0') {
+        eff_moe_quant = env_mq;
+    }
+    std::string norm_moe_quant = "none";
+    if (!normalize_moe_quant_mode(eff_moe_quant, norm_moe_quant)) {
+        norm_moe_quant = "none";
+    }
+
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
     if (resolve_arch_name(src.config, src.text_config) != "deepseek41" ||
         get_hparam_int(src, {"num_nextn_predict_layers"}, 0) <= 0 ||
@@ -7553,12 +7574,12 @@ NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
     } gguard{gctx};
 
     GgufCtxKvWriter gkw(gctx);
-    std::vector<VirtualTensorPlan> plans = populate_dspark_kv_and_plans(gkw, src, norm_dense_quant);
+    std::vector<VirtualTensorPlan> plans = populate_dspark_kv_and_plans(gkw, src, norm_dense_quant, norm_moe_quant);
 
     llama_model_params mp_draft = mparams;
     mp_draft.load_mtp = false;
     return load_native_plans_with_llama(
-        path_or_manifest, src, "dflash", gctx, plans, mp_draft, verbose, "none", norm_dense_quant);
+        path_or_manifest, src, "dflash", gctx, plans, mp_draft, verbose, norm_moe_quant, norm_dense_quant);
 }
 
 NativeSafeTensorsLoadResult load_safetensors_model_native(

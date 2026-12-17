@@ -759,18 +759,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
     } catch (...) {
     }
-    if (want_dspark_native && std::getenv("PHOLLAMA_MOE_L2_MIB") == nullptr) {
-        uint64_t avail_ram = 0;
-        uint64_t total_ram = 0;
-        query_system_ram_bytes(avail_ram, total_ram);
-        if (total_ram > 0 && total_ram <= 40ULL * 1024ULL * 1024ULL * 1024ULL) {
-#ifdef _WIN32
-            _putenv_s("PHOLLAMA_MOE_L2_MIB", "12288");
-#else
-            ::setenv("PHOLLAMA_MOE_L2_MIB", "12288", 0);
-#endif
-        }
-    }
     mparams.load_mode = resolved_load_mode;
     mparams.lazy_mode = resolved_lazy_mode;
     mparams.load_mtp = opts_.enable_mtp && opts_.draft_model_path.empty() && !disable_mtp_arch;
@@ -897,7 +885,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         uint64_t avail_ram = 0;
         uint64_t total_ram = 0;
         query_system_ram_bytes(avail_ram, total_ram);
-        constexpr size_t kReserveBytes  = 5632ULL * 1024ULL * 1024ULL;
+        const bool dspark_pending = want_dspark_native || !opts_.draft_model_path.empty();
+        const size_t kReserveBytes  = dspark_pending ? (3840ULL * 1024ULL * 1024ULL) : (3072ULL * 1024ULL * 1024ULL);
         constexpr size_t kMinCacheBytes = 2048ULL * 1024ULL * 1024ULL;
         constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
         if (avail_ram > 0) {
@@ -906,10 +895,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
             if (active_moe_bytes > safe_cap) {
                 std::fprintf(stderr,
-                    "[phollama] macOS UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, reserve 5.5 GiB) for zero swap\n",
+                    "[phollama] macOS UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, reserve %.1f GiB) for zero swap\n",
                     (unsigned long long) (active_moe_bytes / (1024ULL * 1024ULL)),
                     (unsigned long long) (safe_cap / (1024ULL * 1024ULL)),
-                    (double) avail_ram / (1024.0 * 1024.0 * 1024.0));
+                    (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
+                    (double) kReserveBytes / (1024.0 * 1024.0 * 1024.0));
                 active_moe_bytes = safe_cap;
             }
         }
@@ -1124,7 +1114,42 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     env_dm != nullptr && *env_dm != '\0') {
                     req_draft_moe = static_cast<size_t>(std::max(0LL, std::strtoll(env_dm, nullptr, 10))) * 1024ULL * 1024ULL;
                 } else {
-                    req_draft_moe = 1024ULL * 1024ULL * 1024ULL;
+                    req_draft_moe = (active_moe_bytes >= (2048ULL << 20))
+                                        ? (2048ULL * 1024ULL * 1024ULL)
+                                        : std::min<size_t>(1024ULL << 20, std::max<size_t>(active_moe_bytes, 64ULL << 20));
+#if defined(__APPLE__)
+                    req_draft_moe = std::min<size_t>(req_draft_moe, 512ULL * 1024ULL * 1024ULL);
+                    uint64_t draft_avail_ram = 0;
+                    uint64_t draft_total_ram = 0;
+                    query_system_ram_bytes(draft_avail_ram, draft_total_ram);
+                    constexpr size_t kDraftRamFloor = 4608ULL * 1024ULL * 1024ULL;
+                    if (draft_avail_ram > 0) {
+                        const size_t ram_cap = (draft_avail_ram > kDraftRamFloor)
+                                                   ? ((draft_avail_ram - kDraftRamFloor) & ~((64ULL << 20) - 1ULL))
+                                                   : 0u;
+                        req_draft_moe = std::min(req_draft_moe, ram_cap);
+                    }
+#endif
+                    // Reserve headroom for draft KV/sched, cuBLAS handles, and first-prefill workspaces.
+                    size_t min_gpu_free = std::numeric_limits<size_t>::max();
+                    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            size_t free_b = 0;
+                            size_t total_b = 0;
+                            ggml_backend_dev_memory(dev, &free_b, &total_b);
+                            if (total_b > 0 && free_b < min_gpu_free) {
+                                min_gpu_free = free_b;
+                            }
+                        }
+                    }
+                    if (min_gpu_free != std::numeric_limits<size_t>::max()) {
+                        constexpr size_t kDraftGpuHeadroom = 896ULL << 20;
+                        const size_t safe_cap = (min_gpu_free > kDraftGpuHeadroom)
+                                                    ? ((min_gpu_free - kDraftGpuHeadroom) & ~((64ULL << 20) - 1ULL))
+                                                    : 0u;
+                        req_draft_moe = std::min(req_draft_moe, safe_cap);
+                    }
                 }
             }
 
@@ -1140,7 +1165,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             };
 
             if (draft_is_dspark_ && d_gpu > 0) {
-                for (size_t try_moe : {req_draft_moe, size_t(req_draft_moe / 2ULL), size_t(512ULL << 20), size_t(0)}) {
+                size_t last_tried = static_cast<size_t>(-1);
+                for (size_t try_moe : {req_draft_moe, size_t(1536ULL << 20), size_t(1024ULL << 20), size_t(512ULL << 20), size_t(0)}) {
+                    if (try_moe > req_draft_moe || try_moe == last_tried) {
+                        continue;
+                    }
+                    last_tried = try_moe;
                     draft_ctx_ = try_init_draft(try_moe, true);
                     if (draft_ctx_) {
                         req_draft_moe = try_moe;
@@ -1185,6 +1215,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     if (llama_model_meta_val_str(draft_model_, "dflash.sample_from_anchor", meta_buf, sizeof(meta_buf)) >= 0) {
                         dspark_sample_from_anchor_ = (std::strcmp(meta_buf, "true") == 0);
                     }
+                    if (llama_model_meta_val_str(draft_model_, "dflash.attention.sliding_window", meta_buf, sizeof(meta_buf)) >= 0) {
+                        int sw = std::atoi(meta_buf);
+                        if (sw > 0) dspark_swa_win_ = static_cast<uint32_t>(sw);
+                    }
                     const llama_token mask_id = llama_vocab_mask(draft_vocab_);
                     if (mask_id != LLAMA_TOKEN_NULL) {
                         dspark_mask_token_ = mask_id;
@@ -1192,9 +1226,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     dspark_n_embd_dec_ = static_cast<uint32_t>(std::max<int32_t>(1, llama_model_n_embd(draft_model_)));
                     dspark_n_embd_tgt_ = static_cast<uint32_t>(std::max<int32_t>(1, llama_model_n_embd(model_)));
                     if (const char* env_pm = std::getenv("PHOLLAMA_DSPARK_PMIN"); env_pm != nullptr && *env_pm != '\0') {
+                        dspark_p_min_explicit_ = true;
                         dspark_p_min_ = std::clamp(std::strtof(env_pm, nullptr), 0.0f, 0.99f);
                     } else {
-                        dspark_p_min_ = moe_offload_active_ ? 0.02f : 0.0f;
+                        dspark_p_min_explicit_ = false;
+                        dspark_p_min_ = (moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 0.03f : 0.0f;
                     }
 
                     const uint32_t n_tids = llama_model_target_layer_ids_n(draft_model_);
@@ -1220,11 +1256,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             llama_set_embeddings_layer_inp_dev(ctx_, false);
                         }
                     }
-                    llama_set_embeddings_nextn(draft_ctx_, true, true);
+                    // Unmasked nextn extraction keeps row indexing aligned with batch indices even when output_logits=false.
+                    llama_set_embeddings_nextn(draft_ctx_, true, false);
                     llama_set_causal_attn(draft_ctx_, false);
                     std::fprintf(stderr,
-                                 "[phollama] DSpark speculative decoding enabled (block=%u, anchor=%d, dev_feat=%d, p_min=%.2f, moe_cache=%zu MiB)\n",
+                                 "[phollama] DSpark speculative decoding enabled (block=%u, anchor=%d, swa=%u, dev_feat=%d, p_min=%.2f, moe_cache=%zu MiB)\n",
                                  dspark_block_size_, dspark_sample_from_anchor_ ? 1 : 0,
+                                 dspark_swa_win_,
                                  dspark_use_dev_features_ ? 1 : 0, dspark_p_min_,
                                  static_cast<size_t>(req_draft_moe / (1024ULL * 1024ULL)));
                     std::fflush(stderr);
@@ -2674,7 +2712,8 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
     }();
     const bool log_conf_call = prof_on && (prof_conf_calls.fetch_add(1, std::memory_order_relaxed) < 5);
 
-    bool use_in_graph_draw = (draft_mode == 3) && (params.temperature > 0.0f) && !stateful &&
+    const bool want_greedy = (params.temperature <= 0.0f) || (draft_mode == 1);
+    bool use_in_graph_draw = (draft_mode == 3 || draft_mode == 1) && !stateful &&
                              (dspark_n_embd_dec_ >= 131u);
     std::vector<float> block_state;
     if (use_in_graph_draw) {
@@ -2692,12 +2731,17 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
         const llama_pos p = static_cast<llama_pos>(sl.n_pos + i);
         const llama_pos pos_arr[4] = {p, p, p, 0};
         llama_batch_ext_set_pos(draft_batch, bidx, pos_arr);
-        llama_batch_ext_set_output_logits(draft_batch, bidx, true);
+        llama_batch_ext_set_output_logits(draft_batch, bidx, !use_in_graph_draw);
         if (use_in_graph_draw) {
             float* row = block_state.data() + static_cast<size_t>(i) * static_cast<size_t>(dspark_n_embd_dec_);
-            const float u = static_cast<float>(draw_udist(sl.spec_rng));
-            row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
-            row[1] = 1.0f / params.temperature;
+            if (want_greedy) {
+                row[0] = 0.0f;
+                row[1] = 0.0f;
+            } else {
+                const float u = static_cast<float>(draw_udist(sl.spec_rng));
+                row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
+                row[1] = 1.0f / params.temperature;
+            }
             if (!llama_batch_ext_set_embd_state(
                     draft_batch, bidx, {row, 1, static_cast<size_t>(dspark_n_embd_dec_)})) {
                 static std::atomic<bool> warned_state{false};
@@ -2729,13 +2773,37 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
     }
 
     const uint32_t i_draft_beg = dspark_sample_from_anchor_ ? 0u : 1u;
+    const bool cost_aware_gate = !dspark_p_min_explicit_ && (moe_offload_active_ || llama_has_ext_moe_cache(ctx_));
+    auto should_stop_conf = [&](float conf_val, size_t prop_count, float& cum_surv) -> bool {
+        if (conf_val < 0.0f) {
+            return false;
+        }
+        if (cost_aware_gate) {
+            cum_surv *= conf_val;
+            const float step_min = (prop_count == 0) ? 0.03f : 0.05f;
+            return (conf_val < step_min) || (cum_surv < 0.015f);
+        }
+        return (dspark_p_min_ > 0.0f && conf_val < dspark_p_min_);
+    };
 
     if (use_in_graph_draw) {
+        float cum_surv = 1.0f;
         for (uint32_t i = i_draft_beg; i < n_block && proposals.size() < n_draft; ++i) {
             const float* row = llama_get_embeddings_nextn_ith(draft_ctx_, blk_bidxs[i]);
             if (!row) break;
             const llama_token drawn_tok = static_cast<llama_token>(row[0]);
             const int32_t n_cand = static_cast<int32_t>(row[1]);
+            if (want_greedy && n_cand == 0) {
+                DraftProposal prop;
+                prop.token = drawn_tok;
+                prop.is_point_mass = true;
+                prop.q_selected = 1.0f;
+                proposals.push_back(std::move(prop));
+                if (llama_vocab_is_eog(vocab_, proposals.back().token)) {
+                    break;
+                }
+                continue;
+            }
             if (n_cand <= 0 || static_cast<size_t>(2 + 2 * n_cand) >= static_cast<size_t>(dspark_n_embd_dec_)) {
                 break;
             }
@@ -2744,24 +2812,29 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
                 std::fprintf(stderr, "[dspark-draw] pos=%zu slot=%u conf=%.4f tok=%d n_cand=%d\n",
                              sl.n_pos + i, i, conf_val, drawn_tok, n_cand);
             }
-            if (dspark_p_min_ > 0.0f && conf_val < dspark_p_min_) {
+            if (should_stop_conf(conf_val, proposals.size(), cum_surv)) {
                 break;
             }
             DraftProposal prop;
             prop.token = drawn_tok;
-            prop.is_point_mass = false;
-            prop.q_probs.reserve(static_cast<size_t>(n_cand));
-            for (int32_t k = 0; k < n_cand; ++k) {
-                const float p = row[2 + n_cand + k];
-                if (p > 0.0f) {
-                    prop.q_probs.emplace_back(static_cast<int32_t>(row[2 + k]), p);
+            if (want_greedy) {
+                prop.is_point_mass = true;
+                prop.q_selected = 1.0f;
+            } else {
+                prop.is_point_mass = false;
+                prop.q_probs.reserve(static_cast<size_t>(n_cand));
+                for (int32_t k = 0; k < n_cand; ++k) {
+                    const float p = row[2 + n_cand + k];
+                    if (p > 0.0f) {
+                        prop.q_probs.emplace_back(static_cast<int32_t>(row[2 + k]), p);
+                    }
                 }
+                std::sort(prop.q_probs.begin(), prop.q_probs.end(),
+                          [](const TokenProb& a, const TokenProb& b) {
+                              return a.id < b.id;
+                          });
+                prop.q_selected = lookup_sparse_prob(prop.q_probs, prop.token);
             }
-            std::sort(prop.q_probs.begin(), prop.q_probs.end(),
-                      [](const TokenProb& a, const TokenProb& b) {
-                          return a.id < b.id;
-                      });
-            prop.q_selected = lookup_sparse_prob(prop.q_probs, prop.token);
             proposals.push_back(std::move(prop));
             if (llama_vocab_is_eog(vocab_, proposals.back().token)) {
                 break;
@@ -2772,7 +2845,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
 
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
     llama_sampler* d_filter = nullptr;
-    if (params.temperature > 0.0f) {
+    if (!want_greedy) {
         if (!stateful && sl.filter_sampler != nullptr) {
             d_filter = sl.filter_sampler;
         } else {
@@ -2783,9 +2856,10 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
     }
 
     std::vector<llama_token_data> cand_scratch;
+    float cum_surv = 1.0f;
     for (uint32_t i = i_draft_beg; i < n_block && proposals.size() < n_draft; ++i) {
         const int32_t bidx = blk_bidxs[i];
-        const float* conf_row = (dspark_p_min_ > 0.0f || log_conf_call)
+        const float* conf_row = (dspark_p_min_ > 0.0f || cost_aware_gate || log_conf_call)
             ? llama_get_embeddings_nextn_ith(draft_ctx_, bidx)
             : nullptr;
         const float conf_val = conf_row ? conf_row[0] : -1.0f;
@@ -2797,12 +2871,12 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
             std::fprintf(stderr, "[dspark-conf] pos=%zu slot=%u conf=%.4f best_id=%d\n",
                          sl.n_pos + i, i, conf_val, best_id);
         }
-        if (dspark_p_min_ > 0.0f && conf_row != nullptr && conf_val < dspark_p_min_) {
+        if (conf_row != nullptr && should_stop_conf(conf_val, proposals.size(), cum_surv)) {
             break;
         }
 
         DraftProposal prop;
-        if (params.temperature <= 0.0f || !d_filter || draft_mode == 1) {
+        if (want_greedy || !d_filter) {
             prop.token = best_id;
             prop.is_point_mass = true;
             prop.q_selected = 1.0f;
@@ -3470,6 +3544,7 @@ void LlamaEngine::scheduler_loop() const {
             if (draft_mem) {
                 llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
                 sl.draft_cached_tokens.clear();
+                sl.dspark_kv_min_pos = 0;
             }
             sl.mtp_step0_cached = false;
             sl.mtp_prop0_ready = false;
@@ -3677,7 +3752,9 @@ void LlamaEngine::scheduler_loop() const {
             if (req->params.answer_room_tokens > 0) {
                 desired_room = req->params.answer_room_tokens;
             } else if (req->params.enable_answer_room && req->params.max_tokens >= 16) {
-                desired_room = std::max<size_t>(4u, req->params.max_tokens / 4u);
+                desired_room = (req->params.max_tokens >= 256)
+                                   ? std::min<size_t>(std::max<size_t>(224u, req->params.max_tokens / 4u), req->params.max_tokens / 2u)
+                                   : std::max<size_t>(4u, req->params.max_tokens / 4u);
             }
             size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
             bool hit_answer_room =
@@ -3766,6 +3843,7 @@ void LlamaEngine::scheduler_loop() const {
                         if (draft_mem) {
                             llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
                             sl.draft_cached_tokens.clear();
+                            sl.dspark_kv_min_pos = 0;
                         }
                         if (mtp_mem) {
                             llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
@@ -4127,16 +4205,25 @@ void LlamaEngine::scheduler_loop() const {
                 sl.prompt_cursor = common;
                 sl.n_pos = common;
                 if (draft_is_dspark_ && draft_mem) {
-                    if (common > 0 && common <= sl.draft_cached_tokens.size() &&
+                    const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+                    const bool swa_cov_ok = (dspark_swa_win_ == 0) || (sl.dspark_kv_min_pos == 0) ||
+                                            (common >= sl.dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
+                    if (common > 0 && common <= sl.draft_cached_tokens.size() && swa_cov_ok &&
                         std::equal(req->prompt.begin(), req->prompt.begin() + static_cast<ptrdiff_t>(common),
                                    sl.draft_cached_tokens.begin())) {
                         llama_memory_seq_rm(draft_mem, sl.seq_id, static_cast<llama_pos>(common), -1);
                         sl.draft_cached_tokens.resize(common);
+                        sl.dspark_synced = true;
                     } else {
                         llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
                         sl.draft_cached_tokens.clear();
+                        sl.dspark_kv_min_pos = 0;
+                        // When a cached prefix exceeds SWA without enough remaining prompt tokens to rebuild
+                        // a full SWA window, skip DSpark injection for this request rather than drafting on
+                        // a truncated context.
+                        sl.dspark_synced = (common == 0) || (swa_keep == 0) ||
+                                           (req->prompt.size() >= common + swa_keep);
                     }
-                    sl.dspark_synced = true;
                 }
                 sl.prefill_done = false;
                 sl.has_next_token = false;
@@ -4394,7 +4481,9 @@ void LlamaEngine::scheduler_loop() const {
                     size_t room = (sl.req->params.answer_room_tokens > 0)
                                       ? sl.req->params.answer_room_tokens
                                       : (sl.req->params.enable_answer_room && sl.req->params.max_tokens >= 16
-                                             ? std::max<size_t>(4u, sl.req->params.max_tokens / 4u)
+                                             ? ((sl.req->params.max_tokens >= 256)
+                                                    ? std::min<size_t>(std::max<size_t>(224u, sl.req->params.max_tokens / 4u), sl.req->params.max_tokens / 2u)
+                                                    : std::max<size_t>(4u, sl.req->params.max_tokens / 4u))
                                              : 0u);
                     if (room > 0) {
                         size_t reserve = wrap_len + room;
@@ -4827,8 +4916,37 @@ void LlamaEngine::scheduler_loop() const {
                     }
                 }
                 if (draft_is_dspark_ && draft_ctx_ && draft_batch && sl.dspark_synced) {
-                    if (dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
-                                           chunk_start, chunk_len)) {
+                    const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+                    const size_t keep_from = (swa_keep > 0 && req->prompt.size() > swa_keep)
+                                                 ? (req->prompt.size() - swa_keep)
+                                                 : 0u;
+                    llama_memory_t dmem = llama_get_memory(draft_ctx_);
+                    bool ok = true;
+                    if (chunk_start + chunk_len <= keep_from) {
+                        if (dmem) {
+                            llama_memory_seq_rm(dmem, sl.seq_id, -1, -1);
+                        }
+                        sl.dspark_kv_min_pos = keep_from;
+                    } else if (chunk_start < keep_from) {
+                        if (dmem) {
+                            llama_memory_seq_rm(dmem, sl.seq_id, -1, -1);
+                        }
+                        sl.dspark_kv_min_pos = keep_from;
+                        const size_t skip = keep_from - chunk_start;
+                        ok = dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data() + skip,
+                                                keep_from, chunk_len - skip);
+                    } else {
+                        if (chunk_start == keep_from && keep_from > 0 &&
+                            sl.dspark_kv_min_pos != keep_from && chunk_start != sl.draft_cached_tokens.size()) {
+                            if (dmem) {
+                                llama_memory_seq_rm(dmem, sl.seq_id, -1, -1);
+                            }
+                            sl.dspark_kv_min_pos = keep_from;
+                        }
+                        ok = dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
+                                                chunk_start, chunk_len);
+                    }
+                    if (ok) {
                         if (sl.draft_cached_tokens.size() > chunk_start) {
                             sl.draft_cached_tokens.resize(chunk_start);
                         }

@@ -118,6 +118,7 @@ private:
         bool stop_triggered = false;
         uint32_t adaptive_draft_cap = 0;
         bool dspark_synced = true;
+        size_t dspark_kv_min_pos = 0;
 
         // Built-in MTP draft state & fused catchup+step0 cache
         std::vector<float> mtp_pending_h;
@@ -208,10 +209,12 @@ private:
     bool dspark_sample_from_anchor_ = true;
     bool dspark_use_dev_features_ = false;
     uint32_t dspark_block_size_ = 5;
+    uint32_t dspark_swa_win_ = 0;
     int32_t dspark_mask_token_ = 128799;
     uint32_t dspark_n_embd_dec_ = 0;
     uint32_t dspark_n_embd_tgt_ = 0;
     float dspark_p_min_ = 0.30f;
+    bool dspark_p_min_explicit_ = false;
     std::vector<int32_t> dspark_target_layer_ids_;
     mutable std::vector<float> dspark_features_scratch_;
 
