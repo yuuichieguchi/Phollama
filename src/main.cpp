@@ -493,6 +493,9 @@ Usage:
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
+                 [--no-web-tools] [--web-search-url <url>]
+                 [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--no-shell-tool]
+                 [--enable-mcp-stdio] [--no-mcp] [--mcp-config <path>] [--tool-timeout-ms <ms>]
   Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
   Phollama chat [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
@@ -538,6 +541,11 @@ Endpoints served by `Phollama serve`:
   POST /v1/messages/count_tokens   Anthropic Messages token counting endpoint
   POST /v1/completions             OpenAI-compatible text completions
   POST /v1/tokenize                Token count & token IDs
+  GET  /v1/tools                   List Web, Local Workspace, and MCP tool definitions + capabilities
+  POST /v1/tools/execute           Execute a server-side Web, Local Workspace, Shell, or MCP tool
+  GET/POST /v1/mcp/servers         List or connect MCP servers (Streamable HTTP/SSE & stdio)
+  POST /v1/mcp/servers/<id>/refresh  Refresh tools from a connected MCP server
+  DELETE /v1/mcp/servers/<id>      Disconnect and remove an MCP server
   (+ with --ollama-compat: /api/tags, /api/ps, /api/show, /api/chat, /api/generate, /api/pull)
 )";
 }
@@ -834,6 +842,9 @@ int main(int argc, char** argv) {
             bool host_explicit = false;
             std::string access_mode = "local";
             bool generated_lan_key = false;
+            bool explicit_local_tools = false;
+            bool disable_local_tools = false;
+            bool disable_shell_tool = false;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
@@ -870,6 +881,28 @@ int main(int argc, char** argv) {
                 }
                 else if (arg == "--api-key" && i + 1 < argc) scfg.api_key = argv[++i];
                 else if (arg == "--no-claude-fallback") scfg.anthropic_model_fallback = false;
+                else if (arg == "--no-web-tools") scfg.enable_web_tools = false;
+                else if (arg == "--web-search-url" && i + 1 < argc) scfg.web_search_url = argv[++i];
+                else if (arg == "--enable-local-tools") {
+                    explicit_local_tools = true;
+                }
+                else if (arg == "--no-local-tools") {
+                    disable_local_tools = true;
+                }
+                else if (arg == "--tools-workdir" && i + 1 < argc) {
+                    scfg.tools_workdir = argv[++i];
+                    explicit_local_tools = true;
+                }
+                else if (arg == "--no-shell-tool") disable_shell_tool = true;
+                else if (arg == "--enable-mcp-stdio") scfg.enable_mcp_stdio = true;
+                else if (arg == "--no-mcp") scfg.enable_mcp = false;
+                else if (arg == "--mcp-config" && i + 1 < argc) {
+                    scfg.mcp_config_path = argv[++i];
+                    scfg.enable_mcp_stdio = true;
+                }
+                else if (arg == "--tool-timeout-ms" && i + 1 < argc) {
+                    scfg.tool_timeout_ms = std::max<uint32_t>(1000, static_cast<uint32_t>(std::stoul(argv[++i])));
+                }
                 else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for serve: " + arg);
             }
@@ -882,6 +915,23 @@ int main(int argc, char** argv) {
             } else if (!phollama::is_loopback_host(scfg.host) && scfg.api_key.empty() && scfg.unix_socket_path.empty() && !scfg.stdio_mode) {
                 std::cerr << "Warning: binding to non-loopback host '" << scfg.host
                           << "' without --api-key. Consider using '--access lan' for automatic API key protection.\n";
+            }
+            const bool is_local_only = !scfg.unix_socket_path.empty() || scfg.stdio_mode ||
+                                       (access_mode != "lan" && phollama::is_loopback_host(scfg.host));
+            if (disable_local_tools) {
+                scfg.enable_local_tools = false;
+                scfg.enable_shell_tool = false;
+                scfg.enable_mcp_stdio = false;
+            } else if (explicit_local_tools || is_local_only) {
+                scfg.enable_local_tools = true;
+                scfg.enable_shell_tool = true;
+                scfg.enable_mcp_stdio = true;
+            }
+            if (disable_shell_tool) {
+                scfg.enable_shell_tool = false;
+            }
+            if (scfg.enable_local_tools && scfg.tools_workdir.empty()) {
+                scfg.tools_workdir = std::filesystem::current_path().string();
             }
             if (model_paths.empty() && models_dir.empty()) {
                 models_dir = phollama::default_models_dir();
@@ -987,6 +1037,10 @@ int main(int argc, char** argv) {
                     }
                     std::cerr << "  Metrics    : " << endpoint_desc << "/metrics\n";
                     std::cerr << "  Connect    : Phollama connect --url " << endpoint_desc << "\n";
+                    std::cerr << "  Tools      : web=" << (scfg.enable_web_tools ? "on" : "off")
+                              << ", local=" << (scfg.enable_local_tools ? ("on (" + scfg.tools_workdir + ", shell=" + (scfg.enable_shell_tool ? "on" : "off") + ")") : "off (use --enable-local-tools)")
+                              << ", mcp=" << (scfg.enable_mcp ? (scfg.enable_mcp_stdio ? "http+stdio" : "http") : "off")
+                              << "\n";
                 }
                 if (generated_lan_key) {
                     std::cerr << "  LAN API Key: " << scfg.api_key

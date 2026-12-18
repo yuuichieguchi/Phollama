@@ -17,6 +17,8 @@
 
 namespace phollama {
 
+class ToolRuntime;
+
 #ifdef _WIN32
 using StreamHandle = std::intptr_t;
 #else
@@ -41,6 +43,19 @@ struct ServerConfig {
     std::string api_key;                   // Optional Bearer / x-api-key authentication token (empty = disabled)
     std::string cors_origin;               // Optional explicit CORS origin (empty = CORS headers disabled)
     bool enable_webui = true;              // Serve embedded Phollama Web UI at GET / and GET /ui
+
+    // WebUI / Server Tool Calling & MCP Client
+    bool enable_web_tools = true;          // Built-in web_search & web_fetch (SSRF-guarded)
+    bool enable_local_tools = false;       // Opt-in local workspace tools (list_dir, read_file, write_file, edit_file, search_files)
+    bool enable_shell_tool = false;        // Opt-in run_shell inside tools_workdir
+    std::string tools_workdir;             // Root workspace directory for local tools (empty = cwd when enabled)
+    std::string web_search_url;            // Optional SearXNG JSON endpoint (empty = DuckDuckGo HTML fallback)
+    bool enable_mcp = true;                // Allow HTTP/SSE MCP server connections
+    bool enable_mcp_stdio = false;         // Opt-in stdio subprocess MCP servers
+    std::string mcp_config_path;           // Optional JSON config file of MCP servers to auto-load
+    uint32_t tool_timeout_ms = 30000;      // Timeout for web, shell, and MCP calls
+    size_t tool_max_output_bytes = 65536;  // Max response bytes returned by any tool
+    bool allow_private_web_urls_for_test = false; // Internal test-only bypass for loopback fixtures
 };
 
 class HttpServer {
@@ -114,6 +129,7 @@ private:
     mutable std::deque<double> decode_tps_history_;
     mutable std::atomic<uint64_t> next_request_id_{1};
     mutable SystemMetricsSampler sys_sampler_;
+    std::unique_ptr<ToolRuntime> tool_runtime_;
 };
 
 } // namespace phollama

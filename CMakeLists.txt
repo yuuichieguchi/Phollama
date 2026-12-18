@@ -56,6 +56,8 @@ add_library(phollama_core STATIC
     src/security.cpp
     src/catalog.cpp
     src/connect.cpp
+    src/mcp.cpp
+    src/tools.cpp
     src/webui.cpp
     src/server.cpp
 )

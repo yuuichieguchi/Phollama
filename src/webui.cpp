@@ -9,7 +9,10 @@ const std::string& webui_favicon_svg() {
 }
 
 const std::string& webui_index_html() {
-  static const std::string kHtml = R"HTML(<!DOCTYPE html>
+  static const std::string kHtml = []() {
+    std::string s;
+    s.reserve(120000);
+    s += R"HTML(<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
@@ -130,6 +133,28 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
 .fit-TooLarge{color:var(--danger);border-color:rgba(248,113,113,.4)}
 .prog-bar{height:6px;border-radius:999px;background:var(--panel);overflow:hidden;margin-top:6px}
 .prog-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--ok));width:0%;transition:width .15s}
+details.tool-card{margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)}
+details.tool-card summary{cursor:pointer;font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none}
+details.tool-card summary::-webkit-details-marker{display:none}
+details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;background:var(--code);overflow-x:auto;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:280px;overflow-y:auto}
+.msg.tool{background:var(--panel2);border-color:rgba(99,102,241,.35);padding:9px 12px}
+.tool-status{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--border);font-weight:600}
+.tool-status.running{color:var(--accent);border-color:rgba(56,189,248,.45)}
+.tool-status.approval{color:var(--warn);border-color:rgba(251,191,36,.5)}
+.tool-status.done{color:var(--ok);border-color:rgba(52,211,153,.45)}
+.tool-status.denied,.tool-status.error{color:var(--danger);border-color:rgba(248,113,113,.5)}
+.tool-approval-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)}
+.tab-bar{display:flex;gap:6px;border-bottom:1px solid var(--border);padding-bottom:8px;margin-bottom:12px;flex-wrap:wrap}
+.tab-btn{font-size:12px;padding:5px 10px}
+.tab-panel{display:none}
+.tab-panel.active{display:block}
+.tool-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 10px;border:1px solid var(--border);border-radius:9px;background:var(--panel2);margin-bottom:7px}
+.tool-row-main{flex:1;min-width:0}
+.tool-row-ctrl{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.tool-meta-line{font-size:11.5px;color:var(--muted);margin-top:3px;word-break:break-word}
+.pill-badge{font-size:10.5px;padding:1px 6px;border-radius:999px;border:1px solid var(--border);color:var(--muted)}
+.cap-banner{font-size:12px;padding:8px 10px;border-radius:9px;border:1px solid var(--border);background:var(--panel2);margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.form-grid{display:grid;gap:8px;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);margin-bottom:12px}
 @media(max-width:1080px){.shell,.shell.has-preview{grid-template-columns:1fr}.sidebar,.hud,.preview-pane{display:none}}
 </style>
 </head>
@@ -144,6 +169,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     </div>
     <div class="controls">
       <select id="modelSelect" title="Select active model"><option value="">Loading models…</option></select>
+      <button id="toolsBtn" title="Tools &amp; MCP settings">Tools</button>
       <button id="arenaBtn" title="Compare 2 models side-by-side on the same prompt">Arena</button>
       <button id="modelsBtn" title="Browse curated models, check RAM fit, and pull directly">Models</button>
       <button id="connectBtn" title="Copy commands to connect Claude Code, Codex, Cursor, etc.">Connect Agents</button>
@@ -280,8 +306,88 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
   </div>
 </div>
 
+<div class="modal-bg" id="toolsModal">
+  <div class="modal" style="max-width:860px">
+    <div class="modal-head">
+      <h2 style="margin:0;font-size:16px">Tools, Local Workspace &amp; MCP Manager</h2>
+      <button id="closeToolsBtn">Close</button>
+    </div>
+    <div class="tab-bar" id="toolsTabBar">
+      <button class="tab-btn active-tab" data-tab="builtin">Built-in &amp; Local</button>
+      <button class="tab-btn" data-tab="mcp">MCP Servers</button>
+      <button class="tab-btn" data-tab="safety">Safety &amp; Policies</button>
+    </div>
+
+    <div class="tab-panel active" id="tabPanel-builtin">
+      <div class="cap-banner">
+        <span id="serverToolsCapBanner">Checking server tool capabilities…</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="presetSafeToolsBtn" class="sm">Enable Safe (Browser + Web)</button>
+          <button id="presetAllToolsBtn" class="sm">Enable All Available</button>
+          <button id="presetDisableToolsBtn" class="sm">Disable All</button>
+          <button id="refreshToolsBtn" class="sm">Refresh</button>
+        </div>
+      </div>
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:8px 0 6px">Browser Built-in Tools</div>
+      <div id="browserToolsList"></div>
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Server Tools (Web Search/Fetch &amp; Local Workspace)</div>
+      <div id="serverToolsList"></div>
+    </div>
+
+    <div class="tab-panel" id="tabPanel-mcp">
+      <div class="form-grid">
+        <div style="font-weight:600;font-size:13px">Connect an MCP Server</div>
+        <div style="display:grid;grid-template-columns:1fr 140px;gap:8px">
+          <input id="mcpNameInput" placeholder="Server name (e.g. filesystem, docs)">
+          <select id="mcpTransportSelect">
+            <option value="http">HTTP / SSE</option>
+            <option value="stdio">stdio (local)</option>
+          </select>
+        </div>
+        <div id="mcpHttpFields" style="display:grid;gap:6px">
+          <input id="mcpUrlInput" placeholder="MCP Endpoint URL (e.g. http://127.0.0.1:3001/mcp)">
+          <textarea id="mcpHeadersInput" rows="2" placeholder='Optional Headers JSON (e.g. {"Authorization": "Bearer ..."})' style="font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
+        </div>
+        <div id="mcpStdioFields" style="display:none;gap:6px">
+          <div id="mcpStdioHint" style="font-size:11.5px;color:var(--muted)"></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <input id="mcpCommandInput" placeholder="Command (e.g. npx, python3, uvx)">
+            <input id="mcpArgsInput" placeholder='Args JSON or space-sep (e.g. ["-y","@modelcontextprotocol/server-memory"])'>
+          </div>
+          <textarea id="mcpEnvInput" rows="2" placeholder='Optional Env JSON (e.g. {"API_KEY": "..."})' style="font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span id="mcpAddStatus" style="font-size:12px;color:var(--muted)"></span>
+          <button id="mcpConnectBtn" class="primary sm">Connect MCP Server</button>
+        </div>
+      </div>
+      <div id="mcpServerList"></div>
+    </div>
+
+    <div class="tab-panel" id="tabPanel-safety">
+      <div class="tool-item">
+        <div class="tool-head">
+          <b>Approval Policy for Write, Shell &amp; External MCP Tools</b>
+          <select id="defaultApprovalSelect">
+            <option value="ask">Ask before running (Recommended)</option>
+            <option value="auto">Auto-run without prompt</option>
+          </select>
+        </div>
+        <p class="modal-sub" style="margin:6px 0 0">Read-only tools (browser time/calc, attachment search, web search/fetch, list/read/search files) run automatically by default. Write, shell, and MCP tools ask for approval unless set to Auto or approved for the active chat.</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="clearSessionApprovalsBtn" class="sm">Clear Chat Approvals</button>
+        <button id="resetToolsCfgBtn" class="sm danger">Reset Tool Settings</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<iframe id="calcSandbox" sandbox="allow-scripts" style="display:none"></iframe>
+
 <script>
-(() => {
+)HTML";
+    s += R"HTML((() => {
   const $ = id => document.getElementById(id);
   const STORAGE_KEY = 'phollama_threads_v1';
   const messagesEl = $('messages');
@@ -305,6 +411,161 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
   let arenaMode = false;
   let aborters = [];
   let tpsHistory = [];
+
+  const TOOLS_CFG_KEY = 'phollama_tools_cfg_v2';
+  const BROWSER_TOOLS = [
+    {
+      name: 'get_current_time',
+      display_name: 'Current Date & Time',
+      description: 'Get the current local date, time, timezone, and ISO timestamp from the browser.',
+      category: 'browser',
+      source: 'browser',
+      requires_approval: false,
+      default_enabled: true,
+      parameters: {type: 'object', properties: {timezone: {type: 'string', description: 'Optional IANA timezone (e.g. Asia/Tokyo, UTC)'}}}
+    },
+    {
+      name: 'calculate',
+      display_name: 'Calculator (Sandboxed JS)',
+      description: 'Evaluate a mathematical expression inside a sandboxed browser iframe (supports Math functions like sqrt, sin, cos, pow, log, PI).',
+      category: 'browser',
+      source: 'browser',
+      requires_approval: false,
+      default_enabled: true,
+      parameters: {type: 'object', properties: {expression: {type: 'string', description: 'Math/JS expression to evaluate'}}, required: ['expression']}
+    },
+    {
+      name: 'search_attachments',
+      display_name: 'Search Attached Files',
+      description: 'Search text across files attached to the current chat thread.',
+      category: 'browser',
+      source: 'browser',
+      requires_approval: false,
+      default_enabled: true,
+      parameters: {type: 'object', properties: {query: {type: 'string', description: 'Text substring to search (empty lists attached filenames)'}}, required: []}
+    }
+  ];
+
+  let toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
+  let serverToolsData = {capabilities: {}, tools: [], mcp_servers: []};
+  let serverToolsReady = null;
+  let sessionApprovals = {};
+  let pendingToolPrompts = new Map();
+  let calcPending = new Map();
+  let calcSeq = 1;
+
+  function loadToolState() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TOOLS_CFG_KEY) || 'null');
+      if (raw && typeof raw === 'object') {
+        toolPrefs = {
+          enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
+          toolChoice: ['auto', 'required', 'none'].includes(raw.toolChoice) ? raw.toolChoice : 'auto',
+          maxSteps: Number.isFinite(raw.maxSteps) ? Math.min(20, Math.max(1, raw.maxSteps)) : 8,
+          defaultApproval: raw.defaultApproval === 'auto' ? 'auto' : 'ask',
+          perTool: (raw.perTool && typeof raw.perTool === 'object') ? raw.perTool : {}
+        };
+      }
+    } catch (_) {}
+  }
+  function saveToolState() {
+    try { localStorage.setItem(TOOLS_CFG_KEY, JSON.stringify(toolPrefs)); } catch (_) {}
+  }
+
+  function initCalcSandbox() {
+    const frame = $('calcSandbox');
+    if (!frame || frame.dataset.ready) return;
+    frame.dataset.ready = '1';
+    frame.srcdoc = '<!doctype html><html><body><script>' +
+      'window.addEventListener("message",function(e){' +
+      'var d=e.data||{};if(!d.id)return;' +
+      'try{' +
+      'var fn=new Function("with(Math){return ("+String(d.expr||"")+")}");' +
+      'var v=fn();' +
+      'parent.postMessage({type:"ph_calc_res",id:d.id,ok:true,result:typeof v==="object"?JSON.stringify(v):String(v)},"*");' +
+      '}catch(err){' +
+      'parent.postMessage({type:"ph_calc_res",id:d.id,ok:false,error:err&&err.message?err.message:String(err)},"*");' +
+      '}});' +
+      '<\/script></body></html>';
+    window.addEventListener('message', e => {
+      const d = e.data;
+      if (!d || d.type !== 'ph_calc_res' || !calcPending.has(d.id)) return;
+      const p = calcPending.get(d.id);
+      calcPending.delete(d.id);
+      clearTimeout(p.timer);
+      if (d.ok) p.resolve(d.result);
+      else p.reject(new Error(d.error || 'Calculation failed'));
+    });
+  }
+
+  function runSandboxedCalc(expr) {
+    initCalcSandbox();
+    const frame = $('calcSandbox');
+    if (!frame || !frame.contentWindow) return Promise.reject(new Error('Calculator sandbox unavailable'));
+    return new Promise((resolve, reject) => {
+      const id = 'c_' + (calcSeq++);
+      const timer = setTimeout(() => {
+        if (calcPending.has(id)) {
+          calcPending.delete(id);
+          reject(new Error('Calculator timed out'));
+        }
+      }, 2000);
+      calcPending.set(id, {resolve, reject, timer});
+      frame.contentWindow.postMessage({id, expr}, '*');
+    });
+  }
+
+  function getToolPref(name, defaultEnabled, defaultPolicy) {
+    const p = toolPrefs.perTool && toolPrefs.perTool[name];
+    return {
+      enabled: (p && typeof p.enabled === 'boolean') ? p.enabled : defaultEnabled,
+      policy: (p && (p.policy === 'auto' || p.policy === 'ask')) ? p.policy : defaultPolicy
+    };
+  }
+  function setToolPref(name, patch) {
+    if (!toolPrefs.perTool) toolPrefs.perTool = {};
+    const prev = toolPrefs.perTool[name] || {};
+    toolPrefs.perTool[name] = Object.assign({}, prev, patch);
+    saveToolState();
+    updateToolsHud();
+  }
+
+  function collectActiveTools() {
+    const apiTools = [];
+    const byName = new Map();
+    const counts = {browser: 0, web: 0, local: 0, mcp: 0, custom: 0};
+
+    BROWSER_TOOLS.forEach(t => {
+      const pref = getToolPref(t.name, t.default_enabled, 'auto');
+      if (!pref.enabled) return;
+      counts.browser++;
+      byName.set(t.name, {kind: 'browser', def: t, policy: pref.policy});
+      apiTools.push({type: 'function', function: {name: t.name, description: t.description, parameters: t.parameters}});
+    });
+
+    (serverToolsData.tools || []).forEach(t => {
+      if (!t.enabled) return;
+      const defEnabled = true;
+      const defPolicy = t.requires_approval ? toolPrefs.defaultApproval : 'auto';
+      const pref = getToolPref(t.name, defEnabled, defPolicy);
+      if (!pref.enabled) return;
+      if (t.category === 'web') counts.web++;
+      else if (t.category === 'mcp') counts.mcp++;
+      else counts.local++;
+      byName.set(t.name, {kind: t.category === 'mcp' ? 'mcp' : 'server', def: t, policy: pref.policy});
+      apiTools.push({type: 'function', function: {name: t.name, description: t.description || t.name, parameters: t.parameters || {type: 'object', properties: {}}}});
+    });
+
+    return {apiTools, byName, counts};
+  }
+
+  function updateToolsHud() {
+    const {apiTools} = collectActiveTools();
+    const btn = $('toolsBtn');
+    if (btn) {
+      btn.textContent = toolPrefs.enabled ? ('Tools (' + apiTools.length + ')') : 'Tools';
+    }
+  }
 
   function getActiveCtx() {
     return Number((modelSelect.value && modelCtxMap[modelSelect.value]) || telemetryCtx || 0);
@@ -442,6 +703,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
   }
   function createThread(forceNew) {
     if (aborters.length) {
+      rejectPendingToolPrompts();
       aborters.forEach(a => a.abort());
       fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
     }
@@ -478,6 +740,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       del.onclick = e => {
         e.stopPropagation();
         if (activeThreadId === t.id && aborters.length) {
+          rejectPendingToolPrompts();
           aborters.forEach(a => a.abort());
           fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
         }
@@ -491,36 +754,65 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     });
   }
 
+  const thinkOpenState = new WeakMap();
+
   function splitThink(raw) {
     const m = raw.match(/<think>([\s\S]*?)(?:<\/think>|$)/i);
     if (!m) return {think: '', body: raw};
     return {think: m[1].trim(), body: raw.replace(m[0], '').trim()};
   }
 
-  function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit) {
-    container.innerHTML = '';
+  function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit, toolCalls, stateObj) {
     const parsed = splitThink(text);
     const thinkText = (reasoning ? reasoning + (parsed.think ? '\n' + parsed.think : '') : parsed.think).trim();
+    let det = container.querySelector(':scope > details.think');
     if (thinkText) {
-      const det = document.createElement('details');
-      det.className = 'think';
-      const sum = document.createElement('summary');
-      sum.textContent = 'Thinking (' + thinkText.length + ' chars)';
-      const pre = document.createElement('pre');
-      pre.textContent = thinkText;
-      det.appendChild(sum);
-      det.appendChild(pre);
-      container.appendChild(det);
+      if (!det) {
+        det = document.createElement('details');
+        det.className = 'think';
+        if (stateObj && thinkOpenState.get(stateObj)) det.open = true;
+        det.addEventListener('toggle', () => {
+          if (stateObj) thinkOpenState.set(stateObj, det.open);
+        });
+        const sum = document.createElement('summary');
+        const pre = document.createElement('pre');
+        det.appendChild(sum);
+        det.appendChild(pre);
+        container.insertBefore(det, container.firstChild);
+      }
+      det.firstChild.textContent = 'Thinking (' + thinkText.length + ' chars)';
+      det.lastChild.textContent = thinkText;
+    } else if (det) {
+      det.remove();
+    }
+
+    let rest = container.querySelector(':scope > .rich-body');
+    if (!rest) {
+      rest = document.createElement('div');
+      rest.className = 'rich-body';
+      container.appendChild(rest);
     }
     const body = parsed.body;
-    if (isStreaming && !thinkText && !body.trim()) {
+    const hasTools = Array.isArray(toolCalls) && toolCalls.length > 0;
+    const tcKey = hasTools ? JSON.stringify(toolCalls) : '';
+    const restKey = (isStreaming ? '1' : '0') + '|' + (thinkText ? '1' : '0') + '|' + (finishReason || '') + '|' + (hitContextLimit ? '1' : '0') + '|' + body + '|' + tcKey;
+    if (rest.dataset.rk === restKey) return;
+    rest.dataset.rk = restKey;
+
+    const openCards = new Set();
+    rest.querySelectorAll('details.tool-card').forEach((d, idx) => {
+      if (d.open) openCards.add(idx);
+    });
+    rest.innerHTML = '';
+
+    if (isStreaming && !thinkText && !body.trim() && !hasTools) {
       const wait = document.createElement('div');
       wait.className = 'typing-indicator';
       wait.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span><span>Reading prompt...</span>';
-      container.appendChild(wait);
+      rest.appendChild(wait);
       return;
     }
-    if (!isStreaming && thinkText && !body.trim()) {
+    if (!isStreaming && thinkText && !body.trim() && !hasTools) {
       const note = document.createElement('div');
       note.style.cssText = 'font-size:12px;color:var(--warn);margin-top:4px';
       if (finishReason === 'length' && hitContextLimit) {
@@ -532,7 +824,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       } else {
         note.textContent = 'No final response text was generated.';
       }
-      container.appendChild(note);
+      rest.appendChild(note);
       return;
     }
     const re = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
@@ -542,7 +834,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         const span = document.createElement('div');
         span.className = 'md';
         span.innerHTML = renderMarkdown(body.slice(last, match.index));
-        container.appendChild(span);
+        rest.appendChild(span);
       }
       const lang = (match[1] || 'text').toLowerCase();
       const code = match[2];
@@ -580,14 +872,35 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       pre.textContent = code;
       wrap.appendChild(head);
       wrap.appendChild(pre);
-      container.appendChild(wrap);
+      rest.appendChild(wrap);
       last = re.lastIndex;
     }
     if (last < body.length) {
       const tail = document.createElement('div');
       tail.className = 'md';
       tail.innerHTML = renderMarkdown(body.slice(last));
-      container.appendChild(tail);
+      rest.appendChild(tail);
+    }
+    if (hasTools) {
+      toolCalls.forEach(tc => {
+        const fn = tc && tc.function ? tc.function : {};
+        const det = document.createElement('details');
+        det.className = 'tool-card';
+        const sum = document.createElement('summary');
+        sum.innerHTML = `<span>Tool Call: <code>${esc(fn.name || 'unknown')}</code></span><span class="pill-badge">${esc(tc.id || '')}</span>`;
+        const pre = document.createElement('pre');
+        let prettyArgs = String(fn.arguments || '{}');
+        try { prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2); } catch (_) {}
+        pre.textContent = prettyArgs;
+        det.appendChild(sum);
+        det.appendChild(pre);
+        rest.appendChild(det);
+      });
+    }
+    if (openCards.size) {
+      rest.querySelectorAll('details.tool-card').forEach((d, idx) => {
+        if (openCards.has(idx)) d.open = true;
+      });
     }
   }
 
@@ -595,17 +908,53 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     const th = activeThread();
     const nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
     const prevScroll = messagesEl.scrollTop;
-    const openThinks = new Set();
+    if (isStreamingUpdate && th.messages.length) {
+      const lastIdx = th.messages.length - 1;
+      const m = th.messages[lastIdx];
+      const lastEl = messagesEl.lastElementChild;
+      if (lastEl && lastEl.dataset.msgIdx === String(lastIdx) && lastEl.dataset.msgRole === m.role) {
+        if (m.role === 'assistant') {
+          const metaEl = lastEl.querySelector('.msg-meta');
+          if (metaEl) metaEl.textContent = m.meta || '';
+          const bodyEl = lastEl.querySelector(':scope > .msg-body');
+          if (bodyEl) {
+            renderRichContent(bodyEl, m.content || '', m.reasoning || '', m.finishReason || '', true, !!m.hitContextLimit, m.tool_calls, m);
+          }
+          if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+          else messagesEl.scrollTop = prevScroll;
+          return;
+        }
+        if (m.role === 'arena') {
+          const cols = lastEl.querySelectorAll(':scope > .arena-col');
+          if (cols.length === 2) {
+            [m.a, m.b].forEach((side, sidx) => {
+              const col = cols[sidx];
+              const metaEl = col.querySelector('.arena-meta');
+              if (metaEl) metaEl.textContent = side.meta || '';
+              const bodyEl = col.querySelector(':scope > .msg-body');
+              if (bodyEl) {
+                renderRichContent(bodyEl, side.content || '', side.reasoning || '', side.finishReason || '', true, !!side.hitContextLimit, side.tool_calls, side);
+              }
+            });
+            if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+            else messagesEl.scrollTop = prevScroll;
+            return;
+          }
+        }
+      }
+    }
+    const openDetails = new Set();
     messagesEl.querySelectorAll('.msg, .arena-col').forEach((node, i) => {
-      const d = node.querySelector('details.think');
-      if (d && d.open) openThinks.add(i);
+      node.querySelectorAll('details').forEach((d, j) => {
+        if (d.open) openDetails.add(i + ':' + j);
+      });
     });
     messagesEl.innerHTML = '';
     if (!th.messages.length) {
       const welcome = document.createElement('div');
       welcome.className = 'msg assistant';
       welcome.innerHTML = `<div class="msg-role"><span>Phollama</span><span>Local-first AI · Zero dependencies</span></div>
-        <div class="msg-body">Ask anything, drag &amp; drop code/text files, compare 2 models side-by-side with <b>Arena</b>, or pull new models from <b>Models</b>. HTML/SVG/JS responses include a live sandboxed <b>Preview</b> button.</div>`;
+        <div class="msg-body">Ask anything or drag &amp; drop code/text files. The model automatically invokes available tools (Web Search/Fetch, Calculator, Time, Attachment Search, and server-enabled Local Workspace / MCP tools) when needed. Compare 2 models with <b>Arena</b>, pull models from <b>Models</b>, or open <b>Tools</b> for optional settings.</div>`;
       messagesEl.appendChild(welcome);
       return;
     }
@@ -613,16 +962,18 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       if (m.role === 'arena') {
         const grid = document.createElement('div');
         grid.className = 'arena-grid';
+        grid.dataset.msgIdx = String(idx);
+        grid.dataset.msgRole = 'arena';
         [m.a, m.b].forEach(side => {
           const col = document.createElement('div');
           col.className = 'arena-col';
           const head = document.createElement('div');
           head.className = 'arena-col-head';
-          head.innerHTML = `<span>${esc(side.model)}</span><span>${esc(side.meta || '')}</span>`;
+          head.innerHTML = `<span>${esc(side.model)}</span><span class="arena-meta">${esc(side.meta || '')}</span>`;
           const body = document.createElement('div');
           body.className = 'msg-body';
           const streamingSide = isStreamingUpdate && idx === th.messages.length - 1;
-          renderRichContent(body, side.content || '', side.reasoning || '', side.finishReason || '', streamingSide, !!side.hitContextLimit);
+          renderRichContent(body, side.content || '', side.reasoning || '', side.finishReason || '', streamingSide, !!side.hitContextLimit, side.tool_calls, side);
           col.appendChild(head);
           col.appendChild(body);
           grid.appendChild(col);
@@ -630,18 +981,101 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         messagesEl.appendChild(grid);
         return;
       }
+      if (m.role === 'tool') {
+        const el = document.createElement('div');
+        el.className = 'msg tool';
+        el.dataset.msgIdx = String(idx);
+        el.dataset.msgRole = 'tool';
+        const head = document.createElement('div');
+        head.className = 'msg-role';
+        const st = m.status || 'done';
+        const stLabel = st === 'running' ? 'Running…'
+          : st === 'pending_approval' ? 'Awaiting Approval'
+          : st === 'denied' ? 'Denied'
+          : st === 'error' ? 'Error'
+          : (m.meta || 'Done');
+        const stCls = st === 'pending_approval' ? 'approval' : st;
+        head.innerHTML = `<span>Tool Result · <b>${esc(m.name || 'tool')}</b> <span class="pill-badge">${esc(m.tool_call_id || '')}</span></span>
+          <span class="tool-status ${esc(stCls)}">${esc(stLabel)}</span>`;
+        el.appendChild(head);
+
+        if (m.arguments) {
+          const detArgs = document.createElement('details');
+          detArgs.className = 'tool-card';
+          detArgs.style.marginTop = '2px';
+          const sArgs = document.createElement('summary');
+          sArgs.textContent = 'Arguments';
+          const pArgs = document.createElement('pre');
+          let pretty = String(m.arguments || '{}');
+          try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch (_) {}
+          pArgs.textContent = pretty;
+          detArgs.appendChild(sArgs);
+          detArgs.appendChild(pArgs);
+          el.appendChild(detArgs);
+        }
+
+        if (st === 'pending_approval') {
+          const bar = document.createElement('div');
+          bar.className = 'tool-approval-bar';
+          const msgSpan = document.createElement('span');
+          msgSpan.style.fontSize = '12px';
+          msgSpan.textContent = 'Approve execution of ' + (m.name || 'tool') + '?';
+          const appBtn = document.createElement('button');
+          appBtn.className = 'sm primary';
+          appBtn.textContent = 'Approve';
+          appBtn.onclick = () => {
+            const p = pendingToolPrompts.get(m.promptId);
+            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: true, always: false}); }
+          };
+          const alwaysBtn = document.createElement('button');
+          alwaysBtn.className = 'sm';
+          alwaysBtn.textContent = 'Always Allow (this chat)';
+          alwaysBtn.onclick = () => {
+            const p = pendingToolPrompts.get(m.promptId);
+            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: true, always: true}); }
+          };
+          const denyBtn = document.createElement('button');
+          denyBtn.className = 'sm danger';
+          denyBtn.textContent = 'Deny';
+          denyBtn.onclick = () => {
+            const p = pendingToolPrompts.get(m.promptId);
+            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: false, always: false}); }
+          };
+          bar.appendChild(msgSpan);
+          bar.appendChild(appBtn);
+          bar.appendChild(alwaysBtn);
+          bar.appendChild(denyBtn);
+          el.appendChild(bar);
+        } else if (m.content) {
+          const detOut = document.createElement('details');
+          detOut.className = 'tool-card';
+          detOut.open = (st === 'error' || st === 'denied');
+          const sOut = document.createElement('summary');
+          sOut.textContent = 'Output (' + m.content.length + ' chars)';
+          const pOut = document.createElement('pre');
+          pOut.textContent = m.content;
+          detOut.appendChild(sOut);
+          detOut.appendChild(pOut);
+          el.appendChild(detOut);
+        }
+        messagesEl.appendChild(el);
+        return;
+      }
       const el = document.createElement('div');
       el.className = 'msg ' + m.role;
+      el.dataset.msgIdx = String(idx);
+      el.dataset.msgRole = m.role;
       const head = document.createElement('div');
       head.className = 'msg-role';
       const label = document.createElement('span');
       label.textContent = m.role === 'user' ? 'You' : (m.model || 'Phollama');
       const right = document.createElement('div');
       right.className = 'msg-actions';
-      if (m.meta) {
+      if (m.role === 'assistant' || m.meta) {
         const meta = document.createElement('span');
+        meta.className = 'msg-meta';
         meta.style.marginRight = '6px';
-        meta.textContent = m.meta;
+        meta.textContent = m.meta || '';
         right.appendChild(meta);
       }
       const copyB = document.createElement('button');
@@ -673,7 +1107,9 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         regenB.textContent = 'Regenerate';
         regenB.onclick = () => {
           if (aborters.length) return;
-          th.messages.pop();
+          while (th.messages.length && th.messages[th.messages.length - 1].role !== 'user') {
+            th.messages.pop();
+          }
           saveThreads();
           renderMessages();
           runCompletion();
@@ -686,17 +1122,16 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       body.className = 'msg-body';
       const streamingMsg = isStreamingUpdate && idx === th.messages.length - 1;
       if (m.role === 'user') body.textContent = m.content || '';
-      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit);
+      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
       el.appendChild(head);
       el.appendChild(body);
       messagesEl.appendChild(el);
     });
-    if (openThinks.size) {
+    if (openDetails.size) {
       messagesEl.querySelectorAll('.msg, .arena-col').forEach((node, i) => {
-        if (openThinks.has(i)) {
-          const d = node.querySelector('details.think');
-          if (d) d.open = true;
-        }
+        node.querySelectorAll('details').forEach((d, j) => {
+          if (openDetails.has(i + ':' + j)) d.open = true;
+        });
       });
     }
     if (!isStreamingUpdate || nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -737,8 +1172,22 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     const sp = ($('sysPrompt').value || '').trim();
     if (sp) msgs.push({role: 'system', content: sp});
     th.messages.forEach(m => {
-      if (m.role === 'user' || m.role === 'assistant') {
-        msgs.push({role: m.role, content: m.content || ''});
+      if (m.role === 'user') {
+        msgs.push({role: 'user', content: m.content || ''});
+      } else if (m.role === 'assistant') {
+        const out = {role: 'assistant', content: m.content || ''};
+        if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+          out.tool_calls = m.tool_calls;
+        }
+        msgs.push(out);
+      } else if (m.role === 'tool') {
+        if (m.status === 'pending_approval' || m.status === 'running') return;
+        msgs.push({
+          role: 'tool',
+          tool_call_id: m.tool_call_id || 'call_0',
+          name: m.name || 'tool',
+          content: m.content || ''
+        });
       } else if (m.role === 'arena' && m.a && m.a.content) {
         msgs.push({role: 'assistant', content: m.a.content});
       }
@@ -746,7 +1195,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     return msgs;
   }
 
-  async function streamSingle(modelId, apiMsgs, onUpdate, aborter) {
+  async function streamSingle(modelId, apiMsgs, onUpdate, aborter, toolsPayload) {
     const tv = parseFloat($('tempInput').value);
     const rp = parseFloat($('repPenInput').value);
     const mv = parseInt($('maxTokInput').value, 10);
@@ -761,9 +1210,16 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     const tb = parseInt($('thinkBudget').value, 10);
     if (!Number.isNaN(tb) && tb >= 0) payload.reasoning_budget_tokens = tb;
     if (tb !== 0) payload.answer_room = true;
+    if (toolsPayload && Array.isArray(toolsPayload.tools) && toolsPayload.tools.length) {
+      payload.tools = toolsPayload.tools;
+      payload.tool_choice = toolsPayload.tool_choice || 'auto';
+    }
 
     const t0 = performance.now();
     let accText = '', accReason = '', chunkCount = 0, finishReason = '', hitContextLimit = false;
+    const toolMap = new Map();
+    const getToolList = () => Array.from(toolMap.entries()).sort((a, b) => a[0] - b[0]).map(e => e[1]);
+
     const res = await fetch('/v1/chat/completions', {
       method: 'POST', headers: apiHeaders(), body: JSON.stringify(payload), signal: aborter.signal
     });
@@ -791,8 +1247,25 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
           if (delta) {
             if (delta.reasoning_content) { accReason += delta.reasoning_content; chunkCount++; }
             if (delta.content) { accText += delta.content; chunkCount++; }
+            if (Array.isArray(delta.tool_calls)) {
+              delta.tool_calls.forEach(tc => {
+                if (!tc) return;
+                const tidx = Number.isInteger(tc.index) ? tc.index : toolMap.size;
+                if (!toolMap.has(tidx)) {
+                  toolMap.set(tidx, {id: tc.id || ('call_' + tidx), type: tc.type || 'function', function: {name: '', arguments: ''}});
+                }
+                const cur = toolMap.get(tidx);
+                if (tc.id) cur.id = tc.id;
+                if (tc.type) cur.type = tc.type;
+                if (tc.function) {
+                  if (tc.function.name) cur.function.name += tc.function.name;
+                  if (tc.function.arguments) cur.function.arguments += tc.function.arguments;
+                }
+                chunkCount++;
+              });
+            }
             const sec = Math.max(0.01, (performance.now() - t0) / 1000);
-            onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s');
+            onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList());
           }
         } catch (_) {}
       }
@@ -800,18 +1273,168 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     const sec = Math.max(0.01, (performance.now() - t0) / 1000);
     let meta = sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s';
     if (finishReason === 'length') meta += hitContextLimit ? ' · ctx_limit' : ' · max_tokens';
-    return {content: accText, reasoning: accReason, meta, finishReason, hitContextLimit};
+    return {content: accText, reasoning: accReason, tool_calls: getToolList(), meta, finishReason, hitContextLimit};
+  }
+
+  function rejectPendingToolPrompts() {
+    pendingToolPrompts.forEach(p => {
+      const e = new Error('Aborted');
+      e.name = 'AbortError';
+      p.reject(e);
+    });
+    pendingToolPrompts.clear();
+  }
+
+  function waitToolPrompt(entry, status, th) {
+    const pid = 'tp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+    entry.status = status;
+    entry.promptId = pid;
+    if (activeThreadId === th.id) renderMessages();
+    return new Promise((resolve, reject) => {
+      pendingToolPrompts.set(pid, {resolve, reject});
+    });
+  }
+
+  async function runBrowserTool(name, args, th) {
+    if (name === 'get_current_time') {
+      const tz = args && args.timezone ? String(args.timezone) : Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const now = new Date();
+      let formatted = now.toString();
+      try {
+        formatted = new Intl.DateTimeFormat('en-US', {timeZone: tz, dateStyle: 'full', timeStyle: 'long'}).format(now);
+      } catch (_) {}
+      return JSON.stringify({iso: now.toISOString(), timezone: tz, local: formatted}, null, 2);
+    }
+    if (name === 'calculate') {
+      const expr = args && args.expression ? String(args.expression) : '';
+      if (!expr.trim()) throw new Error('Missing expression');
+      const res = await runSandboxedCalc(expr);
+      return JSON.stringify({expression: expr, result: res}, null, 2);
+    }
+)HTML";
+    s += R"HTML(    if (name === 'search_attachments') {
+      const q = args && args.query ? String(args.query) : '';
+      const files = Array.isArray(th.attachedFiles) ? th.attachedFiles.slice() : [];
+      if (!files.length) {
+        (th.messages || []).forEach(m => {
+          if (m.role !== 'user' || !m.content) return;
+          const re = /\[Attached file: ([^\]]+)\]\n```\n([\s\S]*?)```/g;
+          let mt;
+          while ((mt = re.exec(m.content)) !== null) {
+            files.push({name: mt[1], content: mt[2]});
+          }
+        });
+      }
+      if (!files.length) return 'No files are attached in this chat thread.';
+      if (!q.trim()) {
+        return JSON.stringify({files: files.map(f => ({name: f.name, bytes: (f.content || '').length}))}, null, 2);
+      }
+      const ql = q.toLowerCase();
+      const hits = [];
+      files.forEach(f => {
+        String(f.content || '').split('\n').forEach((line, i) => {
+          if (line.toLowerCase().includes(ql) && hits.length < 50) {
+            hits.push(f.name + ':' + (i + 1) + ': ' + line.slice(0, 200));
+          }
+        });
+      });
+      return hits.length ? hits.join('\n') : ('No matches for "' + q + '" across ' + files.length + ' attached file(s).');
+    }
+    throw new Error('Unknown browser tool: ' + name);
+  }
+
+  async function executeSingleToolCall(tc, byName, th, aborter) {
+    const fn = (tc && tc.function) ? tc.function : {};
+    const toolName = fn.name || 'unknown';
+    const rawArgs = fn.arguments || '{}';
+    const toolEntry = {
+      role: 'tool',
+      tool_call_id: tc.id || 'call_0',
+      name: toolName,
+      arguments: rawArgs,
+      content: '',
+      status: 'running',
+      meta: 'Running…'
+    };
+    th.messages.push(toolEntry);
+    if (activeThreadId === th.id) renderMessages();
+
+    const reg = byName.get(toolName);
+    if (!reg) {
+      toolEntry.status = 'error';
+      toolEntry.content = JSON.stringify({error: 'Tool is not enabled or unknown: ' + toolName});
+      return;
+    }
+
+    let parsedArgs = {};
+    try {
+      parsedArgs = (typeof rawArgs === 'string' && rawArgs.trim()) ? JSON.parse(rawArgs) : {};
+      if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+        throw new Error('Arguments must be a JSON object');
+      }
+    } catch (e) {
+      toolEntry.status = 'error';
+      toolEntry.content = JSON.stringify({error: 'Invalid JSON arguments: ' + e.message});
+      return;
+    }
+
+    const t0 = performance.now();
+    try {
+      if (!sessionApprovals[th.id]) sessionApprovals[th.id] = new Set();
+      if (reg.policy === 'ask' && !sessionApprovals[th.id].has(toolName)) {
+        const ans = await waitToolPrompt(toolEntry, 'pending_approval', th);
+        delete toolEntry.promptId;
+        if (!ans.approved) {
+          toolEntry.status = 'denied';
+          toolEntry.content = JSON.stringify({denied: true, reason: 'User denied tool execution'});
+          return;
+        }
+        if (ans.always) sessionApprovals[th.id].add(toolName);
+        toolEntry.status = 'running';
+        if (activeThreadId === th.id) renderMessages();
+      }
+
+      if (reg.kind === 'browser') {
+        toolEntry.content = await runBrowserTool(toolName, parsedArgs, th);
+        toolEntry.status = 'done';
+        toolEntry.meta = Math.round(performance.now() - t0) + ' ms';
+        return;
+      }
+
+      const r = await fetch('/v1/tools/execute', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({name: toolName, arguments: parsedArgs}),
+        signal: aborter.signal
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const msg = (data && data.error && data.error.message) ? data.error.message : ('HTTP ' + r.status);
+        toolEntry.status = 'error';
+        toolEntry.content = JSON.stringify({error: msg});
+        return;
+      }
+      toolEntry.status = data.ok ? 'done' : 'error';
+      toolEntry.content = data.ok ? String(data.content || '') : JSON.stringify({error: data.error || 'Tool failed', output: data.content || ''});
+      toolEntry.meta = (data.duration_ms ? Math.round(data.duration_ms) : Math.round(performance.now() - t0)) + ' ms' + (data.truncated ? ' · truncated' : '');
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      toolEntry.status = 'error';
+      toolEntry.content = JSON.stringify({error: e.message || String(e)});
+    } finally {
+      if (activeThreadId === th.id) renderMessages();
+    }
   }
 
   async function runCompletion() {
     const th = activeThread();
-    const apiMsgs = buildApiMessages(th);
     sendBtn.style.display = 'none';
     stopBtn.style.display = '';
     aborters = [];
 
     try {
       if (arenaMode) {
+        const apiMsgs = buildApiMessages(th);
         const mA = $('arenaModelA').value || modelSelect.value || 'default';
         const mB = $('arenaModelB').value || modelSelect.value || 'default';
         const entry = {role: 'arena', a: {model: mA, content: '', reasoning: '', meta: 'Streaming…'}, b: {model: mB, content: '', reasoning: '', meta: 'Streaming…'}};
@@ -820,25 +1443,47 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         const a1 = new AbortController(), a2 = new AbortController();
         aborters.push(a1, a2);
         await Promise.all([
-          streamSingle(mA, apiMsgs, (c, r, meta) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; if (activeThreadId === th.id) renderMessages(true); }, a1)
+          streamSingle(mA, apiMsgs, (c, r, meta, tcs) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (activeThreadId === th.id) renderMessages(true); }, a1, null)
             .then(res => Object.assign(entry.a, res))
             .catch(e => { if (e.name === 'AbortError') entry.a.meta = 'Stopped'; else entry.a.content = 'Error: ' + e.message; }),
-          streamSingle(mB, apiMsgs, (c, r, meta) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; if (activeThreadId === th.id) renderMessages(true); }, a2)
+          streamSingle(mB, apiMsgs, (c, r, meta, tcs) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (activeThreadId === th.id) renderMessages(true); }, a2, null)
             .then(res => Object.assign(entry.b, res))
             .catch(e => { if (e.name === 'AbortError') entry.b.meta = 'Stopped'; else entry.b.content = 'Error: ' + e.message; })
         ]);
       } else {
+        if (serverToolsReady) { try { await serverToolsReady; } catch (_) {} }
         const model = modelSelect.value || 'default';
-        const entry = {role: 'assistant', model, content: '', reasoning: '', meta: 'Streaming…'};
-        th.messages.push(entry);
-        if (activeThreadId === th.id) renderMessages();
-        const ac = new AbortController();
-        aborters.push(ac);
-        const res = await streamSingle(model, apiMsgs, (c, r, meta) => {
-          entry.content = c; entry.reasoning = r; entry.meta = meta;
-          if (activeThreadId === th.id) renderMessages(true);
-        }, ac);
-        Object.assign(entry, res);
+        const maxSteps = toolPrefs.enabled ? Math.min(20, Math.max(1, toolPrefs.maxSteps || 8)) : 1;
+        for (let step = 0; step < maxSteps; step++) {
+          const apiMsgs = buildApiMessages(th);
+          const {apiTools, byName} = collectActiveTools();
+          const toolsPayload = (toolPrefs.enabled && apiTools.length)
+            ? {tools: apiTools, tool_choice: toolPrefs.toolChoice || 'auto'}
+            : null;
+          const entry = {role: 'assistant', model, content: '', reasoning: '', tool_calls: [], meta: 'Streaming…'};
+          th.messages.push(entry);
+          if (activeThreadId === th.id) renderMessages();
+          const ac = new AbortController();
+          aborters = [ac];
+          const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs) => {
+            entry.content = c; entry.reasoning = r; entry.meta = meta; entry.tool_calls = tcs;
+            if (activeThreadId === th.id) renderMessages(true);
+          }, ac, toolsPayload);
+          Object.assign(entry, res);
+          saveThreads();
+          if (activeThreadId === th.id) renderMessages();
+          if (!toolPrefs.enabled || !res.tool_calls || !res.tool_calls.length) break;
+
+          for (const tc of res.tool_calls) {
+            if (ac.signal.aborted) break;
+            await executeSingleToolCall(tc, byName, th, ac);
+            saveThreads();
+          }
+          if (ac.signal.aborted) break;
+          if (step + 1 === maxSteps) {
+            entry.meta = (entry.meta ? entry.meta + ' · ' : '') + 'max_tool_steps';
+          }
+        }
       }
       saveThreads();
       if (activeThreadId === th.id) renderMessages();
@@ -847,12 +1492,14 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       const last = th.messages[th.messages.length - 1];
       if (err.name === 'AbortError') {
         if (last && last.role === 'assistant') last.meta = (last.meta === 'Streaming…' ? 'Stopped' : last.meta + ' (stopped)');
+        if (last && last.role === 'tool') { last.status = 'denied'; last.content = JSON.stringify({aborted: true}); }
       } else {
         if (last && last.role === 'assistant') { last.content = 'Error: ' + err.message; last.meta = 'Error'; }
       }
       saveThreads();
       if (activeThreadId === th.id) renderMessages();
     } finally {
+      rejectPendingToolPrompts();
       aborters = [];
       sendBtn.style.display = '';
       stopBtn.style.display = 'none';
@@ -866,7 +1513,10 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       alert('No models are loaded. Click Models to pull one, or start Phollama with --models-dir <path>.');
       return;
     }
+    const th = activeThread();
     if (attachments.length) {
+      if (!Array.isArray(th.attachedFiles)) th.attachedFiles = [];
+      attachments.forEach(a => th.attachedFiles.push({name: a.name, content: a.content}));
       const filesBlock = attachments.map(a => `[Attached file: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``).join('\n\n');
       text = text ? (filesBlock + '\n\n' + text) : filesBlock;
       attachments = [];
@@ -874,7 +1524,6 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     }
     promptEl.value = '';
     promptEl.style.height = 'auto';
-    const th = activeThread();
     if (!th.messages.length) {
       th.title = text.replace(/\s+/g, ' ').slice(0, 36);
       renderThreads();
@@ -893,6 +1542,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
 
   sendBtn.onclick = send;
   stopBtn.onclick = () => {
+    rejectPendingToolPrompts();
     aborters.forEach(a => a.abort());
     fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
   };
@@ -992,6 +1642,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     if (v.trim()) sessionStorage.setItem('phollama_api_key', v.trim());
     else sessionStorage.removeItem('phollama_api_key');
     refreshModels();
+    refreshServerTools();
   };
 
   function populateConnectModal() {
@@ -1117,6 +1768,258 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     }
   }
 
+  async function refreshServerTools() {
+    try {
+      const r = await fetch('/v1/tools', {headers: apiHeaders()});
+      if (!r.ok) return;
+      serverToolsData = await r.json();
+      renderToolsModalLists();
+      updateToolsHud();
+    } catch (_) {}
+  }
+
+  function makeToolRow(opts) {
+    const row = document.createElement('div');
+    row.className = 'tool-row';
+    const main = document.createElement('div');
+    main.className = 'tool-row-main';
+    const title = document.createElement('div');
+    title.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap';
+    title.innerHTML = `<b>${esc(opts.name)}</b><span class="pill-badge">${esc(opts.category || '')}</span>`;
+    if (opts.badge) title.innerHTML += `<span class="pill-badge">${esc(opts.badge)}</span>`;
+    const desc = document.createElement('div');
+    desc.className = 'tool-meta-line';
+    desc.textContent = opts.disabledReason ? (opts.description + ' [' + opts.disabledReason + ']') : (opts.description || '');
+    main.appendChild(title);
+    main.appendChild(desc);
+
+    const ctrl = document.createElement('div');
+    ctrl.className = 'tool-row-ctrl';
+    const sel = document.createElement('select');
+    sel.style.cssText = 'font-size:11.5px;padding:3px 6px';
+    sel.innerHTML = '<option value="auto">Auto</option><option value="ask">Ask</option>';
+    sel.value = opts.policy;
+    sel.disabled = !!opts.disabled;
+    sel.onchange = () => opts.onPolicy(sel.value);
+
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = !!opts.enabled && !opts.disabled;
+    chk.disabled = !!opts.disabled;
+    chk.onchange = () => opts.onToggle(chk.checked);
+
+    ctrl.appendChild(sel);
+    ctrl.appendChild(chk);
+    if (opts.extraBtn) ctrl.appendChild(opts.extraBtn);
+    row.appendChild(main);
+    row.appendChild(ctrl);
+    return row;
+  }
+
+  function renderToolsModalLists() {
+    const caps = serverToolsData.capabilities || {};
+    const banner = $('serverToolsCapBanner');
+    if (banner) {
+      banner.textContent = 'Web: ' + (caps.web_tools ? 'on' : 'off') +
+        ' · Local: ' + (caps.local_tools ? (caps.tools_workdir || 'on') + (caps.shell_tool ? ' (shell on)' : ' (shell off)') : 'off (--enable-local-tools)') +
+        ' · MCP: ' + (caps.mcp ? (caps.mcp_stdio ? 'http+stdio' : 'http') : 'off');
+    }
+    const stdioHint = $('mcpStdioHint');
+    if (stdioHint) {
+      stdioHint.textContent = caps.mcp_stdio
+        ? 'stdio MCP is enabled on this server.'
+        : 'stdio MCP is currently disabled on server; restart with --enable-mcp-stdio to enable local commands.';
+    }
+
+    const bList = $('browserToolsList');
+    if (bList) {
+      bList.innerHTML = '';
+      BROWSER_TOOLS.forEach(t => {
+        const pref = getToolPref(t.name, t.default_enabled, 'auto');
+        bList.appendChild(makeToolRow({
+          name: t.name, category: 'browser', description: t.description,
+          enabled: pref.enabled, policy: pref.policy, disabled: false,
+          onToggle: v => setToolPref(t.name, {enabled: v}),
+          onPolicy: v => setToolPref(t.name, {policy: v})
+        }));
+      });
+    }
+
+    const sList = $('serverToolsList');
+    if (sList) {
+      sList.innerHTML = '';
+      (serverToolsData.tools || []).filter(t => t.source === 'builtin').forEach(t => {
+        const defEnabled = true;
+        const defPolicy = t.requires_approval ? toolPrefs.defaultApproval : 'auto';
+        const pref = getToolPref(t.name, defEnabled, defPolicy);
+        sList.appendChild(makeToolRow({
+          name: t.name, category: t.category, description: t.description,
+          enabled: pref.enabled, policy: pref.policy, disabled: !t.enabled,
+          disabledReason: t.enabled ? '' : t.disabled_reason,
+          onToggle: v => setToolPref(t.name, {enabled: v}),
+          onPolicy: v => setToolPref(t.name, {policy: v})
+        }));
+      });
+    }
+
+    const mList = $('mcpServerList');
+    if (mList) {
+      mList.innerHTML = '';
+      const srvs = serverToolsData.mcp_servers || [];
+      if (!srvs.length) {
+        mList.innerHTML = '<div style="color:var(--muted);font-size:12.5px">No MCP servers connected yet.</div>';
+      } else {
+        srvs.forEach(srv => {
+          const card = document.createElement('div');
+          card.className = 'tool-item';
+          const head = document.createElement('div');
+          head.className = 'tool-head';
+          const targetDesc = srv.transport === 'http' ? (srv.config && srv.config.url || '') : (srv.config && srv.config.command || '');
+          head.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <b>${esc(srv.name || srv.id)}</b>
+            <span class="pill-badge">${esc(srv.transport)}</span>
+            <span class="pill-badge">${esc(srv.status)} · ${esc(String(srv.tool_count || 0))} tools</span>
+          </div>`;
+          const btns = document.createElement('div');
+          btns.style.cssText = 'display:flex;gap:6px';
+          const refB = document.createElement('button');
+          refB.className = 'sm';
+          refB.textContent = 'Refresh';
+          refB.onclick = async () => {
+            refB.disabled = true;
+            await fetch('/v1/mcp/servers/' + encodeURIComponent(srv.id) + '/refresh', {method: 'POST', headers: apiHeaders()});
+            await refreshServerTools();
+          };
+          const delB = document.createElement('button');
+          delB.className = 'sm danger';
+          delB.textContent = 'Remove';
+          delB.onclick = async () => {
+            await fetch('/v1/mcp/servers/' + encodeURIComponent(srv.id), {method: 'DELETE', headers: apiHeaders()});
+            await refreshServerTools();
+          };
+          btns.appendChild(refB);
+          btns.appendChild(delB);
+          head.appendChild(btns);
+          card.appendChild(head);
+          if (targetDesc) {
+            const sub = document.createElement('div');
+            sub.className = 'tool-meta-line';
+            sub.textContent = targetDesc;
+            card.appendChild(sub);
+          }
+          const toolsBox = document.createElement('div');
+          toolsBox.style.marginTop = '8px';
+          (srv.tools || []).forEach(mt => {
+            const pref = getToolPref(mt.exposed_name, true, toolPrefs.defaultApproval);
+            toolsBox.appendChild(makeToolRow({
+              name: mt.exposed_name, category: 'mcp', badge: mt.original_name,
+              description: mt.description || '',
+              enabled: pref.enabled, policy: pref.policy, disabled: false,
+              onToggle: v => setToolPref(mt.exposed_name, {enabled: v}),
+              onPolicy: v => setToolPref(mt.exposed_name, {policy: v})
+            }));
+          });
+          card.appendChild(toolsBox);
+          mList.appendChild(card);
+        });
+      }
+    }
+
+    const defApp = $('defaultApprovalSelect');
+    if (defApp) defApp.value = toolPrefs.defaultApproval || 'ask';
+  }
+
+  function openToolsModal() {
+    renderToolsModalLists();
+    $('toolsModal').classList.add('open');
+    refreshServerTools();
+  }
+
+  $('toolsBtn').onclick = openToolsModal;
+  $('closeToolsBtn').onclick = () => $('toolsModal').classList.remove('open');
+  $('toolsModal').onclick = e => { if (e.target === $('toolsModal')) $('toolsModal').classList.remove('open'); };
+  $('refreshToolsBtn').onclick = refreshServerTools;
+  $('defaultApprovalSelect').onchange = e => { toolPrefs.defaultApproval = e.target.value === 'auto' ? 'auto' : 'ask'; saveToolState(); renderToolsModalLists(); };
+  $('clearSessionApprovalsBtn').onclick = () => { sessionApprovals = {}; alert('Cleared per-chat tool approvals.'); };
+  $('resetToolsCfgBtn').onclick = () => {
+    toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
+    saveToolState();
+    renderToolsModalLists();
+    updateToolsHud();
+  };
+
+  $('presetSafeToolsBtn').onclick = () => {
+    toolPrefs.enabled = true;
+    BROWSER_TOOLS.forEach(t => { toolPrefs.perTool[t.name] = {enabled: true, policy: 'auto'}; });
+    (serverToolsData.tools || []).forEach(t => {
+      const isWeb = t.category === 'web' && t.enabled;
+      toolPrefs.perTool[t.name] = {enabled: isWeb, policy: t.requires_approval ? 'ask' : 'auto'};
+    });
+    saveToolState();
+    renderToolsModalLists();
+    updateToolsHud();
+  };
+  $('presetAllToolsBtn').onclick = () => {
+    toolPrefs.enabled = true;
+    BROWSER_TOOLS.forEach(t => { toolPrefs.perTool[t.name] = {enabled: true, policy: 'auto'}; });
+    (serverToolsData.tools || []).forEach(t => {
+      if (t.enabled) toolPrefs.perTool[t.name] = {enabled: true, policy: t.requires_approval ? toolPrefs.defaultApproval : 'auto'};
+    });
+    saveToolState();
+    renderToolsModalLists();
+    updateToolsHud();
+  };
+  $('presetDisableToolsBtn').onclick = () => {
+    toolPrefs.enabled = false;
+    saveToolState();
+    renderToolsModalLists();
+    updateToolsHud();
+  };
+
+  document.querySelectorAll('#toolsTabBar .tab-btn').forEach(b => {
+    b.onclick = () => {
+      const target = b.dataset.tab;
+      document.querySelectorAll('#toolsTabBar .tab-btn').forEach(x => x.classList.toggle('active-tab', x === b));
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tabPanel-' + target));
+    };
+  });
+  $('mcpTransportSelect').onchange = e => {
+    const isStdio = e.target.value === 'stdio';
+    $('mcpHttpFields').style.display = isStdio ? 'none' : 'grid';
+    $('mcpStdioFields').style.display = isStdio ? 'grid' : 'none';
+  };
+  $('mcpConnectBtn').onclick = async () => {
+    const st = $('mcpAddStatus');
+    const tr = $('mcpTransportSelect').value;
+    const payload = {name: ($('mcpNameInput').value || '').trim(), transport: tr};
+    try {
+      if (tr === 'http') {
+        payload.url = ($('mcpUrlInput').value || '').trim();
+        const hdrRaw = ($('mcpHeadersInput').value || '').trim();
+        if (hdrRaw) payload.headers = JSON.parse(hdrRaw);
+      } else {
+        payload.command = ($('mcpCommandInput').value || '').trim();
+        const argsRaw = ($('mcpArgsInput').value || '').trim();
+        if (argsRaw) payload.args = argsRaw.startsWith('[') ? JSON.parse(argsRaw) : argsRaw.split(/\s+/);
+        const envRaw = ($('mcpEnvInput').value || '').trim();
+        if (envRaw) payload.env = JSON.parse(envRaw);
+      }
+      st.style.color = 'var(--muted)';
+      st.textContent = 'Connecting…';
+      const r = await fetch('/v1/mcp/servers', {method: 'POST', headers: apiHeaders(), body: JSON.stringify(payload)});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((j.error && j.error.message) ? j.error.message : ('HTTP ' + r.status));
+      st.style.color = 'var(--ok)';
+      st.textContent = 'Connected (' + (j.server && j.server.tool_count || 0) + ' tools)';
+      toolPrefs.enabled = true;
+      saveToolState();
+      await refreshServerTools();
+    } catch (e) {
+      st.style.color = 'var(--danger)';
+      st.textContent = 'Error: ' + e.message;
+    }
+  };
+
   $('connectBtn').onclick = () => { populateConnectModal(); $('connectModal').classList.add('open'); };
   $('closeConnectBtn').onclick = () => $('connectModal').classList.remove('open');
   $('connectModal').onclick = e => { if (e.target === $('connectModal')) $('connectModal').classList.remove('open'); };
@@ -1128,6 +2031,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     if (e.key === 'Escape') {
       $('connectModal').classList.remove('open');
       $('modelsModal').classList.remove('open');
+      $('toolsModal').classList.remove('open');
     }
   });
 
@@ -1198,7 +2102,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         wasOffline = true;
         return;
       }
-      if (wasOffline) { wasOffline = false; refreshModels(); }
+      if (wasOffline) { wasOffline = false; refreshModels(); refreshServerTools(); }
       setStatus('online', 'Online');
       const t = await r.json();
       const eng = t.engine || {};
@@ -1252,8 +2156,12 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     }
   }
 
+  loadToolState();
+  initCalcSandbox();
   loadThreads();
+  updateToolsHud();
   refreshModels();
+  serverToolsReady = refreshServerTools();
   pollTelemetry();
   setInterval(pollTelemetry, 2000);
 })();
@@ -1261,6 +2169,8 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
 </body>
 </html>
 )HTML";
+    return s;
+  }();
   return kHtml;
 }
 

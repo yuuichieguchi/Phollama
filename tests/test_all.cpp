@@ -6,6 +6,7 @@
 #include "phollama/json.hpp"
 #include "phollama/kv_disk_cache.hpp"
 #include "phollama/llama_engine.hpp"
+#include "phollama/mcp.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/pull.hpp"
@@ -16,6 +17,7 @@
 #include "phollama/telemetry.hpp"
 #include "phollama/tensor.hpp"
 #include "phollama/tokenizer.hpp"
+#include "phollama/tools.hpp"
 #include "phollama/tui.hpp"
 #include "phollama/updater.hpp"
 #include "phollama/version.hpp"
@@ -9289,6 +9291,449 @@ void test_deepseek_dsml_tools(const std::string& tmp_dir) {
     }
 }
 
+void test_webui_tools_and_mcp(const std::string& bin_path, const std::string& tmp_dir) {
+    std::cout << "[40/40] Testing WebUI tool calling, SSRF/workspace guards, shell timeout, and MCP (stdio & HTTP/SSE)...\n";
+
+    // 1. SSRF IP & URL validation + HTML / DuckDuckGo parsing
+    CHECK(phollama::is_ssrf_blocked_ip("127.0.0.1"));
+    CHECK(phollama::is_ssrf_blocked_ip("10.0.0.1"));
+    CHECK(phollama::is_ssrf_blocked_ip("172.16.0.1"));
+    CHECK(phollama::is_ssrf_blocked_ip("192.168.1.1"));
+    CHECK(phollama::is_ssrf_blocked_ip("169.254.169.254"));
+    CHECK(phollama::is_ssrf_blocked_ip("100.64.0.1"));
+    CHECK(phollama::is_ssrf_blocked_ip("::1"));
+    CHECK(phollama::is_ssrf_blocked_ip("::ffff:127.0.0.1"));
+    CHECK(!phollama::is_ssrf_blocked_ip("8.8.8.8"));
+
+    {
+        std::string err;
+        CHECK(!phollama::validate_public_http_url("http://127.0.0.1:8080/", err));
+        CHECK(!phollama::validate_public_http_url("http://localhost:11435/", err));
+        CHECK(!phollama::validate_public_http_url("http://10.1.2.3/", err));
+        CHECK(!phollama::validate_public_http_url("http://172.16.5.4/", err));
+        CHECK(!phollama::validate_public_http_url("http://192.168.0.10/", err));
+        CHECK(!phollama::validate_public_http_url("http://169.254.169.254/latest/meta-data/", err));
+        CHECK(!phollama::validate_public_http_url("http://100.64.1.1/", err));
+        CHECK(!phollama::validate_public_http_url("http://[::1]:8000/", err));
+        CHECK(!phollama::validate_public_http_url("http://[::ffff:127.0.0.1]/", err));
+        CHECK(!phollama::validate_public_http_url("file:///etc/passwd", err));
+        CHECK(!phollama::validate_public_http_url("ftp://example.com/a", err));
+    }
+
+    {
+        std::string title;
+        std::string text = phollama::html_to_readable_text(
+            "<html><head><title>Hello &amp; World</title><style>body{color:red}</style></head>"
+            "<body><h1>Heading</h1><script>alert(1)</script><p>Line 1 &lt;ok&gt;</p><p>Line 2</p></body></html>",
+            &title);
+        CHECK(title == "Hello & World");
+        CHECK(text.find("alert(1)") == std::string::npos);
+        CHECK(text.find("color:red") == std::string::npos);
+        CHECK(text.find("Heading") != std::string::npos);
+        CHECK(text.find("Line 1 <ok>") != std::string::npos);
+        CHECK(text.find("Line 2") != std::string::npos);
+    }
+
+    {
+        std::string ddg_html =
+            "<div class=\"result\"><a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdocs%3Fq%3D1&rut=abc\">Example Docs</a>"
+            "<a class=\"result__snippet\">Fast &amp; local LLM docs</a></div>";
+        auto res = phollama::parse_duckduckgo_html_results(ddg_html, 5);
+        CHECK(res.size() == 1);
+        CHECK(res[0].at_or_null("title").as_string() == "Example Docs");
+        CHECK(res[0].at_or_null("url").as_string() == "https://example.org/docs?q=1");
+        CHECK(res[0].at_or_null("snippet").as_string() == "Fast & local LLM docs");
+    }
+
+    // 2. Default ServerConfig: local tools disabled (403)
+    auto make_req = [](const std::string& method, const std::string& path, const std::string& body = "", const std::string& auth = "") {
+        std::string r = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+        if (!auth.empty()) r += "Authorization: Bearer " + auth + "\r\n";
+        if (!body.empty()) {
+            r += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        }
+        r += "\r\n" + body;
+        return r;
+    };
+
+    {
+        phollama::ModelRegistry reg;
+        phollama::ServerConfig cfg;
+        phollama::HttpServer srv(reg, cfg);
+
+        std::string r_tools = http_request_socketpair(srv, make_req("GET", "/v1/tools"));
+        CHECK(r_tools.find("200 OK") != std::string::npos);
+        auto j_tools = phollama::JsonValue::parse(extract_http_body(r_tools));
+        CHECK(j_tools.at_or_null("capabilities").at_or_null("local_tools").as_bool(true) == false);
+        CHECK(j_tools.at_or_null("capabilities").at_or_null("web_tools").as_bool(false) == true);
+
+        std::string r_exec_read = http_request_socketpair(
+            srv, make_req("POST", "/v1/tools/execute", R"({"name":"read_file","arguments":{"path":"a.txt"}})"));
+        CHECK(r_exec_read.find("403 Forbidden") != std::string::npos);
+
+        std::string r_exec_sh = http_request_socketpair(
+            srv, make_req("POST", "/v1/tools/execute", R"({"name":"run_shell","arguments":{"command":"echo hi"}})"));
+        CHECK(r_exec_sh.find("403 Forbidden") != std::string::npos);
+
+        // Stdio MCP rejected when enable_mcp_stdio=false
+        std::string r_stdio_deny = http_request_socketpair(
+            srv, make_req("POST", "/v1/mcp/servers", R"({"name":"s1","transport":"stdio","command":"python3"})"));
+        CHECK(r_stdio_deny.find("403 Forbidden") != std::string::npos);
+    }
+
+    // 3. Enabled local tools, workspace jail, shell timeout, API key auth, and MCP stdio E2E
+    const std::string workdir = tmp_dir + "/tool_workdir";
+    const std::string outside_file = tmp_dir + "/outside_secret.txt";
+    std::filesystem::create_directories(workdir);
+    {
+        std::ofstream ofs(outside_file);
+        ofs << "TOP_SECRET_OUTSIDE\n";
+    }
+    std::filesystem::create_symlink(outside_file, workdir + "/escape_link.txt");
+
+    {
+        phollama::ModelRegistry reg;
+        phollama::ServerConfig cfg;
+        cfg.enable_local_tools = true;
+        cfg.enable_shell_tool = true;
+        cfg.enable_mcp_stdio = true;
+        cfg.tools_workdir = workdir;
+        cfg.api_key = "phk_test_tools_secret";
+        cfg.tool_timeout_ms = 2000;
+        phollama::HttpServer srv(reg, cfg);
+
+        // Auth checks (401 without token)
+        CHECK(http_request_socketpair(srv, make_req("GET", "/v1/tools")).find("401 Unauthorized") != std::string::npos);
+        CHECK(http_request_socketpair(srv, make_req("POST", "/v1/tools/execute", R"({"name":"list_dir","arguments":{}})")).find("401 Unauthorized") != std::string::npos);
+        CHECK(http_request_socketpair(srv, make_req("GET", "/v1/mcp/servers")).find("401 Unauthorized") != std::string::npos);
+
+        const std::string key = cfg.api_key;
+        auto exec_tool = [&](const std::string& body) {
+            return http_request_socketpair(srv, make_req("POST", "/v1/tools/execute", body, key));
+        };
+
+        // write_file
+        {
+            std::string resp = exec_tool(R"({"name":"write_file","arguments":{"path":"sub/hello.txt","content":"alpha\nbeta\nalpha\n"}})");
+            CHECK(resp.find("200 OK") != std::string::npos);
+            auto j = phollama::JsonValue::parse(extract_http_body(resp));
+            CHECK(j.at_or_null("ok").as_bool(false));
+        }
+
+        // read_file
+        {
+            std::string resp = exec_tool(R"({"name":"read_file","arguments":{"path":"sub/hello.txt","start_line":1,"end_line":2}})");
+            CHECK(resp.find("200 OK") != std::string::npos);
+            auto j = phollama::JsonValue::parse(extract_http_body(resp));
+            CHECK(j.at_or_null("ok").as_bool(false));
+            CHECK(j.at_or_null("content").as_string().find("1: alpha") != std::string::npos);
+            CHECK(j.at_or_null("content").as_string().find("2: beta") != std::string::npos);
+        }
+
+        // edit_file: ambiguous error, missing error, and replace_all success
+        {
+            std::string r_multi = exec_tool(R"({"name":"edit_file","arguments":{"path":"sub/hello.txt","old_text":"alpha","new_text":"gamma"}})");
+            auto j_multi = phollama::JsonValue::parse(extract_http_body(r_multi));
+            CHECK(!j_multi.at_or_null("ok").as_bool(true));
+
+            std::string r_miss = exec_tool(R"({"name":"edit_file","arguments":{"path":"sub/hello.txt","old_text":"nope","new_text":"gamma"}})");
+            auto j_miss = phollama::JsonValue::parse(extract_http_body(r_miss));
+            CHECK(!j_miss.at_or_null("ok").as_bool(true));
+
+            std::string r_ok = exec_tool(R"({"name":"edit_file","arguments":{"path":"sub/hello.txt","old_text":"alpha","new_text":"gamma","replace_all":true}})");
+            auto j_ok = phollama::JsonValue::parse(extract_http_body(r_ok));
+            CHECK(j_ok.at_or_null("ok").as_bool(false));
+        }
+
+        // list_dir & search_files
+        {
+            std::string r_ld = exec_tool(R"({"name":"list_dir","arguments":{"path":"sub"}})");
+            CHECK(extract_http_body(r_ld).find("hello.txt") != std::string::npos);
+
+            std::string r_sf = exec_tool(R"({"name":"search_files","arguments":{"pattern":"gamma","path":"."}})");
+            auto j_sf = phollama::JsonValue::parse(extract_http_body(r_sf));
+            CHECK(j_sf.at_or_null("ok").as_bool(false));
+            CHECK(j_sf.at_or_null("content").as_string().find("sub/hello.txt:1: gamma") != std::string::npos);
+        }
+
+        // Path jail rejections: .., absolute outside path, and symlink pointing outside
+        CHECK(exec_tool(R"({"name":"read_file","arguments":{"path":"../outside_secret.txt"}})").find("403 Forbidden") != std::string::npos);
+        {
+            phollama::JsonObject a;
+            a["path"] = outside_file;
+            phollama::JsonObject req_obj;
+            req_obj["name"] = "read_file";
+            req_obj["arguments"] = std::move(a);
+            CHECK(exec_tool(phollama::JsonValue(std::move(req_obj)).dump()).find("403 Forbidden") != std::string::npos);
+        }
+        CHECK(exec_tool(R"({"name":"read_file","arguments":{"path":"escape_link.txt"}})").find("403 Forbidden") != std::string::npos);
+        CHECK(exec_tool(R"({"name":"write_file","arguments":{"path":"escape_link.txt","content":"pwn"}})").find("403 Forbidden") != std::string::npos);
+
+        // run_shell normal + timeout kill
+        {
+            std::string r_sh = exec_tool(R"({"name":"run_shell","arguments":{"command":"pwd && cat sub/hello.txt | wc -l"}})");
+            auto j_sh = phollama::JsonValue::parse(extract_http_body(r_sh));
+            CHECK(j_sh.at_or_null("ok").as_bool(false));
+
+            std::string r_tmo = exec_tool(R"({"name":"run_shell","arguments":{"command":"sleep 5","timeout_ms":300}})");
+            auto j_tmo = phollama::JsonValue::parse(extract_http_body(r_tmo));
+            CHECK(!j_tmo.at_or_null("ok").as_bool(true));
+            CHECK(j_tmo.at_or_null("content").as_string().find("\"timed_out\": true") != std::string::npos);
+        }
+
+        // MCP stdio mock server E2E
+        const std::string mcp_py = tmp_dir + "/mock_mcp_stdio.py";
+        {
+            std::ofstream ofs(mcp_py);
+            ofs << R"(import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock-stdio", "version": "1.0"}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo_sum", "description": "Add two ints", "inputSchema": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}}]}}
+        print(json.dumps(resp), flush=True)
+    elif m == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        total = int(args.get("a", 0)) + int(args.get("b", 0))
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"sum={total}"}], "isError": False}}
+        print(json.dumps(resp), flush=True)
+)";
+        }
+
+        {
+            phollama::JsonArray args_arr;
+            args_arr.emplace_back(mcp_py);
+            phollama::JsonObject add_body;
+            add_body["name"] = "py_stdio";
+            add_body["transport"] = "stdio";
+            add_body["command"] = "python3";
+            add_body["args"] = std::move(args_arr);
+
+            std::string r_add = http_request_socketpair(
+                srv, make_req("POST", "/v1/mcp/servers", phollama::JsonValue(std::move(add_body)).dump(), key));
+            CHECK(r_add.find("200 OK") != std::string::npos);
+            auto j_add = phollama::JsonValue::parse(extract_http_body(r_add));
+            std::string sid = j_add.at_or_null("server").at_or_null("id").as_string();
+            CHECK(!sid.empty());
+            std::string exposed = "mcp__" + sid + "__echo_sum";
+
+            std::string r_list = http_request_socketpair(srv, make_req("GET", "/v1/tools", "", key));
+            CHECK(extract_http_body(r_list).find(exposed) != std::string::npos);
+
+            std::string r_call = exec_tool("{\"name\":\"" + exposed + "\",\"arguments\":{\"a\":19,\"b\":23}}");
+            auto j_call = phollama::JsonValue::parse(extract_http_body(r_call));
+            CHECK(j_call.at_or_null("ok").as_bool(false));
+            CHECK(j_call.at_or_null("content").as_string() == "sum=42");
+
+            std::string r_ref = http_request_socketpair(
+                srv, make_req("POST", "/v1/mcp/servers/" + sid + "/refresh", "{}", key));
+            CHECK(r_ref.find("200 OK") != std::string::npos);
+
+            std::string r_del = http_request_socketpair(
+                srv, make_req("DELETE", "/v1/mcp/servers/" + sid, "", key));
+            CHECK(r_del.find("200 OK") != std::string::npos);
+
+            std::string r_list2 = http_request_socketpair(srv, make_req("GET", "/v1/tools", "", key));
+            CHECK(extract_http_body(r_list2).find(exposed) == std::string::npos);
+        }
+    }
+
+    // 4. MCP SSE parser unit test + Loopback MCP HTTP (JSON + SSE + Mcp-Session-Id + secret redaction) E2E
+    {
+        auto sse_j = phollama::parse_mcp_http_response_body(
+            "text/event-stream",
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n",
+            7);
+        CHECK(sse_j.is_object());
+        CHECK(sse_j.at_or_null("id").as_int(-1) == 7);
+    }
+
+#ifdef PHOLLAMA_HAS_CURL
+    if (can_loopback_tcp()) {
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(lfd >= 0);
+        int opt = 1;
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(lfd, 8) == 0);
+        socklen_t alen = sizeof(addr);
+        CHECK(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+        uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stop_mock{false};
+        std::atomic<bool> saw_session_hdr{false};
+        std::thread mock_http([&]() {
+            while (!stop_mock.load()) {
+                struct timeval tv{0, 50000};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(lfd, &rfds);
+                if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd < 0) continue;
+                std::string raw;
+                char buf[4096];
+                size_t hdr_end = std::string::npos;
+                size_t cl = 0;
+                while (true) {
+                    ssize_t n = ::read(cfd, buf, sizeof(buf));
+                    if (n <= 0) break;
+                    raw.append(buf, static_cast<size_t>(n));
+                    if (hdr_end == std::string::npos) {
+                        hdr_end = raw.find("\r\n\r\n");
+                        if (hdr_end != std::string::npos) {
+                            std::string hdrs = raw.substr(0, hdr_end);
+                            for (auto& ch : hdrs) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            size_t clp = hdrs.find("content-length:");
+                            if (clp != std::string::npos) {
+                                cl = static_cast<size_t>(std::strtoull(hdrs.c_str() + clp + 15, nullptr, 10));
+                            }
+                        }
+                    }
+                    if (hdr_end != std::string::npos && raw.size() >= hdr_end + 4 + cl) break;
+                }
+                std::string hdrs = (hdr_end == std::string::npos) ? "" : raw.substr(0, hdr_end);
+                std::string hdrs_low = hdrs;
+                for (auto& ch : hdrs_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                std::string body = (hdr_end == std::string::npos) ? "" : raw.substr(hdr_end + 4);
+                auto j = phollama::JsonValue::parse(body);
+                std::string method = j.at_or_null("method").as_string();
+                int64_t mid = j.at_or_null("id").as_int(-1);
+
+                std::string resp;
+                if (method == "initialize") {
+                    std::string jb = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(mid) +
+                                     ",\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}";
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess_123\r\nContent-Length: " +
+                           std::to_string(jb.size()) + "\r\nConnection: close\r\n\r\n" + jb;
+                } else if (method == "notifications/initialized") {
+                    resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                } else if (method == "tools/list") {
+                    std::string sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(mid) +
+                                      ",\"result\":{\"tools\":[{\"name\":\"http_hello\",\"description\":\"Say hi\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"who\":{\"type\":\"string\"}}}}]}}\n\n";
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                           std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+                } else if (method == "tools/call") {
+                    if (hdrs_low.find("mcp-session-id: sess_123") != std::string::npos) {
+                        saw_session_hdr.store(true);
+                    }
+                    std::string who = j.at_or_null("params").at_or_null("arguments").at_or_null("who").as_string_or("world");
+                    std::string jb = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(mid) +
+                                     ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi " + who + "\"}],\"isError\":false}}";
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(jb.size()) + "\r\nConnection: close\r\n\r\n" + jb;
+                } else {
+                    resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                (void)::write(cfd, resp.data(), resp.size());
+                ::close(cfd);
+            }
+        });
+
+        phollama::ModelRegistry reg;
+        phollama::ServerConfig cfg;
+        phollama::HttpServer srv(reg, cfg);
+
+        std::string add_json = "{\"name\":\"http_mock\",\"transport\":\"http\",\"url\":\"http://127.0.0.1:" +
+                               std::to_string(port) + "/mcp\",\"headers\":{\"Authorization\":\"Bearer secret_token\"}}";
+        std::string r_add = http_request_socketpair(srv, make_req("POST", "/v1/mcp/servers", add_json));
+        CHECK(r_add.find("200 OK") != std::string::npos);
+        CHECK(r_add.find("secret_token") == std::string::npos);
+        auto j_add = phollama::JsonValue::parse(extract_http_body(r_add));
+        std::string sid = j_add.at_or_null("server").at_or_null("id").as_string();
+        std::string exposed = "mcp__" + sid + "__http_hello";
+
+        std::string r_exec = http_request_socketpair(
+            srv, make_req("POST", "/v1/tools/execute", "{\"name\":\"" + exposed + "\",\"arguments\":{\"who\":\"phollama\"}}"));
+        auto j_exec = phollama::JsonValue::parse(extract_http_body(r_exec));
+        CHECK(j_exec.at_or_null("ok").as_bool(false));
+        CHECK(j_exec.at_or_null("content").as_string() == "hi phollama");
+        CHECK(saw_session_hdr.load());
+
+        std::string r_srvs = http_request_socketpair(srv, make_req("GET", "/v1/mcp/servers"));
+        CHECK(r_srvs.find("***") != std::string::npos);
+        CHECK(r_srvs.find("secret_token") == std::string::npos);
+
+        CHECK(http_request_socketpair(srv, make_req("DELETE", "/v1/mcp/servers/" + sid)).find("200 OK") != std::string::npos);
+
+        stop_mock.store(true);
+        mock_http.join();
+        ::close(lfd);
+    }
+#endif
+
+    // 5. Embedded WebUI markers for tool calling, approval UX, MCP, and sandboxed browser tools
+    const auto& html = phollama::webui_index_html();
+    CHECK(html.find("toolsBtn") != std::string::npos);
+    CHECK(html.find("toolsModal") != std::string::npos);
+    CHECK(html.find("delta.tool_calls") != std::string::npos);
+    CHECK(html.find("pending_approval") != std::string::npos);
+    CHECK(html.find("/v1/tools/execute") != std::string::npos);
+    CHECK(html.find("/v1/mcp/servers") != std::string::npos);
+    CHECK(html.find("search_attachments") != std::string::npos);
+    CHECK(html.find("calcSandbox") != std::string::npos);
+    CHECK(html.find("enabled: true, toolChoice: 'auto'") != std::string::npos);
+    CHECK(html.find("Playground") == std::string::npos);
+    CHECK(html.find("customToolMode") == std::string::npos);
+    CHECK(html.find("toolsEnabledToggle") == std::string::npos);
+    CHECK(html.find("<div>Tools: <code>/v1/tools</code></div>") == std::string::npos);
+    CHECK(html.find("btn.classList.toggle('active-tab'") == std::string::npos);
+    CHECK(html.find("thinkOpenState") != std::string::npos);
+    CHECK(html.find("dataset.msgIdx") != std::string::npos);
+
+    // 6. Real CLI binary `serve --stdio` enables local/shell/mcp_stdio by default without extra flags, and honors --no-local-tools
+    if (!bin_path.empty()) {
+        auto query_cli_tools = [&](bool pass_no_local) -> phollama::JsonValue {
+            int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1};
+            CHECK(::pipe(in_pipe) == 0 && ::pipe(out_pipe) == 0);
+            pid_t pid = ::fork();
+            CHECK(pid >= 0);
+            if (pid == 0) {
+                ::setenv("HOME", tmp_dir.c_str(), 1);
+                ::dup2(in_pipe[0], STDIN_FILENO);
+                ::dup2(out_pipe[1], STDOUT_FILENO);
+                ::close(in_pipe[0]); ::close(in_pipe[1]);
+                ::close(out_pipe[0]); ::close(out_pipe[1]);
+                if (pass_no_local) {
+                    ::execl(bin_path.c_str(), bin_path.c_str(), "serve", "--models-dir", tmp_dir.c_str(), "--no-local-tools", "--stdio", nullptr);
+                } else {
+                    ::execl(bin_path.c_str(), bin_path.c_str(), "serve", "--models-dir", tmp_dir.c_str(), "--stdio", nullptr);
+                }
+                std::_Exit(127);
+            }
+            ::close(in_pipe[0]);
+            ::close(out_pipe[1]);
+            std::string req = "GET /v1/tools HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            CHECK(::write(in_pipe[1], req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+            ::close(in_pipe[1]);
+            std::string resp = read_all_fd(out_pipe[0]);
+            ::close(out_pipe[0]);
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            CHECK(resp.rfind("HTTP/1.1 200 OK", 0) == 0);
+            return phollama::JsonValue::parse(extract_http_body(resp));
+        };
+        auto j_def = query_cli_tools(false);
+        CHECK(j_def.at_or_null("capabilities").at_or_null("local_tools").as_bool(false) == true);
+        CHECK(j_def.at_or_null("capabilities").at_or_null("shell_tool").as_bool(false) == true);
+        CHECK(j_def.at_or_null("capabilities").at_or_null("mcp_stdio").as_bool(false) == true);
+        auto j_off = query_cli_tools(true);
+        CHECK(j_off.at_or_null("capabilities").at_or_null("local_tools").as_bool(true) == false);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -9369,6 +9814,7 @@ int main(int argc, char** argv) {
     test_sampling_defaults_and_chatml_think(tmp_dir);
     test_qwen_xml_tools_and_disconnect_fixes(tmp_dir);
     test_deepseek_dsml_tools(tmp_dir);
+    test_webui_tools_and_mcp(argc >= 2 ? argv[1] : "", tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

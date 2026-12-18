@@ -2,8 +2,10 @@
 #include "phollama/catalog.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
+#include "phollama/mcp.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/security.hpp"
+#include "phollama/tools.hpp"
 #include "phollama/version.hpp"
 #include "phollama/webui.hpp"
 
@@ -509,7 +511,7 @@ void send_raw_response(Socket fd, int status, std::string_view status_text,
     if (!cors_origin.empty()) {
         oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
             << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-            << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
             << "Vary: Origin\r\n";
     }
     oss << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n"
@@ -1679,7 +1681,8 @@ bool process_stream_sections(std::string& buf,
 HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
     : registry_(registry),
       cfg_(std::move(cfg)),
-      start_time_(std::chrono::steady_clock::now()) {
+      start_time_(std::chrono::steady_clock::now()),
+      tool_runtime_(std::make_unique<ToolRuntime>(cfg_)) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1690,7 +1693,8 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
     : owned_registry_(std::make_unique<ModelRegistry>()),
       registry_(*owned_registry_),
       cfg_(std::move(cfg)),
-      start_time_(std::chrono::steady_clock::now()) {
+      start_time_(std::chrono::steady_clock::now()),
+      tool_runtime_(std::make_unique<ToolRuntime>(cfg_)) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -2186,7 +2190,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!allowed_cors.empty()) {
                 oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
                     << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
-                    << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
                     << "Vary: Origin\r\n";
             }
             oss << "Connection: close\r\n\r\n";
@@ -2243,6 +2247,11 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             h["pull_supported"] = has_pull_support();
             h["webui_enabled"] = cfg_.enable_webui;
             h["auth_required"] = !cfg_.api_key.empty();
+            h["web_tools_enabled"] = cfg_.enable_web_tools;
+            h["local_tools_enabled"] = cfg_.enable_local_tools;
+            h["shell_tool_enabled"] = (cfg_.enable_local_tools && cfg_.enable_shell_tool);
+            h["mcp_enabled"] = cfg_.enable_mcp;
+            h["mcp_stdio_enabled"] = (cfg_.enable_mcp && cfg_.enable_mcp_stdio);
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(h)), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
@@ -2299,6 +2308,152 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
             if (!stay_alive) break;
             continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/tools") {
+            send_json_response(out_fd, 200, "OK", tool_runtime_->list_tools_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/tools/execute") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!body_json.is_object()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Request body must be a JSON object",
+                                  "invalid_request_error", "invalid_request", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::string tool_name = body_json.at_or_null("name").as_string();
+            if (tool_name.empty()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Missing required field 'name'",
+                                  "invalid_request_error", "missing_tool_name", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            ToolExecutionResult tres = tool_runtime_->execute_tool(tool_name, body_json.at_or_null("arguments"));
+            if (tres.http_status != 200) {
+                const char* st_text = (tres.http_status == 403) ? "Forbidden"
+                                    : (tres.http_status == 404) ? "Not Found"
+                                                                : "Bad Request";
+                const char* err_code = (tres.http_status == 403) ? "tool_forbidden"
+                                     : (tres.http_status == 404) ? "tool_not_found"
+                                                                 : "invalid_tool_arguments";
+                send_openai_error(out_fd, tres.http_status, st_text, tres.error,
+                                  "invalid_request_error", err_code, stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonObject resp;
+            resp["ok"] = tres.ok;
+            resp["name"] = tool_name;
+            resp["content"] = std::move(tres.content);
+            resp["error"] = std::move(tres.error);
+            resp["duration_ms"] = tres.duration_ms;
+            resp["truncated"] = tres.truncated;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/mcp/servers") {
+            JsonObject resp;
+            resp["servers"] = tool_runtime_->list_mcp_servers_json();
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/mcp/servers") {
+            if (!cfg_.enable_mcp) {
+                send_openai_error(out_fd, 403, "Forbidden", "MCP support is disabled (--no-mcp)",
+                                  "invalid_request_error", "mcp_disabled", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            try {
+                McpServerStatus st = tool_runtime_->add_mcp_server(body_json);
+                JsonObject resp;
+                resp["status"] = "ok";
+                resp["server"] = server_status_to_json(st);
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            } catch (const std::exception& e) {
+                std::string msg = e.what();
+                int code = 502;
+                const char* st_text = "Bad Gateway";
+                if (msg.find("disabled") != std::string::npos) {
+                    code = 403;
+                    st_text = "Forbidden";
+                } else if (msg.find("must ") != std::string::npos || msg.find("requires ") != std::string::npos) {
+                    code = 400;
+                    st_text = "Bad Request";
+                }
+                send_openai_error(out_fd, code, st_text, msg,
+                                  "invalid_request_error", "mcp_connect_failed", stay_alive, allowed_cors);
+            }
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path.rfind("/v1/mcp/servers/", 0) == 0) {
+            constexpr std::string_view kPrefix = "/v1/mcp/servers/";
+            constexpr std::string_view kSuffix = "/refresh";
+            if (req.path.size() > kPrefix.size() + kSuffix.size() &&
+                req.path.compare(req.path.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
+                std::string sid = req.path.substr(kPrefix.size(), req.path.size() - kPrefix.size() - kSuffix.size());
+                if (!sid.empty() && sid.find('/') == std::string::npos) {
+                    try {
+                        McpServerStatus st = tool_runtime_->refresh_mcp_server(sid);
+                        JsonObject resp;
+                        resp["status"] = "ok";
+                        resp["server"] = server_status_to_json(st);
+                        send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                    } catch (const std::exception& e) {
+                        std::string msg = e.what();
+                        int code = (msg.find("Unknown MCP server") != std::string::npos) ? 404 : 502;
+                        const char* st_text = (code == 404) ? "Not Found" : "Bad Gateway";
+                        send_openai_error(out_fd, code, st_text, msg,
+                                          "invalid_request_error", "mcp_refresh_failed", stay_alive, allowed_cors);
+                    }
+                    if (!stay_alive) break;
+                    continue;
+                }
+            }
+        }
+
+        if (req.method == "DELETE" && req.path.rfind("/v1/mcp/servers/", 0) == 0) {
+            constexpr std::string_view kPrefix = "/v1/mcp/servers/";
+            std::string sid = req.path.substr(kPrefix.size());
+            if (!sid.empty() && sid.find('/') == std::string::npos) {
+                if (tool_runtime_->remove_mcp_server(sid)) {
+                    JsonObject resp;
+                    resp["status"] = "ok";
+                    resp["id"] = sid;
+                    send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                } else {
+                    send_openai_error(out_fd, 404, "Not Found", "Unknown MCP server id: " + sid,
+                                      "invalid_request_error", "mcp_not_found", stay_alive, allowed_cors);
+                }
+                if (!stay_alive) break;
+                continue;
+            }
         }
 
         if (req.method == "GET" && req.path == "/props") {
