@@ -113,6 +113,7 @@ const ModelChatProfile& get_model_chat_profile(std::string_view arch) {
     if (arch == "qwen4exp") return get_qwen4exp_chat_profile();
     if (arch == "qwen35" || arch == "qwen35moe") return get_qwen35_chat_profile();
     if (arch == "gemma4") return get_gemma4_chat_profile();
+    if (arch == "nemochonk") return get_nemochonk_chat_profile();
     return kDefaultProfile;
 }
 
@@ -125,6 +126,8 @@ std::string build_tool_preamble_for_format(const JsonArray& tools, ToolCallForma
             return build_dsml_tool_preamble(tools, false);
         case ToolCallFormat::QwenXml:
             return build_qwen_xml_tool_preamble(tools);
+        case ToolCallFormat::MistralV15:
+            return build_mistral_v15_available_tools(tools);
         case ToolCallFormat::Json:
         default:
             return build_json_tool_preamble(tools);
@@ -140,6 +143,8 @@ std::string format_assistant_tool_calls_for_format(const JsonArray& tool_calls, 
             return format_dsml_assistant_tool_calls(tool_calls, false);
         case ToolCallFormat::QwenXml:
             return format_qwen_xml_assistant_tool_calls(tool_calls);
+        case ToolCallFormat::MistralV15:
+            return format_mistral_v15_assistant_tool_calls(tool_calls);
         case ToolCallFormat::Json:
         default:
             return format_json_assistant_tool_calls(tool_calls);
@@ -160,6 +165,7 @@ std::vector<OwnedChatMessage> prepare_chat_messages_for_profile(
          caps.tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
 
     const std::string tool_preamble = build_tool_preamble_for_format(tools, caps.tool_call_format);
+    const bool is_mistral_v15 = (caps.tool_call_format == ToolCallFormat::MistralV15);
 
     bool merged_tools = false;
     for (const auto& m : messages) {
@@ -177,7 +183,7 @@ std::vector<OwnedChatMessage> prepare_chat_messages_for_profile(
             }
             continue;
         }
-        if (!merged_tools && !tool_preamble.empty() && m.role == "system") {
+        if (!is_mistral_v15 && !merged_tools && !tool_preamble.empty() && m.role == "system") {
             if (is_dsml) {
                 c = c.empty() ? tool_preamble : (c + "\n\n" + tool_preamble);
             } else {
@@ -188,9 +194,13 @@ std::vector<OwnedChatMessage> prepare_chat_messages_for_profile(
         owned.push_back({m.role, std::move(c)});
     }
     if (!merged_tools && !tool_preamble.empty()) {
-        const std::string_view pfx = profile.default_system_prefix_for_tools();
-        std::string sys_init = pfx.empty() ? tool_preamble : (std::string(pfx) + tool_preamble);
-        owned.insert(owned.begin(), {"system", std::move(sys_init)});
+        if (is_mistral_v15) {
+            owned.insert(owned.begin(), {"__mistral_available_tools__", tool_preamble});
+        } else {
+            const std::string_view pfx = profile.default_system_prefix_for_tools();
+            std::string sys_init = pfx.empty() ? tool_preamble : (std::string(pfx) + tool_preamble);
+            owned.insert(owned.begin(), {"system", std::move(sys_init)});
+        }
     }
 
     return owned;

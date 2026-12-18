@@ -159,6 +159,13 @@ struct SystemMetrics {
     double disk_read_mb_per_sec = 0.0;
 };
 
+struct ModelLoadProgress {
+    bool active = false;
+    std::string model_id;
+    std::string stage;
+    double progress = 0.0;
+};
+
 struct ServerTelemetrySnapshot {
     std::string version;
     std::string git_sha;
@@ -172,6 +179,7 @@ struct ServerTelemetrySnapshot {
     uint32_t active_http_connections = 0;
 
     SystemMetrics system;
+    ModelLoadProgress loading;
     EngineTelemetry engine;
     std::vector<ModelSummary> models;
     std::vector<RequestLogEntry> recent_requests;

@@ -695,7 +695,60 @@ bool parse_tool_calls_payload(std::string_view payload,
         }
     }
 
-    // 3. Qwen3-Coder / Qwen3.5 / Qwen4 XML format:
+    // 3. Mistral v15 format: [TOOL_CALLS]fn_name[ARGS]{"k":"v"}
+    if (sv.find("[TOOL_CALLS]") != std::string_view::npos &&
+        sv.find("[ARGS]") != std::string_view::npos) {
+        size_t cur = 0;
+        while (cur < sv.size()) {
+            size_t tc = sv.find("[TOOL_CALLS]", cur);
+            if (tc == std::string_view::npos) break;
+            size_t args_pos = sv.find("[ARGS]", tc + 12);
+            if (args_pos == std::string_view::npos) break;
+            std::string_view fn_name = trim_ascii_ws(sv.substr(tc + 12, args_pos - (tc + 12)));
+            size_t json_start = args_pos + 6;
+            while (json_start < sv.size() &&
+                   (sv[json_start] == ' ' || sv[json_start] == '\t' ||
+                    sv[json_start] == '\r' || sv[json_start] == '\n')) {
+                ++json_start;
+            }
+            size_t json_end = std::string_view::npos;
+            if (json_start < sv.size() && sv[json_start] == '{') {
+                int depth = 0;
+                bool in_str = false;
+                bool esc = false;
+                for (size_t k = json_start; k < sv.size(); ++k) {
+                    char ch = sv[k];
+                    if (esc) {
+                        esc = false;
+                    } else if (in_str) {
+                        if (ch == '\\') esc = true;
+                        else if (ch == '"') in_str = false;
+                    } else {
+                        if (ch == '"') in_str = true;
+                        else if (ch == '{') ++depth;
+                        else if (ch == '}') {
+                            if (--depth == 0) {
+                                json_end = k + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (fn_name.empty() || json_end == std::string_view::npos) break;
+            std::string_view raw_json = sv.substr(json_start, json_end - json_start);
+            try {
+                JsonValue parsed_args = JsonValue::parse(raw_json);
+                calls_out.push_back({std::string(fn_name), parsed_args.dump()});
+                cur = json_end;
+            } catch (...) {
+                break;
+            }
+        }
+        if (!calls_out.empty()) return true;
+    }
+
+    // 4. Qwen3-Coder / Qwen3.5 / Qwen4 XML format:
     //    <function=tool_name>\n<parameter=key>\nval\n</parameter>\n</function>
     size_t fn_pos = sv.find("<function=");
     if (fn_pos != std::string_view::npos) {
@@ -803,25 +856,32 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
     bool extracted_think = false;
     size_t tpos = 0;
     while (tpos < raw_text.size()) {
-        size_t tstart = raw_text.find("<think>", tpos);
-        if (tstart == std::string_view::npos) {
+        const ThinkTagMatch om = find_earliest_think_open(raw_text, tpos);
+        if (om.pos == std::string_view::npos) {
             visible += raw_text.substr(tpos);
             break;
         }
-        visible += raw_text.substr(tpos, tstart - tpos);
-        size_t tbody = tstart + 7;
-        size_t tend = raw_text.find("</think>", tbody);
+        visible += raw_text.substr(tpos, om.pos - tpos);
+        const size_t tbody = om.pos + om.len;
+        const std::string_view close_tag = kThinkTagPairs[om.pair_idx].close;
+        const size_t tend = raw_text.find(close_tag, tbody);
         auto [dsml_pos, dsml_idx] = find_earliest_dsml_block(raw_text, tbody);
+        size_t mtc_pos = raw_text.find("[TOOL_CALLS]", tbody);
+        size_t early_tool = dsml_pos;
+        if (mtc_pos != std::string_view::npos &&
+            (early_tool == std::string_view::npos || mtc_pos < early_tool)) {
+            early_tool = mtc_pos;
+        }
         std::string_view thought;
-        if (dsml_pos != std::string_view::npos && (tend == std::string_view::npos || dsml_pos < tend)) {
-            thought = raw_text.substr(tbody, dsml_pos - tbody);
-            tpos = dsml_pos;
+        if (early_tool != std::string_view::npos && (tend == std::string_view::npos || early_tool < tend)) {
+            thought = raw_text.substr(tbody, early_tool - tbody);
+            tpos = early_tool;
         } else if (tend == std::string_view::npos) {
             thought = raw_text.substr(tbody);
             tpos = raw_text.size();
         } else {
             thought = raw_text.substr(tbody, tend - tbody);
-            tpos = tend + 8;
+            tpos = tend + close_tag.size();
         }
         while (!thought.empty() && (thought.front() == '\n' || thought.front() == '\r')) {
             thought.remove_prefix(1);
@@ -868,9 +928,10 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         size_t tc_start = rem.find("<tool_call>", pos);
         size_t fn_start = rem.find("<function=", pos);
         auto [dsml_start, dsml_idx] = find_earliest_dsml_block(rem, pos);
+        size_t mtc_start = rem.find("[TOOL_CALLS]", pos);
 
         size_t best_pos = std::string_view::npos;
-        int kind = 0; // 1 = <tool_call>, 2 = <function=, 3 = DSML block
+        int kind = 0; // 1 = <tool_call>, 2 = <function=, 3 = DSML block, 4 = [TOOL_CALLS]
         if (tc_start != std::string_view::npos) {
             best_pos = tc_start;
             kind = 1;
@@ -882,6 +943,10 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         if (dsml_start != std::string_view::npos && (best_pos == std::string_view::npos || dsml_start < best_pos)) {
             best_pos = dsml_start;
             kind = 3;
+        }
+        if (mtc_start != std::string_view::npos && (best_pos == std::string_view::npos || mtc_start < best_pos)) {
+            best_pos = mtc_start;
+            kind = 4;
         }
 
         if (kind == 1) {
@@ -941,6 +1006,49 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
                 break;
             }
             pos = after_end;
+        } else if (kind == 4) {
+            size_t args_pos = rem.find("[ARGS]", mtc_start + 12);
+            size_t json_end = std::string_view::npos;
+            if (args_pos != std::string_view::npos) {
+                size_t js = args_pos + 6;
+                while (js < rem.size() &&
+                       (rem[js] == ' ' || rem[js] == '\t' || rem[js] == '\r' || rem[js] == '\n')) {
+                    ++js;
+                }
+                if (js < rem.size() && rem[js] == '{') {
+                    int depth = 0;
+                    bool in_str = false;
+                    bool esc = false;
+                    for (size_t k = js; k < rem.size(); ++k) {
+                        char ch = rem[k];
+                        if (esc) {
+                            esc = false;
+                        } else if (in_str) {
+                            if (ch == '\\') esc = true;
+                            else if (ch == '"') in_str = false;
+                        } else {
+                            if (ch == '"') in_str = true;
+                            else if (ch == '{') ++depth;
+                            else if (ch == '}') {
+                                if (--depth == 0) {
+                                    json_end = k + 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (json_end == std::string_view::npos) {
+                reply.content += rem.substr(pos);
+                break;
+            }
+            reply.content += rem.substr(pos, mtc_start - pos);
+            std::string_view payload = rem.substr(mtc_start, json_end - mtc_start);
+            if (!append_parsed_tools(payload)) {
+                reply.content += payload;
+            }
+            pos = json_end;
         } else {
             reply.content += rem.substr(pos);
             break;

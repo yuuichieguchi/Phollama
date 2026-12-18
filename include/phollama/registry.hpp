@@ -1,6 +1,7 @@
 #pragma once
 
 #include "phollama/engine.hpp"
+#include "phollama/telemetry.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,7 @@ public:
     std::vector<RegisteredModelInfo> list_models() const;
     std::vector<RegisteredModelInfo> list_loaded_models() const;
     std::vector<std::shared_ptr<InferenceEngine>> loaded_engines() const;
+    ModelLoadProgress load_progress() const;
 
     std::string default_model_id() const;
     bool has_model(const std::string& requested_model) const;
@@ -63,6 +65,8 @@ private:
     EngineLoadOptions default_opts_;
     size_t max_loaded_models_ = 2;
     mutable std::mutex mutex_;
+    mutable std::mutex load_mutex_;
+    ModelLoadProgress load_progress_;
     std::vector<Entry> entries_;
     uint64_t tick_ = 0;
 

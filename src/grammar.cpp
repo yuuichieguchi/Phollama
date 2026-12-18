@@ -512,6 +512,7 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
          format == ToolCallFormat::DeepSeekDsmlV41);
     const bool is_dsml_v41 = (format == ToolCallFormat::DeepSeekDsmlV41);
     const bool is_xml = (format == ToolCallFormat::QwenXml);
+    const bool is_mistral_v15 = (format == ToolCallFormat::MistralV15);
 
     const std::string dsml_tok = "｜DSML｜";
     const std::string dsml_block = is_dsml_v41 ? " calls" : "tool_calls";
@@ -618,6 +619,13 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
             }
             cr << "\"</function>\" ws";
             call_rules.push_back(cr.str());
+        } else if (is_mistral_v15) {
+            std::string args_rule = (!lazy && params.is_object())
+                                        ? compiler.compile_subschema("tool-" + std::to_string(idx) + "-args", params)
+                                        : "object";
+            std::string call_rhs =
+                gbnf_literal("[TOOL_CALLS]" + fname + "[ARGS]") + " " + args_rule + " ws";
+            call_rules.push_back(call_rule + " ::= " + call_rhs);
         } else {
             std::string args_rule = (!lazy && params.is_object())
                                         ? compiler.compile_subschema("tool-" + std::to_string(idx) + "-args", params)
@@ -647,6 +655,14 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
             g << call_rules[i].substr(0, sp);
         }
         g << ")+ " << gbnf_literal(dsml_block_close) << " \"\\n\"?\n";
+    } else if (is_mistral_v15) {
+        g << "root ::= (";
+        for (size_t i = 0; i < call_rules.size(); ++i) {
+            if (i > 0) g << " | ";
+            size_t sp = call_rules[i].find(" ::=");
+            g << call_rules[i].substr(0, sp);
+        }
+        g << ")+\n";
     } else {
         g << "root ::= tool-call+\n";
         g << "tool-call ::= \"<tool_call>\" ws (";
@@ -681,6 +697,8 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
             out.trigger_patterns.push_back(dsml_block_open + "\\s*<" + dsml_tok + dsml_invoke);
             out.trigger_patterns.push_back("</think>\\s*(<)$");
             out.trigger_patterns.push_back("</think>[^<]*\\n\\n(<)$");
+        } else if (is_mistral_v15) {
+            out.trigger_patterns.push_back("\\[TOOL_CALLS\\]");
         } else {
             out.trigger_patterns.push_back("<tool_call>");
         }

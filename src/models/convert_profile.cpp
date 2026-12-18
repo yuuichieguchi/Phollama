@@ -189,6 +189,10 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
     std::string mt = convert_ascii_lower(tcfg.at_or_null("model_type").as_string());
     if (mt.empty()) mt = convert_ascii_lower(cfg.at_or_null("model_type").as_string());
 
+    if (cfg.at_or_null("gdp").is_object() &&
+        !cfg.at_or_null("hybrid_layer_pattern").as_string().empty()) {
+        return "nemochonk";
+    }
     for (const auto& ar : archs) {
         if (ar.find("DeepseekV41") != std::string::npos) return "deepseek41";
         if (ar.find("Qwen4") != std::string::npos) return "qwen4exp";
@@ -229,6 +233,7 @@ const ModelConvertProfile& get_model_convert_profile(std::string_view arch) {
     if (arch == "qwen2" || arch == "qwen3") return get_qwen_legacy_convert_profile();
     if (arch == "gemma4") return get_gemma4_convert_profile();
     if (arch == "gemma2" || arch == "gemma3") return get_gemma23_convert_profile();
+    if (arch == "nemochonk") return get_nemochonk_convert_profile();
     if (arch == "llama") return kLlamaProfile;
     return kDefaultProfile;
 }

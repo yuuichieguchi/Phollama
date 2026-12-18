@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -828,6 +829,15 @@ void add_bundle_from_entries(const std::string& base_name_hint,
             ends_with(tname, ".input_scale")) {
             continue;
         }
+        if (ends_with(tname, ".qscale_weight") || ends_with(tname, ".qscale_act")) {
+            const size_t suf_len = ends_with(tname, ".qscale_weight") ? 13 : 10;
+            const std::string wname = tname.substr(0, tname.size() - suf_len) + "weight";
+            auto wit = raw.find(wname);
+            if (wit != raw.end() &&
+                (wit->second.dtype == "BF16" || wit->second.dtype == "F16" || wit->second.dtype == "F32")) {
+                continue;
+            }
+        }
         StQuantBundle b;
         b.quant_type = qt;
         b.weight = ent;
@@ -1107,6 +1117,11 @@ enum class TensorTransform {
     DequantFP8Block32,      // stream & dequantize FP8 E4M3 + 2D UE8M0 block scale -> BF16/F32
     FoldMulF32,             // compute F32 elementwise product of bundle and bundle_b (engram gate)
     ExternalMoeMxfp4,       // stream packed MXFP4 per-expert MoE tensors from SafeTensors
+    SigmoidF32,             // 1 / (1 + exp(-x)) -> F32
+    TwoSigmoidF32,          // 2 / (1 + exp(-x)) -> F32
+    DiagRetentionMixF32,    // [N] retention_logit -> [N, N] diagonal F32 matrix
+    InterleavedHeadReorder, // reshape (n_heads, group_size, -1, cols) -> transpose(0, 1)
+    ConcatConv1dQkv,        // concat q_conv1d, reorder(k_conv1d), reorder(v_conv1d) along rows -> F32
 };
 
 struct VirtualTensorPlan {
@@ -1120,7 +1135,8 @@ struct VirtualTensorPlan {
     TensorTransform xform = TensorTransform::None;
     TensorTransform pre_xform = TensorTransform::None;
     StQuantBundle bundle;
-    StQuantBundle bundle_b;          // second input bundle for ConcatColsBF16 / ConcatRows / FoldMulF32
+    StQuantBundle bundle_b;          // second input bundle for ConcatColsBF16 / ConcatRows / FoldMulF32 / ConcatConv1dQkv
+    StQuantBundle bundle_c;          // third input bundle for ConcatConv1dQkv (v_conv1d)
     size_t concat_cols_a = 0;
     size_t concat_cols_b = 0;
     size_t concat_rows_a = 0;
@@ -1135,6 +1151,9 @@ struct VirtualTensorPlan {
     uint32_t v_num_v_heads = 0;
     uint32_t v_head_dim = 0;
     size_t v_row_offset = 0;
+    uint32_t reorder_n_heads = 0;
+    uint32_t reorder_group_size = 0;
+    float max_forget = 0.1f;
 
     std::vector<float> synthetic_f32;
     std::vector<StQuantBundle> shards;  // for ConcatShardsQ4_0
@@ -1230,11 +1249,37 @@ void build_vhead_perm(uint32_t num_k_heads, uint32_t num_v_heads, uint32_t head_
     }
 }
 
+void reorder_interleaved_head_updates_f32(uint32_t n_heads,
+                                          uint32_t group_size,
+                                          size_t n_rows,
+                                          size_t n_cols,
+                                          std::vector<float>& f32) {
+    if (n_heads == 0 || group_size <= 1 || n_rows % (n_heads * group_size) != 0) {
+        return;
+    }
+    const size_t rows_per_hu = n_rows / (static_cast<size_t>(n_heads) * group_size);
+    std::vector<float> src = f32;
+    const size_t row_bytes = n_cols * sizeof(float);
+    for (size_t h = 0; h < n_heads; ++h) {
+        for (size_t u = 0; u < group_size; ++u) {
+            for (size_t p = 0; p < rows_per_hu; ++p) {
+                const size_t src_r = ((h * group_size) + u) * rows_per_hu + p;
+                const size_t dst_r = ((u * n_heads) + h) * rows_per_hu + p;
+                std::memcpy(f32.data() + dst_r * n_cols, src.data() + src_r * n_cols, row_bytes);
+            }
+        }
+    }
+}
+
 void apply_vhead_f32_transform(const VirtualTensorPlan& plan,
                                TensorTransform xf,
                                size_t n_rows,
                                size_t n_cols,
                                std::vector<float>& f32) {
+    if (xf == TensorTransform::InterleavedHeadReorder) {
+        reorder_interleaved_head_updates_f32(plan.reorder_n_heads, plan.reorder_group_size, n_rows, n_cols, f32);
+        return;
+    }
     if (xf == TensorTransform::VHeadRowReorderFull ||
         xf == TensorTransform::VHeadRowReorderTailV) {
         std::vector<size_t> perm;
@@ -1441,6 +1486,27 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         f32.resize(n_rows * n_cols);
         std::memcpy(f32.data(), f32_a.data(), f32_a.size() * sizeof(float));
         std::memcpy(f32.data() + f32_a.size(), f32_b.data(), f32_b.size() * sizeof(float));
+    } else if (plan.xform == TensorTransform::ConcatConv1dQkv) {
+        const size_t rq = static_cast<size_t>(plan.bundle.weight.shape[0]);
+        const size_t rk = static_cast<size_t>(plan.bundle_b.weight.shape[0]);
+        const size_t rv = static_cast<size_t>(plan.bundle_c.weight.shape[0]);
+        std::vector<float> fq = load_bundle_as_f32(plan.bundle, rq, n_cols, plan.fp8_block_r, plan.fp8_block_c);
+        std::vector<float> fk = load_bundle_as_f32(plan.bundle_b, rk, n_cols, plan.fp8_block_r, plan.fp8_block_c);
+        std::vector<float> fv = load_bundle_as_f32(plan.bundle_c, rv, n_cols, plan.fp8_block_r, plan.fp8_block_c);
+        reorder_interleaved_head_updates_f32(plan.reorder_n_heads, plan.reorder_group_size, rk, n_cols, fk);
+        reorder_interleaved_head_updates_f32(plan.reorder_n_heads, plan.reorder_group_size, rv, n_cols, fv);
+        f32.resize(n_rows * n_cols);
+        std::memcpy(f32.data(), fq.data(), fq.size() * sizeof(float));
+        std::memcpy(f32.data() + fq.size(), fk.data(), fk.size() * sizeof(float));
+        std::memcpy(f32.data() + fq.size() + fk.size(), fv.data(), fv.size() * sizeof(float));
+    } else if (plan.xform == TensorTransform::DiagRetentionMixF32) {
+        // plan.bundle is 1D [n_cols]; output is 2D diagonal [n_cols, n_cols]
+        std::vector<float> logits = load_bundle_as_f32(plan.bundle, 1, n_cols, plan.fp8_block_r, plan.fp8_block_c);
+        f32.assign(n_cols * n_cols, 0.0f);
+        for (size_t i = 0; i < n_cols; ++i) {
+            const float sig_neg = 1.0f / (1.0f + std::exp(logits[i]));
+            f32[i * n_cols + i] = 1.0f - plan.max_forget * sig_neg;
+        }
     } else {
         f32 = load_bundle_as_f32(plan.bundle, src_rows, n_cols, plan.fp8_block_r, plan.fp8_block_c);
     }
@@ -1453,6 +1519,10 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         for (float& v : f32) v += 1.0f;
     } else if (plan.xform == TensorTransform::NegExp) {
         for (float& v : f32) v = -std::exp(v);
+    } else if (plan.xform == TensorTransform::SigmoidF32) {
+        for (float& v : f32) v = 1.0f / (1.0f + std::exp(-v));
+    } else if (plan.xform == TensorTransform::TwoSigmoidF32) {
+        for (float& v : f32) v = 2.0f / (1.0f + std::exp(-v));
     }
 
     apply_vhead_f32_transform(plan, plan.xform, n_rows, n_cols, f32);
@@ -1915,8 +1985,11 @@ struct LoadedSourceModel {
     std::string display_name;
     JsonValue config;
     JsonValue text_config;
+    bool is_mistral_params = false;
     JsonValue tokenizer_json;
     bool has_tokenizer_json = false;
+    JsonValue tekken_json;
+    bool has_tekken_json = false;
     JsonValue tokenizer_config;
     bool has_tokenizer_config = false;
     JsonValue generation_config;
@@ -1954,6 +2027,8 @@ std::string strip_model_prefixes(const std::string& raw, bool& is_skipped) {
         starts_with(s, "image_") || starts_with(s, "model.image_") ||
         starts_with(s, "audio_tower.") || starts_with(s, "model.audio_tower.") ||
         starts_with(s, "model.embed_vision.") || starts_with(s, "model.embed_audio.") ||
+        starts_with(s, "vision_encoder.") || starts_with(s, "patch_merger.") ||
+        starts_with(s, "pre_mm_projector_norm.") || starts_with(s, "vision_language_adapter.") ||
         starts_with(s, "draft.")) {
         is_skipped = true;
         return s;
@@ -1991,7 +2066,11 @@ int extract_layer_index(const std::string& s, std::string& after_layer) {
     return std::stoi(num);
 }
 
-LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool load_tensor_headers) {
+using StageProgressFn = std::function<void(double, std::string_view)>;
+
+LoadedSourceModel load_source_model(const std::string& path_or_manifest,
+                                    bool load_tensor_headers,
+                                    const StageProgressFn& stage_cb = {}) {
     LoadedSourceModel src;
     if (is_regular_file(path_or_manifest) && !ends_with(path_or_manifest, ".safetensors")) {
         OllamaManifestInfo mi;
@@ -2006,13 +2085,6 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         src.total_weight_bytes = mi.total_weight_bytes;
         src.config = JsonValue::parse(read_text_file(mi.json_blobs.at("config.json"), 8 * 1024 * 1024));
 
-        if (mi.json_blobs.count("tokenizer.json")) {
-            src.tokenizer_json = JsonValue::parse(read_text_file(mi.json_blobs.at("tokenizer.json"), 128 * 1024 * 1024));
-            src.has_tokenizer_json = true;
-        } else if (mi.json_blobs.count("tokenizer-compat/tokenizer.json")) {
-            src.tokenizer_json = JsonValue::parse(read_text_file(mi.json_blobs.at("tokenizer-compat/tokenizer.json"), 128 * 1024 * 1024));
-            src.has_tokenizer_json = true;
-        }
         if (mi.json_blobs.count("tokenizer_config.json")) {
             src.tokenizer_config = JsonValue::parse(read_text_file(mi.json_blobs.at("tokenizer_config.json"), 8 * 1024 * 1024));
             src.has_tokenizer_config = true;
@@ -2029,6 +2101,28 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         }
 
         if (load_tensor_headers) {
+            if (stage_cb) {
+                stage_cb(0.01, "reading tokenizer & headers");
+            }
+            std::string tok_blob_path;
+            if (mi.json_blobs.count("tokenizer.json")) {
+                tok_blob_path = mi.json_blobs.at("tokenizer.json");
+            } else if (mi.json_blobs.count("tokenizer-compat/tokenizer.json")) {
+                tok_blob_path = mi.json_blobs.at("tokenizer-compat/tokenizer.json");
+            }
+            std::exception_ptr tok_err;
+            std::thread tok_thread;
+            if (!tok_blob_path.empty()) {
+                tok_thread = std::thread([&]() {
+                    try {
+                        src.tokenizer_json = JsonValue::parse(read_text_file(tok_blob_path, 128 * 1024 * 1024));
+                        src.has_tokenizer_json = true;
+                    } catch (...) {
+                        tok_err = std::current_exception();
+                    }
+                });
+            }
+
             struct ParsedBlob {
                 std::string lname;
                 std::map<std::string, StTensorEntry> raw;
@@ -2060,6 +2154,24 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
                 job_paths.push_back(bpath);
             }
 
+            auto process_blob = [&](size_t idx) {
+                auto& jb = jobs[idx];
+                parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
+                if (jb.kind == ParsedBlob::PleShard) {
+                    int sidx = 0;
+                    size_t pos = jb.lname.rfind("shard_");
+                    if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
+                    std::map<std::string, StQuantBundle> shard_map;
+                    add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
+                    for (auto& [sname, sb] : shard_map) {
+                        jb.ple_shards.emplace_back(sidx, std::move(sb));
+                    }
+                } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
+                    jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
+                }
+            };
+
+            std::atomic<size_t> headers_done{0};
             if (jobs.size() > 8) {
                 const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
                 std::atomic<size_t> next_job{0};
@@ -2073,19 +2185,11 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
                             while (true) {
                                 const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
                                 if (idx >= jobs.size()) break;
-                                auto& jb = jobs[idx];
-                                parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
-                                if (jb.kind == ParsedBlob::PleShard) {
-                                    int sidx = 0;
-                                    size_t pos = jb.lname.rfind("shard_");
-                                    if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
-                                    std::map<std::string, StQuantBundle> shard_map;
-                                    add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
-                                    for (auto& [sname, sb] : shard_map) {
-                                        jb.ple_shards.emplace_back(sidx, std::move(sb));
-                                    }
-                                } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
-                                    jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
+                                process_blob(idx);
+                                const size_t done = headers_done.fetch_add(1, std::memory_order_relaxed) + 1;
+                                if (stage_cb) {
+                                    stage_cb(0.01 + 0.04 * (static_cast<double>(done) / static_cast<double>(jobs.size())),
+                                             "headers " + std::to_string(done) + "/" + std::to_string(jobs.size()));
                                 }
                             }
                         } catch (...) {
@@ -2095,24 +2199,25 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
                     });
                 }
                 for (auto& th : workers) th.join();
+                if (tok_thread.joinable()) tok_thread.join();
                 if (first_err) std::rethrow_exception(first_err);
+                if (tok_err) std::rethrow_exception(tok_err);
             } else {
-                for (size_t idx = 0; idx < jobs.size(); ++idx) {
-                    auto& jb = jobs[idx];
-                    parse_safetensors_header(job_paths[idx], jb.raw, jb.meta);
-                    if (jb.kind == ParsedBlob::PleShard) {
-                        int sidx = 0;
-                        size_t pos = jb.lname.rfind("shard_");
-                        if (pos != std::string::npos) sidx = std::atoi(jb.lname.c_str() + pos + 6);
-                        std::map<std::string, StQuantBundle> shard_map;
-                        add_bundle_from_entries(jb.lname, jb.raw, jb.meta, shard_map);
-                        for (auto& [sname, sb] : shard_map) {
-                            jb.ple_shards.emplace_back(sidx, std::move(sb));
+                try {
+                    for (size_t idx = 0; idx < jobs.size(); ++idx) {
+                        process_blob(idx);
+                        if (stage_cb) {
+                            const size_t done = idx + 1;
+                            stage_cb(0.01 + 0.04 * (static_cast<double>(done) / static_cast<double>(jobs.size())),
+                                     "headers " + std::to_string(done) + "/" + std::to_string(jobs.size()));
                         }
-                    } else if (jb.kind != ParsedBlob::Normal && !jb.raw.empty()) {
-                        jb.ple_i64 = read_i64_tensor_values(jb.raw.begin()->second);
                     }
+                } catch (...) {
+                    if (tok_thread.joinable()) tok_thread.join();
+                    throw;
                 }
+                if (tok_thread.joinable()) tok_thread.join();
+                if (tok_err) std::rethrow_exception(tok_err);
             }
 
             for (auto& jb : jobs) {
@@ -2132,20 +2237,23 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
             }
         }
     } else {
-        // Standard HuggingFace SafeTensors directory (or single .safetensors file inside one)
+        // Standard HuggingFace SafeTensors directory or Mistral params.json directory
         std::string dir = is_dir(path_or_manifest) ? path_or_manifest : parent_path(path_or_manifest);
         src.display_name = base_name(dir);
         std::string cfg_path = join_path(dir, "config.json");
-        src.config = JsonValue::parse(read_text_file(cfg_path, 8 * 1024 * 1024));
-
-        std::string tok_path = join_path(dir, "tokenizer.json");
-        if (!is_regular_file(tok_path)) {
-            std::string compat = join_path(dir, "tokenizer-compat/tokenizer.json");
-            if (is_regular_file(compat)) tok_path = compat;
+        std::string params_path = join_path(dir, "params.json");
+        if (is_regular_file(cfg_path)) {
+            src.config = JsonValue::parse(read_text_file(cfg_path, 8 * 1024 * 1024));
+        } else if (is_regular_file(params_path)) {
+            src.config = JsonValue::parse(read_text_file(params_path, 8 * 1024 * 1024));
+            src.is_mistral_params = true;
+        } else {
+            throw std::runtime_error("Model directory is missing config.json or params.json: " + dir);
         }
-        if (is_regular_file(tok_path)) {
-            src.tokenizer_json = JsonValue::parse(read_text_file(tok_path, 128 * 1024 * 1024));
-            src.has_tokenizer_json = true;
+
+        std::string tmpl_path = join_path(dir, "chat_template.jinja");
+        if (is_regular_file(tmpl_path)) {
+            src.chat_template = read_text_file(tmpl_path, 1024 * 1024);
         }
         std::string tcfg_path = join_path(dir, "tokenizer_config.json");
         if (is_regular_file(tcfg_path)) {
@@ -2177,10 +2285,101 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         std::sort(st_files.begin(), st_files.end());
 
         if (load_tensor_headers) {
+            if (stage_cb) {
+                stage_cb(0.01, "reading tokenizer & headers");
+            }
+            std::string tok_path = join_path(dir, "tokenizer.json");
+            if (!is_regular_file(tok_path)) {
+                std::string compat = join_path(dir, "tokenizer-compat/tokenizer.json");
+                if (is_regular_file(compat)) tok_path = compat;
+            }
+            const bool has_hf_tok = is_regular_file(tok_path);
+            std::string tekken_path = has_hf_tok ? std::string() : join_path(dir, "tekken.json");
+            const bool has_tekken = !has_hf_tok && is_regular_file(tekken_path);
+
+            std::exception_ptr tok_err;
+            std::thread tok_thread;
+            if (has_hf_tok || has_tekken) {
+                tok_thread = std::thread([&]() {
+                    try {
+                        if (has_hf_tok) {
+                            src.tokenizer_json = JsonValue::parse(read_text_file(tok_path, 128 * 1024 * 1024));
+                            src.has_tokenizer_json = true;
+                        } else {
+                            src.tekken_json = JsonValue::parse(read_text_file(tekken_path, 128 * 1024 * 1024));
+                            src.has_tekken_json = true;
+                        }
+                    } catch (...) {
+                        tok_err = std::current_exception();
+                    }
+                });
+            }
+
             std::map<std::string, StTensorEntry> all_raw;
             std::map<std::string, std::string> last_meta;
-            for (const auto& sf : st_files) {
-                parse_safetensors_header(sf, all_raw, last_meta);
+            std::exception_ptr hdr_err;
+            if (st_files.size() > 1) {
+                std::vector<std::map<std::string, StTensorEntry>> per_file_raw(st_files.size());
+                std::vector<std::map<std::string, std::string>> per_file_meta(st_files.size());
+                const size_t n_threads = std::min<size_t>(
+                    st_files.size(),
+                    std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency())));
+                std::atomic<size_t> next_file{0};
+                std::atomic<size_t> headers_done{0};
+                std::mutex err_mtx;
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t wi = 0; wi < n_threads; ++wi) {
+                    workers.emplace_back([&]() {
+                        try {
+                            while (true) {
+                                const size_t idx = next_file.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= st_files.size()) break;
+                                parse_safetensors_header(st_files[idx], per_file_raw[idx], per_file_meta[idx]);
+                                const size_t done = headers_done.fetch_add(1, std::memory_order_relaxed) + 1;
+                                if (stage_cb) {
+                                    stage_cb(0.01 + 0.04 * (static_cast<double>(done) / static_cast<double>(st_files.size())),
+                                             "headers " + std::to_string(done) + "/" + std::to_string(st_files.size()));
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!hdr_err) hdr_err = std::current_exception();
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
+                if (tok_thread.joinable()) tok_thread.join();
+                if (hdr_err) std::rethrow_exception(hdr_err);
+                if (tok_err) std::rethrow_exception(tok_err);
+                for (size_t idx = 0; idx < st_files.size(); ++idx) {
+                    if (idx == 0) {
+                        all_raw = std::move(per_file_raw[0]);
+                    } else {
+                        all_raw.merge(per_file_raw[idx]);
+                        for (auto& kv : per_file_raw[idx]) {
+                            all_raw.insert_or_assign(kv.first, std::move(kv.second));
+                        }
+                    }
+                    for (auto& kv : per_file_meta[idx]) {
+                        last_meta.insert_or_assign(kv.first, std::move(kv.second));
+                    }
+                }
+            } else {
+                try {
+                    for (size_t idx = 0; idx < st_files.size(); ++idx) {
+                        parse_safetensors_header(st_files[idx], all_raw, last_meta);
+                        if (stage_cb) {
+                            stage_cb(0.01 + 0.04 * (static_cast<double>(idx + 1) / static_cast<double>(st_files.size())),
+                                     "headers " + std::to_string(idx + 1) + "/" + std::to_string(st_files.size()));
+                        }
+                    }
+                } catch (...) {
+                    if (tok_thread.joinable()) tok_thread.join();
+                    throw;
+                }
+                if (tok_thread.joinable()) tok_thread.join();
+                if (tok_err) std::rethrow_exception(tok_err);
             }
             add_bundle_from_entries("", all_raw, last_meta, src.bundles);
             // Pull out PLE shard / hash constants / DeepSeek-V4.1 engram embed tables if present in HF layout
@@ -2318,11 +2517,237 @@ int32_t find_token_id_by_value(const JsonValue& tok_json,
     return -1;
 }
 
+std::string base64_decode_bytes(std::string_view in) {
+    static constexpr int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    std::string out;
+    out.reserve((in.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        int8_t d = kDec[c];
+        if (d < 0) continue;
+        val = (val << 6) + static_cast<uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<char>((val >> valb) & 0xFFu));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+std::array<std::string, 256> build_gpt2_bytes_to_unicode_utf8() {
+    std::array<bool, 256> direct{};
+    for (int b = 33; b <= 126; ++b) direct[static_cast<size_t>(b)] = true;
+    for (int b = 161; b <= 172; ++b) direct[static_cast<size_t>(b)] = true;
+    for (int b = 174; b <= 255; ++b) direct[static_cast<size_t>(b)] = true;
+    std::array<std::string, 256> table;
+    uint32_t next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        uint32_t cp = direct[static_cast<size_t>(b)] ? static_cast<uint32_t>(b) : next_cp++;
+        std::string u8;
+        if (cp < 0x80u) {
+            u8.push_back(static_cast<char>(cp));
+        } else {
+            u8.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            u8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+        table[static_cast<size_t>(b)] = std::move(u8);
+    }
+    return table;
+}
+
+std::string tekken_bytes_to_bpe_utf8(std::string_view raw, const std::array<std::string, 256>& table) {
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char c : raw) {
+        out += table[c];
+    }
+    return out;
+}
+
+void write_tekken_tokenizer_kv(KvWriter& gw,
+                               const LoadedSourceModel& src,
+                               const ModelConvertProfile& profile,
+                               uint32_t config_vocab_size) {
+    const JsonValue& cfg = src.tekken_json.at_or_null("config");
+    uint32_t vocab_size = static_cast<uint32_t>(cfg.at_or_null("default_vocab_size").as_int(
+        config_vocab_size > 0 ? static_cast<int64_t>(config_vocab_size) : 262144));
+    uint32_t num_special = static_cast<uint32_t>(cfg.at_or_null("default_num_special_tokens").as_int(1000));
+    if (vocab_size <= num_special) {
+        throw std::runtime_error("Invalid tekken.json vocab_size / num_special_tokens");
+    }
+    const uint32_t num_vocab = vocab_size - num_special;
+    const std::string pattern = cfg.at_or_null("pattern").as_string();
+
+    std::vector<std::string> tokens(vocab_size);
+    std::vector<float> scores(vocab_size, 0.0f);
+    std::vector<int32_t> toktypes(vocab_size, kTokenNormal);
+
+    int32_t bos_id = 1;
+    int32_t eos_id = 2;
+    int32_t unk_id = 0;
+    int32_t pad_id = -1;
+
+    for (uint32_t i = 0; i < num_special; ++i) {
+        tokens[i] = "<SPECIAL_" + std::to_string(i) + ">";
+        toktypes[i] = kTokenControl;
+    }
+    const JsonValue& sp_arr = src.tekken_json.at_or_null("special_tokens");
+    if (sp_arr.is_array()) {
+        for (const auto& entry : sp_arr.as_array()) {
+            int64_t rk = entry.at_or_null("rank").as_int(-1);
+            if (rk < 0 || rk >= static_cast<int64_t>(num_special)) continue;
+            std::string ts = entry.at_or_null("token_str").as_string();
+            tokens[static_cast<size_t>(rk)] = ts;
+            toktypes[static_cast<size_t>(rk)] = kTokenControl;
+            if (ts == "<s>") bos_id = static_cast<int32_t>(rk);
+            else if (ts == "</s>") eos_id = static_cast<int32_t>(rk);
+            else if (ts == "<unk>") unk_id = static_cast<int32_t>(rk);
+            else if (ts == "<pad>") pad_id = static_cast<int32_t>(rk);
+        }
+    }
+    if (pad_id < 0) pad_id = eos_id;
+
+    const auto b2u_table = build_gpt2_bytes_to_unicode_utf8();
+    std::vector<std::string> raw_by_rank(num_vocab);
+    std::vector<std::string> b2u_by_rank(num_vocab);
+
+    const JsonValue& vb_arr = src.tekken_json.at_or_null("vocab");
+    if (!vb_arr.is_array()) {
+        throw std::runtime_error("tekken.json missing 'vocab' array");
+    }
+    for (const auto& entry : vb_arr.as_array()) {
+        int64_t rk = entry.at_or_null("rank").as_int(-1);
+        if (rk < 0 || rk >= static_cast<int64_t>(num_vocab)) continue;
+        std::string raw = base64_decode_bytes(entry.at_or_null("token_bytes").as_string());
+        std::string b2u = tekken_bytes_to_bpe_utf8(raw, b2u_table);
+        raw_by_rank[static_cast<size_t>(rk)] = std::move(raw);
+        b2u_by_rank[static_cast<size_t>(rk)] = b2u;
+        tokens[num_special + static_cast<size_t>(rk)] = std::move(b2u);
+        toktypes[num_special + static_cast<size_t>(rk)] = kTokenNormal;
+    }
+
+    std::unordered_map<std::string_view, uint32_t> raw_to_rank;
+    raw_to_rank.reserve(num_vocab * 2);
+    for (uint32_t i = 0; i < num_vocab; ++i) {
+        if (!raw_by_rank[i].empty()) {
+            raw_to_rank.emplace(std::string_view(raw_by_rank[i]), i);
+        }
+    }
+
+    std::vector<std::string> merges;
+    auto append_token_merges = [&](uint32_t i,
+                                   std::vector<std::string>& dst,
+                                   std::vector<std::pair<uint32_t, uint32_t>>& local_splits) {
+        std::string_view tok = raw_by_rank[i];
+        if (tok.size() < 2) return;
+        local_splits.clear();
+        for (size_t j = 1; j < tok.size(); ++j) {
+            auto it_l = raw_to_rank.find(tok.substr(0, j));
+            if (it_l == raw_to_rank.end()) continue;
+            auto it_r = raw_to_rank.find(tok.substr(j));
+            if (it_r == raw_to_rank.end()) continue;
+            local_splits.emplace_back(it_l->second, it_r->second);
+        }
+        std::sort(local_splits.begin(), local_splits.end());
+        for (const auto& [lr, rr] : local_splits) {
+            std::string m;
+            m.reserve(b2u_by_rank[lr].size() + 1 + b2u_by_rank[rr].size());
+            m += b2u_by_rank[lr];
+            m.push_back(' ');
+            m += b2u_by_rank[rr];
+            dst.push_back(std::move(m));
+        }
+    };
+
+    if (num_vocab > 2048) {
+        const uint32_t span = num_vocab - 256;
+        const size_t n_threads = std::min<size_t>(
+            8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+        std::vector<std::vector<std::string>> chunk_merges(n_threads);
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (size_t ti = 0; ti < n_threads; ++ti) {
+            const uint32_t b_i = 256 + static_cast<uint32_t>((static_cast<uint64_t>(span) * ti) / n_threads);
+            const uint32_t e_i = 256 + static_cast<uint32_t>((static_cast<uint64_t>(span) * (ti + 1)) / n_threads);
+            workers.emplace_back([&, ti, b_i, e_i]() {
+                chunk_merges[ti].reserve(static_cast<size_t>(e_i - b_i) * 2);
+                std::vector<std::pair<uint32_t, uint32_t>> local_splits;
+                for (uint32_t i = b_i; i < e_i; ++i) {
+                    append_token_merges(i, chunk_merges[ti], local_splits);
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        size_t total_merges = 0;
+        for (const auto& cm : chunk_merges) total_merges += cm.size();
+        merges.reserve(total_merges);
+        for (auto& cm : chunk_merges) {
+            for (auto& m : cm) {
+                merges.push_back(std::move(m));
+            }
+        }
+    } else {
+        merges.reserve(num_vocab * 2);
+        std::vector<std::pair<uint32_t, uint32_t>> local_splits;
+        for (uint32_t i = 256; i < num_vocab; ++i) {
+            append_token_merges(i, merges, local_splits);
+        }
+    }
+
+    const bool has_num3 =
+        (pattern.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))") != std::string::npos);
+
+    gw.add_kv_string("tokenizer.ggml.model", "gpt2");
+    gw.add_kv_string("tokenizer.ggml.pre", has_num3 ? "tekken-num3" : "tekken");
+    gw.add_kv_array_str("tokenizer.ggml.tokens", tokens);
+    gw.add_kv_array_f32("tokenizer.ggml.scores", scores);
+    gw.add_kv_array_i32("tokenizer.ggml.token_type", toktypes);
+    if (!merges.empty()) {
+        gw.add_kv_array_str("tokenizer.ggml.merges", merges);
+    }
+    gw.add_kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(bos_id));
+    gw.add_kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(eos_id));
+    gw.add_kv_u32("tokenizer.ggml.unknown_token_id", static_cast<uint32_t>(unk_id));
+    gw.add_kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(pad_id));
+    gw.add_kv_bool("tokenizer.ggml.add_bos_token", true);
+    gw.add_kv_bool("tokenizer.ggml.add_eos_token", false);
+
+    if (!src.chat_template.empty()) {
+        gw.add_kv_string("tokenizer.chat_template", src.chat_template);
+    } else if (!profile.fallback_chat_template().empty()) {
+        gw.add_kv_string("tokenizer.chat_template", std::string(profile.fallback_chat_template()));
+    }
+}
+
 void write_tokenizer_kv(KvWriter& gw,
                         const LoadedSourceModel& src,
                         const ModelConvertProfile& profile,
                         uint32_t config_vocab_size,
                         std::vector<int32_t>* out_dsv41_token_map = nullptr) {
+    if (!src.has_tokenizer_json && src.has_tekken_json) {
+        write_tekken_tokenizer_kv(gw, src, profile, config_vocab_size);
+        return;
+    }
     if (!src.has_tokenizer_json) {
         throw std::runtime_error("Model is missing tokenizer.json");
     }
@@ -2703,6 +3128,19 @@ size_t get_stderr_tty_cols() {
     return 80;
 }
 
+std::string format_progress_bar_12(double ratio, int& pct_out) {
+    const double clamped = std::clamp(ratio, 0.0, 1.0);
+    pct_out = static_cast<int>(std::round(clamped * 100.0));
+    constexpr int kBar = 12;
+    const int filled = static_cast<int>(std::round(clamped * kBar));
+    std::string bar(kBar, ' ');
+    for (int i = 0; i < kBar; ++i) {
+        if (i < filled) bar[static_cast<size_t>(i)] = '=';
+        else if (i == filled && pct_out < 100) bar[static_cast<size_t>(i)] = '>';
+    }
+    return bar;
+}
+
 std::string format_load_progress(const std::string& label,
                                  double ratio,
                                  size_t moe_done,
@@ -2714,15 +3152,8 @@ std::string format_load_progress(const std::string& label,
                                  size_t dense_done,
                                  size_t dense_total,
                                  size_t max_cols) {
-    const double clamped = std::clamp(ratio, 0.0, 1.0);
-    const int pct = static_cast<int>(std::round(clamped * 100.0));
-    constexpr int kBar = 12;
-    const int filled = static_cast<int>(std::round(clamped * kBar));
-    std::string bar(kBar, ' ');
-    for (int i = 0; i < kBar; ++i) {
-        if (i < filled) bar[static_cast<size_t>(i)] = '=';
-        else if (i == filled && pct < 100) bar[static_cast<size_t>(i)] = '>';
-    }
+    int pct = 0;
+    const std::string bar = format_progress_bar_12(ratio, pct);
 
     char buf[256];
     if (moe_done > 0 && moe_total > 0) {
@@ -2780,6 +3211,71 @@ std::string format_load_progress(const std::string& label,
     }
     return out;
 }
+
+class LoadPhaseProgress {
+public:
+    explicit LoadPhaseProgress(std::string label)
+        : label_(label.empty() ? std::string("model") : std::move(label)),
+#if !defined(_WIN32)
+          is_tty_(::isatty(STDERR_FILENO) != 0)
+#else
+          is_tty_(false)
+#endif
+    {}
+
+    ~LoadPhaseProgress() { clear(); }
+
+    void update(double ratio, std::string_view detail, bool force = false) {
+        report_load_progress(detail, std::clamp(ratio, 0.0, 0.99));
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (is_tty_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!force && printed_ && detail == last_stage_ &&
+                last_print_.time_since_epoch().count() != 0 &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_print_).count() < 80) {
+                return;
+            }
+            last_print_ = now;
+            last_stage_ = std::string(detail);
+            int pct = 0;
+            const std::string bar = format_progress_bar_12(std::clamp(ratio, 0.0, 0.99), pct);
+            pct = std::clamp(pct, 0, 99);
+            const size_t max_cols = std::max<size_t>(1, get_stderr_tty_cols() - 1);
+            std::string line = "Loading (" + label_ + ") [" + bar + "] " + std::to_string(pct) + "%";
+            if (!detail.empty()) {
+                line += " (" + std::string(detail) + ")";
+            }
+            if (line.size() > max_cols) {
+                line.resize(max_cols);
+            }
+            std::fprintf(stderr, "\r\x1b[2K%s", line.c_str());
+            std::fflush(stderr);
+            printed_ = true;
+        } else if (!non_tty_announced_) {
+            non_tty_announced_ = true;
+            std::fprintf(stderr, "[phollama] Loading %s...\n", label_.c_str());
+            std::fflush(stderr);
+        }
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (is_tty_ && printed_) {
+            std::fprintf(stderr, "\r\x1b[2K");
+            std::fflush(stderr);
+            printed_ = false;
+        }
+    }
+
+private:
+    std::string label_;
+    bool is_tty_ = false;
+    bool printed_ = false;
+    bool non_tty_announced_ = false;
+    std::string last_stage_;
+    std::chrono::steady_clock::time_point last_print_{};
+    std::mutex mtx_;
+};
 } // namespace
 #endif
 
@@ -2878,7 +3374,10 @@ std::string select_auto_moe_quant_mode(uint64_t moe_elements,
 
 bool is_huggingface_safetensors_dir(const std::string& path) {
     if (!is_dir(path)) return false;
-    if (!is_regular_file(join_path(path, "config.json"))) return false;
+    if (!is_regular_file(join_path(path, "config.json")) &&
+        !is_regular_file(join_path(path, "params.json"))) {
+        return false;
+    }
     DIR* d = ::opendir(path.c_str());
     if (!d) return false;
     bool found_st = false;
@@ -3038,7 +3537,8 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               ModelFormat fmt,
                                               bool is_safetensors_origin,
                                               uint64_t weight_bytes,
-                                              uint64_t total_ram_bytes) {
+                                              uint64_t total_ram_bytes,
+                                              std::string_view arch) {
     SmartLoadTuneResult out;
     if (weight_bytes == 0 || total_ram_bytes == 0) {
         return out;
@@ -3046,7 +3546,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
 
     std::vector<std::string> applied_items;
 
-    const bool st_ultra_moe = is_safetensors_origin && (weight_bytes >= total_ram_bytes * 3ULL);
+    const bool profile_ext_moe =
+        !arch.empty() && get_model_convert_profile(arch).requires_external_moe_cache();
+    const bool st_ultra_moe =
+        is_safetensors_origin &&
+        (weight_bytes >= total_ram_bytes * 3ULL || profile_ext_moe);
     const bool gguf_ultra_moe = !is_safetensors_origin &&
                                 (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
                                 (weight_bytes >= total_ram_bytes * 2ULL);
@@ -3218,8 +3722,17 @@ ModelMetadata probe_safetensors_metadata(const std::string& path, const std::str
     meta.supports_prefix_cache = true;
     meta.default_sampling = extract_model_sampling_defaults(src);
     meta.extra_details["backend"] = "llama.cpp";
-    uint32_t n_blocks = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers"}, 0));
+    uint32_t n_blocks = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers", "n_layers"}, 0));
     uint32_t n_exp = static_cast<uint32_t>(get_hparam_int(src, {"n_routed_experts", "num_experts", "num_local_experts"}, 0));
+    ConvertProbeExtras pe;
+    pe.n_blocks = n_blocks;
+    pe.n_experts = n_exp;
+    get_model_convert_profile(arch).refine_probe_metadata(src.config, src.text_config, pe);
+    n_blocks = pe.n_blocks;
+    n_exp = pe.n_experts;
+    if (!pe.quantization.empty()) {
+        meta.quantization = pe.quantization;
+    }
     if (n_blocks > 0) meta.extra_details["block_count"] = static_cast<int64_t>(n_blocks);
     if (n_exp > 0) {
         meta.extra_details["expert_count"] = static_cast<int64_t>(n_exp);
@@ -3383,46 +3896,74 @@ void read_fp8_block_size(const LoadedSourceModel& src, size_t& block_r, size_t& 
     }
 }
 
-void append_dsv41_expert_plans(
+void append_single_mxfp4_expert_proj(
     std::vector<VirtualTensorPlan>& plans,
-    std::vector<std::array<std::vector<std::pair<uint32_t, StQuantBundle>>, 3>>& experts_by_layer,
+    size_t layer_idx,
+    std::vector<std::pair<uint32_t, StQuantBundle>>& exps,
+    std::string_view gguf_suffix,
+    bool is_down_proj,
+    size_t n_trunk_layers,
     bool native_mlx,
     const std::string& moe_quant) {
-    static constexpr const char* kProjNames[3] = {
-        "ffn_gate_exps.weight",
-        "ffn_down_exps.weight",
-        "ffn_up_exps.weight",
-    };
+    if (exps.empty()) return;
+    std::sort(exps.begin(), exps.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    const std::vector<uint64_t> one_dims = gguf_dims_for_bundle(exps.front().second);
+    if (one_dims.size() != 2) {
+        throw std::runtime_error("Unexpected MXFP4 expert tensor rank");
+    }
+    VirtualTensorPlan ep;
+    ep.gguf_name = "blk." + std::to_string(layer_idx) + "." + std::string(gguf_suffix);
+    ep.gguf_dims = {one_dims[0], one_dims[1], static_cast<uint64_t>(exps.size())};
+    ep.is_mtp = (layer_idx >= n_trunk_layers);
+    uint32_t ext_qtype = kGgmlTypeMXFP4;
+    size_t ext_blck = 32;
+    if (native_mlx && moe_quant != "none" && moe_quant != "auto" &&
+        resolve_moe_quant_type(moe_quant, is_down_proj, ext_qtype, ext_blck) &&
+        (one_dims[0] % ext_blck == 0)) {
+        ep.ggml_type = ext_qtype;
+    } else {
+        ep.ggml_type = kGgmlTypeMXFP4;
+    }
+    ep.xform = TensorTransform::ExternalMoeMxfp4;
+    ep.experts.reserve(exps.size());
+    for (auto& [eid, eb] : exps) {
+        (void)eid;
+        ep.experts.push_back(std::move(eb));
+    }
+    push_plan_with_bytes(plans, std::move(ep));
+}
+
+template <size_t NProj>
+void append_mxfp4_expert_plans(
+    std::vector<VirtualTensorPlan>& plans,
+    std::vector<std::array<std::vector<std::pair<uint32_t, StQuantBundle>>, NProj>>& experts_by_layer,
+    const std::array<const char*, NProj>& proj_names,
+    size_t down_proj_idx,
+    size_t n_trunk_layers,
+    bool native_mlx,
+    const std::string& moe_quant) {
     for (size_t il = 0; il < experts_by_layer.size(); ++il) {
-        for (size_t proj = 0; proj < 3; ++proj) {
-            auto& exps = experts_by_layer[il][proj];
-            if (exps.empty()) continue;
-            std::sort(exps.begin(), exps.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            const std::vector<uint64_t> one_dims = gguf_dims_for_bundle(exps.front().second);
-            if (one_dims.size() != 2) {
-                throw std::runtime_error("Unexpected DeepSeek-V4.1 expert tensor rank");
-            }
-            VirtualTensorPlan ep;
-            ep.gguf_name = "blk." + std::to_string(il) + "." + kProjNames[proj];
-            ep.gguf_dims = {one_dims[0], one_dims[1], static_cast<uint64_t>(exps.size())};
-            uint32_t ext_qtype = kGgmlTypeMXFP4;
-            size_t ext_blck = 32;
-            const bool is_down_proj = (proj == 1);
-            if (native_mlx && moe_quant != "none" && moe_quant != "auto" &&
-                resolve_moe_quant_type(moe_quant, is_down_proj, ext_qtype, ext_blck) &&
-                (one_dims[0] % ext_blck == 0)) {
-                ep.ggml_type = ext_qtype;
-            } else {
-                ep.ggml_type = kGgmlTypeMXFP4;
-            }
-            ep.xform = TensorTransform::ExternalMoeMxfp4;
-            ep.experts.reserve(exps.size());
-            for (auto& [eid, eb] : exps) {
-                (void)eid;
-                ep.experts.push_back(std::move(eb));
-            }
-            push_plan_with_bytes(plans, std::move(ep));
+        for (size_t proj = 0; proj < NProj; ++proj) {
+            append_single_mxfp4_expert_proj(
+                plans, il, experts_by_layer[il][proj], proj_names[proj],
+                proj == down_proj_idx, n_trunk_layers, native_mlx, moe_quant);
+        }
+    }
+}
+
+void append_mxfp4_expert_plans_dynamic(
+    std::vector<VirtualTensorPlan>& plans,
+    std::vector<std::vector<std::vector<std::pair<uint32_t, StQuantBundle>>>>& experts_by_layer,
+    const std::vector<ConvertStackedExpertProj>& proj_specs,
+    size_t n_trunk_layers,
+    bool native_mlx,
+    const std::string& moe_quant) {
+    for (size_t il = 0; il < experts_by_layer.size(); ++il) {
+        for (size_t proj = 0; proj < proj_specs.size() && proj < experts_by_layer[il].size(); ++proj) {
+            append_single_mxfp4_expert_proj(
+                plans, il, experts_by_layer[il][proj], proj_specs[proj].gguf_suffix,
+                proj_specs[proj].is_down_proj, n_trunk_layers, native_mlx, moe_quant);
         }
     }
 }
@@ -3470,23 +4011,24 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     bool native_mlx,
     bool include_mtp,
     const std::string& moe_quant = "none",
-    const std::string& dense_quant = "none") {
+    const std::string& dense_quant = "none",
+    const StageProgressFn& stage_cb = {}) {
 
     const ModelConvertProfile& profile = get_model_convert_profile(arch);
 
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
-    uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
-    uint32_t n_layers = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers"}, 0));
-    uint32_t n_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_attention_heads"}, 0));
-    uint32_t n_kv_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_key_value_heads"},
+    uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size", "dim"}, 0));
+    uint32_t n_layers = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers", "n_layers"}, 0));
+    uint32_t n_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_attention_heads", "n_heads"}, 0));
+    uint32_t n_kv_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_key_value_heads", "n_kv_heads"},
                                                                profile.default_kv_heads(n_heads)));
-    uint32_t n_ff = static_cast<uint32_t>(get_hparam_int(src, {"intermediate_size"}, 0));
+    uint32_t n_ff = static_cast<uint32_t>(get_hparam_int(src, {"intermediate_size", "hidden_dim"}, 0));
     if (n_ff == 0) {
         uint32_t fb_ff = profile.fallback_ff_length(src.config, src.text_config);
         if (fb_ff > 0) n_ff = fb_ff;
     }
     uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
-    float rms_eps = static_cast<float>(get_hparam_double(src, {"rms_norm_eps"}, 1e-6));
+    float rms_eps = static_cast<float>(get_hparam_double(src, {"rms_norm_eps", "norm_eps"}, 1e-6));
     uint32_t head_dim = static_cast<uint32_t>(get_hparam_int(src, {"head_dim"}, n_heads > 0 ? (n_embd / n_heads) : 128));
 
     size_t fp8_block_r = 32;
@@ -3515,17 +4057,24 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     }
 
     uint32_t n_mtp_layers = 0;
+    const std::string_view mtp_layer_pfx = profile.mtp_layer_prefix();
     if (include_mtp) {
         bool has_mtp_tensors = false;
+        const std::string mtp0_pfx = std::string(mtp_layer_pfx) + "0.";
         for (const auto& [raw_name, _] : src.bundles) {
             bool skipped = false;
             std::string st = strip_model_prefixes(raw_name, skipped);
-            if (!skipped && starts_with(st, "mtp.layers.0.")) {
+            if (!skipped && starts_with(st, mtp0_pfx)) {
                 has_mtp_tensors = true;
                 break;
             }
         }
         n_mtp_layers = profile.detect_mtp_layers(src.config, src.text_config, include_mtp, has_mtp_tensors);
+    }
+
+    const ConvertLayerLayout custom_layout = profile.build_layer_layout(src.config, src.text_config, n_mtp_layers);
+    if (custom_layout.active && custom_layout.n_trunk_blocks > 0) {
+        n_layers = custom_layout.n_trunk_blocks;
     }
 
     gw.add_kv_string("general.architecture", arch);
@@ -3573,11 +4122,13 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     profile.write_attention_and_rope_kv(gw, meta_in);
     profile.write_arch_extra_kv(gw, meta_in, extra_meta);
 
+    if (stage_cb) stage_cb(0.06, "building tokenizer");
     std::vector<int32_t> dsv41_token_map;
     write_tokenizer_kv(gw, src, profile, vocab_size,
                        !extra_meta.engram_layers.empty() ? &dsv41_token_map : nullptr);
     profile.write_post_tokenizer_kv(gw, meta_in, extra_meta, dsv41_token_map);
 
+    if (stage_cb) stage_cb(0.08, "planning tensors");
     // Build tensor plans
     std::vector<VirtualTensorPlan> plans;
     auto push_plan = [&](VirtualTensorPlan p) {
@@ -3753,13 +4304,20 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     if (dsv41_layout) {
         dsv41_experts.resize(n_layers);
     }
+    const std::vector<ConvertStackedExpertProj> stacked_exp_projs = profile.stacked_expert_projs();
+    std::vector<std::vector<std::vector<std::pair<uint32_t, StQuantBundle>>>> custom_experts;
+    if (!stacked_exp_projs.empty()) {
+        custom_experts.assign(
+            n_layers + n_mtp_layers,
+            std::vector<std::vector<std::pair<uint32_t, StQuantBundle>>>(stacked_exp_projs.size()));
+    }
 
     for (const auto& [raw_name, b] : src.bundles) {
         bool skipped = false;
         std::string s = strip_model_prefixes(raw_name, skipped);
         if (skipped) continue;
 
-        const bool cur_mtp = starts_with(s, "mtp.");
+        const bool cur_mtp = starts_with(s, "mtp.") || starts_with(s, "mtp_");
         if (cur_mtp && n_mtp_layers == 0) continue;
 
         auto push_cur_plan = [&](VirtualTensorPlan p) {
@@ -3796,12 +4354,18 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             }
             p.ggml_type = choose_ggml_type(b, is_norm || xf == TensorTransform::NormPlusOne ||
                                                   xf == TensorTransform::NegExp ||
+                                                  xf == TensorTransform::SigmoidF32 ||
+                                                  xf == TensorTransform::TwoSigmoidF32 ||
+                                                  xf == TensorTransform::DiagRetentionMixF32 ||
                                                   xf == TensorTransform::SqueezeTo2D,
                                            is_embd, is_gate, native_mlx, col_align_req);
             p.xform = xf;
             p.bundle = b;
             p.fp8_block_r = fp8_block_r;
             p.fp8_block_c = fp8_block_c;
+            p.reorder_n_heads = custom_layout.reorder_n_heads;
+            p.reorder_group_size = custom_layout.reorder_group_size;
+            p.max_forget = custom_layout.mix_max_forget;
             if (xf == TensorTransform::VHeadRowReorderFull ||
                 xf == TensorTransform::VHeadRowReorderTailV ||
                 xf == TensorTransform::VHeadColReorder) {
@@ -3820,12 +4384,15 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                  xf == TensorTransform::DequantFP8Block32 ||
                  xf == TensorTransform::VHeadRowReorderFull ||
                  xf == TensorTransform::VHeadRowReorderTailV ||
-                 xf == TensorTransform::VHeadColReorder);
+                 xf == TensorTransform::VHeadColReorder ||
+                 xf == TensorTransform::InterleavedHeadReorder);
             const bool src_quantizable =
                 (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" || b.quant_type == "fp8_block32") ||
                 (b.quant_type.empty() &&
                  (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
-            const bool sensitive = is_precision_sensitive_dense_tensor(gname, is_embd);
+            const bool sensitive =
+                is_precision_sensitive_dense_tensor(gname, is_embd) ||
+                profile.is_precision_sensitive_dense_tensor(gname);
             const bool is_4bit_dense = (dense_quant == "q4_0" || dense_quant == "q4_k");
             const bool already_compact_quant =
                 (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" ||
@@ -3847,6 +4414,21 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             add_cur_nvfp4_scale_if_needed(gname, b, wtype, wdims);
         };
 
+        auto to_tensor_transform = [&](ConvertTailTransform ct, bool is_recr_blk) {
+            switch (ct) {
+                case ConvertTailTransform::NegExp: return TensorTransform::NegExp;
+                case ConvertTailTransform::SigmoidF32: return TensorTransform::SigmoidF32;
+                case ConvertTailTransform::TwoSigmoidF32: return TensorTransform::TwoSigmoidF32;
+                case ConvertTailTransform::InterleavedHeadReorder: return TensorTransform::InterleavedHeadReorder;
+                case ConvertTailTransform::InterleavedHeadReorderIfRecurrent:
+                    return is_recr_blk ? TensorTransform::InterleavedHeadReorder : TensorTransform::None;
+                case ConvertTailTransform::DiagRetentionMixF32:
+                case ConvertTailTransform::None:
+                default:
+                    return TensorTransform::None;
+            }
+        };
+
         const std::string_view extra_emb = profile.extra_embed_tensor_name();
         if (s == "embed_tokens.weight" || (!extra_emb.empty() && s == extra_emb)) {
             make_std("token_embd.weight", TensorTransform::None, false, true);
@@ -3862,6 +4444,18 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                      qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
             continue;
         }
+        {
+            const bool is_mtp_global =
+                cur_mtp && !starts_with(s, mtp_layer_pfx);
+            ConvertLayerTailMapping gm;
+            if (profile.lookup_custom_global_tensor(s, is_mtp_global, gm) && gm.gguf_suffix) {
+                const std::string gname = is_mtp_global
+                    ? ("blk." + std::to_string(n_layers) + ".nextn." + gm.gguf_suffix)
+                    : std::string(gm.gguf_suffix);
+                make_std(gname, to_tensor_transform(gm.transform, false), gm.is_norm, false, gm.is_gate);
+                continue;
+            }
+        }
         if (s == "hyper_connection_mixer.hc_norm.weight") {
             make_std("output_hc_norm.weight", TensorTransform::NormPlusOne, true);
             continue;
@@ -3875,7 +4469,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             continue;
         }
 
-        if (cur_mtp && !starts_with(s, "mtp.layers.")) {
+        if (cur_mtp && !starts_with(s, mtp_layer_pfx)) {
             if (!profile.supports_mtp_global_tensors() || n_mtp_layers == 0) continue;
             const std::string nextn_pfx = "blk." + std::to_string(n_layers) + ".nextn.";
             if (s == "mtp.fc_embedding.weight") {
@@ -3943,16 +4537,94 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         std::string tail;
         int il = -1;
         bool is_mtp_layer = false;
-        if (starts_with(s, "mtp.layers.")) {
-            int mtp_idx = extract_mtp_layer_index(s, tail);
+        if (!mtp_layer_pfx.empty() && starts_with(s, mtp_layer_pfx)) {
+            int mtp_idx = -1;
+            if (mtp_layer_pfx == "mtp.layers.") {
+                mtp_idx = extract_mtp_layer_index(s, tail);
+            } else {
+                const size_t dot = s.find('.', mtp_layer_pfx.size());
+                if (dot != std::string::npos && dot > mtp_layer_pfx.size()) {
+                    mtp_idx = std::stoi(s.substr(mtp_layer_pfx.size(), dot - mtp_layer_pfx.size()));
+                    tail = s.substr(dot + 1);
+                }
+            }
             if (mtp_idx < 0 || static_cast<uint32_t>(mtp_idx) >= n_mtp_layers) continue;
             il = static_cast<int>(n_layers) + mtp_idx;
             is_mtp_layer = true;
         } else {
             il = extract_layer_index(s, tail);
             if (il < 0) continue;
+            if (!custom_layout.raw_to_block_id.empty()) {
+                if (static_cast<size_t>(il) >= custom_layout.raw_to_block_id.size()) continue;
+                il = custom_layout.raw_to_block_id[static_cast<size_t>(il)];
+            }
         }
         std::string pfx = "blk." + std::to_string(il) + ".";
+
+        if (custom_layout.active) {
+            if (!custom_experts.empty()) {
+                uint32_t eid = 0;
+                size_t proj = 0;
+                if (profile.parse_stacked_expert_tail(tail, eid, proj)) {
+                    if (il >= 0 && static_cast<size_t>(il) < custom_experts.size() &&
+                        proj < custom_experts[static_cast<size_t>(il)].size()) {
+                        custom_experts[static_cast<size_t>(il)][proj].emplace_back(eid, b);
+                    }
+                    continue;
+                }
+            }
+            {
+                std::string_view k_tail, v_tail, gguf_sfx;
+                if (profile.lookup_conv1d_qkv_triplet(tail, k_tail, v_tail, gguf_sfx)) {
+                    const std::string layer_pfx = s.substr(0, s.size() - tail.size());
+                    auto kit = stripped_bundles.find(layer_pfx + std::string(k_tail));
+                    auto vit = stripped_bundles.find(layer_pfx + std::string(v_tail));
+                    if (kit == stripped_bundles.end() || vit == stripped_bundles.end()) {
+                        throw std::runtime_error("Missing paired k/v conv1d tensor for " + s);
+                    }
+                    const auto dq = gguf_dims_for_bundle(b);
+                    const auto dk = gguf_dims_for_bundle(*kit->second);
+                    const auto dv = gguf_dims_for_bundle(*vit->second);
+                    VirtualTensorPlan cp;
+                    cp.gguf_name = pfx + std::string(gguf_sfx);
+                    cp.gguf_dims = {dq[0], dq[1] + dk[1] + dv[1]};
+                    cp.ggml_type = kGgmlTypeF32;
+                    cp.xform = TensorTransform::ConcatConv1dQkv;
+                    cp.bundle = b;
+                    cp.bundle_b = *kit->second;
+                    cp.bundle_c = *vit->second;
+                    cp.reorder_n_heads = custom_layout.reorder_n_heads;
+                    cp.reorder_group_size = custom_layout.reorder_group_size;
+                    push_cur_plan(std::move(cp));
+                    continue;
+                }
+            }
+            if (profile.is_ignored_layer_tail(tail)) {
+                continue;
+            }
+            const bool is_recr_blk =
+                (static_cast<size_t>(il) < custom_layout.block_is_recurrent.size()) &&
+                (custom_layout.block_is_recurrent[static_cast<size_t>(il)] != 0);
+            ConvertLayerTailMapping sp;
+            if (profile.lookup_custom_layer_tail(tail, sp) && sp.gguf_suffix) {
+                if (sp.transform == ConvertTailTransform::DiagRetentionMixF32) {
+                    const uint64_t ns = b.weight.shape.empty() ? 3ULL : static_cast<uint64_t>(b.weight.shape[0]);
+                    VirtualTensorPlan mp;
+                    mp.gguf_name = pfx + sp.gguf_suffix;
+                    mp.gguf_dims = {ns, ns};
+                    mp.ggml_type = kGgmlTypeF32;
+                    mp.xform = TensorTransform::DiagRetentionMixF32;
+                    mp.bundle = b;
+                    mp.max_forget = custom_layout.mix_max_forget;
+                    push_cur_plan(std::move(mp));
+                } else {
+                    make_std(pfx + sp.gguf_suffix,
+                             to_tensor_transform(sp.transform, is_recr_blk),
+                             sp.is_norm, false, sp.is_gate);
+                }
+            }
+            continue;
+        }
 
         if (dsv41_layout) {
             if (collect_dsv41_expert_bundle(tail, il, b, dsv41_experts)) {
@@ -4248,7 +4920,15 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     }
 
     if (dsv41_layout) {
-        append_dsv41_expert_plans(plans, dsv41_experts, native_mlx, moe_quant);
+        static constexpr std::array<const char*, 3> kDsv41Projs = {
+            "ffn_gate_exps.weight",
+            "ffn_down_exps.weight",
+            "ffn_up_exps.weight",
+        };
+        append_mxfp4_expert_plans(plans, dsv41_experts, kDsv41Projs, 1, n_layers, native_mlx, moe_quant);
+    }
+    if (!stacked_exp_projs.empty()) {
+        append_mxfp4_expert_plans_dynamic(plans, custom_experts, stacked_exp_projs, n_layers, native_mlx, moe_quant);
     }
 
     return plans;
@@ -4413,12 +5093,23 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
         }
     }
 
-    append_dsv41_expert_plans(plans, dspark_experts, true, moe_quant);
+    static constexpr std::array<const char*, 3> kDsparkProjs = {
+        "ffn_gate_exps.weight",
+        "ffn_down_exps.weight",
+        "ffn_up_exps.weight",
+    };
+    append_mxfp4_expert_plans(plans, dspark_experts, kDsparkProjs, 1, dspark_experts.size(), true, moe_quant);
     return plans;
 }
 
 BuiltVirtualGguf build_virtual_gguf(const std::string& path_or_manifest) {
-    LoadedSourceModel src = load_source_model(path_or_manifest, true);
+    LoadPhaseProgress pre_prog(base_name(path_or_manifest));
+    pre_prog.update(0.0, "preparing", true);
+    const StageProgressFn stage_cb = [&](double ratio, std::string_view detail) {
+        pre_prog.update(ratio, detail);
+    };
+
+    LoadedSourceModel src = load_source_model(path_or_manifest, true, stage_cb);
     std::string arch = resolve_convert_arch_name(src.config, src.text_config);
 
     GgufHeaderWriter gw;
@@ -4512,7 +5203,11 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
         source_cache_anchor = dir;
 
         hasher.feed_str("hf");
-        hasher.feed_str(read_text_file(join_path(dir, "config.json"), 8 * 1024 * 1024));
+        std::string cfg_fp = join_path(dir, "config.json");
+        if (!is_regular_file(cfg_fp)) cfg_fp = join_path(dir, "params.json");
+        if (is_regular_file(cfg_fp)) {
+            hasher.feed_str(read_text_file(cfg_fp, 8 * 1024 * 1024));
+        }
         std::string tcfg = join_path(dir, "tokenizer_config.json");
         if (is_regular_file(tcfg)) {
             hasher.feed_str(read_text_file(tcfg, 8 * 1024 * 1024));
@@ -4521,6 +5216,10 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
         if (!is_regular_file(tok)) {
             std::string compat = join_path(dir, "tokenizer-compat/tokenizer.json");
             if (is_regular_file(compat)) tok = compat;
+        }
+        if (!is_regular_file(tok)) {
+            std::string tek = join_path(dir, "tekken.json");
+            if (is_regular_file(tek)) tok = tek;
         }
         struct stat st {};
         if (is_regular_file(tok) && ::stat(tok.c_str(), &st) == 0) {
@@ -6063,7 +6762,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
     const llama_model_params& mparams,
     bool verbose,
     const std::string& norm_moe_quant,
-    const std::string& norm_dense_quant) {
+    const std::string& norm_dense_quant,
+    LoadPhaseProgress* pre_prog = nullptr) {
     std::unordered_map<std::string, const VirtualTensorPlan*> plan_by_name;
     plan_by_name.reserve(plans.size());
     size_t moe_quant_tensor_total = 0;
@@ -6331,6 +7031,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
 
     DenseDiskCache dense_cache;
     if (dense_quant_tensor_total > 0) {
+        if (pre_prog) pre_prog->update(0.09, "checking cache");
         dense_cache.init(
             path_or_manifest, arch, norm_dense_quant, plans, plan_by_name,
             dense_quant_tensor_total, dense_quant_dst_total);
@@ -6405,6 +7106,17 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             return;
         }
         ctx->last_ratio = std::max(ctx->last_ratio, std::clamp(ratio, 0.0, 0.99));
+        {
+            std::string stage;
+            if (ctx->moe_tensor_done > 0 && ctx->moe_tensor_total > 0) {
+                stage = "MoE " + std::to_string(ctx->moe_tensor_done) + "/" + std::to_string(ctx->moe_tensor_total);
+            } else if (ctx->dense_tensor_done > 0 && ctx->dense_tensor_total > 0) {
+                stage = "Dense " + std::to_string(ctx->dense_tensor_done) + "/" + std::to_string(ctx->dense_tensor_total);
+            } else {
+                stage = "loading weights";
+            }
+            report_load_progress(stage, ctx->last_ratio);
+        }
         const double moe_elapsed = (ctx->moe_tensor_done > 0)
             ? std::chrono::duration<double>(std::chrono::steady_clock::now() - ctx->moe_t_start).count()
             : 0.0;
@@ -6450,8 +7162,15 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         decltype(render_load_progress)* render_fn = nullptr;
     } prog_dispatch{&cb_ctx, &render_load_progress};
 
+    struct SimpleLoadDispatch {
+        LoadPhaseProgress* pre_prog = nullptr;
+        llama_progress_callback orig_progress_cb = nullptr;
+        void* orig_progress_ud = nullptr;
+    } simple_dispatch{pre_prog, mparams.progress_callback, mparams.progress_callback_user_data};
+
     llama_model_params mp_local = mparams;
     if (moe_quant_tensor_total > 0 || dense_quant_tensor_total > 0) {
+        if (pre_prog) pre_prog->clear();
         if (moe_quant_tensor_total > 0) {
             const double src_gib = static_cast<double>(moe_quant_src_total) / (1024.0 * 1024.0 * 1024.0);
             const double dst_gib = static_cast<double>(moe_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
@@ -6480,6 +7199,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             std::fprintf(stderr, "\r\x1b[2K%s", line0.c_str());
         }
         std::fflush(stderr);
+        report_load_progress("loading weights", 0.0);
         mp_local.progress_callback = [](float progress, void* ud) -> bool {
             auto* pd = static_cast<ProgressDispatch*>(ud);
             if (pd && pd->ctx && pd->render_fn) {
@@ -6491,6 +7211,18 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             return true;
         };
         mp_local.progress_callback_user_data = &prog_dispatch;
+    } else if (pre_prog) {
+        mp_local.progress_callback = [](float progress, void* ud) -> bool {
+            auto* sd = static_cast<SimpleLoadDispatch*>(ud);
+            if (sd && sd->pre_prog) {
+                sd->pre_prog->update(0.10 + 0.89 * static_cast<double>(progress), "loading weights");
+                if (sd->orig_progress_cb) {
+                    return sd->orig_progress_cb(progress, sd->orig_progress_ud);
+                }
+            }
+            return true;
+        };
+        mp_local.progress_callback_user_data = &simple_dispatch;
     }
 
     auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {
@@ -6875,7 +7607,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                 if (ctx->dense_cache) ctx->dense_cache->write_bytes(q_buf.data(), q_buf.size());
             } else if (plan.pre_xform == TensorTransform::VHeadRowReorderFull ||
                        plan.pre_xform == TensorTransform::VHeadRowReorderTailV ||
-                       plan.pre_xform == TensorTransform::VHeadColReorder) {
+                       plan.pre_xform == TensorTransform::VHeadColReorder ||
+                       plan.pre_xform == TensorTransform::InterleavedHeadReorder) {
                 std::vector<float> f32 = load_bundle_as_f32(plan.bundle, n_rows, n_cols);
                 apply_vhead_f32_transform(plan, plan.pre_xform, n_rows, n_cols, f32);
                 std::vector<uint8_t> q_buf(n_rows * q_row_bytes);
@@ -7105,6 +7838,10 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         &prog_dispatch,
         mp_local);
 
+    if (moe_quant_tensor_total == 0 && dense_quant_tensor_total == 0 && pre_prog) {
+        pre_prog->clear();
+    }
+
     if (model != nullptr) {
         if (dense_cache.commit(cb_ctx.dense_tensor_done, cb_ctx.dense_tensor_total, dense_quant_dst_total)) {
             const double dst_gib = static_cast<double>(dense_quant_dst_total) / (1024.0 * 1024.0 * 1024.0);
@@ -7208,7 +7945,13 @@ NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
         norm_moe_quant = "none";
     }
 
-    LoadedSourceModel src = load_source_model(path_or_manifest, true);
+    LoadPhaseProgress pre_prog(base_name(path_or_manifest));
+    pre_prog.update(0.0, "preparing", true);
+    const StageProgressFn stage_cb = [&](double ratio, std::string_view detail) {
+        pre_prog.update(ratio, detail);
+    };
+
+    LoadedSourceModel src = load_source_model(path_or_manifest, true, stage_cb);
     const std::string src_arch = resolve_convert_arch_name(src.config, src.text_config);
     if (!get_model_convert_profile(src_arch).supports_dspark_draft() ||
         get_hparam_int(src, {"num_nextn_predict_layers"}, 0) <= 0 ||
@@ -7255,7 +7998,13 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
             "' (expected none, q4_0, q4_k, q8_0)");
     }
 
-    LoadedSourceModel src = load_source_model(path_or_manifest, true);
+    LoadPhaseProgress pre_prog(base_name(path_or_manifest));
+    pre_prog.update(0.0, "preparing", true);
+    const StageProgressFn stage_cb = [&](double ratio, std::string_view detail) {
+        pre_prog.update(ratio, detail);
+    };
+
+    LoadedSourceModel src = load_source_model(path_or_manifest, true, stage_cb);
     std::string arch = resolve_convert_arch_name(src.config, src.text_config);
     const ModelConvertProfile& profile = get_model_convert_profile(arch);
 
@@ -7340,11 +8089,30 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
 
     GgufCtxKvWriter gkw(gctx);
     std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
-        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant);
+        gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant, stage_cb);
 
     return load_native_plans_with_llama(
-        path_or_manifest, src, std::move(arch), gctx, plans, mparams, verbose, norm_moe_quant, norm_dense_quant);
+        path_or_manifest, src, std::move(arch), gctx, plans, mparams, verbose, norm_moe_quant, norm_dense_quant, &pre_prog);
 }
 #endif
+
+namespace {
+thread_local LoadProgressSinkFn g_load_progress_sink;
+} // namespace
+
+ScopedLoadProgressSink::ScopedLoadProgressSink(LoadProgressSinkFn sink)
+    : prev_(std::move(g_load_progress_sink)) {
+    g_load_progress_sink = std::move(sink);
+}
+
+ScopedLoadProgressSink::~ScopedLoadProgressSink() {
+    g_load_progress_sink = std::move(prev_);
+}
+
+void report_load_progress(std::string_view stage, double progress) {
+    if (g_load_progress_sink) {
+        g_load_progress_sink(stage, std::clamp(progress, 0.0, 1.0));
+    }
+}
 
 } // namespace phollama

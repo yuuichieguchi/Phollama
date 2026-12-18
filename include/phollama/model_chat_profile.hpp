@@ -33,6 +33,8 @@ public:
     virtual bool always_opens_chatml_think() const { return false; }
     virtual bool disables_builtin_mtp() const { return false; }
     virtual bool supports_native_dspark_draft() const { return false; }
+    virtual bool bypass_llama_chat_template() const { return false; }
+    virtual std::string_view close_think_tag() const { return "</think>"; }
 
     virtual std::string format_fallback_chat(const std::vector<OwnedChatMessage>& owned,
                                              std::string_view chat_template,

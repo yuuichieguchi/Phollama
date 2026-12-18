@@ -12,6 +12,7 @@ enum class ToolCallFormat {
     QwenXml,
     DeepSeekDsmlV4,
     DeepSeekDsmlV41,
+    MistralV15,
 };
 
 struct ToolGrammarResult {

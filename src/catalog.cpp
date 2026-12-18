@@ -491,7 +491,9 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
 
   auto is_hf_st_dir = [&](const std::filesystem::path& dir) -> bool {
     std::error_code dec;
-    if (!std::filesystem::exists(dir / "config.json", dec)) return false;
+    const bool has_cfg = std::filesystem::exists(dir / "config.json", dec);
+    const bool has_params = !has_cfg && std::filesystem::exists(dir / "params.json", dec);
+    if (!has_cfg && !has_params) return false;
     for (auto dit = std::filesystem::directory_iterator(
              dir, std::filesystem::directory_options::skip_permission_denied, dec);
          !dec && dit != std::filesystem::directory_iterator();

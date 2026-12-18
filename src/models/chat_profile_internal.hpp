@@ -22,11 +22,15 @@ const ModelChatProfile& get_deepseek4_chat_profile();
 const ModelChatProfile& get_qwen4exp_chat_profile();
 const ModelChatProfile& get_qwen35_chat_profile();
 const ModelChatProfile& get_gemma4_chat_profile();
+const ModelChatProfile& get_nemochonk_chat_profile();
 
 std::string build_dsml_tool_preamble(const JsonArray& tools, bool is_v41);
 std::string format_dsml_assistant_tool_calls(const JsonArray& tool_calls, bool is_v41);
 
 std::string build_qwen_xml_tool_preamble(const JsonArray& tools);
 std::string format_qwen_xml_assistant_tool_calls(const JsonArray& tool_calls);
+
+std::string build_mistral_v15_available_tools(const JsonArray& tools);
+std::string format_mistral_v15_assistant_tool_calls(const JsonArray& tool_calls);
 
 } // namespace phollama

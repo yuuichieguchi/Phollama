@@ -10,6 +10,8 @@ public:
 
     bool wraps_tool_response_as_user() const override { return false; }
 
+    std::string_view close_think_tag() const override { return "<channel|>"; }
+
     std::string format_fallback_chat(const std::vector<OwnedChatMessage>& owned,
                                      std::string_view chat_template,
                                      bool add_generation_prompt,

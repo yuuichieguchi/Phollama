@@ -37,10 +37,42 @@ enum class NormPlusOnePolicy {
     AutoProbeLayer0,
 };
 
+enum class ConvertTailTransform {
+    None,
+    NegExp,
+    SigmoidF32,
+    TwoSigmoidF32,
+    DiagRetentionMixF32,
+    InterleavedHeadReorder,
+    InterleavedHeadReorderIfRecurrent,
+};
+
 struct ConvertLayerTailMapping {
     const char* gguf_suffix = nullptr;
     bool is_norm = false;
     bool is_gate = false;
+    ConvertTailTransform transform = ConvertTailTransform::None;
+};
+
+struct ConvertStackedExpertProj {
+    const char* gguf_suffix = nullptr;
+    bool is_down_proj = false;
+};
+
+struct ConvertLayerLayout {
+    bool active = false;
+    uint32_t n_trunk_blocks = 0;
+    std::vector<int> raw_to_block_id;
+    std::vector<uint8_t> block_is_recurrent;
+    uint32_t reorder_n_heads = 0;
+    uint32_t reorder_group_size = 0;
+    float mix_max_forget = 0.1f;
+};
+
+struct ConvertProbeExtras {
+    uint32_t n_blocks = 0;
+    uint32_t n_experts = 0;
+    std::string quantization;
 };
 
 struct ConvertMetadataInput {
@@ -116,6 +148,60 @@ public:
 
     virtual bool supports_dspark_draft() const { return false; }
     virtual std::string_view auto_moe_quant_override() const { return ""; }
+
+    virtual bool is_precision_sensitive_dense_tensor(std::string_view gname) const {
+        (void)gname;
+        return false;
+    }
+    virtual bool requires_external_moe_cache() const { return false; }
+    virtual std::string_view fallback_chat_template() const { return ""; }
+    virtual std::string_view mtp_layer_prefix() const { return "mtp.layers."; }
+    virtual ConvertLayerLayout build_layer_layout(const JsonValue& cfg,
+                                                    const JsonValue& tcfg,
+                                                    uint32_t n_mtp_layers) const {
+        (void)cfg;
+        (void)tcfg;
+        (void)n_mtp_layers;
+        return {};
+    }
+    virtual std::vector<ConvertStackedExpertProj> stacked_expert_projs() const { return {}; }
+    virtual bool parse_stacked_expert_tail(std::string_view tail,
+                                           uint32_t& expert_id_out,
+                                           size_t& proj_idx_out) const {
+        (void)tail;
+        (void)expert_id_out;
+        (void)proj_idx_out;
+        return false;
+    }
+    virtual bool lookup_conv1d_qkv_triplet(std::string_view tail,
+                                           std::string_view& k_tail_out,
+                                           std::string_view& v_tail_out,
+                                           std::string_view& gguf_suffix_out) const {
+        (void)tail;
+        (void)k_tail_out;
+        (void)v_tail_out;
+        (void)gguf_suffix_out;
+        return false;
+    }
+    virtual bool is_ignored_layer_tail(std::string_view tail) const {
+        (void)tail;
+        return false;
+    }
+    virtual void refine_probe_metadata(const JsonValue& cfg,
+                                       const JsonValue& tcfg,
+                                       ConvertProbeExtras& out) const {
+        (void)cfg;
+        (void)tcfg;
+        (void)out;
+    }
+    virtual bool lookup_custom_global_tensor(std::string_view name,
+                                             bool is_mtp,
+                                             ConvertLayerTailMapping& out) const {
+        (void)name;
+        (void)is_mtp;
+        (void)out;
+        return false;
+    }
 };
 
 std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcfg);

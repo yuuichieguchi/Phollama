@@ -50,8 +50,10 @@ add_library(phollama_core STATIC
     src/models/deepseek_chat.cpp
     src/models/qwen_chat.cpp
     src/models/gemma_chat.cpp
+    src/models/nemochonk_chat.cpp
     src/models/convert_profile.cpp
     src/models/deepseek41_convert.cpp
+    src/models/nemochonk_convert.cpp
     src/models/qwen_convert.cpp
     src/models/gemma_convert.cpp
     src/llama_engine.cpp
