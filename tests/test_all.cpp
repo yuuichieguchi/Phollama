@@ -4495,6 +4495,68 @@ void test_self_updater(const std::string& tmp_dir) {
         struct stat st{};
         CHECK(::stat(target_bin.c_str(), &st) == 0);
         CHECK((st.st_mode & 0111) != 0);
+
+        // 4. check_for_update() (newer vs older) + HttpServer GET /v1/update + WebUI sidebar assertions
+        std::string newer_json = upd_dir + "/release_newer.json";
+        std::string older_json = upd_dir + "/release_older.json";
+        {
+            std::ofstream ofs(newer_json, std::ios::binary);
+            ofs << R"({"tag_name":"v99.0.0","html_url":"https://github.com/yuuichieguchi/Phollama/releases/tag/v99.0.0"})";
+        }
+        {
+            std::ofstream ofs(older_json, std::ios::binary);
+            ofs << R"({"tag_name":"v0.0.1","html_url":"https://github.com/yuuichieguchi/Phollama/releases/tag/v0.0.1"})";
+        }
+        {
+            phollama::UpdateOptions u_new;
+            u_new.api_base_url = "file://" + newer_json;
+            u_new.timeout_sec = 5;
+            auto r_new = phollama::check_for_update(u_new);
+            CHECK(r_new.update_available == true);
+            CHECK(r_new.latest_version == "v99.0.0");
+            CHECK(r_new.release_url == "https://github.com/yuuichieguchi/Phollama/releases/tag/v99.0.0");
+
+            phollama::UpdateOptions u_old;
+            u_old.api_base_url = "file://" + older_json;
+            u_old.timeout_sec = 5;
+            auto r_old = phollama::check_for_update(u_old);
+            CHECK(r_old.update_available == false);
+            CHECK(r_old.latest_version == "v0.0.1");
+        }
+        {
+            phollama::ModelRegistry ureg;
+            phollama::ServerConfig ucfg;
+            ucfg.enable_update_check = true;
+            ucfg.update_check_url = "file://" + newer_json;
+            phollama::HttpServer usrv(ureg, ucfg);
+
+            phollama::JsonValue uj;
+            bool checked_done = false;
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                std::string raw = http_request_socketpair(
+                    usrv, "GET /v1/update HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                CHECK(raw.rfind("HTTP/1.1 200 OK", 0) == 0);
+                uj = phollama::JsonValue::parse(extract_http_body(raw));
+                if (uj.at_or_null("checked").as_bool(false)) {
+                    checked_done = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            CHECK(checked_done);
+            CHECK(uj.at_or_null("current_version").as_string() == ("v" + std::string(phollama::version_string())));
+            CHECK(uj.at_or_null("update_available").as_bool(false) == true);
+            CHECK(uj.at_or_null("latest_version").as_string() == "v99.0.0");
+            CHECK(uj.at_or_null("release_url").as_string() == "https://github.com/yuuichieguchi/Phollama/releases/tag/v99.0.0");
+            CHECK(!uj.at_or_null("update_command").as_string().empty());
+        }
+        {
+            const std::string& html = phollama::webui_index_html();
+            CHECK(html.find("sidebarFooter") != std::string::npos);
+            CHECK(html.find("versionLabel") != std::string::npos);
+            CHECK(html.find("updateNotice") != std::string::npos);
+            CHECK(html.find("/v1/update") != std::string::npos);
+        }
     }
 #endif
 }

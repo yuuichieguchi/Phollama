@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -29,15 +30,22 @@ struct UpdateOptions {
     std::string download_base_url;   // Empty = https://github.com/<repo>/releases/download/<tag>
     bool check_only = false;
     bool force = false;
+    int timeout_sec = 0;             // 0 = default timeout; >0 = explicit connect/total cap
+    const std::atomic<bool>* cancel_flag = nullptr;
 };
 
 struct UpdateResult {
     std::string current_version;
     std::string latest_version;
+    std::string release_url;
     std::string target_path;
     bool update_available = false;
     bool updated = false;
 };
+
+UpdateResult check_for_update(
+    const UpdateOptions& opts = {},
+    const std::function<void(std::string_view)>& on_status = nullptr);
 
 UpdateResult run_self_update(
     const UpdateOptions& opts = {},

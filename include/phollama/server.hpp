@@ -56,6 +56,8 @@ struct ServerConfig {
     uint32_t tool_timeout_ms = 30000;      // Timeout for web, shell, and MCP calls
     size_t tool_max_output_bytes = 65536;  // Max response bytes returned by any tool
     bool allow_private_web_urls_for_test = false; // Internal test-only bypass for loopback fixtures
+    bool enable_update_check = true;       // Background version check for /v1/update and Web UI
+    std::string update_check_url;          // Optional override URL for update check (empty = GitHub Releases)
 };
 
 class HttpServer {
@@ -130,6 +132,20 @@ private:
     mutable std::atomic<uint64_t> next_request_id_{1};
     mutable SystemMetricsSampler sys_sampler_;
     std::unique_ptr<ToolRuntime> tool_runtime_;
+
+    struct UpdateCacheState {
+        bool checked = false;
+        bool checking = false;
+        bool update_available = false;
+        std::string latest_version;
+        std::string release_url;
+        std::string error;
+        std::chrono::steady_clock::time_point last_checked{};
+    };
+    JsonValue get_update_status_json(bool force_refresh = false) const;
+    mutable std::mutex update_mutex_;
+    mutable UpdateCacheState update_cache_;
+    mutable std::thread update_thread_;
 };
 
 } // namespace phollama

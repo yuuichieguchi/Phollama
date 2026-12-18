@@ -59,6 +59,13 @@ button.sm{font-size:11px;padding:3px 8px;border-radius:6px}
 .thread-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .thread-del{opacity:.55;font-size:12px;padding:1px 5px;border:none;background:transparent}
 .thread-del:hover{opacity:1;color:var(--danger)}
+.sidebar-footer{border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:6px}
+.version-row{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted)}
+.version-label{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.update-notice{display:none;padding:6px 8px;border-radius:8px;border:1px solid rgba(56,189,248,.4);background:rgba(56,189,248,.12);color:var(--fg);font-size:11.5px;text-decoration:none;align-items:center;justify-content:space-between;gap:6px}
+.update-notice.show{display:flex}
+.update-notice:hover{border-color:var(--accent);background:rgba(56,189,248,.2)}
+.update-notice-sub{color:var(--accent);font-weight:600;white-space:nowrap}
 .chat-pane{display:flex;flex-direction:column;min-height:0;position:relative}
 .drop-overlay{display:none;position:absolute;inset:8px;border:2px dashed var(--accent);border-radius:12px;background:rgba(15,23,42,.82);z-index:20;align-items:center;justify-content:center;font-size:16px;font-weight:600;color:var(--accent)}
 .drop-overlay.show{display:flex}
@@ -183,6 +190,16 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
       <button id="newChatBtn" class="primary" style="width:100%">+ New Chat</button>
       <input id="threadSearch" placeholder="Search chats…" style="font-size:12px;padding:5px 8px">
       <div class="thread-list" id="threadList"></div>
+      <div class="sidebar-footer" id="sidebarFooter">
+        <a class="update-notice" id="updateNotice" href="#" target="_blank" rel="noopener noreferrer" title="Open release notes on GitHub">
+          <span id="updateNoticeText">Update available</span>
+          <span class="update-notice-sub" id="updateNoticeTag"></span>
+        </a>
+        <div class="version-row">
+          <span class="version-label" id="versionLabel">Phollama</span>
+          <button id="copyUpdateCmdBtn" class="sm" style="display:none;font-size:10.5px;padding:2px 6px" title="Copy update command">Copy cmd</button>
+        </div>
+      </div>
     </aside>
 
     <section class="chat-pane" id="chatPane">
@@ -1643,6 +1660,50 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
     else sessionStorage.removeItem('phollama_api_key');
     refreshModels();
     refreshServerTools();
+    refreshUpdateStatus();
+  };
+
+  let latestUpdateCmd = 'Phollama update';
+  let updateRetryCount = 0;
+  let updateRetryTimer = null;
+  async function refreshUpdateStatus() {
+    try {
+      const r = await fetch('/v1/update', {headers: apiHeaders()});
+      if (!r.ok) return;
+      const d = await r.json();
+      const lbl = $('versionLabel');
+      if (lbl) {
+        lbl.textContent = d.current_version ? ('Phollama ' + d.current_version) : 'Phollama';
+      }
+      const notice = $('updateNotice');
+      const tagEl = $('updateNoticeTag');
+      const copyBtn = $('copyUpdateCmdBtn');
+      if (d.update_available && d.latest_version && notice && tagEl) {
+        const safeUrl = (typeof d.release_url === 'string' &&
+                         (d.release_url.startsWith('https://') || d.release_url.startsWith('http://')))
+          ? d.release_url
+          : 'https://github.com/yuuichieguchi/Phollama/releases';
+        notice.href = safeUrl;
+        tagEl.textContent = d.latest_version;
+        notice.classList.add('show');
+        latestUpdateCmd = d.update_command || 'Phollama update';
+        if (copyBtn) copyBtn.style.display = '';
+      } else {
+        if (notice) notice.classList.remove('show');
+        if (copyBtn) copyBtn.style.display = 'none';
+      }
+      if (d.checking && !d.checked && updateRetryCount < 5) {
+        updateRetryCount += 1;
+        if (updateRetryTimer) clearTimeout(updateRetryTimer);
+        updateRetryTimer = setTimeout(refreshUpdateStatus, 1500);
+      }
+    } catch (_) {}
+  }
+  $('copyUpdateCmdBtn').onclick = () => {
+    navigator.clipboard.writeText(latestUpdateCmd);
+    const b = $('copyUpdateCmdBtn');
+    b.textContent = 'Copied!';
+    setTimeout(() => { b.textContent = 'Copy cmd'; }, 1400);
   };
 
   function populateConnectModal() {
@@ -2102,7 +2163,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
         wasOffline = true;
         return;
       }
-      if (wasOffline) { wasOffline = false; refreshModels(); refreshServerTools(); }
+      if (wasOffline) { wasOffline = false; refreshModels(); refreshServerTools(); refreshUpdateStatus(); }
       setStatus('online', 'Online');
       const t = await r.json();
       const eng = t.engine || {};
@@ -2161,6 +2222,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
   loadThreads();
   updateToolsHud();
   refreshModels();
+  refreshUpdateStatus();
   serverToolsReady = refreshServerTools();
   pollTelemetry();
   setInterval(pollTelemetry, 2000);

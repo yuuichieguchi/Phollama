@@ -6,6 +6,7 @@
 #include "phollama/pull.hpp"
 #include "phollama/security.hpp"
 #include "phollama/tools.hpp"
+#include "phollama/updater.hpp"
 #include "phollama/version.hpp"
 #include "phollama/webui.hpp"
 
@@ -352,6 +353,7 @@ std::string trim_ws(std::string_view sv) {
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::string query;
     std::map<std::string, std::string> headers;
     std::string body;
 };
@@ -398,6 +400,7 @@ bool read_http_request(Socket fd,
         if (!(rls >> req.method >> raw_target)) return false;
         size_t qpos = raw_target.find('?');
         req.path = (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
+        req.query = (qpos == std::string::npos) ? std::string{} : raw_target.substr(qpos + 1);
     }
 
     req.headers.clear();
@@ -1838,8 +1841,98 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
 HttpServer::~HttpServer() {
     stop();
     join_all_workers();
+    std::thread pending_upd;
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        pending_upd = std::move(update_thread_);
+    }
+    if (pending_upd.joinable()) {
+        pending_upd.join();
+    }
     close_listener();
     close_wake_pipe();
+}
+
+JsonValue HttpServer::get_update_status_json(bool force_refresh) const {
+    const bool enabled = cfg_.enable_update_check && []() {
+        const char* dis = std::getenv("PHOLLAMA_DISABLE_UPDATE_CHECK");
+        return dis == nullptr || std::string_view(dis) != "1";
+    }();
+
+    std::thread prev_thread;
+    bool need_spawn = false;
+    std::string api_override;
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        const auto ttl = update_cache_.error.empty()
+                             ? std::chrono::seconds(21600)
+                             : std::chrono::seconds(900);
+        const bool expired = !update_cache_.checked || ((now - update_cache_.last_checked) >= ttl);
+        if (enabled && !stop_requested_.load(std::memory_order_acquire) &&
+            !update_cache_.checking && (force_refresh || expired)) {
+            if (update_thread_.joinable()) {
+                prev_thread = std::move(update_thread_);
+            }
+            need_spawn = true;
+            api_override = cfg_.update_check_url;
+        }
+    }
+    if (prev_thread.joinable()) {
+        prev_thread.join();
+    }
+    if (need_spawn) {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        if (!stop_requested_.load(std::memory_order_acquire) && !update_cache_.checking) {
+            update_cache_.checking = true;
+            update_thread_ = std::thread([this, api_override]() {
+                UpdateCacheState next;
+                next.checked = true;
+                next.checking = false;
+                try {
+                    UpdateOptions uopts;
+                    uopts.api_base_url = api_override;
+                    uopts.check_only = true;
+                    uopts.timeout_sec = 8;
+                    uopts.cancel_flag = &stop_requested_;
+                    const UpdateResult ur = check_for_update(uopts);
+                    next.update_available = ur.update_available;
+                    next.latest_version = ur.latest_version;
+                    next.release_url = ur.release_url;
+                } catch (const std::exception& e) {
+                    next.error = e.what();
+                } catch (...) {
+                    next.error = "Update check failed";
+                }
+                next.last_checked = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lk2(update_mutex_);
+                update_cache_ = std::move(next);
+            });
+        }
+    }
+
+    UpdateCacheState snap;
+    {
+        std::lock_guard<std::mutex> lk(update_mutex_);
+        snap = update_cache_;
+    }
+
+    JsonObject out;
+    out["current_version"] = "v" + std::string(version_string());
+    out["git_sha"] = std::string(git_sha_string());
+    out["enabled"] = enabled;
+    out["checked"] = snap.checked;
+    out["checking"] = snap.checking;
+    out["update_available"] = snap.update_available;
+    out["latest_version"] = snap.latest_version;
+    out["release_url"] = snap.release_url;
+#ifdef _WIN32
+    out["update_command"] = "irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/scripts/install.ps1 | iex";
+#else
+    out["update_command"] = "Phollama update";
+#endif
+    out["error"] = snap.error;
+    return JsonValue(std::move(out));
 }
 
 void HttpServer::init_wake_pipe() {
@@ -2279,6 +2372,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
         if (req.method == "GET" && req.path == "/v1/telemetry") {
             send_json_response(out_fd, 200, "OK", telemetry_to_json(telemetry_snapshot()), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/update") {
+            const bool force_refresh = (req.query.find("refresh=1") != std::string::npos);
+            send_json_response(out_fd, 200, "OK", get_update_status_json(force_refresh), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
         }

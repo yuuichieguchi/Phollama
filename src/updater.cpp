@@ -29,7 +29,7 @@ extern char** environ;
 #include <mach-o/dyld.h>
 #endif
 
-#if defined(PHOLLAMA_HAS_CURL) && !defined(_WIN32)
+#if defined(PHOLLAMA_HAS_CURL)
 #include <curl/curl.h>
 #endif
 
@@ -171,7 +171,7 @@ struct ScopedTempDir {
     ScopedTempDir& operator=(const ScopedTempDir&) = delete;
 };
 
-#if defined(PHOLLAMA_HAS_CURL) && !defined(_WIN32)
+#if defined(PHOLLAMA_HAS_CURL)
 std::once_flag g_updater_curl_init;
 
 size_t write_string_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -181,12 +181,24 @@ size_t write_string_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return n;
 }
 
-size_t write_file_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* fp = static_cast<std::FILE*>(userdata);
-    return std::fwrite(ptr, size, nmemb, fp);
+int curl_cancel_xferinfo_cb(void* clientp,
+                            curl_off_t dltotal,
+                            curl_off_t dlnow,
+                            curl_off_t ultotal,
+                            curl_off_t ulnow) {
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    const auto* cancel_flag = static_cast<const std::atomic<bool>*>(clientp);
+    return (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ? 1 : 0;
 }
 
-std::string http_get_string(const std::string& url, bool github_headers) {
+std::string http_get_string(const std::string& url,
+                            bool github_headers,
+                            long connect_timeout_sec = 15L,
+                            long total_timeout_sec = 60L,
+                            const std::atomic<bool>* cancel_flag = nullptr) {
     std::call_once(g_updater_curl_init, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
     CURL* curl = curl_easy_init();
     if (!curl) throw std::runtime_error("Failed to initialize libcurl");
@@ -203,10 +215,15 @@ std::string http_get_string(const std::string& url, bool github_headers) {
     if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_timeout_sec);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, total_timeout_sec);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    if (cancel_flag != nullptr) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_cancel_xferinfo_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool>*>(cancel_flag));
+    }
 
     char errbuf[CURL_ERROR_SIZE]{};
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -220,6 +237,13 @@ std::string http_get_string(const std::string& url, bool github_headers) {
         throw std::runtime_error("Failed to fetch " + url + ": " + msg);
     }
     return body;
+}
+#endif
+
+#if defined(PHOLLAMA_HAS_CURL) && !defined(_WIN32)
+size_t write_file_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* fp = static_cast<std::FILE*>(userdata);
+    return std::fwrite(ptr, size, nmemb, fp);
 }
 
 void http_download_file(const std::string& url, const std::string& dest_path) {
@@ -487,9 +511,79 @@ std::string resolve_self_executable_path() {
     throw std::runtime_error("Cannot determine path to current Phollama executable");
 }
 
+UpdateResult check_for_update(
+    const UpdateOptions& opts,
+    const std::function<void(std::string_view)>& on_status) {
+#if !defined(PHOLLAMA_HAS_CURL)
+    (void)opts;
+    (void)on_status;
+    throw std::runtime_error(
+        "Update check requires libcurl support (rebuild with -DPHOLLAMA_ENABLE_CURL=ON).");
+#else
+    auto notify = [&](std::string_view msg) {
+        if (on_status) on_status(msg);
+    };
+
+    UpdateResult res;
+    res.current_version = "v" + std::string(version_string());
+
+    std::string tag;
+    std::string html_url;
+    if (!opts.requested_version.empty()) {
+        tag = opts.requested_version;
+        if (tag.front() != 'v' && tag.front() != 'V') {
+            tag = "v" + tag;
+        }
+    } else {
+        std::string api_url = opts.api_base_url.empty()
+                                  ? ("https://api.github.com/repos/" + opts.repo + "/releases/latest")
+                                  : opts.api_base_url;
+        notify("Checking latest release from " + api_url + "...");
+        const long total_to = (opts.timeout_sec > 0) ? static_cast<long>(opts.timeout_sec) : 60L;
+        const long conn_to = (opts.timeout_sec > 0) ? static_cast<long>(std::min(5, opts.timeout_sec)) : 15L;
+        std::string json_raw = http_get_string(api_url, opts.api_base_url.empty(), conn_to, total_to, opts.cancel_flag);
+        JsonValue meta = JsonValue::parse(json_raw);
+        tag = meta.at_or_null("tag_name").as_string_or("");
+        if (tag.empty()) {
+            throw std::runtime_error("GitHub release metadata missing 'tag_name'");
+        }
+        html_url = meta.at_or_null("html_url").as_string_or("");
+    }
+    res.latest_version = tag;
+    res.release_url = !html_url.empty()
+                          ? html_url
+                          : ("https://github.com/" + opts.repo + "/releases/tag/" + tag);
+
+    SemVer cur_sv{}, lat_sv{};
+    bool can_cmp = parse_semver(res.current_version, cur_sv) && parse_semver(res.latest_version, lat_sv);
+    if (can_cmp) {
+        res.update_available = (compare_semver(lat_sv, cur_sv) > 0);
+    } else {
+        res.update_available = (res.latest_version != res.current_version);
+    }
+    return res;
+#endif
+}
+
 UpdateResult run_self_update(
     const UpdateOptions& opts,
     const std::function<void(std::string_view)>& on_status) {
+    if (opts.check_only) {
+        UpdateResult res = check_for_update(opts, on_status);
+        if (!opts.target_path.empty()) {
+            res.target_path = opts.target_path;
+        }
+#if !defined(_WIN32)
+        else {
+            try {
+                res.target_path = resolve_self_executable_path();
+            } catch (...) {
+            }
+        }
+#endif
+        return res;
+    }
+
 #ifdef _WIN32
     (void)opts;
     (void)on_status;
@@ -512,43 +606,11 @@ UpdateResult run_self_update(
     }
 #endif
 
-    UpdateResult res;
-    res.current_version = "v" + std::string(version_string());
+    UpdateResult res = check_for_update(opts, on_status);
     res.target_path = opts.target_path.empty() ? resolve_self_executable_path() : opts.target_path;
-
-    std::string tag;
-    if (!opts.requested_version.empty()) {
-        tag = opts.requested_version;
-        if (tag.front() != 'v' && tag.front() != 'V') {
-            tag = "v" + tag;
-        }
-    } else {
-        std::string api_url = opts.api_base_url.empty()
-                                  ? ("https://api.github.com/repos/" + opts.repo + "/releases/latest")
-                                  : opts.api_base_url;
-        notify("Checking latest release from " + api_url + "...");
-        std::string json_raw = http_get_string(api_url, opts.api_base_url.empty());
-        JsonValue meta = JsonValue::parse(json_raw);
-        tag = meta.at_or_null("tag_name").as_string_or("");
-        if (tag.empty()) {
-            throw std::runtime_error("GitHub release metadata missing 'tag_name'");
-        }
-    }
-    res.latest_version = tag;
-
-    SemVer cur_sv{}, lat_sv{};
-    bool can_cmp = parse_semver(res.current_version, cur_sv) && parse_semver(res.latest_version, lat_sv);
-    if (can_cmp) {
-        res.update_available = (compare_semver(lat_sv, cur_sv) > 0);
-    } else {
-        res.update_available = (res.latest_version != res.current_version);
-    }
+    const std::string& tag = res.latest_version;
 
     if (!opts.force && opts.requested_version.empty() && !res.update_available) {
-        return res;
-    }
-
-    if (opts.check_only) {
         return res;
     }
 
