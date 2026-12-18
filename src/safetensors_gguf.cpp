@@ -1,5 +1,6 @@
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/json.hpp"
+#include "phollama/tensor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -234,21 +235,9 @@ inline float f16_to_f32(uint16_t h) {
     return f;
 }
 
+// Single IEEE 754 encoder shared with the tensor kernels (round to nearest, ties to even).
 inline uint16_t f32_to_f16(float f) {
-    uint32_t x = 0;
-    std::memcpy(&x, &f, sizeof(x));
-    uint32_t sign = (x >> 16) & 0x8000u;
-    int exp = static_cast<int>((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
-        mant = (mant | 0x00800000u) >> (1 - exp);
-        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
-    }
-    if (exp >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+    return fp32_to_fp16(f);
 }
 
 std::string ascii_lower(std::string_view sv) {
@@ -4900,6 +4889,7 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
         }
     }
 
+    hasher.feed_str("gguf_conv_v2_ieee_f16");
     const std::string fname = sanitize_cache_name(probed.model_name) + "-" + hasher.hex() + ".gguf";
     const std::vector<std::string> candidates = build_cache_dir_candidates(cache_dir_override, source_cache_anchor);
 

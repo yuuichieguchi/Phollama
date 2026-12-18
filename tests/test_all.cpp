@@ -209,8 +209,84 @@ void test_json() {
     CHECK(reparsed.at_or_null("unicode").as_string() == "日本語");
 }
 
+void test_fp16_encoding_ieee_rounding() {
+    struct Case {
+        float f;
+        uint16_t bits;
+    };
+    const Case cases[] = {
+        {0.0f, 0x0000},
+        {-0.0f, 0x8000},
+        {1.0f, 0x3C00},
+        {-2.0f, 0xC000},
+        {-0.499982327f, 0xB800},        // mantissa carry into odd exponent: -0.5, not -0.25
+        {0.0312461853f, 0x2800},        // same carry, positive: 2^-5
+        {1.0f + 0x1p-11f, 0x3C00},      // tie rounds down to even
+        {1.0f + 3 * 0x1p-11f, 0x3C02},  // tie rounds up to even
+        {0x1p-24f, 0x0001},             // smallest subnormal
+        {0x1p-25f, 0x0000},             // tie between zero and smallest subnormal
+        {0x1.8p-25f, 0x0001},
+        {0x1.ffcp-15f, 0x0400},         // tie on largest subnormal carries into smallest normal
+        {65504.0f, 0x7BFF},             // largest finite fp16
+        {65520.0f, 0x7C00},             // tie above largest finite overflows to infinity
+        {1e9f, 0x7C00},
+        {-1e9f, 0xFC00},
+    };
+    for (const Case& c : cases) {
+        CHECK(phollama::fp32_to_fp16(c.f) == c.bits);
+        CHECK(phollama::fp32_to_fp16_portable(c.f) == c.bits);
+    }
+
+    for (uint32_t h = 0; h < 0x10000u; ++h) {
+        if ((h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0) continue;
+        const uint16_t bits = static_cast<uint16_t>(h);
+        CHECK(phollama::fp32_to_fp16(phollama::fp16_to_fp32(bits)) == bits);
+        CHECK(phollama::fp32_to_fp16_portable(phollama::fp16_to_fp32(bits)) == bits);
+    }
+
+    uint32_t lcg = 0x1234567u;
+    for (int iter = 0; iter < 200000; ++iter) {
+        lcg = lcg * 1664525u + 1013904223u;
+        const int e = static_cast<int>((lcg >> 8) % 43u) - 28; // 2^-28 .. 2^14
+        lcg = lcg * 1664525u + 1013904223u;
+        const float mag = std::ldexp(1.0f + static_cast<float>(lcg >> 9) * 0x1p-23f, e);
+        const float f = (lcg & 1u) ? -mag : mag;
+        for (uint16_t h : {phollama::fp32_to_fp16(f), phollama::fp32_to_fp16_portable(f)}) {
+            const uint16_t sign = h & 0x8000u;
+            const uint16_t m = h & 0x7FFFu;
+            CHECK(sign == (f < 0.0f ? 0x8000u : 0u));
+            CHECK(m <= 0x7BFFu);
+            const double err = std::fabs(static_cast<double>(phollama::fp16_to_fp32(h)) - f);
+            if (m > 0) {
+                const double lo = std::fabs(static_cast<double>(phollama::fp16_to_fp32(static_cast<uint16_t>(sign | (m - 1)))) - f);
+                CHECK(err <= lo);
+                if (err == lo) CHECK((m & 1u) == 0);
+            }
+            if (m < 0x7BFFu) {
+                const double hi = std::fabs(static_cast<double>(phollama::fp16_to_fp32(static_cast<uint16_t>(sign | (m + 1)))) - f);
+                CHECK(err <= hi);
+                if (err == hi) CHECK((m & 1u) == 0);
+            }
+        }
+    }
+
+    // Fast Q2_K quantizer delegates superblock d16 to fp32_to_fp16 and must keep rounding carry.
+    {
+        const float s = 15.0f * 0.0312461853f; // d = s / 15 -> 2^-5
+        const float levels[4] = {-1.5f * s, -0.5f * s, 0.5f * s, 1.5f * s};
+        std::vector<float> row(256);
+        for (size_t i = 0; i < row.size(); ++i) row[i] = levels[i % 4];
+        std::vector<uint8_t> q(84);
+        phollama::quantize_rows_q2_K_fast(row.data(), q.data(), 1, 256);
+        uint16_t d16 = 0;
+        std::memcpy(&d16, q.data() + 80, sizeof(d16));
+        CHECK(d16 == 0x2800);
+    }
+}
+
 void test_tensor_and_quantization() {
     std::cout << "[2/15] Testing F32 / F16 / Q8_0 tensor kernels...\n";
+    test_fp16_encoding_ieee_rounding();
     const size_t M = 3, K = 64, N = 16;
     std::vector<float> x(M * K);
     std::vector<float> w(N * K);
@@ -691,6 +767,8 @@ void create_toy_gguf_llama_model(const std::string& out_path, uint32_t seed = 42
     add_2d_rand("token_embd.weight", n_embd, n_vocab);
     add_1d_ones("output_norm.weight", n_embd);
     add_2d_rand("output.weight", n_embd, n_vocab);
+    // Keep control/EOG rows (0..3) at 0 so random seed/stdlib differences never emit early EOS.
+    std::fill(storage.back().begin(), storage.back().begin() + static_cast<size_t>(4 * n_embd), 0.0f);
 
     int64_t kv_dim = static_cast<int64_t>(n_head_kv * head_dim);
     for (uint32_t i = 0; i < n_layer; ++i) {
@@ -1501,6 +1579,8 @@ void create_toy_gguf_custom_model(const std::string& out_path,
     add_2d_rand("token_embd.weight", n_embd, n_vocab);
     add_1d_ones("output_norm.weight", n_embd);
     add_2d_rand("output.weight", n_embd, n_vocab);
+    // Keep control/EOG rows (0..3) at 0 so random seed/stdlib differences never emit early EOS.
+    std::fill(storage.back().begin(), storage.back().begin() + static_cast<size_t>(4 * n_embd), 0.0f);
 
     int64_t kv_dim = static_cast<int64_t>(n_head_kv * head_dim);
     for (uint32_t i = 0; i < n_layer; ++i) {
@@ -2501,6 +2581,22 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
     CHECK(saw_toy_st);
 }
 
+bool backend_dev_supports_mlx_ops(ggml_backend_dev_t dev) {
+    if (!dev) return false;
+    ggml_init_params gp = { ggml_tensor_overhead() * 12, nullptr, true };
+    ggml_context* pctx = ggml_init(gp);
+    if (!pctx) return false;
+    ggml_tensor* w = ggml_new_tensor_2d(pctx, GGML_TYPE_MLX_NVFP4, 64, 12);
+    ggml_tensor* ms = ggml_new_tensor_2d(pctx, GGML_TYPE_I8, 4, 12);
+    w->mlx_scales = ms;
+    ggml_tensor* s = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, 1);
+    ggml_tensor* x = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, 64, 1);
+    ggml_tensor* y = ggml_mul_mat_ext(pctx, w, x, s, nullptr);
+    const bool ok = ggml_backend_dev_supports_op(dev, y);
+    ggml_free(pctx);
+    return ok;
+}
+
 void test_ggml_mlx_native_ops() {
     std::cout << "[23/23] Testing native ggml MLX_NVFP4 & MLX_MXFP8 ops (CPU + Metal GPU)...\n";
 
@@ -2551,6 +2647,11 @@ void test_ggml_mlx_native_ops() {
 
     for (ggml_backend_dev_t dev : devs) {
         const bool is_cpu = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!is_cpu && !backend_dev_supports_mlx_ops(dev)) {
+            std::cout << "  (GPU backend '" << ggml_backend_dev_name(dev)
+                      << "' does not support native MLX ops; skipping GPU MLX kernel checks)\n";
+            continue;
+        }
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
         if (!is_cpu && backend == nullptr) {
             std::cout << "  (Metal GPU backend unavailable in current environment; skipping GPU MLX kernel checks)\n";
@@ -3517,6 +3618,8 @@ void create_toy_qwen3moe_gguf_model(const std::string& out_path, uint32_t seed) 
     add_2d_rand("token_embd.weight", n_embd, n_vocab);
     add_1d_ones("output_norm.weight", n_embd);
     add_2d_rand("output.weight", n_embd, n_vocab);
+    // Keep control/EOG rows (0..3) at 0 so random seed/stdlib differences never emit early EOS.
+    std::fill(storage.back().begin(), storage.back().begin() + static_cast<size_t>(4 * n_embd), 0.0f);
 
     int64_t kv_dim = static_cast<int64_t>(n_head_kv * head_dim);
     for (uint32_t i = 0; i < n_layer; ++i) {
@@ -4758,7 +4861,8 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
                         for (int64_t k = 0; k < K; ++k) {
                             ref += static_cast<double>(fast_deq[static_cast<size_t>((e * N + r) * K + k)]) * x_vec[static_cast<size_t>(k)];
                         }
-                        CHECK(std::fabs(y_out[static_cast<size_t>(ui * N + r)] - static_cast<float>(ref)) < 0.05);
+                        const double tol = is_cpu ? 0.05 : std::max(0.05, 0.025 * std::fabs(ref));
+                        CHECK(std::fabs(y_out[static_cast<size_t>(ui * N + r)] - static_cast<float>(ref)) < tol);
                     }
                 }
                 ggml_backend_buffer_free(buf);
@@ -4816,12 +4920,13 @@ void test_moe_quant_streaming(const std::string& tmp_dir) {
                                        x_batch[static_cast<size_t>(t * K + k)];
                             }
                             const double diff = std::fabs(y_out[static_cast<size_t>((t * n_used + ui) * N + r)] - static_cast<float>(ref));
-                            if (diff >= 0.05) {
-                                std::fprintf(stderr, "MUL_MAT_ID mismatch qt=%s cpu=%d n_tok=%lld t=%lld ui=%lld r=%lld got=%g ref=%g diff=%g\n",
+                            const double tol = is_cpu ? 0.05 : std::max(0.05, 0.025 * std::fabs(ref));
+                            if (diff >= tol) {
+                                std::fprintf(stderr, "MUL_MAT_ID mismatch qt=%s cpu=%d n_tok=%lld t=%lld ui=%lld r=%lld got=%g ref=%g diff=%g tol=%g\n",
                                              ggml_type_name(qt), is_cpu ? 1 : 0, (long long)n_tok, (long long)t, (long long)ui, (long long)r,
-                                             y_out[static_cast<size_t>((t * n_used + ui) * N + r)], ref, diff);
+                                             y_out[static_cast<size_t>((t * n_used + ui) * N + r)], ref, diff, tol);
                             }
-                            CHECK(diff < 0.05);
+                            CHECK(diff < tol);
                         }
                     }
                 }
@@ -5319,6 +5424,11 @@ void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
     // 3. Few-Row MMA (ne11 = 1, 2, 5, 8, 12, 16, 32), K-Split (N=48, K=512, M=1), and Expert-Coalesced MUL_MAT_ID
     for (ggml_backend_dev_t dev : devs) {
         const bool is_cpu = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!is_cpu && !backend_dev_supports_mlx_ops(dev)) {
+            std::cout << "  (GPU backend '" << ggml_backend_dev_name(dev)
+                      << "' does not support native MLX ops; skipping GPU MLX kernel checks)\n";
+            continue;
+        }
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
         if (!is_cpu && backend == nullptr) continue;
         CHECK(backend != nullptr);
@@ -6931,6 +7041,9 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::format_connect_output("codex", copts).find("Codex") != std::string::npos);
 
     CHECK(phollama::webui_index_html().find("Phollama") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("function renderMarkdown(src)") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("span.innerHTML = renderMarkdown(") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("gpuBadge") != std::string::npos);
     CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
 }
 

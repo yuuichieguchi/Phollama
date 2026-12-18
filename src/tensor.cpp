@@ -26,6 +26,37 @@
 
 namespace phollama {
 
+uint16_t fp32_to_fp16_portable(float f) {
+    // IEEE 754 binary32 -> binary16, round to nearest, ties to even.
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t biased = (x >> 23) & 0xFFu;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (biased == 0xFFu) {
+        if (mant == 0) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant >> 13) | 1u);
+    }
+    const int32_t exp = static_cast<int32_t>(biased) - 127 + 15;
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+
+    uint32_t shift = 13;
+    uint32_t out = 0;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        shift = static_cast<uint32_t>(14 - exp);
+    } else {
+        out = static_cast<uint32_t>(exp) << 10;
+    }
+    const uint32_t half = 1u << (shift - 1);
+    const uint32_t rem = mant & ((1u << shift) - 1u);
+    out += mant >> shift;
+    // Adding (not OR-ing) lets mantissa rounding overflow carry cleanly into the exponent.
+    if (rem > half || (rem == half && (out & 1u) != 0)) ++out;
+    return static_cast<uint16_t>(sign | out);
+}
+
 uint16_t fp32_to_fp16(float f) {
 #if PHOLLAMA_HAS_NEON
     __fp16 h = static_cast<__fp16>(f);
@@ -33,22 +64,7 @@ uint16_t fp32_to_fp16(float f) {
     std::memcpy(&bits, &h, sizeof(bits));
     return bits;
 #else
-    uint32_t x = 0;
-    std::memcpy(&x, &f, sizeof(x));
-    uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
-        mant = (mant | 0x00800000u) >> (1 - exp);
-        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
-    } else if (exp == 0xFF - 127 + 15) {
-        if (mant == 0) return static_cast<uint16_t>(sign | 0x7C00u);
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant >> 13) | 1u);
-    } else if (exp > 30) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+    return fp32_to_fp16_portable(f);
 #endif
 }
 

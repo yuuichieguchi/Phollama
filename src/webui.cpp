@@ -67,6 +67,19 @@ button.sm{font-size:11px;padding:3px 8px;border-radius:6px}
 .msg-role{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .msg-actions{display:flex;gap:4px}
 .msg-body{white-space:pre-wrap;word-break:break-word}
+.md{white-space:normal}
+.md p{margin:0 0 8px}.md>:last-child{margin-bottom:0}
+.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{margin:12px 0 6px;line-height:1.3}
+.md h1{font-size:1.35em}.md h2{font-size:1.2em}.md h3{font-size:1.08em}.md h4,.md h5,.md h6{font-size:1em}
+.md ul,.md ol{margin:4px 0 8px;padding-left:22px}.md li{margin:2px 0}
+.md code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border:1px solid var(--border);border-radius:5px;padding:1px 5px}
+.md blockquote{margin:6px 0 8px;padding:4px 10px;border-left:3px solid var(--border);color:var(--muted)}
+.md hr{border:0;border-top:1px solid var(--border);margin:10px 0}
+.md a{color:var(--accent)}
+.md-table{overflow-x:auto;margin:8px 0}
+.md table{border-collapse:collapse;font-size:13px}
+.md th,.md td{border:1px solid var(--border);padding:6px 10px;text-align:left;vertical-align:top}
+.md th{background:var(--panel2)}
 .arena-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;width:100%;max-width:100%}
 .arena-col{border:1px solid var(--border);border-radius:10px;background:var(--panel);padding:10px 12px;min-width:0}
 .arena-col-head{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--accent);font-weight:700;margin-bottom:6px;padding-bottom:5px;border-bottom:1px solid var(--border)}
@@ -178,7 +191,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
 
     <aside class="hud">
       <div class="card">
-        <h3>Live Telemetry <span id="kvHitsBadge" style="font-weight:600;color:var(--ok)"></span></h3>
+        <h3>Live Telemetry <span style="display:flex;gap:8px;align-items:center"><span id="gpuBadge" style="font-weight:600"></span><span id="kvHitsBadge" style="font-weight:600;color:var(--ok)"></span></span></h3>
         <div class="metrics">
           <div class="metric"><div class="k">Decode</div><div class="v" id="mTps">0.0 tok/s</div></div>
           <div class="metric"><div class="k">Spec Accept</div><div class="v" id="mSpec">0.0%</div></div>
@@ -288,6 +301,83 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
 
   function esc(s) {
     return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  }
+  // Inline Markdown on text already HTML-escaped by esc().
+  function mdInline(s) {
+    const codes = [];
+    s = s.replace(/[\uE000\uE001]/g, '')
+         .replace(/`([^`\n]+)`/g, (_, c) => {
+           codes.push(c);
+           return '\uE000' + (codes.length - 1) + '\uE001';
+         });
+    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+         .replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
+         .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, '$1<em>$2</em>')
+         .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
+         .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s()"'<>]+)\)/g, (m, txt, url) =>
+           /&(?:quot|lt|gt|#)/i.test(url)
+             ? m
+             : '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + txt + '</a>');
+    return s.replace(/\uE000(\d+)\uE001/g, (_, i) => '<code>' + codes[+i] + '</code>');
+  }
+  // Dependency-free block Markdown renderer (headings, lists, tables, quotes, rules, paragraphs).
+  // Calls esc() first so model output cannot produce live HTML.
+  function renderMarkdown(src) {
+    const lines = esc(src).split('\n');
+    const isSep = l => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(l);
+    const isTableStart = k => lines[k].includes('|') && k + 1 < lines.length && isSep(lines[k + 1]);
+    const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+    const listRe = /^\s*([-*+]|\d+[.)])\s+/;
+    const quoteRe = /^\s*&gt;\s?/;
+    const headRe = /^(#{1,6})\s+(.*)$/;
+    const hrRe = /^\s*([-*_])(\s*\1){2,}\s*$/;
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      let m;
+      if (!line.trim()) { i++; continue; }
+      if ((m = headRe.exec(line))) {
+        const n = m[1].length;
+        out.push(`<h${n}>${mdInline(m[2])}</h${n}>`);
+        i++;
+        continue;
+      }
+      if (hrRe.test(line)) { out.push('<hr>'); i++; continue; }
+      if (isTableStart(i)) {
+        const head = cells(line);
+        i += 2;
+        let html = '<div class="md-table"><table><thead><tr>' + head.map(c => `<th>${mdInline(c)}</th>`).join('') + '</tr></thead><tbody>';
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+          html += '<tr>' + cells(lines[i]).map(c => `<td>${mdInline(c)}</td>`).join('') + '</tr>';
+          i++;
+        }
+        out.push(html + '</tbody></table></div>');
+        continue;
+      }
+      if (quoteRe.test(line)) {
+        const q = [];
+        while (i < lines.length && quoteRe.test(lines[i])) { q.push(mdInline(lines[i].replace(quoteRe, ''))); i++; }
+        out.push('<blockquote>' + q.join('<br>') + '</blockquote>');
+        continue;
+      }
+      if (listRe.test(line)) {
+        const tag = /^\s*\d+[.)]\s+/.test(line) ? 'ol' : 'ul';
+        const items = [];
+        while (i < lines.length && listRe.test(lines[i])) { items.push(`<li>${mdInline(lines[i].replace(listRe, ''))}</li>`); i++; }
+        out.push(`<${tag}>${items.join('')}</${tag}>`);
+        continue;
+      }
+      const para = [mdInline(line)];
+      i++;
+      while (i < lines.length && lines[i].trim() && !headRe.test(lines[i]) && !hrRe.test(lines[i]) &&
+             !quoteRe.test(lines[i]) && !listRe.test(lines[i]) && !isTableStart(i)) {
+        para.push(mdInline(lines[i]));
+        i++;
+      }
+      out.push('<p>' + para.join('<br>') + '</p>');
+    }
+    return out.join('');
   }
   function apiHeaders() {
     const h = {'Content-Type': 'application/json'};
@@ -407,7 +497,8 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     while ((match = re.exec(body)) !== null) {
       if (match.index > last) {
         const span = document.createElement('div');
-        span.textContent = body.slice(last, match.index);
+        span.className = 'md';
+        span.innerHTML = renderMarkdown(body.slice(last, match.index));
         container.appendChild(span);
       }
       const lang = (match[1] || 'text').toLowerCase();
@@ -451,7 +542,8 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     }
     if (last < body.length) {
       const tail = document.createElement('div');
-      tail.textContent = body.slice(last);
+      tail.className = 'md';
+      tail.innerHTML = renderMarkdown(body.slice(last));
       container.appendChild(tail);
     }
   }
@@ -1039,6 +1131,22 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       $('mRss').textContent = memStr;
       $('mSlots').textContent = totalSlots > 0 ? (activeSlots + ' / ' + totalSlots) : String(activeSlots);
       $('kvHitsBadge').textContent = kvHits > 0 ? ('KV hits: ' + kvHits) : '';
+      const gb = $('gpuBadge');
+      if (gb) {
+        if (!eng.model_name) {
+          gb.textContent = '';
+        } else if (eng.is_photon) {
+          gb.textContent = 'PHOTON';
+          gb.style.color = 'var(--accent)';
+        } else if (Number(eng.n_gpu_layers || 0) <= 0) {
+          gb.textContent = 'CPU (0 GPU layers)';
+          gb.style.color = 'var(--warn)';
+        } else {
+          const gl = Number(eng.n_gpu_layers);
+          gb.textContent = gl >= 999 ? 'GPU' : ('GPU ' + gl + 'L');
+          gb.style.color = 'var(--ok)';
+        }
+      }
 
       tpsHistory.push(tps);
       if (tpsHistory.length > 40) tpsHistory.shift();

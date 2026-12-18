@@ -25,6 +25,7 @@ struct BlockQ8_0 {
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must be 34 bytes");
 
 uint16_t fp32_to_fp16(float f);
+uint16_t fp32_to_fp16_portable(float f);
 float fp16_to_fp32(uint16_t h);
 
 size_t dtype_row_bytes(DType dtype, size_t cols);

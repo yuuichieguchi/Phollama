@@ -929,9 +929,23 @@ int main(int argc, char** argv) {
                 std::string endpoint_desc = !scfg.unix_socket_path.empty()
                                                 ? ("unix:" + scfg.unix_socket_path)
                                                 : ("http://" + scfg.host + ":" + std::to_string(server.bound_port()));
+                auto snap = server.telemetry_snapshot();
+                const uint32_t shown_parallel =
+                    (snap.models_loaded > 0 && snap.engine.n_slots > 0) ? snap.engine.n_slots : lopts.n_parallel;
+                std::string gpu_info;
+                if (snap.models_loaded > 0 && !snap.engine.is_photon) {
+                    if (snap.engine.n_gpu_layers <= 0) {
+                        gpu_info = ", gpu_layers=0 (CPU)";
+                    } else if (snap.engine.n_gpu_layers >= 999) {
+                        gpu_info = ", gpu_layers=all";
+                    } else {
+                        gpu_info = ", gpu_layers=" + std::to_string(snap.engine.n_gpu_layers);
+                    }
+                }
                 std::cerr << "Phollama serving " << registry.model_count() << " model(s) (default='" << def_id
-                          << "', parallel=" << lopts.n_parallel
+                          << "', parallel=" << shown_parallel
                           << ", kv=" << lopts.cache_type_k << "/" << lopts.cache_type_v
+                          << gpu_info
                           << ") on " << endpoint_desc << " [backends: ";
                 auto backends = phollama::supported_backends();
                 for (size_t i = 0; i < backends.size(); ++i) {

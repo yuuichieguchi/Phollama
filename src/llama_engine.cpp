@@ -951,41 +951,133 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     if (!ctx_ && req_gpu_layers > 0) {
-        g_gpu_backend_unavailable.store(true, std::memory_order_relaxed);
-        llama_model_free(model_);
-        model_ = nullptr;
-        req_gpu_layers = 0;
-        active_moe_bytes = 0;
-        active_tk = req_type_k;
-        active_tv = req_type_v;
-        mparams.n_gpu_layers = 0;
-        mparams.devices = no_gpu_devs;
-        model_ = load_model_with_params(mparams);
-        if (model_) {
-            vocab_ = llama_model_get_vocab(model_);
-            req_rs_seq = compute_req_rs_seq(model_);
-            ctx_ = llama_init_from_model(
-                model_,
-                make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, req_rs_seq));
-            if (!ctx_ && req_rs_seq > 0) {
-                req_rs_seq = 0;
+        const uint32_t orig_slots = n_slots_;
+        const bool backend_missing = g_gpu_backend_unavailable.load(std::memory_order_relaxed);
+        auto update_batch_geometry = [&](uint32_t slots) {
+            n_slots_ = slots;
+            total_ctx = per_slot_ctx * n_slots_;
+            target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
+            if (target_batch < n_slots_) target_batch = n_slots_;
+            logical_batch = (req_rs_seq > 0 && (llama_model_n_layer_nextn(model_) > 0 || want_dspark_native))
+                                ? target_batch
+                                : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
+        };
+
+        // Stage 1: try reducing parallel slots on GPU before shedding layers or falling back to CPU
+        if (!backend_missing && orig_slots > 1) {
+            std::vector<uint32_t> slot_tries;
+            if (orig_slots > 2) slot_tries.push_back(orig_slots / 2);
+            slot_tries.push_back(1u);
+            for (uint32_t try_slots : slot_tries) {
+                update_batch_geometry(try_slots);
+                active_tk = req_type_k;
+                active_tv = req_type_v;
                 ctx_ = llama_init_from_model(
                     model_,
-                    make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, 0));
+                    make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, true, active_tk, active_tv, active_moe_bytes, req_rs_seq));
+                if (!ctx_ && (active_tk != GGML_TYPE_F16 || active_tv != GGML_TYPE_F16)) {
+                    active_tk = GGML_TYPE_F16;
+                    active_tv = GGML_TYPE_F16;
+                    ctx_ = llama_init_from_model(
+                        model_,
+                        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, true, active_tk, active_tv, active_moe_bytes, req_rs_seq));
+                }
+                if (ctx_) {
+                    if (!is_quiet_log()) {
+                        std::fprintf(stderr,
+                            "[phollama] WARNING: GPU context allocation failed with --parallel %u; reduced active parallel slots to %u to keep model on GPU.\n",
+                            orig_slots, n_slots_);
+                    }
+                    break;
+                }
             }
-            if (!ctx_ && (active_tk != GGML_TYPE_F16 || active_tv != GGML_TYPE_F16)) {
-                active_tk = GGML_TYPE_F16;
-                active_tv = GGML_TYPE_F16;
+        }
+
+        // Stage 2: try partial GPU layer offload before full CPU fallback
+        if (!ctx_ && !backend_missing && model_ != nullptr) {
+            const int32_t model_layers = std::max<int32_t>(1, llama_model_n_layer(model_));
+            const int32_t start_gl = std::min<int32_t>(req_gpu_layers, model_layers);
+            int32_t prev_gl = -1;
+            for (int32_t try_gl : { (start_gl * 3) / 4, start_gl / 2, start_gl / 4 }) {
+                if (try_gl <= 0 || try_gl >= start_gl || try_gl == prev_gl) continue;
+                prev_gl = try_gl;
+                llama_model_free(model_);
+                model_ = nullptr;
+                mparams.n_gpu_layers = try_gl;
+                model_ = load_model_with_params(mparams);
+                if (!model_) continue;
+                vocab_ = llama_model_get_vocab(model_);
+                req_rs_seq = compute_req_rs_seq(model_);
+                active_tk = req_type_k;
+                active_tv = req_type_v;
+                update_batch_geometry(n_slots_);
+                ctx_ = llama_init_from_model(
+                    model_,
+                    make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, true, active_tk, active_tv, 0, req_rs_seq));
+                if (!ctx_ && (active_tk != GGML_TYPE_F16 || active_tv != GGML_TYPE_F16)) {
+                    active_tk = GGML_TYPE_F16;
+                    active_tv = GGML_TYPE_F16;
+                    ctx_ = llama_init_from_model(
+                        model_,
+                        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, true, active_tk, active_tv, 0, req_rs_seq));
+                }
+                if (ctx_) {
+                    req_gpu_layers = try_gl;
+                    active_moe_bytes = 0;
+                    if (!is_quiet_log()) {
+                        std::fprintf(stderr,
+                            "[phollama] WARNING: full GPU context allocation did not fit in VRAM; running with partial GPU offload (%d/%d layers, parallel=%u). Try a smaller --ctx-size or --cache-type-k q8_0 --cache-type-v q8_0 for full GPU offload.\n",
+                            try_gl, model_layers, n_slots_);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Stage 3: final CPU fallback (does not poison g_gpu_backend_unavailable for later models)
+        if (!ctx_) {
+            if (model_) {
+                llama_model_free(model_);
+                model_ = nullptr;
+            }
+            req_gpu_layers = 0;
+            active_moe_bytes = 0;
+            active_tk = req_type_k;
+            active_tv = req_type_v;
+            mparams.n_gpu_layers = 0;
+            mparams.devices = no_gpu_devs;
+            model_ = load_model_with_params(mparams);
+            if (model_) {
+                vocab_ = llama_model_get_vocab(model_);
+                req_rs_seq = compute_req_rs_seq(model_);
+                update_batch_geometry(orig_slots);
                 ctx_ = llama_init_from_model(
                     model_,
                     make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, req_rs_seq));
-            }
-            if (!ctx_ && opts_.flash_attn) {
-                active_tk = GGML_TYPE_F16;
-                active_tv = GGML_TYPE_F16;
-                ctx_ = llama_init_from_model(
-                    model_,
-                    make_ctx_params(total_ctx, target_batch, logical_batch, false, false, active_tk, active_tv, 0, req_rs_seq));
+                if (!ctx_ && req_rs_seq > 0) {
+                    req_rs_seq = 0;
+                    ctx_ = llama_init_from_model(
+                        model_,
+                        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, 0));
+                }
+                if (!ctx_ && (active_tk != GGML_TYPE_F16 || active_tv != GGML_TYPE_F16)) {
+                    active_tk = GGML_TYPE_F16;
+                    active_tv = GGML_TYPE_F16;
+                    ctx_ = llama_init_from_model(
+                        model_,
+                        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, req_rs_seq));
+                }
+                if (!ctx_ && opts_.flash_attn) {
+                    active_tk = GGML_TYPE_F16;
+                    active_tv = GGML_TYPE_F16;
+                    ctx_ = llama_init_from_model(
+                        model_,
+                        make_ctx_params(total_ctx, target_batch, logical_batch, false, false, active_tk, active_tv, 0, req_rs_seq));
+                }
+                if (ctx_ && !backend_missing && !is_quiet_log()) {
+                    std::fprintf(stderr,
+                        "[phollama] WARNING: GPU context allocation failed; falling back to CPU (0 GPU layers). Try --parallel 1, a smaller --ctx-size, or fewer --gpu-layers.\n");
+                }
             }
         }
     }
