@@ -7,8 +7,8 @@ All notable changes to Phollama are documented in this file.
 - **Apple M1 Pro 32 GB MoE Performance & `llama.cpp v1.2.0` + `DSpark` Upgrade**:
   - Upgraded the bundled `llama.cpp` backend to `v1.2.0` with native `DSpark` speculative draft support, Metal UMA zero-copy MoE streaming (`pread` into shared `MTLBuffer` slots), persistent `PHMC0002` frequency-ranked hot-expert tier, and calibrated `SQRT_SOFTPLUS` cache-aware router bias (`--moe-cache-aware`).
   - Cold 3-turn `Phollama serve --tui` benchmark on local **Apple M1 Pro 32 GB Unified Memory** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, `475.3 GiB` native SafeTensors on external USB HDD + local NVMe `.phmc`, `--dense-quant q4_k --moe-cache-mib 10240 --ctx-size 2048 --batch-size 256 --no-spec-ngram --moe-cache-aware --tui`):
-    - **3-turn average decode: `2.90 tok/s`** (Turn 1: `2.65 tok/s`, Turn 2: `2.76 tok/s`, Turn 3: `3.29 tok/s`), with loop-free 3-turn completions and exact Turn 3 math reasoning (`11:30 AM`).
-    - **Total 3-turn prefill: `36.95 s`** (Turn 1: `4.71 s`, Turn 2: `12.18 s`, Turn 3: `20.05 s`), `Process Mem 15.81 GiB` (`RSS 15.60 GiB`, Peak RSS `16,130.53 MiB`), `Swap -8.00 MiB` (zero swap).
+    - **3-turn average decode: `2.90 tok/s`** (Turn 1: `2.65 tok/s`, Turn 2: `2.76 tok/s`, Turn 3: `3.29 tok/s`), **`20.3x` faster** than `v0.8.1` (`0.14 tok/s` on Turn 1; Turn 1 vs Turn 1: **`18.6x` faster**), with loop-free 3-turn completions and exact Turn 3 math reasoning (`11:30 AM`).
+    - **Total 3-turn prefill: `36.95 s`** (Turn 1: `4.71 s`, Turn 2: `12.18 s`, Turn 3: `20.05 s`), **`>65.6x` faster** than `v0.8.1` (`>2,424.95 s`: Turn 1 `624.66 s` [**`132.6x` faster**], Turn 2 timed out `>1,800.30 s`), `Process Mem 15.81 GiB` (`RSS 15.60 GiB`, Peak RSS `16,130.53 MiB`), `Swap -8.00 MiB` (zero swap).
 - **Web UI Markdown Rendering (#5)**:
   - Added dependency-free, XSS-safe Markdown rendering (`renderMarkdown` / `mdInline`) outside fenced code blocks for headings, bold, italic, strikethrough, inline code, tables, ordered and unordered lists, blockquotes, horizontal rules, and `http(s)://` links.
 - **Graceful GPU VRAM Fallback & Device Visibility (#4)**:
