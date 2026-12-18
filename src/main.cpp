@@ -149,11 +149,22 @@ void parse_url_host_port(std::string u, std::string& host, uint16_t& port) {
     }
 }
 
+struct ExplicitSamplingOptions {
+    bool temperature = false;
+    bool top_p = false;
+    bool top_k = false;
+    bool min_p = false;
+    bool repeat_penalty = false;
+    bool presence_penalty = false;
+    bool frequency_penalty = false;
+};
+
 bool try_parse_chat_sampling_opt(int& i,
                                  int argc,
                                  char** argv,
                                  phollama::ChatSessionOptions& copts,
-                                 bool& max_tokens_explicit) {
+                                 bool& max_tokens_explicit,
+                                 ExplicitSamplingOptions* explicit_sampling = nullptr) {
     std::string arg = argv[i];
     if (arg == "--system" && i + 1 < argc) {
         copts.system_prompt = argv[++i];
@@ -191,22 +202,37 @@ bool try_parse_chat_sampling_opt(int& i,
     }
     if (arg == "--temp" && i + 1 < argc) {
         copts.sampling.temperature = std::stof(argv[++i]);
+        if (explicit_sampling) explicit_sampling->temperature = true;
         return true;
     }
     if (arg == "--top-p" && i + 1 < argc) {
         copts.sampling.top_p = std::stof(argv[++i]);
+        if (explicit_sampling) explicit_sampling->top_p = true;
         return true;
     }
     if (arg == "--top-k" && i + 1 < argc) {
         copts.sampling.top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
+        if (explicit_sampling) explicit_sampling->top_k = true;
         return true;
     }
     if (arg == "--min-p" && i + 1 < argc) {
         copts.sampling.min_p = std::stof(argv[++i]);
+        if (explicit_sampling) explicit_sampling->min_p = true;
         return true;
     }
     if (arg == "--repeat-penalty" && i + 1 < argc) {
         copts.sampling.repeat_penalty = std::stof(argv[++i]);
+        if (explicit_sampling) explicit_sampling->repeat_penalty = true;
+        return true;
+    }
+    if (arg == "--presence-penalty" && i + 1 < argc) {
+        copts.sampling.presence_penalty = std::stof(argv[++i]);
+        if (explicit_sampling) explicit_sampling->presence_penalty = true;
+        return true;
+    }
+    if (arg == "--frequency-penalty" && i + 1 < argc) {
+        copts.sampling.frequency_penalty = std::stof(argv[++i]);
+        if (explicit_sampling) explicit_sampling->frequency_penalty = true;
         return true;
     }
     if (arg == "--seed" && i + 1 < argc) {
@@ -472,11 +498,13 @@ Usage:
   Phollama chat [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                 [--socket <uds.sock>] [--api-key <token>] [--model <id>] [--system <text>]
                 [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
-                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
+                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>]
+                [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
   Phollama run <model> [-p <prompt>] [--interactive] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
                [--answer-room] [--answer-room-tokens <n>]
-               [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>] [--seed <n>]
+               [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>]
+               [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <gguf>]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
@@ -978,13 +1006,14 @@ int main(int argc, char** argv) {
             bool max_tokens_explicit = false;
             phollama::ChatSessionOptions copts;
             copts.sampling.max_tokens = 64;
+            ExplicitSamplingOptions explicit_sampling;
             phollama::EngineLoadOptions lopts;
             phollama::ExplicitEngineOptions explicit_opts;
             lopts.n_parallel = 1;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
-                if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit)) continue;
+                if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit, &explicit_sampling)) continue;
                 std::string arg = argv[i];
                 if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
                     prompt = argv[++i];
@@ -998,6 +1027,16 @@ int main(int argc, char** argv) {
 
             apply_cli_smart_tuning(model_path, lopts, explicit_opts);
             auto eng = phollama::load_engine(model_path, lopts);
+            {
+                const auto& ds = eng->metadata().default_sampling;
+                if (!explicit_sampling.temperature && ds.has_temperature) copts.sampling.temperature = ds.temperature;
+                if (!explicit_sampling.top_p && ds.has_top_p) copts.sampling.top_p = ds.top_p;
+                if (!explicit_sampling.top_k && ds.has_top_k) copts.sampling.top_k = ds.top_k;
+                if (!explicit_sampling.min_p && ds.has_min_p) copts.sampling.min_p = ds.min_p;
+                if (!explicit_sampling.repeat_penalty && ds.has_repeat_penalty) copts.sampling.repeat_penalty = ds.repeat_penalty;
+                if (!explicit_sampling.presence_penalty && ds.has_presence_penalty) copts.sampling.presence_penalty = ds.presence_penalty;
+                if (!explicit_sampling.frequency_penalty && ds.has_frequency_penalty) copts.sampling.frequency_penalty = ds.frequency_penalty;
+            }
             const bool stdin_is_tty = (::isatty(STDIN_FILENO) != 0);
             const bool stdout_is_tty = (::isatty(STDOUT_FILENO) != 0);
             if (force_interactive || (!has_prompt && stdin_is_tty)) {

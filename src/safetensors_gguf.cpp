@@ -2075,6 +2075,9 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         if (!mi.template_blob_path.empty() && is_regular_file(mi.template_blob_path)) {
             src.chat_template = read_text_file(mi.template_blob_path, 1024 * 1024);
         }
+        if (!mi.params_blob_path.empty() && is_regular_file(mi.params_blob_path)) {
+            src.ollama_params_json = read_text_file(mi.params_blob_path, 1024 * 1024);
+        }
 
         if (load_tensor_headers) {
             struct ParsedBlob {
@@ -2283,6 +2286,21 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool lo
         src.text_config = src.config;
     }
     return src;
+}
+
+ModelSamplingDefaults extract_model_sampling_defaults(const LoadedSourceModel& src) {
+    ModelSamplingDefaults out;
+    if (src.has_generation_config) {
+        apply_sampling_defaults_from_json(src.generation_config, out);
+    }
+    if (!src.ollama_params_json.empty()) {
+        try {
+            JsonValue pj = JsonValue::parse(src.ollama_params_json);
+            apply_sampling_defaults_from_json(pj, out);
+        } catch (...) {
+        }
+    }
+    return out;
 }
 
 int64_t get_hparam_int(const LoadedSourceModel& src, std::initializer_list<const char*> keys, int64_t def = 0) {
@@ -2676,6 +2694,40 @@ uint32_t choose_ggml_type(const StQuantBundle& b,
 
 } // namespace
 
+void apply_sampling_defaults_from_json(const JsonValue& obj, ModelSamplingDefaults& out) {
+    if (!obj.is_object()) {
+        return;
+    }
+    auto read_f = [&](const char* key, bool& has_flag, float& dst, bool require_positive, bool allow_negative) {
+        if (!obj.contains(key)) return;
+        const JsonValue& v = obj.at_or_null(key);
+        if (!v.is_number()) return;
+        const double d = v.as_double(0.0);
+        if (!std::isfinite(d)) return;
+        if (require_positive && d <= 0.0) return;
+        if (!allow_negative && d < 0.0) return;
+        has_flag = true;
+        dst = static_cast<float>(d);
+    };
+    read_f("temperature", out.has_temperature, out.temperature, false, false);
+    read_f("top_p", out.has_top_p, out.top_p, false, false);
+    if (obj.contains("top_k") && obj.at_or_null("top_k").is_number()) {
+        const int64_t k = obj.at_or_null("top_k").as_int(-1);
+        if (k >= 0) {
+            out.has_top_k = true;
+            out.top_k = static_cast<uint32_t>(k);
+        }
+    }
+    read_f("min_p", out.has_min_p, out.min_p, false, false);
+    if (obj.contains("repeat_penalty")) {
+        read_f("repeat_penalty", out.has_repeat_penalty, out.repeat_penalty, true, false);
+    } else {
+        read_f("repetition_penalty", out.has_repeat_penalty, out.repeat_penalty, true, false);
+    }
+    read_f("presence_penalty", out.has_presence_penalty, out.presence_penalty, false, true);
+    read_f("frequency_penalty", out.has_frequency_penalty, out.frequency_penalty, false, true);
+}
+
 bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out) {
     std::string s = ascii_lower(raw);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
@@ -2706,6 +2758,13 @@ bool normalize_dense_quant_mode(std::string_view raw, std::string& normalized_ou
         return true;
     }
     return false;
+}
+
+bool is_precision_sensitive_dense_tensor(std::string_view gname, bool is_embd) {
+    if (is_embd || gname == "token_embd.weight" || gname == "output.weight") {
+        return true;
+    }
+    return gname.find("hc_") != std::string_view::npos;
 }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -3233,6 +3292,7 @@ ModelMetadata probe_safetensors_metadata(const std::string& path, const std::str
     meta.weight_bytes = src.total_weight_bytes;
     meta.is_photon = false;
     meta.supports_prefix_cache = true;
+    meta.default_sampling = extract_model_sampling_defaults(src);
     meta.extra_details["backend"] = "llama.cpp";
     uint32_t n_blocks = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers"}, 0));
     uint32_t n_exp = static_cast<uint32_t>(get_hparam_int(src, {"n_routed_experts", "num_experts", "num_local_experts"}, 0));
@@ -3254,6 +3314,13 @@ ModelMetadata probe_ollama_manifest_metadata(const std::string& manifest_path, c
         ModelMetadata meta = probe_model_metadata(mi.gguf_blob_path, alias.empty() ? mi.model_id : alias);
         meta.path = manifest_path;
         meta.extra_details["ollama_blob"] = mi.gguf_blob_path;
+        if (!mi.params_blob_path.empty() && is_regular_file(mi.params_blob_path)) {
+            try {
+                JsonValue pj = JsonValue::parse(read_text_file(mi.params_blob_path, 1024 * 1024));
+                apply_sampling_defaults_from_json(pj, meta.default_sampling);
+            } catch (...) {
+            }
+        }
         return meta;
     }
 
@@ -4081,8 +4148,15 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         };
         uint32_t dense_qtype = 0;
         size_t dense_blck = 0;
+        const bool is_4bit_dense = (dense_quant == "q4_0" || dense_quant == "q4_k");
+        const bool both_already_compact =
+            (b_down.quant_type == "mxfp8" || b_down.quant_type == "nvfp4") &&
+            (b_inj.quant_type == "mxfp8" || b_inj.quant_type == "nvfp4");
+        const std::string& effective_hc_dense =
+            is_4bit_dense ? std::string("q8_0") : dense_quant;
         if (n_cols >= 256 && total_rows >= 64 &&
-            resolve_dense_quant_type(dense_quant, dense_qtype, dense_blck) &&
+            !(is_4bit_dense && both_already_compact) &&
+            resolve_dense_quant_type(effective_hc_dense, dense_qtype, dense_blck) &&
             (n_cols % dense_blck == 0) &&
             is_quantizable(b_down) && is_quantizable(b_inj)) {
             out_use_dense_quant = true;
@@ -4178,9 +4252,17 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" || b.quant_type == "fp8_block32") ||
                 (b.quant_type.empty() &&
                  (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+            const bool sensitive = is_precision_sensitive_dense_tensor(gname, is_embd);
+            const bool is_4bit_dense = (dense_quant == "q4_0" || dense_quant == "q4_k");
+            const bool already_compact_quant =
+                (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" ||
+                 b.quant_type == "fp8_block32" || b.quant_type == "fp8_e8m0_row");
+            const std::string& effective_dense_quant =
+                (sensitive && is_4bit_dense) ? std::string("q8_0") : dense_quant;
             if (native_mlx && !is_norm && !is_gate && xf_ok && src_quantizable &&
+                !(sensitive && is_4bit_dense && already_compact_quant) &&
                 p.gguf_dims.size() == 2 && p.gguf_dims[0] >= 256 && p.gguf_dims[1] >= 64 &&
-                resolve_dense_quant_type(dense_quant, dense_qtype, dense_blck) &&
+                resolve_dense_quant_type(effective_dense_quant, dense_qtype, dense_blck) &&
                 (p.gguf_dims[0] % dense_blck == 0)) {
                 p.pre_xform = xf;
                 p.xform = TensorTransform::QuantizeDense;
@@ -7497,6 +7579,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
     res.resolved_arch = std::move(arch);
     res.resolved_name = std::move(src.display_name);
     res.chat_template_override = std::move(src.chat_template);
+    res.default_sampling = extract_model_sampling_defaults(src);
     res.resolved_moe_quant = norm_moe_quant;
     res.resolved_dense_quant = norm_dense_quant;
     return res;
@@ -7622,8 +7705,23 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
                     else if (b.quant_type == "mxfp8") ncols *= 4ULL;
                     if (ncols >= 256 && nrows >= 64) {
                         uint64_t elems = nrows * ncols;
+                        const bool sensitive_bundle =
+                            (s.find("embed_tokens.") != std::string::npos ||
+                             s.find("embed.") != std::string::npos ||
+                             s.find("lm_head.") != std::string::npos ||
+                             s.find("head.weight") != std::string::npos ||
+                             s.find("hyper_connection") != std::string::npos);
+                        const bool already_compact =
+                            (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" ||
+                             b.quant_type == "fp8_block32" || b.quant_type == "fp8_e8m0_row");
                         if (norm_dense_quant == "q4_0" || norm_dense_quant == "q4_k") {
-                            b_bytes = (elems * 18ULL) / 32ULL;
+                            if (sensitive_bundle && already_compact) {
+                                // Keep native compact precision instead of 4-bit downgrade.
+                            } else if (sensitive_bundle) {
+                                b_bytes = (elems * 34ULL) / 32ULL;
+                            } else {
+                                b_bytes = (elems * 18ULL) / 32ULL;
+                            }
                         } else if (norm_dense_quant == "q8_0") {
                             b_bytes = (elems * 34ULL) / 32ULL;
                         }

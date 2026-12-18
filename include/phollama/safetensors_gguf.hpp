@@ -46,6 +46,7 @@ std::vector<DiscoveredOllamaModel> discover_ollama_models(const std::string& sto
 
 ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias = "");
 ModelMetadata probe_ollama_manifest_metadata(const std::string& manifest_path, const std::string& alias = "");
+void apply_sampling_defaults_from_json(const JsonValue& obj, ModelSamplingDefaults& out);
 
 class VirtualGgufStreamState;
 
@@ -89,6 +90,7 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
 
 bool normalize_moe_quant_mode(std::string_view raw, std::string& normalized_out);
 bool normalize_dense_quant_mode(std::string_view raw, std::string& normalized_out);
+bool is_precision_sensitive_dense_tensor(std::string_view gname, bool is_embd);
 
 std::string format_moe_quant_progress(const std::string& mode,
                                       size_t done_tensors,
@@ -145,6 +147,7 @@ struct NativeSafeTensorsLoadResult {
     std::string resolved_arch;
     std::string resolved_name;
     std::string chat_template_override;
+    ModelSamplingDefaults default_sampling;
     std::string resolved_moe_quant = "none";
     std::string resolved_dense_quant = "none";
 };

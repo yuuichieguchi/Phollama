@@ -555,6 +555,8 @@ public:
         payload["top_k"] = static_cast<int64_t>(sp.top_k);
         if (sp.min_p > 0.0f) payload["min_p"] = static_cast<double>(sp.min_p);
         if (sp.repeat_penalty != 1.0f) payload["repeat_penalty"] = static_cast<double>(sp.repeat_penalty);
+        if (sp.presence_penalty != 0.0f) payload["presence_penalty"] = static_cast<double>(sp.presence_penalty);
+        if (sp.frequency_penalty != 0.0f) payload["frequency_penalty"] = static_cast<double>(sp.frequency_penalty);
         if (sp.reasoning_budget_tokens >= 0) {
             payload["reasoning_budget_tokens"] = static_cast<int64_t>(sp.reasoning_budget_tokens);
         }

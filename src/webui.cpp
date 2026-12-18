@@ -218,8 +218,9 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
               <option value="4096">4096 tokens (Deep)</option>
             </select>
           </label>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
-            <label style="font-size:11.5px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.2" style="width:100%;margin-top:3px"></label>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+            <label style="font-size:11.5px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7" style="width:100%;margin-top:3px"></label>
+            <label style="font-size:11.5px;color:var(--muted)">Rep Pen <input id="repPenInput" type="number" min="1" max="2" step="0.05" value="1.0" title="Repetition penalty (1.0 = model default / off, e.g. 1.05-1.15 to discourage loops)" style="width:100%;margin-top:3px"></label>
             <label style="font-size:11.5px;color:var(--muted)">Max Tok <input id="maxTokInput" type="number" min="16" max="32768" step="64" value="4096" style="width:100%;margin-top:3px"></label>
           </div>
           <div id="ctxHint" style="font-size:11px;color:var(--muted);line-height:1.35"></div>
@@ -296,6 +297,9 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
   let activeThreadId = null;
   let loadedModels = [];
   let modelCtxMap = {};
+  let modelSamplingMap = {};
+  let tempUserEdited = false;
+  let repPenUserEdited = false;
   let telemetryCtx = 0;
   let attachments = [];
   let arenaMode = false;
@@ -318,6 +322,17 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       el.textContent = `Context window: ${ctx} tok (prompt + output)`;
     } else {
       el.textContent = '';
+    }
+  }
+  function syncModelSamplingDefaults() {
+    const ds = modelSelect.value ? modelSamplingMap[modelSelect.value] : null;
+    if (!tempUserEdited && ds && typeof ds.temperature === 'number' && Number.isFinite(ds.temperature)) {
+      const t = ds.temperature;
+      $('tempInput').value = Number.isInteger(t) ? t.toFixed(1) : String(Number(t.toFixed(3)));
+    }
+    if (!repPenUserEdited && ds && typeof ds.repeat_penalty === 'number' && Number.isFinite(ds.repeat_penalty)) {
+      const rp = ds.repeat_penalty;
+      $('repPenInput').value = Number.isInteger(rp) ? rp.toFixed(1) : String(Number(rp.toFixed(3)));
     }
   }
 
@@ -733,14 +748,16 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
 
   async function streamSingle(modelId, apiMsgs, onUpdate, aborter) {
     const tv = parseFloat($('tempInput').value);
+    const rp = parseFloat($('repPenInput').value);
     const mv = parseInt($('maxTokInput').value, 10);
     const payload = {
       model: modelId,
       messages: apiMsgs,
       stream: true,
-      temperature: Number.isFinite(tv) ? tv : 0.2,
+      temperature: Number.isFinite(tv) ? tv : 0.7,
       max_tokens: (Number.isFinite(mv) && mv > 0) ? mv : 2048
     };
+    if (Number.isFinite(rp) && rp >= 1.0) payload.repeat_penalty = rp;
     const tb = parseInt($('thinkBudget').value, 10);
     if (!Number.isNaN(tb) && tb >= 0) payload.reasoning_budget_tokens = tb;
     if (tb !== 0) payload.answer_room = true;
@@ -936,8 +953,12 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     }
     updateCtxHint();
   };
+  $('tempInput').addEventListener('input', () => { tempUserEdited = true; });
+  $('tempInput').addEventListener('change', () => { tempUserEdited = true; });
+  $('repPenInput').addEventListener('input', () => { repPenUserEdited = true; });
+  $('repPenInput').addEventListener('change', () => { repPenUserEdited = true; });
   $('maxTokInput').addEventListener('input', updateCtxHint);
-  modelSelect.addEventListener('change', updateCtxHint);
+  modelSelect.addEventListener('change', () => { updateCtxHint(); syncModelSamplingDefaults(); });
   $('arenaBtn').onclick = () => {
     arenaMode = !arenaMode;
     $('arenaBtn').classList.toggle('active-tab', arenaMode);
@@ -1128,8 +1149,12 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       const prevA = $('arenaModelA').value;
       const prevB = $('arenaModelB').value;
       modelCtxMap = {};
+      modelSamplingMap = {};
       (j.data || []).forEach(m => {
-        if (m && m.id) modelCtxMap[m.id] = Number(m.context_window || m.context_length || m.max_context_length || 0);
+        if (m && m.id) {
+          modelCtxMap[m.id] = Number(m.context_window || m.context_length || m.max_context_length || 0);
+          modelSamplingMap[m.id] = m.default_sampling || null;
+        }
       });
       loadedModels = (j.data || []).map(m => m.id);
       if (loadedModels.length) {
@@ -1145,6 +1170,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         modelSelect.innerHTML = '<option value="">No models loaded</option>';
       }
       updateCtxHint();
+      syncModelSamplingDefaults();
       setStatus('online', 'Online');
     } catch (_) {
       setStatus('offline', 'Offline');

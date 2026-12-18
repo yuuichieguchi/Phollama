@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -245,16 +246,84 @@ size_t longest_common_prefix(const std::vector<uint32_t>& a, const std::vector<u
     return i;
 }
 
+struct CondSuppressCtx {
+    llama_token suppress_id = LLAMA_TOKEN_NULL;
+    const bool* active_flag = nullptr;
+};
+
+const char* cond_suppress_name(const llama_sampler*) {
+    return "phollama_cond_suppress";
+}
+
+void cond_suppress_apply(llama_sampler* smpl, llama_token_data_array* cur_p) {
+    const auto* ctx = static_cast<const CondSuppressCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!ctx || !ctx->active_flag || !(*ctx->active_flag) ||
+        ctx->suppress_id == LLAMA_TOKEN_NULL || !cur_p || cur_p->size == 0) {
+        return;
+    }
+    if (!cur_p->sorted &&
+        ctx->suppress_id >= 0 &&
+        static_cast<size_t>(ctx->suppress_id) < cur_p->size &&
+        cur_p->data[ctx->suppress_id].id == ctx->suppress_id) {
+        cur_p->data[ctx->suppress_id].logit = -std::numeric_limits<float>::infinity();
+        return;
+    }
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        if (cur_p->data[i].id == ctx->suppress_id) {
+            cur_p->data[i].logit = -std::numeric_limits<float>::infinity();
+        }
+    }
+}
+
+llama_sampler* cond_suppress_clone(const llama_sampler* smpl);
+
+void cond_suppress_free(llama_sampler* smpl) {
+    delete static_cast<CondSuppressCtx*>(smpl ? smpl->ctx : nullptr);
+}
+
+llama_sampler_i g_cond_suppress_iface = []() {
+    llama_sampler_i iface{};
+    iface.name = cond_suppress_name;
+    iface.apply = cond_suppress_apply;
+    iface.clone = cond_suppress_clone;
+    iface.free = cond_suppress_free;
+    return iface;
+}();
+
+llama_sampler* create_conditional_suppress_sampler(llama_token suppress_id, const bool* active_flag) {
+    auto* ctx = new CondSuppressCtx{suppress_id, active_flag};
+    return llama_sampler_init(&g_cond_suppress_iface, ctx);
+}
+
+llama_sampler* cond_suppress_clone(const llama_sampler* smpl) {
+    const auto* ctx = static_cast<const CondSuppressCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!ctx) {
+        return create_conditional_suppress_sampler(LLAMA_TOKEN_NULL, nullptr);
+    }
+    return create_conditional_suppress_sampler(ctx->suppress_id, ctx->active_flag);
+}
+
 bool add_filters_to_chain(llama_sampler* smpl,
                           const llama_vocab* vocab,
                           const SamplingParams& params,
-                          std::string& error_out) {
+                          std::string& error_out,
+                          llama_token suppress_think_tid = LLAMA_TOKEN_NULL,
+                          const bool* suppress_think_flag = nullptr) {
+    if (suppress_think_tid != LLAMA_TOKEN_NULL && suppress_think_flag != nullptr) {
+        llama_sampler* sup = create_conditional_suppress_sampler(suppress_think_tid, suppress_think_flag);
+        if (!sup) {
+            error_out = "Failed to initialize conditional think suppression sampler";
+            return false;
+        }
+        llama_sampler_chain_add(smpl, sup);
+    }
+
     if (params.repeat_penalty != 1.0f || params.frequency_penalty != 0.0f || params.presence_penalty != 0.0f) {
         llama_sampler_chain_add(
             smpl,
             llama_sampler_init_penalties(
                 llama_vocab_n_tokens(vocab),
-                64,
+                256,
                 params.repeat_penalty,
                 params.frequency_penalty,
                 params.presence_penalty));
@@ -304,7 +373,9 @@ bool add_filters_to_chain(llama_sampler* smpl,
 
 llama_sampler* create_sampler_chain(const llama_vocab* vocab,
                                     const SamplingParams& params,
-                                    std::string& error_out) {
+                                    std::string& error_out,
+                                    llama_token suppress_think_tid = LLAMA_TOKEN_NULL,
+                                    const bool* suppress_think_flag = nullptr) {
     llama_sampler_chain_params sp_chain = llama_sampler_chain_default_params();
     sp_chain.no_perf = true;
     llama_sampler* smpl = llama_sampler_chain_init(sp_chain);
@@ -313,7 +384,7 @@ llama_sampler* create_sampler_chain(const llama_vocab* vocab,
         return nullptr;
     }
 
-    if (!add_filters_to_chain(smpl, vocab, params, error_out)) {
+    if (!add_filters_to_chain(smpl, vocab, params, error_out, suppress_think_tid, suppress_think_flag)) {
         llama_sampler_free(smpl);
         return nullptr;
     }
@@ -328,7 +399,9 @@ llama_sampler* create_sampler_chain(const llama_vocab* vocab,
 
 llama_sampler* create_filter_only_chain(const llama_vocab* vocab,
                                         const SamplingParams& params,
-                                        std::string& error_out) {
+                                        std::string& error_out,
+                                        llama_token suppress_think_tid = LLAMA_TOKEN_NULL,
+                                        const bool* suppress_think_flag = nullptr) {
     if (params.temperature <= 0.0f) return nullptr;
     llama_sampler_chain_params sp_chain = llama_sampler_chain_default_params();
     sp_chain.no_perf = true;
@@ -337,11 +410,61 @@ llama_sampler* create_filter_only_chain(const llama_vocab* vocab,
         error_out = "llama_sampler_chain_init failed";
         return nullptr;
     }
-    if (!add_filters_to_chain(smpl, vocab, params, error_out)) {
+    if (!add_filters_to_chain(smpl, vocab, params, error_out, suppress_think_tid, suppress_think_flag)) {
         llama_sampler_free(smpl);
         return nullptr;
     }
     return smpl;
+}
+
+using SamplerPtr = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+llama_sampler* resolve_draft_filter_chain(const llama_vocab* target_vocab,
+                                          const llama_vocab* filter_vocab,
+                                          const SamplingParams& params,
+                                          llama_sampler* slot_filter_sampler,
+                                          SamplerPtr& owned_out,
+                                          llama_token suppress_think_tid = LLAMA_TOKEN_NULL,
+                                          const bool* suppress_think_flag = nullptr) {
+    owned_out.reset(nullptr);
+    if (params.temperature <= 0.0f) {
+        return nullptr;
+    }
+    const bool same_vocab = (filter_vocab == nullptr || filter_vocab == target_vocab);
+    const bool stateful = !params.grammar.empty() ||
+                          params.repeat_penalty != 1.0f ||
+                          params.frequency_penalty != 0.0f ||
+                          params.presence_penalty != 0.0f;
+    if (same_vocab && slot_filter_sampler != nullptr) {
+        if (!stateful) {
+            return slot_filter_sampler;
+        }
+        owned_out.reset(llama_sampler_clone(slot_filter_sampler));
+        if (owned_out != nullptr) {
+            return owned_out.get();
+        }
+    }
+    std::string d_err;
+    const llama_token sup_tid = same_vocab ? suppress_think_tid : LLAMA_TOKEN_NULL;
+    const bool* sup_flag = same_vocab ? suppress_think_flag : nullptr;
+    owned_out.reset(create_filter_only_chain(
+        filter_vocab ? filter_vocab : target_vocab, params, d_err, sup_tid, sup_flag));
+    return owned_out.get();
+}
+
+std::string read_small_regular_file(const std::string& path, size_t max_bytes = 1024 * 1024) {
+    if (path.empty()) return "";
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<size_t>(st.st_size) > max_bytes) {
+        return "";
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return "";
+    std::string out(static_cast<size_t>(st.st_size), '\0');
+    ifs.read(out.data(), static_cast<std::streamsize>(out.size()));
+    out.resize(static_cast<size_t>(ifs.gcount()));
+    return out;
 }
 
 std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
@@ -366,20 +489,33 @@ bool has_stateful_filters(const SamplingParams& params) {
            params.presence_penalty != 0.0f;
 }
 
-int32_t fast_greedy_argmax(const float* logits, int32_t n_vocab) {
+int32_t fast_greedy_argmax(const float* logits,
+                           int32_t n_vocab,
+                           llama_token suppressed_tid = LLAMA_TOKEN_NULL) {
     if (!logits || n_vocab <= 0) {
         return 0;
     }
+    int32_t best_id = 0;
 #if defined(__APPLE__)
     vDSP_Length v_idx = 0;
     float best_val = logits[0];
     vDSP_maxvi(logits, 1, &best_val, &v_idx, static_cast<vDSP_Length>(n_vocab));
-    return static_cast<int32_t>(v_idx);
+    best_id = static_cast<int32_t>(v_idx);
+    if (suppressed_tid >= 0 && best_id == suppressed_tid && n_vocab > 1) {
+        best_id = (suppressed_tid == 0) ? 1 : 0;
+        best_val = logits[best_id];
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            if (i != suppressed_tid && logits[i] > best_val) {
+                best_val = logits[i];
+                best_id = i;
+            }
+        }
+    }
+    return best_id;
 #else
-    int32_t best_id = 0;
     float best_val = logits[0];
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    if (n_vocab >= 16) {
+    if (n_vocab >= 16 && suppressed_tid == LLAMA_TOKEN_NULL) {
         float32x4_t m0 = vld1q_f32(logits);
         float32x4_t m1 = vld1q_f32(logits + 4);
         float32x4_t m2 = vld1q_f32(logits + 8);
@@ -401,8 +537,10 @@ int32_t fast_greedy_argmax(const float* logits, int32_t n_vocab) {
         return 0;
     }
 #endif
-    for (int32_t i = 1; i < n_vocab; ++i) {
-        if (logits[i] > best_val) {
+    best_id = (suppressed_tid == 0 && n_vocab > 1) ? 1 : 0;
+    best_val = logits[best_id];
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        if (i != suppressed_tid && logits[i] > best_val) {
             best_val = logits[i];
             best_id = i;
         }
@@ -417,7 +555,8 @@ void compute_sparse_filtered_probs(llama_sampler* filter_smpl,
                                    int32_t n_vocab,
                                    const SamplingParams& params,
                                    std::vector<llama_token_data>& scratch_candidates,
-                                   std::vector<TokenProb>& probs_out) {
+                                   std::vector<TokenProb>& probs_out,
+                                   llama_token suppressed_tid = LLAMA_TOKEN_NULL) {
     probs_out.clear();
     if (!filter_smpl || !raw_logits || n_vocab <= 0) {
         return;
@@ -432,7 +571,10 @@ void compute_sparse_filtered_probs(llama_sampler* filter_smpl,
         const size_t k = static_cast<size_t>(params.top_k);
         scratch_candidates.resize(k);
         for (size_t i = 0; i < k; ++i) {
-            scratch_candidates[i] = {static_cast<llama_token>(i), raw_logits[i], 0.0f};
+            const float l = (static_cast<llama_token>(i) == suppressed_tid)
+                                ? -std::numeric_limits<float>::infinity()
+                                : raw_logits[i];
+            scratch_candidates[i] = {static_cast<llama_token>(i), l, 0.0f};
         }
         auto worse_at_top = [](const llama_token_data& a, const llama_token_data& b) {
             return (a.logit != b.logit) ? (a.logit > b.logit) : (a.id < b.id);
@@ -449,6 +591,7 @@ void compute_sparse_filtered_probs(llama_sampler* filter_smpl,
             uint32x4_t m3 = vcgtq_f32(vld1q_f32(raw_logits + i + 12), vthresh);
             if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0u) {
                 for (int32_t j = i; j < i + 16; ++j) {
+                    if (j == suppressed_tid) continue;
                     const float l = raw_logits[j];
                     if (l > thresh) {
                         std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
@@ -462,6 +605,7 @@ void compute_sparse_filtered_probs(llama_sampler* filter_smpl,
         }
 #endif
         for (; i < n_vocab; ++i) {
+            if (i == suppressed_tid) continue;
             const float l = raw_logits[i];
             if (l > thresh) {
                 std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
@@ -691,6 +835,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     uint64_t virtual_weight_bytes = 0;
     uint64_t virtual_trunk_n_elements = 0;
     uint64_t virtual_trunk_n_bytes = 0;
+    std::string chat_template_override;
+    ModelSamplingDefaults loaded_sampling_defaults;
 
     if (input_fmt == ModelFormat::OllamaManifest) {
         OllamaManifestInfo mi;
@@ -701,6 +847,14 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         resolved_ollama_id = mi.model_id;
         if (mi.is_gguf) {
             actual_gguf_path = mi.gguf_blob_path;
+            chat_template_override = read_small_regular_file(mi.template_blob_path);
+            std::string pjson = read_small_regular_file(mi.params_blob_path);
+            if (!pjson.empty()) {
+                try {
+                    apply_sampling_defaults_from_json(JsonValue::parse(pjson), loaded_sampling_defaults);
+                } catch (...) {
+                }
+            }
         } else {
             use_native_safetensors = true;
             is_safetensors_origin = true;
@@ -717,6 +871,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             virtual_weight_bytes = res.total_weight_bytes;
             virtual_trunk_n_elements = res.trunk_n_elements;
             virtual_trunk_n_bytes = res.trunk_n_bytes;
+            if (!res.chat_template_override.empty()) {
+                chat_template_override = res.chat_template_override;
+            }
+            loaded_sampling_defaults = res.default_sampling;
             if (!res.resolved_moe_quant.empty()) {
                 resolved_moe_quant = res.resolved_moe_quant;
             }
@@ -1429,8 +1587,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     const char* tmpl = llama_model_chat_template(model_, nullptr);
-    if (tmpl != nullptr) {
+    if (tmpl != nullptr && tmpl[0] != '\0') {
         chat_template_ = tmpl;
+    } else if (!chat_template_override.empty()) {
+        chat_template_ = chat_template_override;
     }
 
     std::string arch = get_meta_str(model_, "general.architecture");
@@ -1454,6 +1614,40 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     metadata_.weight_bytes = (msize > 0) ? msize : (is_safetensors_origin ? virtual_weight_bytes : get_file_size_bytes(actual_gguf_path));
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
+
+    auto try_gguf_float = [&](const char* key, bool& has_flag, float& dst, bool require_positive, bool allow_negative) {
+        if (has_flag) return;
+        std::string s = get_meta_str(model_, key);
+        if (s.empty()) return;
+        try {
+            size_t idx = 0;
+            float v = std::stof(s, &idx);
+            if (idx == 0 || !std::isfinite(v)) return;
+            if (require_positive && v <= 0.0f) return;
+            if (!allow_negative && v < 0.0f) return;
+            has_flag = true;
+            dst = v;
+        } catch (...) {
+        }
+    };
+    try_gguf_float("general.sampling.temp", loaded_sampling_defaults.has_temperature, loaded_sampling_defaults.temperature, false, false);
+    try_gguf_float("general.sampling.top_p", loaded_sampling_defaults.has_top_p, loaded_sampling_defaults.top_p, false, false);
+    if (!loaded_sampling_defaults.has_top_k) {
+        std::string s = get_meta_str(model_, "general.sampling.top_k");
+        if (!s.empty()) {
+            try {
+                long long k = std::stoll(s);
+                if (k >= 0) {
+                    loaded_sampling_defaults.has_top_k = true;
+                    loaded_sampling_defaults.top_k = static_cast<uint32_t>(k);
+                }
+            } catch (...) {
+            }
+        }
+    }
+    try_gguf_float("general.sampling.min_p", loaded_sampling_defaults.has_min_p, loaded_sampling_defaults.min_p, false, false);
+    try_gguf_float("general.sampling.penalty_repeat", loaded_sampling_defaults.has_repeat_penalty, loaded_sampling_defaults.repeat_penalty, true, false);
+    metadata_.default_sampling = loaded_sampling_defaults;
 
     load_mode_str_ = opts_.load_mode;
     lazy_mode_str_ = opts_.lazy_mode;
@@ -1551,6 +1745,20 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             int32_t nn = llama_tokenize(vocab_, "\n", 1, nbuf, 4, false, false);
             if (nn == 1) {
                 newline_token_id_ = nbuf[0];
+            }
+        }
+        {
+            llama_token tbuf[4];
+            int32_t tn = llama_tokenize(vocab_, "<think>", 7, tbuf, 4, false, true);
+            if (tn == 1) {
+                think_token_id_ = tbuf[0];
+            }
+        }
+        {
+            llama_token tbuf[4];
+            int32_t tn = llama_tokenize(vocab_, "<think>", 7, tbuf, 4, false, true);
+            if (tn == 1) {
+                think_token_id_ = tbuf[0];
             }
         }
 
@@ -1930,6 +2138,22 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
         owned.insert(owned.begin(), {"system", std::move(tool_preamble)});
     }
 
+    auto maybe_append_chatml_think = [&](std::string& prompt_out) {
+        if (!add_generation_prompt) return;
+        constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
+        if (prompt_out.size() < kChatMlAss.size() ||
+            prompt_out.compare(prompt_out.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) != 0) {
+            return;
+        }
+        const bool is_qwen35 = (metadata_.architecture == "qwen35" || metadata_.architecture == "qwen35moe");
+        const bool tmpl_opens_think =
+            chat_template_.find("<|im_start|>assistant\n<think>") != std::string::npos ||
+            chat_template_.find("<|im_start|>assistant\\n<think>") != std::string::npos;
+        if (is_qwen35 || tmpl_opens_think) {
+            prompt_out += "<think>\n";
+        }
+    };
+
     if (!chat_template_.empty()) {
         std::vector<llama_chat_message> c_msgs;
         c_msgs.reserve(owned.size());
@@ -1957,6 +2181,7 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
         }
         if (res >= 0) {
             buf.resize(static_cast<size_t>(res));
+            maybe_append_chatml_think(buf);
             return buf;
         }
     }
@@ -2019,6 +2244,7 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     if (add_generation_prompt) {
         out += "<|im_start|>assistant\n";
     }
+    maybe_append_chatml_think(out);
     return out;
 }
 
@@ -2096,7 +2322,11 @@ inline float resolve_mtp_p_min(bool moe_offload_active, float temperature) {
 }
 
 // Two-stage SIMD argmax + 16-wide masked expf + early-break Top-1 confidence over large (150k-256k) vocabularies
-inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, float p_min, int32_t& out_best_id) {
+inline float fast_top1_and_confidence(const float* d_logits,
+                                      int32_t n_vocab,
+                                      float p_min,
+                                      int32_t& out_best_id,
+                                      llama_token suppressed_tid = LLAMA_TOKEN_NULL) {
     if (n_vocab <= 0) {
         out_best_id = 0;
         return 0.0f;
@@ -2107,10 +2337,20 @@ inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, fl
     vDSP_Length v_idx = 0;
     vDSP_maxvi(d_logits, 1, &best_val, &v_idx, static_cast<vDSP_Length>(n_vocab));
     best_id = static_cast<int32_t>(v_idx);
+    if (suppressed_tid >= 0 && best_id == suppressed_tid && n_vocab > 1) {
+        best_id = (suppressed_tid == 0) ? 1 : 0;
+        best_val = d_logits[best_id];
+        for (int32_t j = 0; j < n_vocab; ++j) {
+            if (j != suppressed_tid && d_logits[j] > best_val) {
+                best_val = d_logits[j];
+                best_id = j;
+            }
+        }
+    }
 #else
     int32_t v = 0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    if (n_vocab >= 16) {
+    if (n_vocab >= 16 && suppressed_tid == LLAMA_TOKEN_NULL) {
         float32x4_t m0 = vld1q_f32(d_logits);
         float32x4_t m1 = vld1q_f32(d_logits + 4);
         float32x4_t m2 = vld1q_f32(d_logits + 8);
@@ -2123,19 +2363,21 @@ inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, fl
             m3 = vmaxq_f32(m3, vld1q_f32(d_logits + v + 12));
         }
         best_val = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    } else if (suppressed_tid != LLAMA_TOKEN_NULL && n_vocab > 1) {
+        best_val = d_logits[(suppressed_tid == 0) ? 1 : 0];
     }
 #endif
     for (; v < n_vocab; ++v) {
-        if (d_logits[v] > best_val) {
+        if (v != suppressed_tid && d_logits[v] > best_val) {
             best_val = d_logits[v];
         }
     }
 #endif
     if (p_min <= 0.0f) {
         if (best_id < 0) {
-            best_id = 0;
-            for (int32_t j = 1; j < n_vocab; ++j) {
-                if (d_logits[j] >= best_val) { best_id = j; break; }
+            best_id = (suppressed_tid == 0 && n_vocab > 1) ? 1 : 0;
+            for (int32_t j = 0; j < n_vocab; ++j) {
+                if (j != suppressed_tid && d_logits[j] >= best_val) { best_id = j; break; }
             }
         }
         out_best_id = best_id;
@@ -2155,6 +2397,7 @@ inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, fl
         uint32x4_t c3 = vcgtq_f32(vld1q_f32(d_logits + i + 12), vcut);
         if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3))) != 0u) {
             for (int32_t j = i; j < i + 16; ++j) {
+                if (j == suppressed_tid) continue;
                 const float lv = d_logits[j];
                 if (lv > cutoff) {
                     if (best_id < 0 && lv >= best_val) {
@@ -2171,6 +2414,7 @@ inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, fl
     }
 #endif
     for (; i < n_vocab; ++i) {
+        if (i == suppressed_tid) continue;
         const float lv = d_logits[i];
         if (lv > cutoff) {
             if (best_id < 0 && lv >= best_val) {
@@ -2184,9 +2428,9 @@ inline float fast_top1_and_confidence(const float* d_logits, int32_t n_vocab, fl
         }
     }
     if (best_id < 0) {
-        best_id = 0;
-        for (int32_t j = 1; j < n_vocab; ++j) {
-            if (d_logits[j] >= best_val) { best_id = j; break; }
+        best_id = (suppressed_tid == 0 && n_vocab > 1) ? 1 : 0;
+        for (int32_t j = 0; j < n_vocab; ++j) {
+            if (j != suppressed_tid && d_logits[j] >= best_val) { best_id = j; break; }
         }
     }
     out_best_id = best_id;
@@ -2204,20 +2448,22 @@ inline bool build_mtp_draft_proposal(const float* d_logits,
                                      bool& out_is_point_mass,
                                      float& out_q_selected,
                                      std::vector<TokenProb>& out_q_probs,
-                                     float& out_conf) {
+                                     float& out_conf,
+                                     llama_token suppressed_tid = LLAMA_TOKEN_NULL) {
     if (!d_logits || n_vocab <= 0) {
         return false;
     }
     if (params.temperature <= 0.0f || d_filter == nullptr) {
         int32_t best_id = 0;
-        out_conf = fast_top1_and_confidence(d_logits, n_vocab, p_min, best_id);
+        out_conf = fast_top1_and_confidence(d_logits, n_vocab, p_min, best_id, suppressed_tid);
         out_tok = best_id;
         out_is_point_mass = true;
         out_q_selected = 1.0f;
         out_q_probs.clear();
         return true;
     }
-    compute_sparse_filtered_probs(d_filter, d_logits, n_vocab, params, cand_scratch, out_q_probs);
+    compute_sparse_filtered_probs(
+        d_filter, d_logits, n_vocab, params, cand_scratch, out_q_probs, suppressed_tid);
     if (out_q_probs.empty()) {
         return false;
     }
@@ -2339,23 +2585,19 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
             const SamplingParams& params = sl.req ? sl.req->params : default_sp;
             const float req_temp = params.temperature;
             const float p_min = resolve_mtp_p_min(moe_offload_active_, req_temp);
-            const bool stateful = has_stateful_filters(params);
-            std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
-            llama_sampler* d_filter = nullptr;
-            if (req_temp > 0.0f) {
-                if (!stateful && sl.filter_sampler != nullptr) {
-                    d_filter = sl.filter_sampler;
-                } else {
-                    std::string d_err;
-                    owned_filter.reset(create_filter_only_chain(vocab_, params, d_err));
-                    d_filter = owned_filter.get();
-                }
-            }
+            SamplerPtr owned_filter(nullptr, llama_sampler_free);
+            const llama_token sup_tid =
+                (sl.suppress_think_open && think_token_id_ >= 0) ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL;
+            llama_sampler* d_filter = resolve_draft_filter_chain(
+                vocab_, vocab_, params, sl.filter_sampler, owned_filter,
+                think_token_id_ >= 0 ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL,
+                &sl.suppress_think_open);
             DraftProposal prop0;
             float conf0 = 0.0f;
             std::vector<llama_token_data> cand_scratch;
             if (build_mtp_draft_proposal(d_logits, n_vocab, params, d_filter, cand_scratch, sl.spec_rng, p_min,
-                                         prop0.token, prop0.is_point_mass, prop0.q_selected, prop0.q_probs, conf0)) {
+                                         prop0.token, prop0.is_point_mass, prop0.q_selected, prop0.q_probs, conf0,
+                                         sup_tid)) {
                 sl.mtp_prop0_tok = prop0.token;
                 sl.mtp_prop0_conf = conf0;
                 sl.mtp_prop0_is_point_mass = prop0.is_point_mass;
@@ -2478,17 +2720,13 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         }
     }
     const bool stateful = has_stateful_filters(params);
-    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
-    llama_sampler* d_filter = nullptr;
-    if (req_temp > 0.0f) {
-        if (!stateful && sl.filter_sampler != nullptr) {
-            d_filter = sl.filter_sampler;
-        } else {
-            std::string d_err;
-            owned_filter.reset(create_filter_only_chain(vocab_, params, d_err));
-            d_filter = owned_filter.get();
-        }
-    }
+    const llama_token sup_tid =
+        (sl.suppress_think_open && think_token_id_ >= 0) ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL;
+    SamplerPtr owned_filter(nullptr, llama_sampler_free);
+    llama_sampler* d_filter = resolve_draft_filter_chain(
+        vocab_, vocab_, params, sl.filter_sampler, owned_filter,
+        think_token_id_ >= 0 ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL,
+        &sl.suppress_think_open);
     std::vector<llama_token_data> cand_scratch;
 
     const bool prop0_cache_hit =
@@ -2580,7 +2818,8 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         DraftProposal prop;
         float conf = 0.0f;
         if (!build_mtp_draft_proposal(d_logits, n_vocab, params, d_filter, cand_scratch, sl.spec_rng, p_min,
-                                      prop.token, prop.is_point_mass, prop.q_selected, prop.q_probs, conf)) {
+                                      prop.token, prop.is_point_mass, prop.q_selected, prop.q_probs, conf,
+                                      sup_tid)) {
             break;
         }
         const float step_p_min = (step == 0) ? p_min_step0 : p_min_later;
@@ -2644,9 +2883,13 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_l1_self_spec_tokens
     } ro_guard(ctx_);
 
     const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
-    std::string d_err;
-    llama_sampler* d_filter =
-        (sl.req->params.temperature > 0.0f) ? create_filter_only_chain(vocab_, sl.req->params, d_err) : nullptr;
+    const llama_token sup_tid =
+        (sl.suppress_think_open && think_token_id_ >= 0) ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL;
+    SamplerPtr owned_filter(nullptr, llama_sampler_free);
+    llama_sampler* d_filter = resolve_draft_filter_chain(
+        vocab_, vocab_, sl.req->params, sl.filter_sampler, owned_filter,
+        think_token_id_ >= 0 ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL,
+        &sl.suppress_think_open);
     std::vector<llama_token_data> cand_scratch;
     proposals.reserve(max_draft);
 
@@ -2673,16 +2916,16 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_l1_self_spec_tokens
 
         DraftProposal prop;
         if (sl.req->params.temperature <= 0.0f || !d_filter) {
-            prop.token = (n_vocab > 0) ? fast_greedy_argmax(d_logits, n_vocab) : 0;
+            prop.token = (n_vocab > 0) ? fast_greedy_argmax(d_logits, n_vocab, sup_tid) : 0;
             prop.is_point_mass = true;
             prop.q_selected = 1.0f;
         } else {
             compute_sparse_filtered_probs(
-                d_filter, d_logits, n_vocab, sl.req->params, cand_scratch, prop.q_probs);
+                d_filter, d_logits, n_vocab, sl.req->params, cand_scratch, prop.q_probs, sup_tid);
             prop.token = sample_from_sparse_weights(prop.q_probs, sl.spec_rng);
             prop.is_point_mass = false;
             prop.q_selected = lookup_sparse_prob(prop.q_probs, prop.token);
-            llama_sampler_accept(d_filter, prop.token);
+            if (owned_filter) llama_sampler_accept(d_filter, prop.token);
         }
         proposals.push_back(std::move(prop));
         if (llama_vocab_is_eog(vocab_, proposals.back().token)) {
@@ -2690,9 +2933,6 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_l1_self_spec_tokens
         }
     }
 
-    if (d_filter) {
-        llama_sampler_free(d_filter);
-    }
     if (steps_run > 0 && !llama_memory_draft_rollback(mem, sl.seq_id, static_cast<llama_pos>(orig_pos))) {
         std::fprintf(stderr, "[phollama] ERROR: L1 draft rollback failed at pos %zu\n", orig_pos);
         proposals.clear();
@@ -2935,16 +3175,18 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
         return proposals;
     }
 
-    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> owned_filter(nullptr, llama_sampler_free);
+    SamplerPtr owned_filter(nullptr, llama_sampler_free);
     llama_sampler* d_filter = nullptr;
+    const llama_token dspark_sup_tid =
+        (sl.suppress_think_open && think_token_id_ >= 0 &&
+         (draft_vocab_ == nullptr || draft_vocab_ == vocab_))
+            ? static_cast<llama_token>(think_token_id_)
+            : LLAMA_TOKEN_NULL;
     if (!want_greedy) {
-        if (!stateful && sl.filter_sampler != nullptr) {
-            d_filter = sl.filter_sampler;
-        } else {
-            std::string d_err;
-            owned_filter.reset(create_filter_only_chain(draft_vocab_ ? draft_vocab_ : vocab_, params, d_err));
-            d_filter = owned_filter.get();
-        }
+        d_filter = resolve_draft_filter_chain(
+            vocab_, draft_vocab_ ? draft_vocab_ : vocab_, params, sl.filter_sampler, owned_filter,
+            think_token_id_ >= 0 ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL,
+            &sl.suppress_think_open);
     }
 
     std::vector<llama_token_data> cand_scratch;
@@ -2958,7 +3200,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
         const float* d_logits = llama_get_logits_ith(draft_ctx_, bidx);
         if (!d_logits) break;
 
-        const int32_t best_id = (n_vocab > 0) ? fast_greedy_argmax(d_logits, n_vocab) : 0;
+        const int32_t best_id = (n_vocab > 0) ? fast_greedy_argmax(d_logits, n_vocab, dspark_sup_tid) : 0;
         if (log_conf_call) {
             std::fprintf(stderr, "[dspark-conf] pos=%zu slot=%u conf=%.4f best_id=%d\n",
                          sl.n_pos + i, i, conf_val, best_id);
@@ -2974,7 +3216,8 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
             prop.q_selected = 1.0f;
             proposals.push_back(std::move(prop));
         } else {
-            compute_sparse_filtered_probs(d_filter, d_logits, n_vocab, params, cand_scratch, prop.q_probs);
+            compute_sparse_filtered_probs(
+                d_filter, d_logits, n_vocab, params, cand_scratch, prop.q_probs, dspark_sup_tid);
             prop.token = sample_from_sparse_weights(prop.q_probs, sl.spec_rng);
             prop.is_point_mass = false;
             prop.q_selected = lookup_sparse_prob(prop.q_probs, prop.token);
@@ -3114,8 +3357,16 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
         }
 
         if (draft_ok && last_out_bidx >= 0) {
-            std::string d_err;
-            llama_sampler* d_filter = create_filter_only_chain(draft_vocab_, sl.req->params, d_err);
+            const llama_token companion_sup_tid =
+                (sl.suppress_think_open && think_token_id_ >= 0 &&
+                 (draft_vocab_ == nullptr || draft_vocab_ == vocab_))
+                    ? static_cast<llama_token>(think_token_id_)
+                    : LLAMA_TOKEN_NULL;
+            SamplerPtr owned_filter(nullptr, llama_sampler_free);
+            llama_sampler* d_filter = resolve_draft_filter_chain(
+                vocab_, draft_vocab_, sl.req->params, sl.filter_sampler, owned_filter,
+                think_token_id_ >= 0 ? static_cast<llama_token>(think_token_id_) : LLAMA_TOKEN_NULL,
+                &sl.suppress_think_open);
             std::vector<llama_token_data> cand_scratch;
 
             for (uint32_t step = 0; step < max_draft; ++step) {
@@ -3124,24 +3375,16 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
 
                 DraftProposal prop;
                 if (sl.req->params.temperature <= 0.0f || !d_filter) {
-                    int32_t best_id = 0;
-                    float best_val = d_logits[0];
-                    for (int32_t v = 1; v < n_vocab; ++v) {
-                        if (d_logits[v] > best_val) {
-                            best_val = d_logits[v];
-                            best_id = v;
-                        }
-                    }
-                    prop.token = best_id;
+                    prop.token = (n_vocab > 0) ? fast_greedy_argmax(d_logits, n_vocab, companion_sup_tid) : 0;
                     prop.is_point_mass = true;
                     prop.q_selected = 1.0f;
                 } else {
                     compute_sparse_filtered_probs(
-                        d_filter, d_logits, n_vocab, sl.req->params, cand_scratch, prop.q_probs);
+                        d_filter, d_logits, n_vocab, sl.req->params, cand_scratch, prop.q_probs, companion_sup_tid);
                     prop.token = sample_from_sparse_weights(prop.q_probs, sl.spec_rng);
                     prop.is_point_mass = false;
                     prop.q_selected = lookup_sparse_prob(prop.q_probs, prop.token);
-                    llama_sampler_accept(d_filter, prop.token);
+                    if (owned_filter) llama_sampler_accept(d_filter, prop.token);
                 }
 
                 proposals.push_back(std::move(prop));
@@ -3170,7 +3413,6 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
                 last_out_bidx = nbidx;
             }
 
-            if (d_filter) llama_sampler_free(d_filter);
             if (!proposals.empty()) {
                 return proposals;
             }
@@ -3873,6 +4115,7 @@ void LlamaEngine::scheduler_loop() const {
 
             if (hit_budget || hit_answer_room) {
                 sl.budget_wrapup_injected = true;
+                sl.suppress_think_open = true;
                 sl.in_think = false;
                 sl.think_closed = true;
                 req->result.stats.thinking_budget_forced_close = true;
@@ -3897,16 +4140,8 @@ void LlamaEngine::scheduler_loop() const {
     std::vector<llama_token_data> cand_scratch;
     std::vector<TokenProb> target_probs_scratch;
     std::vector<TokenProb> residual_weights_scratch;
-    bool has_think_tid = false;
-    uint32_t think_tid = 0;
-    {
-        llama_token tbuf[4];
-        int32_t tn = llama_tokenize(vocab_, "<think>", 7, tbuf, 4, false, true);
-        if (tn == 1) {
-            has_think_tid = true;
-            think_tid = static_cast<uint32_t>(tbuf[0]);
-        }
-    }
+    const bool has_think_tid = (think_token_id_ >= 0);
+    const uint32_t think_tid = has_think_tid ? static_cast<uint32_t>(think_token_id_) : 0u;
 
     while (true) {
         std::vector<std::shared_ptr<ActiveRequest>> fail_immediately;
@@ -4130,7 +4365,10 @@ void LlamaEngine::scheduler_loop() const {
 
                 Slot& sl = slots_[static_cast<size_t>(target_slot_idx)];
                 std::string smpl_err;
-                llama_sampler* smpl = create_sampler_chain(vocab_, req->params, smpl_err);
+                const llama_token sup_think_tid =
+                    has_think_tid ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
+                llama_sampler* smpl = create_sampler_chain(
+                    vocab_, req->params, smpl_err, sup_think_tid, &sl.suppress_think_open);
                 if (!smpl) {
                     req->error_msg = smpl_err;
                     fail_immediately.push_back(std::move(req));
@@ -4138,7 +4376,8 @@ void LlamaEngine::scheduler_loop() const {
                 }
                 llama_sampler* filter_smpl = nullptr;
                 if (req->params.temperature > 0.0f) {
-                    filter_smpl = create_filter_only_chain(vocab_, req->params, smpl_err);
+                    filter_smpl = create_filter_only_chain(
+                        vocab_, req->params, smpl_err, sup_think_tid, &sl.suppress_think_open);
                     if (!filter_smpl) {
                         llama_sampler_free(smpl);
                         req->error_msg = smpl_err;
@@ -4357,20 +4596,38 @@ void LlamaEngine::scheduler_loop() const {
                 sl.in_think = req->params.prompt_opens_think;
                 sl.think_closed = false;
                 sl.budget_wrapup_injected = false;
+                sl.suppress_think_open = (req->params.reasoning_budget_tokens == 0);
                 sl.think_open_end_offset = 0;
                 sl.thinking_tokens = 0;
                 sl.wrapup_tokens_pretokenized.clear();
                 if (req->params.reasoning_budget_tokens >= 0 ||
                     req->params.enable_answer_room ||
                     req->params.answer_room_tokens > 0) {
-                    std::string wrap_str = req->params.reasoning_budget_message.empty()
-                                               ? "\n</think>\n\n"
-                                               : ("\n" + req->params.reasoning_budget_message + "\n</think>\n\n");
-                    sl.wrapup_tokens_pretokenized = tokenize(wrap_str, /*add_bos=*/false);
+                    if (!req->params.reasoning_budget_message.empty()) {
+                        sl.wrapup_tokens_pretokenized = tokenize(
+                            "\n" + req->params.reasoning_budget_message + "\n</think>\n\n",
+                            /*add_bos=*/false);
+                    } else if (req->params.reasoning_budget_tokens == 0) {
+                        sl.wrapup_tokens_pretokenized = tokenize("\n</think>\n\n", /*add_bos=*/false);
+                    } else {
+                        const size_t rem_ctx = (n_ctx_per_slot_ > req->prompt.size() + 2)
+                                                   ? (n_ctx_per_slot_ - req->prompt.size() - 2)
+                                                   : 0;
+                        const size_t eff_budget = std::min<size_t>(req->params.max_tokens, rem_ctx);
+                        std::vector<uint32_t> cand = tokenize(
+                            "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n",
+                            /*add_bos=*/false);
+                        if (cand.size() * 4 <= eff_budget) {
+                            sl.wrapup_tokens_pretokenized = std::move(cand);
+                        } else {
+                            sl.wrapup_tokens_pretokenized = tokenize("\n</think>\n\n", /*add_bos=*/false);
+                        }
+                    }
 
                     // If prompt already opened `<think>` and budget is 0, queue immediate wrap-up right after prefill!
                     if (req->params.prompt_opens_think && req->params.reasoning_budget_tokens == 0) {
                         sl.budget_wrapup_injected = true;
+                        sl.suppress_think_open = true;
                         sl.in_think = false;
                         sl.think_closed = true;
                         req->result.stats.thinking_budget_forced_close = true;
@@ -5171,11 +5428,13 @@ void LlamaEngine::scheduler_loop() const {
                 }
 
                 int32_t bidx = plan.output_batch_indices.front();
+                const llama_token slot_sup_tid =
+                    (has_think_tid && sl.suppress_think_open) ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
                 llama_token next_id = 0;
                 if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
                     const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                     next_id = (raw_logits && n_vocab > 0)
-                                  ? fast_greedy_argmax(raw_logits, n_vocab)
+                                  ? fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid)
                                   : llama_sampler_sample(sl.sampler, ctx_, bidx);
                     llama_sampler_accept(sl.sampler, next_id);
                     if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
@@ -5183,7 +5442,7 @@ void LlamaEngine::scheduler_loop() const {
                            !has_stateful_filters(req->params) && req->params.top_k > 0) {
                     const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                     compute_sparse_filtered_probs(
-                        sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch);
+                        sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch, slot_sup_tid);
                     if (!target_probs_scratch.empty()) {
                         next_id = sample_from_sparse_weights(target_probs_scratch, sl.spec_rng);
                         llama_sampler_accept(sl.sampler, next_id);
@@ -5320,6 +5579,8 @@ void LlamaEngine::scheduler_loop() const {
 
             for (size_t k = 0; k <= m; ++k) {
                 int32_t bidx = plan.output_batch_indices[k];
+                const llama_token slot_sup_tid =
+                    (has_think_tid && sl.suppress_think_open) ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
 
                 if (k == m) {
                     // Either m == 0 (standard decode) or ALL m drafts matched -> sample 1 bonus token!
@@ -5327,7 +5588,7 @@ void LlamaEngine::scheduler_loop() const {
                     if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                         bonus_id = (raw_logits && n_vocab > 0)
-                                       ? fast_greedy_argmax(raw_logits, n_vocab)
+                                       ? fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid)
                                        : llama_sampler_sample(sl.sampler, ctx_, bidx);
                         llama_sampler_accept(sl.sampler, bonus_id);
                         if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
@@ -5335,7 +5596,7 @@ void LlamaEngine::scheduler_loop() const {
                                !has_stateful_filters(req->params) && req->params.top_k > 0) {
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                         compute_sparse_filtered_probs(
-                            sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch);
+                            sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch, slot_sup_tid);
                         if (!target_probs_scratch.empty()) {
                             bonus_id = sample_from_sparse_weights(target_probs_scratch, sl.spec_rng);
                             llama_sampler_accept(sl.sampler, bonus_id);
@@ -5373,7 +5634,7 @@ void LlamaEngine::scheduler_loop() const {
                     if (!has_stateful_filters(req->params)) {
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                         target_tok = (raw_logits && n_vocab > 0)
-                                         ? fast_greedy_argmax(raw_logits, n_vocab)
+                                         ? fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid)
                                          : llama_sampler_sample(sl.sampler, ctx_, bidx);
                         llama_sampler_accept(sl.sampler, target_tok);
                         if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, target_tok);
@@ -5434,7 +5695,7 @@ void LlamaEngine::scheduler_loop() const {
                     // Exact Stochastic Speculative Rejection Sampling (Leviathan et al. / Chen et al.)
                     const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                     compute_sparse_filtered_probs(
-                        sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch);
+                        sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch, slot_sup_tid);
 
                     const float p_tgt = lookup_sparse_prob(target_probs_scratch, draft_tok);
                     const float q_dft = draft.is_point_mass ? 1.0f : draft.q_selected;

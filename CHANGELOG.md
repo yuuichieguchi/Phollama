@@ -2,6 +2,20 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.4] - 2026-12-18
+
+- **Model Sampling Defaults Inheritance & Web UI Controls**:
+  - Extracted model-native sampling defaults (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`) from Hugging Face `generation_config.json`, Ollama `application/vnd.ollama.image.params`, and GGUF `general.sampling.*` metadata (`ModelSamplingDefaults`), exposed them via `GET /v1/models` (`default_sampling`), and inherited them automatically across `HttpServer` and CLI (`Phollama run` / `chat`, adding `--presence-penalty` and `--frequency-penalty`).
+  - Updated the embedded Web UI to replace the hardcoded `Temp: 0.2` default with model-inherited `Temp` (fallback `0.7`) and added a `Rep Pen` control synced to `default_sampling.repeat_penalty` while respecting manual user edits.
+- **Anti-Repetition & Speculative Draft Filter Consistency**:
+  - Expanded `llama_sampler_init_penalties` window (`penalty_last_n`) from `64` to `256` tokens to break longer phrase repetition loops.
+  - Cloned stateful target filter chains (`llama_sampler_clone`) across MTP, L1 self-speculation, DSpark, and companion draft proposers so draft proposals honor active repeat/presence/frequency penalties and GBNF grammar state.
+- **Forced `</think>` Wrap-Up & `<think>` Re-Open Suppression**:
+  - Added conditional `<think>` token suppression after Thinking Budget / Answer Room forced close and when `reasoning_budget_tokens == 0` (covering both sampler chains and fast argmax/top-k paths), preventing models from re-opening `<think>` and returning empty `content`.
+  - Added a clean wrap-up transition cue before forced `</think>` (automatically falling back to `\n</think>\n\n` under tight context budgets) and injected empty `<think>\n\n</think>\n\n` on ChatML templates when `reasoning_budget_tokens == 0`.
+- **Precision-Sensitive Dense Tensor Protection (`--fast` / `--dense-quant q4_0|q4_k`)**:
+  - Protected `token_embd.weight`, `output.weight` (`lm_head`), and Hyper-Connection routing weights (`hc_*`) from 4-bit dense quantization: existing compact quantized sources (e.g. `MXFP8`) retain their native precision and float sources upgrade to `Q8_0`, preserving logit calibration across large vocabularies while keeping memory compact.
+
 ## [0.8.3] - 2026-12-18
 
 - **Context-Aware Answer Room & `hit_context_limit` Telemetry**:

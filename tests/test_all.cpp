@@ -673,7 +673,9 @@ void test_long_context_tail_and_needle_sensitivity(const std::string& tmp_dir) {
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 
-void create_toy_gguf_llama_model(const std::string& out_path, uint32_t seed = 42) {
+void create_toy_gguf_llama_model(const std::string& out_path,
+                                 uint32_t seed = 42,
+                                 const char* chat_template_override = nullptr) {
     const uint32_t n_vocab = 261;
     const uint32_t n_embd = 64;
     const uint32_t n_layer = 2;
@@ -732,8 +734,12 @@ void create_toy_gguf_llama_model(const std::string& out_path, uint32_t seed = 42
     gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2);
     gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0);
     gguf_set_val_bool(gf, "tokenizer.ggml.add_space_prefix", false);
-    gguf_set_val_str(gf, "tokenizer.chat_template",
-                     "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}");
+    gguf_set_val_str(
+        gf,
+        "tokenizer.chat_template",
+        chat_template_override
+            ? chat_template_override
+            : "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}");
 
     // Allocate ggml context with room for all tensors
     const size_t n_tensors = 3 + n_layer * 9;
@@ -7081,6 +7087,11 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("ctxHint") != std::string::npos);
     CHECK(phollama::webui_index_html().find("hit_context_limit") != std::string::npos);
     CHECK(phollama::webui_index_html().find("pendingPostCompEnter") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("repPenInput") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("repPenUserEdited") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("syncModelSamplingDefaults") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("modelSamplingMap") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("id=\"tempInput\" type=\"number\" min=\"0\" max=\"2\" step=\"0.1\" value=\"0.2\"") == std::string::npos);
     CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
 }
 
@@ -7995,6 +8006,260 @@ void test_dspark_v41_e2e_safetensors(const std::string& tmp_dir) {
 }
 #endif
 
+class MockDefaultSamplingEngine final : public phollama::InferenceEngine {
+public:
+    MockDefaultSamplingEngine() {
+        meta_.model_name = "mock-sampling-defaults";
+        meta_.architecture = "qwen4exp";
+        meta_.format = "safetensors";
+        meta_.quantization = "Q2_K";
+        meta_.vocab_size = 1000;
+        meta_.max_context_tokens = 4096;
+        meta_.is_photon = false;
+        meta_.supports_prefix_cache = true;
+        meta_.default_sampling.has_temperature = true;
+        meta_.default_sampling.temperature = 1.0f;
+        meta_.default_sampling.has_top_p = true;
+        meta_.default_sampling.top_p = 0.95f;
+        meta_.default_sampling.has_top_k = true;
+        meta_.default_sampling.top_k = 20;
+        meta_.default_sampling.has_repeat_penalty = true;
+        meta_.default_sampling.repeat_penalty = 1.12f;
+        meta_.default_sampling.has_presence_penalty = true;
+        meta_.default_sampling.presence_penalty = 0.3f;
+    }
+
+    const phollama::ModelMetadata& metadata() const override { return meta_; }
+    std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+        if (text == "<think></think>") {
+            return {248068, 248069};
+        }
+        std::vector<uint32_t> ids;
+        ids.reserve(text.size());
+        for (unsigned char c : text) ids.push_back(static_cast<uint32_t>(c));
+        return ids;
+    }
+    std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+        std::string s;
+        for (uint32_t id : ids) {
+            if (id < 256) s.push_back(static_cast<char>(id));
+        }
+        return s;
+    }
+    std::string format_chat(const std::vector<phollama::ChatMessage>& msgs,
+                            const phollama::JsonArray&,
+                            bool add_gen) const override {
+        std::string out;
+        for (const auto& m : msgs) {
+            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+        }
+        if (add_gen) out += "<|im_start|>assistant\n";
+        return out;
+    }
+    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+        return phollama::parse_assistant_output_text(raw_text);
+    }
+    std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+    std::string inspect_report() const override { return "MockDefaultSamplingEngine\n"; }
+
+    phollama::GenerationResult generate(
+        const std::vector<uint32_t>& prompt_tokens,
+        const phollama::SamplingParams& sp,
+        const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+        last_sp = sp;
+        last_prompt = detokenize(prompt_tokens, false);
+        phollama::GenerationResult res;
+        res.text = "ok";
+        res.token_ids = {'o', 'k'};
+        res.finish_reason = "stop";
+        res.stats.prompt_tokens = prompt_tokens.size();
+        res.stats.completion_tokens = 2;
+        if (on_token) on_token('o', "ok");
+        return res;
+    }
+
+    mutable phollama::SamplingParams last_sp;
+    mutable std::string last_prompt;
+
+private:
+    phollama::ModelMetadata meta_;
+};
+
+void test_sampling_defaults_and_chatml_think(const std::string& tmp_dir) {
+    std::cout << "[37/37] Testing ModelSamplingDefaults extraction, server inheritance, WebUI controls, and ChatML <think> handling...\n";
+
+    // 1. SafeTensors generation_config.json extraction
+    {
+        std::string st_dir = tmp_dir + "/st_sampling_defaults";
+        ::mkdir(st_dir.c_str(), 0755);
+        std::ofstream(st_dir + "/config.json") << R"({"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","vocab_size":261,"hidden_size":64,"num_hidden_layers":1,"max_position_embeddings":512})";
+        std::ofstream(st_dir + "/generation_config.json") << R"({"temperature":0.65,"top_p":0.92,"top_k":25,"repetition_penalty":1.05})";
+        std::vector<uint8_t> dummy(64, 0);
+        write_safetensors_single(st_dir + "/model.safetensors", "", {{"model.norm.weight", "F32", {16}, dummy}});
+
+        auto meta = phollama::probe_model_metadata(st_dir);
+        CHECK(meta.default_sampling.has_temperature);
+        CHECK(std::abs(meta.default_sampling.temperature - 0.65f) < 1e-4f);
+        CHECK(meta.default_sampling.has_top_p);
+        CHECK(std::abs(meta.default_sampling.top_p - 0.92f) < 1e-4f);
+        CHECK(meta.default_sampling.has_top_k);
+        CHECK(meta.default_sampling.top_k == 25u);
+        CHECK(meta.default_sampling.has_repeat_penalty);
+        CHECK(std::abs(meta.default_sampling.repeat_penalty - 1.05f) < 1e-4f);
+    }
+
+    // 2. Ollama manifest with both generation_config.json and application/vnd.ollama.image.params (params overrides generation_config)
+    {
+        std::string ol_root = tmp_dir + "/ol_sampling_store";
+        std::string ol_blobs = ol_root + "/blobs";
+        std::string ol_mf = ol_root + "/manifests/registry.ollama.ai/library/qwen4";
+        for (const auto& d : {ol_root, ol_blobs,
+                              ol_root + "/manifests",
+                              ol_root + "/manifests/registry.ollama.ai",
+                              ol_root + "/manifests/registry.ollama.ai/library",
+                              ol_mf}) {
+            ::mkdir(d.c_str(), 0755);
+        }
+        auto put_blob = [&](const std::string& hex, const std::string& body) {
+            std::ofstream(ol_blobs + "/sha256-" + hex) << body;
+            return "sha256:" + hex;
+        };
+        std::string cfg_dig = put_blob("910001", R"({"model_format":"safetensors","file_type":"q4_k_m"})");
+        std::string jcfg_dig = put_blob("910002", R"({"architectures":["Qwen4ForCausalLM"],"model_type":"qwen4_moe","vocab_size":261,"hidden_size":64,"num_hidden_layers":1,"max_position_embeddings":4096})");
+        std::string gcfg_dig = put_blob("910003", R"({"temperature":0.6,"top_k":40,"top_p":0.9})");
+        std::string params_dig = put_blob("910004", R"({"temperature":1.0,"top_k":20,"top_p":0.95,"repeat_penalty":1.15})");
+        std::vector<uint8_t> dummy_t(64, 0);
+        write_safetensors_single(ol_blobs + "/sha256-910005", "", {{"model.norm.weight", "F32", {16}, dummy_t}});
+
+        phollama::JsonArray layers;
+        auto add_l = [&](const std::string& mt, const std::string& dig, const std::string& name) {
+            phollama::JsonObject l;
+            l["mediaType"] = mt;
+            l["digest"] = dig;
+            if (!name.empty()) l["name"] = name;
+            layers.emplace_back(std::move(l));
+        };
+        add_l("application/vnd.ollama.image.tensor", "sha256:910005", "model.norm.weight");
+        add_l("application/vnd.ollama.image.json", jcfg_dig, "config.json");
+        add_l("application/vnd.ollama.image.json", gcfg_dig, "generation_config.json");
+        add_l("application/vnd.ollama.image.params", params_dig, "");
+
+        phollama::JsonObject mf;
+        mf["schemaVersion"] = 2;
+        mf["mediaType"] = "application/vnd.docker.distribution.manifest.v2+json";
+        phollama::JsonObject cfg_obj;
+        cfg_obj["digest"] = cfg_dig;
+        mf["config"] = std::move(cfg_obj);
+        mf["layers"] = std::move(layers);
+        std::string mf_path = ol_mf + "/35b-a3b";
+        std::ofstream(mf_path) << phollama::JsonValue(std::move(mf)).dump();
+
+        auto meta = phollama::probe_model_metadata(mf_path);
+        CHECK(meta.default_sampling.has_temperature);
+        CHECK(std::abs(meta.default_sampling.temperature - 1.0f) < 1e-4f);
+        CHECK(meta.default_sampling.has_top_k);
+        CHECK(meta.default_sampling.top_k == 20u);
+        CHECK(meta.default_sampling.has_top_p);
+        CHECK(std::abs(meta.default_sampling.top_p - 0.95f) < 1e-4f);
+        CHECK(meta.default_sampling.has_repeat_penalty);
+        CHECK(std::abs(meta.default_sampling.repeat_penalty - 1.15f) < 1e-4f);
+    }
+
+    // 3. Server /v1/models default_sampling exposure, inheritance, explicit override, and Thinking Budget = 0 on ChatML
+    {
+        auto meng = std::make_shared<MockDefaultSamplingEngine>();
+        phollama::ModelRegistry reg;
+        reg.register_external_engine(meng, "mock-sampling-defaults");
+        phollama::ServerConfig scfg;
+        phollama::HttpServer srv(reg, scfg);
+
+        auto mj = phollama::JsonValue::parse(extract_http_body(
+            http_request_socketpair(srv, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
+        const auto& m0 = mj.at_or_null("data").as_array().at(0);
+        CHECK(m0.contains("default_sampling"));
+        const auto& ds = m0.at_or_null("default_sampling");
+        CHECK(std::abs(ds.at_or_null("temperature").as_double() - 1.0) < 1e-4);
+        CHECK(ds.at_or_null("top_k").as_int() == 20);
+        CHECK(std::abs(ds.at_or_null("top_p").as_double() - 0.95) < 1e-4);
+        CHECK(std::abs(ds.at_or_null("repeat_penalty").as_double() - 1.12) < 1e-4);
+        CHECK(std::abs(ds.at_or_null("presence_penalty").as_double() - 0.3) < 1e-4);
+
+        // Omitted sampling params inherit model defaults
+        std::string b1 = R"({"model":"mock-sampling-defaults","messages":[{"role":"user","content":"Hi"}],"stream":false})";
+        std::string r1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                         std::to_string(b1.size()) + "\r\n\r\n" + b1;
+        (void)http_request_socketpair(srv, r1);
+        CHECK(std::abs(meng->last_sp.temperature - 1.0f) < 1e-4f);
+        CHECK(meng->last_sp.top_k == 20u);
+        CHECK(std::abs(meng->last_sp.top_p - 0.95f) < 1e-4f);
+        CHECK(std::abs(meng->last_sp.repeat_penalty - 1.12f) < 1e-4f);
+        CHECK(std::abs(meng->last_sp.presence_penalty - 0.3f) < 1e-4f);
+
+        // Explicit overrides preserve non-overridden model defaults and bypass thinking on reasoning_budget_tokens=0
+        std::string b2 = R"({"model":"mock-sampling-defaults","messages":[{"role":"user","content":"Hi"}],"temperature":0.3,"repeat_penalty":1.25,"reasoning_budget_tokens":0,"stream":false})";
+        std::string r2 = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                         std::to_string(b2.size()) + "\r\n\r\n" + b2;
+        (void)http_request_socketpair(srv, r2);
+        CHECK(std::abs(meng->last_sp.temperature - 0.3f) < 1e-4f);
+        CHECK(std::abs(meng->last_sp.repeat_penalty - 1.25f) < 1e-4f);
+        CHECK(meng->last_sp.top_k == 20u);
+        CHECK(std::abs(meng->last_sp.top_p - 0.95f) < 1e-4f);
+        CHECK(meng->last_sp.prompt_opens_think == false);
+        CHECK(meng->last_prompt.rfind("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos);
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    // 4. LlamaEngine::format_chat <think>\n append + penalty sampling generation
+    {
+        std::string gguf_path = tmp_dir + "/toy-qwen-think-tmpl.gguf";
+        const char* think_tmpl =
+            "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{% endif %}";
+        create_toy_gguf_llama_model(gguf_path, 321, think_tmpl);
+
+        phollama::EngineLoadOptions lopts;
+        lopts.n_gpu_layers = 0;
+        lopts.n_parallel = 1;
+        lopts.context_size = 256;
+        auto eng = phollama::load_engine(gguf_path, lopts);
+
+        std::string fmt = eng->format_chat({{"user", "hello"}}, {}, true);
+        const std::string expected_suffix = "<|im_start|>assistant\n<think>\n";
+        CHECK(fmt.size() >= expected_suffix.size() &&
+              fmt.compare(fmt.size() - expected_suffix.size(), expected_suffix.size(), expected_suffix) == 0);
+
+        auto toks = eng->tokenize(fmt, true);
+        phollama::SamplingParams sp;
+        sp.temperature = 0.7f;
+        sp.repeat_penalty = 1.1f;
+        sp.presence_penalty = 0.5f;
+        sp.max_tokens = 8;
+        auto res = eng->generate(toks, sp);
+        CHECK(!res.token_ids.empty() && res.token_ids.size() <= 8);
+
+        // Forced thinking-budget wrapup produces a closed </think> section and non-empty answer content.
+        phollama::SamplingParams sp_wrap;
+        sp_wrap.temperature = 0.0f;
+        sp_wrap.max_tokens = 48;
+        sp_wrap.reasoning_budget_tokens = 1;
+        sp_wrap.prompt_opens_think = true;
+        auto wrap_res = eng->generate(toks, sp_wrap);
+        CHECK(wrap_res.stats.thinking_budget_forced_close == true);
+        CHECK(wrap_res.text.find("</think>") != std::string::npos);
+        auto parsed_wrap = eng->parse_assistant_output("<think>" + wrap_res.text);
+        CHECK(!parsed_wrap.content.empty());
+    }
+#endif
+
+    // 5. Precision-sensitive dense tensors stay protected from 4-bit quantization
+    CHECK(phollama::is_precision_sensitive_dense_tensor("token_embd.weight", true));
+    CHECK(phollama::is_precision_sensitive_dense_tensor("token_embd.weight", false));
+    CHECK(phollama::is_precision_sensitive_dense_tensor("output.weight", false));
+    CHECK(phollama::is_precision_sensitive_dense_tensor("blk.0.hc_attn_down_inject.weight", false));
+    CHECK(phollama::is_precision_sensitive_dense_tensor("blk.0.hc_ffn_up.weight", false));
+    CHECK(!phollama::is_precision_sensitive_dense_tensor("blk.0.attn_q.weight", false));
+    CHECK(!phollama::is_precision_sensitive_dense_tensor("blk.0.ffn_gate.weight", false));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8072,6 +8337,7 @@ int main(int argc, char** argv) {
     test_deepseek_v41_e2e_safetensors(tmp_dir);
     test_dspark_v41_e2e_safetensors(tmp_dir);
 #endif
+    test_sampling_defaults_and_chatml_think(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

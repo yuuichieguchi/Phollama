@@ -150,6 +150,23 @@ struct EngineLoadOptions {
     bool warmup = false;              // Run 1-token warmup pass on load
 };
 
+struct ModelSamplingDefaults {
+    bool has_temperature = false;
+    float temperature = 0.7f;
+    bool has_top_p = false;
+    float top_p = 0.9f;
+    bool has_top_k = false;
+    uint32_t top_k = 40;
+    bool has_min_p = false;
+    float min_p = 0.0f;
+    bool has_repeat_penalty = false;
+    float repeat_penalty = 1.0f;
+    bool has_presence_penalty = false;
+    float presence_penalty = 0.0f;
+    bool has_frequency_penalty = false;
+    float frequency_penalty = 0.0f;
+};
+
 struct ModelMetadata {
     std::string model_name;
     std::string architecture;
@@ -162,6 +179,7 @@ struct ModelMetadata {
     uint64_t weight_bytes = 0;
     bool is_photon = false;
     bool supports_prefix_cache = false;
+    ModelSamplingDefaults default_sampling;
     JsonObject extra_details;
 };
 

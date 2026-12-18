@@ -154,6 +154,7 @@ private:
         bool saw_think_open = false;
         bool think_closed = false;
         bool budget_wrapup_injected = false;
+        bool suppress_think_open = false;
         size_t think_open_end_offset = 0;
         size_t thinking_tokens = 0;
         std::deque<int32_t> forced_tokens;
@@ -296,6 +297,7 @@ private:
     std::thread kv_writer_thread_;
     std::vector<int32_t> turn_end_token_ids_;
     int32_t newline_token_id_ = -1;
+    int32_t think_token_id_ = -1;
     uint64_t model_fingerprint_ = 0;
 
     void kv_writer_loop() const;

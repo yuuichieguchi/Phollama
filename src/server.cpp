@@ -547,6 +547,19 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     return m;
 }
 
+SamplingParams resolve_model_default_sampling(const ModelMetadata& meta) {
+    SamplingParams sp;
+    const ModelSamplingDefaults& d = meta.default_sampling;
+    if (d.has_temperature) sp.temperature = d.temperature;
+    if (d.has_top_p) sp.top_p = d.top_p;
+    if (d.has_top_k) sp.top_k = d.top_k;
+    if (d.has_min_p) sp.min_p = d.min_p;
+    if (d.has_repeat_penalty) sp.repeat_penalty = d.repeat_penalty;
+    if (d.has_presence_penalty) sp.presence_penalty = d.presence_penalty;
+    if (d.has_frequency_penalty) sp.frequency_penalty = d.frequency_penalty;
+    return sp;
+}
+
 JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
     JsonObject model_entry;
     model_entry["id"] = info.id;
@@ -564,6 +577,16 @@ JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
     JsonObject meta_obj;
     meta_obj["n_ctx_train"] = ctx_len;
     model_entry["meta"] = std::move(meta_obj);
+    const SamplingParams ds = resolve_model_default_sampling(info.meta);
+    JsonObject ds_obj;
+    ds_obj["temperature"] = static_cast<double>(ds.temperature);
+    ds_obj["top_p"] = static_cast<double>(ds.top_p);
+    ds_obj["top_k"] = static_cast<int64_t>(ds.top_k);
+    ds_obj["min_p"] = static_cast<double>(ds.min_p);
+    ds_obj["repeat_penalty"] = static_cast<double>(ds.repeat_penalty);
+    ds_obj["presence_penalty"] = static_cast<double>(ds.presence_penalty);
+    ds_obj["frequency_penalty"] = static_cast<double>(ds.frequency_penalty);
+    model_entry["default_sampling"] = std::move(ds_obj);
     model_entry["loaded"] = info.loaded;
     if (info.meta.is_photon) {
         model_entry["photon"] = info.meta.extra_details;
@@ -603,7 +626,7 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
                                      const ServerConfig& cfg,
                                      const InferenceEngine& engine,
                                      uint32_t default_max_tokens = 128) {
-    SamplingParams sp;
+    SamplingParams sp = resolve_model_default_sampling(engine.metadata());
     sp.mode = cfg.default_mode;
     sp.reasoning_budget_tokens = cfg.default_reasoning_budget;
     sp.enable_answer_room = cfg.default_answer_room;
@@ -615,13 +638,13 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
         else if (mstr == "recgen") sp.mode = InferenceMode::RecGen;
     }
 
-    if (opts.contains("temperature")) sp.temperature = static_cast<float>(opts.at_or_null("temperature").as_double(0.7));
-    if (opts.contains("top_p")) sp.top_p = static_cast<float>(opts.at_or_null("top_p").as_double(0.9));
-    if (opts.contains("top_k")) sp.top_k = static_cast<uint32_t>(std::max<int64_t>(0, opts.at_or_null("top_k").as_int(40)));
-    if (opts.contains("min_p")) sp.min_p = static_cast<float>(opts.at_or_null("min_p").as_double(0.0));
-    if (opts.contains("repeat_penalty")) sp.repeat_penalty = static_cast<float>(opts.at_or_null("repeat_penalty").as_double(1.0));
-    if (opts.contains("presence_penalty")) sp.presence_penalty = static_cast<float>(opts.at_or_null("presence_penalty").as_double(0.0));
-    if (opts.contains("frequency_penalty")) sp.frequency_penalty = static_cast<float>(opts.at_or_null("frequency_penalty").as_double(0.0));
+    if (opts.contains("temperature")) sp.temperature = static_cast<float>(opts.at_or_null("temperature").as_double(sp.temperature));
+    if (opts.contains("top_p")) sp.top_p = static_cast<float>(opts.at_or_null("top_p").as_double(sp.top_p));
+    if (opts.contains("top_k")) sp.top_k = static_cast<uint32_t>(std::max<int64_t>(0, opts.at_or_null("top_k").as_int(sp.top_k)));
+    if (opts.contains("min_p")) sp.min_p = static_cast<float>(opts.at_or_null("min_p").as_double(sp.min_p));
+    if (opts.contains("repeat_penalty")) sp.repeat_penalty = static_cast<float>(opts.at_or_null("repeat_penalty").as_double(sp.repeat_penalty));
+    if (opts.contains("presence_penalty")) sp.presence_penalty = static_cast<float>(opts.at_or_null("presence_penalty").as_double(sp.presence_penalty));
+    if (opts.contains("frequency_penalty")) sp.frequency_penalty = static_cast<float>(opts.at_or_null("frequency_penalty").as_double(sp.frequency_penalty));
 
     if (body_json.contains("max_output_tokens")) {
         sp.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body_json.at_or_null("max_output_tokens").as_int(default_max_tokens)));
@@ -861,19 +884,31 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
     }
 }
 
-void prepare_prompt_for_thinking(std::string& prompt_str, SamplingParams& sp) {
+void prepare_prompt_for_thinking(std::string& prompt_str,
+                                 SamplingParams& sp,
+                                 const InferenceEngine* engine = nullptr) {
     size_t last_open = prompt_str.rfind("<think>");
     size_t last_close = prompt_str.rfind("</think>");
     bool ends_in_open_think =
         (last_open != std::string::npos) &&
         (last_close == std::string::npos || last_open > last_close);
 
+    bool has_strict_nonlazy_grammar = !sp.grammar.empty() && sp.grammar_trigger_patterns.empty();
     if (!ends_in_open_think) {
+        constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
+        const bool ends_with_chatml_ass =
+            prompt_str.size() >= kChatMlAss.size() &&
+            prompt_str.compare(prompt_str.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0;
+        if ((sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) &&
+            ends_with_chatml_ass &&
+            engine != nullptr &&
+            engine->tokenize("<think></think>", false).size() == 2) {
+            prompt_str += "<think>\n\n</think>\n\n";
+        }
         sp.prompt_opens_think = false;
         return;
     }
 
-    bool has_strict_nonlazy_grammar = !sp.grammar.empty() && sp.grammar_trigger_patterns.empty();
     if (sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) {
         prompt_str += "</think>\n\n";
         sp.prompt_opens_think = false;
@@ -2276,7 +2311,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
             std::string prompt_str = engine->format_chat(messages, tools, true);
-            prepare_prompt_for_thinking(prompt_str, sp);
+            prepare_prompt_for_thinking(prompt_str, sp, engine.get());
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
 
             if (prompt_ids.size() >= mmeta.max_context_tokens) {
@@ -2746,7 +2781,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
             std::string prompt_str = engine->format_chat(messages, tools, true);
-            prepare_prompt_for_thinking(prompt_str, sp);
+            prepare_prompt_for_thinking(prompt_str, sp, engine.get());
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
 
             if (prompt_ids.size() >= mmeta.max_context_tokens) {
@@ -3250,7 +3285,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::string prompt = body_json.at_or_null("prompt").as_string();
             const JsonValue& opts = is_ollama_gen ? body_json.at_or_null("options") : body_json;
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
-            prepare_prompt_for_thinking(prompt, sp);
+            prepare_prompt_for_thinking(prompt, sp, engine.get());
             bool stream = body_json.at_or_null("stream").as_bool(is_ollama_gen);
 
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt, true);
@@ -3499,7 +3534,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                            .as_bool(true);
 
             std::string prompt_str = engine->format_chat(messages, tools, true);
-            prepare_prompt_for_thinking(prompt_str, sp);
+            prepare_prompt_for_thinking(prompt_str, sp, engine.get());
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
 
             if (prompt_ids.size() >= mmeta.max_context_tokens) {
