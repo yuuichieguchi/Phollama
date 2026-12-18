@@ -1,0 +1,199 @@
+#include "chat_profile_internal.hpp"
+
+#include <sstream>
+
+namespace phollama {
+
+ChatTemplateMarkers inspect_chat_template_markers(std::string_view chat_template) {
+    ChatTemplateMarkers m;
+    m.has_dsml_v41 = (chat_template.find("｜DSML｜ calls") != std::string_view::npos);
+    m.has_dsml_v4 =
+        (chat_template.find("｜DSML｜tool_calls") != std::string_view::npos ||
+         chat_template.find("｜DSML｜function_calls") != std::string_view::npos);
+    m.has_xml_markers =
+        (chat_template.find("<function=") != std::string_view::npos &&
+         chat_template.find("<parameter=") != std::string_view::npos);
+    m.has_json_name_marker =
+        (chat_template.find("{\"name\"") != std::string_view::npos ||
+         chat_template.find("'name'") != std::string_view::npos);
+    m.has_tool_response_tag =
+        (chat_template.find("<tool_response>") != std::string_view::npos);
+    return m;
+}
+
+ModelChatCapabilities ModelChatProfile::detect_tool_capabilities(std::string_view chat_template) const {
+    const ChatTemplateMarkers markers = inspect_chat_template_markers(chat_template);
+    ModelChatCapabilities caps;
+    if (markers.has_dsml_v41) {
+        caps.tool_call_format = ToolCallFormat::DeepSeekDsmlV41;
+    } else if (markers.has_dsml_v4) {
+        caps.tool_call_format = ToolCallFormat::DeepSeekDsmlV4;
+    } else if (markers.has_xml_markers) {
+        caps.tool_call_format = ToolCallFormat::QwenXml;
+    } else {
+        caps.tool_call_format = ToolCallFormat::Json;
+    }
+    caps.uses_xml_tool_calls = (caps.tool_call_format == ToolCallFormat::QwenXml);
+    caps.uses_tool_response_tag = markers.has_tool_response_tag;
+    return caps;
+}
+
+void ModelChatProfile::postprocess_prompt(std::string& prompt_out,
+                                            std::string_view chat_template,
+                                            bool add_generation_prompt) const {
+    if (!add_generation_prompt) return;
+    constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
+    if (prompt_out.size() < kChatMlAss.size() ||
+        prompt_out.compare(prompt_out.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) != 0) {
+        return;
+    }
+    const bool tmpl_opens_think =
+        chat_template.find("<|im_start|>assistant\n<think>") != std::string_view::npos ||
+        chat_template.find("<|im_start|>assistant\\n<think>") != std::string_view::npos;
+    if (always_opens_chatml_think() || tmpl_opens_think) {
+        prompt_out += "<think>\n";
+    }
+}
+
+std::string ModelChatProfile::format_fallback_chat(const std::vector<OwnedChatMessage>& owned,
+                                                   std::string_view chat_template,
+                                                   bool add_generation_prompt,
+                                                   bool vocab_adds_bos) const {
+    (void)vocab_adds_bos;
+    std::string out;
+    for (const auto& om : owned) {
+        out += "<|im_start|>" + om.role + "\n" + om.content + "<|im_end|>\n";
+    }
+    if (add_generation_prompt) {
+        out += "<|im_start|>assistant\n";
+    }
+    postprocess_prompt(out, chat_template, add_generation_prompt);
+    return out;
+}
+
+namespace {
+
+class DefaultModelChatProfile final : public ModelChatProfile {
+public:
+    std::string_view name() const override { return "default"; }
+};
+
+std::string build_json_tool_preamble(const JsonArray& tools) {
+    std::ostringstream oss;
+    oss << "You may call tools using <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n"
+           "Available tools:\n"
+        << JsonValue(tools).dump();
+    return oss.str();
+}
+
+std::string format_json_assistant_tool_calls(const JsonArray& tool_calls) {
+    std::string out;
+    for (const auto& tc : tool_calls) {
+        const JsonValue& fn = tc.at_or_null("function");
+        const std::string& fname = fn.at_or_null("name").as_string();
+        const std::string& args_str = fn.at_or_null("arguments").as_string();
+        JsonObject call_obj;
+        call_obj["name"] = fname;
+        try {
+            call_obj["arguments"] = JsonValue::parse(args_str);
+        } catch (...) {
+            call_obj["arguments"] = args_str;
+        }
+        out += "<tool_call>" + JsonValue(std::move(call_obj)).dump() + "</tool_call>";
+    }
+    return out;
+}
+
+} // namespace
+
+const ModelChatProfile& get_model_chat_profile(std::string_view arch) {
+    static const DefaultModelChatProfile kDefaultProfile;
+    if (arch == "deepseek41") return get_deepseek41_chat_profile();
+    if (arch == "deepseek4") return get_deepseek4_chat_profile();
+    if (arch == "qwen4exp") return get_qwen4exp_chat_profile();
+    if (arch == "qwen35" || arch == "qwen35moe") return get_qwen35_chat_profile();
+    if (arch == "gemma4") return get_gemma4_chat_profile();
+    return kDefaultProfile;
+}
+
+std::string build_tool_preamble_for_format(const JsonArray& tools, ToolCallFormat format) {
+    if (tools.empty()) return {};
+    switch (format) {
+        case ToolCallFormat::DeepSeekDsmlV41:
+            return build_dsml_tool_preamble(tools, true);
+        case ToolCallFormat::DeepSeekDsmlV4:
+            return build_dsml_tool_preamble(tools, false);
+        case ToolCallFormat::QwenXml:
+            return build_qwen_xml_tool_preamble(tools);
+        case ToolCallFormat::Json:
+        default:
+            return build_json_tool_preamble(tools);
+    }
+}
+
+std::string format_assistant_tool_calls_for_format(const JsonArray& tool_calls, ToolCallFormat format) {
+    if (tool_calls.empty()) return {};
+    switch (format) {
+        case ToolCallFormat::DeepSeekDsmlV41:
+            return format_dsml_assistant_tool_calls(tool_calls, true);
+        case ToolCallFormat::DeepSeekDsmlV4:
+            return format_dsml_assistant_tool_calls(tool_calls, false);
+        case ToolCallFormat::QwenXml:
+            return format_qwen_xml_assistant_tool_calls(tool_calls);
+        case ToolCallFormat::Json:
+        default:
+            return format_json_assistant_tool_calls(tool_calls);
+    }
+}
+
+std::vector<OwnedChatMessage> prepare_chat_messages_for_profile(
+    const ModelChatProfile& profile,
+    const ModelChatCapabilities& caps,
+    const std::vector<ChatMessage>& messages,
+    const JsonArray& tools) {
+
+    std::vector<OwnedChatMessage> owned;
+    owned.reserve(messages.size() + 1);
+
+    const bool is_dsml =
+        (caps.tool_call_format == ToolCallFormat::DeepSeekDsmlV41 ||
+         caps.tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
+
+    const std::string tool_preamble = build_tool_preamble_for_format(tools, caps.tool_call_format);
+
+    bool merged_tools = false;
+    for (const auto& m : messages) {
+        std::string c = m.content;
+        if (!m.tool_calls.empty()) {
+            c += format_assistant_tool_calls_for_format(m.tool_calls, caps.tool_call_format);
+        }
+        if (m.role == "tool" && caps.uses_tool_response_tag && profile.wraps_tool_response_as_user()) {
+            std::string wrapped = "<tool_response>\n" + c + "\n</tool_response>";
+            if (!owned.empty() && owned.back().role == "user" &&
+                owned.back().content.rfind("<tool_response>", 0) == 0) {
+                owned.back().content += "\n" + wrapped;
+            } else {
+                owned.push_back({"user", std::move(wrapped)});
+            }
+            continue;
+        }
+        if (!merged_tools && !tool_preamble.empty() && m.role == "system") {
+            if (is_dsml) {
+                c = c.empty() ? tool_preamble : (c + "\n\n" + tool_preamble);
+            } else {
+                c = tool_preamble + (c.empty() ? "" : ("\n\n" + c));
+            }
+            merged_tools = true;
+        }
+        owned.push_back({m.role, std::move(c)});
+    }
+    if (!merged_tools && !tool_preamble.empty()) {
+        const std::string_view pfx = profile.default_system_prefix_for_tools();
+        std::string sys_init = pfx.empty() ? tool_preamble : (std::string(pfx) + tool_preamble);
+        owned.insert(owned.begin(), {"system", std::move(sys_init)});
+    }
+
+    return owned;
+}
+
+} // namespace phollama

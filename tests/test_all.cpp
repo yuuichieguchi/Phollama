@@ -7,6 +7,7 @@
 #include "phollama/kv_disk_cache.hpp"
 #include "phollama/llama_engine.hpp"
 #include "phollama/mcp.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/pull.hpp"
@@ -9734,6 +9735,179 @@ for line in sys.stdin:
     }
 }
 
+void test_model_chat_profiles() {
+    std::cout << "[41/41] Testing ModelChatProfile extraction & snapshots...\n";
+    using namespace phollama;
+
+    // 1. Sample tool schema with unordered object keys to verify DSML canonical key ordering
+    JsonObject weather_props;
+    {
+        JsonObject loc;
+        loc["description"] = "City name";
+        loc["type"] = "string";
+        weather_props["location"] = JsonValue(std::move(loc));
+    }
+    JsonObject params_obj;
+    params_obj["required"] = JsonArray{JsonValue("location")};
+    params_obj["properties"] = JsonValue(std::move(weather_props));
+    params_obj["type"] = "object";
+
+    JsonObject fn_obj;
+    fn_obj["description"] = "Get weather";
+    fn_obj["parameters"] = JsonValue(std::move(params_obj));
+    fn_obj["name"] = "get_weather";
+
+    JsonObject tool_wrap;
+    tool_wrap["type"] = "function";
+    tool_wrap["function"] = JsonValue(std::move(fn_obj));
+    const JsonArray tools{JsonValue(std::move(tool_wrap))};
+
+    // Assistant tool call fixture
+    JsonObject tc_fn;
+    tc_fn["name"] = "get_weather";
+    tc_fn["arguments"] = "{\"location\":\"Tokyo\",\"days\":3}";
+    JsonObject tc_item;
+    tc_item["id"] = "call_1";
+    tc_item["type"] = "function";
+    tc_item["function"] = JsonValue(std::move(tc_fn));
+    const JsonArray assistant_tcs{JsonValue(std::move(tc_item))};
+
+    // DeepSeek-V4.1 & DeepSeek-V4
+    {
+        const auto& p41 = get_model_chat_profile("deepseek41");
+        CHECK(p41.name() == "deepseek41");
+        CHECK(p41.disables_builtin_mtp() == true);
+        CHECK(p41.supports_native_dspark_draft() == true);
+        CHECK(p41.wraps_tool_response_as_user() == false);
+        CHECK(p41.default_system_prefix_for_tools() == "You are a helpful assistant.\n\n");
+
+        const auto caps41 = p41.detect_tool_capabilities("");
+        CHECK(caps41.tool_call_format == ToolCallFormat::DeepSeekDsmlV41);
+        CHECK(caps41.uses_xml_tool_calls == false);
+        CHECK(caps41.uses_tool_response_tag == false);
+
+        const auto& p4 = get_model_chat_profile("deepseek4");
+        CHECK(p4.name() == "deepseek4");
+        CHECK(p4.disables_builtin_mtp() == false);
+        CHECK(p4.supports_native_dspark_draft() == false);
+        CHECK(p4.default_system_prefix_for_tools() == "");
+        CHECK(p4.detect_tool_capabilities("").tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
+        CHECK(p4.detect_tool_capabilities("<｜DSML｜ calls>").tool_call_format == ToolCallFormat::DeepSeekDsmlV41);
+
+        ChatMessage u1{"user", "Weather?", "", {}};
+        ChatMessage a1{"assistant", "<think>Check weather</think>\n", "", assistant_tcs};
+        ChatMessage t1{"tool", "{\"temp\":22}", "call_1", {}};
+        const auto owned = prepare_chat_messages_for_profile(p41, caps41, {u1, a1, t1}, tools);
+        CHECK(owned.size() == 4);
+        CHECK(owned[0].role == "system");
+        CHECK(owned[0].content.rfind("You are a helpful assistant.\n\n## Tools\n\n", 0) == 0);
+        // Verify canonical key order ("name" before "description"/"parameters")
+        const size_t pos_name = owned[0].content.find("\"name\": \"get_weather\"");
+        const size_t pos_desc = owned[0].content.find("\"description\": \"Get weather\"");
+        const size_t pos_params = owned[0].content.find("\"parameters\": {");
+        CHECK(pos_name != std::string::npos);
+        CHECK(pos_desc != std::string::npos);
+        CHECK(pos_params != std::string::npos);
+        CHECK(pos_name < pos_desc && pos_desc < pos_params);
+
+        // Verify DSML invoke serialization & triple-newline dedup in fallback formatter
+        CHECK(owned[2].role == "assistant");
+        CHECK(owned[2].content.find("<｜DSML｜ calls>") != std::string::npos);
+        CHECK(owned[2].content.find("<｜DSML｜ invoke name=\"get_weather\">") != std::string::npos);
+        CHECK(owned[2].content.find("<｜DSML｜ parameter name=\"location\" string=\"true\">Tokyo</｜DSML｜ parameter>") != std::string::npos);
+        CHECK(owned[2].content.find("<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>") != std::string::npos);
+
+        const std::string prompt_no_bos = p41.format_fallback_chat(owned, "", true, false);
+        CHECK(prompt_no_bos.rfind("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75", 0) == 0);
+        CHECK(prompt_no_bos.find("<｜User｜>Weather?") != std::string::npos);
+        CHECK(prompt_no_bos.find("</think>\n\n<｜DSML｜ calls>") != std::string::npos);
+        CHECK(prompt_no_bos.find("</think>\n\n\n<｜DSML｜") == std::string::npos);
+        CHECK(prompt_no_bos.find("<｜User｜><tool_result>{\"temp\":22}</tool_result>") != std::string::npos);
+        CHECK(prompt_no_bos.rfind("<｜Assistant｜><think>") == prompt_no_bos.size() - std::string("<｜Assistant｜><think>").size());
+
+        const std::string prompt_with_bos = p41.format_fallback_chat(owned, "", true, true);
+        CHECK(prompt_with_bos.rfind("<｜begin▁of▁sentence｜>", 0) == std::string::npos);
+        CHECK(prompt_with_bos.rfind("<｜System｜>Reasoning Effort: 75", 0) == 0);
+    }
+
+    // Qwen4Exp & Qwen3.5 / Qwen3.5-MoE
+    {
+        const auto& pq4 = get_model_chat_profile("qwen4exp");
+        CHECK(pq4.name() == "qwen4exp");
+        CHECK(pq4.always_opens_chatml_think() == false);
+        const auto cq4_default = pq4.detect_tool_capabilities("");
+        CHECK(cq4_default.tool_call_format == ToolCallFormat::QwenXml);
+        CHECK(cq4_default.uses_xml_tool_calls == true);
+        CHECK(cq4_default.uses_tool_response_tag == false);
+        const auto cq4_json = pq4.detect_tool_capabilities("{\"name\": fn}");
+        CHECK(cq4_json.tool_call_format == ToolCallFormat::Json);
+
+        const auto& pq35 = get_model_chat_profile("qwen35");
+        const auto& pq35m = get_model_chat_profile("qwen35moe");
+        CHECK(&pq35 == &pq35m);
+        CHECK(pq35.always_opens_chatml_think() == true);
+        const auto cq35 = pq35.detect_tool_capabilities("");
+        CHECK(cq35.tool_call_format == ToolCallFormat::QwenXml);
+        CHECK(cq35.uses_xml_tool_calls == true);
+        CHECK(cq35.uses_tool_response_tag == true);
+
+        // Consecutive tool responses merge into a single user <tool_response> message
+        ChatMessage u{"user", "Hi", "", {}};
+        ChatMessage a{"assistant", "", "", assistant_tcs};
+        ChatMessage t1{"tool", "res1", "c1", {}};
+        ChatMessage t2{"tool", "res2", "c2", {}};
+        const auto owned = prepare_chat_messages_for_profile(pq35, cq35, {u, a, t1, t2}, tools);
+        CHECK(owned.size() == 4);
+        CHECK(owned[2].content.find("<function=get_weather>") != std::string::npos);
+        CHECK(owned[2].content.find("<parameter=location>\nTokyo\n</parameter>") != std::string::npos);
+        CHECK(owned[3].role == "user");
+        CHECK(owned[3].content == "<tool_response>\nres1\n</tool_response>\n<tool_response>\nres2\n</tool_response>");
+
+        const std::string q35_prompt = pq35.format_fallback_chat(owned, "", true, true);
+        CHECK(q35_prompt.rfind("<|im_start|>assistant\n<think>\n") ==
+              q35_prompt.size() - std::string("<|im_start|>assistant\n<think>\n").size());
+    }
+
+    // Gemma4
+    {
+        const auto& pg4 = get_model_chat_profile("gemma4");
+        CHECK(pg4.name() == "gemma4");
+        CHECK(pg4.wraps_tool_response_as_user() == false);
+        const std::vector<OwnedChatMessage> g_msgs{
+            {"user", "Hi"},
+            {"assistant", "Calling"},
+            {"tool", "42"},
+        };
+        const std::string g_prompt = pg4.format_fallback_chat(g_msgs, "", true, true);
+        CHECK(g_prompt == "<|turn>user\nHi<turn|>\n<|turn>model\nCalling<turn|>\n<|turn>user\n42<turn|>\n<|turn>model\n");
+    }
+
+    // Default (llama) + template-driven overrides
+    {
+        const auto& pllama = get_model_chat_profile("llama");
+        CHECK(pllama.name() == "default");
+        const auto cllama = pllama.detect_tool_capabilities("");
+        CHECK(cllama.tool_call_format == ToolCallFormat::Json);
+        CHECK(cllama.uses_xml_tool_calls == false);
+        CHECK(cllama.uses_tool_response_tag == false);
+
+        CHECK(pllama.detect_tool_capabilities("<｜DSML｜ calls>").tool_call_format == ToolCallFormat::DeepSeekDsmlV41);
+        CHECK(pllama.detect_tool_capabilities("<｜DSML｜tool_calls>").tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
+        CHECK(pllama.detect_tool_capabilities("<function=foo><parameter=bar>").tool_call_format == ToolCallFormat::QwenXml);
+        CHECK(pllama.detect_tool_capabilities("<tool_response>").uses_tool_response_tag == true);
+
+        const auto owned = prepare_chat_messages_for_profile(
+            pllama, cllama, {ChatMessage{"assistant", "", "", assistant_tcs}}, tools);
+        CHECK(owned.size() == 2);
+        CHECK(owned[0].content.find("Available tools:") != std::string::npos);
+        CHECK(owned[1].content.find("<tool_call>{\"arguments\":") != std::string::npos);
+
+        std::string chatml = pllama.format_fallback_chat(
+            {{"user", "Hello"}}, "<|im_start|>assistant\n<think>", true, true);
+        CHECK(chatml == "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -9815,6 +9989,7 @@ int main(int argc, char** argv) {
     test_qwen_xml_tools_and_disconnect_fixes(tmp_dir);
     test_deepseek_dsml_tools(tmp_dir);
     test_webui_tools_and_mcp(argc >= 2 ? argv[1] : "", tmp_dir);
+    test_model_chat_profiles();
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

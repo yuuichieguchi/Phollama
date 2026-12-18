@@ -46,6 +46,10 @@ add_library(phollama_core STATIC
     src/safetensors_gguf.cpp
     src/engine.cpp
     src/kv_disk_cache.cpp
+    src/models/chat_profile.cpp
+    src/models/deepseek_chat.cpp
+    src/models/qwen_chat.cpp
+    src/models/gemma_chat.cpp
     src/llama_engine.cpp
     src/pull.cpp
     src/registry.cpp

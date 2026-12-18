@@ -1,4 +1,5 @@
 #include "phollama/llama_engine.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
@@ -941,8 +942,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 ? probe_ollama_manifest_metadata(model_path)
                 : probe_safetensors_metadata(model_path))
             : probe_model_metadata(actual_gguf_path);
-        if (pre_meta.architecture == "deepseek41") {
+        const ModelChatProfile& pre_profile = get_model_chat_profile(pre_meta.architecture);
+        if (pre_profile.disables_builtin_mtp()) {
             disable_mtp_arch = true;
+        }
+        if (pre_profile.supports_native_dspark_draft()) {
             const char* dis_ds = std::getenv("PHOLLAMA_DISABLE_DSPARK");
             const bool ds_disabled = (dis_ds != nullptr && std::atoi(dis_ds) != 0);
             if (!ds_disabled && opts_.enable_mtp && opts_.draft_model_path.empty() &&
@@ -1661,37 +1665,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
     {
-        const bool has_dsml_v41 =
-            (chat_template_.find("｜DSML｜ calls") != std::string::npos);
-        const bool has_dsml_v4 =
-            (chat_template_.find("｜DSML｜tool_calls") != std::string::npos ||
-             chat_template_.find("｜DSML｜function_calls") != std::string::npos);
-        const bool is_deepseek41_arch = (arch == "deepseek41");
-        const bool is_deepseek4_arch = (arch == "deepseek4");
-        const bool is_qwen4_arch = (arch == "qwen4exp");
-        const bool is_qwen35_arch = (arch == "qwen35" || arch == "qwen35moe");
-        const bool has_xml_markers =
-            (chat_template_.find("<function=") != std::string::npos &&
-             chat_template_.find("<parameter=") != std::string::npos);
-        const bool has_json_name_marker =
-            (chat_template_.find("{\"name\"") != std::string::npos ||
-             chat_template_.find("'name'") != std::string::npos);
-
-        if (is_deepseek41_arch || has_dsml_v41) {
-            metadata_.tool_call_format = ToolCallFormat::DeepSeekDsmlV41;
-        } else if (is_deepseek4_arch || has_dsml_v4) {
-            metadata_.tool_call_format = ToolCallFormat::DeepSeekDsmlV4;
-        } else if (has_xml_markers || ((is_qwen35_arch || is_qwen4_arch) && !has_json_name_marker)) {
-            metadata_.tool_call_format = ToolCallFormat::QwenXml;
-        } else {
-            metadata_.tool_call_format = ToolCallFormat::Json;
-        }
-
-        metadata_.uses_xml_tool_calls = (metadata_.tool_call_format == ToolCallFormat::QwenXml);
-        metadata_.uses_tool_response_tag =
-            (!is_qwen4_arch && !is_deepseek41_arch && !is_deepseek4_arch) &&
-            ((chat_template_.find("<tool_response>") != std::string::npos) ||
-             (is_qwen35_arch && chat_template_.empty()));
+        const ModelChatCapabilities caps =
+            get_model_chat_profile(arch).detect_tool_capabilities(chat_template_);
+        metadata_.tool_call_format = caps.tool_call_format;
+        metadata_.uses_xml_tool_calls = caps.uses_xml_tool_calls;
+        metadata_.uses_tool_response_tag = caps.uses_tool_response_tag;
     }
 
     auto try_gguf_float = [&](const char* key, bool& has_flag, float& dst, bool require_positive, bool allow_negative) {
@@ -2175,256 +2153,14 @@ std::string LlamaEngine::detokenize(const std::vector<uint32_t>& ids, bool skip_
 std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
                                      const JsonArray& tools,
                                      bool add_generation_prompt) const {
-    struct OwnedMsg {
-        std::string role;
-        std::string content;
+    const ModelChatProfile& profile = get_model_chat_profile(metadata_.architecture);
+    const ModelChatCapabilities caps{
+        metadata_.tool_call_format,
+        metadata_.uses_xml_tool_calls,
+        metadata_.uses_tool_response_tag,
     };
-    std::vector<OwnedMsg> owned;
-    owned.reserve(messages.size() + 1);
-
-    const bool is_dsml =
-        (metadata_.tool_call_format == ToolCallFormat::DeepSeekDsmlV41 ||
-         metadata_.tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
-    const bool is_dsml_v41 =
-        (metadata_.tool_call_format == ToolCallFormat::DeepSeekDsmlV41);
-    const std::string dsml_tok = "｜DSML｜";
-    const std::string dsml_block = is_dsml_v41 ? " calls" : "tool_calls";
-    const std::string dsml_invoke = is_dsml_v41 ? " invoke" : "invoke";
-    const std::string dsml_param = is_dsml_v41 ? " parameter" : "parameter";
-
-    std::string tool_preamble;
-    if (!tools.empty()) {
-        std::ostringstream oss;
-        if (is_dsml) {
-            oss << "## Tools\n\n"
-                << "You have access to a set of tools to help answer the user's question. "
-                << "You can invoke tools by writing a \"<" << dsml_tok << dsml_block
-                << ">\" block like the following:\n\n"
-                << "<" << dsml_tok << dsml_block << ">\n"
-                << "<" << dsml_tok << dsml_invoke << " name=\"$TOOL_NAME\">\n"
-                << "<" << dsml_tok << dsml_param
-                << " name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</"
-                << dsml_tok << dsml_param << ">\n"
-                << "...\n"
-                << "</" << dsml_tok << dsml_invoke << ">\n"
-                << "<" << dsml_tok << dsml_invoke << " name=\"$TOOL_NAME2\">\n"
-                << "...\n"
-                << "</" << dsml_tok << dsml_invoke << ">\n"
-                << "</" << dsml_tok << dsml_block << ">\n\n"
-                << "String parameters should be specified as is and set `string=\"true\"`. "
-                << "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
-                << "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
-                << "Otherwise, output directly after </think> with tool calls or final response.\n\n"
-                << "### Available Tool Schemas\n\n";
-            auto dump_dsml_json_canonical = [](auto&& self, const JsonValue& v) -> std::string {
-                if (v.is_array()) {
-                    std::string out = "[";
-                    const auto& arr = v.as_array();
-                    for (size_t i = 0; i < arr.size(); ++i) {
-                        if (i > 0) out += ", ";
-                        out += self(self, arr[i]);
-                    }
-                    out += "]";
-                    return out;
-                }
-                if (!v.is_object()) {
-                    return v.dump();
-                }
-                const auto& obj = v.as_object();
-                static constexpr std::string_view kPreferredKeys[] = {
-                    "name", "type", "properties", "items", "enum", "description", "parameters", "required"
-                };
-                std::vector<std::string_view> ordered_keys;
-                ordered_keys.reserve(obj.size());
-                for (std::string_view pk : kPreferredKeys) {
-                    if (obj.find(std::string(pk)) != obj.end()) {
-                        ordered_keys.push_back(pk);
-                    }
-                }
-                for (const auto& [k, _] : obj) {
-                    bool already = false;
-                    for (std::string_view ok : ordered_keys) {
-                        if (ok == k) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) ordered_keys.push_back(k);
-                }
-                std::string out = "{";
-                for (size_t i = 0; i < ordered_keys.size(); ++i) {
-                    if (i > 0) out += ", ";
-                    const std::string key_str(ordered_keys[i]);
-                    out += JsonValue(key_str).dump();
-                    out += ": ";
-                    out += self(self, obj.at(key_str));
-                }
-                out += "}";
-                return out;
-            };
-            for (const auto& t : tools) {
-                if (!t.is_object()) continue;
-                const JsonValue& fn = t.contains("function") ? t.at_or_null("function") : t;
-                if (fn.is_object()) {
-                    oss << dump_dsml_json_canonical(dump_dsml_json_canonical, fn) << "\n";
-                }
-            }
-            oss << "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
-        } else if (metadata_.uses_xml_tool_calls) {
-            oss << "# Tools\n\n"
-                   "You may call one or more functions to assist with the user query.\n\n"
-                   "You are provided with function signatures within <tools></tools> XML tags:\n"
-                   "<tools>\n";
-            for (const auto& t : tools) {
-                if (!t.is_object()) continue;
-                if (t.contains("function")) {
-                    if (t.at_or_null("type").as_string() == "function") {
-                        oss << t.dump() << "\n";
-                    } else {
-                        JsonObject wrap;
-                        wrap["type"] = "function";
-                        wrap["function"] = t.at_or_null("function");
-                        oss << JsonValue(std::move(wrap)).dump() << "\n";
-                    }
-                } else {
-                    JsonObject wrap;
-                    wrap["type"] = "function";
-                    wrap["function"] = t;
-                    oss << JsonValue(std::move(wrap)).dump() << "\n";
-                }
-            }
-            oss << "</tools>\n\n"
-                   "If you choose to call a function, use exactly this format:\n"
-                   "<tool_call>\n"
-                   "<function={function-name}>\n"
-                   "<parameter={parameter-name}>\n"
-                   "{parameter-value}\n"
-                   "</parameter>\n"
-                   "</function>\n"
-                   "</tool_call>";
-        } else {
-            oss << "You may call tools using <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n"
-                   "Available tools:\n"
-                << JsonValue(tools).dump();
-        }
-        tool_preamble = oss.str();
-    }
-
-    bool merged_tools = false;
-    for (const auto& m : messages) {
-        std::string c = m.content;
-        if (!m.tool_calls.empty()) {
-            if (is_dsml) {
-                std::string tc_xml;
-                for (size_t i = 0; i < m.tool_calls.size(); ++i) {
-                    const auto& tc = m.tool_calls[i];
-                    const JsonValue& fn = tc.at_or_null("function");
-                    const std::string& fname = fn.at_or_null("name").as_string();
-                    const std::string& args_str = fn.at_or_null("arguments").as_string();
-                    if (i > 0) tc_xml += "\n";
-                    tc_xml += "<" + dsml_tok + dsml_invoke + " name=\"" + fname + "\">\n";
-                    JsonValue parsed_args(JsonObject{});
-                    if (!args_str.empty()) {
-                        try {
-                            parsed_args = JsonValue::parse(args_str);
-                            if (parsed_args.is_string()) {
-                                parsed_args = JsonValue::parse(parsed_args.as_string());
-                            }
-                        } catch (...) {
-                            parsed_args = JsonValue(JsonObject{});
-                        }
-                    }
-                    if (!parsed_args.is_object()) {
-                        JsonObject fallback;
-                        fallback["arguments"] = args_str;
-                        parsed_args = JsonValue(std::move(fallback));
-                    }
-                    for (const auto& [k, v] : parsed_args.as_object()) {
-                        const bool v_is_str = v.is_string();
-                        tc_xml += "<" + dsml_tok + dsml_param + " name=\"" + k +
-                                  "\" string=\"" + (v_is_str ? "true" : "false") + "\">" +
-                                  (v_is_str ? v.as_string() : v.dump()) +
-                                  "</" + dsml_tok + dsml_param + ">\n";
-                    }
-                    tc_xml += "</" + dsml_tok + dsml_invoke + ">";
-                }
-                c += "\n\n<" + dsml_tok + dsml_block + ">\n" + tc_xml + "\n</" + dsml_tok + dsml_block + ">";
-            } else {
-                for (const auto& tc : m.tool_calls) {
-                    const JsonValue& fn = tc.at_or_null("function");
-                    const std::string& fname = fn.at_or_null("name").as_string();
-                    const std::string& args_str = fn.at_or_null("arguments").as_string();
-                    if (metadata_.uses_xml_tool_calls) {
-                        c += "<tool_call>\n<function=" + fname + ">\n";
-                        try {
-                            JsonValue parsed_args = JsonValue::parse(args_str);
-                            if (parsed_args.is_object()) {
-                                for (const auto& [k, v] : parsed_args.as_object()) {
-                                    c += "<parameter=" + k + ">\n";
-                                    c += v.is_string() ? v.as_string() : v.dump();
-                                    c += "\n</parameter>\n";
-                                }
-                            }
-                        } catch (...) {
-                        }
-                        c += "</function>\n</tool_call>";
-                    } else {
-                        JsonObject call_obj;
-                        call_obj["name"] = fname;
-                        try {
-                            call_obj["arguments"] = JsonValue::parse(args_str);
-                        } catch (...) {
-                            call_obj["arguments"] = args_str;
-                        }
-                        c += "<tool_call>" + JsonValue(std::move(call_obj)).dump() + "</tool_call>";
-                    }
-                }
-            }
-        }
-        if (m.role == "tool" && metadata_.uses_tool_response_tag &&
-            metadata_.architecture != "deepseek41" && metadata_.architecture != "deepseek4" &&
-            metadata_.architecture != "gemma4") {
-            std::string wrapped = "<tool_response>\n" + c + "\n</tool_response>";
-            if (!owned.empty() && owned.back().role == "user" &&
-                owned.back().content.rfind("<tool_response>", 0) == 0) {
-                owned.back().content += "\n" + wrapped;
-            } else {
-                owned.push_back({"user", std::move(wrapped)});
-            }
-            continue;
-        }
-        if (!merged_tools && !tool_preamble.empty() && m.role == "system") {
-            if (is_dsml) {
-                c = c.empty() ? tool_preamble : (c + "\n\n" + tool_preamble);
-            } else {
-                c = tool_preamble + (c.empty() ? "" : ("\n\n" + c));
-            }
-            merged_tools = true;
-        }
-        owned.push_back({m.role, std::move(c)});
-    }
-    if (!merged_tools && !tool_preamble.empty()) {
-        std::string sys_init = (metadata_.architecture == "deepseek41")
-                                   ? ("You are a helpful assistant.\n\n" + tool_preamble)
-                                   : tool_preamble;
-        owned.insert(owned.begin(), {"system", std::move(sys_init)});
-    }
-
-    auto maybe_append_chatml_think = [&](std::string& prompt_out) {
-        if (!add_generation_prompt) return;
-        constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
-        if (prompt_out.size() < kChatMlAss.size() ||
-            prompt_out.compare(prompt_out.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) != 0) {
-            return;
-        }
-        const bool is_qwen35 = (metadata_.architecture == "qwen35" || metadata_.architecture == "qwen35moe");
-        const bool tmpl_opens_think =
-            chat_template_.find("<|im_start|>assistant\n<think>") != std::string::npos ||
-            chat_template_.find("<|im_start|>assistant\\n<think>") != std::string::npos;
-        if (is_qwen35 || tmpl_opens_think) {
-            prompt_out += "<think>\n";
-        }
-    };
+    const std::vector<OwnedChatMessage> owned =
+        prepare_chat_messages_for_profile(profile, caps, messages, tools);
 
     if (!chat_template_.empty()) {
         std::vector<llama_chat_message> c_msgs;
@@ -2453,101 +2189,13 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
         }
         if (res >= 0) {
             buf.resize(static_cast<size_t>(res));
-            maybe_append_chatml_think(buf);
+            profile.postprocess_prompt(buf, chat_template_, add_generation_prompt);
             return buf;
         }
     }
 
-    std::string out;
-    if (metadata_.architecture == "deepseek41" || metadata_.architecture == "deepseek4") {
-        std::string sys_prompt;
-        size_t first_non_sys = 0;
-        while (first_non_sys < owned.size() && owned[first_non_sys].role == "system") {
-            if (!sys_prompt.empty()) sys_prompt += "\n\n";
-            sys_prompt += owned[first_non_sys].content;
-            ++first_non_sys;
-        }
-        if (vocab_ && !llama_vocab_get_add_bos(vocab_)) {
-            out += "<｜begin▁of▁sentence｜>";
-        }
-        if (metadata_.architecture == "deepseek41" && add_generation_prompt &&
-            sys_prompt.find("Reasoning Effort:") == std::string::npos) {
-            const std::string effort_hdr =
-                "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-            sys_prompt = sys_prompt.empty() ? effort_hdr : (effort_hdr + sys_prompt);
-        }
-        if (!sys_prompt.empty()) {
-            if (metadata_.architecture == "deepseek41") {
-                out += "<｜System｜>" + sys_prompt;
-            } else {
-                out += sys_prompt;
-            }
-        }
-        bool in_user = false;
-        for (size_t idx = first_non_sys; idx < owned.size(); ++idx) {
-            const auto& om = owned[idx];
-            if (om.role == "system") {
-                in_user = false;
-                if (metadata_.architecture == "deepseek41") {
-                    out += "<｜System｜>" + om.content;
-                } else if (!om.content.empty()) {
-                    out += "<｜User｜>" + om.content;
-                    in_user = true;
-                }
-            } else if (om.role == "user" || om.role == "developer" || om.role == "tool") {
-                if (in_user) {
-                    out += "\n\n";
-                } else {
-                    out += "<｜User｜>";
-                    in_user = true;
-                }
-                if (om.role == "tool") {
-                    out += "<tool_result>" + om.content + "</tool_result>";
-                } else {
-                    out += om.content;
-                }
-            } else if (om.role == "assistant") {
-                in_user = false;
-                if (om.content.rfind("<think>", 0) == 0) {
-                    std::string ac = om.content;
-                    const std::string dup_nl = "</think>\n\n\n<｜DSML｜";
-                    size_t dpos = ac.find(dup_nl);
-                    if (dpos != std::string::npos) {
-                        ac.replace(dpos, dup_nl.size(), "</think>\n\n<｜DSML｜");
-                    }
-                    out += "<｜Assistant｜>" + ac + "<｜end▁of▁sentence｜>";
-                } else {
-                    out += "<｜Assistant｜></think>" + om.content + "<｜end▁of▁sentence｜>";
-                }
-            }
-        }
-        if (add_generation_prompt) {
-            out += "<｜Assistant｜><think>";
-        }
-        return out;
-    }
-
-    if (metadata_.architecture == "gemma4") {
-        for (const auto& om : owned) {
-            std::string r = om.role;
-            if (r == "assistant") r = "model";
-            else if (r == "tool") r = "user";
-            out += "<|turn>" + r + "\n" + om.content + "<turn|>\n";
-        }
-        if (add_generation_prompt) {
-            out += "<|turn>model\n";
-        }
-        return out;
-    }
-
-    for (const auto& om : owned) {
-        out += "<|im_start|>" + om.role + "\n" + om.content + "<|im_end|>\n";
-    }
-    if (add_generation_prompt) {
-        out += "<|im_start|>assistant\n";
-    }
-    maybe_append_chatml_think(out);
-    return out;
+    const bool vocab_adds_bos = (!vocab_ || llama_vocab_get_add_bos(vocab_));
+    return profile.format_fallback_chat(owned, chat_template_, add_generation_prompt, vocab_adds_bos);
 }
 
 ParsedAssistantReply LlamaEngine::parse_assistant_output(std::string_view raw_text) const {
