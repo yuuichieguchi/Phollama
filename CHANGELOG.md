@@ -2,6 +2,21 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.9.0] - 2026-12-19
+
+- **Embedded Web UI Tool Calling & Multi-Step Agent Loop**:
+  - Enabled autonomous multi-step tool calling by default in the embedded Web UI (`tool_choice: "auto"`), streaming `delta.tool_calls` arguments live and rendering collapsible tool execution cards cleanly inside the chat timeline.
+  - Added browser-native tools (`get_current_time`, `calculate`, `search_attachments`), SSRF-guarded server web tools (`web_search`, `web_fetch`), and workspace-jailed local tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `run_shell`).
+  - Added per-call confirmation (`Approve`, `Always Allow (this chat)`, `Deny`) for write, shell, and MCP calls while auto-running read-only browser, web, and file inspection tools.
+  - Auto-enabled local tools on loopback `Phollama serve` (`127.0.0.1` / `localhost` / `::1`) while keeping LAN binds opt-in via `--enable-local-tools`, alongside `--disable-local-tools`, `--tools-root`, `--tools-allow-write`, `--tools-allow-shell`, and `--mcp-config`.
+- **Built-in MCP Client (Streamable HTTP/SSE & POSIX stdio)**:
+  - Added `McpManager`, `ToolRuntime`, and server endpoints (`/v1/tools`, `/v1/tools/execute`, `/v1/mcp/servers*`) supporting Streamable HTTP/SSE (`Mcp-Session-Id`) and POSIX stdio transports with inherited file descriptor cleanup and secret redaction.
+- **In-Place Streaming UI for Thinking Panels**:
+  - Replaced full-DOM teardown during streaming (`renderMessages(true)`) with keyed in-place DOM updates and `thinkOpenState` (`WeakMap`) so Thinking panels stay expandable and collapsible while tokens stream.
+- **Qwen4Exp PLE & External USB SSD Storage Probe Fix**:
+  - Isolated DeepSeek-V4.1 Engram zero-on-miss caching into `ggml_mlx_gather_engram_rows_f32` (with lazy `ensure_phec()`) so shared Qwen4Exp PLE (`ggml_mlx_gather_sharded_rows_f32`) never zero-fills cache misses.
+  - Replaced the single-read throughput threshold in `MlxShardedRowCache` with an 8-read median latency probe (`> 4 ms`) so external USB SSDs are not misclassified as rotational HDDs.
+
 ## [0.8.6] - 2026-12-18
 
 - **Native DeepSeek-V4.1 / V4 / V3.2 DSML Tool Calling (`deepseek41`, `deepseek4`, `deepseek2`)**:
