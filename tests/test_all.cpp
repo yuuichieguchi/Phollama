@@ -10128,6 +10128,113 @@ void test_model_convert_profiles() {
     }
 }
 
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+void test_shared_runtime_cache_contracts(const std::string& tmp_dir) {
+    std::cout << "[43/43] Testing shared runtime cache & Engram/PLE contract separation...\n";
+    namespace fs = std::filesystem;
+
+    const char* prev_nb = std::getenv("PHOLLAMA_PLE_NONBLOCKING");
+    const std::string saved_nb = prev_nb ? prev_nb : "";
+    const char* prev_home = std::getenv("HOME");
+    const std::string saved_home = prev_home ? prev_home : "";
+    ::setenv("PHOLLAMA_PLE_NONBLOCKING", "1", 1);
+    ::setenv("HOME", tmp_dir.c_str(), 1);
+
+    constexpr int64_t K = 32;
+    constexpr int64_t n_rows = 64;
+    std::vector<uint16_t> bf_data(static_cast<size_t>(n_rows * K), 0);
+    auto expected_val = [&](int64_t row, int64_t col) -> float {
+        const uint16_t bits16 = bf_data[static_cast<size_t>(row * K + col)];
+        const uint32_t bits32 = static_cast<uint32_t>(bits16) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &bits32, sizeof(v));
+        return v;
+    };
+    for (int64_t r = 0; r < n_rows; ++r) {
+        for (int64_t c = 0; c < K; ++c) {
+            const float f = 1.0f + 0.1f * static_cast<float>(r) + 0.01f * static_cast<float>(c);
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            bf_data[static_cast<size_t>(r * K + c)] = static_cast<uint16_t>(u >> 16);
+        }
+    }
+
+    const std::string bin_path = tmp_dir + "/sharded_contract.bin";
+    {
+        FILE* fp = std::fopen(bin_path.c_str(), "wb");
+        CHECK(fp != nullptr);
+        CHECK(std::fwrite(bf_data.data(), sizeof(uint16_t), bf_data.size(), fp) == bf_data.size());
+        std::fclose(fp);
+    }
+    int fd = ::open(bin_path.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+#if defined(__APPLE__)
+    ::fcntl(fd, F_NOCACHE, 1);
+    ::fcntl(fd, F_RDAHEAD, 0);
+#endif
+
+    ggml_mlx_shard_entry ent = { 0, n_rows, GGML_TYPE_BF16, nullptr, nullptr, 1.0f, fd, -1, 0, 0, 1 };
+    ggml_mlx_sharded_table tbl = { K, n_rows, 1, &ent, nullptr, nullptr };
+
+    ggml_init_params gp = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context* ctx = ggml_init(gp);
+    ggml_tensor* W = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, n_rows);
+    alignas(64) uint8_t sentinel[64]{};
+    ggml_backend_buffer_t wbuf = ggml_backend_cpu_buffer_from_ptr(sentinel, sizeof(sentinel));
+    W->buffer = wbuf;
+    W->data = sentinel;
+    W->mlx_shards = &tbl;
+
+    // 1. Generic sharded PLE gather reads cold rows from disk and never touches Engram disk cache
+    std::vector<int32_t> tok0_ids(24);
+    for (int32_t i = 0; i < 24; ++i) tok0_ids[static_cast<size_t>(i)] = i;
+    std::vector<float> ple_out(static_cast<size_t>(24 * K), 0.0f);
+    ggml_mlx_gather_sharded_rows_f32(W, tok0_ids.data(), 24, ple_out.data(), 1.0f);
+    for (int64_t r = 0; r < 24; ++r) {
+        for (int64_t c = 0; c < K; ++c) {
+            CHECK(std::fabs(ple_out[static_cast<size_t>(r * K + c)] - expected_val(r, c)) < 1e-4f);
+        }
+    }
+    CHECK(!fs::exists(tmp_dir + "/.cache/phollama/engram"));
+
+    // 2. Warm 23 of 24 rows for Token 1 (rows 24..46); keep row 47 cold
+    std::vector<int32_t> tok1_partial_ids(23);
+    for (int32_t i = 0; i < 23; ++i) tok1_partial_ids[static_cast<size_t>(i)] = 24 + i;
+    std::vector<float> tok1_partial_out(static_cast<size_t>(23 * K), 0.0f);
+    ggml_mlx_gather_sharded_rows_f32(W, tok1_partial_ids.data(), 23, tok1_partial_out.data(), 1.0f);
+
+    // 3. Engram 24-col gather: Token 0 (all 24 cached) -> exact; Token 1 (row 47 missing) -> all 24 zeroed
+    std::vector<int32_t> batch_ids(48);
+    for (int32_t i = 0; i < 48; ++i) batch_ids[static_cast<size_t>(i)] = i;
+    std::vector<float> engram_out(static_cast<size_t>(48 * K), -77.0f);
+    ggml_mlx_gather_engram_rows_f32(W, batch_ids.data(), 48, engram_out.data(), 1.0f);
+    for (int64_t r = 0; r < 24; ++r) {
+        for (int64_t c = 0; c < K; ++c) {
+            CHECK(std::fabs(engram_out[static_cast<size_t>(r * K + c)] - expected_val(r, c)) < 1e-4f);
+        }
+    }
+    for (int64_t r = 24; r < 48; ++r) {
+        for (int64_t c = 0; c < K; ++c) {
+            CHECK(engram_out[static_cast<size_t>(r * K + c)] == 0.0f);
+        }
+    }
+
+    if (tbl.row_cache && tbl.row_cache_free) {
+        tbl.row_cache_free(tbl.row_cache);
+        tbl.row_cache = nullptr;
+    }
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(ctx);
+    ::close(fd);
+    ::unlink(bin_path.c_str());
+
+    if (prev_nb) ::setenv("PHOLLAMA_PLE_NONBLOCKING", saved_nb.c_str(), 1);
+    else ::unsetenv("PHOLLAMA_PLE_NONBLOCKING");
+    if (prev_home) ::setenv("HOME", saved_home.c_str(), 1);
+    else ::unsetenv("HOME");
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -10211,6 +10318,9 @@ int main(int argc, char** argv) {
     test_webui_tools_and_mcp(argc >= 2 ? argv[1] : "", tmp_dir);
     test_model_chat_profiles();
     test_model_convert_profiles();
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    test_shared_runtime_cache_contracts(tmp_dir);
+#endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
