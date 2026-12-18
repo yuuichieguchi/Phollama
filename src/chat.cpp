@@ -1,5 +1,6 @@
 #include "phollama/chat.hpp"
 #include "phollama/json.hpp"
+#include "phollama/tokenizer.hpp"
 #include "phollama/tui.hpp"
 #include "phollama/version.hpp"
 
@@ -1462,14 +1463,18 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
 
     while (!buf_.empty()) {
         if (!in_think_) {
-            size_t pos = buf_.find("<think>");
-            if (pos != std::string::npos) {
-                emit_content(std::string_view(buf_.data(), pos), cb);
-                buf_.erase(0, pos + 7);
+            const ThinkTagMatch om = find_earliest_think_open(buf_);
+            if (om.pos != std::string::npos) {
+                emit_content(std::string_view(buf_.data(), om.pos), cb);
+                buf_.erase(0, om.pos + om.len);
                 in_think_ = true;
+                just_entered_think_ = true;
                 just_exited_think_ = false;
             } else {
-                size_t hold = trailing_tag_prefix_len(buf_, "<think>");
+                size_t hold = 0;
+                for (const auto& pair : kThinkTagPairs) {
+                    hold = std::max(hold, trailing_tag_prefix_len(buf_, pair.open));
+                }
                 size_t emit_len = buf_.size() - hold;
                 if (emit_len > 0) {
                     emit_content(std::string_view(buf_.data(), emit_len), cb);
@@ -1478,16 +1483,27 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
                 break;
             }
         } else {
-            size_t pos = buf_.find("</think>");
-            if (pos != std::string::npos) {
-                if (pos > 0 && cb.on_reasoning) {
-                    cb.on_reasoning(std::string_view(buf_.data(), pos));
+            if (just_entered_think_) {
+                size_t i = 0;
+                while (i < buf_.size() && (buf_[i] == '\n' || buf_[i] == '\r')) ++i;
+                if (i > 0) buf_.erase(0, i);
+                if (buf_.empty()) break;
+                just_entered_think_ = false;
+            }
+            const ThinkTagMatch cm = find_earliest_think_close(buf_);
+            if (cm.pos != std::string::npos) {
+                if (cm.pos > 0 && cb.on_reasoning) {
+                    cb.on_reasoning(std::string_view(buf_.data(), cm.pos));
                 }
-                buf_.erase(0, pos + 8);
+                buf_.erase(0, cm.pos + cm.len);
                 in_think_ = false;
+                just_entered_think_ = false;
                 just_exited_think_ = true;
             } else {
-                size_t hold = trailing_tag_prefix_len(buf_, "</think>");
+                size_t hold = 0;
+                for (const auto& pair : kThinkTagPairs) {
+                    hold = std::max(hold, trailing_tag_prefix_len(buf_, pair.close));
+                }
                 size_t emit_len = buf_.size() - hold;
                 if (emit_len > 0 && cb.on_reasoning) {
                     cb.on_reasoning(std::string_view(buf_.data(), emit_len));
@@ -1502,7 +1518,13 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
 void ThinkStreamSplitter::finish(const ChatStreamCallbacks& cb) {
     if (buf_.empty()) return;
     if (in_think_) {
-        if (cb.on_reasoning) cb.on_reasoning(buf_);
+        if (just_entered_think_) {
+            size_t i = 0;
+            while (i < buf_.size() && (buf_[i] == '\n' || buf_[i] == '\r')) ++i;
+            if (i > 0) buf_.erase(0, i);
+            just_entered_think_ = false;
+        }
+        if (!buf_.empty() && cb.on_reasoning) cb.on_reasoning(buf_);
     } else {
         emit_content(buf_, cb);
     }

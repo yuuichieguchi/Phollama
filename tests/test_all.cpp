@@ -1280,6 +1280,28 @@ void test_reasoning_content_separation() {
     CHECK(p2.reasoning_content == "Truncated thought");
     CHECK(p2.content.empty());
 
+    // Gemma 4 `<|channel>thought...<channel|>` and Mistral `[THINK]...[/THINK]`
+    {
+        auto pg_empty = phollama::parse_assistant_output_text(
+            "<|channel>thought\n<channel|>Hello! How can I help you today?");
+        CHECK(pg_empty.reasoning_content.empty());
+        CHECK(pg_empty.content == "Hello! How can I help you today?");
+
+        auto pg_nonempty = phollama::parse_assistant_output_text(
+            "<|channel>thought\nStep 1.\n<channel|>Final answer.");
+        CHECK(pg_nonempty.reasoning_content == "Step 1.");
+        CHECK(pg_nonempty.content == "Final answer.");
+
+        auto pg_trailing = phollama::parse_assistant_output_text(
+            "Hello!<|channel>thought\n<channel|>");
+        CHECK(pg_trailing.reasoning_content.empty());
+        CHECK(pg_trailing.content == "Hello!");
+
+        auto pm_mis = phollama::parse_assistant_output_text("[THINK]\nPlan\n[/THINK]\nDone");
+        CHECK(pm_mis.reasoning_content == "Plan");
+        CHECK(pm_mis.content == "Done");
+    }
+
     phollama::ModelRegistry reg;
     reg.register_external_engine(std::make_shared<MockReasoningToolEngine>());
     phollama::ServerConfig scfg;
@@ -1311,6 +1333,70 @@ void test_reasoning_content_separation() {
         CHECK(raw.find("</think>") == std::string::npos);
         CHECK(raw.find("<tool_call>") == std::string::npos);
         CHECK(raw.find("</tool_call>") == std::string::npos);
+    }
+
+    // Gemma 4 `<|channel>thought\n<channel|>` SSE streaming (split across control tokens, empty thought suppressed)
+    {
+        class MockGemmaChannelEngine final : public phollama::InferenceEngine {
+        public:
+            MockGemmaChannelEngine() {
+                meta_.model_name = "mock-gemma4";
+                meta_.architecture = "gemma4";
+                meta_.format = "gguf";
+                meta_.quantization = "Q4_K_M";
+                meta_.vocab_size = 1000;
+                meta_.max_context_tokens = 2048;
+            }
+            const phollama::ModelMetadata& metadata() const override { return meta_; }
+            std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+                return std::vector<uint32_t>(std::max<size_t>(1, text.size() / 4), 1);
+            }
+            std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+            std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                return "prompt";
+            }
+            phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+                return phollama::parse_assistant_output_text(raw_text);
+            }
+            std::vector<std::string> default_stop_sequences() const override { return {"<turn|>"}; }
+            std::string inspect_report() const override { return "MockGemmaChannelEngine\n"; }
+            phollama::GenerationResult generate(
+                const std::vector<uint32_t>& prompt_tokens,
+                const phollama::SamplingParams&,
+                const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+                std::vector<std::string> pieces = {
+                    "<|channel>", "thought", "\n", "<channel|>", "Hello!"
+                };
+                phollama::GenerationResult res;
+                res.stats.prompt_tokens = prompt_tokens.size();
+                res.stats.completion_tokens = pieces.size();
+                res.stats.backend = "mock";
+                res.stats.architecture = "gemma4";
+                res.finish_reason = "stop";
+                for (size_t i = 0; i < pieces.size(); ++i) {
+                    res.token_ids.push_back(static_cast<uint32_t>(30 + i));
+                    res.text += pieces[i];
+                    if (on_token && !on_token(static_cast<uint32_t>(30 + i), pieces[i])) {
+                        break;
+                    }
+                }
+                return res;
+            }
+        private:
+            phollama::ModelMetadata meta_;
+        };
+
+        phollama::ModelRegistry greg;
+        greg.register_external_engine(std::make_shared<MockGemmaChannelEngine>());
+        phollama::HttpServer gsrv(greg, scfg);
+        std::string body = R"({"model":"mock-gemma4","messages":[{"role":"user","content":"Hello"}],"stream":true})";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        std::string raw = http_request_socketpair(gsrv, req);
+        CHECK(raw.find("\"content\":\"Hello!\"") != std::string::npos);
+        CHECK(raw.find("<|channel>") == std::string::npos);
+        CHECK(raw.find("<channel|>") == std::string::npos);
+        CHECK(raw.find("\"reasoning_content\"") == std::string::npos);
     }
 }
 
@@ -4610,6 +4696,43 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
         CHECK(reasoning == "still thinking");
         CHECK(content.empty());
     }
+    {
+        std::string reasoning, content;
+        phollama::ChatStreamCallbacks cb;
+        cb.on_reasoning = [&](std::string_view sv) { reasoning.append(sv); };
+        cb.on_content = [&](std::string_view sv) { content.append(sv); };
+
+        phollama::ThinkStreamSplitter sp(false);
+        const char* pieces[] = {"<|chan", "nel>", "thought", "\n", "<chan", "nel|>", "Hello!"};
+        for (const char* p : pieces) sp.feed(p, cb);
+        sp.finish(cb);
+        CHECK(reasoning.empty());
+        CHECK(content == "Hello!");
+    }
+    {
+        std::string reasoning, content;
+        phollama::ChatStreamCallbacks cb;
+        cb.on_reasoning = [&](std::string_view sv) { reasoning.append(sv); };
+        cb.on_content = [&](std::string_view sv) { content.append(sv); };
+
+        phollama::ThinkStreamSplitter sp(false);
+        sp.feed("<|channel>thought\nThink!\n<channel|>Answer", cb);
+        sp.finish(cb);
+        CHECK(reasoning == "Think!\n");
+        CHECK(content == "Answer");
+    }
+    {
+        std::string reasoning, content;
+        phollama::ChatStreamCallbacks cb;
+        cb.on_reasoning = [&](std::string_view sv) { reasoning.append(sv); };
+        cb.on_content = [&](std::string_view sv) { content.append(sv); };
+
+        phollama::ThinkStreamSplitter sp(false);
+        sp.feed("[THINK]Plan[/THINK]\nDone", cb);
+        sp.finish(cb);
+        CHECK(reasoning == "Plan");
+        CHECK(content == "Done");
+    }
 
     // 2. SseLineParser CRLF / LF / split chunks / keepalive / [DONE]
     {
@@ -7331,6 +7454,10 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("repPenUserEdited") != std::string::npos);
     CHECK(phollama::webui_index_html().find("syncModelSamplingDefaults") != std::string::npos);
     CHECK(phollama::webui_index_html().find("modelSamplingMap") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("<\\|channel>thought") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("include_usage: true") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("id=\"mPrefill\"") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("last_prefill_tps") != std::string::npos);
     CHECK(phollama::webui_index_html().find("id=\"tempInput\" type=\"number\" min=\"0\" max=\"2\" step=\"0.1\" value=\"0.2\"") == std::string::npos);
     CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
 }
@@ -9953,6 +10080,7 @@ void test_model_chat_profiles() {
     {
         const auto& pg4 = get_model_chat_profile("gemma4");
         CHECK(pg4.name() == "gemma4");
+        CHECK(pg4.close_think_tag() == "<channel|>");
         CHECK(pg4.wraps_tool_response_as_user() == false);
         const std::vector<OwnedChatMessage> g_msgs{
             {"user", "Hi"},
@@ -9961,6 +10089,16 @@ void test_model_chat_profiles() {
         };
         const std::string g_prompt = pg4.format_fallback_chat(g_msgs, "", true, true);
         CHECK(g_prompt == "<|turn>user\nHi<turn|>\n<|turn>model\nCalling<turn|>\n<|turn>user\n42<turn|>\n<|turn>model\n");
+    }
+
+    // NemoChonk
+    {
+        const auto& pnc = get_model_chat_profile("nemochonk");
+        CHECK(pnc.name() == "nemochonk");
+        CHECK(pnc.close_think_tag() == "[/THINK]");
+        CHECK(pnc.bypass_llama_chat_template() == true);
+        CHECK(pnc.wraps_tool_response_as_user() == false);
+        CHECK(get_model_chat_profile("qwen4exp").close_think_tag() == "</think>");
     }
 
     // Default (llama) + template-driven overrides
@@ -10205,6 +10343,83 @@ void test_model_convert_profiles() {
         CHECK(pdef.tokenizer_pre_name(false) == "default");
         CHECK(pdef.tokenizer_model_name("unigram") == "llama");
         CHECK(pdef.tokenizer_model_name("bpe") == "gpt2");
+    }
+
+    // 6. NemoChonk profile isolation & smart-load contract
+    {
+        CHECK(!is_precision_sensitive_dense_tensor("blk.0.ssm_alpha.weight", false));
+        CHECK(!is_precision_sensitive_dense_tensor("blk.0.ffn_gate_inp.weight", false));
+
+        const auto& pnc = get_model_convert_profile("nemochonk");
+        const auto& pq4 = get_model_convert_profile("qwen4exp");
+        CHECK(pnc.name() == "nemochonk");
+        CHECK(pnc.extra_embed_tensor_name() == "tok_embeddings.weight");
+        CHECK(pnc.extra_lm_head_tensor_name() == "output.weight");
+        CHECK(!pnc.fallback_chat_template().empty());
+        CHECK(pq4.fallback_chat_template().empty());
+        CHECK(pnc.mtp_layer_prefix() == "mtp_layers.");
+        CHECK(pq4.mtp_layer_prefix() == "mtp.layers.");
+        CHECK(pnc.requires_external_moe_cache() == true);
+        CHECK(!pq4.requires_external_moe_cache());
+        CHECK(pnc.is_precision_sensitive_dense_tensor("blk.0.ssm_alpha.weight"));
+        CHECK(pnc.is_precision_sensitive_dense_tensor("blk.0.ffn_gate_inp.weight"));
+        CHECK(!pq4.is_precision_sensitive_dense_tensor("blk.0.ssm_alpha.weight"));
+        CHECK(!pq4.is_precision_sensitive_dense_tensor("blk.0.ffn_gate_inp.weight"));
+
+        const JsonValue nc_cfg = JsonValue::parse(R"({
+            "hybrid_layer_pattern": "M-*E",
+            "gdp": {"n_qk_heads": 24, "num_householder": 3},
+            "residual": {"wide_residual": {"retention": {"max_forget": 0.25}}}
+        })");
+        const ConvertLayerLayout nc_layout = pnc.build_layer_layout(nc_cfg, nc_cfg, 1);
+        CHECK(nc_layout.active);
+        CHECK(nc_layout.n_trunk_blocks == 2);
+        CHECK((nc_layout.raw_to_block_id == std::vector<int>{0, 0, 1, 1}));
+        CHECK((nc_layout.block_is_recurrent == std::vector<uint8_t>{1, 0, 0}));
+        CHECK(nc_layout.reorder_n_heads == 24);
+        CHECK(nc_layout.reorder_group_size == 3);
+        CHECK(std::abs(nc_layout.mix_max_forget - 0.25f) < 1e-5f);
+        CHECK(!pq4.build_layer_layout(nc_cfg, nc_cfg, 1).active);
+
+        CHECK(pnc.stacked_expert_projs().size() == 2);
+        CHECK(pq4.stacked_expert_projs().empty());
+        uint32_t eid = 999;
+        size_t proj = 999;
+        CHECK(pnc.parse_stacked_expert_tail("experts.7.w2.weight", eid, proj));
+        CHECK(eid == 7 && proj == 1);
+
+        std::string_view k_tail, v_tail, gguf_sfx;
+        CHECK(pnc.lookup_conv1d_qkv_triplet("attention.q_conv1d.weight", k_tail, v_tail, gguf_sfx));
+        CHECK(k_tail == "attention.k_conv1d.weight");
+        CHECK(v_tail == "attention.v_conv1d.weight");
+        CHECK(gguf_sfx == "ssm_conv1d.weight");
+        CHECK(pnc.is_ignored_layer_tail("attention.k_conv1d.weight"));
+        CHECK(pnc.is_ignored_layer_tail("attention.v_conv1d.weight"));
+        CHECK(!pq4.is_ignored_layer_tail("attention.k_conv1d.weight"));
+
+        ConvertLayerTailMapping tail_map;
+        CHECK(pnc.lookup_custom_layer_tail("attention.wk.weight", tail_map));
+        CHECK(std::string_view(tail_map.gguf_suffix) == "attn_k.weight");
+        CHECK(tail_map.transform == ConvertTailTransform::InterleavedHeadReorderIfRecurrent);
+
+        ConvertLayerTailMapping global_map;
+        CHECK(pnc.lookup_custom_global_tensor("wide_residual_readout.read_logit", false, global_map));
+        CHECK(std::string_view(global_map.gguf_suffix) == "hc_head_read.weight");
+        CHECK(global_map.transform == ConvertTailTransform::SigmoidF32);
+
+        const uint64_t giB = 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t ram_32g = 32ULL * giB;
+        const uint64_t wt_58g = 58ULL * giB;
+        const ExplicitEngineOptions no_exp{};
+
+        EngineLoadOptions q4_opts;
+        apply_smart_load_defaults(q4_opts, no_exp, ModelFormat::SafeTensors, true, wt_58g, ram_32g, "qwen4exp");
+        CHECK(!q4_opts.cpu_moe);
+
+        EngineLoadOptions nc_opts;
+        apply_smart_load_defaults(nc_opts, no_exp, ModelFormat::SafeTensors, true, wt_58g, ram_32g, "nemochonk");
+        CHECK(nc_opts.cpu_moe == true);
+        CHECK(nc_opts.moe_cache_mib > 0);
     }
 }
 

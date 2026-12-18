@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -131,12 +132,27 @@ struct SmartLoadTuneResult {
 
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out);
 
+using LoadProgressSinkFn = std::function<void(std::string_view stage, double progress)>;
+
+class ScopedLoadProgressSink {
+public:
+    explicit ScopedLoadProgressSink(LoadProgressSinkFn sink);
+    ~ScopedLoadProgressSink();
+    ScopedLoadProgressSink(const ScopedLoadProgressSink&) = delete;
+    ScopedLoadProgressSink& operator=(const ScopedLoadProgressSink&) = delete;
+private:
+    LoadProgressSinkFn prev_;
+};
+
+void report_load_progress(std::string_view stage, double progress);
+
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               const ExplicitEngineOptions& explicit_opts,
                                               ModelFormat fmt,
                                               bool is_safetensors_origin,
                                               uint64_t weight_bytes,
-                                              uint64_t total_ram_bytes);
+                                              uint64_t total_ram_bytes,
+                                              std::string_view arch = "");
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 struct NativeSafeTensorsLoadResult {

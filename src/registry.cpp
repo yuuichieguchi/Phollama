@@ -62,7 +62,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     uint64_t avail_ram = 0, total_ram = 0;
     query_system_ram_bytes(avail_ram, total_ram);
     (void)avail_ram;
-    auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram);
+    auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram, meta.architecture);
     if (tr.applied && opts.verbose) {
         std::cerr << tr.summary << "\n";
     }
@@ -313,24 +313,73 @@ size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive
 }
 
 std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& requested_model) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int idx = resolve_index_locked(requested_model);
+        if (idx < 0) {
+            throw std::runtime_error("Model not found: " +
+                                     (requested_model.empty() ? "<default>" : requested_model));
+        }
+        Entry& entry = entries_[static_cast<size_t>(idx)];
+        if (entry.engine) {
+            entry.last_used_tick = ++tick_;
+            return entry.engine;
+        }
+    }
+
+    std::lock_guard<std::mutex> load_lock(load_mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     int idx = resolve_index_locked(requested_model);
     if (idx < 0) {
         throw std::runtime_error("Model not found: " +
                                  (requested_model.empty() ? "<default>" : requested_model));
     }
+    if (entries_[static_cast<size_t>(idx)].engine) {
+        entries_[static_cast<size_t>(idx)].last_used_tick = ++tick_;
+        return entries_[static_cast<size_t>(idx)].engine;
+    }
 
-    Entry& entry = entries_[static_cast<size_t>(idx)];
-    if (!entry.engine) {
-        evict_if_needed_locked(idx);
-        std::shared_ptr<InferenceEngine> loaded(
-            load_with_smart_defaults(entry.path, entry.meta, default_opts_, entry.id).release());
+    evict_if_needed_locked(idx);
+    const std::string load_path = entries_[static_cast<size_t>(idx)].path;
+    const ModelMetadata load_meta = entries_[static_cast<size_t>(idx)].meta;
+    const std::string load_id = entries_[static_cast<size_t>(idx)].id;
+    const EngineLoadOptions load_opts = default_opts_;
+    load_progress_ = ModelLoadProgress{true, load_id, "preparing", 0.0};
+    lock.unlock();
+
+    std::shared_ptr<InferenceEngine> loaded;
+    {
+        struct LoadProgressResetGuard {
+            std::mutex& mtx;
+            ModelLoadProgress& lp;
+            ~LoadProgressResetGuard() {
+                std::lock_guard<std::mutex> lk(mtx);
+                lp = ModelLoadProgress{};
+            }
+        } lp_reset_guard{mutex_, load_progress_};
+
+        ScopedLoadProgressSink lp_sink([&](std::string_view stage, double progress) {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (load_progress_.active && load_progress_.model_id == load_id) {
+                load_progress_.stage = std::string(stage);
+                load_progress_.progress = std::clamp(progress, 0.0, 1.0);
+            }
+        });
+
+        loaded.reset(
+            load_with_smart_defaults(load_path, load_meta, load_opts, load_id).release());
+    }
+
+    lock.lock();
+    idx = resolve_index_locked(load_id);
+    if (idx >= 0) {
+        Entry& entry = entries_[static_cast<size_t>(idx)];
         entry.meta = loaded->metadata();
         entry.meta.model_name = entry.id;
-        entry.engine = std::move(loaded);
+        entry.engine = loaded;
+        entry.last_used_tick = ++tick_;
     }
-    entry.last_used_tick = ++tick_;
-    return entry.engine;
+    return loaded;
 }
 
 bool ModelRegistry::get_model_info(const std::string& requested_model, RegisteredModelInfo& out) const {
@@ -390,6 +439,11 @@ std::vector<std::shared_ptr<InferenceEngine>> ModelRegistry::loaded_engines() co
         }
     }
     return out;
+}
+
+ModelLoadProgress ModelRegistry::load_progress() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return load_progress_;
 }
 
 std::string ModelRegistry::default_model_id() const {

@@ -102,6 +102,11 @@ details.think pre{margin:8px 0 0;white-space:pre-wrap;font-size:12px;color:var(-
 .typing-dots span:nth-child(2){animation-delay:.2s}
 .typing-dots span:nth-child(3){animation-delay:.4s}
 @keyframes phPulse{0%,80%,100%{transform:scale(.75);opacity:.35}40%{transform:scale(1.1);opacity:1}}
+.wait-wrap{display:flex;flex-direction:column;gap:6px;padding:6px 2px;max-width:360px}
+.wait-bar{height:5px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);overflow:hidden}
+.wait-bar-fill{height:100%;background:var(--accent);transition:width .25s ease;border-radius:999px}
+.wait-bar-fill.indet{width:35%;animation:phIndet 1.2s ease-in-out infinite}
+@keyframes phIndet{0%{transform:translateX(-110%)}100%{transform:translateX(310%)}}
 .code-wrap{margin:10px 0;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--code)}
 .code-head{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;background:var(--panel2);border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
 .code-wrap pre{margin:0;padding:12px;overflow-x:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -237,9 +242,9 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
         <h3>Live Telemetry <span style="display:flex;gap:8px;align-items:center"><span id="gpuBadge" style="font-weight:600"></span><span id="kvHitsBadge" style="font-weight:600;color:var(--ok)"></span></span></h3>
         <div class="metrics">
           <div class="metric"><div class="k">Decode</div><div class="v" id="mTps">0.0 tok/s</div></div>
+          <div class="metric"><div class="k">Prefill</div><div class="v" id="mPrefill">0.0 tok/s</div></div>
           <div class="metric"><div class="k">Spec Accept</div><div class="v" id="mSpec">0.0%</div></div>
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
-          <div class="metric"><div class="k">Active Slots</div><div class="v" id="mSlots">0</div></div>
         </div>
         <svg class="spark" id="sparkSvg" viewBox="0 0 280 50" preserveAspectRatio="none">
           <polyline id="sparkLine" fill="none" stroke="#38bdf8" stroke-width="2" points="0,48 280,48"/>
@@ -704,6 +709,15 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
   function loadThreads() {
     try { threads = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (_) { threads = []; }
     if (!Array.isArray(threads)) threads = [];
+    threads.forEach(t => {
+      if (!t || !Array.isArray(t.messages)) return;
+      t.messages.forEach(m => {
+        if (!m) return;
+        if (m.meta === 'Streaming…') m.meta = 'Stopped';
+        if (m.a && m.a.meta === 'Streaming…') m.a.meta = 'Stopped';
+        if (m.b && m.b.meta === 'Streaming…') m.b.meta = 'Stopped';
+      });
+    });
     if (!threads.length) {
       createThread();
     } else {
@@ -772,11 +786,36 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
   }
 
   const thinkOpenState = new WeakMap();
+  let liveWaitStatus = null;
+  let waitPollTimer = null;
+
+  function startWaitPolling(initialLabel) {
+    liveWaitStatus = {label: initialLabel || 'Preparing…', pct: null};
+    pollTelemetry();
+    if (!waitPollTimer) {
+      waitPollTimer = setInterval(pollTelemetry, 350);
+    }
+  }
+
+  function stopWaitPolling() {
+    if (waitPollTimer) {
+      clearInterval(waitPollTimer);
+      waitPollTimer = null;
+    }
+    liveWaitStatus = null;
+  }
 
   function splitThink(raw) {
-    const m = raw.match(/<think>([\s\S]*?)(?:<\/think>|$)/i);
-    if (!m) return {think: '', body: raw};
-    return {think: m[1].trim(), body: raw.replace(m[0], '').trim()};
+    const thinks = [];
+    const body = String(raw || '').replace(
+      /(?:<think>|\[THINK\]|<\|channel>thought\r?\n?)([\s\S]*?)(?:<\/think>|\[\/THINK\]|<channel\|>|$)/gi,
+      (_, inner) => {
+        const t = (inner || '').trim();
+        if (t) thinks.push(t);
+        return '';
+      }
+    ).trim();
+    return {think: thinks.join('\n'), body};
   }
 
   function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit, toolCalls, stateObj) {
@@ -812,7 +851,10 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
     const body = parsed.body;
     const hasTools = Array.isArray(toolCalls) && toolCalls.length > 0;
     const tcKey = hasTools ? JSON.stringify(toolCalls) : '';
-    const restKey = (isStreaming ? '1' : '0') + '|' + (thinkText ? '1' : '0') + '|' + (finishReason || '') + '|' + (hitContextLimit ? '1' : '0') + '|' + body + '|' + tcKey;
+    const waitKey = (isStreaming && !thinkText && !body.trim() && !hasTools && liveWaitStatus)
+      ? (liveWaitStatus.label + '|' + String(liveWaitStatus.pct))
+      : '';
+    const restKey = (isStreaming ? '1' : '0') + '|' + (thinkText ? '1' : '0') + '|' + (finishReason || '') + '|' + (hitContextLimit ? '1' : '0') + '|' + waitKey + '|' + body + '|' + tcKey;
     if (rest.dataset.rk === restKey) return;
     rest.dataset.rk = restKey;
 
@@ -823,10 +865,30 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
     rest.innerHTML = '';
 
     if (isStreaming && !thinkText && !body.trim() && !hasTools) {
+      const wrap = document.createElement('div');
+      wrap.className = 'wait-wrap';
       const wait = document.createElement('div');
       wait.className = 'typing-indicator';
-      wait.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span><span>Reading prompt...</span>';
-      rest.appendChild(wait);
+      const dots = document.createElement('span');
+      dots.className = 'typing-dots';
+      dots.innerHTML = '<span></span><span></span><span></span>';
+      const lbl = document.createElement('span');
+      lbl.textContent = (liveWaitStatus && liveWaitStatus.label) ? liveWaitStatus.label : 'Reading prompt…';
+      wait.appendChild(dots);
+      wait.appendChild(lbl);
+      const bar = document.createElement('div');
+      bar.className = 'wait-bar';
+      const fill = document.createElement('div');
+      if (liveWaitStatus && typeof liveWaitStatus.pct === 'number' && !Number.isNaN(liveWaitStatus.pct)) {
+        fill.className = 'wait-bar-fill';
+        fill.style.width = Math.max(0, Math.min(100, liveWaitStatus.pct)) + '%';
+      } else {
+        fill.className = 'wait-bar-fill indet';
+      }
+      bar.appendChild(fill);
+      wrap.appendChild(wait);
+      wrap.appendChild(bar);
+      rest.appendChild(wrap);
       return;
     }
     if (!isStreaming && thinkText && !body.trim() && !hasTools) {
@@ -989,7 +1051,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
           head.innerHTML = `<span>${esc(side.model)}</span><span class="arena-meta">${esc(side.meta || '')}</span>`;
           const body = document.createElement('div');
           body.className = 'msg-body';
-          const streamingSide = isStreamingUpdate && idx === th.messages.length - 1;
+          const streamingSide = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
           renderRichContent(body, side.content || '', side.reasoning || '', side.finishReason || '', streamingSide, !!side.hitContextLimit, side.tool_calls, side);
           col.appendChild(head);
           col.appendChild(body);
@@ -1137,7 +1199,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
       head.appendChild(right);
       const body = document.createElement('div');
       body.className = 'msg-body';
-      const streamingMsg = isStreamingUpdate && idx === th.messages.length - 1;
+      const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
       if (m.role === 'user') body.textContent = m.content || '';
       else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
       el.appendChild(head);
@@ -1220,6 +1282,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
       model: modelId,
       messages: apiMsgs,
       stream: true,
+      stream_options: {include_usage: true},
       temperature: Number.isFinite(tv) ? tv : 0.7,
       max_tokens: (Number.isFinite(mv) && mv > 0) ? mv : 2048
     };
@@ -1233,7 +1296,9 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
     }
 
     const t0 = performance.now();
+    let firstTokenAt = 0;
     let accText = '', accReason = '', chunkCount = 0, finishReason = '', hitContextLimit = false;
+    let finalMetrics = null;
     const toolMap = new Map();
     const getToolList = () => Array.from(toolMap.entries()).sort((a, b) => a[0] - b[0]).map(e => e[1]);
 
@@ -1257,11 +1322,16 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
         if (d === '[DONE]') continue;
         try {
           const j = JSON.parse(d);
-          if (j.x_phollama_metrics && j.x_phollama_metrics.hit_context_limit) hitContextLimit = true;
+          if (j.x_phollama_metrics) {
+            finalMetrics = j.x_phollama_metrics;
+            if (j.x_phollama_metrics.hit_context_limit) hitContextLimit = true;
+          }
           const ch = j.choices && j.choices[0];
           if (ch && ch.finish_reason) finishReason = ch.finish_reason;
           const delta = ch && ch.delta;
           if (delta) {
+            const hasToken = !!(delta.reasoning_content || delta.content || (Array.isArray(delta.tool_calls) && delta.tool_calls.length));
+            if (hasToken && !firstTokenAt) firstTokenAt = performance.now();
             if (delta.reasoning_content) { accReason += delta.reasoning_content; chunkCount++; }
             if (delta.content) { accText += delta.content; chunkCount++; }
             if (Array.isArray(delta.tool_calls)) {
@@ -1281,14 +1351,16 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
                 chunkCount++;
               });
             }
-            const sec = Math.max(0.01, (performance.now() - t0) / 1000);
+            const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
             onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList());
           }
         } catch (_) {}
       }
     }
-    const sec = Math.max(0.01, (performance.now() - t0) / 1000);
-    let meta = sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s';
+    const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
+    let meta = (finalMetrics && Number(finalMetrics.tokens_per_sec) > 0)
+      ? (((Number(finalMetrics.decode_ms) || 0) / 1000).toFixed(2) + 's · ' + Number(finalMetrics.tokens_per_sec).toFixed(1) + ' tok/s')
+      : (sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s');
     if (finishReason === 'length') meta += hitContextLimit ? ' · ctx_limit' : ' · max_tokens';
     return {content: accText, reasoning: accReason, tool_calls: getToolList(), meta, finishReason, hitContextLimit};
   }
@@ -1479,10 +1551,12 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
             : null;
           const entry = {role: 'assistant', model, content: '', reasoning: '', tool_calls: [], meta: 'Streaming…'};
           th.messages.push(entry);
-          if (activeThreadId === th.id) renderMessages();
           const ac = new AbortController();
           aborters = [ac];
+          startWaitPolling('Loading ' + model + '…');
+          if (activeThreadId === th.id) renderMessages();
           const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs) => {
+            if (c || r || (tcs && tcs.length)) stopWaitPolling();
             entry.content = c; entry.reasoning = r; entry.meta = meta; entry.tool_calls = tcs;
             if (activeThreadId === th.id) renderMessages(true);
           }, ac, toolsPayload);
@@ -1516,6 +1590,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
       saveThreads();
       if (activeThreadId === th.id) renderMessages();
     } finally {
+      stopWaitPolling();
       rejectPendingToolPrompts();
       aborters = [];
       sendBtn.style.display = '';
@@ -2168,22 +2243,41 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
       const t = await r.json();
       const eng = t.engine || {};
       const sys = t.system || {};
+      if (aborters.length > 0) {
+        const ld = t.loading || {};
+        const slots = Array.isArray(eng.slots) ? eng.slots : [];
+        const pf = slots.find(s => s && s.phase === 'prefill' && Number(s.prompt_tokens || 0) > 0);
+        if (ld.active) {
+          const pct = Math.max(0, Math.min(99, Math.round(Number(ld.progress || 0) * 100)));
+          const st = ld.stage ? (' (' + ld.stage + ')') : '';
+          liveWaitStatus = {label: 'Loading ' + (ld.model || 'model') + '… ' + pct + '%' + st, pct: pct > 0 ? pct : null};
+        } else if (pf) {
+          const done = Number(pf.prefill_done_tokens || 0);
+          const tot = Number(pf.prompt_tokens || 0);
+          const pct = tot > 0 ? Math.max(0, Math.min(99, Math.round((done / tot) * 100))) : 0;
+          liveWaitStatus = {label: 'Reading prompt… ' + done + ' / ' + tot + ' tok (' + pct + '%)', pct: (done > 0 && pct > 0) ? pct : null};
+        }
+        const th = activeThread();
+        const last = th && th.messages && th.messages[th.messages.length - 1];
+        if (last && last.role === 'assistant' && !last.content && !last.reasoning && (!last.tool_calls || !last.tool_calls.length)) {
+          renderMessages(true);
+        }
+      }
       telemetryCtx = Number(eng.n_ctx_per_slot || 0);
       updateCtxHint();
       const tps = Number(eng.last_decode_tps || 0);
+      const prefillTps = Number(eng.last_prefill_tps || 0);
       const drafted = Number(eng.total_drafted_tokens || 0);
       const accepted = Number(eng.total_accepted_draft_tokens || 0);
       const spec = drafted > 0 ? (accepted / drafted) * 100.0 : 0;
       const memBytes = Number(sys.phys_footprint_bytes || sys.rss_bytes || 0);
       const memMib = memBytes / (1024 * 1024);
       const memStr = memMib >= 1024 ? (memMib / 1024).toFixed(2) + ' GiB' : Math.round(memMib) + ' MiB';
-      const activeSlots = Number(eng.active_slots || 0);
-      const totalSlots = Number(eng.n_slots || 0);
       const kvHits = Number(eng.total_radix_hits || 0) + Number(eng.total_disk_kv_hits || 0);
       $('mTps').textContent = tps.toFixed(1) + ' tok/s';
+      $('mPrefill').textContent = prefillTps.toFixed(1) + ' tok/s';
       $('mSpec').textContent = spec.toFixed(1) + '%';
       $('mRss').textContent = memStr;
-      $('mSlots').textContent = totalSlots > 0 ? (activeSlots + ' / ' + totalSlots) : String(activeSlots);
       $('kvHitsBadge').textContent = kvHits > 0 ? ('KV hits: ' + kvHits) : '';
       const gb = $('gpuBadge');
       if (gb) {

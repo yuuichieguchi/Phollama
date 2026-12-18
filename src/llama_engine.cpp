@@ -502,6 +502,8 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
     std::string sp = extract(true);
     static constexpr std::string_view kStructuralControlTokens[] = {
         "<think>", "</think>",
+        "[THINK]", "[/THINK]",
+        "[TOOL_CALLS]", "[ARGS]",
         "<tool_call>", "</tool_call>",
         "<tool_response>", "</tool_response>",
         "<|channel>", "<channel|>",
@@ -960,7 +962,14 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     mparams.lazy_mode = resolved_lazy_mode;
     mparams.load_mtp = opts_.enable_mtp && opts_.draft_model_path.empty() && !disable_mtp_arch;
     if (!opts_.verbose) {
-        mparams.progress_callback = [](float, void*) { return true; };
+        if (!use_native_safetensors) {
+            mparams.progress_callback = [](float progress, void*) {
+                report_load_progress("loading weights", std::clamp(static_cast<double>(progress), 0.0, 0.95));
+                return true;
+            };
+        } else {
+            mparams.progress_callback = [](float, void*) { return true; };
+        }
     }
 
     model_ = load_model_with_params(mparams);
@@ -1137,6 +1146,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         ::setenv("PHOLLAMA_MOE_CACHE_AWARE", "4", 0);
 #endif
     }
+
+    report_load_progress("initializing context", 0.99);
 
     ctx_ = llama_init_from_model(
         model_,
@@ -1337,13 +1348,18 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     // Optional built-in MTP self-speculative context sharing model_ weights
     if (opts_.enable_mtp && opts_.draft_model_path.empty() &&
         llama_model_n_layer_nextn(model_) > 0 && supports_spec_rollback_) {
+        report_load_progress("initializing MTP", 0.99);
+        const size_t mtp_moe_bytes = llama_has_ext_moe_cache(ctx_)
+            ? std::min<size_t>(active_moe_bytes > 0 ? active_moe_bytes : (512ULL * 1024ULL * 1024ULL),
+                               512ULL * 1024ULL * 1024ULL)
+            : 0;
         llama_context_params mcp = make_ctx_params(
-            total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, 0, 0);
+            total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, mtp_moe_bytes, 0);
         mcp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         mtp_ctx_ = llama_init_from_model(model_, mcp);
         if (!mtp_ctx_ && req_gpu_layers > 0) {
             llama_context_params mcp_cpu = make_ctx_params(
-                total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, 0, 0);
+                total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, mtp_moe_bytes, 0);
             mcp_cpu.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             mtp_ctx_ = llama_init_from_model(model_, mcp_cpu);
         }
@@ -1854,13 +1870,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             int32_t tn = llama_tokenize(vocab_, "<think>", 7, tbuf, 4, false, true);
             if (tn == 1) {
                 think_token_id_ = tbuf[0];
-            }
-        }
-        {
-            llama_token tbuf[4];
-            int32_t tn = llama_tokenize(vocab_, "<think>", 7, tbuf, 4, false, true);
-            if (tn == 1) {
-                think_token_id_ = tbuf[0];
+            } else {
+                tn = llama_tokenize(vocab_, "[THINK]", 7, tbuf, 4, false, true);
+                if (tn == 1) {
+                    think_token_id_ = tbuf[0];
+                }
             }
         }
 
@@ -2207,7 +2221,7 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     const std::vector<OwnedChatMessage> owned =
         prepare_chat_messages_for_profile(profile, caps, messages, tools);
 
-    if (!chat_template_.empty()) {
+    if (!profile.bypass_llama_chat_template() && !chat_template_.empty()) {
         std::vector<llama_chat_message> c_msgs;
         c_msgs.reserve(owned.size());
         size_t total_chars = 0;
@@ -4030,19 +4044,19 @@ void LlamaEngine::scheduler_loop() const {
         sl.pending += piece;
         sl.raw_generated += piece;
 
-        // Track `<think>...</think>` state for Thinking Budget enforcement
+        // Track `<think>...</think>`, `[THINK]...[/THINK]`, or `<|channel>thought...<channel|>` state for Thinking Budget enforcement
         if (!is_forced_wrapup && !sl.think_closed && !sl.budget_wrapup_injected) {
             if (!sl.saw_think_open) {
-                size_t open_pos = sl.raw_generated.find("<think>");
-                if (open_pos != std::string::npos) {
+                const ThinkTagMatch om = find_earliest_think_open(sl.raw_generated);
+                if (om.pos != std::string::npos) {
                     sl.saw_think_open = true;
                     sl.in_think = true;
-                    sl.think_open_end_offset = open_pos + 7;
+                    sl.think_open_end_offset = om.pos + om.len;
                 }
             }
             if (sl.in_think) {
-                size_t close_pos = sl.raw_generated.find("</think>", sl.think_open_end_offset);
-                if (close_pos != std::string::npos) {
+                const ThinkTagMatch cm = find_earliest_think_close(sl.raw_generated, sl.think_open_end_offset);
+                if (cm.pos != std::string::npos) {
                     sl.in_think = false;
                     sl.think_closed = true;
                 } else {
@@ -4601,24 +4615,26 @@ void LlamaEngine::scheduler_loop() const {
                 if (req->params.reasoning_budget_tokens >= 0 ||
                     req->params.enable_answer_room ||
                     req->params.answer_room_tokens > 0) {
+                    const std::string close_think_tag(
+                        get_model_chat_profile(metadata_.architecture).close_think_tag());
                     if (!req->params.reasoning_budget_message.empty()) {
                         sl.wrapup_tokens_pretokenized = tokenize(
-                            "\n" + req->params.reasoning_budget_message + "\n</think>\n\n",
+                            "\n" + req->params.reasoning_budget_message + "\n" + close_think_tag + "\n\n",
                             /*add_bos=*/false);
                     } else if (req->params.reasoning_budget_tokens == 0) {
-                        sl.wrapup_tokens_pretokenized = tokenize("\n</think>\n\n", /*add_bos=*/false);
+                        sl.wrapup_tokens_pretokenized = tokenize("\n" + close_think_tag + "\n\n", /*add_bos=*/false);
                     } else {
                         const size_t rem_ctx = (n_ctx_per_slot_ > req->prompt.size() + 2)
                                                    ? (n_ctx_per_slot_ - req->prompt.size() - 2)
                                                    : 0;
                         const size_t eff_budget = std::min<size_t>(req->params.max_tokens, rem_ctx);
                         std::vector<uint32_t> cand = tokenize(
-                            "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n",
+                            "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n" + close_think_tag + "\n\n",
                             /*add_bos=*/false);
                         if (cand.size() * 4 <= eff_budget) {
                             sl.wrapup_tokens_pretokenized = std::move(cand);
                         } else {
-                            sl.wrapup_tokens_pretokenized = tokenize("\n</think>\n\n", /*add_bos=*/false);
+                            sl.wrapup_tokens_pretokenized = tokenize("\n" + close_think_tag + "\n\n", /*add_bos=*/false);
                         }
                     }
 

@@ -435,6 +435,7 @@ void apply_cli_smart_tuning(const std::string& model_path,
     phollama::ModelFormat fmt = phollama::detect_model_format(model_path);
     bool is_safetensors_origin = false;
     uint64_t weight_bytes = 0;
+    std::string probed_arch;
 
     try {
         if (fmt == phollama::ModelFormat::OllamaManifest) {
@@ -443,15 +444,23 @@ void apply_cli_smart_tuning(const std::string& model_path,
                 is_safetensors_origin = !mi.is_gguf;
                 weight_bytes = mi.total_weight_bytes;
                 if (mi.is_gguf && weight_bytes == 0 && !mi.gguf_blob_path.empty()) {
-                    weight_bytes = phollama::probe_model_metadata(mi.gguf_blob_path).weight_bytes;
+                    const auto pm = phollama::probe_model_metadata(mi.gguf_blob_path);
+                    weight_bytes = pm.weight_bytes;
+                    probed_arch = pm.architecture;
+                } else if (!mi.is_gguf) {
+                    probed_arch = phollama::probe_ollama_manifest_metadata(model_path).architecture;
                 }
             }
         } else if (fmt == phollama::ModelFormat::SafeTensors) {
             is_safetensors_origin = true;
-            weight_bytes = phollama::probe_model_metadata(model_path).weight_bytes;
+            const auto pm = phollama::probe_model_metadata(model_path);
+            weight_bytes = pm.weight_bytes;
+            probed_arch = pm.architecture;
         } else if (fmt == phollama::ModelFormat::Gguf) {
             is_safetensors_origin = false;
-            weight_bytes = phollama::probe_model_metadata(model_path).weight_bytes;
+            const auto pm = phollama::probe_model_metadata(model_path);
+            weight_bytes = pm.weight_bytes;
+            probed_arch = pm.architecture;
         } else {
             return;
         }
@@ -465,7 +474,7 @@ void apply_cli_smart_tuning(const std::string& model_path,
     (void)avail_ram;
 
     auto res = phollama::apply_smart_load_defaults(
-        lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram);
+        lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram, probed_arch);
     if (res.applied) {
         std::cerr << res.summary << "\n";
     }

@@ -176,6 +176,13 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     sys["disk_read_mb_per_sec"] = snap.system.disk_read_mb_per_sec;
     root["system"] = std::move(sys);
 
+    JsonObject lo;
+    lo["active"] = snap.loading.active;
+    lo["model"] = snap.loading.model_id;
+    lo["stage"] = snap.loading.stage;
+    lo["progress"] = snap.loading.progress;
+    root["loading"] = std::move(lo);
+
     const auto& eng = snap.engine;
     JsonObject eo;
     eo["model_name"] = eng.model_name;
@@ -311,6 +318,14 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         snap.system.vm_swapouts_delta = static_cast<uint64_t>(std::max<int64_t>(0, sys.at_or_null("vm_swapouts_delta").as_int(0)));
         snap.system.disk_read_bytes_total = static_cast<uint64_t>(std::max<int64_t>(0, sys.at_or_null("disk_read_bytes_total").as_int(0)));
         snap.system.disk_read_mb_per_sec = sys.at_or_null("disk_read_mb_per_sec").as_double(0.0);
+    }
+
+    const auto& lo = val.at_or_null("loading");
+    if (lo.is_object()) {
+        snap.loading.active = lo.at_or_null("active").as_bool(false);
+        snap.loading.model_id = lo.at_or_null("model").as_string_or("");
+        snap.loading.stage = lo.at_or_null("stage").as_string_or("");
+        snap.loading.progress = std::clamp(lo.at_or_null("progress").as_double(0.0), 0.0, 1.0);
     }
 
     const auto& eo = val.at_or_null("engine");

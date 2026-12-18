@@ -83,6 +83,7 @@ private:
     void emit_content(std::string_view text, const ChatStreamCallbacks& cb);
 
     bool in_think_ = false;
+    bool just_entered_think_ = false;
     bool just_exited_think_ = false;
     std::string buf_;
 };

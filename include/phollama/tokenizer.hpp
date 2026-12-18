@@ -3,6 +3,7 @@
 #include "phollama/json.hpp"
 
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -99,6 +100,46 @@ bool parse_tool_calls_payload(std::string_view payload,
 bool parse_tool_call_payload(std::string_view payload,
                              std::string& name_out,
                              std::string& args_json_out);
+
+// Shared thinking tag pairs (`<think>...</think>`, `[THINK]...[/THINK]`, `<|channel>thought...<channel|>`)
+struct ThinkTagPair {
+    std::string_view open;
+    std::string_view close;
+};
+
+inline constexpr ThinkTagPair kThinkTagPairs[] = {
+    {"<think>", "</think>"},
+    {"[THINK]", "[/THINK]"},
+    {"<|channel>thought", "<channel|>"},
+};
+
+struct ThinkTagMatch {
+    size_t pos = std::string_view::npos;
+    size_t len = 0;
+    size_t pair_idx = std::string_view::npos;
+};
+
+inline ThinkTagMatch find_earliest_think_open(std::string_view sv, size_t from = 0) {
+    ThinkTagMatch best;
+    for (size_t i = 0; i < std::size(kThinkTagPairs); ++i) {
+        size_t p = sv.find(kThinkTagPairs[i].open, from);
+        if (p != std::string_view::npos && (best.pos == std::string_view::npos || p < best.pos)) {
+            best = {p, kThinkTagPairs[i].open.size(), i};
+        }
+    }
+    return best;
+}
+
+inline ThinkTagMatch find_earliest_think_close(std::string_view sv, size_t from = 0) {
+    ThinkTagMatch best;
+    for (size_t i = 0; i < std::size(kThinkTagPairs); ++i) {
+        size_t p = sv.find(kThinkTagPairs[i].close, from);
+        if (p != std::string_view::npos && (best.pos == std::string_view::npos || p < best.pos)) {
+            best = {p, kThinkTagPairs[i].close.size(), i};
+        }
+    }
+    return best;
+}
 
 // Shared tool-call parser for `<tool_call>...</tool_call>`, `<function=...>`, and DeepSeek DSML blocks
 ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text);

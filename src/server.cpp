@@ -3,6 +3,7 @@
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/mcp.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/security.hpp"
 #include "phollama/tools.hpp"
@@ -506,11 +507,15 @@ bool read_http_request(Socket fd,
 
 void send_raw_response(Socket fd, int status, std::string_view status_text,
                        std::string_view content_type, const std::string& body,
-                       bool keep_alive, std::string_view cors_origin = "") {
+                       bool keep_alive, std::string_view cors_origin = "",
+                       bool no_store = false) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "X-Content-Type-Options: nosniff\r\n";
+    if (no_store) {
+        oss << "Cache-Control: no-store\r\n";
+    }
     if (!cors_origin.empty()) {
         oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
             << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
@@ -1063,12 +1068,14 @@ GenerationResult run_engine_with_budget_guard(
         return engine.generate(prompt_ids, sp, downstream_cb);
     }
 
+    const std::string close_tag(
+        get_model_chat_profile(engine.metadata().architecture).close_think_tag());
     std::string wrap_str = sp.reasoning_budget_message.empty()
-                               ? "\n</think>\n\n"
-                               : ("\n" + sp.reasoning_budget_message + "\n</think>\n\n");
+                               ? ("\n" + close_tag + "\n\n")
+                               : ("\n" + sp.reasoning_budget_message + "\n" + close_tag + "\n\n");
     const std::string native_wrap_str =
         sp.reasoning_budget_message.empty()
-            ? "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
+            ? ("\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n" + close_tag + "\n\n")
             : wrap_str;
     std::vector<uint32_t> wrap_toks = engine.tokenize(wrap_str, false);
     size_t wrap_len = std::max<size_t>(1, wrap_toks.size());
@@ -1116,16 +1123,16 @@ GenerationResult run_engine_with_budget_guard(
 
         if (!next_closed) {
             if (!next_saw_open) {
-                size_t op = next_acc.find("<think>");
-                if (op != std::string::npos) {
+                const ThinkTagMatch om = find_earliest_think_open(next_acc);
+                if (om.pos != std::string::npos) {
                     next_saw_open = true;
                     next_in_think = true;
-                    next_open_end = op + 7;
+                    next_open_end = om.pos + om.len;
                 }
             }
             if (next_in_think) {
-                size_t cp = next_acc.find("</think>", next_open_end);
-                if (cp != std::string::npos) {
+                const ThinkTagMatch cm = find_earliest_think_close(next_acc, next_open_end);
+                if (cm.pos != std::string::npos) {
                     next_in_think = false;
                     next_closed = true;
                 }
@@ -1164,14 +1171,16 @@ GenerationResult run_engine_with_budget_guard(
             (sp.reasoning_budget_tokens >= 0) &&
             (next_think_cnt > static_cast<size_t>(sp.reasoning_budget_tokens)) &&
             (piece.find('<') == std::string::npos) &&
-            (piece.find('/') == std::string::npos);
+            (piece.find('/') == std::string::npos) &&
+            (piece.find('[') == std::string::npos);
 
         bool over_room =
             next_in_think && !next_closed && !in_native_wrapup &&
             (effective_reserve > 0 && eff_max_tokens > effective_reserve) &&
             (next_total_cnt + effective_reserve > eff_max_tokens) &&
             (piece.find('<') == std::string::npos) &&
-            (piece.find('/') == std::string::npos);
+            (piece.find('/') == std::string::npos) &&
+            (piece.find('[') == std::string::npos);
 
         if (over_budget || over_room) {
             guard_intervened = true;
@@ -1472,7 +1481,7 @@ size_t longest_suffix_prefix_len(std::string_view text, std::string_view target)
     return 0;
 }
 
-enum class StreamSection { Normal, InThink, InToolCall, InBareFn, InDsmlCalls };
+enum class StreamSection { Normal, InThinkLeadingNl, InThink, InToolCall, InBareFn, InDsmlCalls };
 
 inline constexpr std::pair<std::string_view, std::string_view> kStreamDsmlBlocks[] = {
     {"<｜DSML｜ calls>", "</｜DSML｜ calls>"},
@@ -1516,7 +1525,12 @@ bool process_stream_sections(std::string& buf,
 
     if (flush_eof) {
         if (buf.empty()) return true;
-        if (state == StreamSection::InThink) {
+        if (state == StreamSection::InThinkLeadingNl) {
+            size_t i = 0;
+            while (i < buf.size() && (buf[i] == '\n' || buf[i] == '\r')) ++i;
+            if (i > 0) buf.erase(0, i);
+            if (!buf.empty() && !emit_think(std::move(buf))) return false;
+        } else if (state == StreamSection::InThink) {
             if (!emit_think(std::move(buf))) return false;
         } else if (state == StreamSection::InToolCall) {
             if (!emit_parsed_or_fallback(buf, "<tool_call>" + buf)) return false;
@@ -1539,7 +1553,8 @@ bool process_stream_sections(std::string& buf,
 
     while (!buf.empty()) {
         if (state == StreamSection::Normal) {
-            size_t t_pos = buf.find("<think>");
+            const ThinkTagMatch tm = find_earliest_think_open(buf);
+            size_t t_pos = tm.pos;
             size_t tc_pos = has_tools ? buf.find("<tool_call>") : std::string::npos;
             size_t fn_pos = has_tools ? buf.find("<function=") : std::string::npos;
             auto [ds_pos, ds_idx] = has_tools ? find_earliest_stream_dsml(buf)
@@ -1566,8 +1581,8 @@ bool process_stream_sections(std::string& buf,
 
             if (kind == 1) {
                 if (!emit_text(buf.substr(0, best_pos))) return false;
-                buf.erase(0, best_pos + 7);
-                state = StreamSection::InThink;
+                buf.erase(0, best_pos + tm.len);
+                state = StreamSection::InThinkLeadingNl;
             } else if (kind == 2) {
                 if (!emit_text(buf.substr(0, best_pos))) return false;
                 buf.erase(0, best_pos + 11);
@@ -1583,7 +1598,10 @@ bool process_stream_sections(std::string& buf,
                 buf.erase(0, best_pos);
                 state = StreamSection::InDsmlCalls;
             } else {
-                size_t hold = longest_suffix_prefix_len(buf, "<think>");
+                size_t hold = 0;
+                for (const auto& pair : kThinkTagPairs) {
+                    hold = std::max(hold, longest_suffix_prefix_len(buf, pair.open));
+                }
                 if (has_tools) {
                     hold = std::max(hold, longest_suffix_prefix_len(buf, "<tool_call>"));
                     hold = std::max(hold, longest_suffix_prefix_len(buf, "<function="));
@@ -1599,8 +1617,16 @@ bool process_stream_sections(std::string& buf,
                 }
                 break;
             }
+        } else if (state == StreamSection::InThinkLeadingNl) {
+            size_t i = 0;
+            while (i < buf.size() && (buf[i] == '\n' || buf[i] == '\r')) ++i;
+            if (i > 0) buf.erase(0, i);
+            if (buf.empty()) break;
+            state = StreamSection::InThink;
+            continue;
         } else if (state == StreamSection::InThink) {
-            size_t end_pos = buf.find("</think>");
+            const ThinkTagMatch cm = find_earliest_think_close(buf);
+            size_t end_pos = cm.pos;
             auto [ds_pos, ds_idx] = has_tools ? find_earliest_stream_dsml(buf)
                                               : std::pair<size_t, size_t>{std::string::npos, std::string::npos};
             if (ds_pos != std::string::npos && (end_pos == std::string::npos || ds_pos < end_pos)) {
@@ -1612,11 +1638,14 @@ bool process_stream_sections(std::string& buf,
             } else if (end_pos != std::string::npos) {
                 if (!emit_think(buf.substr(0, end_pos))) return false;
                 if (!on_think_end()) return false;
-                buf.erase(0, end_pos + 8);
+                buf.erase(0, end_pos + cm.len);
                 just_exited_think = true;
                 state = StreamSection::Normal;
             } else {
-                size_t hold = longest_suffix_prefix_len(buf, "</think>");
+                size_t hold = 0;
+                for (const auto& pair : kThinkTagPairs) {
+                    hold = std::max(hold, longest_suffix_prefix_len(buf, pair.close));
+                }
                 if (has_tools) {
                     for (const auto& delim : kStreamDsmlBlocks) {
                         hold = std::max(hold, longest_suffix_prefix_len(buf, delim.first));
@@ -1788,6 +1817,7 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
     snap.active_http_connections = active_connections_.load(std::memory_order_relaxed);
 
     snap.system = sys_sampler_.sample();
+    snap.loading = registry_.load_progress();
 
     auto loaded = registry_.loaded_engines();
     if (!loaded.empty() && loaded.front()) {
@@ -2294,7 +2324,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
         if (cfg_.enable_webui && req.method == "GET" && (req.path == "/" || req.path == "/ui")) {
             send_raw_response(out_fd, 200, "OK", "text/html; charset=utf-8",
-                              webui_index_html(), stay_alive, allowed_cors);
+                              webui_index_html(), stay_alive, allowed_cors, /*no_store=*/true);
             if (!stay_alive) break;
             continue;
         }
