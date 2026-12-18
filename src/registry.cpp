@@ -70,11 +70,11 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
 }
 
 void collect_model_files(const std::string& dir_path, bool recursive, std::vector<std::string>& out) {
-    if (is_ollama_models_root(dir_path)) {
+    const bool is_ollama_root = is_ollama_models_root(dir_path);
+    if (is_ollama_root) {
         for (const auto& m : discover_ollama_models(dir_path)) {
             out.push_back(m.manifest_path);
         }
-        return;
     }
     if (is_huggingface_safetensors_dir(dir_path)) {
         out.push_back(dir_path);
@@ -90,6 +90,10 @@ void collect_model_files(const std::string& dir_path, bool recursive, std::vecto
     while (dirent* ent = ::readdir(dir)) {
         std::string name = ent->d_name;
         if (name == "." || name == ".." || (!name.empty() && name[0] == '.')) continue;
+        if (is_ollama_root &&
+            (name == "blobs" || name == "manifests" || name == "manifests-v2" || name == "metadata")) {
+            continue;
+        }
         std::string full = dir_path;
         if (!full.empty() && full.back() != '/') full.push_back('/');
         full += name;

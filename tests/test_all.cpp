@@ -2715,6 +2715,23 @@ void test_hf_safetensors_and_ollama_manifest_loading(const std::string& tmp_dir)
         if (nm == "qwen/toy-st:4b") saw_toy_st = true;
     }
     CHECK(saw_toy_st);
+
+    // Regression: mixed --models-dir containing BOTH Ollama store AND sibling HF SafeTensors directory discovers both
+    {
+        const std::string sib_hf = ol_root + "/hf_sibling_toy";
+        std::filesystem::create_directories(sib_hf);
+        std::filesystem::copy(hf_dir, sib_hf, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
+        phollama::ModelRegistry mixed_reg({}, 2);
+        mixed_reg.scan_directory(ol_root, true);
+        CHECK(mixed_reg.model_count() == 3);
+        bool saw_ol = false;
+        bool saw_hf = false;
+        for (const auto& info : mixed_reg.list_models()) {
+            if (info.id == "qwen/toy-st:4b") saw_ol = true;
+            if (info.id == "hf_sibling_toy") saw_hf = true;
+        }
+        CHECK(saw_ol && saw_hf);
+    }
 }
 
 bool backend_dev_supports_mlx_ops(ggml_backend_dev_t dev) {

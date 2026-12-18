@@ -60,8 +60,8 @@ button.sm{font-size:11px;padding:3px 8px;border-radius:6px}
 .thread-del{opacity:.55;font-size:12px;padding:1px 5px;border:none;background:transparent}
 .thread-del:hover{opacity:1;color:var(--danger)}
 .sidebar-footer{border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:6px}
-.version-row{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted)}
-.version-label{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.version-row{display:flex;align-items:center;justify-content:center;gap:8px;font-size:11px;color:var(--muted)}
+.version-label{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
 .update-notice{display:none;padding:6px 8px;border-radius:8px;border:1px solid rgba(56,189,248,.4);background:rgba(56,189,248,.12);color:var(--fg);font-size:11.5px;text-decoration:none;align-items:center;justify-content:space-between;gap:6px}
 .update-notice.show{display:flex}
 .update-notice:hover{border-color:var(--accent);background:rgba(56,189,248,.2)}
