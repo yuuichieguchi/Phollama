@@ -3738,6 +3738,31 @@ void LlamaEngine::scheduler_loop() const {
         return r && r->params.cancel_flag && r->params.cancel_flag->load(std::memory_order_relaxed);
     };
 
+    auto effective_max_tokens_for = [&](const Slot& sl) -> size_t {
+        if (!sl.req) return 0;
+        const size_t prompt_len = sl.req->prompt.size();
+        const size_t ctx_cap = (n_ctx_per_slot_ > prompt_len + 2)
+                                   ? (n_ctx_per_slot_ - prompt_len - 2)
+                                   : 0;
+        return std::min<size_t>(sl.req->params.max_tokens, ctx_cap);
+    };
+
+    auto answer_room_reserve_for = [&](const Slot& sl, size_t eff_max_tokens) -> size_t {
+        if (!sl.req || sl.wrapup_tokens_pretokenized.empty()) return 0;
+        size_t desired_room = 0;
+        if (sl.req->params.answer_room_tokens > 0) {
+            desired_room = sl.req->params.answer_room_tokens;
+            if (eff_max_tokens < sl.req->params.max_tokens && eff_max_tokens >= 16) {
+                desired_room = std::min<size_t>(desired_room, eff_max_tokens / 2u);
+            }
+        } else if (sl.req->params.enable_answer_room && eff_max_tokens >= 16) {
+            desired_room = (eff_max_tokens >= 256)
+                               ? std::min<size_t>(std::max<size_t>(224u, eff_max_tokens / 4u), eff_max_tokens / 2u)
+                               : std::max<size_t>(4u, eff_max_tokens / 4u);
+        }
+        return (desired_room > 0) ? (sl.wrapup_tokens_pretokenized.size() + desired_room) : 0;
+    };
+
     // Unified token emission + stop sequence + thinking budget tracker.
     // Returns true if the slot remains active, or false if the slot finished.
     auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup) -> bool {
@@ -3839,20 +3864,12 @@ void LlamaEngine::scheduler_loop() const {
                 (req->params.reasoning_budget_tokens >= 0 &&
                  sl.thinking_tokens >= static_cast<size_t>(req->params.reasoning_budget_tokens));
 
-            size_t wrap_len = sl.wrapup_tokens_pretokenized.size();
-            size_t desired_room = 0;
-            if (req->params.answer_room_tokens > 0) {
-                desired_room = req->params.answer_room_tokens;
-            } else if (req->params.enable_answer_room && req->params.max_tokens >= 16) {
-                desired_room = (req->params.max_tokens >= 256)
-                                   ? std::min<size_t>(std::max<size_t>(224u, req->params.max_tokens / 4u), req->params.max_tokens / 2u)
-                                   : std::max<size_t>(4u, req->params.max_tokens / 4u);
-            }
-            size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
+            const size_t eff_max_tokens = effective_max_tokens_for(sl);
+            const size_t effective_reserve = answer_room_reserve_for(sl, eff_max_tokens);
             bool hit_answer_room =
                 (effective_reserve > 0 &&
-                 req->params.max_tokens > effective_reserve &&
-                 sl.generated_count + effective_reserve >= req->params.max_tokens);
+                 eff_max_tokens > effective_reserve &&
+                 sl.generated_count + effective_reserve >= eff_max_tokens);
 
             if (hit_budget || hit_answer_room) {
                 sl.budget_wrapup_injected = true;
@@ -3867,6 +3884,9 @@ void LlamaEngine::scheduler_loop() const {
 
         if (sl.generated_count >= req->params.max_tokens || sl.n_pos + 2 >= n_ctx_per_slot_) {
             req->result.finish_reason = "length";
+            if (sl.n_pos + 2 >= n_ctx_per_slot_ && sl.generated_count < req->params.max_tokens) {
+                req->result.stats.hit_context_limit = true;
+            }
             finish_slot(sl, "");
             return false;
         }
@@ -4569,18 +4589,11 @@ void LlamaEngine::scheduler_loop() const {
                         size_t rem_think = (sl.thinking_tokens + 1 < b_lim) ? (b_lim - sl.thinking_tokens - 1) : 0;
                         cap = std::min(cap, rem_think);
                     }
-                    size_t wrap_len = sl.wrapup_tokens_pretokenized.size();
-                    size_t room = (sl.req->params.answer_room_tokens > 0)
-                                      ? sl.req->params.answer_room_tokens
-                                      : (sl.req->params.enable_answer_room && sl.req->params.max_tokens >= 16
-                                             ? ((sl.req->params.max_tokens >= 256)
-                                                    ? std::min<size_t>(std::max<size_t>(224u, sl.req->params.max_tokens / 4u), sl.req->params.max_tokens / 2u)
-                                                    : std::max<size_t>(4u, sl.req->params.max_tokens / 4u))
-                                             : 0u);
-                    if (room > 0) {
-                        size_t reserve = wrap_len + room;
-                        size_t rem_room = (sl.generated_count + 1 + reserve < sl.req->params.max_tokens)
-                                              ? (sl.req->params.max_tokens - sl.generated_count - 1 - reserve)
+                    size_t eff_max_tokens = effective_max_tokens_for(sl);
+                    size_t reserve = answer_room_reserve_for(sl, eff_max_tokens);
+                    if (reserve > 0 && eff_max_tokens > reserve) {
+                        size_t rem_room = (sl.generated_count + 1 + reserve < eff_max_tokens)
+                                              ? (eff_max_tokens - sl.generated_count - 1 - reserve)
                                               : 0;
                         cap = std::min(cap, rem_room);
                     }

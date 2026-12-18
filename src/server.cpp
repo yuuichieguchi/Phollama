@@ -543,6 +543,7 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     m["draft_acceptance_rate"] = st.draft_acceptance_rate();
     m["thinking_tokens"] = static_cast<int64_t>(st.thinking_tokens);
     m["thinking_budget_forced_close"] = st.thinking_budget_forced_close;
+    m["hit_context_limit"] = st.hit_context_limit;
     return m;
 }
 
@@ -907,13 +908,24 @@ GenerationResult run_engine_with_budget_guard(
     std::vector<uint32_t> wrap_toks = engine.tokenize(wrap_str, false);
     size_t wrap_len = std::max<size_t>(1, wrap_toks.size());
 
+    const size_t max_ctx = engine.metadata().max_context_tokens;
+    const size_t ctx_gen_cap = (max_ctx > prompt_ids.size() + 2)
+                                   ? (max_ctx - prompt_ids.size() - 2)
+                                   : 0;
+    const size_t eff_max_tokens = (max_ctx > 0)
+                                      ? std::min<size_t>(sp.max_tokens, ctx_gen_cap)
+                                      : static_cast<size_t>(sp.max_tokens);
+
     size_t desired_room = 0;
     if (sp.answer_room_tokens > 0) {
         desired_room = sp.answer_room_tokens;
-    } else if (sp.enable_answer_room && sp.max_tokens >= 16) {
-        desired_room = (sp.max_tokens >= 256)
-                           ? std::min<size_t>(std::max<size_t>(224u, sp.max_tokens / 4u), sp.max_tokens / 2u)
-                           : std::max<size_t>(4u, sp.max_tokens / 4u);
+        if (eff_max_tokens < sp.max_tokens && eff_max_tokens >= 16) {
+            desired_room = std::min<size_t>(desired_room, eff_max_tokens / 2u);
+        }
+    } else if (sp.enable_answer_room && eff_max_tokens >= 16) {
+        desired_room = (eff_max_tokens >= 256)
+                           ? std::min<size_t>(std::max<size_t>(224u, eff_max_tokens / 4u), eff_max_tokens / 2u)
+                           : std::max<size_t>(4u, eff_max_tokens / 4u);
     }
     size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
 
@@ -973,8 +985,8 @@ GenerationResult run_engine_with_budget_guard(
 
         bool over_room =
             next_in_think && !next_closed &&
-            (effective_reserve > 0 && sp.max_tokens > effective_reserve) &&
-            (next_total_cnt + effective_reserve > sp.max_tokens) &&
+            (effective_reserve > 0 && eff_max_tokens > effective_reserve) &&
+            (next_total_cnt + effective_reserve > eff_max_tokens) &&
             (piece.find('<') == std::string::npos) &&
             (piece.find('/') == std::string::npos);
 
@@ -1029,10 +1041,10 @@ GenerationResult run_engine_with_budget_guard(
     combined.stats.thinking_tokens = observed_think_toks;
     combined.stats.thinking_budget_forced_close = true;
 
-    if (!downstream_aborted && used < sp.max_tokens &&
+    if (!downstream_aborted && used < eff_max_tokens &&
         cont_prompt.size() < engine.metadata().max_context_tokens) {
         SamplingParams sp2 = sp;
-        sp2.max_tokens = static_cast<uint32_t>(sp.max_tokens - used);
+        sp2.max_tokens = static_cast<uint32_t>(eff_max_tokens - used);
         sp2.reasoning_budget_tokens = -1;
         sp2.enable_answer_room = false;
         sp2.answer_room_tokens = 0;
@@ -1043,8 +1055,14 @@ GenerationResult run_engine_with_budget_guard(
         combined.token_ids.insert(combined.token_ids.end(), gen2.token_ids.begin(), gen2.token_ids.end());
         combined.finish_reason = gen2.finish_reason;
         combined.stats.decode_ms += gen2.stats.decode_ms;
-    } else if (used >= sp.max_tokens) {
+        if (gen2.stats.hit_context_limit || (gen2.finish_reason == "length" && eff_max_tokens < sp.max_tokens)) {
+            combined.stats.hit_context_limit = true;
+        }
+    } else if (used >= eff_max_tokens) {
         combined.finish_reason = "length";
+        if (eff_max_tokens < sp.max_tokens) {
+            combined.stats.hit_context_limit = true;
+        }
     }
     combined.stats.completion_tokens = combined.token_ids.size();
     return combined;

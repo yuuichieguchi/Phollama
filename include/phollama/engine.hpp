@@ -77,6 +77,7 @@ struct GenerationStats {
     size_t draft_steps = 0;
     size_t thinking_tokens = 0;
     bool thinking_budget_forced_close = false;
+    bool hit_context_limit = false;
 
     double tokens_per_sec() const {
         return (decode_ms > 0.0) ? (static_cast<double>(completion_tokens) * 1000.0 / decode_ms) : 0.0;

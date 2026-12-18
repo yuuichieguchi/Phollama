@@ -1956,6 +1956,29 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
         CHECK(lres.stats.thinking_tokens == 4);
         CHECK(lres.text.find("stop-think\n</think>\n\n") != std::string::npos);
         CHECK(lres.token_ids.size() == 28);
+
+        // Context-clamped Answer Room: max_tokens >> context_size still forces </think> before context exhaustion
+        phollama::EngineLoadOptions lopts_small;
+        lopts_small.context_size = 64;
+        lopts_small.n_parallel = 1;
+        auto leng_small = phollama::load_engine(gguf_path, lopts_small);
+
+        phollama::SamplingParams sp_ctx;
+        sp_ctx.temperature = 0.0f;
+        sp_ctx.max_tokens = 4096;
+        sp_ctx.prompt_opens_think = true;
+        sp_ctx.enable_answer_room = true;
+        sp_ctx.reasoning_budget_tokens = -1;
+
+        auto lres_ctx = leng_small->generate(leng_small->tokenize("Solve:<think>", true), sp_ctx);
+        CHECK(lres_ctx.stats.thinking_budget_forced_close == true);
+        size_t close_pos = lres_ctx.text.find("</think>");
+        CHECK(close_pos != std::string::npos);
+        CHECK(lres_ctx.text.size() > close_pos + 8);
+        CHECK(lres_ctx.token_ids.size() < sp_ctx.max_tokens);
+        if (lres_ctx.finish_reason == "length") {
+            CHECK(lres_ctx.stats.hit_context_limit == true);
+        }
     }
 #endif
 
@@ -1985,6 +2008,17 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
         CHECK(sraw.find("\"reasoning_content\"") != std::string::npos);
         CHECK(sraw.find("Final ") != std::string::npos);
         CHECK(sraw.find("42") != std::string::npos);
+
+        // Non-streaming with max_tokens >> max_context_tokens (2048) + answer_room:
+        // must clamp Answer Room to context window so thinking closes and emits Final answer.
+        std::string ctx_body = R"({"model":"mock-endless-think","messages":[{"role":"user","content":"Huge max_tokens"}],"max_tokens":16912,"answer_room":true,"stream":false})";
+        std::string ctx_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                              std::to_string(ctx_body.size()) + "\r\n\r\n" + ctx_body;
+        auto ctx_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, ctx_req)));
+        const auto& ctx_msg = ctx_j.at_or_null("choices").as_array()[0].at_or_null("message");
+        CHECK(ctx_msg.at_or_null("content").as_string() == "Final answer: 42");
+        CHECK(ctx_j.at_or_null("x_phollama_metrics").at_or_null("thinking_budget_forced_close").as_bool() == true);
+        CHECK(ctx_j.at_or_null("x_phollama_metrics").contains("hit_context_limit"));
     }
 }
 
@@ -7044,6 +7078,9 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("function renderMarkdown(src)") != std::string::npos);
     CHECK(phollama::webui_index_html().find("span.innerHTML = renderMarkdown(") != std::string::npos);
     CHECK(phollama::webui_index_html().find("gpuBadge") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("ctxHint") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("hit_context_limit") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("pendingPostCompEnter") != std::string::npos);
     CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
 }
 

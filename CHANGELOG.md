@@ -2,6 +2,15 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.3] - 2026-12-18
+
+- **Context-Aware Answer Room & `hit_context_limit` Telemetry**:
+  - Clamped Answer Room (`</think>` forced-close reservation) in `LlamaEngine` (both token emission and speculative decoding boundary) and `HttpServer` (`run_engine_with_budget_guard`) to the remaining context window `min(max_tokens, n_ctx_per_slot - prompt_len - 2)`, so increasing `Max Tok` past the server's context window no longer disables automatic `</think>` wrap-up or exhausts context mid-thought.
+  - Added `hit_context_limit` to `GenerationStats` and `x_phollama_metrics`.
+  - Updated the embedded Web UI to show the active server/model context window below `Max Tok`, warn when `Max Tok` exceeds the server context size, and distinguish `ctx_limit` from `max_tokens` in message metadata and empty-body notices.
+- **Web UI Japanese IME Enter Handling**:
+  - Fixed an IME confirmation bug in the Web UI `#prompt` textarea where browsers/IMEs firing `compositionend` before `keydown(Enter)` (such as macOS Safari/WebKit and Japanese IMEs) inserted a stray newline on the first Enter, and removed the 100ms post-composition dead zone so a rapid second Enter sends immediately without inserting a newline.
+
 ## [0.8.2] - 2026-12-18
 
 - **Apple M1 Pro 32 GB MoE Performance & `llama.cpp v1.2.0` + `DSpark` Upgrade**:

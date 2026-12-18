@@ -222,6 +222,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
             <label style="font-size:11.5px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.2" style="width:100%;margin-top:3px"></label>
             <label style="font-size:11.5px;color:var(--muted)">Max Tok <input id="maxTokInput" type="number" min="16" max="32768" step="64" value="4096" style="width:100%;margin-top:3px"></label>
           </div>
+          <div id="ctxHint" style="font-size:11px;color:var(--muted);line-height:1.35"></div>
           <label style="font-size:11.5px;color:var(--muted)">System Prompt
             <select id="sysPreset" style="width:100%;margin-top:3px">
               <option value="">None (Model Default)</option>
@@ -294,10 +295,31 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
   let threads = [];
   let activeThreadId = null;
   let loadedModels = [];
+  let modelCtxMap = {};
+  let telemetryCtx = 0;
   let attachments = [];
   let arenaMode = false;
   let aborters = [];
   let tpsHistory = [];
+
+  function getActiveCtx() {
+    return Number((modelSelect.value && modelCtxMap[modelSelect.value]) || telemetryCtx || 0);
+  }
+  function updateCtxHint() {
+    const el = $('ctxHint');
+    if (!el) return;
+    const ctx = getActiveCtx();
+    const mv = parseInt($('maxTokInput').value, 10);
+    if (ctx > 0 && Number.isFinite(mv) && mv > ctx) {
+      el.style.color = 'var(--warn)';
+      el.textContent = `Server context is ${ctx} tok; Max Tok (${mv}) is capped to remaining context. Restart with --ctx-size for more.`;
+    } else if (ctx > 0) {
+      el.style.color = 'var(--muted)';
+      el.textContent = `Context window: ${ctx} tok (prompt + output)`;
+    } else {
+      el.textContent = '';
+    }
+  }
 
   function esc(s) {
     return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -460,7 +482,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     return {think: m[1].trim(), body: raw.replace(m[0], '').trim()};
   }
 
-  function renderRichContent(container, text, reasoning, finishReason, isStreaming) {
+  function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit) {
     container.innerHTML = '';
     const parsed = splitThink(text);
     const thinkText = (reasoning ? reasoning + (parsed.think ? '\n' + parsed.think : '') : parsed.think).trim();
@@ -486,9 +508,15 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     if (!isStreaming && thinkText && !body.trim()) {
       const note = document.createElement('div');
       note.style.cssText = 'font-size:12px;color:var(--warn);margin-top:4px';
-      note.textContent = (finishReason === 'length')
-        ? 'Max Tok reached during thinking — increase Max Tok or set Thinking Budget (e.g. 256 / 1024).'
-        : 'No final response text was generated.';
+      if (finishReason === 'length' && hitContextLimit) {
+        const ctx = getActiveCtx();
+        const ctxLabel = ctx > 0 ? ' (' + ctx + ' tok)' : '';
+        note.textContent = 'Context window' + ctxLabel + ' reached during thinking: start a new chat, set Thinking Budget (e.g. 256 / 1024), or restart server with a larger --ctx-size.';
+      } else if (finishReason === 'length') {
+        note.textContent = 'Max Tok reached during thinking: increase Max Tok or set Thinking Budget (e.g. 256 / 1024).';
+      } else {
+        note.textContent = 'No final response text was generated.';
+      }
       container.appendChild(note);
       return;
     }
@@ -579,7 +607,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
           const body = document.createElement('div');
           body.className = 'msg-body';
           const streamingSide = isStreamingUpdate && idx === th.messages.length - 1;
-          renderRichContent(body, side.content || '', side.reasoning || '', side.finishReason || '', streamingSide);
+          renderRichContent(body, side.content || '', side.reasoning || '', side.finishReason || '', streamingSide, !!side.hitContextLimit);
           col.appendChild(head);
           col.appendChild(body);
           grid.appendChild(col);
@@ -643,7 +671,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       body.className = 'msg-body';
       const streamingMsg = isStreamingUpdate && idx === th.messages.length - 1;
       if (m.role === 'user') body.textContent = m.content || '';
-      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg);
+      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit);
       el.appendChild(head);
       el.appendChild(body);
       messagesEl.appendChild(el);
@@ -718,7 +746,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     if (tb !== 0) payload.answer_room = true;
 
     const t0 = performance.now();
-    let accText = '', accReason = '', chunkCount = 0, finishReason = '';
+    let accText = '', accReason = '', chunkCount = 0, finishReason = '', hitContextLimit = false;
     const res = await fetch('/v1/chat/completions', {
       method: 'POST', headers: apiHeaders(), body: JSON.stringify(payload), signal: aborter.signal
     });
@@ -739,6 +767,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
         if (d === '[DONE]') continue;
         try {
           const j = JSON.parse(d);
+          if (j.x_phollama_metrics && j.x_phollama_metrics.hit_context_limit) hitContextLimit = true;
           const ch = j.choices && j.choices[0];
           if (ch && ch.finish_reason) finishReason = ch.finish_reason;
           const delta = ch && ch.delta;
@@ -753,8 +782,8 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     }
     const sec = Math.max(0.01, (performance.now() - t0) / 1000);
     let meta = sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s';
-    if (finishReason === 'length') meta += ' · max_tokens';
-    return {content: accText, reasoning: accReason, meta, finishReason};
+    if (finishReason === 'length') meta += hitContextLimit ? ' · ctx_limit' : ' · max_tokens';
+    return {content: accText, reasoning: accReason, meta, finishReason, hitContextLimit};
   }
 
   async function runCompletion() {
@@ -851,12 +880,36 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
   };
   let imeComposing = false;
+  let imeEnterDuringComp = false;
+  let pendingPostCompEnter = false;
   let lastCompEnd = 0;
-  promptEl.addEventListener('compositionstart', () => { imeComposing = true; });
-  promptEl.addEventListener('compositionend', () => { imeComposing = false; lastCompEnd = performance.now(); });
+  promptEl.addEventListener('compositionstart', () => {
+    imeComposing = true;
+    imeEnterDuringComp = false;
+    pendingPostCompEnter = false;
+  });
+  promptEl.addEventListener('compositionend', () => {
+    imeComposing = false;
+    pendingPostCompEnter = !imeEnterDuringComp;
+    imeEnterDuringComp = false;
+    lastCompEnd = performance.now();
+  });
   promptEl.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.shiftKey) return;
-    if (e.isComposing || imeComposing || e.keyCode === 229 || (performance.now() - lastCompEnd) < 100) return;
+    if (e.key !== 'Enter') {
+      if (!e.isComposing && !imeComposing) pendingPostCompEnter = false;
+      return;
+    }
+    if (e.shiftKey) return;
+    if (e.isComposing || imeComposing) {
+      imeEnterDuringComp = true;
+      return;
+    }
+    if (e.keyCode === 229 || (pendingPostCompEnter && (performance.now() - lastCompEnd) < 50)) {
+      pendingPostCompEnter = false;
+      e.preventDefault();
+      return;
+    }
+    pendingPostCompEnter = false;
     e.preventDefault();
     send();
   });
@@ -881,7 +934,10 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
     if (tb > 0 && (!Number.isFinite(mv) || mv <= tb)) {
       $('maxTokInput').value = String(Math.min(32768, tb + 1024));
     }
+    updateCtxHint();
   };
+  $('maxTokInput').addEventListener('input', updateCtxHint);
+  modelSelect.addEventListener('change', updateCtxHint);
   $('arenaBtn').onclick = () => {
     arenaMode = !arenaMode;
     $('arenaBtn').classList.toggle('active-tab', arenaMode);
@@ -1071,6 +1127,10 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       const prevMain = modelSelect.value;
       const prevA = $('arenaModelA').value;
       const prevB = $('arenaModelB').value;
+      modelCtxMap = {};
+      (j.data || []).forEach(m => {
+        if (m && m.id) modelCtxMap[m.id] = Number(m.context_window || m.context_length || m.max_context_length || 0);
+      });
       loadedModels = (j.data || []).map(m => m.id);
       if (loadedModels.length) {
         const opts = loadedModels.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
@@ -1084,6 +1144,7 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       } else {
         modelSelect.innerHTML = '<option value="">No models loaded</option>';
       }
+      updateCtxHint();
       setStatus('online', 'Online');
     } catch (_) {
       setStatus('offline', 'Offline');
@@ -1116,6 +1177,8 @@ svg.spark{width:100%;height:50px;display:block;margin-top:6px;background:var(--p
       const t = await r.json();
       const eng = t.engine || {};
       const sys = t.system || {};
+      telemetryCtx = Number(eng.n_ctx_per_slot || 0);
+      updateCtxHint();
       const tps = Number(eng.last_decode_tps || 0);
       const drafted = Number(eng.total_drafted_tokens || 0);
       const accepted = Number(eng.total_accepted_draft_tokens || 0);
