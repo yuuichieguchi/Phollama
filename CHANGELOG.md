@@ -2,6 +2,24 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.2] - 2026-12-18
+
+- **Apple M1 Pro 32 GB MoE Performance & `llama.cpp v1.2.0` + `DSpark` Upgrade**:
+  - Upgraded the bundled `llama.cpp` backend to `v1.2.0` with native `DSpark` speculative draft support, Metal UMA zero-copy MoE streaming (`pread` into shared `MTLBuffer` slots), persistent `PHMC0002` frequency-ranked hot-expert tier, and calibrated `SQRT_SOFTPLUS` cache-aware router bias (`--moe-cache-aware`).
+  - Cold 3-turn `Phollama serve --tui` benchmark on local **Apple M1 Pro 32 GB Unified Memory** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, `475.3 GiB` native SafeTensors on external USB HDD + local NVMe `.phmc`, `--dense-quant q4_k --moe-cache-mib 10240 --ctx-size 2048 --batch-size 256 --no-spec-ngram --moe-cache-aware --tui`):
+    - **3-turn average decode: `2.90 tok/s`** (Turn 1: `2.65 tok/s`, Turn 2: `2.76 tok/s`, Turn 3: `3.29 tok/s`), **`2.38x` faster** than baseline (`1.22 tok/s`) with loop-free 3-turn completions and exact Turn 3 math reasoning (`11:30 AM`).
+    - **Total 3-turn prefill: `36.95 s`** (Turn 1: `4.71 s`, Turn 2: `12.18 s`, Turn 3: `20.05 s`), **`6.08x` faster** than baseline (`224.67 s`), `Process Mem 15.81 GiB` (`RSS 15.60 GiB`, Peak RSS `16,130.53 MiB`), `Swap -8.00 MiB` (zero swap).
+- **Web UI Markdown Rendering (#5)**:
+  - Added dependency-free, XSS-safe Markdown rendering (`renderMarkdown` / `mdInline`) outside fenced code blocks for headings, bold, italic, strikethrough, inline code, tables, ordered and unordered lists, blockquotes, horizontal rules, and `http(s)://` links.
+- **Graceful GPU VRAM Fallback & Device Visibility (#4)**:
+  - `LlamaEngine` now degrades gracefully when full context allocation exceeds VRAM (reducing `--parallel` slots first, then trying partial GPU layer offload) before falling back to CPU with a clear warning, without poisoning GPU offload for models loaded later in the same server process.
+  - Effective `gpu_layers` and active parallel slots are now displayed in the `Phollama serve` startup banner and the Web UI Live Telemetry badge (`gpuBadge`). Added `make CUDA=1 -j` support and low-VRAM `--parallel 1` documentation.
+- **IEEE 754 `fp32 -> fp16` Rounding Carry Fix (#2)**:
+  - Unified `fp32_to_fp16` and `f32_to_f16` on an exact IEEE 754 round-to-nearest-even encoder that preserves mantissa-to-exponent rounding carries, bumped the converted-GGUF cache fingerprint (`gguf_conv_v2_ieee_f16`), and added exhaustive round-trip and `Q2_K` scale carry tests.
+- **Linux GCC 13 & CUDA Test Suite Compatibility (#1, #3)**:
+  - Added missing `<climits>` include in `src/updater.cpp` for Linux GCC 13 builds (`PATH_MAX`).
+  - Fixed Linux x86-64 + CUDA test suite compatibility (zeroed control/EOG rows in synthetic GGUF test models, `ggml_backend_dev_supports_op` guard for Apple MLX native-op tests on non-Metal GPUs, and relative GPU `MUL_MAT_ID` tolerance for `q8_1`-quantized activations).
+
 ## [0.8.1] - 2026-12-17
 
 - **`--moe-cache-aware` Guarded Cache-Aware MoE Routing**: Added opt-in `--moe-cache-aware` (and `--no-moe-cache-aware`) flag enabling Edge-Exact + Guarded Soft L1/L2 Router Bias (`mode 4`: full exact routing on early edge layers, L1-full warmup guard, no consecutive-layer skips, per-token skip cap). Default top-k routing remains untouched when the flag is omitted.
