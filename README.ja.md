@@ -10,9 +10,7 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 ![Phollama の Web UI で会話し、コードを表示する様子](assets/phollama-demo.gif)
 
-*外付け USB SSD を接続した M1 Pro 搭載 Mac（メモリ 32 GB）での等速デモです。
-ブラウザでの2ターンの操作を収録しています。
-対話速度の公式計測には、[ベンチマークガイド](docs/BENCHMARKS.md) に記載したターミナルでの英語3ターンの会話を使います。*
+*組み込み Web UI の紹介アニメーション（32 GB M1 Pro Mac + 外付け USB HDD [~50-70 MB/s] + ローカル NVMe キャッシュ上での 475.3 GiB DeepSeek-V4.1-Flash-1214 実測値: 3ターン平均 2.90 tok/s、3ターン合計プリフィル 36.95 s、スワップゼロ）。対話速度の公式計測手順は [ベンチマークガイド](docs/BENCHMARKS.md) を参照してください。*
 
 ## Phollama を選ぶ理由
 

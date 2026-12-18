@@ -8,7 +8,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 ![Phollama 内置 Web UI 对话与代码展示](assets/phollama-demo.gif)
 
-*这段演示以原速展示了在 M1 Pro Mac（32 GB 内存，外置 USB SSD）上的两轮浏览器对话。正式的对话性能测试在终端中使用三轮英文对话，详见[基准测试指南](docs/BENCHMARKS.md)。*
+*内置 Web UI 功能概览（展示 32 GB M1 Pro Mac + 外置 USB HDD [~50-70 MB/s] + 本地 NVMe 缓存运行 475.3 GiB DeepSeek-V4.1-Flash-1214 的实测数据：三轮平均解码 2.90 tok/s、三轮冷预填充总计 36.95 s、零交换）。正式终端三轮英文对话测试流程详见[基准测试指南](docs/BENCHMARKS.md)。*
 
 ## 为什么选择 Phollama？
 

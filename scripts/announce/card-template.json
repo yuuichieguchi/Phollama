@@ -18,13 +18,14 @@
       "title": "DeepSeek-V4.1-Flash-1214",
       "lines": [
         "Apple M1 Pro · 32 GB Unified Memory",
-        "475.3 GiB SafeTensors · llama.cpp v1.2.0"
+        "Storage: External USB HDD (~50-70 MB/s)",
+        "475.3 GiB SafeTensors + Local NVMe .phmc"
       ]
     }
   },
   "sectionBar": {
-    "left": "Cold 3-Turn SSE Comparison vs v0.8.2",
-    "right": "--moe-cache-mib 10240 --tui"
+    "left": "Cold 3-Turn Benchmark on USB HDD (vs v0.8.2)",
+    "right": "M1 Pro 32 GB · --moe-cache-mib 10240 --tui"
   },
   "cards": [
     {

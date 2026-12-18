@@ -5,7 +5,7 @@
  * Uses headless Google Chrome (CDP) + ffmpeg. Zero npm dependencies.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,11 +18,39 @@ const DEFAULT_CHROME_CANDIDATES = [
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
 ];
 
+function parseScenarioSemver(name) {
+  const m = /^v(\d+)\.(\d+)\.(\d+)(?:-[^.]+)?\.json$/.exec(name);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function findLatestScenario(scriptDir) {
+  const entries = fs.readdirSync(scriptDir);
+  const candidates = [];
+  for (const entry of entries) {
+    const ver = parseScenarioSemver(entry);
+    if (ver) {
+      candidates.push({ file: path.join(scriptDir, entry), ver });
+    }
+  }
+  if (candidates.length === 0) {
+    return path.join(scriptDir, 'v0.8.0.json');
+  }
+  candidates.sort((a, b) => {
+    for (let i = 0; i < 3; i += 1) {
+      if (a.ver[i] !== b.ver[i]) return b.ver[i] - a.ver[i];
+    }
+    return b.file.localeCompare(a.file);
+  });
+  return candidates[0].file;
+}
+
 function parseArgs(argv) {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const args = {
-    config: path.join(scriptDir, 'v0.8.0.json'),
+    config: findLatestScenario(scriptDir),
     out: '',
+    outGif: '',
     fps: 0,
     noCamera: false,
   };
@@ -32,13 +60,15 @@ function parseArgs(argv) {
       args.config = argv[++i];
     } else if (a === '--out' && i + 1 < argv.length) {
       args.out = argv[++i];
+    } else if (a === '--out-gif' && i + 1 < argv.length) {
+      args.outGif = argv[++i];
     } else if (a === '--fps' && i + 1 < argv.length) {
       args.fps = Number(argv[++i]);
     } else if (a === '--no-camera') {
       args.noCamera = true;
     } else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: render-webui-chat.mjs --config <scenario.json> [--out <out.mp4>] [--fps <int>] [--no-camera]',
+        'Usage: render-webui-chat.mjs --config <scenario.json> [--out <out.mp4>] [--out-gif <out.gif>] [--fps <int>] [--no-camera]',
       );
       process.exit(0);
     } else if (!a.startsWith('-')) {
@@ -55,6 +85,27 @@ function resolveChromeBinary() {
     if (fs.existsSync(cand)) return cand;
   }
   throw new Error('Google Chrome binary not found');
+}
+
+function encodeGifPass(ffmpeg, mp4Path, gifPath, w, h, gifFps, maxColors) {
+  const res = spawnSync(
+    ffmpeg,
+    [
+      '-y',
+      '-i',
+      mp4Path,
+      '-vf',
+      `fps=${gifFps},scale=${w}:${h}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=${maxColors}:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`,
+      '-loop',
+      '0',
+      gifPath,
+    ],
+    { stdio: 'pipe', encoding: 'utf8' },
+  );
+  if (res.status !== 0) {
+    throw new Error(`ffmpeg GIF failed (${res.status}):\n${res.stderr}`);
+  }
+  return fs.statSync(gifPath).size;
 }
 
 function resolveFfmpegBinary() {
@@ -1322,6 +1373,25 @@ async function main() {
     fs.renameSync(`${outMp4}.tmp`, outMp4);
     const sz = fs.statSync(outMp4).size;
     console.log(`[announce] Wrote ${outMp4} (${(sz / 1048576).toFixed(2)} MiB)`);
+
+    const gifTarget = args.outGif || cfg.outputGif || '';
+    if (gifTarget) {
+      const outGif = path.resolve(gifTarget);
+      const tmpGif = path.join(workRoot, 'output.gif');
+      let gifSize = encodeGifPass(ffmpeg, tmpMp4, tmpGif, 1080, 608, 13, 128);
+      if (gifSize > 6 * 1024 * 1024) {
+        console.log(`[announce] GIF ${(gifSize / 1048576).toFixed(2)} MiB > 6 MiB, retrying at 960x540 @ 12fps...`);
+        gifSize = encodeGifPass(ffmpeg, tmpMp4, tmpGif, 960, 540, 12, 96);
+      }
+      if (gifSize > 6.5 * 1024 * 1024) {
+        console.log(`[announce] GIF ${(gifSize / 1048576).toFixed(2)} MiB > 6.5 MiB, retrying at 864x486 @ 11fps...`);
+        gifSize = encodeGifPass(ffmpeg, tmpMp4, tmpGif, 864, 486, 11, 80);
+      }
+      fs.mkdirSync(path.dirname(outGif), { recursive: true });
+      fs.copyFileSync(tmpGif, `${outGif}.tmp`);
+      fs.renameSync(`${outGif}.tmp`, outGif);
+      console.log(`[announce] Wrote ${outGif} (${(gifSize / 1048576).toFixed(2)} MiB)`);
+    }
   } finally {
     if (cdp) cdp.close();
     if (ffmpegChild && ffmpegChild.exitCode === null && ffmpegChild.signalCode === null) {

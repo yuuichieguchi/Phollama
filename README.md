@@ -8,7 +8,7 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ![Phollama Web UI showing a conversation and code output](assets/phollama-demo.gif)
 
-*Web UI demo recorded at 1.0× on an M1 Pro Mac with 32 GB of memory and an external USB SSD. The demo shows two browser prompts. See the [benchmark guide](docs/BENCHMARKS.md) for the separate three-turn terminal chat protocol.*
+*Embedded Web UI overview showcasing 475.3 GiB DeepSeek-V4.1-Flash-1214 metrics from a 32 GB M1 Pro Mac + external USB HDD (~50-70 MB/s) + local NVMe cache (2.90 tok/s 3-turn avg decode, 36.95 s 3-turn cold prefill, zero swap). See the [benchmark guide](docs/BENCHMARKS.md) for the cold three-turn terminal chat protocol.*
 
 ## Why Phollama?
 

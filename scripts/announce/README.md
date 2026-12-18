@@ -43,3 +43,11 @@ When no config argument is passed, `scripts/announce-card.sh` automatically sele
 - `footer`: `command`, `typingWindow` (`[startSec, endSec]`), `cursorStopSec`, `platforms`, `leftMeta`, and `rightMeta`.
 
 All benchmark metrics placed in `card-v<VER>.json` must match the verbatim output of the official cold 3-turn `--tui` gate.
+
+## Web UI Chat Overview Video & README GIF (`announce-video.sh`)
+
+Renders a 1080p MP4 (and optional adaptive `<= 6 MiB` GIF via `--out-gif`) featuring the embedded Web UI camera pan-and-zoom walkthrough (`scripts/announce/render-webui-chat.mjs`):
+
+```bash
+./scripts/announce-video.sh scripts/announce/v0.8.2.json --out-gif assets/phollama-demo.gif
+```

@@ -1,0 +1,93 @@
+{
+  "version": "0.8.2",
+  "output": "dist/announce/phollama-v0.8.2-announce.mp4",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "outroHoldSec": 3.8,
+  "camera": {
+    "enabled": true,
+    "typingZoom": 1.54,
+    "replyZoom": 1.44,
+    "smoothness": 6.5,
+    "outroPullbackSec": 1.2,
+    "outroSettleSec": 0.6
+  },
+  "header": {
+    "badgeVersion": "v0.8.2",
+    "statusLabel": "Online",
+    "extraBadge": "M1 Pro 32 GB · USB HDD + NVMe Cache",
+    "modelName": "DeepSeek-V4.1-Flash-1214"
+  },
+  "sidebar": {
+    "activeThread": "Phollama v0.8.2 Release 🚀",
+    "pastThreads": [
+      "475.3 GiB SafeTensors 32GB",
+      "Web UI Markdown & CUDA (#1-#5)"
+    ]
+  },
+  "hud": {
+    "metricsTitle": "Verified Metrics",
+    "metricsBadge": "M1 Pro 32 GB",
+    "metrics": [
+      { "label": "3-Turn Decode", "value": "2.90 tok/s", "tone": "ok" },
+      { "label": "3-Turn Prefill", "value": "36.95 s", "tone": "ok" },
+      { "label": "Process Mem", "value": "15.81 GiB", "tone": "ok" },
+      { "label": "Swap Delta", "value": "-8.00 MiB", "tone": "ok" }
+    ],
+    "sparkNote": "USB HDD (~50-70 MB/s) + Local NVMe .phmc: 20.3x decode · >65.6x prefill vs v0.8.1",
+    "configTitle": "Runtime Config",
+    "configRows": [
+      { "label": "Weights Drive", "value": "USB HDD (50-70)" },
+      { "label": "Hot Tier", "value": "NVMe .phmc" },
+      { "label": "Model Size", "value": "475.3 GiB" },
+      { "label": "--moe-cache-mib", "value": "10240 (UMA)" },
+      { "label": "Unit + Metal GPU", "value": "36 / 36 Passed", "tone": "ok" }
+    ],
+    "repoTitle": "Repository & Binaries",
+    "repoUrl": "https://github.com/yuuichieguchi/Phollama",
+    "repoNote": "macOS arm64, Windows x86-64 & Linux CUDA on GitHub Releases"
+  },
+  "turns": [
+    {
+      "user": "Wait, Phollama v0.8.2 runs 475.3 GiB DeepSeek-V4.1-Flash-1214 on a 32 GB M1 Pro?!",
+      "assistantName": "DeepSeek-V4.1-Flash-1214",
+      "assistantSub": "Phollama v0.8.2",
+      "think": "Metal UMA zero-copy MoE streaming + PHMC0002 NVMe hot-expert tier + DSpark MTP draft + SQRT_SOFTPLUS routing -> 15.81 GiB Process Mem, zero swap.",
+      "reply": "Yep, zero GGUF conversion needed! Phollama streams MXFP4 experts straight from an external USB HDD (~50-70 MB/s) with local NVMe hot-tier caching and Q4_K dense weights.\nVerified on M1 Pro 32 GB: 15.81 GiB Process Mem · Swap -8.00 MiB (zero swap).",
+      "doneStatus": "VERIFIED · ZERO SWAP",
+      "userTypeSec": 1.35,
+      "sendHoldSec": 0.25,
+      "thinkSec": 1.50,
+      "replySec": 3.45,
+      "pauseAfterSec": 0.25
+    },
+    {
+      "user": "How much faster is v0.8.2 on that 32 GB Mac?",
+      "assistantName": "DeepSeek-V4.1-Flash-1214",
+      "assistantSub": "Phollama v0.8.2",
+      "reply": "Streaming from a USB HDD (~50-70 MB/s) + local NVMe cache, cold 3-turn chat jumped 20.3x in decode (0.14 -> 2.90 tok/s avg) and >65.6x in prefill (>2,424.95 s -> 36.95 s total; 132.6x on Turn 1) vs v0.8.1!\nPlus Web UI Markdown, GPU VRAM fallback, exact FP16 carries & Linux/CUDA fixes.",
+      "doneStatus": "20.3X DECODE · >65.6X PREFILL",
+      "userTypeSec": 1.00,
+      "sendHoldSec": 0.25,
+      "replySec": 4.50,
+      "pauseAfterSec": 0.25
+    },
+    {
+      "user": "Awesome! Give me the commands to run it right now.",
+      "assistantName": "DeepSeek-V4.1-Flash-1214",
+      "assistantSub": "Phollama v0.8.2",
+      "code": {
+        "header": "sh · M1 Pro 32 GB (Zero GGUF Conversion)",
+        "content": "Phollama pull deepseek-v4.1-flash\nPhollama serve \"$PHOLLAMA_MODELS\"/DeepSeek-V4.1-Flash-1214 \\\n  --dense-quant q4_k --moe-cache-mib 10240 --moe-cache-aware --tui"
+      },
+      "tail": "Single C++20 binary for macOS arm64, Windows x86-64 & Linux CUDA:",
+      "ctaUrl": "https://github.com/yuuichieguchi/Phollama",
+      "doneStatus": "READY TO RUN",
+      "userTypeSec": 1.00,
+      "sendHoldSec": 0.25,
+      "codeSec": 2.25,
+      "tailSec": 1.35
+    }
+  ]
+}
