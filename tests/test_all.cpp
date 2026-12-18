@@ -7445,14 +7445,15 @@ void test_deepseek_v41_math_and_formats(const std::string& tmp_dir) {
             CHECK(tr.applied);
             CHECK(lo.cpu_moe);
             CHECK(lo.moe_quant == "none");
-            CHECK(lo.dense_quant == "q8_0");
-            CHECK(lo.moe_cache_mib == 8192);
+            CHECK(lo.dense_quant == "q4_k");
+            CHECK(lo.moe_cache_mib == 10240);
+            CHECK(lo.moe_cache_aware);
             CHECK(lo.lazy_mode == "on");
             CHECK(lo.cache_type_k == "q8_0");
             CHECK(lo.cache_type_v == "q8_0");
             CHECK(lo.n_parallel == 1);
             CHECK(lo.context_size == 4096);
-            CHECK(lo.n_batch == 32);
+            CHECK(lo.n_batch == 256);
         }
         {
             phollama::EngineLoadOptions lo;

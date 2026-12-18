@@ -1083,22 +1083,49 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         uint64_t total_ram = 0;
         query_system_ram_bytes(avail_ram, total_ram);
         const bool dspark_pending = want_dspark_native || !opts_.draft_model_path.empty();
-        const size_t kReserveBytes  = dspark_pending ? (3456ULL * 1024ULL * 1024ULL) : (3072ULL * 1024ULL * 1024ULL);
+        // When a draft model (e.g. DSpark) is pending, reserve OS/runtime headroom (3.0 GiB)
+        // plus draft dense weights, KV/scheduler workspace, and minimum draft MoE cache (~1.5 GiB)
+        // so the target clamp does not starve draft context allocation on 32 GiB UMA systems.
+        const size_t kReserveBytes    = dspark_pending ? (5632ULL * 1024ULL * 1024ULL) : (3072ULL * 1024ULL * 1024ULL);
+        const size_t kGpuReserveBytes = dspark_pending ? (2560ULL * 1024ULL * 1024ULL) : (1024ULL * 1024ULL * 1024ULL);
         constexpr size_t kMinCacheBytes = 2048ULL * 1024ULL * 1024ULL;
         constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
+        size_t safe_cap = active_moe_bytes;
         if (avail_ram > 0) {
-            const size_t safe_cap = (avail_ram > kReserveBytes)
+            const size_t ram_cap = (avail_ram > kReserveBytes)
                 ? std::max<size_t>(kMinCacheBytes, (size_t) ((avail_ram - kReserveBytes) & ~(kAlignBytes - 1ULL)))
                 : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
-            if (active_moe_bytes > safe_cap) {
-                std::fprintf(stderr,
-                    "[phollama] macOS UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, reserve %.1f GiB) for zero swap\n",
-                    (unsigned long long) (active_moe_bytes / (1024ULL * 1024ULL)),
-                    (unsigned long long) (safe_cap / (1024ULL * 1024ULL)),
-                    (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
-                    (double) kReserveBytes / (1024.0 * 1024.0 * 1024.0));
-                active_moe_bytes = safe_cap;
+            safe_cap = std::min(safe_cap, ram_cap);
+        }
+        size_t min_gpu_free_target = std::numeric_limits<size_t>::max();
+        for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                size_t free_b = 0;
+                size_t total_b = 0;
+                ggml_backend_dev_memory(dev, &free_b, &total_b);
+                if (total_b > 0 && free_b < min_gpu_free_target) {
+                    min_gpu_free_target = free_b;
+                }
             }
+        }
+        if (min_gpu_free_target != std::numeric_limits<size_t>::max()) {
+            const size_t gpu_cap = (min_gpu_free_target > kGpuReserveBytes)
+                ? std::max<size_t>(kMinCacheBytes, (size_t) ((min_gpu_free_target - kGpuReserveBytes) & ~(kAlignBytes - 1ULL)))
+                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
+            safe_cap = std::min(safe_cap, gpu_cap);
+        }
+        if (active_moe_bytes > safe_cap) {
+            std::fprintf(stderr,
+                "[phollama] macOS UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, gpu_free %.1f GiB, reserve %.1f GiB) for zero swap\n",
+                (unsigned long long) (active_moe_bytes / (1024ULL * 1024ULL)),
+                (unsigned long long) (safe_cap / (1024ULL * 1024ULL)),
+                (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
+                (min_gpu_free_target != std::numeric_limits<size_t>::max())
+                    ? (double) min_gpu_free_target / (1024.0 * 1024.0 * 1024.0)
+                    : -1.0,
+                (double) kReserveBytes / (1024.0 * 1024.0 * 1024.0));
+            active_moe_bytes = safe_cap;
         }
     }
 #endif
@@ -1412,9 +1439,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     uint64_t draft_avail_ram = 0;
                     uint64_t draft_total_ram = 0;
                     query_system_ram_bytes(draft_avail_ram, draft_total_ram);
+                    // Target already reserved DSpark dense/compute/cache headroom; keep a 2.0 GiB OS floor
+                    // here so draft allocation is not starved by target compute buffers on 32 GiB UMA.
                     const size_t draft_ram_floor = large_target_moe
-                                                       ? (4608ULL * 1024ULL * 1024ULL)
-                                                       : std::min<size_t>(4608ULL * 1024ULL * 1024ULL,
+                                                       ? (2048ULL * 1024ULL * 1024ULL)
+                                                       : std::min<size_t>(2048ULL * 1024ULL * 1024ULL,
                                                                           std::max<size_t>(256ULL * 1024ULL * 1024ULL, active_moe_bytes * 2));
                     if (draft_avail_ram > 0) {
                         const size_t ram_cap = (draft_avail_ram > draft_ram_floor)
@@ -1500,7 +1529,23 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     model_ = nullptr;
                     throw std::runtime_error("Failed to create draft llama_context for: " + opts_.draft_model_path);
                 }
-                std::fprintf(stderr, "[phollama] WARNING: could not allocate DSpark draft context; continuing without DSpark\n");
+                uint64_t dbg_avail = 0, dbg_total = 0;
+                query_system_ram_bytes(dbg_avail, dbg_total);
+                size_t dbg_gpu_free = 0;
+                for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        size_t fb = 0, tb = 0;
+                        ggml_backend_dev_memory(dev, &fb, &tb);
+                        if (tb > 0 && (dbg_gpu_free == 0 || fb < dbg_gpu_free)) dbg_gpu_free = fb;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[phollama] WARNING: could not allocate DSpark draft context (req_draft_moe=%llu MiB, avail_ram=%.1f GiB, gpu_free=%.1f GiB, requires_moe_cache=%d); continuing without DSpark\n",
+                             (unsigned long long) (req_draft_moe / (1024ULL * 1024ULL)),
+                             (double) dbg_avail / (1024.0 * 1024.0 * 1024.0),
+                             (double) dbg_gpu_free / (1024.0 * 1024.0 * 1024.0),
+                             dspark_requires_moe_cache ? 1 : 0);
             } else {
                 draft_n_batch_ = std::min(llama_n_batch(draft_ctx_), llama_n_ubatch(draft_ctx_));
                 draft_n_ctx_per_slot_ = d_per_slot;
@@ -3061,9 +3106,12 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
             return false;
         }
         if (cost_aware_gate) {
+            // Expected-value draft cutoff for external-storage MoE:
+            // drafting an extra token adds marginal cold-expert load latency (~0.35-0.42x single-token step),
+            // so stop extending once marginal survival probability falls below the break-even ratio.
             cum_surv *= conf_val;
-            const float step_min = (prop_count == 0) ? 0.05f : ((prop_count <= 2) ? 0.08f : 0.14f);
-            return (conf_val < step_min) || (cum_surv < 0.025f);
+            const float step_min = (prop_count == 0) ? 0.35f : ((prop_count <= 2) ? 0.32f : 0.40f);
+            return (conf_val < step_min) || (cum_surv < 0.25f);
         }
         return (dspark_p_min_ > 0.0f && conf_val < dspark_p_min_);
     };

@@ -3063,13 +3063,17 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
         if (!explicit_opts.dense_quant && total_ram_bytes <= 40ULL * kGiB &&
             (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
-            lopts.dense_quant = "q8_0";
-            applied_items.push_back("--dense-quant q8_0");
+            lopts.dense_quant = "q4_k";
+            applied_items.push_back("--dense-quant q4_k");
         }
         if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
             const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
-            lopts.moe_cache_mib = std::clamp<size_t>(total_ram_mib / 4u, 2048u, 8192u);
+            lopts.moe_cache_mib = std::clamp<size_t>((total_ram_mib * 5u) / 16u, 2048u, 10240u);
             applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
+        }
+        if (!explicit_opts.moe_cache_aware && !lopts.moe_cache_aware) {
+            lopts.moe_cache_aware = true;
+            applied_items.push_back("--moe-cache-aware");
         }
         if (!explicit_opts.moe_cache_cpu_share) {
             lopts.moe_cache_cpu_share = 0.5f;
@@ -3096,9 +3100,9 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             lopts.context_size = 4096u;
             applied_items.push_back("--ctx-size 4096");
         }
-        if (!explicit_opts.n_batch && lopts.n_batch > 32) {
-            lopts.n_batch = 32u;
-            applied_items.push_back("--batch-size 32");
+        if (!explicit_opts.n_batch && lopts.n_batch > 256) {
+            lopts.n_batch = 256u;
+            applied_items.push_back("--batch-size 256");
         }
     } else if (is_safetensors_origin && weight_bytes * 100ULL >= total_ram_bytes * 60ULL) {
         const bool user_moe_strategy = explicit_opts.moe_quant || explicit_opts.cpu_moe ||
