@@ -8,6 +8,7 @@
 #include "phollama/llama_engine.hpp"
 #include "phollama/mcp.hpp"
 #include "phollama/model_chat_profile.hpp"
+#include "phollama/model_convert_profile.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/pull.hpp"
@@ -9908,6 +9909,225 @@ void test_model_chat_profiles() {
     }
 }
 
+void test_model_convert_profiles() {
+    std::cout << "[42/42] Testing ModelConvertProfile extraction & snapshots...\n";
+    using namespace phollama;
+
+    struct RecordingKvSink final : public GgufKvSink {
+        std::map<std::string, std::string> strs;
+        std::map<std::string, uint32_t> u32s;
+        std::map<std::string, int32_t> i32s;
+        std::map<std::string, float> f32s;
+        std::map<std::string, bool> bools;
+        std::map<std::string, std::vector<int32_t>> arr_i32s;
+        std::map<std::string, std::vector<uint32_t>> arr_u32s;
+        std::map<std::string, std::vector<uint64_t>> arr_u64s;
+        std::map<std::string, std::vector<uint8_t>> arr_bools;
+
+        void add_kv_string(std::string_view k, std::string_view v) override { strs[std::string(k)] = std::string(v); }
+        void add_kv_u32(std::string_view k, uint32_t v) override { u32s[std::string(k)] = v; }
+        void add_kv_i32(std::string_view k, int32_t v) override { i32s[std::string(k)] = v; }
+        void add_kv_f32(std::string_view k, float v) override { f32s[std::string(k)] = v; }
+        void add_kv_bool(std::string_view k, bool v) override { bools[std::string(k)] = v; }
+        void add_kv_array_str(std::string_view, const std::vector<std::string>&) override {}
+        void add_kv_array_f32(std::string_view, const std::vector<float>&) override {}
+        void add_kv_array_i32(std::string_view k, const std::vector<int32_t>& v) override { arr_i32s[std::string(k)] = v; }
+        void add_kv_array_u32(std::string_view k, const std::vector<uint32_t>& v) override { arr_u32s[std::string(k)] = v; }
+        void add_kv_array_u64(std::string_view k, const std::vector<uint64_t>& v) override { arr_u64s[std::string(k)] = v; }
+        void add_kv_array_bool(std::string_view k, const std::vector<uint8_t>& v) override { arr_bools[std::string(k)] = v; }
+    };
+
+    // 1. resolve_convert_arch_name coverage
+    {
+        auto make_cfg = [](const char* arch_cls, const char* model_type) {
+            JsonObject obj;
+            if (arch_cls) obj["architectures"] = JsonArray{JsonValue(arch_cls)};
+            if (model_type) obj["model_type"] = model_type;
+            return JsonValue(std::move(obj));
+        };
+        const JsonValue empty_tcfg = JsonValue(JsonObject{});
+        CHECK(resolve_convert_arch_name(make_cfg("DeepseekV41ForCausalLM", nullptr), empty_tcfg) == "deepseek41");
+        CHECK(resolve_convert_arch_name(make_cfg("Qwen4MoeForCausalLM", nullptr), empty_tcfg) == "qwen4exp");
+        CHECK(resolve_convert_arch_name(make_cfg("Qwen3_5MoeForConditionalGeneration", nullptr), empty_tcfg) == "qwen35moe");
+        CHECK(resolve_convert_arch_name(make_cfg("Qwen3_5ForCausalLM", nullptr), empty_tcfg) == "qwen35");
+        CHECK(resolve_convert_arch_name(make_cfg("Gemma4ForConditionalGeneration", nullptr), empty_tcfg) == "gemma4");
+        CHECK(resolve_convert_arch_name(make_cfg("Gemma3ForCausalLM", nullptr), empty_tcfg) == "gemma3");
+        CHECK(resolve_convert_arch_name(make_cfg("Gemma2ForCausalLM", nullptr), empty_tcfg) == "gemma2");
+        CHECK(resolve_convert_arch_name(make_cfg("Qwen3MoeForCausalLM", nullptr), empty_tcfg) == "qwen3moe");
+        CHECK(resolve_convert_arch_name(make_cfg("Qwen3ForCausalLM", nullptr), empty_tcfg) == "qwen3");
+        CHECK(resolve_convert_arch_name(make_cfg("Qwen2ForCausalLM", nullptr), empty_tcfg) == "qwen2");
+        CHECK(resolve_convert_arch_name(make_cfg("LlamaForCausalLM", nullptr), empty_tcfg) == "llama");
+        CHECK(resolve_convert_arch_name(JsonValue(JsonObject{}), make_cfg(nullptr, "gemma4_unified_text")) == "gemma4");
+    }
+
+    // 2. DeepSeek-V4.1 convert profile
+    {
+        const auto& p = get_model_convert_profile("deepseek41");
+        CHECK(p.name() == "deepseek41");
+        CHECK(p.tokenizer_pre_name(false) == "deepseek-v3");
+        CHECK(p.classify_control_token("<｜System｜>") == ConvertTokenClass::Control);
+        CHECK(p.classify_control_token("｜DSML｜") == ConvertTokenClass::Default);
+        CHECK(p.default_kv_heads(64) == 1);
+        CHECK(p.supports_ple_sharded_table() == true);
+        CHECK(p.non_native_ple_always_bf16() == true);
+        CHECK(p.extra_embed_tensor_name() == "embed.weight");
+        CHECK(p.extra_lm_head_tensor_name() == "head.weight");
+        CHECK(p.uses_dsv41_layer_layout() == true);
+        CHECK(p.supports_dspark_draft() == true);
+        CHECK(p.auto_moe_quant_override() == "none");
+
+        ConvertLayerTailMapping m;
+        CHECK(p.lookup_custom_layer_tail("attn.wo_b.weight", m) == true);
+        CHECK(std::string(m.gguf_suffix) == "attn_output_b.weight");
+        CHECK(m.is_norm == false);
+        CHECK(p.lookup_custom_layer_tail("ffn.gate.weight", m) == true);
+        CHECK(m.is_gate == true);
+        CHECK(p.lookup_custom_layer_tail("unknown.weight", m) == false);
+
+        JsonObject cfg_obj;
+        cfg_obj["qk_rope_head_dim"] = 64;
+        cfg_obj["engram_layer_ids"] = JsonArray{JsonValue(1), JsonValue(5)};
+        cfg_obj["compress_ratios"] = JsonArray{JsonValue(4), JsonValue(0)};
+        JsonObject rs_obj;
+        rs_obj["rope_type"] = "yarn";
+        rs_obj["factor"] = 2.0;
+        rs_obj["original_max_position_embeddings"] = 4096;
+        const JsonValue cfg(std::move(cfg_obj));
+        const JsonValue tcfg(JsonObject{});
+        const JsonValue rp(std::move(rs_obj));
+
+        ConvertMetadataInput in;
+        in.arch = "deepseek41";
+        in.config = &cfg;
+        in.text_config = &tcfg;
+        in.rope_params = &rp;
+        in.n_layers = 2;
+        in.n_heads = 16;
+        in.n_kv_heads = 1;
+        in.n_ff = 2048;
+        in.head_dim = 128;
+
+        RecordingKvSink sink;
+        ConvertMetadataOutputs out;
+        p.write_attention_and_rope_kv(sink, in);
+        p.write_arch_extra_kv(sink, in, out);
+        CHECK(sink.u32s["deepseek41.rope.dimension_count"] == 64u);
+        CHECK(sink.strs["deepseek41.rope.scaling.type"] == "yarn");
+        CHECK(sink.u32s["deepseek41.rope.scaling.original_context_length"] == 4096u);
+        CHECK(out.engram_layers.size() == 2);
+        p.write_post_tokenizer_kv(sink, in, out, {1, 2, 3});
+        CHECK(sink.arr_i32s["deepseek41.engram.token_map"] == (std::vector<int32_t>{1, 2, 3}));
+        CHECK(sink.arr_u64s["deepseek41.ple.head_vocab_sizes"].size() > 0);
+    }
+
+    // 3. Qwen4Exp, Qwen3.5 / Qwen3.5-MoE, Qwen3-MoE, Qwen2
+    {
+        const auto& pq4 = get_model_convert_profile("qwen4exp");
+        CHECK(pq4.name() == "qwen4exp");
+        CHECK(pq4.tokenizer_pre_name(true) == "qwen4");
+        CHECK(pq4.tokenizer_pre_name(false) == "qwen35");
+        CHECK(pq4.norm_plus_one_policy() == NormPlusOnePolicy::Always);
+        CHECK(pq4.uses_post_attention_norm_name() == false);
+        CHECK(pq4.supports_ple_sharded_table() == true);
+        CHECK(pq4.non_native_ple_always_bf16() == false);
+        CHECK(pq4.supports_mtp_global_tensors() == true);
+
+        JsonObject q4_cfg;
+        q4_cfg["mtp_num_hidden_layers"] = 2;
+        q4_cfg["indexer_n_heads"] = 6;
+        q4_cfg["indexer_head_dim"] = 96;
+        JsonObject q4_tcfg;
+        q4_tcfg["layer_types"] = JsonArray{JsonValue("linear_attention"), JsonValue("full_attention")};
+        q4_tcfg["ple_layer_ids"] = JsonArray{JsonValue(2)};
+        const JsonValue cfg_v(std::move(q4_cfg));
+        const JsonValue tcfg_v(std::move(q4_tcfg));
+        const JsonValue rope_v(JsonObject{});
+        CHECK(pq4.detect_mtp_layers(cfg_v, tcfg_v, true, false) == 0u);
+        CHECK(pq4.detect_mtp_layers(cfg_v, tcfg_v, true, true) == 2u);
+
+        ConvertMetadataInput in;
+        in.arch = "qwen4exp";
+        in.config = &cfg_v;
+        in.text_config = &tcfg_v;
+        in.rope_params = &rope_v;
+        in.n_layers = 2;
+        in.n_mtp_layers = 1;
+        in.ple_shard0_unpacked_cols = 256;
+        RecordingKvSink sink;
+        ConvertMetadataOutputs out;
+        pq4.write_arch_extra_kv(sink, in, out);
+        CHECK(out.indexer_n_head == 6u);
+        CHECK(out.indexer_head_dim == 96u);
+        CHECK(sink.u32s["qwen4exp.embedding_length_per_layer_input"] == 256u);
+        CHECK(sink.arr_u32s["qwen4exp.ple.layers"] == (std::vector<uint32_t>{1u}));
+        CHECK(sink.arr_u32s["qwen4exp.attention.compress_ratios"] == (std::vector<uint32_t>{0u, 4u, 4u}));
+
+        const auto& pq35m = get_model_convert_profile("qwen35moe");
+        const auto& pq35 = get_model_convert_profile("qwen35");
+        CHECK(pq35m.norm_plus_one_policy() == NormPlusOnePolicy::AutoProbeLayer0);
+        CHECK(pq35.uses_post_attention_norm_name() == true);
+        CHECK(pq35.tokenizer_pre_name(false) == "qwen35");
+
+        const auto& pq3m = get_model_convert_profile("qwen3moe");
+        const auto& pq2 = get_model_convert_profile("qwen2");
+        CHECK(pq3m.tokenizer_pre_name(false) == "qwen2");
+        CHECK(pq2.tokenizer_pre_name(false) == "qwen2");
+    }
+
+    // 4. Gemma4 & Gemma2/3
+    {
+        const auto& pg4 = get_model_convert_profile("gemma4");
+        CHECK(pg4.name() == "gemma4");
+        CHECK(pg4.classify_visible_token("<|channel>") == ConvertTokenClass::UserDefined);
+        CHECK(pg4.classify_visible_token("hello") == ConvertTokenClass::Default);
+        CHECK(pg4.tokenizer_model_name("BPE") == "gemma4");
+        CHECK(pg4.tokenizer_pre_name(false) == "gemma4");
+        CHECK(pg4.norm_plus_one_policy() == NormPlusOnePolicy::Never);
+        CHECK(pg4.uses_post_attention_norm_name() == true);
+        CHECK(pg4.uses_gemma_ffw_norm_plus_one() == false);
+
+        RecordingKvSink sink;
+        pg4.write_extra_tokenizer_kv(sink, JsonValue(JsonObject{}), false);
+        CHECK(sink.bools["tokenizer.ggml.add_space_prefix"] == false);
+        CHECK(sink.bools["tokenizer.ggml.add_bos_token"] == true);
+
+        JsonObject g4_cfg;
+        g4_cfg["global_head_dim"] = 16;
+        const JsonValue g4_cfg_v(std::move(g4_cfg));
+        const JsonValue g4_tcfg_v(JsonObject{});
+        const JsonValue g4_rope_v(JsonObject{});
+        ConvertMetadataInput in;
+        in.arch = "gemma4";
+        in.config = &g4_cfg_v;
+        in.text_config = &g4_tcfg_v;
+        in.rope_params = &g4_rope_v;
+        in.head_dim = 8;
+        const auto freqs = pg4.build_synthetic_rope_freqs(in);
+        CHECK(freqs.size() == 8);
+        CHECK(freqs[0] == 1.0f);
+        CHECK(freqs[7] > 1e20f);
+
+        const auto& pg3 = get_model_convert_profile("gemma3");
+        const auto& pg2 = get_model_convert_profile("gemma2");
+        CHECK(&pg3 == &pg2);
+        CHECK(pg3.norm_plus_one_policy() == NormPlusOnePolicy::Always);
+        CHECK(pg3.uses_post_attention_norm_name() == true);
+        CHECK(pg3.uses_gemma_ffw_norm_plus_one() == true);
+    }
+
+    // 5. Llama & Default
+    {
+        const auto& pllama = get_model_convert_profile("llama");
+        const auto& pdef = get_model_convert_profile("phi3");
+        CHECK(pllama.name() == "llama");
+        CHECK(pllama.tokenizer_pre_name(false) == "llama-bpe");
+        CHECK(pdef.name() == "default");
+        CHECK(pdef.tokenizer_pre_name(false) == "default");
+        CHECK(pdef.tokenizer_model_name("unigram") == "llama");
+        CHECK(pdef.tokenizer_model_name("bpe") == "gpt2");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -9990,6 +10210,7 @@ int main(int argc, char** argv) {
     test_deepseek_dsml_tools(tmp_dir);
     test_webui_tools_and_mcp(argc >= 2 ? argv[1] : "", tmp_dir);
     test_model_chat_profiles();
+    test_model_convert_profiles();
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

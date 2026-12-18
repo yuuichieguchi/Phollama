@@ -1,5 +1,6 @@
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/json.hpp"
+#include "phollama/model_convert_profile.hpp"
 #include "phollama/tensor.hpp"
 
 #include <algorithm>
@@ -892,21 +893,7 @@ void add_bundle_from_entries(const std::string& base_name_hint,
 }
 
 // Abstract GGUF KV sink shared between GGUF binary serializer and in-memory gguf_context
-class KvWriter {
-public:
-    virtual ~KvWriter() = default;
-    virtual void add_kv_string(std::string_view k, std::string_view v) = 0;
-    virtual void add_kv_u32(std::string_view k, uint32_t v) = 0;
-    virtual void add_kv_i32(std::string_view k, int32_t v) = 0;
-    virtual void add_kv_f32(std::string_view k, float v) = 0;
-    virtual void add_kv_bool(std::string_view k, bool v) = 0;
-    virtual void add_kv_array_str(std::string_view k, const std::vector<std::string>& vals) = 0;
-    virtual void add_kv_array_f32(std::string_view k, const std::vector<float>& vals) = 0;
-    virtual void add_kv_array_i32(std::string_view k, const std::vector<int32_t>& vals) = 0;
-    virtual void add_kv_array_u32(std::string_view k, const std::vector<uint32_t>& vals) = 0;
-    virtual void add_kv_array_u64(std::string_view k, const std::vector<uint64_t>& vals) = 0;
-    virtual void add_kv_array_bool(std::string_view k, const std::vector<uint8_t>& vals) = 0;
-};
+using KvWriter = GgufKvSink;
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 class GgufCtxKvWriter final : public KvWriter {
@@ -2004,44 +1991,6 @@ int extract_layer_index(const std::string& s, std::string& after_layer) {
     return std::stoi(num);
 }
 
-std::string resolve_arch_name(const JsonValue& cfg, const JsonValue& tcfg) {
-    std::vector<std::string> archs;
-    const JsonValue& a = cfg.at_or_null("architectures");
-    if (a.is_array()) {
-        for (const auto& it : a.as_array()) archs.push_back(it.as_string());
-    }
-    std::string mt = ascii_lower(tcfg.at_or_null("model_type").as_string());
-    if (mt.empty()) mt = ascii_lower(cfg.at_or_null("model_type").as_string());
-
-    for (const auto& ar : archs) {
-        if (ar.find("DeepseekV41") != std::string::npos) return "deepseek41";
-        if (ar.find("Qwen4") != std::string::npos) return "qwen4exp";
-        if (ar.find("Qwen3_5Moe") != std::string::npos) return "qwen35moe";
-        if (ar.find("Qwen3_5") != std::string::npos) return "qwen35";
-        if (ar.find("Gemma4") != std::string::npos) return "gemma4";
-        if (ar.find("Gemma3") != std::string::npos) return "gemma3";
-        if (ar.find("Gemma2") != std::string::npos) return "gemma2";
-        if (ar.find("Qwen3Moe") != std::string::npos) return "qwen3moe";
-        if (ar.find("Qwen3") != std::string::npos) return "qwen3";
-        if (ar.find("Qwen2") != std::string::npos) return "qwen2";
-        if (ar.find("Phi3") != std::string::npos) return "phi3";
-        if (ar.find("Mistral") != std::string::npos || ar.find("Llama") != std::string::npos) return "llama";
-    }
-    if (mt == "deepseek_v41" || mt == "deepseekv41" || mt == "deepseek41") return "deepseek41";
-    if (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" || mt == "qwen4exp") return "qwen4exp";
-    if (mt == "qwen3_5_moe" || mt == "qwen3_5_moe_text") return "qwen35moe";
-    if (mt == "qwen3_5" || mt == "qwen3_5_text") return "qwen35";
-    if (mt == "gemma4" || mt == "gemma4_unified" || mt == "gemma4_unified_text" || mt == "gemma4_text") return "gemma4";
-    if (mt == "gemma3" || mt == "gemma3_text") return "gemma3";
-    if (mt == "gemma2") return "gemma2";
-    if (mt == "qwen3_moe") return "qwen3moe";
-    if (mt == "qwen3") return "qwen3";
-    if (mt == "qwen2") return "qwen2";
-    if (mt == "phi3") return "phi3";
-    if (mt == "llama" || mt == "mistral") return "llama";
-    return mt.empty() ? "llama" : mt;
-}
-
 LoadedSourceModel load_source_model(const std::string& path_or_manifest, bool load_tensor_headers) {
     LoadedSourceModel src;
     if (is_regular_file(path_or_manifest) && !ends_with(path_or_manifest, ".safetensors")) {
@@ -2371,7 +2320,7 @@ int32_t find_token_id_by_value(const JsonValue& tok_json,
 
 void write_tokenizer_kv(KvWriter& gw,
                         const LoadedSourceModel& src,
-                        const std::string& arch,
+                        const ModelConvertProfile& profile,
                         uint32_t config_vocab_size,
                         std::vector<int32_t>* out_dsv41_token_map = nullptr) {
     if (!src.has_tokenizer_json) {
@@ -2432,10 +2381,6 @@ void write_tokenizer_kv(KvWriter& gw,
     std::vector<float> scores(n_vocab, -1000.0f);
     std::vector<int32_t> toktypes(n_vocab, kTokenNormal);
 
-    static const std::set<std::string> kGemma4VisibleTokens = {
-        "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
-        "<|tool_response>", "<tool_response|>", "<|\"|>"
-    };
     static const std::set<std::string> kVisibleStructuralTokens = {
         "<think>", "</think>",
         "<tool_call>", "</tool_call>",
@@ -2455,11 +2400,12 @@ void write_tokenizer_kv(KvWriter& gw,
         if (id_to_score.count(id)) scores[i] = id_to_score[id];
 
         const std::string& t = tokens[i];
-        if ((arch == "gemma4" && kGemma4VisibleTokens.count(t)) || kVisibleStructuralTokens.count(t)) {
+        if (profile.classify_visible_token(t) == ConvertTokenClass::UserDefined ||
+            kVisibleStructuralTokens.count(t)) {
             toktypes[i] = kTokenUserDefined;
         } else if (t.size() == 6 && starts_with(t, "<0x") && t.back() == '>') {
             toktypes[i] = kTokenByte;
-        } else if (arch == "deepseek41" && starts_with(t, "<｜") && ends_with(t, "｜>")) {
+        } else if (profile.classify_control_token(t) == ConvertTokenClass::Control) {
             toktypes[i] = kTokenControl;
         } else if (special_ids.count(id)) {
             toktypes[i] = kTokenControl;
@@ -2501,9 +2447,7 @@ void write_tokenizer_kv(KvWriter& gw,
         *out_dsv41_token_map = compute_dsv41_engram_token_map(base_toks, is_added, is_byte_level);
     }
 
-    std::string gguf_tok_model = "gpt2";
-    if (arch == "gemma4") gguf_tok_model = "gemma4";
-    else if (mod_type == "unigram") gguf_tok_model = "llama";
+    std::string gguf_tok_model = profile.tokenizer_model_name(mod_type);
 
     gw.add_kv_string("tokenizer.ggml.model", gguf_tok_model);
     gw.add_kv_array_str("tokenizer.ggml.tokens", tokens);
@@ -2530,22 +2474,7 @@ void write_tokenizer_kv(KvWriter& gw,
         }
     }
 
-    std::string tok_pre;
-    if (arch == "gemma4") {
-        tok_pre = "gemma4";
-    } else if (arch == "deepseek41") {
-        tok_pre = "deepseek-v3";
-    } else if (arch == "qwen4exp") {
-        tok_pre = mod.at_or_null("ignore_merges").as_bool(false) ? "qwen4" : "qwen35";
-    } else if (arch == "qwen35" || arch == "qwen35moe") {
-        tok_pre = "qwen35";
-    } else if (arch == "qwen2" || arch == "qwen3" || arch == "qwen3moe") {
-        tok_pre = "qwen2";
-    } else if (arch == "llama") {
-        tok_pre = "llama-bpe";
-    } else {
-        tok_pre = "default";
-    }
+    std::string tok_pre = profile.tokenizer_pre_name(mod.at_or_null("ignore_merges").as_bool(false));
     if (gguf_tok_model != "llama") {
         gw.add_kv_string("tokenizer.ggml.pre", tok_pre);
     }
@@ -2582,13 +2511,7 @@ void write_tokenizer_kv(KvWriter& gw,
     if (eos_id >= 0) gw.add_kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(eos_id));
     if (pad_id >= 0) gw.add_kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(pad_id));
 
-    if (arch == "gemma4") {
-        gw.add_kv_bool("tokenizer.ggml.add_space_prefix", false);
-        gw.add_kv_bool("tokenizer.ggml.add_bos_token", true);
-    } else if (src.has_tokenizer_config && src.tokenizer_config.contains("add_bos_token")) {
-        gw.add_kv_bool("tokenizer.ggml.add_bos_token",
-                       src.tokenizer_config.at_or_null("add_bos_token").as_bool(false));
-    }
+    profile.write_extra_tokenizer_kv(gw, src.tokenizer_config, src.has_tokenizer_config);
 
     if (src.has_generation_config && src.generation_config.contains("suppress_tokens")) {
         const JsonValue& sup = src.generation_config.at_or_null("suppress_tokens");
@@ -3277,7 +3200,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
 
 ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias) {
     LoadedSourceModel src = load_source_model(path, false);
-    std::string arch = resolve_arch_name(src.config, src.text_config);
+    std::string arch = resolve_convert_arch_name(src.config, src.text_config);
 
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
     uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
@@ -3505,53 +3428,16 @@ void append_dsv41_expert_plans(
 }
 
 template <typename EmitStdFn>
-bool emit_dsv41_shared_layer_tail(const std::string& tail,
-                                  const std::string& pfx,
-                                  EmitStdFn&& emit_std) {
-    struct Dsv41TailSpec {
-        const char* st_tail;
-        const char* gguf_suffix;
-        bool is_norm;
-        bool is_gate;
-    };
-    static constexpr Dsv41TailSpec kSpecs[] = {
-        {"hc_attn_fn", "hc_attn_fn.weight", false, false},
-        {"hc_attn_base", "hc_attn_base.weight", true, false},
-        {"hc_attn_scale", "hc_attn_scale.weight", true, false},
-        {"hc_ffn_fn", "hc_ffn_fn.weight", false, false},
-        {"hc_ffn_base", "hc_ffn_base.weight", true, false},
-        {"hc_ffn_scale", "hc_ffn_scale.weight", true, false},
-        {"attn_norm.weight", "attn_norm.weight", true, false},
-        {"ffn_norm.weight", "ffn_norm.weight", true, false},
-        {"attn.attn_sink", "attn_sinks.weight", true, false},
-        {"attn.wq_a.weight", "attn_q_a.weight", false, false},
-        {"attn.q_norm.weight", "attn_q_a_norm.weight", true, false},
-        {"attn.wq_b.weight", "attn_q_b.weight", false, false},
-        {"attn.wkv.weight", "attn_kv.weight", false, false},
-        {"attn.kv_norm.weight", "attn_kv_a_norm.weight", true, false},
-        {"attn.wo_a.weight", "attn_output_a.weight", false, false},
-        {"attn.wo_b.weight", "attn_output_b.weight", false, false},
-        {"attn.compressor.wkv.weight", "attn_compressor_kv.weight", false, false},
-        {"attn.compressor.wgate.weight", "attn_compressor_gate.weight", false, false},
-        {"attn.compressor.norm.weight", "attn_compressor_norm.weight", true, false},
-        {"attn.indexer.wk.weight", "indexer.attn_k.weight", false, false},
-        {"attn.indexer.k_norm.weight", "indexer.k_norm.weight", true, false},
-        {"attn.indexer.wq_b.weight", "indexer.attn_q_b.weight", false, false},
-        {"attn.indexer.weights_proj.weight", "indexer.proj.weight", false, false},
-        {"engram.wkv.weight", "engram_kv.weight", false, false},
-        {"ffn.gate.weight", "ffn_gate_inp.weight", false, true},
-        {"ffn.gate.bias", "exp_probs_b.bias", true, false},
-        {"ffn.shared_experts.w1.weight", "ffn_gate_shexp.weight", false, false},
-        {"ffn.shared_experts.w2.weight", "ffn_down_shexp.weight", false, false},
-        {"ffn.shared_experts.w3.weight", "ffn_up_shexp.weight", false, false},
-    };
-    for (const auto& sp : kSpecs) {
-        if (tail == sp.st_tail) {
-            emit_std(pfx + sp.gguf_suffix, TensorTransform::None, sp.is_norm, false, sp.is_gate, false);
-            return true;
-        }
+bool emit_custom_layer_tail(const ModelConvertProfile& profile,
+                            const std::string& tail,
+                            const std::string& pfx,
+                            EmitStdFn&& emit_std) {
+    ConvertLayerTailMapping sp;
+    if (!profile.lookup_custom_layer_tail(tail, sp) || !sp.gguf_suffix) {
+        return false;
     }
-    return false;
+    emit_std(pfx + sp.gguf_suffix, TensorTransform::None, sp.is_norm, false, sp.is_gate, false);
+    return true;
 }
 
 bool collect_dsv41_expert_bundle(
@@ -3586,15 +3472,18 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     const std::string& moe_quant = "none",
     const std::string& dense_quant = "none") {
 
+    const ModelConvertProfile& profile = get_model_convert_profile(arch);
+
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
     uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size"}, 0));
     uint32_t n_layers = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers"}, 0));
     uint32_t n_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_attention_heads"}, 0));
     uint32_t n_kv_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_key_value_heads"},
-                                                               (arch == "deepseek41") ? 1 : n_heads));
+                                                               profile.default_kv_heads(n_heads)));
     uint32_t n_ff = static_cast<uint32_t>(get_hparam_int(src, {"intermediate_size"}, 0));
-    if (n_ff == 0 && arch == "deepseek41") {
-        n_ff = static_cast<uint32_t>(get_hparam_int(src, {"moe_intermediate_size"}, 0));
+    if (n_ff == 0) {
+        uint32_t fb_ff = profile.fallback_ff_length(src.config, src.text_config);
+        if (fb_ff > 0) n_ff = fb_ff;
     }
     uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
     float rms_eps = static_cast<float>(get_hparam_double(src, {"rms_norm_eps"}, 1e-6));
@@ -3626,14 +3515,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     }
 
     uint32_t n_mtp_layers = 0;
-    if (include_mtp && arch == "qwen4exp") {
-        int64_t cfg_mtp = get_hparam_int(src, {"mtp_num_hidden_layers"}, 0);
-        if (cfg_mtp == 0) {
-            const JsonValue& mtp_obj = src.config.at_or_null("mtp");
-            if (mtp_obj.is_object()) {
-                cfg_mtp = mtp_obj.at_or_null("num_hidden_layers").as_int(0);
-            }
-        }
+    if (include_mtp) {
         bool has_mtp_tensors = false;
         for (const auto& [raw_name, _] : src.bundles) {
             bool skipped = false;
@@ -3643,9 +3525,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 break;
             }
         }
-        if (cfg_mtp > 0 && has_mtp_tensors) {
-            n_mtp_layers = static_cast<uint32_t>(cfg_mtp);
-        }
+        n_mtp_layers = profile.detect_mtp_layers(src.config, src.text_config, include_mtp, has_mtp_tensors);
     }
 
     gw.add_kv_string("general.architecture", arch);
@@ -3663,345 +3543,40 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     uint32_t lin_v_heads = static_cast<uint32_t>(get_hparam_int(src, {"linear_num_value_heads"}, 0));
     uint32_t lin_v_hdim = static_cast<uint32_t>(get_hparam_int(src, {"linear_value_head_dim"}, 128));
 
-    if (arch == "gemma4") {
-        uint32_t global_hdim = static_cast<uint32_t>(get_hparam_int(src, {"global_head_dim"}, head_dim));
-        uint32_t kv_global = static_cast<uint32_t>(get_hparam_int(src, {"num_global_key_value_heads"}, n_kv_heads));
-        uint32_t shared_kv = static_cast<uint32_t>(get_hparam_int(src, {"num_kv_shared_layers"}, 0));
-        uint32_t swa = static_cast<uint32_t>(get_hparam_int(src, {"sliding_window"}, 1024));
-        uint32_t pl_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size_per_layer_input"}, 0));
-        float softcap = static_cast<float>(get_hparam_double(src, {"final_logit_softcapping"}, 30.0));
-        bool double_wide = get_hparam_bool(src, {"use_double_wide_mlp"}, false);
-
-        std::vector<uint8_t> swa_pattern;
-        std::vector<uint32_t> kv_heads_arr;
-        const JsonValue& lt = src.text_config.at_or_null("layer_types");
-        if (lt.is_array() && !lt.as_array().empty()) {
-            for (const auto& t : lt.as_array()) {
-                bool is_swa = (t.as_string() == "sliding_attention");
-                swa_pattern.push_back(is_swa ? 1 : 0);
-                kv_heads_arr.push_back(is_swa ? n_kv_heads : kv_global);
-            }
-        } else {
-            for (uint32_t i = 0; i < n_layers; ++i) {
-                swa_pattern.push_back(1);
-                kv_heads_arr.push_back(n_kv_heads);
-            }
-        }
-
-        if (double_wide && shared_kv > 0 && n_layers > shared_kv) {
-            std::vector<uint32_t> nff_arr(n_layers, n_ff);
-            for (uint32_t i = n_layers - shared_kv; i < n_layers; ++i) nff_arr[i] = n_ff * 2;
-            gw.add_kv_array_u32(arch + ".feed_forward_length", nff_arr);
-        } else {
-            gw.add_kv_u32(arch + ".feed_forward_length", n_ff);
-        }
-
-        gw.add_kv_array_u32(arch + ".attention.head_count_kv", kv_heads_arr);
-        gw.add_kv_u32(arch + ".attention.key_length", global_hdim);
-        gw.add_kv_u32(arch + ".attention.value_length", global_hdim);
-        gw.add_kv_u32(arch + ".attention.key_length_swa", head_dim);
-        gw.add_kv_u32(arch + ".attention.value_length_swa", head_dim);
-        gw.add_kv_u32(arch + ".attention.sliding_window", swa);
-        gw.add_kv_array_bool(arch + ".attention.sliding_window_pattern", swa_pattern);
-        gw.add_kv_u32(arch + ".attention.shared_kv_layers", shared_kv);
-        gw.add_kv_u32(arch + ".embedding_length_per_layer_input", pl_embd);
-        gw.add_kv_f32(arch + ".final_logit_softcapping", softcap);
-
-        double full_theta = 1000000.0;
-        double swa_theta = 10000.0;
-        double full_partial = 0.25;
-        double swa_partial = 1.0;
-        if (rope_params.is_object()) {
-            const JsonValue& fa = rope_params.at_or_null("full_attention");
-            const JsonValue& sa = rope_params.at_or_null("sliding_attention");
-            if (fa.is_object()) {
-                full_theta = fa.at_or_null("rope_theta").as_double(full_theta);
-                full_partial = fa.at_or_null("partial_rotary_factor").as_double(full_partial);
-            }
-            if (sa.is_object()) {
-                swa_theta = sa.at_or_null("rope_theta").as_double(swa_theta);
-                swa_partial = sa.at_or_null("partial_rotary_factor").as_double(swa_partial);
-            }
-        }
-        gw.add_kv_f32(arch + ".rope.freq_base", static_cast<float>(full_theta));
-        gw.add_kv_f32(arch + ".rope.freq_base_swa", static_cast<float>(swa_theta));
-        gw.add_kv_u32(arch + ".rope.dimension_count", global_hdim);
-        gw.add_kv_u32(arch + ".rope.dimension_count_swa",
-                      static_cast<uint32_t>(std::round(static_cast<double>(head_dim) * swa_partial)));
-        (void)full_partial;
-    } else {
-        gw.add_kv_u32(arch + ".feed_forward_length", n_ff);
-        gw.add_kv_u32(arch + ".attention.head_count_kv", n_kv_heads);
-        gw.add_kv_u32(arch + ".attention.key_length", head_dim);
-        gw.add_kv_u32(arch + ".attention.value_length", head_dim);
-        gw.add_kv_f32(arch + ".rope.freq_base", static_cast<float>(rope_theta));
-        if (arch == "deepseek41") {
-            uint32_t qk_rope = static_cast<uint32_t>(get_hparam_int(src, {"qk_rope_head_dim"}, 64));
-            gw.add_kv_u32(arch + ".rope.dimension_count", qk_rope);
-            const JsonValue& rs = rope_params.is_object() ? rope_params :
-                (src.text_config.at_or_null("rope_scaling").is_object()
-                    ? src.text_config.at_or_null("rope_scaling")
-                    : src.config.at_or_null("rope_scaling"));
-            if (rs.is_object()) {
-                const JsonValue& rs_eff = rs.at_or_null("full_attention").is_object()
-                    ? rs.at_or_null("full_attention") : rs;
-                std::string rtype = ascii_lower(rs_eff.at_or_null("rope_type").as_string_or(
-                    rs_eff.at_or_null("type").as_string()));
-                if (rtype == "yarn") {
-                    gw.add_kv_string(arch + ".rope.scaling.type", "yarn");
-                    if (rs_eff.contains("factor")) {
-                        gw.add_kv_f32(arch + ".rope.scaling.factor",
-                                      static_cast<float>(rs_eff.at_or_null("factor").as_double(1.0)));
-                    }
-                    int64_t orig_ctx = rs_eff.at_or_null("original_max_position_embeddings").as_int(0);
-                    if (orig_ctx > 0) {
-                        gw.add_kv_u32(arch + ".rope.scaling.original_context_length",
-                                      static_cast<uint32_t>(orig_ctx));
-                    }
-                    if (rs_eff.contains("beta_fast")) {
-                        gw.add_kv_f32(arch + ".rope.scaling.yarn_beta_fast",
-                                      static_cast<float>(rs_eff.at_or_null("beta_fast").as_double(32.0)));
-                    }
-                    if (rs_eff.contains("beta_slow")) {
-                        gw.add_kv_f32(arch + ".rope.scaling.yarn_beta_slow",
-                                      static_cast<float>(rs_eff.at_or_null("beta_slow").as_double(1.0)));
-                    }
-                    if (rs_eff.contains("mscale_all_dim")) {
-                        gw.add_kv_f32(arch + ".rope.scaling.yarn_log_multiplier",
-                                      0.1f * static_cast<float>(rs_eff.at_or_null("mscale_all_dim").as_double(1.0)));
-                    }
-                }
-            }
-        } else {
-            gw.add_kv_u32(arch + ".rope.dimension_count",
-                          static_cast<uint32_t>(std::round(static_cast<double>(head_dim) * partial_rot)));
-        }
+    ConvertMetadataInput meta_in;
+    meta_in.arch = arch;
+    meta_in.config = &src.config;
+    meta_in.text_config = &src.text_config;
+    meta_in.rope_params = &rope_params;
+    meta_in.n_layers = n_layers;
+    meta_in.n_mtp_layers = n_mtp_layers;
+    meta_in.n_heads = n_heads;
+    meta_in.n_kv_heads = n_kv_heads;
+    meta_in.n_ff = n_ff;
+    meta_in.head_dim = head_dim;
+    meta_in.rope_theta = rope_theta;
+    meta_in.partial_rot = partial_rot;
+    meta_in.lin_k_heads = lin_k_heads;
+    meta_in.lin_v_heads = lin_v_heads;
+    meta_in.lin_v_hdim = lin_v_hdim;
+    if (!src.ple_shards.empty() && src.ple_shards[0].weight.shape.size() == 2) {
+        uint64_t cols = static_cast<uint64_t>(src.ple_shards[0].weight.shape[1]);
+        if (src.ple_shards[0].quant_type == "nvfp4") cols *= 8;
+        else if (src.ple_shards[0].quant_type == "mxfp8") cols *= 4;
+        meta_in.ple_shard0_unpacked_cols = static_cast<uint32_t>(cols);
     }
+    meta_in.ple_layer_multipliers = &src.ple_layer_multipliers;
+    meta_in.ple_head_offsets = &src.ple_head_offsets;
+    meta_in.ple_head_vocab_sizes = &src.ple_head_vocab_sizes;
 
-    if (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp") {
-        std::vector<int32_t> mrope = {11, 11, 10, 0};
-        if (rope_params.is_object() && rope_params.at_or_null("mrope_section").is_array()) {
-            const auto& ms = rope_params.at_or_null("mrope_section").as_array();
-            for (size_t i = 0; i < std::min<size_t>(4, ms.size()); ++i) {
-                mrope[i] = static_cast<int32_t>(ms[i].as_int(0));
-            }
-        }
-        gw.add_kv_array_i32(arch + ".rope.dimension_sections", mrope);
-
-        uint32_t conv_k = static_cast<uint32_t>(get_hparam_int(src, {"linear_conv_kernel_dim"}, 4));
-        uint32_t k_hdim = static_cast<uint32_t>(get_hparam_int(src, {"linear_key_head_dim"}, 128));
-        gw.add_kv_u32(arch + ".ssm.conv_kernel", conv_k);
-        gw.add_kv_u32(arch + ".ssm.state_size", k_hdim);
-        gw.add_kv_u32(arch + ".ssm.group_count", lin_k_heads);
-        gw.add_kv_u32(arch + ".ssm.time_step_rank", lin_v_heads);
-        gw.add_kv_u32(arch + ".ssm.inner_size", lin_v_heads * lin_v_hdim);
-        gw.add_kv_u32(arch + ".full_attention_interval",
-                      static_cast<uint32_t>(get_hparam_int(src, {"full_attention_interval"}, 4)));
-
-        const JsonValue& lt = src.text_config.at_or_null("layer_types");
-        if (lt.is_array() && lt.as_array().size() == n_layers) {
-            std::vector<uint8_t> recr;
-            recr.reserve(n_layers + n_mtp_layers);
-            for (const auto& t : lt.as_array()) recr.push_back(t.as_string() == "linear_attention" ? 1 : 0);
-            for (uint32_t m = 0; m < n_mtp_layers; ++m) recr.push_back(0); // MTP block is full attention
-            gw.add_kv_array_bool(arch + ".attention.recurrent_layers", recr);
-        }
-    }
-
-    if (arch == "qwen35moe" || arch == "qwen3moe" || arch == "qwen4exp") {
-        uint32_t n_exp = static_cast<uint32_t>(get_hparam_int(src, {"num_experts", "num_local_experts"}, 0));
-        uint32_t n_exp_used = static_cast<uint32_t>(get_hparam_int(src, {"num_experts_per_tok"}, 0));
-        uint32_t exp_ff = static_cast<uint32_t>(get_hparam_int(src, {"moe_intermediate_size"}, 0));
-        uint32_t shexp_ff = static_cast<uint32_t>(get_hparam_int(src, {"shared_expert_intermediate_size"}, 0));
-        if (n_exp > 0) gw.add_kv_u32(arch + ".expert_count", n_exp);
-        if (n_exp_used > 0) gw.add_kv_u32(arch + ".expert_used_count", n_exp_used);
-        if (exp_ff > 0) gw.add_kv_u32(arch + ".expert_feed_forward_length", exp_ff);
-        if (shexp_ff > 0) gw.add_kv_u32(arch + ".expert_shared_feed_forward_length", shexp_ff);
-    }
-
-    uint32_t q4_idx_n_head = 0;
-    uint32_t q4_idx_hdim = 0;
-    if (arch == "qwen4exp") {
-        uint32_t hc_cnt = static_cast<uint32_t>(get_hparam_int(src, {"hc_count"}, 4));
-        uint32_t hc_lr = static_cast<uint32_t>(get_hparam_int(src, {"hc_lowrank"}, 256));
-        q4_idx_n_head = static_cast<uint32_t>(get_hparam_int(src, {"indexer_n_heads"}, 4));
-        q4_idx_hdim = static_cast<uint32_t>(get_hparam_int(src, {"indexer_head_dim"}, 128));
-        uint32_t idx_budget = static_cast<uint32_t>(get_hparam_int(src, {"indexer_budget"}, 2048));
-        uint32_t idx_ratio = static_cast<uint32_t>(get_hparam_int(src, {"indexer_compress_ratio"}, 4));
-
-        gw.add_kv_u32(arch + ".hyper_connection.count", hc_cnt);
-        gw.add_kv_u32(arch + ".hyper_connection.low_rank", hc_lr);
-        gw.add_kv_u32(arch + ".attention.indexer.head_count", q4_idx_n_head);
-        gw.add_kv_u32(arch + ".attention.indexer.key_length", q4_idx_hdim);
-        gw.add_kv_u32(arch + ".attention.indexer.top_k", idx_budget);
-
-        std::vector<uint32_t> cratios(n_layers + n_mtp_layers, 0);
-        const JsonValue& lt = src.text_config.at_or_null("layer_types");
-        if (lt.is_array() && lt.as_array().size() == n_layers) {
-            for (uint32_t i = 0; i < n_layers; ++i) {
-                cratios[i] = (lt.as_array()[i].as_string() == "linear_attention") ? 0 : idx_ratio;
-            }
-        }
-        for (uint32_t m = 0; m < n_mtp_layers; ++m) {
-            cratios[n_layers + m] = idx_ratio;
-        }
-        gw.add_kv_array_u32(arch + ".attention.compress_ratios", cratios);
-
-        const JsonValue& ple_ids_val = src.text_config.at_or_null("ple_layer_ids");
-        if (ple_ids_val.is_array() && !ple_ids_val.as_array().empty()) {
-            std::vector<uint32_t> ple_layers;
-            for (const auto& pid : ple_ids_val.as_array()) {
-                ple_layers.push_back(static_cast<uint32_t>(std::max<int64_t>(0, pid.as_int(1) - 1)));
-            }
-            gw.add_kv_array_u32(arch + ".ple.layers", ple_layers);
-            gw.add_kv_u32(arch + ".ple.ngram_size", static_cast<uint32_t>(get_hparam_int(src, {"ngram_size"}, 3)));
-            gw.add_kv_u32(arch + ".ple.heads_per_ngram", static_cast<uint32_t>(get_hparam_int(src, {"heads_per_ngram"}, 8)));
-            gw.add_kv_u32(arch + ".ple.conv_kernel", static_cast<uint32_t>(get_hparam_int(src, {"ple_conv_kernel_size"}, 4)));
-
-            int64_t eos = get_hparam_int(src, {"eos_token_id"}, 248044);
-            gw.add_kv_u32(arch + ".ple.eos_token_id", static_cast<uint32_t>(eos));
-            int64_t img = get_hparam_int(src, {"image_token_id"}, 0);
-            if (img > 0) gw.add_kv_u32(arch + ".ple.image_token_id", static_cast<uint32_t>(img));
-
-            uint32_t ple_dim = static_cast<uint32_t>(get_hparam_int(src, {"ple_embed_dim"}, 128));
-            if (!src.ple_shards.empty() && src.ple_shards[0].weight.shape.size() == 2) {
-                uint64_t cols = static_cast<uint64_t>(src.ple_shards[0].weight.shape[1]);
-                if (src.ple_shards[0].quant_type == "nvfp4") cols *= 8;
-                else if (src.ple_shards[0].quant_type == "mxfp8") cols *= 4;
-                ple_dim = static_cast<uint32_t>(cols);
-            }
-            gw.add_kv_u32(arch + ".embedding_length_per_layer_input", ple_dim);
-
-            if (!src.ple_layer_multipliers.empty()) {
-                gw.add_kv_array_u64(arch + ".ple.layer_multipliers", src.ple_layer_multipliers);
-            }
-            if (!src.ple_head_offsets.empty()) {
-                gw.add_kv_array_u64(arch + ".ple.head_offsets", src.ple_head_offsets);
-            }
-            if (!src.ple_head_vocab_sizes.empty()) {
-                gw.add_kv_array_u64(arch + ".ple.head_vocab_sizes", src.ple_head_vocab_sizes);
-            }
-        }
-    }
-
-    std::vector<uint32_t> dsv41_engram_layers;
-    if (arch == "deepseek41") {
-        auto get_u32_arr = [&](const char* key) -> std::vector<uint32_t> {
-            std::vector<uint32_t> out;
-            const JsonValue& v = src.text_config.at_or_null(key).is_array()
-                ? src.text_config.at_or_null(key)
-                : src.config.at_or_null(key);
-            if (v.is_array()) {
-                for (const auto& e : v.as_array()) {
-                    out.push_back(static_cast<uint32_t>(std::max<int64_t>(0, e.as_int(0))));
-                }
-            }
-            return out;
-        };
-        gw.add_kv_u32(arch + ".attention.q_lora_rank",
-                      static_cast<uint32_t>(get_hparam_int(src, {"q_lora_rank"}, 1280)));
-        gw.add_kv_u32(arch + ".attention.sliding_window",
-                      static_cast<uint32_t>(get_hparam_int(src, {"sliding_window"}, 4096)));
-
-        uint32_t n_exp = static_cast<uint32_t>(get_hparam_int(src, {"n_routed_experts", "num_experts"}, 384));
-        uint32_t n_exp_used = static_cast<uint32_t>(get_hparam_int(src, {"num_experts_per_tok"}, 6));
-        uint32_t exp_ff = static_cast<uint32_t>(get_hparam_int(src, {"moe_intermediate_size"}, 2304));
-        uint32_t n_shexp = static_cast<uint32_t>(get_hparam_int(src, {"n_shared_experts"}, 1));
-        float routed_scale = static_cast<float>(get_hparam_double(src, {"routed_scaling_factor"}, 1.0));
-        bool norm_topk = get_hparam_bool(src, {"norm_topk_prob"}, true);
-        float swiglu_lim = static_cast<float>(get_hparam_double(src, {"swiglu_limit"}, 0.0));
-
-        gw.add_kv_u32(arch + ".expert_count", n_exp);
-        gw.add_kv_u32(arch + ".expert_used_count", n_exp_used);
-        gw.add_kv_u32(arch + ".expert_feed_forward_length", exp_ff);
-        gw.add_kv_u32(arch + ".expert_shared_count", n_shexp);
-        gw.add_kv_f32(arch + ".expert_weights_scale", routed_scale);
-        gw.add_kv_bool(arch + ".expert_weights_norm", norm_topk);
-        gw.add_kv_u32(arch + ".expert_gating_func", 4u); // LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS
-        gw.add_kv_array_f32(arch + ".swiglu_clamp_exp", std::vector<float>(n_layers, swiglu_lim));
-        gw.add_kv_array_f32(arch + ".swiglu_clamp_shexp", std::vector<float>(n_layers, swiglu_lim));
-
-        gw.add_kv_u32(arch + ".attention.indexer.head_count",
-                      static_cast<uint32_t>(get_hparam_int(src, {"index_n_heads"}, 64)));
-        gw.add_kv_u32(arch + ".attention.indexer.key_length",
-                      static_cast<uint32_t>(get_hparam_int(src, {"index_head_dim"}, 128)));
-        gw.add_kv_u32(arch + ".attention.indexer.top_k",
-                      static_cast<uint32_t>(get_hparam_int(src, {"index_topk"}, 2048)));
-
-        gw.add_kv_u32(arch + ".attention.output_group_count",
-                      static_cast<uint32_t>(get_hparam_int(src, {"o_groups"}, 1)));
-        gw.add_kv_u32(arch + ".attention.output_lora_rank",
-                      static_cast<uint32_t>(get_hparam_int(src, {"o_lora_rank"}, 1280)));
-        gw.add_kv_f32(arch + ".attention.compress_rope_freq_base",
-                      static_cast<float>(get_hparam_double(src, {"compress_rope_theta"}, 10000.0)));
-
-        std::vector<uint32_t> comp_ratios = get_u32_arr("compress_ratios");
-        if (comp_ratios.empty()) comp_ratios.assign(n_layers, 0);
-        gw.add_kv_array_u32(arch + ".attention.compress_ratios", comp_ratios);
-
-        gw.add_kv_array_u32(arch + ".attention.kv_source_layers", get_u32_arr("kv_source_layer_ids"));
-        gw.add_kv_array_u32(arch + ".attention.indexer.source_layers", get_u32_arr("index_source_layer_ids"));
-
-        int64_t cand_src = get_hparam_int(src, {"candidate_source_layer_id"}, -1);
-        if (cand_src >= 0) {
-            gw.add_kv_i32(arch + ".attention.indexer.candidate_source_layer", static_cast<int32_t>(cand_src));
-            gw.add_kv_u32(arch + ".attention.indexer.candidate_top_k_blocks",
-                          static_cast<uint32_t>(get_hparam_int(src, {"candidate_topk_blocks"}, 1)));
-            gw.add_kv_u32(arch + ".attention.indexer.candidate_block_size",
-                          static_cast<uint32_t>(get_hparam_int(src, {"candidate_block_size"}, 64)));
-        }
-
-        gw.add_kv_u32(arch + ".hyper_connection.count",
-                      static_cast<uint32_t>(get_hparam_int(src, {"hc_mult"}, 4)));
-        gw.add_kv_u32(arch + ".hyper_connection.sinkhorn_iterations",
-                      static_cast<uint32_t>(get_hparam_int(src, {"hc_sinkhorn_iters"}, 20)));
-        gw.add_kv_f32(arch + ".hyper_connection.epsilon",
-                      static_cast<float>(get_hparam_double(src, {"hc_eps"}, 1e-6)));
-        gw.add_kv_u32(arch + ".hash_layer_count",
-                      static_cast<uint32_t>(get_hparam_int(src, {"num_hash_layers"}, 0)));
-
-        dsv41_engram_layers = get_u32_arr("engram_layer_ids");
-    }
+    ConvertMetadataOutputs extra_meta;
+    profile.write_attention_and_rope_kv(gw, meta_in);
+    profile.write_arch_extra_kv(gw, meta_in, extra_meta);
 
     std::vector<int32_t> dsv41_token_map;
-    write_tokenizer_kv(gw, src, arch, vocab_size,
-                       (arch == "deepseek41" && !dsv41_engram_layers.empty()) ? &dsv41_token_map : nullptr);
-
-    if (arch == "deepseek41" && !dsv41_engram_layers.empty()) {
-        size_t max_ngram = static_cast<size_t>(std::max<int64_t>(2, get_hparam_int(src, {"engram_max_ngram_size"}, 3)));
-        size_t n_eheads = static_cast<size_t>(std::max<int64_t>(1, get_hparam_int(src, {"engram_n_heads"}, 8)));
-        uint64_t ev_size = static_cast<uint64_t>(std::max<int64_t>(2, get_hparam_int(src, {"engram_vocab_size"}, 128000)));
-        uint32_t e_dim = static_cast<uint32_t>(get_hparam_int(src, {"engram_head_dim"}, 128));
-        uint32_t epad_id = static_cast<uint32_t>(std::max<int64_t>(0, get_hparam_int(src, {"engram_pad_token_id"}, 0)));
-
-        std::vector<uint64_t> primes = compute_dsv41_engram_primes(
-            dsv41_engram_layers.size(), max_ngram, n_eheads, ev_size);
-        std::vector<uint64_t> offsets(primes.size(), 0);
-        uint64_t acc = 0;
-        for (size_t i = 0; i < primes.size(); ++i) {
-            offsets[i] = acc;
-            acc += primes[i];
-        }
-
-        uint64_t cvocab = static_cast<uint64_t>(get_hparam_int(src, {"engram_compressed_vocab_size"}, 0));
-        if (cvocab == 0 && !dsv41_token_map.empty()) {
-            int32_t mx = 0;
-            for (int32_t v : dsv41_token_map) mx = std::max(mx, v);
-            cvocab = static_cast<uint64_t>(mx) + 1ULL;
-        }
-        std::vector<uint64_t> mults = compute_dsv41_engram_multipliers(
-            dsv41_engram_layers, max_ngram, std::max<uint64_t>(1, cvocab));
-
-        gw.add_kv_array_u32(arch + ".ple.layers", dsv41_engram_layers);
-        gw.add_kv_u32(arch + ".ple.ngram_size", static_cast<uint32_t>(max_ngram));
-        gw.add_kv_u32(arch + ".ple.heads_per_ngram", static_cast<uint32_t>(n_eheads));
-        gw.add_kv_u32(arch + ".embedding_length_per_layer_input", e_dim);
-        gw.add_kv_array_u64(arch + ".ple.layer_multipliers", mults);
-        gw.add_kv_array_u64(arch + ".ple.head_offsets", offsets);
-        gw.add_kv_array_u64(arch + ".ple.head_vocab_sizes", primes);
-        gw.add_kv_u32(arch + ".engram.pad_token_id", epad_id);
-        gw.add_kv_array_i32(arch + ".engram.token_map", dsv41_token_map);
-    }
+    write_tokenizer_kv(gw, src, profile, vocab_size,
+                       !extra_meta.engram_layers.empty() ? &dsv41_token_map : nullptr);
+    profile.write_post_tokenizer_kv(gw, meta_in, extra_meta, dsv41_token_map);
 
     // Build tensor plans
     std::vector<VirtualTensorPlan> plans;
@@ -4014,8 +3589,9 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
     };
 
     auto detect_needs_norm_plus1 = [&]() -> bool {
-        if (arch == "qwen4exp" || arch == "gemma2" || arch == "gemma3") return true;
-        if (arch != "qwen35" && arch != "qwen35moe") return false;
+        const NormPlusOnePolicy policy = profile.norm_plus_one_policy();
+        if (policy == NormPlusOnePolicy::Always) return true;
+        if (policy == NormPlusOnePolicy::Never) return false;
         for (const auto& [raw_name, b] : src.bundles) {
             bool skipped = false;
             std::string s = strip_model_prefixes(raw_name, skipped);
@@ -4065,27 +3641,22 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         push_plan(std::move(sp));
     };
 
-    // Synthetic Gemma4 rope_freqs.weight
-    if (arch == "gemma4") {
-        uint32_t global_hdim = static_cast<uint32_t>(get_hparam_int(src, {"global_head_dim"}, head_dim));
-        double full_partial = 0.25;
-        if (rope_params.is_object() && rope_params.at_or_null("full_attention").is_object()) {
-            full_partial = rope_params.at_or_null("full_attention").at_or_null("partial_rotary_factor").as_double(0.25);
+    // Synthetic model-specific rope_freqs.weight (e.g. Gemma4)
+    {
+        std::vector<float> syn_rope = profile.build_synthetic_rope_freqs(meta_in);
+        if (!syn_rope.empty()) {
+            VirtualTensorPlan rp;
+            rp.gguf_name = "rope_freqs.weight";
+            rp.gguf_dims = {static_cast<uint64_t>(syn_rope.size())};
+            rp.ggml_type = kGgmlTypeF32;
+            rp.xform = TensorTransform::SyntheticF32;
+            rp.synthetic_f32 = std::move(syn_rope);
+            push_plan(std::move(rp));
         }
-        size_t n_rot = static_cast<size_t>(std::round(static_cast<double>(global_hdim) * full_partial / 2.0));
-        size_t half = global_hdim / 2;
-        VirtualTensorPlan rp;
-        rp.gguf_name = "rope_freqs.weight";
-        rp.gguf_dims = {static_cast<uint64_t>(half)};
-        rp.ggml_type = kGgmlTypeF32;
-        rp.xform = TensorTransform::SyntheticF32;
-        rp.synthetic_f32.resize(half, 1e30f);
-        for (size_t i = 0; i < std::min(n_rot, half); ++i) rp.synthetic_f32[i] = 1.0f;
-        push_plan(std::move(rp));
     }
 
-    // Qwen4 PLE / DeepSeek-V4.1 Engram concatenated sharded table
-    if ((arch == "qwen4exp" || arch == "deepseek41") && !src.ple_shards.empty()) {
+    // Concatenated sharded lookup table (e.g. Qwen4 PLE / DeepSeek-V4.1 Engram)
+    if (profile.supports_ple_sharded_table() && !src.ple_shards.empty()) {
         uint64_t total_rows = 0;
         uint64_t ncols = static_cast<uint64_t>(src.ple_shards[0].weight.shape[1]);
         if (src.ple_shards[0].quant_type == "nvfp4") ncols *= 8;
@@ -4106,7 +3677,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             else if (dt == "F32") plep.ggml_type = kGgmlTypeF32;
             else plep.ggml_type = kGgmlTypeBF16;
         } else {
-            if (arch == "deepseek41") {
+            if (profile.non_native_ple_always_bf16()) {
                 plep.ggml_type = kGgmlTypeBF16;
             } else {
                 plep.ggml_type = (ncols % 32 == 0) ? kGgmlTypeQ4_0 : kGgmlTypeBF16;
@@ -4177,8 +3748,9 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         return false;
     };
 
+    const bool dsv41_layout = profile.uses_dsv41_layer_layout();
     std::vector<std::array<std::vector<std::pair<uint32_t, StQuantBundle>>, 3>> dsv41_experts;
-    if (arch == "deepseek41") {
+    if (dsv41_layout) {
         dsv41_experts.resize(n_layers);
     }
 
@@ -4275,11 +3847,13 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             add_cur_nvfp4_scale_if_needed(gname, b, wtype, wdims);
         };
 
-        if (s == "embed_tokens.weight" || (arch == "deepseek41" && s == "embed.weight")) {
+        const std::string_view extra_emb = profile.extra_embed_tensor_name();
+        if (s == "embed_tokens.weight" || (!extra_emb.empty() && s == extra_emb)) {
             make_std("token_embd.weight", TensorTransform::None, false, true);
             continue;
         }
-        if (s == "lm_head.weight" || (arch == "deepseek41" && s == "head.weight")) {
+        const std::string_view extra_head = profile.extra_lm_head_tensor_name();
+        if (s == "lm_head.weight" || (!extra_head.empty() && s == extra_head)) {
             make_std("output.weight", TensorTransform::None, false, false);
             continue;
         }
@@ -4302,7 +3876,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         }
 
         if (cur_mtp && !starts_with(s, "mtp.layers.")) {
-            if (arch != "qwen4exp" || n_mtp_layers == 0) continue;
+            if (!profile.supports_mtp_global_tensors() || n_mtp_layers == 0) continue;
             const std::string nextn_pfx = "blk." + std::to_string(n_layers) + ".nextn.";
             if (s == "mtp.fc_embedding.weight") {
                 const StQuantBundle* hidden_b = nullptr;
@@ -4380,7 +3954,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         }
         std::string pfx = "blk." + std::to_string(il) + ".";
 
-        if (arch == "deepseek41") {
+        if (dsv41_layout) {
             if (collect_dsv41_expert_bundle(tail, il, b, dsv41_experts)) {
                 continue;
             }
@@ -4402,7 +3976,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                 }
                 continue;
             }
-            emit_dsv41_shared_layer_tail(tail, pfx, make_std);
+            emit_custom_layer_tail(profile, tail, pfx, make_std);
             continue;
         }
 
@@ -4410,14 +3984,15 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         if (tail == "input_layernorm.weight") {
             make_std(pfx + "attn_norm.weight", qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
         } else if (tail == "post_attention_layernorm.weight") {
-            const bool post_attn_norm_style =
-                (arch == "qwen35" || arch == "qwen35moe" || arch == "gemma2" || arch == "gemma3" || arch == "gemma4");
+            const bool post_attn_norm_style = profile.uses_post_attention_norm_name();
             std::string gname = post_attn_norm_style ? (pfx + "post_attention_norm.weight") : (pfx + "ffn_norm.weight");
             make_std(gname, qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
         } else if (tail == "pre_feedforward_layernorm.weight") {
-            make_std(pfx + "ffn_norm.weight", (arch == "gemma2" || arch == "gemma3") ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+            const TensorTransform ffw_xf = profile.uses_gemma_ffw_norm_plus_one() ? TensorTransform::NormPlusOne : TensorTransform::None;
+            make_std(pfx + "ffn_norm.weight", ffw_xf, true);
         } else if (tail == "post_feedforward_layernorm.weight") {
-            make_std(pfx + "post_ffw_norm.weight", (arch == "gemma2" || arch == "gemma3") ? TensorTransform::NormPlusOne : TensorTransform::None, true);
+            const TensorTransform ffw_xf = profile.uses_gemma_ffw_norm_plus_one() ? TensorTransform::NormPlusOne : TensorTransform::None;
+            make_std(pfx + "post_ffw_norm.weight", ffw_xf, true);
         } else if (tail == "layer_scalar") {
             make_std(pfx + "layer_output_scale.weight", TensorTransform::None, true);
         } else if (tail == "self_attn.q_proj.weight") {
@@ -4578,7 +4153,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         } else if (tail == "mlp_hyper_connection.input_mix_weight_up.weight") {
             make_std(pfx + "hc_ffn_up.weight");
         } else if (tail == "self_attn.indexer.index_qk_proj.weight") {
-            size_t n_q = static_cast<size_t>(q4_idx_n_head) * q4_idx_hdim;
+            size_t n_q = static_cast<size_t>(extra_meta.indexer_n_head) * extra_meta.indexer_head_dim;
             auto base_dims = gguf_dims_for_bundle(b);
             size_t total_rows = static_cast<size_t>(base_dims[1]);
             if (n_q > 0 && n_q < total_rows) {
@@ -4672,7 +4247,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         }
     }
 
-    if (arch == "deepseek41") {
+    if (dsv41_layout) {
         append_dsv41_expert_plans(plans, dsv41_experts, native_mlx, moe_quant);
     }
 
@@ -4763,7 +4338,7 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
     gw.add_kv_bool(arch + ".sample_from_anchor", true);
     gw.add_kv_bool(arch + ".has_confidence_head", true);
 
-    write_tokenizer_kv(gw, src, arch, vocab_size, nullptr);
+    write_tokenizer_kv(gw, src, get_model_convert_profile(arch), vocab_size, nullptr);
     gw.add_kv_u32("tokenizer.ggml.mask_token_id", mask_id);
 
     std::vector<VirtualTensorPlan> plans;
@@ -4831,7 +4406,10 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
         } else if (rest == "ffn.gate.bias_vl") {
             continue;
         } else {
-            emit_dsv41_shared_layer_tail(rest, "blk." + std::to_string(stage) + ".", emit_std);
+            emit_custom_layer_tail(get_model_convert_profile("deepseek41"),
+                                   rest,
+                                   "blk." + std::to_string(stage) + ".",
+                                   emit_std);
         }
     }
 
@@ -4841,7 +4419,7 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
 
 BuiltVirtualGguf build_virtual_gguf(const std::string& path_or_manifest) {
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
-    std::string arch = resolve_arch_name(src.config, src.text_config);
+    std::string arch = resolve_convert_arch_name(src.config, src.text_config);
 
     GgufHeaderWriter gw;
     gw.reserve_header_placeholder();
@@ -7591,7 +7169,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
 bool safetensors_has_dspark_draft(const std::string& path_or_manifest) {
     try {
         LoadedSourceModel src = load_source_model(path_or_manifest, false);
-        if (resolve_arch_name(src.config, src.text_config) != "deepseek41") {
+        const std::string arch = resolve_convert_arch_name(src.config, src.text_config);
+        if (!get_model_convert_profile(arch).supports_dspark_draft()) {
             return false;
         }
         return get_hparam_int(src, {"num_nextn_predict_layers"}, 0) > 0 &&
@@ -7630,7 +7209,8 @@ NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
     }
 
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
-    if (resolve_arch_name(src.config, src.text_config) != "deepseek41" ||
+    const std::string src_arch = resolve_convert_arch_name(src.config, src.text_config);
+    if (!get_model_convert_profile(src_arch).supports_dspark_draft() ||
         get_hparam_int(src, {"num_nextn_predict_layers"}, 0) <= 0 ||
         get_hparam_int(src, {"dspark_block_size"}, 0) <= 0) {
         throw std::runtime_error("Model does not contain DeepSeek-V4.1 DSpark draft weights: " + path_or_manifest);
@@ -7676,10 +7256,11 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     }
 
     LoadedSourceModel src = load_source_model(path_or_manifest, true);
-    std::string arch = resolve_arch_name(src.config, src.text_config);
+    std::string arch = resolve_convert_arch_name(src.config, src.text_config);
+    const ModelConvertProfile& profile = get_model_convert_profile(arch);
 
-    if (norm_moe_quant == "auto" && arch == "deepseek41") {
-        norm_moe_quant = "none";
+    if (norm_moe_quant == "auto" && !profile.auto_moe_quant_override().empty()) {
+        norm_moe_quant = std::string(profile.auto_moe_quant_override());
     } else if (norm_moe_quant == "auto") {
         uint64_t moe_elements = 0;
         uint64_t dense_bytes = 0;
