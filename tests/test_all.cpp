@@ -2034,6 +2034,89 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
         CHECK(ctx_msg.at_or_null("content").as_string() == "Final answer: 42");
         CHECK(ctx_j.at_or_null("x_phollama_metrics").at_or_null("thinking_budget_forced_close").as_bool() == true);
         CHECK(ctx_j.at_or_null("x_phollama_metrics").contains("hit_context_limit"));
+
+        // Native wrap-up emission must not be interrupted mid-word by run_engine_with_budget_guard.
+        struct MockNativeWrapEngine final : public phollama::InferenceEngine {
+            MockNativeWrapEngine() {
+                meta_.model_name = "mock-native-wrap";
+                meta_.architecture = "deepseek41";
+                meta_.format = "safetensors";
+                meta_.quantization = "MXFP4";
+                meta_.vocab_size = 256;
+                meta_.max_context_tokens = 2048;
+                meta_.supports_prefix_cache = true;
+            }
+            const phollama::ModelMetadata& metadata() const override { return meta_; }
+            std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+                std::vector<uint32_t> out;
+                out.reserve(text.size());
+                for (unsigned char c : text) out.push_back(static_cast<uint32_t>(c));
+                return out;
+            }
+            std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+                std::string s;
+                s.reserve(ids.size());
+                for (uint32_t id : ids) s.push_back(static_cast<char>(id & 0xFF));
+                return s;
+            }
+            std::string format_chat(const std::vector<phollama::ChatMessage>& msgs,
+                                    const phollama::JsonArray&,
+                                    bool) const override {
+                std::string out;
+                for (const auto& m : msgs) out += m.role + ":" + m.content + "\n";
+                out += "<｜Assistant｜><think>";
+                return out;
+            }
+            phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+                return phollama::parse_assistant_output_text(raw_text);
+            }
+            std::vector<std::string> default_stop_sequences() const override { return {"<｜end▁of▁sentence｜>"}; }
+            std::string inspect_report() const override { return "MockNativeWrapEngine\n"; }
+            phollama::GenerationResult generate(
+                const std::vector<uint32_t>& prompt_tokens,
+                const phollama::SamplingParams&,
+                const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+                ++calls;
+                phollama::GenerationResult res;
+                res.stats.prompt_tokens = prompt_tokens.size();
+                res.stats.backend = "mock";
+                res.stats.architecture = "deepseek41";
+                res.finish_reason = "stop";
+                res.stats.thinking_budget_forced_close = true;
+                std::vector<std::string> pieces;
+                // Emit 275 thinking tokens so token #278 (above 512 - 235 = 277) lands inside
+                // the multi-token native wrap-up phrase, just as observed with LlamaEngine.
+                for (int i = 0; i < 275; ++i) pieces.push_back("a");
+                pieces.push_back("\nConsidering the ");
+                pieces.push_back("limited time by the user, I have to give the solution ");
+                pieces.push_back("based on the thinking direc");
+                pieces.push_back("tly now.\n</think>\n\n");
+                pieces.push_back("Final answer.");
+                for (const auto& p : pieces) {
+                    res.token_ids.push_back(65u);
+                    res.text += p;
+                    if (on_token && !on_token(65u, p)) {
+                        break;
+                    }
+                }
+                res.stats.completion_tokens = res.token_ids.size();
+                return res;
+            }
+            mutable int calls = 0;
+            phollama::ModelMetadata meta_;
+        };
+        auto native_eng = std::make_shared<MockNativeWrapEngine>();
+        phollama::ModelRegistry reg_native;
+        reg_native.register_external_engine(native_eng);
+        phollama::HttpServer srv_native(reg_native, scfg);
+        std::string nbody = R"({"model":"mock-native-wrap","messages":[{"role":"user","content":"Think carefully"}],"max_tokens":512,"stream":false})";
+        std::string nreq = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(nbody.size()) + "\r\n\r\n" + nbody;
+        auto nj = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv_native, nreq)));
+        CHECK(native_eng->calls == 1);
+        const auto& nmsg = nj.at_or_null("choices").as_array()[0].at_or_null("message");
+        CHECK(nmsg.at_or_null("content").as_string() == "Final answer.");
+        CHECK(nmsg.at_or_null("reasoning_content").as_string().find("direc") != std::string::npos);
     }
 }
 
@@ -7639,6 +7722,8 @@ void test_deepseek_v41_e2e_safetensors(const std::string& tmp_dir) {
         const auto& meta = eng->metadata();
         CHECK(meta.architecture == "deepseek41");
         CHECK(meta.vocab_size == vocab_size);
+        CHECK(meta.tool_call_format == phollama::ToolCallFormat::DeepSeekDsmlV41);
+        CHECK(!meta.uses_xml_tool_calls);
         CHECK(!meta.extra_details.at("mtp_enabled").as_bool());
         CHECK(meta.extra_details.at("dense_quant").as_string() == dquant);
 
@@ -7649,6 +7734,52 @@ void test_deepseek_v41_e2e_safetensors(const std::string& tmp_dir) {
         CHECK(prompt.find("<｜begin▁of▁sentence｜>") != std::string::npos);
         CHECK(prompt.find("<｜User｜>hello world") != std::string::npos);
         CHECK(prompt.find("<｜Assistant｜><think>") != std::string::npos);
+
+        // Verify official DeepSeek-V4.1 DSML tool prompt, multi-call assistant history,
+        // reasoning preservation (no double </think>), and <tool_result> merging.
+        {
+            auto tools = phollama::JsonValue::parse(R"([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "days": {"type": "integer"}
+                            },
+                            "required": ["city"]
+                        }
+                    }
+                }
+            ])").as_array();
+            phollama::ChatMessage m_sys{"system", "You are helpful.", "", {}};
+            phollama::ChatMessage m_user{"user", "Tokyo weather?", "", {}};
+            phollama::ChatMessage m_ass;
+            m_ass.role = "assistant";
+            m_ass.content = "<think>Need weather.</think>\n";
+            phollama::JsonObject fn;
+            fn["name"] = "get_weather";
+            fn["arguments"] = R"({"city":"Tokyo","days":2})";
+            phollama::JsonObject tc;
+            tc["id"] = "call_0";
+            tc["type"] = "function";
+            tc["function"] = std::move(fn);
+            m_ass.tool_calls.emplace_back(std::move(tc));
+            phollama::ChatMessage m_tool{"tool", R"({"temp_c":21})", "call_0", {}};
+
+            std::string tprompt = eng->format_chat({m_sys, m_user, m_ass, m_tool}, tools, true);
+            CHECK(tprompt.find("<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.\n\n## Tools\n\n") != std::string::npos);
+            CHECK(tprompt.find("<｜DSML｜ calls>") != std::string::npos);
+            CHECK(tprompt.find("<｜DSML｜ invoke name=\"get_weather\">") != std::string::npos);
+            CHECK(tprompt.find("<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>") != std::string::npos);
+            CHECK(tprompt.find("<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>") != std::string::npos);
+            CHECK(tprompt.find("<｜Assistant｜><think>Need weather.</think>\n\n<｜DSML｜ calls>") != std::string::npos);
+            CHECK(tprompt.find("<｜Assistant｜></think><think>") == std::string::npos);
+            CHECK(tprompt.find("<｜User｜><tool_result>{\"temp_c\":21}</tool_result><｜Assistant｜><think>") != std::string::npos);
+        }
 
         auto toks = eng->tokenize("aaabbbcccdddeeefff", true);
         CHECK(toks.size() >= 6);
@@ -8597,6 +8728,502 @@ void test_qwen_xml_tools_and_disconnect_fixes(const std::string& tmp_dir) {
 #endif
 }
 
+void test_deepseek_dsml_tools(const std::string& tmp_dir) {
+    std::cout << "[39/39] Testing DeepSeek-V4.1/V4/V3.2 DSML tool calling (parser, GBNF, streaming, all APIs)...\n";
+
+    // 1. Multi-call DSML V4.1 parser + string="true" vs string="false" type fidelity
+    {
+        const std::string raw =
+            "<think>Checking two cities.\n</think>\n\n"
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"zip\" string=\"true\">0123</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"flag\" string=\"true\">true</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"tags\" string=\"false\">[\"a\", \"b\"]</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"ping\">\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+
+        auto parsed = phollama::parse_assistant_output_text(raw);
+        CHECK(parsed.reasoning_content == "Checking two cities.");
+        CHECK(parsed.content.empty());
+        CHECK(parsed.tool_calls.size() == 2);
+        CHECK(parsed.tool_calls[0].at_or_null("function").at_or_null("name").as_string() == "get_weather");
+        auto args0 = phollama::JsonValue::parse(
+            parsed.tool_calls[0].at_or_null("function").at_or_null("arguments").as_string());
+        CHECK(args0.at_or_null("city").is_string() && args0.at_or_null("city").as_string() == "Tokyo");
+        CHECK(args0.at_or_null("zip").is_string() && args0.at_or_null("zip").as_string() == "0123");
+        CHECK(args0.at_or_null("flag").is_string() && args0.at_or_null("flag").as_string() == "true");
+        CHECK(args0.at_or_null("days").is_number() && args0.at_or_null("days").as_int() == 3);
+        CHECK(args0.at_or_null("tags").is_array() && args0.at_or_null("tags").as_array().size() == 2);
+
+        CHECK(parsed.tool_calls[1].at_or_null("function").at_or_null("name").as_string() == "ping");
+        CHECK(parsed.tool_calls[1].at_or_null("function").at_or_null("arguments").as_string() == "{}");
+    }
+
+    // 2. V4 (<｜DSML｜tool_calls>), V3.2 (<｜DSML｜function_calls>), and direct <think>-><｜DSML｜ transition
+    {
+        const std::string v4_raw =
+            "Plan:\n\n<｜DSML｜tool_calls>\n"
+            "<｜DSML｜invoke name=\"read_file\">\n"
+            "<｜DSML｜parameter name=\"path\" string=\"true\">src/main.cpp</｜DSML｜parameter>\n"
+            "</｜DSML｜invoke>\n"
+            "</｜DSML｜tool_calls>";
+        auto p4 = phollama::parse_assistant_output_text(v4_raw);
+        CHECK(p4.content == "Plan:");
+        CHECK(p4.tool_calls.size() == 1);
+        CHECK(p4.tool_calls[0].at_or_null("function").at_or_null("name").as_string() == "read_file");
+
+        const std::string v32_direct =
+            "<think>Need tool immediately"
+            "<｜DSML｜function_calls>\n"
+            "<｜DSML｜invoke name=\"search\">\n"
+            "<｜DSML｜parameter name=\"q\" string=\"true\">phollama</｜DSML｜parameter>\n"
+            "</｜DSML｜invoke>\n"
+            "</｜DSML｜function_calls>";
+        auto p32 = phollama::parse_assistant_output_text(v32_direct);
+        CHECK(p32.reasoning_content == "Need tool immediately");
+        CHECK(p32.content.empty());
+        CHECK(p32.tool_calls.size() == 1);
+        CHECK(p32.tool_calls[0].at_or_null("function").at_or_null("name").as_string() == "search");
+    }
+
+    // 3. DSML GBNF grammar builder + real llama.cpp grammar compilation
+    {
+        auto tools = phollama::JsonValue::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    },
+                    "required": ["city"]
+                }
+            }
+        }])").as_array();
+
+        auto dsml41_lazy = phollama::tools_to_gbnf(tools, "", /*lazy=*/true, phollama::ToolCallFormat::DeepSeekDsmlV41);
+        CHECK(dsml41_lazy.trigger_patterns.size() == 3 &&
+              dsml41_lazy.trigger_patterns[0] == "<｜DSML｜ calls>\\s*<｜DSML｜ invoke" &&
+              dsml41_lazy.trigger_patterns[1] == "</think>\\s*(<)$" &&
+              dsml41_lazy.trigger_patterns[2] == "</think>[^<]*\\n\\n(<)$");
+        CHECK(dsml41_lazy.grammar.find("<｜DSML｜ invoke name=\\\"get_weather\\\">") != std::string::npos);
+        CHECK(dsml41_lazy.grammar.find("name=\\\"city\\\" string=\" \"\\\"true\\\">\"") != std::string::npos);
+        CHECK(dsml41_lazy.grammar.find("name=\\\"days\\\" string=\" \"\\\"false\\\">\"") != std::string::npos);
+
+        auto dsml4_lazy = phollama::tools_to_gbnf(tools, "", /*lazy=*/true, phollama::ToolCallFormat::DeepSeekDsmlV4);
+        CHECK(dsml4_lazy.trigger_patterns.size() == 3 &&
+              dsml4_lazy.trigger_patterns[0] == "<｜DSML｜tool_calls>\\s*<｜DSML｜invoke" &&
+              dsml4_lazy.trigger_patterns[1] == "</think>\\s*(<)$" &&
+              dsml4_lazy.trigger_patterns[2] == "</think>[^<]*\\n\\n(<)$");
+
+        auto dsml41_strict = phollama::tools_to_gbnf(tools, "get_weather", /*lazy=*/false, phollama::ToolCallFormat::DeepSeekDsmlV41);
+        CHECK(dsml41_strict.trigger_patterns.empty());
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        std::string gguf_path = tmp_dir + "/toy-dsml-gbnf.gguf";
+        create_toy_gguf_llama_model(gguf_path, 414);
+        phollama::EngineLoadOptions lopts;
+        lopts.context_size = 256;
+        lopts.n_parallel = 1;
+        auto eng = phollama::load_engine(gguf_path, lopts);
+        phollama::SamplingParams gsp;
+        gsp.max_tokens = 8;
+        gsp.temperature = 0.0f;
+        gsp.grammar = dsml41_strict.grammar;
+        gsp.grammar_root = dsml41_strict.root;
+        auto toks = eng->tokenize("weather", true);
+        auto res = eng->generate(toks, gsp);
+        CHECK(!res.text.empty());
+
+        auto weather_tools = phollama::JsonValue::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["city"]
+                }
+            }
+        }])").as_array();
+        auto weather_strict = phollama::tools_to_gbnf(
+            weather_tools, "get_weather", /*lazy=*/false, phollama::ToolCallFormat::DeepSeekDsmlV41);
+
+        llama_model_params mpar = llama_model_default_params();
+        mpar.n_gpu_layers = 0;
+        llama_model* raw_model = llama_model_load_from_file(gguf_path.c_str(), mpar);
+        CHECK(raw_model != nullptr);
+        const llama_vocab* raw_vocab = llama_model_get_vocab(raw_model);
+        CHECK(raw_vocab != nullptr);
+
+        auto grammar_accepts_full = [&](const std::string& gstr, const std::string& text) -> bool {
+            llama_sampler* gsmpl = llama_sampler_init_grammar(raw_vocab, gstr.c_str(), "root");
+            if (!gsmpl) return false;
+            int32_t cap = static_cast<int32_t>(text.size()) + 16;
+            std::vector<llama_token> vtoks(static_cast<size_t>(cap));
+            int32_t n = llama_tokenize(raw_vocab, text.data(), static_cast<int32_t>(text.size()),
+                                       vtoks.data(), cap, false, false);
+            if (n < 0) {
+                llama_sampler_free(gsmpl);
+                return false;
+            }
+            vtoks.resize(static_cast<size_t>(n));
+            const int32_t nv = llama_vocab_n_tokens(raw_vocab);
+            std::vector<llama_token_data> cands(static_cast<size_t>(nv));
+            auto is_allowed = [&](llama_token target) -> bool {
+                for (int32_t i = 0; i < nv; ++i) {
+                    cands[static_cast<size_t>(i)] = {i, 0.0f, 0.0f};
+                }
+                llama_token_data_array cur_p{cands.data(), cands.size(), -1, false};
+                llama_sampler_apply(gsmpl, &cur_p);
+                for (size_t i = 0; i < cur_p.size; ++i) {
+                    if (cur_p.data[i].id == target) {
+                        return std::isfinite(cur_p.data[i].logit);
+                    }
+                }
+                return false;
+            };
+            for (llama_token tid : vtoks) {
+                if (!is_allowed(tid)) {
+                    llama_sampler_free(gsmpl);
+                    return false;
+                }
+                llama_sampler_accept(gsmpl, tid);
+            }
+            llama_token eos = llama_vocab_eos(raw_vocab);
+            bool eos_ok = (eos != LLAMA_TOKEN_NULL && is_allowed(eos));
+            llama_sampler_free(gsmpl);
+            return eos_ok;
+        };
+
+        // Missing required `city` must be REJECTED
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        // Required `city` present must be ACCEPTED
+        CHECK(grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        // Optional `unit` before `city` must be ACCEPTED
+        CHECK(grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        // Optional `unit` after `city` must be ACCEPTED
+        CHECK(grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+
+        // Lazy DSML grammar: mentioning `<｜DSML｜ calls>` inside prose must NOT trigger grammar,
+        // while `<｜DSML｜ calls>\n<｜DSML｜ invoke` MUST trigger and enforce required `city`.
+        auto weather_lazy = phollama::tools_to_gbnf(
+            weather_tools, "", /*lazy=*/true, phollama::ToolCallFormat::DeepSeekDsmlV41);
+        auto lazy_grammar_accepts_full = [&](const std::string& text) -> bool {
+            std::vector<const char*> tptrs;
+            for (const auto& p : weather_lazy.trigger_patterns) tptrs.push_back(p.c_str());
+            llama_sampler* gsmpl = llama_sampler_init_grammar_lazy_patterns(
+                raw_vocab, weather_lazy.grammar.c_str(), "root", tptrs.data(), tptrs.size(), nullptr, 0);
+            if (!gsmpl) return false;
+            int32_t cap = static_cast<int32_t>(text.size()) + 16;
+            std::vector<llama_token> vtoks(static_cast<size_t>(cap));
+            int32_t n = llama_tokenize(raw_vocab, text.data(), static_cast<int32_t>(text.size()),
+                                       vtoks.data(), cap, false, false);
+            if (n < 0) {
+                llama_sampler_free(gsmpl);
+                return false;
+            }
+            vtoks.resize(static_cast<size_t>(n));
+            const int32_t nv = llama_vocab_n_tokens(raw_vocab);
+            std::vector<llama_token_data> cands(static_cast<size_t>(nv));
+            auto is_allowed = [&](llama_token target) -> bool {
+                for (int32_t i = 0; i < nv; ++i) {
+                    cands[static_cast<size_t>(i)] = {i, 0.0f, 0.0f};
+                }
+                llama_token_data_array cur_p{cands.data(), cands.size(), -1, false};
+                llama_sampler_apply(gsmpl, &cur_p);
+                for (size_t i = 0; i < cur_p.size; ++i) {
+                    if (cur_p.data[i].id == target) {
+                        return std::isfinite(cur_p.data[i].logit);
+                    }
+                }
+                return false;
+            };
+            for (llama_token tid : vtoks) {
+                if (!is_allowed(tid)) {
+                    llama_sampler_free(gsmpl);
+                    return false;
+                }
+                llama_sampler_accept(gsmpl, tid);
+            }
+            llama_token eos = llama_vocab_eos(raw_vocab);
+            bool eos_ok = (eos != LLAMA_TOKEN_NULL && is_allowed(eos));
+            llama_sampler_free(gsmpl);
+            return eos_ok;
+        };
+        CHECK(lazy_grammar_accepts_full("I should write a <｜DSML｜ calls> block next. x"));
+        CHECK(!lazy_grammar_accepts_full(
+            "<think>Thinking</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(lazy_grammar_accepts_full(
+            "<think>Thinking</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+
+        // General `dsml-str-val` and string `enum` checks:
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</param></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo<｜DSML｜ calls></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\"><http://example.com></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">a < b</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"unit\" string=\"true\">kelvin</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        // Prose after </think> must be ACCEPTED, malformed XML <get_weather .../> after </think> must be REJECTED,
+        // and duplicate optional `unit` must be REJECTED.
+        CHECK(lazy_grammar_accepts_full("<think>I need weather.</think>\n\nIt is sunny in Tokyo."));
+        CHECK(!lazy_grammar_accepts_full("<think>I need weather.</think>\n\n<get_weather city=\"Tokyo\"/>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"unit\" string=\"true\">fahrenheit</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        // Reject </>, </ parameter>, </city>, </tool>, </invvoke>, and bogus closing-tag fallback inside `city`.
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</ parameter></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</city></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</city>\n<parameter name=\"unit\" string=\"true\">celsius</unit></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</tool></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!grammar_accepts_full(
+            weather_strict.grammar,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</invvoke></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        CHECK(!lazy_grammar_accepts_full(
+            "<think>Thinking</think>\n\nI'll check Tokyo.\n\n<function=\"get_weather\"></function>"));
+        CHECK(lazy_grammar_accepts_full(
+            "<think>Thinking</think>\n\nI'll check Tokyo.\n\n"
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        {
+            std::vector<phollama::ParsedToolCallItem> qitems;
+            CHECK(phollama::parse_tool_calls_payload(
+                "<function=\"get_weather\"><parameter=\"city\">Tokyo</parameter></function>", qitems));
+            CHECK(qitems.size() == 1);
+            CHECK(qitems[0].name == "get_weather");
+            auto qargs = phollama::JsonValue::parse(qitems[0].arguments_json);
+            CHECK(qargs.at_or_null("city").as_string() == "Tokyo");
+        }
+
+        llama_model_free(raw_model);
+#endif
+    }
+
+    // 4. Streaming parallel DeepSeek-V4.1 DSML tool calls across all 4 endpoints,
+    //    including mid-UTF-8 & mid-tag token splits.
+    struct DsmlMockEngine final : public phollama::InferenceEngine {
+        DsmlMockEngine() {
+            meta_.model_name = "deepseek-v41-mock";
+            meta_.architecture = "deepseek41";
+            meta_.format = "safetensors";
+            meta_.quantization = "MXFP4";
+            meta_.vocab_size = 1000;
+            meta_.max_context_tokens = 2048;
+            meta_.uses_xml_tool_calls = false;
+            meta_.uses_tool_response_tag = false;
+            meta_.tool_call_format = phollama::ToolCallFormat::DeepSeekDsmlV41;
+        }
+        const phollama::ModelMetadata& metadata() const override { return meta_; }
+        std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+            return std::vector<uint32_t>(std::max<size_t>(1, text.size() / 4), 1);
+        }
+        std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+        std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+            return "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜><think>";
+        }
+        phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+            return phollama::parse_assistant_output_text(raw_text);
+        }
+        std::vector<std::string> default_stop_sequences() const override { return {"<｜end▁of▁sentence｜>"}; }
+        std::string inspect_report() const override { return "DsmlMockEngine\n"; }
+
+        phollama::GenerationResult generate(
+            const std::vector<uint32_t>& prompt_tokens,
+            const phollama::SamplingParams& sp,
+            const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+            // Confirm `auto` mode attaches lazy DSML grammar with trigger_patterns on DSML model
+            last_had_grammar.store(!sp.grammar.empty(), std::memory_order_relaxed);
+            last_had_lazy_trigger.store(
+                sp.grammar_trigger_patterns.size() == 3 &&
+                    sp.grammar_trigger_patterns[0] == "<｜DSML｜ calls>\\s*<｜DSML｜ invoke" &&
+                    sp.grammar_trigger_patterns[1] == "</think>\\s*(<)$" &&
+                    sp.grammar_trigger_patterns[2] == "</think>[^<]*\\n\\n(<)$",
+                std::memory_order_relaxed);
+            std::vector<std::string> pieces = {
+                "Thinking step.</th",
+                "ink>\n\n<｜DS",
+                "ML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"get_weather\">\n",
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"get_weather\">\n",
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">Osaka</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls>"
+            };
+            phollama::GenerationResult res;
+            res.stats.prompt_tokens = prompt_tokens.size();
+            res.stats.completion_tokens = pieces.size();
+            res.finish_reason = "stop";
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                res.token_ids.push_back(static_cast<uint32_t>(30 + i));
+                res.text += pieces[i];
+                if (on_token && !on_token(static_cast<uint32_t>(30 + i), pieces[i])) break;
+            }
+            return res;
+        }
+        phollama::ModelMetadata meta_;
+        mutable std::atomic<bool> last_had_grammar{false};
+        mutable std::atomic<bool> last_had_lazy_trigger{false};
+    };
+
+    auto reg = std::make_shared<phollama::ModelRegistry>();
+    auto dsml_eng = std::make_shared<DsmlMockEngine>();
+    reg->register_external_engine(dsml_eng);
+    phollama::ServerConfig cfg;
+    cfg.ollama_compat = true;
+    phollama::HttpServer srv(*reg, cfg);
+
+    auto make_req = [](const std::string& path, const std::string& body) {
+        return "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) + "\r\n\r\n" + body;
+    };
+
+    // 4a. /v1/chat/completions streaming 2 parallel DSML tool calls
+    {
+        std::string body = R"({
+            "model": "deepseek-v41-mock",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Weather in Tokyo and Osaka?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_req("/v1/chat/completions", body));
+        CHECK(dsml_eng->last_had_grammar.load(std::memory_order_relaxed));
+        CHECK(dsml_eng->last_had_lazy_trigger.load(std::memory_order_relaxed));
+        CHECK(raw.find("\"reasoning_content\":\"Thinking step.\"") != std::string::npos);
+        CHECK(raw.find("\"index\":0") != std::string::npos);
+        CHECK(raw.find("\"index\":1") != std::string::npos);
+        CHECK(raw.find("Tokyo") != std::string::npos);
+        CHECK(raw.find("Osaka") != std::string::npos);
+        CHECK(raw.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("｜DSML｜") == std::string::npos);
+    }
+
+    // 4b. /v1/messages streaming 2 parallel DSML tool_use blocks
+    {
+        std::string body = R"({
+            "model": "deepseek-v41-mock",
+            "stream": true,
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Weather in Tokyo and Osaka?"}],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_req("/v1/messages", body));
+        CHECK(raw.find("\"type\":\"tool_use\"") != std::string::npos);
+        CHECK(raw.find("Tokyo") != std::string::npos);
+        CHECK(raw.find("Osaka") != std::string::npos);
+        CHECK(raw.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+        CHECK(raw.find("｜DSML｜") == std::string::npos);
+    }
+
+    // 4c. /v1/responses streaming DSML tool calls
+    {
+        std::string body = R"({
+            "model": "deepseek-v41-mock",
+            "stream": true,
+            "input": "Weather in Tokyo and Osaka?",
+            "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_req("/v1/responses", body));
+        CHECK(raw.find("response.function_call_arguments.done") != std::string::npos);
+        CHECK(raw.find("Tokyo") != std::string::npos);
+        CHECK(raw.find("Osaka") != std::string::npos);
+        CHECK(raw.find("｜DSML｜") == std::string::npos);
+    }
+
+    // 4d. /api/chat streaming DSML tool calls
+    {
+        std::string body = R"({
+            "model": "deepseek-v41-mock",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Weather in Tokyo and Osaka?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_req("/api/chat", body));
+        CHECK(raw.find("\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("Tokyo") != std::string::npos);
+        CHECK(raw.find("Osaka") != std::string::npos);
+        CHECK(raw.find("\"done_reason\":\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("｜DSML｜") == std::string::npos);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8676,6 +9303,7 @@ int main(int argc, char** argv) {
 #endif
     test_sampling_defaults_and_chatml_think(tmp_dir);
     test_qwen_xml_tools_and_disconnect_fixes(tmp_dir);
+    test_deepseek_dsml_tools(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

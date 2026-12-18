@@ -430,6 +430,62 @@ private:
     }
 };
 
+/// Partition property names into deduplicated required keys and optional keys.
+std::pair<std::vector<std::string>, std::vector<std::string>> partition_props_by_required(
+    const JsonValue& schema,
+    const JsonObject& props) {
+    std::vector<std::string> req_keys;
+    std::set<std::string> req_set;
+    const JsonValue& req_val = schema.at_or_null("required");
+    if (req_val.is_array()) {
+        for (const auto& r : req_val.as_array()) {
+            if (r.is_string() && props.count(r.as_string())) {
+                if (req_set.insert(r.as_string()).second) {
+                    req_keys.push_back(r.as_string());
+                }
+            }
+        }
+    }
+    std::vector<std::string> opt_keys;
+    for (const auto& [k, _] : props) {
+        if (!req_set.count(k)) {
+            opt_keys.push_back(k);
+        }
+    }
+    return {std::move(req_keys), std::move(opt_keys)};
+}
+
+/// Emit GBNF parameter sequence enforcing required parameter atoms while allowing optional atoms around them.
+void append_param_atoms_grammar(std::ostringstream& cr,
+                              const std::vector<std::string>& req_atoms,
+                              const std::vector<std::string>& opt_atoms) {
+    std::string opt_star;
+    if (!opt_atoms.empty()) {
+        opt_star = "(";
+        for (size_t i = 0; i < opt_atoms.size(); ++i) {
+            if (i > 0) opt_star += " | ";
+            opt_star += opt_atoms[i];
+        }
+        opt_star += ")* ";
+    }
+    if (req_atoms.empty()) {
+        cr << opt_star;
+    } else if (req_atoms.size() == 1 && opt_atoms.size() == 1) {
+        cr << "((" << opt_atoms[0] << " " << req_atoms[0] << ") | ("
+           << req_atoms[0] << " (" << opt_atoms[0] << ")?)) ";
+    } else if (req_atoms.size() == 1) {
+        cr << opt_star << req_atoms[0] << " " << opt_star;
+    } else if (req_atoms.size() == 2) {
+        cr << opt_star << "((" << req_atoms[0] << " " << opt_star << req_atoms[1] << ") | ("
+           << req_atoms[1] << " " << opt_star << req_atoms[0] << ")) " << opt_star;
+    } else {
+        cr << opt_star;
+        for (const auto& ra : req_atoms) {
+            cr << ra << " " << opt_star;
+        }
+    }
+}
+
 } // namespace
 
 std::string generic_json_object_gbnf() {
@@ -446,10 +502,25 @@ std::string json_schema_to_gbnf(const JsonValue& schema) {
 ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
                                 const std::string& forced_function_name,
                                 bool lazy,
-                                bool xml_format) {
+                                ToolCallFormat format) {
     ToolGrammarResult out;
     out.root = "root";
     if (tools.empty()) return out;
+
+    const bool is_dsml =
+        (format == ToolCallFormat::DeepSeekDsmlV4 ||
+         format == ToolCallFormat::DeepSeekDsmlV41);
+    const bool is_dsml_v41 = (format == ToolCallFormat::DeepSeekDsmlV41);
+    const bool is_xml = (format == ToolCallFormat::QwenXml);
+
+    const std::string dsml_tok = "｜DSML｜";
+    const std::string dsml_block = is_dsml_v41 ? " calls" : "tool_calls";
+    const std::string dsml_invoke = is_dsml_v41 ? " invoke" : "invoke";
+    const std::string dsml_param = is_dsml_v41 ? " parameter" : "parameter";
+    const std::string dsml_block_open = "<" + dsml_tok + dsml_block + ">";
+    const std::string dsml_block_close = "</" + dsml_tok + dsml_block + ">";
+    const std::string dsml_inv_close = "</" + dsml_tok + dsml_invoke + ">";
+    const std::string dsml_param_close = "</" + dsml_tok + dsml_param + ">";
 
     JsonObject dummy_root;
     SchemaCompiler compiler(JsonValue(std::move(dummy_root)));
@@ -465,26 +536,89 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
         if (!forced_function_name.empty() && fname != forced_function_name) continue;
 
         std::string call_rule = "tool-call-" + std::to_string(idx);
-        if (xml_format) {
-            const JsonValue& params = fn.at_or_null("parameters");
+        const JsonValue& params = fn.at_or_null("parameters");
+        if (is_dsml) {
+            const JsonValue& props = params.is_object() ? params.at_or_null("properties") : JsonValue(nullptr);
+            std::ostringstream cr;
+            cr << call_rule << " ::= "
+               << gbnf_literal("<" + dsml_tok + dsml_invoke + " name=\"" + fname + "\">") << " dsml-ws ";
+            if (props.is_object() && !props.as_object().empty()) {
+                auto [req_keys, opt_keys] = partition_props_by_required(params, props.as_object());
+                size_t pidx = 0;
+                auto build_dsml_param_atom = [&](const std::string& pname) {
+                    const JsonValue& pschema = props.at_or_null(pname);
+                    std::string ptype = pschema.is_object() ? pschema.at_or_null("type").as_string() : "";
+                    std::string p_open = gbnf_literal("<" + dsml_tok + dsml_param + " name=\"" + pname + "\" string=");
+                    std::ostringstream atom;
+                    atom << "(" << p_open;
+                    if (ptype == "string") {
+                        const JsonValue& enum_val = pschema.is_object()
+                                                        ? pschema.at_or_null("enum")
+                                                        : JsonValue(nullptr);
+                        bool all_enum_strings = enum_val.is_array() && !enum_val.as_array().empty();
+                        if (all_enum_strings) {
+                            for (const auto& ev : enum_val.as_array()) {
+                                if (!ev.is_string() || ev.as_string().empty()) {
+                                    all_enum_strings = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (all_enum_strings) {
+                            atom << " \"\\\"true\\\">\" (";
+                            const auto& earr = enum_val.as_array();
+                            for (size_t ei = 0; ei < earr.size(); ++ei) {
+                                if (ei > 0) atom << " | ";
+                                atom << gbnf_literal(earr[ei].as_string());
+                            }
+                            atom << ") ";
+                        } else {
+                            atom << " \"\\\"true\\\">\" dsml-str-val ";
+                        }
+                    } else if (ptype == "integer" || ptype == "number" || ptype == "boolean" ||
+                               ptype == "array" || ptype == "object" || ptype == "null") {
+                        std::string val_rule = compiler.compile_subschema(
+                            "tool-" + std::to_string(idx) + "-param-" + std::to_string(pidx), pschema);
+                        atom << " \"\\\"false\\\">\" " << val_rule << " ";
+                    } else {
+                        std::string val_rule = pschema.is_object()
+                                                   ? compiler.compile_subschema(
+                                                         "tool-" + std::to_string(idx) + "-param-" + std::to_string(pidx),
+                                                         pschema)
+                                                   : "value";
+                        atom << " (\"\\\"true\\\">\" dsml-str-val | \"\\\"false\\\">\" " << val_rule << ") ";
+                    }
+                    atom << gbnf_literal(dsml_param_close) << " dsml-ws)";
+                    ++pidx;
+                    return atom.str();
+                };
+                std::vector<std::string> req_atoms;
+                std::vector<std::string> opt_atoms;
+                for (const auto& k : req_keys) req_atoms.push_back(build_dsml_param_atom(k));
+                for (const auto& k : opt_keys) opt_atoms.push_back(build_dsml_param_atom(k));
+                append_param_atoms_grammar(cr, req_atoms, opt_atoms);
+            }
+            cr << gbnf_literal(dsml_inv_close) << " dsml-ws";
+            call_rules.push_back(cr.str());
+        } else if (is_xml) {
             const JsonValue& props = params.is_object() ? params.at_or_null("properties") : JsonValue(nullptr);
             std::ostringstream cr;
             cr << call_rule << " ::= " << gbnf_literal("<function=" + fname + ">") << " ws ";
             if (props.is_object() && !props.as_object().empty()) {
-                cr << "(";
-                bool first_p = true;
-                for (const auto& [pname, _] : props.as_object()) {
-                    if (!first_p) cr << " | ";
-                    first_p = false;
-                    cr << "(" << gbnf_literal("<parameter=" + pname + ">")
-                       << " xml-param-val \"</parameter>\" ws)";
-                }
-                cr << ")* ";
+                auto [req_keys, opt_keys] = partition_props_by_required(params, props.as_object());
+                auto build_xml_param_atom = [&](const std::string& pname) {
+                    return "(" + gbnf_literal("<parameter=" + pname + ">") +
+                           " xml-param-val \"</parameter>\" ws)";
+                };
+                std::vector<std::string> req_atoms;
+                std::vector<std::string> opt_atoms;
+                for (const auto& k : req_keys) req_atoms.push_back(build_xml_param_atom(k));
+                for (const auto& k : opt_keys) opt_atoms.push_back(build_xml_param_atom(k));
+                append_param_atoms_grammar(cr, req_atoms, opt_atoms);
             }
             cr << "\"</function>\" ws";
             call_rules.push_back(cr.str());
         } else {
-            const JsonValue& params = fn.at_or_null("parameters");
             std::string args_rule = (!lazy && params.is_object())
                                         ? compiler.compile_subschema("tool-" + std::to_string(idx) + "-args", params)
                                         : "object";
@@ -505,20 +639,35 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
     }
 
     std::ostringstream g;
-    g << "root ::= tool-call+\n";
-    g << "tool-call ::= \"<tool_call>\" ws (";
-    for (size_t i = 0; i < call_rules.size(); ++i) {
-        if (i > 0) g << " | ";
-        // Extract rule name before " ::="
-        size_t sp = call_rules[i].find(" ::=");
-        g << call_rules[i].substr(0, sp);
+    if (is_dsml) {
+        g << "root ::= dsml-ws " << gbnf_literal(dsml_block_open) << " dsml-ws (";
+        for (size_t i = 0; i < call_rules.size(); ++i) {
+            if (i > 0) g << " | ";
+            size_t sp = call_rules[i].find(" ::=");
+            g << call_rules[i].substr(0, sp);
+        }
+        g << ")+ " << gbnf_literal(dsml_block_close) << " \"\\n\"?\n";
+    } else {
+        g << "root ::= tool-call+\n";
+        g << "tool-call ::= \"<tool_call>\" ws (";
+        for (size_t i = 0; i < call_rules.size(); ++i) {
+            if (i > 0) g << " | ";
+            // Extract rule name before " ::="
+            size_t sp = call_rules[i].find(" ::=");
+            g << call_rules[i].substr(0, sp);
+        }
+        g << ") \"</tool_call>\" ws\n";
     }
-    g << ") \"</tool_call>\" ws\n";
 
     for (const auto& cr : call_rules) {
         g << cr << "\n";
     }
-    if (xml_format) {
+    if (is_dsml) {
+        g << "dsml-ws ::= (\"\\r\"? \"\\n\" [ \\t]{0,4} | \" \")?\n";
+        g << "dsml-str-val ::= ([^<] | \"<\" [^/\\uFF5C])*\n";
+        g << compiler.emit_rules_body();
+        g << kJsonBaseRules;
+    } else if (is_xml) {
         g << "xml-param-val ::= ([^<] | \"<\" ([^/] | \"/\" ([^p] | \"p\" ([^a] | \"a\" ([^r] | \"r\" ([^a] | \"a\" ([^m] | \"m\" ([^e] | \"e\" ([^t] | \"t\" ([^e] | \"e\" ([^r] | \"r\" [^>])))))))))))*\n";
         g << "ws ::= | \" \" | \"\\r\"? \"\\n\" [ \\t]{0,20}\n";
     } else {
@@ -528,9 +677,80 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
 
     out.grammar = g.str();
     if (lazy) {
-        out.trigger_patterns.push_back("<tool_call>");
+        if (is_dsml) {
+            out.trigger_patterns.push_back(dsml_block_open + "\\s*<" + dsml_tok + dsml_invoke);
+            out.trigger_patterns.push_back("</think>\\s*(<)$");
+            out.trigger_patterns.push_back("</think>[^<]*\\n\\n(<)$");
+        } else {
+            out.trigger_patterns.push_back("<tool_call>");
+        }
     }
     return out;
+}
+
+ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
+                                const std::string& forced_function_name,
+                                bool lazy,
+                                bool xml_format) {
+    return tools_to_gbnf(
+        tools, forced_function_name, lazy,
+        xml_format ? ToolCallFormat::QwenXml : ToolCallFormat::Json);
+}
+
+/// Partition property names into deduplicated required keys and optional keys.
+std::pair<std::vector<std::string>, std::vector<std::string>> partition_props_by_required(
+    const JsonValue& schema,
+    const JsonObject& props) {
+    std::vector<std::string> req_keys;
+    std::set<std::string> req_set;
+    const JsonValue& req_val = schema.at_or_null("required");
+    if (req_val.is_array()) {
+        for (const auto& r : req_val.as_array()) {
+            if (r.is_string() && props.count(r.as_string())) {
+                if (req_set.insert(r.as_string()).second) {
+                    req_keys.push_back(r.as_string());
+                }
+            }
+        }
+    }
+    std::vector<std::string> opt_keys;
+    for (const auto& [k, _] : props) {
+        if (!req_set.count(k)) {
+            opt_keys.push_back(k);
+        }
+    }
+    return {std::move(req_keys), std::move(opt_keys)};
+}
+
+/// Emit GBNF parameter sequence enforcing required parameter atoms while allowing optional atoms around them.
+void append_param_atoms_grammar(std::ostringstream& cr,
+                              const std::vector<std::string>& req_atoms,
+                              const std::vector<std::string>& opt_atoms) {
+    std::string opt_star;
+    if (!opt_atoms.empty()) {
+        opt_star = "(";
+        for (size_t i = 0; i < opt_atoms.size(); ++i) {
+            if (i > 0) opt_star += " | ";
+            opt_star += opt_atoms[i];
+        }
+        opt_star += ")* ";
+    }
+    if (req_atoms.empty()) {
+        cr << opt_star;
+    } else if (req_atoms.size() == 1 && opt_atoms.size() == 1) {
+        cr << "((" << opt_atoms[0] << " " << req_atoms[0] << ") | ("
+           << req_atoms[0] << " (" << opt_atoms[0] << ")?)) ";
+    } else if (req_atoms.size() == 1) {
+        cr << opt_star << req_atoms[0] << " " << opt_star;
+    } else if (req_atoms.size() == 2) {
+        cr << opt_star << "((" << req_atoms[0] << " " << opt_star << req_atoms[1] << ") | ("
+           << req_atoms[1] << " " << opt_star << req_atoms[0] << ")) " << opt_star;
+    } else {
+        cr << opt_star;
+        for (const auto& ra : req_atoms) {
+            cr << ra << " " << opt_star;
+        }
+    }
 }
 
 } // namespace phollama

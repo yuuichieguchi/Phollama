@@ -506,7 +506,8 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
         "<|channel>", "<channel|>",
         "<|tool_call>", "<tool_call|>",
         "<|tool_response>", "<tool_response|>",
-        "<|\"|>"
+        "<|\"|>",
+        "｜DSML｜"
     };
     for (std::string_view tag : kStructuralControlTokens) {
         if (sp == tag) {
@@ -1398,7 +1399,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     env_dm != nullptr && *env_dm != '\0') {
                     req_draft_moe = static_cast<size_t>(std::max(0LL, std::strtoll(env_dm, nullptr, 10))) * 1024ULL * 1024ULL;
                 } else {
-                    req_draft_moe = (active_moe_bytes >= (2048ULL << 20))
+                    const bool large_target_moe = (active_moe_bytes >= (2048ULL << 20));
+                    req_draft_moe = large_target_moe
                                         ? (2048ULL * 1024ULL * 1024ULL)
                                         : std::min<size_t>(1024ULL << 20, std::max<size_t>(active_moe_bytes, 64ULL << 20));
 #if defined(__APPLE__)
@@ -1406,10 +1408,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     uint64_t draft_avail_ram = 0;
                     uint64_t draft_total_ram = 0;
                     query_system_ram_bytes(draft_avail_ram, draft_total_ram);
-                    constexpr size_t kDraftRamFloor = 4608ULL * 1024ULL * 1024ULL;
+                    const size_t draft_ram_floor = large_target_moe
+                                                       ? (4608ULL * 1024ULL * 1024ULL)
+                                                       : std::min<size_t>(4608ULL * 1024ULL * 1024ULL,
+                                                                          std::max<size_t>(256ULL * 1024ULL * 1024ULL, active_moe_bytes * 2));
                     if (draft_avail_ram > 0) {
-                        const size_t ram_cap = (draft_avail_ram > kDraftRamFloor)
-                                                   ? ((draft_avail_ram - kDraftRamFloor) & ~((64ULL << 20) - 1ULL))
+                        const size_t ram_cap = (draft_avail_ram > draft_ram_floor)
+                                                   ? ((draft_avail_ram - draft_ram_floor) & ~((64ULL << 20) - 1ULL))
                                                    : 0u;
                         req_draft_moe = std::min(req_draft_moe, ram_cap);
                     }
@@ -1428,9 +1433,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                         }
                     }
                     if (min_gpu_free != std::numeric_limits<size_t>::max()) {
-                        constexpr size_t kDraftGpuHeadroom = 896ULL << 20;
-                        const size_t safe_cap = (min_gpu_free > kDraftGpuHeadroom)
-                                                    ? ((min_gpu_free - kDraftGpuHeadroom) & ~((64ULL << 20) - 1ULL))
+                        const size_t draft_gpu_headroom = large_target_moe
+                                                              ? (896ULL << 20)
+                                                              : std::min<size_t>(896ULL << 20,
+                                                                                 std::max<size_t>(128ULL << 20, active_moe_bytes * 2));
+                        const size_t safe_cap = (min_gpu_free > draft_gpu_headroom)
+                                                    ? ((min_gpu_free - draft_gpu_headroom) & ~((64ULL << 20) - 1ULL))
                                                     : 0u;
                         req_draft_moe = std::min(req_draft_moe, safe_cap);
                     }
@@ -1448,10 +1456,14 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 return llama_init_from_model(draft_model_, dcp);
             };
 
+            const bool dspark_requires_moe_cache = (draft_is_dspark_ && llama_has_ext_moe_cache(ctx_));
             if (draft_is_dspark_ && d_gpu > 0) {
                 size_t last_tried = static_cast<size_t>(-1);
-                for (size_t try_moe : {req_draft_moe, size_t(1536ULL << 20), size_t(1024ULL << 20), size_t(512ULL << 20), size_t(0)}) {
+                for (size_t try_moe : {req_draft_moe, size_t(1536ULL << 20), size_t(1024ULL << 20), size_t(512ULL << 20), size_t(256ULL << 20), size_t(64ULL << 20), size_t(0)}) {
                     if (try_moe > req_draft_moe || try_moe == last_tried) {
+                        continue;
+                    }
+                    if (try_moe == 0 && dspark_requires_moe_cache) {
                         continue;
                     }
                     last_tried = try_moe;
@@ -1649,18 +1661,35 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
     {
+        const bool has_dsml_v41 =
+            (chat_template_.find("｜DSML｜ calls") != std::string::npos);
+        const bool has_dsml_v4 =
+            (chat_template_.find("｜DSML｜tool_calls") != std::string::npos ||
+             chat_template_.find("｜DSML｜function_calls") != std::string::npos);
+        const bool is_deepseek41_arch = (arch == "deepseek41");
+        const bool is_deepseek4_arch = (arch == "deepseek4");
+        const bool is_qwen4_arch = (arch == "qwen4exp");
+        const bool is_qwen35_arch = (arch == "qwen35" || arch == "qwen35moe");
         const bool has_xml_markers =
             (chat_template_.find("<function=") != std::string::npos &&
              chat_template_.find("<parameter=") != std::string::npos);
         const bool has_json_name_marker =
             (chat_template_.find("{\"name\"") != std::string::npos ||
              chat_template_.find("'name'") != std::string::npos);
-        const bool is_qwen4_arch = (arch == "qwen4exp");
-        const bool is_qwen35_arch = (arch == "qwen35" || arch == "qwen35moe");
-        metadata_.uses_xml_tool_calls =
-            has_xml_markers || ((is_qwen35_arch || is_qwen4_arch) && !has_json_name_marker);
+
+        if (is_deepseek41_arch || has_dsml_v41) {
+            metadata_.tool_call_format = ToolCallFormat::DeepSeekDsmlV41;
+        } else if (is_deepseek4_arch || has_dsml_v4) {
+            metadata_.tool_call_format = ToolCallFormat::DeepSeekDsmlV4;
+        } else if (has_xml_markers || ((is_qwen35_arch || is_qwen4_arch) && !has_json_name_marker)) {
+            metadata_.tool_call_format = ToolCallFormat::QwenXml;
+        } else {
+            metadata_.tool_call_format = ToolCallFormat::Json;
+        }
+
+        metadata_.uses_xml_tool_calls = (metadata_.tool_call_format == ToolCallFormat::QwenXml);
         metadata_.uses_tool_response_tag =
-            (!is_qwen4_arch) &&
+            (!is_qwen4_arch && !is_deepseek41_arch && !is_deepseek4_arch) &&
             ((chat_template_.find("<tool_response>") != std::string::npos) ||
              (is_qwen35_arch && chat_template_.empty()));
     }
@@ -2153,10 +2182,95 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     std::vector<OwnedMsg> owned;
     owned.reserve(messages.size() + 1);
 
+    const bool is_dsml =
+        (metadata_.tool_call_format == ToolCallFormat::DeepSeekDsmlV41 ||
+         metadata_.tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
+    const bool is_dsml_v41 =
+        (metadata_.tool_call_format == ToolCallFormat::DeepSeekDsmlV41);
+    const std::string dsml_tok = "｜DSML｜";
+    const std::string dsml_block = is_dsml_v41 ? " calls" : "tool_calls";
+    const std::string dsml_invoke = is_dsml_v41 ? " invoke" : "invoke";
+    const std::string dsml_param = is_dsml_v41 ? " parameter" : "parameter";
+
     std::string tool_preamble;
     if (!tools.empty()) {
         std::ostringstream oss;
-        if (metadata_.uses_xml_tool_calls) {
+        if (is_dsml) {
+            oss << "## Tools\n\n"
+                << "You have access to a set of tools to help answer the user's question. "
+                << "You can invoke tools by writing a \"<" << dsml_tok << dsml_block
+                << ">\" block like the following:\n\n"
+                << "<" << dsml_tok << dsml_block << ">\n"
+                << "<" << dsml_tok << dsml_invoke << " name=\"$TOOL_NAME\">\n"
+                << "<" << dsml_tok << dsml_param
+                << " name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</"
+                << dsml_tok << dsml_param << ">\n"
+                << "...\n"
+                << "</" << dsml_tok << dsml_invoke << ">\n"
+                << "<" << dsml_tok << dsml_invoke << " name=\"$TOOL_NAME2\">\n"
+                << "...\n"
+                << "</" << dsml_tok << dsml_invoke << ">\n"
+                << "</" << dsml_tok << dsml_block << ">\n\n"
+                << "String parameters should be specified as is and set `string=\"true\"`. "
+                << "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+                << "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+                << "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+                << "### Available Tool Schemas\n\n";
+            auto dump_dsml_json_canonical = [](auto&& self, const JsonValue& v) -> std::string {
+                if (v.is_array()) {
+                    std::string out = "[";
+                    const auto& arr = v.as_array();
+                    for (size_t i = 0; i < arr.size(); ++i) {
+                        if (i > 0) out += ", ";
+                        out += self(self, arr[i]);
+                    }
+                    out += "]";
+                    return out;
+                }
+                if (!v.is_object()) {
+                    return v.dump();
+                }
+                const auto& obj = v.as_object();
+                static constexpr std::string_view kPreferredKeys[] = {
+                    "name", "type", "properties", "items", "enum", "description", "parameters", "required"
+                };
+                std::vector<std::string_view> ordered_keys;
+                ordered_keys.reserve(obj.size());
+                for (std::string_view pk : kPreferredKeys) {
+                    if (obj.find(std::string(pk)) != obj.end()) {
+                        ordered_keys.push_back(pk);
+                    }
+                }
+                for (const auto& [k, _] : obj) {
+                    bool already = false;
+                    for (std::string_view ok : ordered_keys) {
+                        if (ok == k) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) ordered_keys.push_back(k);
+                }
+                std::string out = "{";
+                for (size_t i = 0; i < ordered_keys.size(); ++i) {
+                    if (i > 0) out += ", ";
+                    const std::string key_str(ordered_keys[i]);
+                    out += JsonValue(key_str).dump();
+                    out += ": ";
+                    out += self(self, obj.at(key_str));
+                }
+                out += "}";
+                return out;
+            };
+            for (const auto& t : tools) {
+                if (!t.is_object()) continue;
+                const JsonValue& fn = t.contains("function") ? t.at_or_null("function") : t;
+                if (fn.is_object()) {
+                    oss << dump_dsml_json_canonical(dump_dsml_json_canonical, fn) << "\n";
+                }
+            }
+            oss << "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+        } else if (metadata_.uses_xml_tool_calls) {
             oss << "# Tools\n\n"
                    "You may call one or more functions to assist with the user query.\n\n"
                    "You are provided with function signatures within <tools></tools> XML tags:\n"
@@ -2200,33 +2314,70 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     for (const auto& m : messages) {
         std::string c = m.content;
         if (!m.tool_calls.empty()) {
-            for (const auto& tc : m.tool_calls) {
-                const JsonValue& fn = tc.at_or_null("function");
-                const std::string& fname = fn.at_or_null("name").as_string();
-                const std::string& args_str = fn.at_or_null("arguments").as_string();
-                if (metadata_.uses_xml_tool_calls) {
-                    c += "<tool_call>\n<function=" + fname + ">\n";
-                    try {
-                        JsonValue parsed_args = JsonValue::parse(args_str);
-                        if (parsed_args.is_object()) {
-                            for (const auto& [k, v] : parsed_args.as_object()) {
-                                c += "<parameter=" + k + ">\n";
-                                c += v.is_string() ? v.as_string() : v.dump();
-                                c += "\n</parameter>\n";
+            if (is_dsml) {
+                std::string tc_xml;
+                for (size_t i = 0; i < m.tool_calls.size(); ++i) {
+                    const auto& tc = m.tool_calls[i];
+                    const JsonValue& fn = tc.at_or_null("function");
+                    const std::string& fname = fn.at_or_null("name").as_string();
+                    const std::string& args_str = fn.at_or_null("arguments").as_string();
+                    if (i > 0) tc_xml += "\n";
+                    tc_xml += "<" + dsml_tok + dsml_invoke + " name=\"" + fname + "\">\n";
+                    JsonValue parsed_args(JsonObject{});
+                    if (!args_str.empty()) {
+                        try {
+                            parsed_args = JsonValue::parse(args_str);
+                            if (parsed_args.is_string()) {
+                                parsed_args = JsonValue::parse(parsed_args.as_string());
                             }
+                        } catch (...) {
+                            parsed_args = JsonValue(JsonObject{});
                         }
-                    } catch (...) {
                     }
-                    c += "</function>\n</tool_call>";
-                } else {
-                    JsonObject call_obj;
-                    call_obj["name"] = fname;
-                    try {
-                        call_obj["arguments"] = JsonValue::parse(args_str);
-                    } catch (...) {
-                        call_obj["arguments"] = args_str;
+                    if (!parsed_args.is_object()) {
+                        JsonObject fallback;
+                        fallback["arguments"] = args_str;
+                        parsed_args = JsonValue(std::move(fallback));
                     }
-                    c += "<tool_call>" + JsonValue(std::move(call_obj)).dump() + "</tool_call>";
+                    for (const auto& [k, v] : parsed_args.as_object()) {
+                        const bool v_is_str = v.is_string();
+                        tc_xml += "<" + dsml_tok + dsml_param + " name=\"" + k +
+                                  "\" string=\"" + (v_is_str ? "true" : "false") + "\">" +
+                                  (v_is_str ? v.as_string() : v.dump()) +
+                                  "</" + dsml_tok + dsml_param + ">\n";
+                    }
+                    tc_xml += "</" + dsml_tok + dsml_invoke + ">";
+                }
+                c += "\n\n<" + dsml_tok + dsml_block + ">\n" + tc_xml + "\n</" + dsml_tok + dsml_block + ">";
+            } else {
+                for (const auto& tc : m.tool_calls) {
+                    const JsonValue& fn = tc.at_or_null("function");
+                    const std::string& fname = fn.at_or_null("name").as_string();
+                    const std::string& args_str = fn.at_or_null("arguments").as_string();
+                    if (metadata_.uses_xml_tool_calls) {
+                        c += "<tool_call>\n<function=" + fname + ">\n";
+                        try {
+                            JsonValue parsed_args = JsonValue::parse(args_str);
+                            if (parsed_args.is_object()) {
+                                for (const auto& [k, v] : parsed_args.as_object()) {
+                                    c += "<parameter=" + k + ">\n";
+                                    c += v.is_string() ? v.as_string() : v.dump();
+                                    c += "\n</parameter>\n";
+                                }
+                            }
+                        } catch (...) {
+                        }
+                        c += "</function>\n</tool_call>";
+                    } else {
+                        JsonObject call_obj;
+                        call_obj["name"] = fname;
+                        try {
+                            call_obj["arguments"] = JsonValue::parse(args_str);
+                        } catch (...) {
+                            call_obj["arguments"] = args_str;
+                        }
+                        c += "<tool_call>" + JsonValue(std::move(call_obj)).dump() + "</tool_call>";
+                    }
                 }
             }
         }
@@ -2243,13 +2394,20 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
             continue;
         }
         if (!merged_tools && !tool_preamble.empty() && m.role == "system") {
-            c = tool_preamble + (c.empty() ? "" : ("\n\n" + c));
+            if (is_dsml) {
+                c = c.empty() ? tool_preamble : (c + "\n\n" + tool_preamble);
+            } else {
+                c = tool_preamble + (c.empty() ? "" : ("\n\n" + c));
+            }
             merged_tools = true;
         }
         owned.push_back({m.role, std::move(c)});
     }
     if (!merged_tools && !tool_preamble.empty()) {
-        owned.insert(owned.begin(), {"system", std::move(tool_preamble)});
+        std::string sys_init = (metadata_.architecture == "deepseek41")
+                                   ? ("You are a helpful assistant.\n\n" + tool_preamble)
+                                   : tool_preamble;
+        owned.insert(owned.begin(), {"system", std::move(sys_init)});
     }
 
     auto maybe_append_chatml_think = [&](std::string& prompt_out) {
@@ -2303,20 +2461,40 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     std::string out;
     if (metadata_.architecture == "deepseek41" || metadata_.architecture == "deepseek4") {
         std::string sys_prompt;
-        for (const auto& om : owned) {
-            if (om.role == "system") {
-                if (!sys_prompt.empty()) sys_prompt += "\n\n";
-                sys_prompt += om.content;
-            }
+        size_t first_non_sys = 0;
+        while (first_non_sys < owned.size() && owned[first_non_sys].role == "system") {
+            if (!sys_prompt.empty()) sys_prompt += "\n\n";
+            sys_prompt += owned[first_non_sys].content;
+            ++first_non_sys;
         }
         if (vocab_ && !llama_vocab_get_add_bos(vocab_)) {
             out += "<｜begin▁of▁sentence｜>";
         }
-        out += sys_prompt;
+        if (metadata_.architecture == "deepseek41" && add_generation_prompt &&
+            sys_prompt.find("Reasoning Effort:") == std::string::npos) {
+            const std::string effort_hdr =
+                "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+            sys_prompt = sys_prompt.empty() ? effort_hdr : (effort_hdr + sys_prompt);
+        }
+        if (!sys_prompt.empty()) {
+            if (metadata_.architecture == "deepseek41") {
+                out += "<｜System｜>" + sys_prompt;
+            } else {
+                out += sys_prompt;
+            }
+        }
         bool in_user = false;
-        for (const auto& om : owned) {
-            if (om.role == "system") continue;
-            if (om.role == "user" || om.role == "developer" || om.role == "tool") {
+        for (size_t idx = first_non_sys; idx < owned.size(); ++idx) {
+            const auto& om = owned[idx];
+            if (om.role == "system") {
+                in_user = false;
+                if (metadata_.architecture == "deepseek41") {
+                    out += "<｜System｜>" + om.content;
+                } else if (!om.content.empty()) {
+                    out += "<｜User｜>" + om.content;
+                    in_user = true;
+                }
+            } else if (om.role == "user" || om.role == "developer" || om.role == "tool") {
                 if (in_user) {
                     out += "\n\n";
                 } else {
@@ -2330,7 +2508,17 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
                 }
             } else if (om.role == "assistant") {
                 in_user = false;
-                out += "<｜Assistant｜></think>" + om.content + "<｜end▁of▁sentence｜>";
+                if (om.content.rfind("<think>", 0) == 0) {
+                    std::string ac = om.content;
+                    const std::string dup_nl = "</think>\n\n\n<｜DSML｜";
+                    size_t dpos = ac.find(dup_nl);
+                    if (dpos != std::string::npos) {
+                        ac.replace(dpos, dup_nl.size(), "</think>\n\n<｜DSML｜");
+                    }
+                    out += "<｜Assistant｜>" + ac + "<｜end▁of▁sentence｜>";
+                } else {
+                    out += "<｜Assistant｜></think>" + om.content + "<｜end▁of▁sentence｜>";
+                }
             }
         }
         if (add_generation_prompt) {

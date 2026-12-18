@@ -454,11 +454,123 @@ JsonValue parse_xml_param_value(std::string_view raw) {
     return JsonValue(std::string(val));
 }
 
+bool extract_attr_value(std::string_view attrs, std::string_view attr_name, std::string_view& val_out) {
+    size_t search_from = 0;
+    while (search_from < attrs.size()) {
+        size_t pos = attrs.find(attr_name, search_from);
+        if (pos == std::string_view::npos) return false;
+        if (pos > 0) {
+            char prev = attrs[pos - 1];
+            if (prev != ' ' && prev != '\t' && prev != '\r' && prev != '\n') {
+                search_from = pos + attr_name.size();
+                continue;
+            }
+        }
+        size_t after_name = pos + attr_name.size();
+        while (after_name < attrs.size() &&
+               (attrs[after_name] == ' ' || attrs[after_name] == '\t' ||
+                attrs[after_name] == '\r' || attrs[after_name] == '\n')) {
+            ++after_name;
+        }
+        if (after_name >= attrs.size() || attrs[after_name] != '=') {
+            search_from = pos + attr_name.size();
+            continue;
+        }
+        std::string_view rest = trim_ascii_ws(attrs.substr(after_name + 1));
+        if (!rest.empty() && (rest.front() == '"' || rest.front() == '\'')) {
+            char q = rest.front();
+            size_t qend = rest.find(q, 1);
+            if (qend != std::string_view::npos) {
+                val_out = rest.substr(1, qend - 1);
+                return true;
+            }
+        } else if (!rest.empty()) {
+            size_t sp = rest.find_first_of(" \t\r\n");
+            val_out = (sp == std::string_view::npos) ? rest : rest.substr(0, sp);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+struct DsmlTagMatch {
+    size_t start = std::string_view::npos;
+    size_t after_tag = std::string_view::npos;
+};
+
+// Matches `<｜DSML｜` + optional space(s) + `tag_word` (e.g. "invoke", "parameter")
+// followed by ASCII whitespace or '>'.
+DsmlTagMatch find_dsml_open_tag(std::string_view sv, size_t from, std::string_view tag_word) {
+    constexpr std::string_view kDsmlOpen = "<｜DSML｜";
+    size_t pos = from;
+    while (pos < sv.size()) {
+        size_t p = sv.find(kDsmlOpen, pos);
+        if (p == std::string_view::npos) break;
+        size_t q = p + kDsmlOpen.size();
+        while (q < sv.size() && sv[q] == ' ') ++q;
+        if (q + tag_word.size() <= sv.size() &&
+            sv.compare(q, tag_word.size(), tag_word) == 0) {
+            size_t after = q + tag_word.size();
+            if (after < sv.size() &&
+                (sv[after] == ' ' || sv[after] == '\t' || sv[after] == '\r' ||
+                 sv[after] == '\n' || sv[after] == '>')) {
+                return {p, after};
+            }
+        }
+        pos = p + kDsmlOpen.size();
+    }
+    return {};
+}
+
+// Matches `</｜DSML｜` + optional space(s) + `tag_word` + `>`
+DsmlTagMatch find_dsml_close_tag(std::string_view sv, size_t from, std::string_view tag_word) {
+    constexpr std::string_view kDsmlClose = "</｜DSML｜";
+    size_t pos = from;
+    while (pos < sv.size()) {
+        size_t p = sv.find(kDsmlClose, pos);
+        if (p == std::string_view::npos) break;
+        size_t q = p + kDsmlClose.size();
+        while (q < sv.size() && sv[q] == ' ') ++q;
+        if (q + tag_word.size() < sv.size() &&
+            sv.compare(q, tag_word.size(), tag_word) == 0 &&
+            sv[q + tag_word.size()] == '>') {
+            return {p, q + tag_word.size() + 1};
+        }
+        pos = p + kDsmlClose.size();
+    }
+    return {};
+}
+
+struct DsmlBlockDelimiter {
+    std::string_view open_tag;
+    std::string_view close_tag;
+};
+
+constexpr DsmlBlockDelimiter kDsmlBlockDelimiters[] = {
+    {"<｜DSML｜ calls>", "</｜DSML｜ calls>"},
+    {"<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"},
+    {"<｜DSML｜function_calls>", "</｜DSML｜function_calls>"},
+};
+
+std::pair<size_t, size_t> find_earliest_dsml_block(std::string_view sv, size_t from) {
+    size_t best_pos = std::string_view::npos;
+    size_t best_idx = std::string_view::npos;
+    for (size_t i = 0; i < std::size(kDsmlBlockDelimiters); ++i) {
+        size_t p = sv.find(kDsmlBlockDelimiters[i].open_tag, from);
+        if (p != std::string_view::npos && (best_pos == std::string_view::npos || p < best_pos)) {
+            best_pos = p;
+            best_idx = i;
+        }
+    }
+    return {best_pos, best_idx};
+}
+
 } // namespace
 
-bool parse_tool_call_payload(std::string_view payload,
-                             std::string& name_out,
-                             std::string& args_json_out) {
+bool parse_tool_calls_payload(std::string_view payload,
+                              std::vector<ParsedToolCallItem>& calls_out) {
+    calls_out.clear();
     std::string_view sv = trim_ascii_ws(payload);
     // Strip optional markdown code fences (```json ... ```)
     if (sv.rfind("```", 0) == 0) {
@@ -473,7 +585,90 @@ bool parse_tool_call_payload(std::string_view payload,
     }
     if (sv.empty()) return false;
 
-    // 1. JSON format: {"name": "...", "arguments": {...}}
+    // 1. DeepSeek DSML format:
+    //    V4.1: <｜DSML｜ calls><｜DSML｜ invoke name="fn"><｜DSML｜ parameter name="k" string="true|false">v</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>
+    //    V4:   <｜DSML｜tool_calls><｜DSML｜invoke ...>...</｜DSML｜tool_calls>
+    //    V3.2: <｜DSML｜function_calls><｜DSML｜invoke ...>...</｜DSML｜function_calls>
+    if (sv.find("｜DSML｜") != std::string_view::npos) {
+        size_t cur = 0;
+        while (cur < sv.size()) {
+            DsmlTagMatch inv = find_dsml_open_tag(sv, cur, "invoke");
+            if (inv.start == std::string_view::npos) break;
+            size_t gt = sv.find('>', inv.after_tag);
+            if (gt == std::string_view::npos) break;
+
+            std::string_view inv_attrs = sv.substr(inv.after_tag, gt - inv.after_tag);
+            std::string_view fn_name;
+            extract_attr_value(inv_attrs, "name", fn_name);
+            fn_name = trim_ascii_ws(fn_name);
+
+            size_t body_start = gt + 1;
+            DsmlTagMatch inv_close = find_dsml_close_tag(sv, body_start, "invoke");
+            size_t body_end = inv_close.start;
+            size_t next_cur = inv_close.after_tag;
+            if (body_end == std::string_view::npos) {
+                DsmlTagMatch next_inv = find_dsml_open_tag(sv, body_start, "invoke");
+                body_end = (next_inv.start != std::string_view::npos) ? next_inv.start : sv.size();
+                next_cur = body_end;
+            }
+
+            if (!fn_name.empty()) {
+                std::string_view body = sv.substr(body_start, body_end - body_start);
+                JsonObject args_obj;
+                size_t pcur = 0;
+                while (pcur < body.size()) {
+                    DsmlTagMatch pmatch = find_dsml_open_tag(body, pcur, "parameter");
+                    if (pmatch.start == std::string_view::npos) break;
+                    size_t pgt = body.find('>', pmatch.after_tag);
+                    if (pgt == std::string_view::npos) break;
+
+                    std::string_view pattrs = body.substr(pmatch.after_tag, pgt - pmatch.after_tag);
+                    std::string_view pkey;
+                    std::string_view pstr_flag;
+                    extract_attr_value(pattrs, "name", pkey);
+                    bool has_str_flag = extract_attr_value(pattrs, "string", pstr_flag);
+                    pkey = trim_ascii_ws(pkey);
+
+                    size_t val_start = pgt + 1;
+                    DsmlTagMatch pclose = find_dsml_close_tag(body, val_start, "parameter");
+                    size_t val_end = pclose.start;
+                    size_t next_pcur = pclose.after_tag;
+                    if (val_end == std::string_view::npos) {
+                        DsmlTagMatch next_p = find_dsml_open_tag(body, val_start, "parameter");
+                        val_end = (next_p.start != std::string_view::npos) ? next_p.start : body.size();
+                        next_pcur = val_end;
+                    }
+
+                    if (!pkey.empty()) {
+                        std::string_view raw_val = body.substr(val_start, val_end - val_start);
+                        if (has_str_flag && pstr_flag == "true") {
+                            // DSML string="true" preserves exact literal strings (e.g. "0123", "true").
+                            args_obj[std::string(pkey)] = JsonValue(std::string(raw_val));
+                        } else if (has_str_flag && pstr_flag == "false") {
+                            std::string_view trimmed_val = trim_ascii_ws(raw_val);
+                            if (!trimmed_val.empty()) {
+                                try {
+                                    args_obj[std::string(pkey)] = JsonValue::parse(trimmed_val);
+                                } catch (...) {
+                                    args_obj[std::string(pkey)] = JsonValue(std::string(raw_val));
+                                }
+                            } else {
+                                args_obj[std::string(pkey)] = JsonValue(std::string(raw_val));
+                            }
+                        } else {
+                            args_obj[std::string(pkey)] = parse_xml_param_value(raw_val);
+                        }
+                    }
+                    pcur = next_pcur;
+                }
+                calls_out.push_back({std::string(fn_name), JsonValue(std::move(args_obj)).dump()});
+            }
+            cur = next_cur;
+        }
+        return !calls_out.empty();
+    }
+
+    // 2. JSON format: {"name": "...", "arguments": {...}}
     if (sv.front() == '{') {
         try {
             JsonValue parsed = JsonValue::parse(sv);
@@ -483,15 +678,16 @@ bool parse_tool_call_payload(std::string_view payload,
                     const JsonValue& args = parsed.contains("arguments")
                                                 ? parsed.at_or_null("arguments")
                                                 : parsed.at_or_null("parameters");
-                    name_out = std::move(name);
+                    std::string args_json;
                     if (args.is_string()) {
                         const std::string& s = args.as_string();
-                        args_json_out = s.empty() ? "{}" : s;
+                        args_json = s.empty() ? "{}" : s;
                     } else if (args.is_null()) {
-                        args_json_out = "{}";
+                        args_json = "{}";
                     } else {
-                        args_json_out = args.dump();
+                        args_json = args.dump();
                     }
+                    calls_out.push_back({std::move(name), std::move(args_json)});
                     return true;
                 }
             }
@@ -499,7 +695,7 @@ bool parse_tool_call_payload(std::string_view payload,
         }
     }
 
-    // 2. Qwen3-Coder / Qwen3.5 / Qwen4 XML format:
+    // 3. Qwen3-Coder / Qwen3.5 / Qwen4 XML format:
     //    <function=tool_name>\n<parameter=key>\nval\n</parameter>\n</function>
     size_t fn_pos = sv.find("<function=");
     if (fn_pos != std::string_view::npos) {
@@ -507,6 +703,11 @@ bool parse_tool_call_payload(std::string_view payload,
         size_t name_end = sv.find('>', name_start);
         if (name_end != std::string_view::npos) {
             std::string_view fn_name = trim_ascii_ws(sv.substr(name_start, name_end - name_start));
+            if (fn_name.size() >= 2 &&
+                ((fn_name.front() == '"' && fn_name.back() == '"') ||
+                 (fn_name.front() == '\'' && fn_name.back() == '\''))) {
+                fn_name = trim_ascii_ws(fn_name.substr(1, fn_name.size() - 2));
+            }
             if (!fn_name.empty()) {
                 size_t body_start = name_end + 1;
                 size_t fn_close = sv.find("</function>", body_start);
@@ -540,22 +741,15 @@ bool parse_tool_call_payload(std::string_view payload,
                     std::string_view key;
                     if (!is_attr) {
                         key = trim_ascii_ws(body.substr(tag_inner_start, key_end - tag_inner_start));
+                        if (key.size() >= 2 &&
+                            ((key.front() == '"' && key.back() == '"') ||
+                             (key.front() == '\'' && key.back() == '\''))) {
+                            key = trim_ascii_ws(key.substr(1, key.size() - 2));
+                        }
                     } else {
                         std::string_view attrs = body.substr(tag_inner_start, key_end - tag_inner_start);
-                        size_t npos = attrs.find("name=");
-                        if (npos != std::string_view::npos) {
-                            std::string_view rest = trim_ascii_ws(attrs.substr(npos + 5));
-                            if (!rest.empty() && (rest.front() == '"' || rest.front() == '\'')) {
-                                char q = rest.front();
-                                size_t qend = rest.find(q, 1);
-                                if (qend != std::string_view::npos) {
-                                    key = trim_ascii_ws(rest.substr(1, qend - 1));
-                                }
-                            } else {
-                                size_t sp = rest.find_first_of(" \t\r\n");
-                                key = trim_ascii_ws(sp == std::string_view::npos ? rest : rest.substr(0, sp));
-                            }
-                        }
+                        extract_attr_value(attrs, "name", key);
+                        key = trim_ascii_ws(key);
                     }
                     size_t val_start = key_end + 1;
                     size_t pend = body.find("</parameter>", val_start);
@@ -581,13 +775,24 @@ bool parse_tool_call_payload(std::string_view payload,
                     ppos = pend + 12;
                 }
 
-                name_out = std::string(fn_name);
-                args_json_out = JsonValue(std::move(args_obj)).dump();
+                calls_out.push_back({std::string(fn_name), JsonValue(std::move(args_obj)).dump()});
                 return true;
             }
         }
     }
     return false;
+}
+
+bool parse_tool_call_payload(std::string_view payload,
+                             std::string& name_out,
+                             std::string& args_json_out) {
+    std::vector<ParsedToolCallItem> calls;
+    if (!parse_tool_calls_payload(payload, calls) || calls.empty()) {
+        return false;
+    }
+    name_out = std::move(calls[0].name);
+    args_json_out = std::move(calls[0].arguments_json);
+    return true;
 }
 
 ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
@@ -606,8 +811,12 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         visible += raw_text.substr(tpos, tstart - tpos);
         size_t tbody = tstart + 7;
         size_t tend = raw_text.find("</think>", tbody);
+        auto [dsml_pos, dsml_idx] = find_earliest_dsml_block(raw_text, tbody);
         std::string_view thought;
-        if (tend == std::string_view::npos) {
+        if (dsml_pos != std::string_view::npos && (tend == std::string_view::npos || dsml_pos < tend)) {
+            thought = raw_text.substr(tbody, dsml_pos - tbody);
+            tpos = dsml_pos;
+        } else if (tend == std::string_view::npos) {
             thought = raw_text.substr(tbody);
             tpos = raw_text.size();
         } else {
@@ -635,21 +844,22 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         }
     }
 
-    auto append_parsed_tool = [&](std::string_view payload) -> bool {
-        std::string name;
-        std::string args_json;
-        if (!parse_tool_call_payload(payload, name, args_json)) {
+    auto append_parsed_tools = [&](std::string_view payload) -> bool {
+        std::vector<ParsedToolCallItem> items;
+        if (!parse_tool_calls_payload(payload, items)) {
             return false;
         }
-        JsonObject fn;
-        fn["name"] = std::move(name);
-        fn["arguments"] = std::move(args_json);
+        for (auto& item : items) {
+            JsonObject fn;
+            fn["name"] = std::move(item.name);
+            fn["arguments"] = std::move(item.arguments_json);
 
-        JsonObject tc;
-        tc["id"] = "call_photon_" + std::to_string(reply.tool_calls.size());
-        tc["type"] = "function";
-        tc["function"] = JsonValue(std::move(fn));
-        reply.tool_calls.emplace_back(std::move(tc));
+            JsonObject tc;
+            tc["id"] = "call_photon_" + std::to_string(reply.tool_calls.size());
+            tc["type"] = "function";
+            tc["function"] = JsonValue(std::move(fn));
+            reply.tool_calls.emplace_back(std::move(tc));
+        }
         return true;
     };
 
@@ -657,8 +867,24 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
     while (pos < rem.size()) {
         size_t tc_start = rem.find("<tool_call>", pos);
         size_t fn_start = rem.find("<function=", pos);
-        if (tc_start != std::string_view::npos &&
-            (fn_start == std::string_view::npos || tc_start <= fn_start)) {
+        auto [dsml_start, dsml_idx] = find_earliest_dsml_block(rem, pos);
+
+        size_t best_pos = std::string_view::npos;
+        int kind = 0; // 1 = <tool_call>, 2 = <function=, 3 = DSML block
+        if (tc_start != std::string_view::npos) {
+            best_pos = tc_start;
+            kind = 1;
+        }
+        if (fn_start != std::string_view::npos && (best_pos == std::string_view::npos || fn_start < best_pos)) {
+            best_pos = fn_start;
+            kind = 2;
+        }
+        if (dsml_start != std::string_view::npos && (best_pos == std::string_view::npos || dsml_start < best_pos)) {
+            best_pos = dsml_start;
+            kind = 3;
+        }
+
+        if (kind == 1) {
             reply.content += rem.substr(pos, tc_start - pos);
             size_t body_start = tc_start + 11;
             size_t tc_end = rem.find("</tool_call>", body_start);
@@ -666,7 +892,7 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
                 // If EOG occurred right after </function>, still parse the completed function call.
                 size_t fn_end = rem.find("</function>", body_start);
                 if (fn_end != std::string_view::npos &&
-                    append_parsed_tool(rem.substr(body_start, (fn_end + 11) - body_start))) {
+                    append_parsed_tools(rem.substr(body_start, (fn_end + 11) - body_start))) {
                     pos = fn_end + 11;
                     continue;
                 }
@@ -674,11 +900,11 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
                 break;
             }
             std::string_view payload = rem.substr(body_start, tc_end - body_start);
-            if (!append_parsed_tool(payload)) {
+            if (!append_parsed_tools(payload)) {
                 reply.content += rem.substr(tc_start, (tc_end + 12) - tc_start);
             }
             pos = tc_end + 12;
-        } else if (fn_start != std::string_view::npos) {
+        } else if (kind == 2) {
             size_t fn_end = rem.find("</function>", fn_start + 10);
             if (fn_end == std::string_view::npos) {
                 reply.content += rem.substr(pos);
@@ -686,10 +912,35 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
             }
             reply.content += rem.substr(pos, fn_start - pos);
             std::string_view payload = rem.substr(fn_start, (fn_end + 11) - fn_start);
-            if (!append_parsed_tool(payload)) {
+            if (!append_parsed_tools(payload)) {
                 reply.content += payload;
             }
             pos = fn_end + 11;
+        } else if (kind == 3) {
+            std::string_view prefix_txt = rem.substr(pos, dsml_start - pos);
+            std::string_view close_tag = kDsmlBlockDelimiters[dsml_idx].close_tag;
+            size_t body_start = dsml_start + kDsmlBlockDelimiters[dsml_idx].open_tag.size();
+            size_t dsml_end = rem.find(close_tag, body_start);
+            size_t after_end = (dsml_end != std::string_view::npos) ? (dsml_end + close_tag.size()) : rem.size();
+            std::string_view block_payload = rem.substr(dsml_start, after_end - dsml_start);
+
+            size_t prev_len = reply.content.size();
+            reply.content += prefix_txt;
+            if (append_parsed_tools(block_payload)) {
+                // Trim the "\n\n" separator emitted right before `<｜DSML｜ calls>`.
+                if (reply.content.size() >= prev_len + 2 &&
+                    reply.content.compare(reply.content.size() - 2, 2, "\n\n") == 0) {
+                    reply.content.erase(reply.content.size() - 2);
+                } else if (reply.content.size() > prev_len && reply.content.back() == '\n') {
+                    reply.content.pop_back();
+                }
+            } else if (dsml_end != std::string_view::npos) {
+                reply.content += block_payload;
+            } else {
+                reply.content += rem.substr(dsml_start);
+                break;
+            }
+            pos = after_end;
         } else {
             reply.content += rem.substr(pos);
             break;

@@ -2439,7 +2439,8 @@ void write_tokenizer_kv(KvWriter& gw,
     static const std::set<std::string> kVisibleStructuralTokens = {
         "<think>", "</think>",
         "<tool_call>", "</tool_call>",
-        "<tool_response>", "</tool_response>"
+        "<tool_response>", "</tool_response>",
+        "｜DSML｜"
     };
 
     for (size_t i = 0; i < n_vocab; ++i) {

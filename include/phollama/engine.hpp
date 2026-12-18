@@ -1,5 +1,6 @@
 #pragma once
 
+#include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/telemetry.hpp"
 #include "phollama/tokenizer.hpp"
@@ -181,6 +182,7 @@ struct ModelMetadata {
     bool supports_prefix_cache = false;
     bool uses_xml_tool_calls = false;
     bool uses_tool_response_tag = false;
+    ToolCallFormat tool_call_format = ToolCallFormat::Json;
     ModelSamplingDefaults default_sampling;
     JsonObject extra_details;
 };

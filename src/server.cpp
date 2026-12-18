@@ -915,7 +915,7 @@ JsonArray normalize_tools_array(const JsonValue& tools_val) {
 void apply_response_format_and_tools_grammar(const JsonValue& body_json,
                                              JsonArray& tools,
                                              SamplingParams& sp,
-                                             bool xml_tool_format = false) {
+                                             ToolCallFormat tool_format = ToolCallFormat::Json) {
     // Support both OpenAI Chat `response_format` and OpenAI Responses `text.format`
     JsonValue rf = body_json.at_or_null("response_format");
     if (!rf.is_object()) {
@@ -972,13 +972,14 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
     }
 
     if (sp.grammar.empty()) {
-        // For XML-native models in `auto` mode, let the model emit its native `<tool_call><function=...>`
-        // format without rigid grammar interference, and enforce grammar only when tool calls are required.
-        if (xml_tool_format && mode == "auto") {
+        // For XML-native models in `auto` mode, let the model emit its native structured
+        // tool-call tags without lazy grammar interference; enforce grammar when required/forced.
+        // DSML-native models use lazy grammar triggered on `<｜DSML｜ calls>\s*<｜DSML｜ invoke`.
+        if (tool_format == ToolCallFormat::QwenXml && mode == "auto") {
             return;
         }
         bool lazy = (mode == "auto");
-        ToolGrammarResult tg = tools_to_gbnf(tools, forced_fn, lazy, xml_tool_format);
+        ToolGrammarResult tg = tools_to_gbnf(tools, forced_fn, lazy, tool_format);
         if (!tg.grammar.empty()) {
             sp.grammar = std::move(tg.grammar);
             sp.grammar_root = std::move(tg.root);
@@ -1013,7 +1014,24 @@ void prepare_prompt_for_thinking(std::string& prompt_str,
     }
 
     if (sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) {
-        prompt_str += "</think>\n\n";
+        constexpr std::string_view kDsEffortHdr =
+            "<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+        size_t hdr_pos = prompt_str.find(kDsEffortHdr);
+        if (hdr_pos != std::string::npos) {
+            prompt_str.erase(hdr_pos + 12, kDsEffortHdr.size() - 12); // keep "<｜System｜>" if followed by system text
+            constexpr std::string_view kEmptySysBeforeUser = "<｜System｜><｜User｜>";
+            size_t empty_sys = prompt_str.find(kEmptySysBeforeUser);
+            if (empty_sys != std::string::npos) {
+                prompt_str.erase(empty_sys, 12); // erase "<｜System｜>"
+            }
+        }
+        constexpr std::string_view kDsAssThink = "<｜Assistant｜><think>";
+        if (prompt_str.size() >= kDsAssThink.size() &&
+            prompt_str.compare(prompt_str.size() - kDsAssThink.size(), kDsAssThink.size(), kDsAssThink) == 0) {
+            prompt_str.replace(prompt_str.size() - 7, 7, "</think>");
+        } else {
+            prompt_str += "</think>\n\n";
+        }
         sp.prompt_opens_think = false;
     } else {
         sp.prompt_opens_think = true;
@@ -1043,6 +1061,10 @@ GenerationResult run_engine_with_budget_guard(
     std::string wrap_str = sp.reasoning_budget_message.empty()
                                ? "\n</think>\n\n"
                                : ("\n" + sp.reasoning_budget_message + "\n</think>\n\n");
+    const std::string native_wrap_str =
+        sp.reasoning_budget_message.empty()
+            ? "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
+            : wrap_str;
     std::vector<uint32_t> wrap_toks = engine.tokenize(wrap_str, false);
     size_t wrap_len = std::max<size_t>(1, wrap_toks.size());
 
@@ -1111,18 +1133,36 @@ GenerationResult run_engine_with_budget_guard(
         }
         size_t next_total_cnt = observed_total_toks + 1;
 
+        auto matches_wrap_prefix = [](const std::string& acc, const std::string& target) -> bool {
+            if (target.empty() || acc.empty()) return false;
+            const size_t min_start = (acc.size() > target.size()) ? (acc.size() - target.size()) : 0;
+            for (size_t pos = acc.size(); pos > min_start; --pos) {
+                if (acc[pos - 1] == '\n') {
+                    const size_t suffix_len = acc.size() - (pos - 1);
+                    if (suffix_len <= target.size() &&
+                        target.compare(0, suffix_len, acc, pos - 1, suffix_len) == 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const bool in_native_wrapup =
+            matches_wrap_prefix(next_acc, native_wrap_str) ||
+            matches_wrap_prefix(next_acc, wrap_str);
+
         // Native engines inject wrap-up after token `budget`, so token `budget + 1` is already `</think>`
-        // or inside `wrap_str`. Only an engine that ignored `reasoning_budget_tokens` exceeds `budget`
-        // while still `next_in_think && !next_closed` without starting `</`!
+        // or inside `wrap_str` / `native_wrap_str`. Only an engine that ignored `reasoning_budget_tokens`
+        // exceeds `budget` while still `next_in_think && !next_closed` without starting `</` or wrap-up!
         bool over_budget =
-            next_in_think && !next_closed &&
+            next_in_think && !next_closed && !in_native_wrapup &&
             (sp.reasoning_budget_tokens >= 0) &&
             (next_think_cnt > static_cast<size_t>(sp.reasoning_budget_tokens)) &&
             (piece.find('<') == std::string::npos) &&
             (piece.find('/') == std::string::npos);
 
         bool over_room =
-            next_in_think && !next_closed &&
+            next_in_think && !next_closed && !in_native_wrapup &&
             (effective_reserve > 0 && eff_max_tokens > effective_reserve) &&
             (next_total_cnt + effective_reserve > eff_max_tokens) &&
             (piece.find('<') == std::string::npos) &&
@@ -1427,7 +1467,26 @@ size_t longest_suffix_prefix_len(std::string_view text, std::string_view target)
     return 0;
 }
 
-enum class StreamSection { Normal, InThink, InToolCall, InBareFn };
+enum class StreamSection { Normal, InThink, InToolCall, InBareFn, InDsmlCalls };
+
+inline constexpr std::pair<std::string_view, std::string_view> kStreamDsmlBlocks[] = {
+    {"<｜DSML｜ calls>", "</｜DSML｜ calls>"},
+    {"<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"},
+    {"<｜DSML｜function_calls>", "</｜DSML｜function_calls>"},
+};
+
+inline std::pair<size_t, size_t> find_earliest_stream_dsml(std::string_view sv) {
+    size_t best_pos = std::string_view::npos;
+    size_t best_idx = std::string_view::npos;
+    for (size_t i = 0; i < std::size(kStreamDsmlBlocks); ++i) {
+        size_t p = sv.find(kStreamDsmlBlocks[i].first);
+        if (p != std::string_view::npos && (best_pos == std::string_view::npos || p < best_pos)) {
+            best_pos = p;
+            best_idx = i;
+        }
+    }
+    return {best_pos, best_idx};
+}
 
 template <typename EmitText, typename EmitThink, typename OnThinkEnd, typename EmitTool>
 bool process_stream_sections(std::string& buf,
@@ -1439,26 +1498,25 @@ bool process_stream_sections(std::string& buf,
                              EmitThink&& emit_think,
                              OnThinkEnd&& on_think_end,
                              EmitTool&& emit_tool) {
+    auto emit_parsed_or_fallback = [&](std::string_view payload, std::string fallback_raw) -> bool {
+        std::vector<ParsedToolCallItem> items;
+        if (parse_tool_calls_payload(payload, items)) {
+            for (auto& item : items) {
+                if (!emit_tool(std::move(item.name), std::move(item.arguments_json))) return false;
+            }
+            return true;
+        }
+        return emit_text(std::move(fallback_raw));
+    };
+
     if (flush_eof) {
         if (buf.empty()) return true;
         if (state == StreamSection::InThink) {
             if (!emit_think(std::move(buf))) return false;
         } else if (state == StreamSection::InToolCall) {
-            std::string tname;
-            std::string args_json;
-            if (parse_tool_call_payload(buf, tname, args_json)) {
-                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
-            } else {
-                if (!emit_text("<tool_call>" + buf)) return false;
-            }
-        } else if (state == StreamSection::InBareFn) {
-            std::string tname;
-            std::string args_json;
-            if (parse_tool_call_payload(buf, tname, args_json)) {
-                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
-            } else {
-                if (!emit_text(std::move(buf))) return false;
-            }
+            if (!emit_parsed_or_fallback(buf, "<tool_call>" + buf)) return false;
+        } else if (state == StreamSection::InBareFn || state == StreamSection::InDsmlCalls) {
+            if (!emit_parsed_or_fallback(buf, buf)) return false;
         } else {
             if (!emit_text(std::move(buf))) return false;
         }
@@ -1466,14 +1524,24 @@ bool process_stream_sections(std::string& buf,
         return true;
     }
 
+    auto trim_dsml_leading_nl = [](std::string& s) {
+        if (s.size() >= 2 && s.compare(s.size() - 2, 2, "\n\n") == 0) {
+            s.erase(s.size() - 2);
+        } else if (!s.empty() && s.back() == '\n') {
+            s.pop_back();
+        }
+    };
+
     while (!buf.empty()) {
         if (state == StreamSection::Normal) {
             size_t t_pos = buf.find("<think>");
             size_t tc_pos = has_tools ? buf.find("<tool_call>") : std::string::npos;
             size_t fn_pos = has_tools ? buf.find("<function=") : std::string::npos;
+            auto [ds_pos, ds_idx] = has_tools ? find_earliest_stream_dsml(buf)
+                                              : std::pair<size_t, size_t>{std::string::npos, std::string::npos};
 
             size_t best_pos = std::string::npos;
-            int kind = 0; // 1 = think, 2 = tool_call, 3 = bare function
+            int kind = 0; // 1 = think, 2 = tool_call, 3 = bare function, 4 = DSML calls
             if (t_pos != std::string::npos) {
                 best_pos = t_pos;
                 kind = 1;
@@ -1485,6 +1553,10 @@ bool process_stream_sections(std::string& buf,
             if (fn_pos != std::string::npos && (best_pos == std::string::npos || fn_pos < best_pos)) {
                 best_pos = fn_pos;
                 kind = 3;
+            }
+            if (ds_pos != std::string::npos && (best_pos == std::string::npos || ds_pos < best_pos)) {
+                best_pos = ds_pos;
+                kind = 4;
             }
 
             if (kind == 1) {
@@ -1499,11 +1571,20 @@ bool process_stream_sections(std::string& buf,
                 if (!emit_text(buf.substr(0, best_pos))) return false;
                 buf.erase(0, best_pos);
                 state = StreamSection::InBareFn;
+            } else if (kind == 4) {
+                std::string pre = buf.substr(0, best_pos);
+                trim_dsml_leading_nl(pre);
+                if (!pre.empty() && !emit_text(std::move(pre))) return false;
+                buf.erase(0, best_pos);
+                state = StreamSection::InDsmlCalls;
             } else {
                 size_t hold = longest_suffix_prefix_len(buf, "<think>");
                 if (has_tools) {
                     hold = std::max(hold, longest_suffix_prefix_len(buf, "<tool_call>"));
                     hold = std::max(hold, longest_suffix_prefix_len(buf, "<function="));
+                    for (const auto& delim : kStreamDsmlBlocks) {
+                        hold = std::max(hold, longest_suffix_prefix_len(buf, delim.first));
+                    }
                 }
                 size_t emit_len = buf.size() - hold;
                 if (emit_len > 0) {
@@ -1515,7 +1596,15 @@ bool process_stream_sections(std::string& buf,
             }
         } else if (state == StreamSection::InThink) {
             size_t end_pos = buf.find("</think>");
-            if (end_pos != std::string::npos) {
+            auto [ds_pos, ds_idx] = has_tools ? find_earliest_stream_dsml(buf)
+                                              : std::pair<size_t, size_t>{std::string::npos, std::string::npos};
+            if (ds_pos != std::string::npos && (end_pos == std::string::npos || ds_pos < end_pos)) {
+                if (!emit_think(buf.substr(0, ds_pos))) return false;
+                if (!on_think_end()) return false;
+                buf.erase(0, ds_pos);
+                just_exited_think = true;
+                state = StreamSection::InDsmlCalls;
+            } else if (end_pos != std::string::npos) {
                 if (!emit_think(buf.substr(0, end_pos))) return false;
                 if (!on_think_end()) return false;
                 buf.erase(0, end_pos + 8);
@@ -1523,6 +1612,11 @@ bool process_stream_sections(std::string& buf,
                 state = StreamSection::Normal;
             } else {
                 size_t hold = longest_suffix_prefix_len(buf, "</think>");
+                if (has_tools) {
+                    for (const auto& delim : kStreamDsmlBlocks) {
+                        hold = std::max(hold, longest_suffix_prefix_len(buf, delim.first));
+                    }
+                }
                 size_t emit_len = buf.size() - hold;
                 if (emit_len > 0) {
                     std::string safe = buf.substr(0, emit_len);
@@ -1536,28 +1630,44 @@ bool process_stream_sections(std::string& buf,
             if (end_pos == std::string::npos) break;
 
             std::string_view payload(buf.data(), end_pos);
-            std::string tname;
-            std::string args_json;
-            if (parse_tool_call_payload(payload, tname, args_json)) {
-                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
-            } else {
-                if (!emit_text("<tool_call>" + std::string(payload) + "</tool_call>")) return false;
+            if (!emit_parsed_or_fallback(payload, "<tool_call>" + std::string(payload) + "</tool_call>")) {
+                return false;
             }
             buf.erase(0, end_pos + 12);
             state = StreamSection::Normal;
-        } else { // StreamSection::InBareFn
+        } else if (state == StreamSection::InBareFn) {
             size_t end_pos = buf.find("</function>");
             if (end_pos == std::string::npos) break;
 
             std::string_view payload(buf.data(), end_pos + 11);
-            std::string tname;
-            std::string args_json;
-            if (parse_tool_call_payload(payload, tname, args_json)) {
-                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
-            } else {
-                if (!emit_text(std::string(payload))) return false;
+            if (!emit_parsed_or_fallback(payload, std::string(payload))) {
+                return false;
             }
             buf.erase(0, end_pos + 11);
+            state = StreamSection::Normal;
+        } else { // StreamSection::InDsmlCalls
+            std::string_view close_tag;
+            size_t open_len = 0;
+            for (const auto& delim : kStreamDsmlBlocks) {
+                if (buf.compare(0, delim.first.size(), delim.first) == 0) {
+                    open_len = delim.first.size();
+                    close_tag = delim.second;
+                    break;
+                }
+            }
+            if (close_tag.empty()) {
+                state = StreamSection::Normal;
+                continue;
+            }
+            size_t end_pos = buf.find(close_tag, open_len);
+            if (end_pos == std::string::npos) break;
+
+            size_t block_len = end_pos + close_tag.size();
+            std::string_view payload(buf.data(), block_len);
+            if (!emit_parsed_or_fallback(payload, std::string(payload))) {
+                return false;
+            }
+            buf.erase(0, block_len);
             state = StreamSection::Normal;
         }
     }
@@ -2542,7 +2652,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.uses_xml_tool_calls);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format);
             } catch (const std::exception& e) {
                 send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
                 if (!stay_alive) break;
@@ -2940,7 +3050,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.uses_xml_tool_calls);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format);
             } catch (const std::exception& e) {
                 send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                   "invalid_request_error", "invalid_schema_or_tools", stay_alive);
@@ -3619,7 +3729,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
 
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.uses_xml_tool_calls);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format);
             } catch (const std::exception& e) {
                 send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                   "invalid_request_error", "invalid_schema_or_tools", stay_alive);

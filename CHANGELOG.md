@@ -2,6 +2,19 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.6] - 2026-12-18
+
+- **Native DeepSeek-V4.1 / V4 / V3.2 DSML Tool Calling (`deepseek41`, `deepseek4`, `deepseek2`)**:
+  - Added `ToolCallFormat` (`DeepSeekDsmlV41` leading-space `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<｜DSML｜ parameter>` tags and `DeepSeekDsmlV4` `<｜DSML｜tool_calls>` / `<｜DSML｜function_calls>` tags) detection in `LlamaEngine`, preserving `｜DSML｜` as a visible structural user-defined token (`kTokenUserDefined`) during SafeTensors-to-GGUF vocabulary conversion and `token_to_piece_str` decoding.
+  - Aligned `deepseek41` chat formatting with DeepSeek-V4.1's official `Reasoning Effort: 75` system header, canonical `## Tools` DSML schema preamble, DSML assistant `tool_calls` serialization, `<tool_result>` user-turn wrapping, and automatic non-thinking `</think>` prompt switching.
+  - Extended `parse_tool_calls_payload`, `parse_assistant_output_text`, and streaming tag splitters across all 4 HTTP APIs (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, and `/api/chat`) to parse single and parallel DSML `invoke` blocks (`string="true"` literal values and `string="false"` JSON values) and strip surrounding quotes on `<function="...">` / `<parameter="...">` XML attributes without leaking `｜DSML｜` markup into `content`.
+- **DSML GBNF Grammar & Optional Parameter Enforcement**:
+  - Added strict (`tool_choice: "required"` / forced function) and lazy (`tool_choice: "auto"`) DSML GBNF generation in `tools_to_gbnf` with required-vs-optional parameter partitioning, single-optional-parameter deduplication, string `enum` literal rules, compact `dsml-ws` tag separators, and a general `dsml-str-val ::= ([^<] | "<" [^/\uFF5C])*` string rule that prevents bogus closing-tag loops inside string arguments.
+- **DSpark Draft Fallback, Native Thinking Wrap-Up Guard & PHMC Crash Safety**:
+  - Guarded `DSpark` draft context allocation when MoE cache sizing falls back to `0` under tight unified memory budgets, logging a clean warning and continuing without `DSpark` instead of crashing in `ggml_vec_dot_mxfp4_q8_0`.
+  - Updated `run_engine_with_budget_guard` in `HttpServer` to recognize `LlamaEngine`'s in-loop native Thinking Budget / Answer Room wrap-up sequence without truncating mid-word or triggering a redundant re-prefill.
+  - Hardened `PHMC0002` persistent MoE disk-cache slot eviction (`llama-moe-cache.cpp` patch) by pre-invalidating overwritten `s2k` entries on disk with `fsync`/`fdatasync` before writing new expert payloads and syncing payload writes before committing metadata.
+
 ## [0.8.5] - 2026-12-18
 
 - **Native Qwen XML Tool Calling & Official Template Alignment (`qwen35`, `qwen35moe`, `qwen4exp`)**:

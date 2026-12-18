@@ -84,13 +84,23 @@ private:
     std::vector<uint32_t> encode_segment(std::string_view seg) const;
 };
 
-// Parse a single tool-call payload (either JSON `{"name":..., "arguments":...}` or
-// Qwen XML `<function=name><parameter=k>v</parameter></function>`) into `name_out` and JSON string `args_json_out`.
+struct ParsedToolCallItem {
+    std::string name;
+    std::string arguments_json;
+};
+
+// Parse one or more tool-call payloads (JSON `{"name":..., "arguments":...}`,
+// Qwen XML `<function=name><parameter=k>v</parameter></function>`, or DeepSeek DSML
+// `<｜DSML｜ calls>...` / `<｜DSML｜tool_calls>...` / `<｜DSML｜function_calls>...`) into `calls_out`.
+bool parse_tool_calls_payload(std::string_view payload,
+                              std::vector<ParsedToolCallItem>& calls_out);
+
+// Parse a single tool-call payload (returns the first item from `parse_tool_calls_payload`).
 bool parse_tool_call_payload(std::string_view payload,
                              std::string& name_out,
                              std::string& args_json_out);
 
-// Shared tool-call parser for `<tool_call>...</tool_call>` blocks across all backends
+// Shared tool-call parser for `<tool_call>...</tool_call>`, `<function=...>`, and DeepSeek DSML blocks
 ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text);
 
 } // namespace phollama
