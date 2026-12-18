@@ -240,6 +240,16 @@ private:
         }
 
         bool saw_peer_fin = false;
+        auto has_socket_error = [](Socket fd) -> bool {
+            int err = 0;
+#ifdef _WIN32
+            int len = static_cast<int>(sizeof(err));
+            return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err != 0;
+#else
+            socklen_t len = sizeof(err);
+            return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err != 0;
+#endif
+        };
         while (!stop_.load(std::memory_order_acquire) &&
                !cancel_flag_->load(std::memory_order_relaxed)) {
             if (!saw_peer_fin) {
@@ -248,7 +258,7 @@ private:
                 pfd.events = POLLIN;
                 int pr = poll_sockets(&pfd, 1, 200);
                 if (pr > 0) {
-                    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 || has_socket_error(in_fd_)) {
                         cancel_flag_->store(true, std::memory_order_release);
                         break;
                     }
@@ -260,6 +270,10 @@ private:
                             break;
                         }
                         if (r == 0) {
+                            if (has_socket_error(in_fd_)) {
+                                cancel_flag_->store(true, std::memory_order_release);
+                                break;
+                            }
                             if (sse_keepalive_ && out_mtx_) {
                                 {
                                     std::lock_guard<std::mutex> lk(*out_mtx_);
@@ -281,8 +295,9 @@ private:
                                 saw_peer_fin = true;
                                 last_ka = std::chrono::steady_clock::now();
                             } else {
-                                cancel_flag_->store(true, std::memory_order_release);
-                                break;
+                                // Peer FIN (r == 0 with SO_ERROR == 0) on non-SSE connections can be a
+                                // legitimate TCP half-close (shutdown(SHUT_WR)), not a cancelled client.
+                                saw_peer_fin = true;
                             }
                         } else if (r > 0) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -290,7 +305,14 @@ private:
                     }
                 }
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                pollfd pfd{};
+                pfd.fd = in_fd_;
+                pfd.events = 0;
+                int pr = poll_sockets(&pfd, 1, 200);
+                if (pr > 0 && ((pfd.revents & (POLLERR | POLLNVAL)) != 0 || has_socket_error(in_fd_))) {
+                    cancel_flag_->store(true, std::memory_order_release);
+                    break;
+                }
             }
             if (!send_keepalive_if_due(last_ka)) {
                 break;
@@ -332,21 +354,32 @@ struct HttpRequest {
     std::string body;
 };
 
-bool read_http_request(Socket fd, std::string& carry_buf, HttpRequest& req, const std::atomic<bool>* stop_flag) {
+bool read_http_request(Socket fd,
+                       Socket out_fd,
+                       std::string& carry_buf,
+                       HttpRequest& req,
+                       const std::atomic<bool>* stop_flag) {
+    constexpr size_t kMaxHttpBodyBytes = 64 * 1024 * 1024;
     char tmp[4096];
-    size_t header_end = carry_buf.find("\r\n\r\n");
-
-    while (header_end == std::string::npos) {
-        ssize_t n = stream_read(fd, tmp, sizeof(tmp));
-        if (n < 0) {
-            if (errno == EINTR) {
-                if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
-                continue;
+    auto append_chunk_from_fd = [&]() -> bool {
+        while (true) {
+            ssize_t n = stream_read(fd, tmp, sizeof(tmp));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+                    continue;
+                }
+                return false;
             }
-            return false;
+            if (n == 0) return false;
+            carry_buf.append(tmp, static_cast<size_t>(n));
+            return true;
         }
-        if (n == 0) return false;
-        carry_buf.append(tmp, static_cast<size_t>(n));
+    };
+
+    size_t header_end = carry_buf.find("\r\n\r\n");
+    while (header_end == std::string::npos) {
+        if (!append_chunk_from_fd()) return false;
         if (carry_buf.size() > 16 * 1024 * 1024) return false;
         header_end = carry_buf.find("\r\n\r\n");
     }
@@ -366,8 +399,11 @@ bool read_http_request(Socket fd, std::string& carry_buf, HttpRequest& req, cons
     }
 
     req.headers.clear();
-    std::string line;
+    req.body.clear();
     size_t content_length = 0;
+    bool is_chunked = false;
+    bool expect_100_continue = false;
+    std::string line;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t colon = line.find(':');
@@ -379,26 +415,87 @@ bool read_http_request(Socket fd, std::string& carry_buf, HttpRequest& req, cons
         req.headers[key] = val;
         if (key == "content-length") {
             content_length = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+        } else if (key == "transfer-encoding") {
+            if (to_lower(val).find("chunked") != std::string::npos) {
+                is_chunked = true;
+            }
+        } else if (key == "expect") {
+            if (to_lower(val).find("100-continue") != std::string::npos) {
+                expect_100_continue = true;
+            }
         }
     }
 
-    if (content_length > 64 * 1024 * 1024) return false;
-    size_t body_offset = header_end + 4;
-    while (carry_buf.size() < body_offset + content_length) {
-        ssize_t n = stream_read(fd, tmp, sizeof(tmp));
-        if (n < 0) {
-            if (errno == EINTR) {
-                if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
-                continue;
-            }
+    if (expect_100_continue && out_fd >= 0) {
+        if (!write_all(out_fd, "HTTP/1.1 100 Continue\r\n\r\n")) {
             return false;
         }
-        if (n == 0) return false;
-        carry_buf.append(tmp, static_cast<size_t>(n));
     }
 
-    req.body = carry_buf.substr(body_offset, content_length);
-    carry_buf.erase(0, body_offset + content_length);
+    carry_buf.erase(0, header_end + 4);
+
+    if (is_chunked) {
+        while (true) {
+            size_t line_end = carry_buf.find("\r\n");
+            while (line_end == std::string::npos) {
+                if (carry_buf.size() > 4096) return false;
+                if (!append_chunk_from_fd()) return false;
+                line_end = carry_buf.find("\r\n");
+            }
+            std::string size_str = carry_buf.substr(0, line_end);
+            size_t semi = size_str.find(';');
+            if (semi != std::string::npos) size_str.resize(semi);
+            size_str = trim_ws(size_str);
+            if (size_str.empty()) return false;
+
+            char* endptr = nullptr;
+            errno = 0;
+            unsigned long long chunk_len_ull = std::strtoull(size_str.c_str(), &endptr, 16);
+            if (errno != 0 || endptr == size_str.c_str() || *endptr != '\0') {
+                return false;
+            }
+            size_t chunk_len = static_cast<size_t>(chunk_len_ull);
+            carry_buf.erase(0, line_end + 2);
+
+            if (chunk_len == 0) {
+                // Consume empty line terminating optional trailers.
+                while (true) {
+                    if (carry_buf.size() >= 2 && carry_buf[0] == '\r' && carry_buf[1] == '\n') {
+                        carry_buf.erase(0, 2);
+                        break;
+                    }
+                    size_t tr_end = carry_buf.find("\r\n\r\n");
+                    if (tr_end != std::string::npos) {
+                        carry_buf.erase(0, tr_end + 4);
+                        break;
+                    }
+                    if (carry_buf.size() > 64 * 1024) return false;
+                    if (!append_chunk_from_fd()) return false;
+                }
+                return true;
+            }
+
+            if (chunk_len > kMaxHttpBodyBytes || req.body.size() + chunk_len > kMaxHttpBodyBytes) {
+                return false;
+            }
+            while (carry_buf.size() < chunk_len + 2) {
+                if (!append_chunk_from_fd()) return false;
+            }
+            if (carry_buf[chunk_len] != '\r' || carry_buf[chunk_len + 1] != '\n') {
+                return false;
+            }
+            req.body.append(carry_buf, 0, chunk_len);
+            carry_buf.erase(0, chunk_len + 2);
+        }
+    }
+
+    if (content_length > kMaxHttpBodyBytes) return false;
+    while (carry_buf.size() < content_length) {
+        if (!append_chunk_from_fd()) return false;
+    }
+
+    req.body = carry_buf.substr(0, content_length);
+    carry_buf.erase(0, content_length);
     return true;
 }
 
@@ -625,7 +722,7 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
                                      const JsonValue& opts,
                                      const ServerConfig& cfg,
                                      const InferenceEngine& engine,
-                                     uint32_t default_max_tokens = 128) {
+                                     uint32_t default_max_tokens = 4096) {
     SamplingParams sp = resolve_model_default_sampling(engine.metadata());
     sp.mode = cfg.default_mode;
     sp.reasoning_budget_tokens = cfg.default_reasoning_budget;
@@ -817,7 +914,8 @@ JsonArray normalize_tools_array(const JsonValue& tools_val) {
 
 void apply_response_format_and_tools_grammar(const JsonValue& body_json,
                                              JsonArray& tools,
-                                             SamplingParams& sp) {
+                                             SamplingParams& sp,
+                                             bool xml_tool_format = false) {
     // Support both OpenAI Chat `response_format` and OpenAI Responses `text.format`
     JsonValue rf = body_json.at_or_null("response_format");
     if (!rf.is_object()) {
@@ -874,8 +972,13 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
     }
 
     if (sp.grammar.empty()) {
+        // For XML-native models in `auto` mode, let the model emit its native `<tool_call><function=...>`
+        // format without rigid grammar interference, and enforce grammar only when tool calls are required.
+        if (xml_tool_format && mode == "auto") {
+            return;
+        }
         bool lazy = (mode == "auto");
-        ToolGrammarResult tg = tools_to_gbnf(tools, forced_fn, lazy);
+        ToolGrammarResult tg = tools_to_gbnf(tools, forced_fn, lazy, xml_tool_format);
         if (!tg.grammar.empty()) {
             sp.grammar = std::move(tg.grammar);
             sp.grammar_root = std::move(tg.root);
@@ -1322,6 +1425,143 @@ size_t longest_suffix_prefix_len(std::string_view text, std::string_view target)
         }
     }
     return 0;
+}
+
+enum class StreamSection { Normal, InThink, InToolCall, InBareFn };
+
+template <typename EmitText, typename EmitThink, typename OnThinkEnd, typename EmitTool>
+bool process_stream_sections(std::string& buf,
+                             StreamSection& state,
+                             bool has_tools,
+                             bool flush_eof,
+                             bool& just_exited_think,
+                             EmitText&& emit_text,
+                             EmitThink&& emit_think,
+                             OnThinkEnd&& on_think_end,
+                             EmitTool&& emit_tool) {
+    if (flush_eof) {
+        if (buf.empty()) return true;
+        if (state == StreamSection::InThink) {
+            if (!emit_think(std::move(buf))) return false;
+        } else if (state == StreamSection::InToolCall) {
+            std::string tname;
+            std::string args_json;
+            if (parse_tool_call_payload(buf, tname, args_json)) {
+                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
+            } else {
+                if (!emit_text("<tool_call>" + buf)) return false;
+            }
+        } else if (state == StreamSection::InBareFn) {
+            std::string tname;
+            std::string args_json;
+            if (parse_tool_call_payload(buf, tname, args_json)) {
+                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
+            } else {
+                if (!emit_text(std::move(buf))) return false;
+            }
+        } else {
+            if (!emit_text(std::move(buf))) return false;
+        }
+        buf.clear();
+        return true;
+    }
+
+    while (!buf.empty()) {
+        if (state == StreamSection::Normal) {
+            size_t t_pos = buf.find("<think>");
+            size_t tc_pos = has_tools ? buf.find("<tool_call>") : std::string::npos;
+            size_t fn_pos = has_tools ? buf.find("<function=") : std::string::npos;
+
+            size_t best_pos = std::string::npos;
+            int kind = 0; // 1 = think, 2 = tool_call, 3 = bare function
+            if (t_pos != std::string::npos) {
+                best_pos = t_pos;
+                kind = 1;
+            }
+            if (tc_pos != std::string::npos && (best_pos == std::string::npos || tc_pos < best_pos)) {
+                best_pos = tc_pos;
+                kind = 2;
+            }
+            if (fn_pos != std::string::npos && (best_pos == std::string::npos || fn_pos < best_pos)) {
+                best_pos = fn_pos;
+                kind = 3;
+            }
+
+            if (kind == 1) {
+                if (!emit_text(buf.substr(0, best_pos))) return false;
+                buf.erase(0, best_pos + 7);
+                state = StreamSection::InThink;
+            } else if (kind == 2) {
+                if (!emit_text(buf.substr(0, best_pos))) return false;
+                buf.erase(0, best_pos + 11);
+                state = StreamSection::InToolCall;
+            } else if (kind == 3) {
+                if (!emit_text(buf.substr(0, best_pos))) return false;
+                buf.erase(0, best_pos);
+                state = StreamSection::InBareFn;
+            } else {
+                size_t hold = longest_suffix_prefix_len(buf, "<think>");
+                if (has_tools) {
+                    hold = std::max(hold, longest_suffix_prefix_len(buf, "<tool_call>"));
+                    hold = std::max(hold, longest_suffix_prefix_len(buf, "<function="));
+                }
+                size_t emit_len = buf.size() - hold;
+                if (emit_len > 0) {
+                    std::string safe = buf.substr(0, emit_len);
+                    buf.erase(0, emit_len);
+                    if (!emit_text(std::move(safe))) return false;
+                }
+                break;
+            }
+        } else if (state == StreamSection::InThink) {
+            size_t end_pos = buf.find("</think>");
+            if (end_pos != std::string::npos) {
+                if (!emit_think(buf.substr(0, end_pos))) return false;
+                if (!on_think_end()) return false;
+                buf.erase(0, end_pos + 8);
+                just_exited_think = true;
+                state = StreamSection::Normal;
+            } else {
+                size_t hold = longest_suffix_prefix_len(buf, "</think>");
+                size_t emit_len = buf.size() - hold;
+                if (emit_len > 0) {
+                    std::string safe = buf.substr(0, emit_len);
+                    buf.erase(0, emit_len);
+                    if (!emit_think(std::move(safe))) return false;
+                }
+                break;
+            }
+        } else if (state == StreamSection::InToolCall) {
+            size_t end_pos = buf.find("</tool_call>");
+            if (end_pos == std::string::npos) break;
+
+            std::string_view payload(buf.data(), end_pos);
+            std::string tname;
+            std::string args_json;
+            if (parse_tool_call_payload(payload, tname, args_json)) {
+                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
+            } else {
+                if (!emit_text("<tool_call>" + std::string(payload) + "</tool_call>")) return false;
+            }
+            buf.erase(0, end_pos + 12);
+            state = StreamSection::Normal;
+        } else { // StreamSection::InBareFn
+            size_t end_pos = buf.find("</function>");
+            if (end_pos == std::string::npos) break;
+
+            std::string_view payload(buf.data(), end_pos + 11);
+            std::string tname;
+            std::string args_json;
+            if (parse_tool_call_payload(payload, tname, args_json)) {
+                if (!emit_tool(std::move(tname), std::move(args_json))) return false;
+            } else {
+                if (!emit_text(std::string(payload))) return false;
+            }
+            buf.erase(0, end_pos + 11);
+            state = StreamSection::Normal;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -1798,7 +2038,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
     do {
         HttpRequest req;
-        if (!read_http_request(in_fd, carry_buf, req, &stop_requested_)) {
+        if (!read_http_request(in_fd, out_fd, carry_buf, req, &stop_requested_)) {
             break;
         }
         handled_any = true;
@@ -2300,9 +2540,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 continue;
             }
 
-            SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/1024);
+            SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.uses_xml_tool_calls);
             } catch (const std::exception& e) {
                 send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
                 if (!stay_alive) break;
@@ -2524,7 +2764,6 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return send_anth_sse("content_block_start", std::move(start_ev));
             };
 
-            enum class StreamSection { Normal, InThink, InToolCall };
             StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
@@ -2562,6 +2801,41 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return send_anth_sse("content_block_delta", std::move(ev));
             };
 
+            auto emit_anth_tool = [&](std::string tname, std::string args_json) -> bool {
+                if (!close_open_block()) return false;
+                int bidx = next_block_idx++;
+                ++emitted_blocks_total;
+
+                JsonObject cb;
+                cb["type"] = "tool_use";
+                cb["id"] = "toolu_phollama_" + std::to_string(tool_idx++);
+                cb["name"] = std::move(tname);
+                cb["input"] = JsonObject{};
+
+                JsonObject start_ev;
+                start_ev["type"] = "content_block_start";
+                start_ev["index"] = bidx;
+                start_ev["content_block"] = std::move(cb);
+                if (!send_anth_sse("content_block_start", std::move(start_ev))) return false;
+
+                JsonObject delta;
+                delta["type"] = "input_json_delta";
+                delta["partial_json"] = std::move(args_json);
+                JsonObject delta_ev;
+                delta_ev["type"] = "content_block_delta";
+                delta_ev["index"] = bidx;
+                delta_ev["delta"] = std::move(delta);
+                if (!send_anth_sse("content_block_delta", std::move(delta_ev))) return false;
+
+                JsonObject stop_ev;
+                stop_ev["type"] = "content_block_stop";
+                stop_ev["index"] = bidx;
+                if (!send_anth_sse("content_block_stop", std::move(stop_ev))) return false;
+
+                emitted_tool_use = true;
+                return true;
+            };
+
             bool req_cancelled = false;
             GenerationResult gen = run_engine_watched(
                 *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
@@ -2570,109 +2844,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (piece.empty()) return true;
                 first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
-
-                while (!stream_buf.empty()) {
-                    if (state == StreamSection::Normal) {
-                        size_t t_pos = stream_buf.find("<think>");
-                        size_t tc_pos = has_tools ? stream_buf.find("<tool_call>") : std::string::npos;
-
-                        if (t_pos != std::string::npos && (tc_pos == std::string::npos || t_pos < tc_pos)) {
-                            if (!emit_anth_text(stream_buf.substr(0, t_pos))) return false;
-                            stream_buf.erase(0, t_pos + 7);
-                            state = StreamSection::InThink;
-                        } else if (tc_pos != std::string::npos) {
-                            if (!emit_anth_text(stream_buf.substr(0, tc_pos))) return false;
-                            stream_buf.erase(0, tc_pos + 11);
-                            state = StreamSection::InToolCall;
-                        } else {
-                            size_t hold = longest_suffix_prefix_len(stream_buf, "<think>");
-                            if (has_tools) {
-                                hold = std::max(hold, longest_suffix_prefix_len(stream_buf, "<tool_call>"));
-                            }
-                            size_t emit_len = stream_buf.size() - hold;
-                            if (emit_len > 0) {
-                                std::string safe = stream_buf.substr(0, emit_len);
-                                stream_buf.erase(0, emit_len);
-                                if (!emit_anth_text(std::move(safe))) return false;
-                            }
-                            break;
-                        }
-                    } else if (state == StreamSection::InThink) {
-                        size_t end_pos = stream_buf.find("</think>");
-                        if (end_pos != std::string::npos) {
-                            if (!emit_anth_thinking(stream_buf.substr(0, end_pos))) return false;
-                            if (!close_open_block()) return false;
-                            stream_buf.erase(0, end_pos + 8);
-                            just_exited_think = true;
-                            state = StreamSection::Normal;
-                        } else {
-                            size_t hold = longest_suffix_prefix_len(stream_buf, "</think>");
-                            size_t emit_len = stream_buf.size() - hold;
-                            if (emit_len > 0) {
-                                std::string safe = stream_buf.substr(0, emit_len);
-                                stream_buf.erase(0, emit_len);
-                                if (!emit_anth_thinking(std::move(safe))) return false;
-                            }
-                            break;
-                        }
-                    } else {
-                        size_t end_pos = stream_buf.find("</tool_call>");
-                        if (end_pos == std::string::npos) break;
-
-                        std::string payload = trim_ws(std::string_view(stream_buf).substr(0, end_pos));
-                        bool parsed_ok = false;
-                        try {
-                            JsonValue parsed = JsonValue::parse(payload);
-                            if (parsed.is_object() && parsed.contains("name")) {
-                                if (!close_open_block()) return false;
-                                int bidx = next_block_idx++;
-                                ++emitted_blocks_total;
-                                std::string tname = parsed.at_or_null("name").as_string();
-                                const JsonValue& args = parsed.at_or_null("arguments");
-                                std::string args_json = args.is_string() ? args.as_string()
-                                                                         : (args.is_object() ? args.dump() : "{}");
-
-                                JsonObject cb;
-                                cb["type"] = "tool_use";
-                                cb["id"] = "toolu_phollama_" + std::to_string(tool_idx++);
-                                cb["name"] = tname;
-                                cb["input"] = JsonObject{};
-
-                                JsonObject start_ev;
-                                start_ev["type"] = "content_block_start";
-                                start_ev["index"] = bidx;
-                                start_ev["content_block"] = std::move(cb);
-                                if (!send_anth_sse("content_block_start", std::move(start_ev))) return false;
-
-                                JsonObject delta;
-                                delta["type"] = "input_json_delta";
-                                delta["partial_json"] = std::move(args_json);
-                                JsonObject delta_ev;
-                                delta_ev["type"] = "content_block_delta";
-                                delta_ev["index"] = bidx;
-                                delta_ev["delta"] = std::move(delta);
-                                if (!send_anth_sse("content_block_delta", std::move(delta_ev))) return false;
-
-                                JsonObject stop_ev;
-                                stop_ev["type"] = "content_block_stop";
-                                stop_ev["index"] = bidx;
-                                if (!send_anth_sse("content_block_stop", std::move(stop_ev))) return false;
-
-                                emitted_tool_use = true;
-                                parsed_ok = true;
-                            }
-                        } catch (...) {
-                        }
-                        if (!parsed_ok) {
-                            if (!emit_anth_text("<tool_call>" + stream_buf.substr(0, end_pos) + "</tool_call>")) {
-                                return false;
-                            }
-                        }
-                        stream_buf.erase(0, end_pos + 12);
-                        state = StreamSection::Normal;
-                    }
-                }
-                return true;
+                return process_stream_sections(
+                    stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
+                    emit_anth_text, emit_anth_thinking, close_open_block, emit_anth_tool);
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
@@ -2682,14 +2856,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             if (!stream_buf.empty()) {
-                if (state == StreamSection::InThink) {
-                    emit_anth_thinking(std::move(stream_buf));
-                } else if (state == StreamSection::InToolCall) {
-                    emit_anth_text("<tool_call>" + stream_buf);
-                } else {
-                    emit_anth_text(std::move(stream_buf));
-                }
-                stream_buf.clear();
+                process_stream_sections(
+                    stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
+                    emit_anth_text, emit_anth_thinking, close_open_block, emit_anth_tool);
             }
 
             if (emitted_blocks_total == 0) {
@@ -2769,9 +2938,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 continue;
             }
 
-            SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/512);
+            SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.uses_xml_tool_calls);
             } catch (const std::exception& e) {
                 send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                   "invalid_request_error", "invalid_schema_or_tools", stay_alive);
@@ -2958,7 +3127,6 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!send_resp_sse("response.in_progress", std::move(ev2))) break;
             }
 
-            enum class StreamSection { Normal, InThink, InToolCall };
             StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
@@ -3040,6 +3208,53 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return send_resp_sse("response.reasoning_summary_text.delta", std::move(ev));
             };
 
+            auto emit_resp_tool = [&](std::string fn_name, std::string args_str) -> bool {
+                int fc_idx = next_out_idx++;
+                std::string fc_id = "fc_phollama_" + std::to_string(fc_count);
+                std::string call_id = "call_phollama_" + std::to_string(fc_count);
+                ++fc_count;
+
+                JsonObject added_item;
+                added_item["id"] = fc_id;
+                added_item["type"] = "function_call";
+                added_item["status"] = "in_progress";
+                added_item["call_id"] = call_id;
+                added_item["name"] = fn_name;
+                added_item["arguments"] = "";
+
+                JsonObject aev;
+                aev["output_index"] = fc_idx;
+                aev["item"] = std::move(added_item);
+                if (!send_resp_sse("response.output_item.added", std::move(aev))) return false;
+
+                JsonObject dev;
+                dev["item_id"] = fc_id;
+                dev["output_index"] = fc_idx;
+                dev["delta"] = args_str;
+                if (!send_resp_sse("response.function_call_arguments.delta", std::move(dev))) return false;
+
+                JsonObject done_arg_ev;
+                done_arg_ev["item_id"] = fc_id;
+                done_arg_ev["output_index"] = fc_idx;
+                done_arg_ev["arguments"] = args_str;
+                if (!send_resp_sse("response.function_call_arguments.done", std::move(done_arg_ev))) return false;
+
+                JsonObject done_item;
+                done_item["id"] = fc_id;
+                done_item["type"] = "function_call";
+                done_item["status"] = "completed";
+                done_item["call_id"] = call_id;
+                done_item["name"] = std::move(fn_name);
+                done_item["arguments"] = std::move(args_str);
+
+                JsonObject diev;
+                diev["output_index"] = fc_idx;
+                diev["item"] = std::move(done_item);
+                return send_resp_sse("response.output_item.done", std::move(diev));
+            };
+
+            auto noop_think_end = []() { return true; };
+
             bool req_cancelled = false;
             GenerationResult gen = run_engine_watched(
                 *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
@@ -3048,120 +3263,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (piece.empty()) return true;
                 first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
-
-                while (!stream_buf.empty()) {
-                    if (state == StreamSection::Normal) {
-                        size_t t_pos = stream_buf.find("<think>");
-                        size_t tc_pos = has_tools ? stream_buf.find("<tool_call>") : std::string::npos;
-
-                        if (t_pos != std::string::npos && (tc_pos == std::string::npos || t_pos < tc_pos)) {
-                            if (!emit_resp_text(stream_buf.substr(0, t_pos))) return false;
-                            stream_buf.erase(0, t_pos + 7);
-                            state = StreamSection::InThink;
-                        } else if (tc_pos != std::string::npos) {
-                            if (!emit_resp_text(stream_buf.substr(0, tc_pos))) return false;
-                            stream_buf.erase(0, tc_pos + 11);
-                            state = StreamSection::InToolCall;
-                        } else {
-                            size_t hold = longest_suffix_prefix_len(stream_buf, "<think>");
-                            if (has_tools) {
-                                hold = std::max(hold, longest_suffix_prefix_len(stream_buf, "<tool_call>"));
-                            }
-                            size_t emit_len = stream_buf.size() - hold;
-                            if (emit_len > 0) {
-                                std::string safe = stream_buf.substr(0, emit_len);
-                                stream_buf.erase(0, emit_len);
-                                if (!emit_resp_text(std::move(safe))) return false;
-                            }
-                            break;
-                        }
-                    } else if (state == StreamSection::InThink) {
-                        size_t end_pos = stream_buf.find("</think>");
-                        if (end_pos != std::string::npos) {
-                            if (!emit_resp_reasoning(stream_buf.substr(0, end_pos))) return false;
-                            stream_buf.erase(0, end_pos + 8);
-                            just_exited_think = true;
-                            state = StreamSection::Normal;
-                        } else {
-                            size_t hold = longest_suffix_prefix_len(stream_buf, "</think>");
-                            size_t emit_len = stream_buf.size() - hold;
-                            if (emit_len > 0) {
-                                std::string safe = stream_buf.substr(0, emit_len);
-                                stream_buf.erase(0, emit_len);
-                                if (!emit_resp_reasoning(std::move(safe))) return false;
-                            }
-                            break;
-                        }
-                    } else {
-                        size_t end_pos = stream_buf.find("</tool_call>");
-                        if (end_pos == std::string::npos) break;
-
-                        std::string payload = trim_ws(std::string_view(stream_buf).substr(0, end_pos));
-                        bool parsed_ok = false;
-                        try {
-                            JsonValue parsed = JsonValue::parse(payload);
-                            if (parsed.is_object() && parsed.contains("name")) {
-                                int fc_idx = next_out_idx++;
-                                std::string fc_id = "fc_phollama_" + std::to_string(fc_count);
-                                std::string call_id = "call_phollama_" + std::to_string(fc_count);
-                                ++fc_count;
-                                std::string fn_name = parsed.at_or_null("name").as_string();
-                                const JsonValue& args = parsed.at_or_null("arguments");
-                                std::string args_str = args.is_string() ? args.as_string()
-                                                                        : (args.is_object() ? args.dump() : "{}");
-
-                                JsonObject added_item;
-                                added_item["id"] = fc_id;
-                                added_item["type"] = "function_call";
-                                added_item["status"] = "in_progress";
-                                added_item["call_id"] = call_id;
-                                added_item["name"] = fn_name;
-                                added_item["arguments"] = "";
-
-                                JsonObject aev;
-                                aev["output_index"] = fc_idx;
-                                aev["item"] = std::move(added_item);
-                                if (!send_resp_sse("response.output_item.added", std::move(aev))) return false;
-
-                                JsonObject dev;
-                                dev["item_id"] = fc_id;
-                                dev["output_index"] = fc_idx;
-                                dev["delta"] = args_str;
-                                if (!send_resp_sse("response.function_call_arguments.delta", std::move(dev))) return false;
-
-                                JsonObject done_arg_ev;
-                                done_arg_ev["item_id"] = fc_id;
-                                done_arg_ev["output_index"] = fc_idx;
-                                done_arg_ev["arguments"] = args_str;
-                                if (!send_resp_sse("response.function_call_arguments.done", std::move(done_arg_ev))) return false;
-
-                                JsonObject done_item;
-                                done_item["id"] = fc_id;
-                                done_item["type"] = "function_call";
-                                done_item["status"] = "completed";
-                                done_item["call_id"] = call_id;
-                                done_item["name"] = fn_name;
-                                done_item["arguments"] = args_str;
-
-                                JsonObject diev;
-                                diev["output_index"] = fc_idx;
-                                diev["item"] = std::move(done_item);
-                                if (!send_resp_sse("response.output_item.done", std::move(diev))) return false;
-
-                                parsed_ok = true;
-                            }
-                        } catch (...) {
-                        }
-                        if (!parsed_ok) {
-                            if (!emit_resp_text("<tool_call>" + stream_buf.substr(0, end_pos) + "</tool_call>")) {
-                                return false;
-                            }
-                        }
-                        stream_buf.erase(0, end_pos + 12);
-                        state = StreamSection::Normal;
-                    }
-                }
-                return true;
+                return process_stream_sections(
+                    stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
+                    emit_resp_text, emit_resp_reasoning, noop_think_end, emit_resp_tool);
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
@@ -3171,14 +3275,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             if (!stream_buf.empty()) {
-                if (state == StreamSection::InThink) {
-                    emit_resp_reasoning(std::move(stream_buf));
-                } else if (state == StreamSection::InToolCall) {
-                    emit_resp_text("<tool_call>" + stream_buf);
-                } else {
-                    emit_resp_text(std::move(stream_buf));
-                }
-                stream_buf.clear();
+                process_stream_sections(
+                    stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
+                    emit_resp_text, emit_resp_reasoning, noop_think_end, emit_resp_tool);
             }
 
             if (rs_out_idx >= 0) {
@@ -3520,7 +3619,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
 
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.uses_xml_tool_calls);
             } catch (const std::exception& e) {
                 send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                   "invalid_request_error", "invalid_schema_or_tools", stay_alive);
@@ -3551,6 +3650,19 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::string completion_id = "chatcmpl-photon-" + std::to_string(created_ts);
 
             if (is_ollama_chat) {
+                auto build_ollama_tool_entry = [](const std::string& tname, const std::string& args_json) {
+                    JsonObject ofn;
+                    ofn["name"] = tname;
+                    try {
+                        ofn["arguments"] = JsonValue::parse(args_json);
+                    } catch (...) {
+                        ofn["arguments"] = JsonObject{};
+                    }
+                    JsonObject otc;
+                    otc["function"] = std::move(ofn);
+                    return otc;
+                };
+
                 if (!stream) {
                     bool req_cancelled = false;
                     GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
@@ -3559,13 +3671,30 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                                  gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
                         break;
                     }
+                    std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
+                    ParsedAssistantReply parsed = engine->parse_assistant_output(parse_input);
                     JsonObject msg;
                     msg["role"] = "assistant";
-                    msg["content"] = gen.text;
+                    msg["content"] = parsed.content;
+                    if (!parsed.reasoning_content.empty()) {
+                        msg["thinking"] = parsed.reasoning_content;
+                    }
+                    if (!parsed.tool_calls.empty()) {
+                        JsonArray ollama_tcs;
+                        for (const auto& tc : parsed.tool_calls) {
+                            const JsonValue& fn = tc.at_or_null("function");
+                            ollama_tcs.emplace_back(build_ollama_tool_entry(
+                                fn.at_or_null("name").as_string(),
+                                fn.at_or_null("arguments").as_string()));
+                        }
+                        msg["tool_calls"] = std::move(ollama_tcs);
+                        gen.finish_reason = "tool_calls";
+                    }
                     JsonObject resp;
                     resp["model"] = mmeta.model_name;
                     resp["message"] = std::move(msg);
                     resp["done"] = true;
+                    resp["done_reason"] = gen.finish_reason;
                     resp["prompt_eval_count"] = static_cast<int64_t>(gen.stats.prompt_tokens);
                     resp["eval_count"] = static_cast<int64_t>(gen.stats.completion_tokens);
                     send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
@@ -3583,14 +3712,14 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!sp.cancel_flag) {
                     sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
                 }
-                bool req_cancelled = false;
-                GenerationResult gen = run_engine_watched(
-                    *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                    nullptr, nullptr, false,
-                    [&](uint32_t, std::string_view piece) {
-                    JsonObject msg;
-                    msg["role"] = "assistant";
-                    msg["content"] = std::string(piece);
+
+                StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+                bool has_tools = !tools.empty();
+                bool just_exited_think = false;
+                std::string stream_buf;
+                bool emitted_any_tool_call = false;
+
+                auto send_ollama_msg = [&](JsonObject msg) -> bool {
                     JsonObject chunk;
                     chunk["model"] = mmeta.model_name;
                     chunk["message"] = std::move(msg);
@@ -3600,11 +3729,63 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                         return false;
                     }
                     return true;
+                };
+                auto emit_ollama_text = [&](std::string txt) -> bool {
+                    if (just_exited_think) {
+                        size_t i = 0;
+                        while (i < txt.size() && (txt[i] == '\n' || txt[i] == '\r')) ++i;
+                        if (i > 0) txt.erase(0, i);
+                        if (!txt.empty()) just_exited_think = false;
+                    }
+                    if (txt.empty()) return true;
+                    JsonObject msg;
+                    msg["role"] = "assistant";
+                    msg["content"] = std::move(txt);
+                    return send_ollama_msg(std::move(msg));
+                };
+                auto emit_ollama_think = [&](std::string txt) -> bool {
+                    if (txt.empty()) return true;
+                    JsonObject msg;
+                    msg["role"] = "assistant";
+                    msg["content"] = "";
+                    msg["thinking"] = std::move(txt);
+                    return send_ollama_msg(std::move(msg));
+                };
+                auto emit_ollama_tool = [&](std::string tname, std::string args_json) -> bool {
+                    JsonArray ollama_tcs;
+                    ollama_tcs.emplace_back(build_ollama_tool_entry(tname, args_json));
+                    JsonObject msg;
+                    msg["role"] = "assistant";
+                    msg["content"] = "";
+                    msg["tool_calls"] = std::move(ollama_tcs);
+                    emitted_any_tool_call = true;
+                    return send_ollama_msg(std::move(msg));
+                };
+                auto noop_think_end = []() { return true; };
+
+                bool req_cancelled = false;
+                GenerationResult gen = run_engine_watched(
+                    *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                    nullptr, nullptr, false,
+                    [&](uint32_t, std::string_view piece) {
+                    if (piece.empty()) return true;
+                    stream_buf += piece;
+                    return process_stream_sections(
+                        stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
+                        emit_ollama_text, emit_ollama_think, noop_think_end, emit_ollama_tool);
                 });
                 if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
                                              gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
                     break;
+                }
+                if (!stream_buf.empty()) {
+                    process_stream_sections(
+                        stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
+                        emit_ollama_text, emit_ollama_think, noop_think_end, emit_ollama_tool);
+                }
+                if (emitted_any_tool_call) {
+                    gen.finish_reason = "tool_calls";
                 }
 
                 JsonObject final_msg;
@@ -3614,6 +3795,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 done_obj["model"] = mmeta.model_name;
                 done_obj["message"] = std::move(final_msg);
                 done_obj["done"] = true;
+                done_obj["done_reason"] = gen.finish_reason;
                 done_obj["prompt_eval_count"] = static_cast<int64_t>(gen.stats.prompt_tokens);
                 done_obj["eval_count"] = static_cast<int64_t>(gen.stats.completion_tokens);
                 write_all(out_fd, JsonValue(std::move(done_obj)).dump() + "\n");
@@ -3734,7 +3916,6 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!send_sse_chunk(std::move(role_delta), JsonValue(nullptr))) break;
             }
 
-            enum class StreamSection { Normal, InThink, InToolCall };
             StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
@@ -3762,6 +3943,30 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return send_sse_chunk(std::move(delta), JsonValue(nullptr));
             };
 
+            auto emit_openai_tool = [&](std::string tname, std::string args_json) -> bool {
+                JsonObject fn;
+                fn["name"] = std::move(tname);
+                fn["arguments"] = std::move(args_json);
+
+                JsonObject tc;
+                tc["index"] = tool_idx;
+                tc["id"] = "call_photon_" + std::to_string(tool_idx);
+                tc["type"] = "function";
+                tc["function"] = JsonValue(std::move(fn));
+
+                JsonArray tc_arr;
+                tc_arr.emplace_back(std::move(tc));
+                JsonObject delta;
+                delta["tool_calls"] = std::move(tc_arr);
+                if (!send_sse_chunk(std::move(delta), JsonValue(nullptr))) return false;
+
+                ++tool_idx;
+                emitted_any_tool_call = true;
+                return true;
+            };
+
+            auto noop_think_end = []() { return true; };
+
             bool req_cancelled = false;
             GenerationResult gen = run_engine_watched(
                 *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
@@ -3770,92 +3975,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (piece.empty()) return true;
                 first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
-
-                while (!stream_buf.empty()) {
-                    if (state == StreamSection::Normal) {
-                        size_t t_pos = stream_buf.find("<think>");
-                        size_t tc_pos = has_tools ? stream_buf.find("<tool_call>") : std::string::npos;
-
-                        if (t_pos != std::string::npos && (tc_pos == std::string::npos || t_pos < tc_pos)) {
-                            if (!emit_text_delta(stream_buf.substr(0, t_pos))) return false;
-                            stream_buf.erase(0, t_pos + 7);
-                            state = StreamSection::InThink;
-                        } else if (tc_pos != std::string::npos) {
-                            if (!emit_text_delta(stream_buf.substr(0, tc_pos))) return false;
-                            stream_buf.erase(0, tc_pos + 11);
-                            state = StreamSection::InToolCall;
-                        } else {
-                            size_t hold = longest_suffix_prefix_len(stream_buf, "<think>");
-                            if (has_tools) {
-                                hold = std::max(hold, longest_suffix_prefix_len(stream_buf, "<tool_call>"));
-                            }
-                            size_t emit_len = stream_buf.size() - hold;
-                            if (emit_len > 0) {
-                                std::string safe = stream_buf.substr(0, emit_len);
-                                stream_buf.erase(0, emit_len);
-                                if (!emit_text_delta(std::move(safe))) return false;
-                            }
-                            break;
-                        }
-                    } else if (state == StreamSection::InThink) {
-                        size_t end_pos = stream_buf.find("</think>");
-                        if (end_pos != std::string::npos) {
-                            if (!emit_reasoning_delta(stream_buf.substr(0, end_pos))) return false;
-                            stream_buf.erase(0, end_pos + 8);
-                            just_exited_think = true;
-                            state = StreamSection::Normal;
-                        } else {
-                            size_t hold = longest_suffix_prefix_len(stream_buf, "</think>");
-                            size_t emit_len = stream_buf.size() - hold;
-                            if (emit_len > 0) {
-                                std::string safe = stream_buf.substr(0, emit_len);
-                                stream_buf.erase(0, emit_len);
-                                if (!emit_reasoning_delta(std::move(safe))) return false;
-                            }
-                            break;
-                        }
-                    } else { // StreamSection::InToolCall
-                        size_t end_pos = stream_buf.find("</tool_call>");
-                        if (end_pos == std::string::npos) {
-                            break;
-                        }
-                        std::string payload = trim_ws(std::string_view(stream_buf).substr(0, end_pos));
-                        bool parsed_ok = false;
-                        try {
-                            JsonValue parsed = JsonValue::parse(payload);
-                            if (parsed.is_object() && parsed.contains("name")) {
-                                JsonObject fn;
-                                fn["name"] = parsed.at_or_null("name").as_string();
-                                const JsonValue& args = parsed.at_or_null("arguments");
-                                fn["arguments"] = args.is_string() ? args.as_string() : args.dump();
-
-                                JsonObject tc;
-                                tc["index"] = tool_idx;
-                                tc["id"] = "call_photon_" + std::to_string(tool_idx);
-                                tc["type"] = "function";
-                                tc["function"] = JsonValue(std::move(fn));
-
-                                JsonArray tc_arr;
-                                tc_arr.emplace_back(std::move(tc));
-                                JsonObject delta;
-                                delta["tool_calls"] = std::move(tc_arr);
-                                if (!send_sse_chunk(std::move(delta), JsonValue(nullptr))) return false;
-
-                                ++tool_idx;
-                                emitted_any_tool_call = true;
-                                parsed_ok = true;
-                            }
-                        } catch (...) {
-                        }
-                        if (!parsed_ok) {
-                            std::string raw_block = "<tool_call>" + stream_buf.substr(0, end_pos) + "</tool_call>";
-                            if (!emit_text_delta(std::move(raw_block))) return false;
-                        }
-                        stream_buf.erase(0, end_pos + 12);
-                        state = StreamSection::Normal;
-                    }
-                }
-                return true;
+                return process_stream_sections(
+                    stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
+                    emit_text_delta, emit_reasoning_delta, noop_think_end, emit_openai_tool);
             });
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
@@ -3866,14 +3988,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             if (!stream_buf.empty()) {
-                if (state == StreamSection::InThink) {
-                    emit_reasoning_delta(std::move(stream_buf));
-                } else if (state == StreamSection::InToolCall) {
-                    emit_text_delta("<tool_call>" + stream_buf);
-                } else {
-                    emit_text_delta(std::move(stream_buf));
-                }
-                stream_buf.clear();
+                process_stream_sections(
+                    stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
+                    emit_text_delta, emit_reasoning_delta, noop_think_end, emit_openai_tool);
             }
 
             if (emitted_any_tool_call) {

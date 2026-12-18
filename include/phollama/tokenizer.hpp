@@ -84,7 +84,13 @@ private:
     std::vector<uint32_t> encode_segment(std::string_view seg) const;
 };
 
-// Shared tool-call parser for `<tool_call>{...}</tool_call>` blocks across all backends
+// Parse a single tool-call payload (either JSON `{"name":..., "arguments":...}` or
+// Qwen XML `<function=name><parameter=k>v</parameter></function>`) into `name_out` and JSON string `args_json_out`.
+bool parse_tool_call_payload(std::string_view payload,
+                             std::string& name_out,
+                             std::string& args_json_out);
+
+// Shared tool-call parser for `<tool_call>...</tool_call>` blocks across all backends
 ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text);
 
 } // namespace phollama

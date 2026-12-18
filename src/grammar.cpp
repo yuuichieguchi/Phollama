@@ -12,7 +12,7 @@ namespace phollama {
 namespace {
 
 const char* kJsonBaseRules = R"(
-ws ::= | " " | "\n" [ \t]{0,20}
+ws ::= | " " | "\r"? "\n" [ \t]{0,20}
 string ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}))* "\"" ws
 integer ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ws
 number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
@@ -445,7 +445,8 @@ std::string json_schema_to_gbnf(const JsonValue& schema) {
 
 ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
                                 const std::string& forced_function_name,
-                                bool lazy) {
+                                bool lazy,
+                                bool xml_format) {
     ToolGrammarResult out;
     out.root = "root";
     if (tools.empty()) return out;
@@ -463,16 +464,36 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
         if (fname.empty()) continue;
         if (!forced_function_name.empty() && fname != forced_function_name) continue;
 
-        const JsonValue& params = fn.at_or_null("parameters");
-        std::string args_rule = params.is_object()
-                                    ? compiler.compile_subschema("tool-" + std::to_string(idx) + "-args", params)
-                                    : "object";
-
         std::string call_rule = "tool-call-" + std::to_string(idx);
-        std::string call_rhs =
-            "\"{\" ws \"\\\"name\\\"\" ws \":\" ws " + gbnf_json_string_literal(fname) +
-            " \",\" ws \"\\\"arguments\\\"\" ws \":\" ws " + args_rule + " \"}\" ws";
-        call_rules.push_back(call_rule + " ::= " + call_rhs);
+        if (xml_format) {
+            const JsonValue& params = fn.at_or_null("parameters");
+            const JsonValue& props = params.is_object() ? params.at_or_null("properties") : JsonValue(nullptr);
+            std::ostringstream cr;
+            cr << call_rule << " ::= " << gbnf_literal("<function=" + fname + ">") << " ws ";
+            if (props.is_object() && !props.as_object().empty()) {
+                cr << "(";
+                bool first_p = true;
+                for (const auto& [pname, _] : props.as_object()) {
+                    if (!first_p) cr << " | ";
+                    first_p = false;
+                    cr << "(" << gbnf_literal("<parameter=" + pname + ">")
+                       << " xml-param-val \"</parameter>\" ws)";
+                }
+                cr << ")* ";
+            }
+            cr << "\"</function>\" ws";
+            call_rules.push_back(cr.str());
+        } else {
+            const JsonValue& params = fn.at_or_null("parameters");
+            std::string args_rule = (!lazy && params.is_object())
+                                        ? compiler.compile_subschema("tool-" + std::to_string(idx) + "-args", params)
+                                        : "object";
+
+            std::string call_rhs =
+                "\"{\" ws \"\\\"name\\\"\" ws \":\" ws " + gbnf_json_string_literal(fname) +
+                " \",\" ws \"\\\"arguments\\\"\" ws \":\" ws " + args_rule + " \"}\" ws";
+            call_rules.push_back(call_rule + " ::= " + call_rhs);
+        }
         ++idx;
     }
 
@@ -497,8 +518,13 @@ ToolGrammarResult tools_to_gbnf(const JsonArray& tools,
     for (const auto& cr : call_rules) {
         g << cr << "\n";
     }
-    g << compiler.emit_rules_body();
-    g << kJsonBaseRules;
+    if (xml_format) {
+        g << "xml-param-val ::= ([^<] | \"<\" ([^/] | \"/\" ([^p] | \"p\" ([^a] | \"a\" ([^r] | \"r\" ([^a] | \"a\" ([^m] | \"m\" ([^e] | \"e\" ([^t] | \"t\" ([^e] | \"e\" ([^r] | \"r\" [^>])))))))))))*\n";
+        g << "ws ::= | \" \" | \"\\r\"? \"\\n\" [ \\t]{0,20}\n";
+    } else {
+        g << compiler.emit_rules_body();
+        g << kJsonBaseRules;
+    }
 
     out.grammar = g.str();
     if (lazy) {

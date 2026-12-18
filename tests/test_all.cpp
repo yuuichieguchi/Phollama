@@ -1785,6 +1785,15 @@ void test_speculative_decoding_ngram_and_draft_model(const std::string& tmp_dir)
         auto stoch_res = mis_eng->generate(test_prompt, stoch_sp);
         CHECK(stoch_res.token_ids.size() == 14);
         CHECK(stoch_res.stats.drafted_tokens > 0);
+
+        // 2e. Stochastic Speculative Decoding + GBNF grammar (verifies zero double-accept corruption)
+        phollama::SamplingParams stoch_gbnf_sp = gbnf_sp;
+        stoch_gbnf_sp.temperature = 0.7f;
+        stoch_gbnf_sp.top_k = 16;
+        stoch_gbnf_sp.seed = 5151;
+        auto stoch_gbnf_res = mis_eng->generate(test_prompt, stoch_gbnf_sp);
+        auto parsed_sg = phollama::JsonValue::parse(stoch_gbnf_res.text);
+        CHECK(parsed_sg.at_or_null("ok").is_bool());
     }
 }
 
@@ -8260,6 +8269,334 @@ void test_sampling_defaults_and_chatml_think(const std::string& tmp_dir) {
     CHECK(!phollama::is_precision_sensitive_dense_tensor("blk.0.ffn_gate.weight", false));
 }
 
+void test_qwen_xml_tools_and_disconnect_fixes(const std::string& tmp_dir) {
+    std::cout << "[38/38] Testing Qwen XML tool calls, lazy grammar, half-close disconnect, and chunked HTTP...\n";
+
+    // 1. Qwen3.5 / Qwen3-Coder XML & fenced JSON tool payload parsing
+    {
+        std::string xml_out =
+            "<think>\nLet me inspect the file.\n</think>\n\n"
+            "Checking now."
+            "<tool_call>\n"
+            "<function=read_file>\n"
+            "<parameter=path>\nsrc/main.cpp\n</parameter>\n"
+            "<parameter=line>\n42\n</parameter>\n"
+            "<parameter=id>\n0123\n</parameter>\n"
+            "<parameter=code>\n    int x = 1;\n    return x;\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+            "<function=ping></function>";
+
+        auto parsed = phollama::parse_assistant_output_text(xml_out);
+        CHECK(parsed.reasoning_content == "Let me inspect the file.");
+        CHECK(parsed.content == "Checking now.");
+        CHECK(parsed.tool_calls.size() == 2);
+        CHECK(parsed.tool_calls[0].at_or_null("function").at_or_null("name").as_string() == "read_file");
+        auto args0 = phollama::JsonValue::parse(parsed.tool_calls[0].at_or_null("function").at_or_null("arguments").as_string());
+        CHECK(args0.at_or_null("path").as_string() == "src/main.cpp");
+        CHECK(args0.at_or_null("line").as_int() == 42);
+        CHECK(args0.at_or_null("id").as_string() == "0123");
+        CHECK(args0.at_or_null("code").as_string() == "    int x = 1;\n    return x;");
+
+        CHECK(parsed.tool_calls[1].at_or_null("function").at_or_null("name").as_string() == "ping");
+        CHECK(parsed.tool_calls[1].at_or_null("function").at_or_null("arguments").as_string() == "{}");
+
+        std::string pname, pargs;
+        CHECK(phollama::parse_tool_call_payload(
+            "<function=get_weather><parameter name=\"city\">Tokyo</parameter><parameter name='days'>3</parameter></function>",
+            pname, pargs));
+        CHECK(pname == "get_weather");
+        auto pj = phollama::JsonValue::parse(pargs);
+        CHECK(pj.at_or_null("city").as_string() == "Tokyo");
+        CHECK(pj.at_or_null("days").as_int() == 3);
+
+        // Fenced JSON + `parameters` fallback
+        std::string fname;
+        std::string fargs;
+        CHECK(phollama::parse_tool_call_payload(
+            "```json\n{\"name\":\"ls\",\"parameters\":{\"dir\":\".\"}}\n```", fname, fargs));
+        CHECK(fname == "ls");
+        CHECK(phollama::JsonValue::parse(fargs).at_or_null("dir").as_string() == ".");
+    }
+
+    // 2. Grammar compiler: lazy JSON stays flexible (`object`), XML tool grammar builds cleanly
+    {
+        auto tools = phollama::JsonValue::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }])").as_array();
+
+        auto lazy_json = phollama::tools_to_gbnf(tools, "", /*lazy=*/true, /*xml_format=*/false);
+        CHECK(!lazy_json.grammar.empty());
+        CHECK(lazy_json.trigger_patterns.size() == 1 && lazy_json.trigger_patterns[0] == "<tool_call>");
+        CHECK(lazy_json.grammar.find("\"\\\"arguments\\\"\" ws \":\" ws object") != std::string::npos);
+
+        auto strict_xml = phollama::tools_to_gbnf(tools, "write_file", /*lazy=*/false, /*xml_format=*/true);
+        CHECK(strict_xml.trigger_patterns.empty());
+        CHECK(strict_xml.grammar.find("<function=write_file>") != std::string::npos);
+        CHECK(strict_xml.grammar.find("<parameter=path>") != std::string::npos);
+    }
+
+    // 3. Streaming XML tool calls across /v1/chat/completions, /v1/messages, /v1/responses, and /api/chat
+    struct XmlMockEngine final : public phollama::InferenceEngine {
+        XmlMockEngine() {
+            meta_.model_name = "qwen35-xml-mock";
+            meta_.architecture = "qwen35moe";
+            meta_.format = "gguf";
+            meta_.quantization = "Q4_K_M";
+            meta_.vocab_size = 1000;
+            meta_.max_context_tokens = 2048;
+            meta_.uses_xml_tool_calls = true;
+            meta_.uses_tool_response_tag = true;
+        }
+        const phollama::ModelMetadata& metadata() const override { return meta_; }
+        std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
+            return std::vector<uint32_t>(std::max<size_t>(1, text.size() / 4), 1);
+        }
+        std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+        std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+            return "prompt";
+        }
+        phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw_text) const override {
+            return phollama::parse_assistant_output_text(raw_text);
+        }
+        std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+        std::string inspect_report() const override { return "XmlMockEngine\n"; }
+
+        phollama::GenerationResult generate(
+            const std::vector<uint32_t>& prompt_tokens,
+            const phollama::SamplingParams& sp,
+            const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+            last_max_tokens.store(sp.max_tokens, std::memory_order_relaxed);
+            if (delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
+            if (sp.cancel_flag && sp.cancel_flag->load(std::memory_order_acquire)) {
+                phollama::GenerationResult cancelled;
+                cancelled.finish_reason = "cancelled";
+                return cancelled;
+            }
+            std::vector<std::string> pieces = {
+                "<think>plan</th",
+                "ink>\n\n",
+                "Run:",
+                "<tool_call>\n<funct",
+                "ion=run_cmd>\n<parameter=cmd>\necho </div>\n</param",
+                "eter>\n</function>\n</tool_call>"
+            };
+            phollama::GenerationResult res;
+            res.stats.prompt_tokens = prompt_tokens.size();
+            res.stats.completion_tokens = pieces.size();
+            res.finish_reason = "stop";
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                res.token_ids.push_back(static_cast<uint32_t>(20 + i));
+                res.text += pieces[i];
+                if (on_token && !on_token(static_cast<uint32_t>(20 + i), pieces[i])) break;
+            }
+            return res;
+        }
+        phollama::ModelMetadata meta_;
+        int delay_ms = 0;
+        mutable std::atomic<uint32_t> last_max_tokens{0};
+    };
+
+    auto reg = std::make_shared<phollama::ModelRegistry>();
+    auto xml_eng = std::make_shared<XmlMockEngine>();
+    reg->register_external_engine(xml_eng);
+
+    phollama::ServerConfig cfg;
+    cfg.ollama_compat = true;
+    phollama::HttpServer srv(*reg, cfg);
+
+    auto make_tool_req = [](const std::string& path, const std::string& body, bool chunked = false, bool expect_100 = false) {
+        std::string hdr = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n";
+        if (expect_100) {
+            hdr += "Expect: 100-continue\r\n";
+        }
+        if (chunked) {
+            hdr += "Transfer-Encoding: chunked\r\n\r\n";
+            size_t mid = body.size() / 2;
+            auto hex_sz = [](size_t n) {
+                char b[32];
+                std::snprintf(b, sizeof(b), "%zx", n);
+                return std::string(b);
+            };
+            return hdr + hex_sz(mid) + "\r\n" + body.substr(0, mid) + "\r\n" +
+                   hex_sz(body.size() - mid) + "\r\n" + body.substr(mid) + "\r\n0\r\n\r\n";
+        }
+        hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+        return hdr + body;
+    };
+
+    // 3a. OpenAI /v1/chat/completions streaming XML tool call + chunked + Expect: 100-continue
+    {
+        std::string body = R"({
+            "model": "qwen35-xml-mock",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Run echo"}],
+            "tools": [{"type": "function", "function": {"name": "run_cmd", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_tool_req("/v1/chat/completions", body, true, true));
+        CHECK(raw.find("HTTP/1.1 100 Continue\r\n\r\n") != std::string::npos);
+        CHECK(raw.find("HTTP/1.1 200 OK") != std::string::npos);
+        CHECK(raw.find("\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("\"name\":\"run_cmd\"") != std::string::npos);
+        CHECK(raw.find("echo </div>") != std::string::npos);
+        CHECK(raw.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        CHECK(raw.find("<tool_call>") == std::string::npos);
+    }
+
+    // 3b. Anthropic /v1/messages streaming XML tool call
+    {
+        std::string body = R"({
+            "model": "qwen35-xml-mock",
+            "stream": true,
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Run echo"}],
+            "tools": [{"name": "run_cmd", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_tool_req("/v1/messages", body));
+        CHECK(raw.find("\"type\":\"tool_use\"") != std::string::npos);
+        CHECK(raw.find("\"name\":\"run_cmd\"") != std::string::npos);
+        CHECK(raw.find("echo </div>") != std::string::npos);
+        CHECK(raw.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+    }
+
+    // 3c. OpenAI /v1/responses streaming XML tool call
+    {
+        std::string body = R"({
+            "model": "qwen35-xml-mock",
+            "stream": true,
+            "input": "Run echo",
+            "tools": [{"type": "function", "name": "run_cmd", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
+        })";
+        std::string raw = http_request_socketpair(srv, make_tool_req("/v1/responses", body));
+        CHECK(raw.find("response.function_call_arguments.done") != std::string::npos);
+        CHECK(raw.find("\"name\":\"run_cmd\"") != std::string::npos);
+        CHECK(raw.find("echo </div>") != std::string::npos);
+    }
+
+    // 3d. Ollama /api/chat non-streaming & streaming tool_calls + thinking
+    {
+        std::string body_ns = R"({
+            "model": "qwen35-xml-mock",
+            "stream": false,
+            "messages": [{"role": "user", "content": "Run echo"}],
+            "tools": [{"type": "function", "function": {"name": "run_cmd", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}]
+        })";
+        auto jns = phollama::JsonValue::parse(extract_http_body(
+            http_request_socketpair(srv, make_tool_req("/api/chat", body_ns))));
+        CHECK(jns.at_or_null("done").as_bool() == true);
+        CHECK(jns.at_or_null("done_reason").as_string() == "tool_calls");
+        const auto& mns = jns.at_or_null("message");
+        CHECK(mns.at_or_null("thinking").as_string() == "plan");
+        CHECK(mns.at_or_null("content").as_string() == "Run:");
+        CHECK(mns.at_or_null("tool_calls").as_array().size() == 1);
+        CHECK(mns.at_or_null("tool_calls").as_array()[0].at_or_null("function").at_or_null("name").as_string() == "run_cmd");
+
+        std::string body_st = R"({
+            "model": "qwen35-xml-mock",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Run echo"}],
+            "tools": [{"type": "function", "function": {"name": "run_cmd", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}]
+        })";
+        std::string raw_st = http_request_socketpair(srv, make_tool_req("/api/chat", body_st));
+        CHECK(raw_st.find("\"tool_calls\"") != std::string::npos);
+        CHECK(raw_st.find("\"done_reason\":\"tool_calls\"") != std::string::npos);
+        CHECK(raw_st.find("<tool_call>") == std::string::npos);
+    }
+
+    // 4. TCP half-close (shutdown(SHUT_WR)) on non-streaming request must NOT false-cancel with 499
+    if (can_loopback_tcp()) {
+        xml_eng->delay_ms = 250;
+        phollama::ServerConfig tcp_cfg;
+        tcp_cfg.host = "127.0.0.1";
+        tcp_cfg.port = 0;
+        phollama::HttpServer tcp_srv(*reg, tcp_cfg);
+        tcp_srv.bind_listener();
+        uint16_t port = tcp_srv.bound_port();
+        std::thread tcp_thread([&]() { tcp_srv.run(); });
+
+        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        std::string body = R"({"model":"qwen35-xml-mock","stream":false,"messages":[{"role":"user","content":"Hi"}]})";
+        std::string req = make_tool_req("/v1/chat/completions", body);
+        CHECK(::write(cfd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+        ::shutdown(cfd, SHUT_WR);
+        std::string tcp_resp = read_all_fd(cfd);
+        ::close(cfd);
+
+        tcp_srv.stop();
+        tcp_thread.join();
+        xml_eng->delay_ms = 0;
+
+        CHECK(tcp_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+        auto jtcp = phollama::JsonValue::parse(extract_http_body(tcp_resp));
+        CHECK(jtcp.at_or_null("choices").as_array().size() == 1);
+        CHECK(xml_eng->last_max_tokens.load(std::memory_order_relaxed) >= 4096u);
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    // 5. LlamaEngine::format_chat detects Qwen XML template + wraps tool responses in <tool_response>
+    {
+        std::string qwen_tmpl =
+            "{% for message in messages %}{% if message['role'] == 'tool' %}<tool_response>{% endif %}"
+            "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+            "{% if tools %}<tool_call>\n<function=name>\n<parameter=k>v</parameter>\n</function>\n</tool_call>{% endif %}";
+        std::string gguf_path = tmp_dir + "/toy-qwen-xml-chat.gguf";
+        create_toy_gguf_llama_model(gguf_path, 909, qwen_tmpl.c_str());
+
+        phollama::EngineLoadOptions lopts;
+        lopts.context_size = 256;
+        lopts.n_parallel = 1;
+        auto eng = phollama::load_engine(gguf_path, lopts);
+        CHECK(eng->metadata().uses_xml_tool_calls == true);
+        CHECK(eng->metadata().uses_tool_response_tag == true);
+
+        auto tools = phollama::JsonValue::parse(
+            R"([{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}])").as_array();
+        phollama::ChatMessage m_user{"user", "Check foo.cpp", "", {}};
+        phollama::ChatMessage m_ass;
+        m_ass.role = "assistant";
+        phollama::JsonObject fn;
+        fn["name"] = "read_file";
+        fn["arguments"] = R"({"path":"foo.cpp"})";
+        phollama::JsonObject tc;
+        tc["id"] = "call_0";
+        tc["type"] = "function";
+        tc["function"] = std::move(fn);
+        m_ass.tool_calls.emplace_back(std::move(tc));
+        phollama::ChatMessage m_tool1{"tool", "line1", "call_0", {}};
+        phollama::ChatMessage m_tool2{"tool", "line2", "call_1", {}};
+
+        std::string prompt = eng->format_chat({m_user, m_ass, m_tool1, m_tool2}, tools, true);
+        CHECK(prompt.find("<tools>\n{") != std::string::npos);
+        CHECK(prompt.find("\"name\":\"read_file\"") != std::string::npos);
+        CHECK(prompt.find("<function={function-name}>") != std::string::npos);
+        CHECK(prompt.find("<function=read_file>") != std::string::npos);
+        CHECK(prompt.find("<parameter=path>\nfoo.cpp\n</parameter>") != std::string::npos);
+        CHECK(prompt.find("<|im_start|>user\n<tool_response>\nline1\n</tool_response>\n<tool_response>\nline2\n</tool_response><|im_end|>") != std::string::npos);
+        CHECK(prompt.find("<|im_start|>tool\n") == std::string::npos);
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -8338,6 +8675,7 @@ int main(int argc, char** argv) {
     test_dspark_v41_e2e_safetensors(tmp_dir);
 #endif
     test_sampling_defaults_and_chatml_think(tmp_dir);
+    test_qwen_xml_tools_and_disconnect_fixes(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

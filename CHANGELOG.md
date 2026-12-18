@@ -2,6 +2,20 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.8.5] - 2026-12-18
+
+- **Native Qwen XML Tool Calling & Official Template Alignment (`qwen35`, `qwen35moe`, `qwen4exp`)**:
+  - Added `uses_xml_tool_calls` and `uses_tool_response_tag` capability detection in `ModelMetadata` / `LlamaEngine`, rendering Qwen's official `# Tools` prompt (`<tools>` JSON signatures + `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>`), XML assistant `tool_calls` history, and Qwen3.5 `<tool_response>` wrapping (while preserving Qwen4's native `<|im_start|>tool` role).
+  - Implemented shared `parse_tool_call_payload` supporting JSON, markdown-fenced JSON, Qwen XML (`<parameter=key>` and `<parameter name="key">`), and bare `<function=...>` blocks across `parse_assistant_output_text` and all 4 HTTP API endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, and `/api/chat` streaming and non-streaming).
+  - Preserved non-EOG structural markup tokens (`<tool_call>`, `</tool_call>`, `<think>`, `</think>`, `<tool_response>`, `</tool_response>`, etc.) in `token_to_piece_str` even when marked `LLAMA_TOKEN_ATTR_CONTROL` in GGUF vocabularies.
+- **Tool GBNF Grammar & Speculative Sampler Fixes**:
+  - Fixed double `llama_sampler_accept` calls after `llama_sampler_sample` on speculative decoding and greedy fallback paths that corrupted stateful GBNF grammar samplers.
+  - Passed resolved single-token `trigger_tokens` to `llama_sampler_init_grammar_lazy_patterns`, relaxed lazy JSON `tool_choice: "auto"` argument grammar to accept any key order (`object`), added XML tool grammar support for `required` / forced-function modes while allowing free generation in XML `auto` mode, and supported CRLF in GBNF `ws`.
+- **HTTP Client Compatibility & False Cancellation Fixes**:
+  - Fixed `ClientDisconnectWatcher` falsely cancelling non-SSE TCP requests with HTTP `499` when clients perform a clean TCP half-close (`shutdown(SHUT_WR)` with `SO_ERROR == 0`).
+  - Added `Transfer-Encoding: chunked` request body decoding and `Expect: 100-continue` support to `read_http_request`.
+  - Raised default `max_tokens` when omitted by clients from `128` / `512` / `1024` to `4096` so thinking models do not truncate inside `<think>` with empty `content`.
+
 ## [0.8.4] - 2026-12-18
 
 - **Model Sampling Defaults Inheritance & Web UI Controls**:

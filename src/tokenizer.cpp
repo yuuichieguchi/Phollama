@@ -382,6 +382,214 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
     return out;
 }
 
+namespace {
+
+std::string_view trim_ascii_ws(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\n' || sv.front() == '\r')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\n' || sv.back() == '\r')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+std::string_view strip_single_newline_pad(std::string_view sv) {
+    if (sv.size() >= 2 && sv[0] == '\r' && sv[1] == '\n') sv.remove_prefix(2);
+    else if (!sv.empty() && sv.front() == '\n') sv.remove_prefix(1);
+
+    if (sv.size() >= 2 && sv[sv.size() - 2] == '\r' && sv[sv.size() - 1] == '\n') {
+        sv.remove_suffix(2);
+    } else if (!sv.empty() && sv.back() == '\n') {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool looks_like_json_number(std::string_view sv) {
+    if (sv.empty()) return false;
+    size_t i = 0;
+    if (sv[i] == '-') {
+        ++i;
+        if (i >= sv.size()) return false;
+    }
+    if (sv[i] == '0') {
+        ++i;
+        // Reject leading-zero integer strings like "0123" so IDs stay strings.
+        if (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') return false;
+    } else if (sv[i] >= '1' && sv[i] <= '9') {
+        while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') ++i;
+    } else {
+        return false;
+    }
+    if (i < sv.size() && sv[i] == '.') {
+        ++i;
+        if (i >= sv.size() || sv[i] < '0' || sv[i] > '9') return false;
+        while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') ++i;
+    }
+    if (i < sv.size() && (sv[i] == 'e' || sv[i] == 'E')) {
+        ++i;
+        if (i < sv.size() && (sv[i] == '+' || sv[i] == '-')) ++i;
+        if (i >= sv.size() || sv[i] < '0' || sv[i] > '9') return false;
+        while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') ++i;
+    }
+    return i == sv.size();
+}
+
+JsonValue parse_xml_param_value(std::string_view raw) {
+    std::string_view val = strip_single_newline_pad(raw);
+    std::string_view trimmed = trim_ascii_ws(val);
+    if (trimmed == "true") return JsonValue(true);
+    if (trimmed == "false") return JsonValue(false);
+    if (trimmed == "null") return JsonValue(nullptr);
+    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[' ||
+                             looks_like_json_number(trimmed))) {
+        try {
+            return JsonValue::parse(trimmed);
+        } catch (...) {
+        }
+    }
+    return JsonValue(std::string(val));
+}
+
+} // namespace
+
+bool parse_tool_call_payload(std::string_view payload,
+                             std::string& name_out,
+                             std::string& args_json_out) {
+    std::string_view sv = trim_ascii_ws(payload);
+    // Strip optional markdown code fences (```json ... ```)
+    if (sv.rfind("```", 0) == 0) {
+        size_t nl = sv.find('\n');
+        if (nl != std::string_view::npos) {
+            std::string_view inner = sv.substr(nl + 1);
+            size_t end_fence = inner.rfind("```");
+            if (end_fence != std::string_view::npos) {
+                sv = trim_ascii_ws(inner.substr(0, end_fence));
+            }
+        }
+    }
+    if (sv.empty()) return false;
+
+    // 1. JSON format: {"name": "...", "arguments": {...}}
+    if (sv.front() == '{') {
+        try {
+            JsonValue parsed = JsonValue::parse(sv);
+            if (parsed.is_object() && parsed.contains("name")) {
+                std::string name = parsed.at_or_null("name").as_string();
+                if (!name.empty()) {
+                    const JsonValue& args = parsed.contains("arguments")
+                                                ? parsed.at_or_null("arguments")
+                                                : parsed.at_or_null("parameters");
+                    name_out = std::move(name);
+                    if (args.is_string()) {
+                        const std::string& s = args.as_string();
+                        args_json_out = s.empty() ? "{}" : s;
+                    } else if (args.is_null()) {
+                        args_json_out = "{}";
+                    } else {
+                        args_json_out = args.dump();
+                    }
+                    return true;
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    // 2. Qwen3-Coder / Qwen3.5 / Qwen4 XML format:
+    //    <function=tool_name>\n<parameter=key>\nval\n</parameter>\n</function>
+    size_t fn_pos = sv.find("<function=");
+    if (fn_pos != std::string_view::npos) {
+        size_t name_start = fn_pos + 10;
+        size_t name_end = sv.find('>', name_start);
+        if (name_end != std::string_view::npos) {
+            std::string_view fn_name = trim_ascii_ws(sv.substr(name_start, name_end - name_start));
+            if (!fn_name.empty()) {
+                size_t body_start = name_end + 1;
+                size_t fn_close = sv.find("</function>", body_start);
+                std::string_view body = (fn_close != std::string_view::npos)
+                                            ? sv.substr(body_start, fn_close - body_start)
+                                            : sv.substr(body_start);
+
+                auto find_next_param = [&](size_t from, bool& is_attr_out) -> size_t {
+                    size_t peq = body.find("<parameter=", from);
+                    size_t pattr = body.find("<parameter ", from);
+                    if (peq == std::string_view::npos && pattr == std::string_view::npos) {
+                        return std::string_view::npos;
+                    }
+                    if (pattr == std::string_view::npos || (peq != std::string_view::npos && peq < pattr)) {
+                        is_attr_out = false;
+                        return peq;
+                    }
+                    is_attr_out = true;
+                    return pattr;
+                };
+
+                JsonObject args_obj;
+                size_t ppos = 0;
+                while (ppos < body.size()) {
+                    bool is_attr = false;
+                    size_t pstart = find_next_param(ppos, is_attr);
+                    if (pstart == std::string_view::npos) break;
+                    size_t tag_inner_start = pstart + 11;
+                    size_t key_end = body.find('>', tag_inner_start);
+                    if (key_end == std::string_view::npos) break;
+                    std::string_view key;
+                    if (!is_attr) {
+                        key = trim_ascii_ws(body.substr(tag_inner_start, key_end - tag_inner_start));
+                    } else {
+                        std::string_view attrs = body.substr(tag_inner_start, key_end - tag_inner_start);
+                        size_t npos = attrs.find("name=");
+                        if (npos != std::string_view::npos) {
+                            std::string_view rest = trim_ascii_ws(attrs.substr(npos + 5));
+                            if (!rest.empty() && (rest.front() == '"' || rest.front() == '\'')) {
+                                char q = rest.front();
+                                size_t qend = rest.find(q, 1);
+                                if (qend != std::string_view::npos) {
+                                    key = trim_ascii_ws(rest.substr(1, qend - 1));
+                                }
+                            } else {
+                                size_t sp = rest.find_first_of(" \t\r\n");
+                                key = trim_ascii_ws(sp == std::string_view::npos ? rest : rest.substr(0, sp));
+                            }
+                        }
+                    }
+                    size_t val_start = key_end + 1;
+                    size_t pend = body.find("</parameter>", val_start);
+                    if (pend == std::string_view::npos) {
+                        // Tolerate truncated closing tag only if no subsequent parameter begins.
+                        bool dummy_attr = false;
+                        size_t next_p = find_next_param(val_start, dummy_attr);
+                        if (next_p == std::string_view::npos) {
+                            if (!key.empty()) {
+                                args_obj[std::string(key)] = parse_xml_param_value(body.substr(val_start));
+                            }
+                            break;
+                        }
+                        if (!key.empty()) {
+                            args_obj[std::string(key)] = parse_xml_param_value(body.substr(val_start, next_p - val_start));
+                        }
+                        ppos = next_p;
+                        continue;
+                    }
+                    if (!key.empty()) {
+                        args_obj[std::string(key)] = parse_xml_param_value(body.substr(val_start, pend - val_start));
+                    }
+                    ppos = pend + 12;
+                }
+
+                name_out = std::string(fn_name);
+                args_json_out = JsonValue(std::move(args_obj)).dump();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
     ParsedAssistantReply reply;
 
@@ -427,50 +635,65 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         }
     }
 
+    auto append_parsed_tool = [&](std::string_view payload) -> bool {
+        std::string name;
+        std::string args_json;
+        if (!parse_tool_call_payload(payload, name, args_json)) {
+            return false;
+        }
+        JsonObject fn;
+        fn["name"] = std::move(name);
+        fn["arguments"] = std::move(args_json);
+
+        JsonObject tc;
+        tc["id"] = "call_photon_" + std::to_string(reply.tool_calls.size());
+        tc["type"] = "function";
+        tc["function"] = JsonValue(std::move(fn));
+        reply.tool_calls.emplace_back(std::move(tc));
+        return true;
+    };
+
     size_t pos = 0;
-    int call_idx = 0;
     while (pos < rem.size()) {
-        size_t start = rem.find("<tool_call>", pos);
-        if (start == std::string_view::npos) {
+        size_t tc_start = rem.find("<tool_call>", pos);
+        size_t fn_start = rem.find("<function=", pos);
+        if (tc_start != std::string_view::npos &&
+            (fn_start == std::string_view::npos || tc_start <= fn_start)) {
+            reply.content += rem.substr(pos, tc_start - pos);
+            size_t body_start = tc_start + 11;
+            size_t tc_end = rem.find("</tool_call>", body_start);
+            if (tc_end == std::string_view::npos) {
+                // If EOG occurred right after </function>, still parse the completed function call.
+                size_t fn_end = rem.find("</function>", body_start);
+                if (fn_end != std::string_view::npos &&
+                    append_parsed_tool(rem.substr(body_start, (fn_end + 11) - body_start))) {
+                    pos = fn_end + 11;
+                    continue;
+                }
+                reply.content += rem.substr(tc_start);
+                break;
+            }
+            std::string_view payload = rem.substr(body_start, tc_end - body_start);
+            if (!append_parsed_tool(payload)) {
+                reply.content += rem.substr(tc_start, (tc_end + 12) - tc_start);
+            }
+            pos = tc_end + 12;
+        } else if (fn_start != std::string_view::npos) {
+            size_t fn_end = rem.find("</function>", fn_start + 10);
+            if (fn_end == std::string_view::npos) {
+                reply.content += rem.substr(pos);
+                break;
+            }
+            reply.content += rem.substr(pos, fn_start - pos);
+            std::string_view payload = rem.substr(fn_start, (fn_end + 11) - fn_start);
+            if (!append_parsed_tool(payload)) {
+                reply.content += payload;
+            }
+            pos = fn_end + 11;
+        } else {
             reply.content += rem.substr(pos);
             break;
         }
-        reply.content += rem.substr(pos, start - pos);
-        size_t body_start = start + 11;
-        size_t end = rem.find("</tool_call>", body_start);
-        if (end == std::string_view::npos) {
-            reply.content += rem.substr(start);
-            break;
-        }
-        std::string_view payload = rem.substr(body_start, end - body_start);
-        while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t' ||
-                                    payload.front() == '\n' || payload.front() == '\r')) {
-            payload.remove_prefix(1);
-        }
-        while (!payload.empty() && (payload.back() == ' ' || payload.back() == '\t' ||
-                                    payload.back() == '\n' || payload.back() == '\r')) {
-            payload.remove_suffix(1);
-        }
-        try {
-            JsonValue parsed = JsonValue::parse(payload);
-            if (parsed.is_object() && parsed.contains("name")) {
-                JsonObject fn;
-                fn["name"] = parsed.at_or_null("name").as_string();
-                const JsonValue& args = parsed.at_or_null("arguments");
-                fn["arguments"] = args.is_string() ? args.as_string() : args.dump();
-
-                JsonObject tc;
-                tc["id"] = "call_photon_" + std::to_string(call_idx++);
-                tc["type"] = "function";
-                tc["function"] = JsonValue(std::move(fn));
-                reply.tool_calls.emplace_back(std::move(tc));
-            } else {
-                reply.content += rem.substr(start, (end + 12) - start);
-            }
-        } catch (...) {
-            reply.content += rem.substr(start, (end + 12) - start);
-        }
-        pos = end + 12;
     }
     return reply;
 }

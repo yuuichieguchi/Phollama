@@ -179,6 +179,8 @@ struct ModelMetadata {
     uint64_t weight_bytes = 0;
     bool is_photon = false;
     bool supports_prefix_cache = false;
+    bool uses_xml_tool_calls = false;
+    bool uses_tool_response_tag = false;
     ModelSamplingDefaults default_sampling;
     JsonObject extra_details;
 };

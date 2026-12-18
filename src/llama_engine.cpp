@@ -337,8 +337,18 @@ bool add_filters_to_chain(llama_sampler* smpl,
         } else {
             std::vector<const char*> ptrs;
             ptrs.reserve(params.grammar_trigger_patterns.size());
+            std::vector<llama_token> trigger_toks;
             for (const auto& p : params.grammar_trigger_patterns) {
                 ptrs.push_back(p.c_str());
+                if (vocab && !p.empty()) {
+                    llama_token tbuf[4];
+                    int32_t tn = llama_tokenize(
+                        vocab, p.c_str(), static_cast<int32_t>(p.size()), tbuf, 4, false, true);
+                    if (tn == 1 &&
+                        std::find(trigger_toks.begin(), trigger_toks.end(), tbuf[0]) == trigger_toks.end()) {
+                        trigger_toks.push_back(tbuf[0]);
+                    }
+                }
             }
             gsmpl = llama_sampler_init_grammar_lazy_patterns(
                 vocab,
@@ -346,8 +356,8 @@ bool add_filters_to_chain(llama_sampler* smpl,
                 root_rule,
                 ptrs.data(),
                 ptrs.size(),
-                nullptr,
-                0);
+                trigger_toks.empty() ? nullptr : trigger_toks.data(),
+                trigger_toks.size());
         }
         if (!gsmpl) {
             error_out = "Failed to initialize GBNF grammar sampler";
@@ -468,16 +478,40 @@ std::string read_small_regular_file(const std::string& path, size_t max_bytes = 
 }
 
 std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
-    char piece_buf[256];
-    int32_t pn = llama_token_to_piece(vocab, tok_id, piece_buf, sizeof(piece_buf), 0, false);
-    std::string piece;
-    if (pn < 0) {
-        piece.resize(static_cast<size_t>(-pn));
-        int32_t pn2 = llama_token_to_piece(vocab, tok_id, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
-        if (pn2 > 0) piece.resize(static_cast<size_t>(pn2));
-        else piece.clear();
-    } else if (pn > 0) {
-        piece.assign(piece_buf, static_cast<size_t>(pn));
+    auto extract = [&](bool special) -> std::string {
+        char piece_buf[256];
+        int32_t pn = llama_token_to_piece(vocab, tok_id, piece_buf, sizeof(piece_buf), 0, special);
+        std::string piece;
+        if (pn < 0) {
+            piece.resize(static_cast<size_t>(-pn));
+            int32_t pn2 = llama_token_to_piece(vocab, tok_id, piece.data(), static_cast<int32_t>(piece.size()), 0, special);
+            if (pn2 > 0) piece.resize(static_cast<size_t>(pn2));
+            else piece.clear();
+        } else if (pn > 0) {
+            piece.assign(piece_buf, static_cast<size_t>(pn));
+        }
+        return piece;
+    };
+
+    std::string piece = extract(false);
+    if (!piece.empty() || !vocab || llama_vocab_is_eog(vocab, tok_id)) {
+        return piece;
+    }
+    // Preserve non-EOG structural tags even when marked LLAMA_TOKEN_ATTR_CONTROL in GGUF vocabs.
+    std::string sp = extract(true);
+    static constexpr std::string_view kStructuralControlTokens[] = {
+        "<think>", "</think>",
+        "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>",
+        "<|channel>", "<channel|>",
+        "<|tool_call>", "<tool_call|>",
+        "<|tool_response>", "<tool_response|>",
+        "<|\"|>"
+    };
+    for (std::string_view tag : kStructuralControlTokens) {
+        if (sp == tag) {
+            return sp;
+        }
     }
     return piece;
 }
@@ -1614,6 +1648,22 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     metadata_.weight_bytes = (msize > 0) ? msize : (is_safetensors_origin ? virtual_weight_bytes : get_file_size_bytes(actual_gguf_path));
     metadata_.is_photon = false;
     metadata_.supports_prefix_cache = opts_.enable_prefix_cache;
+    {
+        const bool has_xml_markers =
+            (chat_template_.find("<function=") != std::string::npos &&
+             chat_template_.find("<parameter=") != std::string::npos);
+        const bool has_json_name_marker =
+            (chat_template_.find("{\"name\"") != std::string::npos ||
+             chat_template_.find("'name'") != std::string::npos);
+        const bool is_qwen4_arch = (arch == "qwen4exp");
+        const bool is_qwen35_arch = (arch == "qwen35" || arch == "qwen35moe");
+        metadata_.uses_xml_tool_calls =
+            has_xml_markers || ((is_qwen35_arch || is_qwen4_arch) && !has_json_name_marker);
+        metadata_.uses_tool_response_tag =
+            (!is_qwen4_arch) &&
+            ((chat_template_.find("<tool_response>") != std::string::npos) ||
+             (is_qwen35_arch && chat_template_.empty()));
+    }
 
     auto try_gguf_float = [&](const char* key, bool& has_flag, float& dst, bool require_positive, bool allow_negative) {
         if (has_flag) return;
@@ -2105,10 +2155,45 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
 
     std::string tool_preamble;
     if (!tools.empty()) {
-        tool_preamble =
-            "You may call tools using <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n"
-            "Available tools:\n" +
-            JsonValue(tools).dump();
+        std::ostringstream oss;
+        if (metadata_.uses_xml_tool_calls) {
+            oss << "# Tools\n\n"
+                   "You may call one or more functions to assist with the user query.\n\n"
+                   "You are provided with function signatures within <tools></tools> XML tags:\n"
+                   "<tools>\n";
+            for (const auto& t : tools) {
+                if (!t.is_object()) continue;
+                if (t.contains("function")) {
+                    if (t.at_or_null("type").as_string() == "function") {
+                        oss << t.dump() << "\n";
+                    } else {
+                        JsonObject wrap;
+                        wrap["type"] = "function";
+                        wrap["function"] = t.at_or_null("function");
+                        oss << JsonValue(std::move(wrap)).dump() << "\n";
+                    }
+                } else {
+                    JsonObject wrap;
+                    wrap["type"] = "function";
+                    wrap["function"] = t;
+                    oss << JsonValue(std::move(wrap)).dump() << "\n";
+                }
+            }
+            oss << "</tools>\n\n"
+                   "If you choose to call a function, use exactly this format:\n"
+                   "<tool_call>\n"
+                   "<function={function-name}>\n"
+                   "<parameter={parameter-name}>\n"
+                   "{parameter-value}\n"
+                   "</parameter>\n"
+                   "</function>\n"
+                   "</tool_call>";
+        } else {
+            oss << "You may call tools using <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>.\n"
+                   "Available tools:\n"
+                << JsonValue(tools).dump();
+        }
+        tool_preamble = oss.str();
     }
 
     bool merged_tools = false;
@@ -2117,16 +2202,45 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
         if (!m.tool_calls.empty()) {
             for (const auto& tc : m.tool_calls) {
                 const JsonValue& fn = tc.at_or_null("function");
-                JsonObject call_obj;
-                call_obj["name"] = fn.at_or_null("name").as_string();
+                const std::string& fname = fn.at_or_null("name").as_string();
                 const std::string& args_str = fn.at_or_null("arguments").as_string();
-                try {
-                    call_obj["arguments"] = JsonValue::parse(args_str);
-                } catch (...) {
-                    call_obj["arguments"] = args_str;
+                if (metadata_.uses_xml_tool_calls) {
+                    c += "<tool_call>\n<function=" + fname + ">\n";
+                    try {
+                        JsonValue parsed_args = JsonValue::parse(args_str);
+                        if (parsed_args.is_object()) {
+                            for (const auto& [k, v] : parsed_args.as_object()) {
+                                c += "<parameter=" + k + ">\n";
+                                c += v.is_string() ? v.as_string() : v.dump();
+                                c += "\n</parameter>\n";
+                            }
+                        }
+                    } catch (...) {
+                    }
+                    c += "</function>\n</tool_call>";
+                } else {
+                    JsonObject call_obj;
+                    call_obj["name"] = fname;
+                    try {
+                        call_obj["arguments"] = JsonValue::parse(args_str);
+                    } catch (...) {
+                        call_obj["arguments"] = args_str;
+                    }
+                    c += "<tool_call>" + JsonValue(std::move(call_obj)).dump() + "</tool_call>";
                 }
-                c += "<tool_call>" + JsonValue(std::move(call_obj)).dump() + "</tool_call>";
             }
+        }
+        if (m.role == "tool" && metadata_.uses_tool_response_tag &&
+            metadata_.architecture != "deepseek41" && metadata_.architecture != "deepseek4" &&
+            metadata_.architecture != "gemma4") {
+            std::string wrapped = "<tool_response>\n" + c + "\n</tool_response>";
+            if (!owned.empty() && owned.back().role == "user" &&
+                owned.back().content.rfind("<tool_response>", 0) == 0) {
+                owned.back().content += "\n" + wrapped;
+            } else {
+                owned.push_back({"user", std::move(wrapped)});
+            }
+            continue;
         }
         if (!merged_tools && !tool_preamble.empty() && m.role == "system") {
             c = tool_preamble + (c.empty() ? "" : ("\n\n" + c));
@@ -5433,10 +5547,12 @@ void LlamaEngine::scheduler_loop() const {
                 llama_token next_id = 0;
                 if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
                     const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
-                    next_id = (raw_logits && n_vocab > 0)
-                                  ? fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid)
-                                  : llama_sampler_sample(sl.sampler, ctx_, bidx);
-                    llama_sampler_accept(sl.sampler, next_id);
+                    if (raw_logits && n_vocab > 0) {
+                        next_id = fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid);
+                        llama_sampler_accept(sl.sampler, next_id);
+                    } else {
+                        next_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                    }
                     if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
                 } else if (req->params.temperature > 0.0f && sl.filter_sampler &&
                            !has_stateful_filters(req->params) && req->params.top_k > 0) {
@@ -5587,10 +5703,12 @@ void LlamaEngine::scheduler_loop() const {
                     llama_token bonus_id = 0;
                     if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
-                        bonus_id = (raw_logits && n_vocab > 0)
-                                       ? fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid)
-                                       : llama_sampler_sample(sl.sampler, ctx_, bidx);
-                        llama_sampler_accept(sl.sampler, bonus_id);
+                        if (raw_logits && n_vocab > 0) {
+                            bonus_id = fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid);
+                            llama_sampler_accept(sl.sampler, bonus_id);
+                        } else {
+                            bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        }
                         if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
                     } else if (req->params.temperature > 0.0f && sl.filter_sampler &&
                                !has_stateful_filters(req->params) && req->params.top_k > 0) {
@@ -5633,13 +5751,16 @@ void LlamaEngine::scheduler_loop() const {
                     llama_token target_tok = 0;
                     if (!has_stateful_filters(req->params)) {
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
-                        target_tok = (raw_logits && n_vocab > 0)
-                                         ? fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid)
-                                         : llama_sampler_sample(sl.sampler, ctx_, bidx);
-                        llama_sampler_accept(sl.sampler, target_tok);
+                        if (raw_logits && n_vocab > 0) {
+                            target_tok = fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid);
+                            llama_sampler_accept(sl.sampler, target_tok);
+                        } else {
+                            target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        }
                         if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, target_tok);
                     } else {
                         target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, target_tok);
                     }
                     if (target_tok == draft_tok) {
                         ++accepted_in_step;
@@ -5738,11 +5859,14 @@ void LlamaEngine::scheduler_loop() const {
                         continue;
                     } else {
                         // Form exact sparse residual distribution max(0, P(x) - Q(x))
-                        llama_token res_tok = !target_probs_scratch.empty()
-                                                  ? sample_sparse_residual(
-                                                        target_probs_scratch, draft, residual_weights_scratch, sl.spec_rng)
-                                                  : llama_sampler_sample(sl.sampler, ctx_, bidx);
-                        llama_sampler_accept(sl.sampler, res_tok);
+                        llama_token res_tok = 0;
+                        if (!target_probs_scratch.empty()) {
+                            res_tok = sample_sparse_residual(
+                                target_probs_scratch, draft, residual_weights_scratch, sl.spec_rng);
+                            llama_sampler_accept(sl.sampler, res_tok);
+                        } else {
+                            res_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                        }
                         llama_sampler_accept(sl.filter_sampler, res_tok);
 
                         bool alive = false;
