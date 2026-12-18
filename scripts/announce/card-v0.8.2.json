@@ -11,8 +11,8 @@
     "eyebrow": "PHOLLAMA / STABLE RELEASE",
     "statusPill": "OUT NOW",
     "versionPrefix": "v",
-    "headline": "475.3 GiB MoE on 32 GB Mac.",
-    "highlightPill": "2.90 tok/s avg · Zero swap.",
+    "headline": "20.3x faster decode vs v0.8.1.",
+    "highlightPill": ">65.6x faster prefill. Zero swap.",
     "spec": {
       "kicker": "Verified Cold 3-Turn Gate",
       "title": "DeepSeek-V4.1-Flash-1214",
@@ -23,7 +23,7 @@
     }
   },
   "sectionBar": {
-    "left": "Cold 3-Turn SSE Benchmark & Reliability Fixes",
+    "left": "Cold 3-Turn SSE Comparison vs v0.8.1",
     "right": "--moe-cache-mib 10240 --tui"
   },
   "cards": [
@@ -31,71 +31,65 @@
       "type": "bars",
       "indexLabel": "01 · 3-TURN DECODE",
       "badge": {
-        "text": "COLD 3-TURN",
+        "text": "20.3x FASTER",
         "tone": "blue"
       },
       "title": "2.90 tok/s avg",
       "spotlight": [0.70, 2.60],
       "bars": [
         {
-          "label": "Turn 1 (chat)",
-          "valueText": "2.65 tok/s",
-          "startPct": 14.0,
-          "endPct": 75.7,
-          "tone": "blue"
+          "label": "v0.8.1 (Turn 1; T2 >30m)",
+          "valueText": "0.14 tok/s",
+          "pct": 5.0,
+          "tone": "gray"
         },
         {
-          "label": "Turn 2 (technical)",
-          "valueText": "2.76 tok/s",
-          "startPct": 14.0,
-          "endPct": 78.9,
-          "tone": "blue"
-        },
-        {
-          "label": "Turn 3 (math)",
+          "label": "v0.8.2 (3-turn avg)",
           "strong": true,
-          "valueText": "3.29 tok/s",
-          "startPct": 14.0,
-          "endPct": 94.0,
-          "tone": "blue"
+          "startNum": 0.14,
+          "endNum": 2.90,
+          "decimals": 2,
+          "unit": " tok/s",
+          "startPct": 5.0,
+          "endPct": 100.0,
+          "tone": "blue",
+          "animDur": 0.90
         }
       ],
+      "chips": ["T1: 2.65", "T2: 2.76", "T3: 3.29 tok/s"],
       "okPills": ["✓ Loop-free 3 turns", "✓ T3 Math: 11:30 AM"]
     },
     {
       "type": "bars",
       "indexLabel": "02 · COLD PREFILL",
       "badge": {
-        "text": "CTX 2048",
+        "text": ">65.6x FASTER",
         "tone": "emerald"
       },
       "title": "36.95 s total prefill",
       "spotlight": [2.60, 4.50],
       "bars": [
         {
-          "label": "Turn 1 prefill",
-          "valueText": "4.71 s",
-          "startPct": 8.0,
-          "endPct": 21.4,
-          "tone": "emerald"
+          "label": "v0.8.1 (T1 + T2 >30m)",
+          "valueText": ">2,424.95 s",
+          "pct": 100.0,
+          "tone": "gray"
         },
         {
-          "label": "Turn 2 prefill",
-          "valueText": "12.18 s",
-          "startPct": 12.0,
-          "endPct": 55.4,
-          "tone": "emerald"
-        },
-        {
-          "label": "Turn 3 prefill",
+          "label": "v0.8.2 (all 3 turns)",
           "strong": true,
-          "valueText": "20.05 s",
-          "startPct": 16.0,
-          "endPct": 91.1,
-          "tone": "emerald"
+          "startNum": 2424.95,
+          "endNum": 36.95,
+          "decimals": 2,
+          "unit": " s",
+          "startPct": 100.0,
+          "endPct": 5.0,
+          "tone": "emerald",
+          "animDur": 0.95
         }
       ],
-      "note": "Zero-copy UMA streaming + PHMC0002 hot tier"
+      "chips": ["T1: 4.71 s", "T2: 12.18 s", "T3: 20.05 s"],
+      "note": "v0.8.1 T1: 624.66 s (132.6x) · T2 timed out >1800 s"
     },
     {
       "type": "memory",
@@ -109,8 +103,11 @@
       "bar": {
         "label": "32.00 GiB UMA Footprint",
         "strong": true,
-        "valueText": "15.81 GiB",
-        "startPct": 12.0,
+        "startNum": 0.0,
+        "endNum": 15.81,
+        "decimals": 2,
+        "unit": " GiB",
+        "startPct": 0.0,
         "endPct": 49.4,
         "tone": "sky",
         "animDur": 0.85
