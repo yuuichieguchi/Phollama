@@ -3161,6 +3161,71 @@ void test_ggml_mlx_native_ops() {
                 ::unlink(dio_path.c_str());
             }
 
+            // Regression: slow_rotational_media_ zeroes Engram misses but MUST read Qwen4Exp PLE misses from disk
+            {
+                const char* prev_nb = std::getenv("PHOLLAMA_PLE_NONBLOCKING");
+                std::string saved_nb = prev_nb ? prev_nb : "";
+                ::setenv("PHOLLAMA_PLE_NONBLOCKING", "1", 1);
+
+                std::string slow_path = "/tmp/phollama_ple_slow_test_" + std::to_string(::getpid()) + ".bin";
+                {
+                    FILE* fp = std::fopen(slow_path.c_str(), "wb");
+                    CHECK(fp != nullptr);
+                    CHECK(std::fwrite(bf2.data(), sizeof(uint16_t), bf2.size(), fp) == bf2.size());
+                    std::fclose(fp);
+                }
+                int fd = ::open(slow_path.c_str(), O_RDONLY);
+                CHECK(fd >= 0);
+#if defined(__APPLE__)
+                ::fcntl(fd, F_NOCACHE, 1);
+                ::fcntl(fd, F_RDAHEAD, 0);
+#endif
+                ggml_mlx_shard_entry slow_ent = { 0, 3, GGML_TYPE_BF16, nullptr, nullptr, 1.0f, fd, -1, 0, 0, 1 };
+                ggml_mlx_sharded_table slow_tbl = { K, 3, 1, &slow_ent, nullptr, nullptr };
+
+                ggml_init_params sgp = { ggml_tensor_overhead() * 8, nullptr, true };
+                ggml_context* sctx = ggml_init(sgp);
+                ggml_tensor* SW = ggml_new_tensor_2d(sctx, GGML_TYPE_BF16, K, 3);
+                alignas(64) uint8_t ssentinel[64]{};
+                ggml_backend_buffer_t swbuf = ggml_backend_cpu_buffer_from_ptr(ssentinel, sizeof(ssentinel));
+                SW->buffer = swbuf;
+                SW->data = ssentinel;
+                SW->mlx_shards = &slow_tbl;
+
+                const int32_t test_ids[2] = {1, 2};
+                std::vector<float> out_engram(static_cast<size_t>(2 * K), -99.0f);
+                ggml_mlx_gather_engram_rows_f32(SW, test_ids, 2, out_engram.data(), 1.0f);
+                for (float v : out_engram) {
+                    CHECK(v == 0.0f);
+                }
+
+                std::vector<float> out_ple(static_cast<size_t>(2 * K), 0.0f);
+                ggml_mlx_gather_sharded_rows_f32(SW, test_ids, 2, out_ple.data(), 1.0f);
+                size_t nonzero = 0;
+                for (size_t r = 0; r < 2; ++r) {
+                    const int row = test_ids[r];
+                    for (int64_t k = 0; k < K; ++k) {
+                        uint32_t bits = static_cast<uint32_t>(bf2[static_cast<size_t>(row * K + k)]) << 16;
+                        float expected = 0.0f;
+                        std::memcpy(&expected, &bits, 4);
+                        CHECK(std::fabs(out_ple[r * static_cast<size_t>(K) + static_cast<size_t>(k)] - expected) < 1e-4f);
+                        if (std::fabs(expected) > 1e-4f) ++nonzero;
+                    }
+                }
+                CHECK(nonzero > 0);
+
+                if (slow_tbl.row_cache && slow_tbl.row_cache_free) {
+                    slow_tbl.row_cache_free(slow_tbl.row_cache);
+                    slow_tbl.row_cache = nullptr;
+                }
+                ggml_backend_buffer_free(swbuf);
+                ggml_free(sctx);
+                ::close(fd);
+                ::unlink(slow_path.c_str());
+                if (prev_nb) ::setenv("PHOLLAMA_PLE_NONBLOCKING", saved_nb.c_str(), 1);
+                else ::unsetenv("PHOLLAMA_PLE_NONBLOCKING");
+            }
+
             // Async PLE background prefetch (ggml_mlx_sharded_prefetch_rows) verification
             {
                 std::string pre_path = "/tmp/phollama_ple_pre_test_" + std::to_string(::getpid()) + ".bin";

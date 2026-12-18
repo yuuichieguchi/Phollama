@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd988ce..8b04448 100644
+index fd988ce..0911dd3 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,8 +260,10 @@ extern "C" {
@@ -70,7 +70,7 @@ index fd988ce..8b04448 100644
      };
  
      static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
-@@ -653,6 +694,14 @@ extern "C" {
+@@ -653,6 +694,15 @@ extern "C" {
  
      GGML_API bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes);
  
@@ -78,6 +78,7 @@ index fd988ce..8b04448 100644
 +    GGML_API void ggml_dequantize_row_mlx_mxfp8(const uint8_t * weights, const uint8_t * scales, float * dst, int64_t k);
 +    GGML_API void ggml_mlx_sharded_prefetch_rows(const struct ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 +    GGML_API void ggml_mlx_gather_sharded_rows_f32(const struct ggml_tensor * src0, const int32_t * row_ids, int64_t n_rows, float * dst, float post_scale);
++    GGML_API void ggml_mlx_gather_engram_rows_f32(const struct ggml_tensor * src0, const int32_t * row_ids, int64_t n_rows, float * dst, float post_scale);
 +    GGML_API void ggml_mlx_ple_async_start(struct ggml_tensor * dst_tensor, const struct ggml_tensor * ple_table, const int32_t * row_ids, int64_t n_rows, float post_scale);
 +    GGML_API const struct ggml_tensor * ggml_mlx_ple_async_target(void);
 +    GGML_API void ggml_mlx_ple_async_wait(void);
@@ -85,7 +86,7 @@ index fd988ce..8b04448 100644
      // main
  
      GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);
-@@ -2599,6 +2648,14 @@ extern "C" {
+@@ -2599,6 +2649,14 @@ extern "C" {
              struct ggml_tensor  * post,
              struct ggml_tensor  * comb);
  
@@ -587,7 +588,7 @@ index bd05bfb..2af7269 100644
              if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                  return false;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 44135fa..165dfa7 100644
+index 44135fa..77a8cb4 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -1,5 +1,6 @@
@@ -635,7 +636,7 @@ index 44135fa..165dfa7 100644
  
  // ggml_compute_forward_dup
  
-@@ -5580,12 +5610,1751 @@ static void ggml_compute_forward_get_rows_f32(
+@@ -5580,12 +5610,1795 @@ static void ggml_compute_forward_get_rows_f32(
      }
  }
  
@@ -773,37 +774,33 @@ index 44135fa..165dfa7 100644
 +        }
 +        slab_.resize(num_sets_ * kWays * entry_bytes_);
 +
-+        const bool large_table = (tab_ != nullptr && tab_->n_shards > 0 &&
++        large_table_ = (tab_ != nullptr && tab_->n_shards > 0 &&
 +            static_cast<uint64_t>(tab_->n_rows) * static_cast<uint64_t>(entry_bytes_) >= (8ULL << 30));
 +        if (const char * env_nb = std::getenv("PHOLLAMA_PLE_NONBLOCKING"); env_nb != nullptr && env_nb[0] != '\0') {
 +            const int v = std::atoi(env_nb);
 +            slow_rotational_media_ = (v != 0);
 +            engram_pure_nonblocking_ = (v == 2);
-+        } else if (large_table && tab_->shards[0].use_direct_io != 0 && tab_->shards[0].weight_fd >= 0) {
++        } else if (large_table_ && tab_->shards[0].use_direct_io != 0 && tab_->shards[0].weight_fd >= 0) {
 +            size_t w0 = 0;
 +            size_t s0 = 0;
 +            (void) mlx_shard_row_bytes(tab_->shards[0].type, tab_->n_cols, w0, s0);
 +            const uint64_t span = static_cast<uint64_t>(tab_->shards[0].row_count) * static_cast<uint64_t>(w0);
 +            if (span >= (64ULL << 20)) {
 +                alignas(4096) uint8_t probe_buf[4096];
-+                const auto t0 = std::chrono::steady_clock::now();
++                double lat_s[8];
 +                for (int i = 0; i < 8; ++i) {
 +                    const uint64_t off = (tab_->shards[0].weight_file_offset +
 +                        ((static_cast<uint64_t>(i) + 1ULL) * (span - 4096ULL)) / 9ULL) & ~uint64_t(4095ULL);
++                    const auto r0 = std::chrono::steady_clock::now();
 +                    (void) mlx_pread_full(tab_->shards[0].weight_fd, probe_buf, 4096, off);
++                    lat_s[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
 +                }
-+                const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+                if (elapsed_s > 0.0) {
-+                    const double iops = 8.0 / elapsed_s;
-+                    slow_rotational_media_ = (iops > 0.0 && iops < 600.0);
-+                }
++                std::sort(lat_s, lat_s + 8);
++                const double median_s = 0.5 * (lat_s[3] + lat_s[4]);
++                // Rotational USB HDDs typically seek in 7-15 ms (<150 IOPS); external USB SSDs are <= 2 ms (>=500 IOPS).
++                slow_rotational_media_ = (median_s > 0.004);
 +            }
 +        }
-+#if !defined(_WIN32)
-+        if (large_table && slow_rotational_media_ && tab_->shards[0].weight_fd >= 0) {
-+            init_phec();
-+        }
-+#endif
 +    }
 +
 +    ~MlxShardedRowCache() {
@@ -832,6 +829,21 @@ index 44135fa..165dfa7 100644
 +
 +    bool is_slow_rotational_media() const { return slow_rotational_media_; }
 +    bool is_pure_nonblocking() const { return engram_pure_nonblocking_; }
++
++    void ensure_phec() {
++#if !defined(_WIN32)
++        if (phec_init_attempted_.load(std::memory_order_acquire) ||
++            !large_table_ || !slow_rotational_media_ ||
++            tab_ == nullptr || tab_->n_shards <= 0 || tab_->shards[0].weight_fd < 0) {
++            return;
++        }
++        std::lock_guard<std::mutex> lk(phec_mtx_);
++        if (!phec_init_attempted_.load(std::memory_order_relaxed)) {
++            init_phec();
++            phec_init_attempted_.store(true, std::memory_order_release);
++        }
++#endif
++    }
 +
 +    bool read_scale_cached(int shard_idx, const ggml_mlx_shard_entry & sh, int64_t local_row, uint8_t * dst, size_t s_row) {
 +        if (s_row == 0) {
@@ -1194,8 +1206,10 @@ index 44135fa..165dfa7 100644
 +    std::vector<std::thread> pf_workers_;
 +    bool pf_started_ = false;
 +    bool pf_stop_ = false;
++    bool large_table_ = false;
 +    bool slow_rotational_media_ = false;
 +    bool engram_pure_nonblocking_ = false;
++    std::atomic<bool> phec_init_attempted_{false};
 +    struct ScaleSetMeta {
 +        uint64_t tags[kWays];
 +        uint8_t next_evict = 0;
@@ -1855,79 +1869,6 @@ index 44135fa..165dfa7 100644
 +    } prof_scope{prof_on, n_rows, prof_t0};
 +
 +    const ggml_mlx_sharded_table * tab = src0->mlx_shards;
-+    if (tab != nullptr) {
-+        MlxShardedRowCache * cache = get_or_init_mlx_row_cache(tab);
-+        if (cache != nullptr && cache->is_slow_rotational_media()) {
-+            const int64_t nc = src0->ne[0];
-+            const int64_t ne01 = src0->ne[1];
-+            const size_t max_bytes = mlx_tab_max_row_bytes(tab, cache, nc);
-+            uint8_t stack_buf[4096];
-+            std::vector<uint8_t> heap_buf;
-+            uint8_t * row_ptr = stack_buf;
-+            if (max_bytes > sizeof(stack_buf)) {
-+                heap_buf.resize(max_bytes);
-+                row_ptr = heap_buf.data();
-+            }
-+            constexpr int64_t kEngramCols = 24;
-+            const bool is_engram_24 = (n_rows >= kEngramCols) && ((n_rows % kEngramCols) == 0);
-+            if (!is_engram_24) {
-+                for (int64_t i = 0; i < n_rows; ++i) {
-+                    const int64_t i01 = row_ids[i];
-+                    GGML_ASSERT(i01 >= 0 && i01 < ne01);
-+                    const int found = mlx_find_shard_for_row(tab, i01);
-+                    const ggml_mlx_shard_entry & sh = tab->shards[found];
-+                    size_t w_row = 0;
-+                    size_t s_row = 0;
-+                    const size_t total_row = mlx_shard_row_bytes(sh.type, nc, w_row, s_row);
-+                    const bool hit = (sh.use_direct_io != 0 && total_row > 0 && max_bytes >= total_row) &&
-+                        (cache->lookup(i01, row_ptr, total_row) || cache->phec_lookup(i01, row_ptr, total_row));
-+                    if (hit) {
-+                        if (prof_on) {
-+                            g_mlx_ple_prof.dio_hits.fetch_add(1, std::memory_order_relaxed);
-+                        }
-+                        const uint8_t * s_ptr = (s_row > 0) ? (row_ptr + w_row) : nullptr;
-+                        mlx_dequant_and_scale_shard_row(sh, row_ptr, s_ptr, dst + i * nc, nc, post_scale);
-+                    } else {
-+                        std::memset(dst + i * nc, 0, static_cast<size_t>(nc) * sizeof(float));
-+                    }
-+                }
-+                return;
-+            }
-+
-+            // All-or-nothing 24-column per-token consistency: partial Engram slices distort engram_kv
-+            // value magnitudes relative to scale-invariant rms_norm(key), so zero any incomplete token.
-+            const int64_t n_tok = n_rows / kEngramCols;
-+            for (int64_t t = 0; t < n_tok; ++t) {
-+                const int64_t base_r = t * kEngramCols;
-+                int m_t = 0;
-+                for (int64_t c = 0; c < kEngramCols; ++c) {
-+                    const int64_t i = base_r + c;
-+                    const int64_t i01 = row_ids[i];
-+                    GGML_ASSERT(i01 >= 0 && i01 < ne01);
-+                    const int found = mlx_find_shard_for_row(tab, i01);
-+                    const ggml_mlx_shard_entry & sh = tab->shards[found];
-+                    size_t w_row = 0;
-+                    size_t s_row = 0;
-+                    const size_t total_row = mlx_shard_row_bytes(sh.type, nc, w_row, s_row);
-+                    const bool hit = (sh.use_direct_io != 0 && total_row > 0 && max_bytes >= total_row) &&
-+                        (cache->lookup(i01, row_ptr, total_row) || cache->phec_lookup(i01, row_ptr, total_row));
-+                    if (!hit) {
-+                        break;
-+                    }
-+                    if (prof_on) {
-+                        g_mlx_ple_prof.dio_hits.fetch_add(1, std::memory_order_relaxed);
-+                    }
-+                    const uint8_t * s_ptr = (s_row > 0) ? (row_ptr + w_row) : nullptr;
-+                    mlx_dequant_and_scale_shard_row(sh, row_ptr, s_ptr, dst + i * nc, nc, post_scale);
-+                    ++m_t;
-+                }
-+                if (m_t < kEngramCols) {
-+                    std::memset(dst + base_r * nc, 0, static_cast<size_t>(kEngramCols) * static_cast<size_t>(nc) * sizeof(float));
-+                }
-+            }
-+            return;
-+        }
-+    }
 +    if (tab != nullptr && n_rows >= 2 && n_rows <= 256) {
 +        const int64_t nc = src0->ne[0];
 +        const int64_t ne01 = src0->ne[1];
@@ -2065,6 +2006,110 @@ index 44135fa..165dfa7 100644
 +        }
 +    }
 +    mlx_gather_rows_range_f32(src0, row_ids, 0, n_rows, dst, post_scale);
++}
++
++extern "C" void ggml_mlx_gather_engram_rows_f32(
++        const struct ggml_tensor * src0,
++        const int32_t * row_ids,
++        int64_t n_rows,
++        float * dst,
++        float post_scale) {
++    if (!src0 || !row_ids || !dst || n_rows <= 0) {
++        return;
++    }
++    const ggml_mlx_sharded_table * tab = src0->mlx_shards;
++    if (tab != nullptr) {
++        MlxShardedRowCache * cache = get_or_init_mlx_row_cache(tab);
++        if (cache != nullptr && cache->is_slow_rotational_media()) {
++            cache->ensure_phec();
++            const bool prof_on = mlx_ple_prof_enabled();
++            const auto prof_t0 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++            struct EngramProfScope {
++                bool on;
++                int64_t rows;
++                std::chrono::steady_clock::time_point t0;
++                ~EngramProfScope() {
++                    if (on) {
++                        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                            std::chrono::steady_clock::now() - t0).count();
++                        g_mlx_ple_prof.calls.fetch_add(1, std::memory_order_relaxed);
++                        g_mlx_ple_prof.rows.fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
++                        g_mlx_ple_prof.gather_ns.fetch_add(static_cast<uint64_t>(ns > 0 ? ns : 0), std::memory_order_relaxed);
++                    }
++                }
++            } prof_scope{prof_on, n_rows, prof_t0};
++
++            const int64_t nc = src0->ne[0];
++            const int64_t ne01 = src0->ne[1];
++            const size_t max_bytes = mlx_tab_max_row_bytes(tab, cache, nc);
++            uint8_t stack_buf[4096];
++            std::vector<uint8_t> heap_buf;
++            uint8_t * row_ptr = stack_buf;
++            if (max_bytes > sizeof(stack_buf)) {
++                heap_buf.resize(max_bytes);
++                row_ptr = heap_buf.data();
++            }
++            constexpr int64_t kEngramCols = 24;
++            const bool is_engram_24 = (n_rows >= kEngramCols) && ((n_rows % kEngramCols) == 0);
++            if (!is_engram_24) {
++                for (int64_t i = 0; i < n_rows; ++i) {
++                    const int64_t i01 = row_ids[i];
++                    GGML_ASSERT(i01 >= 0 && i01 < ne01);
++                    const int found = mlx_find_shard_for_row(tab, i01);
++                    const ggml_mlx_shard_entry & sh = tab->shards[found];
++                    size_t w_row = 0;
++                    size_t s_row = 0;
++                    const size_t total_row = mlx_shard_row_bytes(sh.type, nc, w_row, s_row);
++                    const bool hit = (sh.use_direct_io != 0 && total_row > 0 && max_bytes >= total_row) &&
++                        (cache->lookup(i01, row_ptr, total_row) || cache->phec_lookup(i01, row_ptr, total_row));
++                    if (hit) {
++                        if (prof_on) {
++                            g_mlx_ple_prof.dio_hits.fetch_add(1, std::memory_order_relaxed);
++                        }
++                        const uint8_t * s_ptr = (s_row > 0) ? (row_ptr + w_row) : nullptr;
++                        mlx_dequant_and_scale_shard_row(sh, row_ptr, s_ptr, dst + i * nc, nc, post_scale);
++                    } else {
++                        std::memset(dst + i * nc, 0, static_cast<size_t>(nc) * sizeof(float));
++                    }
++                }
++                return;
++            }
++
++            // All-or-nothing 24-column per-token consistency: partial Engram slices distort engram_kv
++            // value magnitudes relative to scale-invariant rms_norm(key), so zero any incomplete token.
++            const int64_t n_tok = n_rows / kEngramCols;
++            for (int64_t t = 0; t < n_tok; ++t) {
++                const int64_t base_r = t * kEngramCols;
++                int m_t = 0;
++                for (int64_t c = 0; c < kEngramCols; ++c) {
++                    const int64_t i = base_r + c;
++                    const int64_t i01 = row_ids[i];
++                    GGML_ASSERT(i01 >= 0 && i01 < ne01);
++                    const int found = mlx_find_shard_for_row(tab, i01);
++                    const ggml_mlx_shard_entry & sh = tab->shards[found];
++                    size_t w_row = 0;
++                    size_t s_row = 0;
++                    const size_t total_row = mlx_shard_row_bytes(sh.type, nc, w_row, s_row);
++                    const bool hit = (sh.use_direct_io != 0 && total_row > 0 && max_bytes >= total_row) &&
++                        (cache->lookup(i01, row_ptr, total_row) || cache->phec_lookup(i01, row_ptr, total_row));
++                    if (!hit) {
++                        break;
++                    }
++                    if (prof_on) {
++                        g_mlx_ple_prof.dio_hits.fetch_add(1, std::memory_order_relaxed);
++                    }
++                    const uint8_t * s_ptr = (s_row > 0) ? (row_ptr + w_row) : nullptr;
++                    mlx_dequant_and_scale_shard_row(sh, row_ptr, s_ptr, dst + i * nc, nc, post_scale);
++                    ++m_t;
++                }
++                if (m_t < kEngramCols) {
++                    std::memset(dst + base_r * nc, 0, static_cast<size_t>(kEngramCols) * static_cast<size_t>(nc) * sizeof(float));
++                }
++            }
++            return;
++        }
++    }
++    ggml_mlx_gather_sharded_rows_f32(src0, row_ids, n_rows, dst, post_scale);
 +}
 +
 +#if defined(__APPLE__)
@@ -2387,7 +2432,7 @@ index 44135fa..165dfa7 100644
      switch (src0->type) {
          case GGML_TYPE_Q1_0:
          case GGML_TYPE_Q2_0:
-@@ -6329,6 +8098,8 @@ void ggml_compute_forward_clamp(
+@@ -6329,6 +8142,8 @@ void ggml_compute_forward_clamp(
          case GGML_TYPE_I32:
          case GGML_TYPE_I64:
          case GGML_TYPE_F64:
@@ -2396,7 +2441,7 @@ index 44135fa..165dfa7 100644
          case GGML_TYPE_COUNT:
              {
                  GGML_ABORT("fatal error");
-@@ -11861,6 +13632,7 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -11861,6 +13676,7 @@ static void ggml_compute_forward_dsv4_hc_post_t(
      const int64_t dr  = (nr + nth - 1) / nth;
      const int64_t ir0 = dr * ith;
      const int64_t ir1 = MIN(ir0 + dr, nr);
@@ -2404,7 +2449,7 @@ index 44135fa..165dfa7 100644
  
      for (int64_t ir = ir0; ir < ir1; ++ir) {
          const int64_t i0     = ir % n_embd;
-@@ -11868,7 +13640,10 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -11868,7 +13684,10 @@ static void ggml_compute_forward_dsv4_hc_post_t(
          const int64_t it     = ir / (n_embd * hc);
  
          const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
@@ -23767,7 +23812,7 @@ index 00cb596..3c377d0 100644
      }
  
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
-index 8011859..482c7a4 100644
+index 8011859..979395c 100644
 --- a/src/models/deepseek41.cpp
 +++ b/src/models/deepseek41.cpp
 @@ -338,9 +338,11 @@ public:
@@ -23797,7 +23842,7 @@ index 8011859..482c7a4 100644
 +        std::vector<int32_t> ids;
 +        for (size_t e = 0; e < engram_embs.size(); ++e) {
 +            model.engram_hash((int) e, *ubatch, prev, ids);
-+            ggml_mlx_gather_sharded_rows_f32(model.per_layer_tok_embd, ids.data(), (int64_t) ids.size(), engram_buf.data(), 1.0f);
++            ggml_mlx_gather_engram_rows_f32(model.per_layer_tok_embd, ids.data(), (int64_t) ids.size(), engram_buf.data(), 1.0f);
 +            if (engram_embs[e]->buffer) {
 +                ggml_backend_tensor_set(engram_embs[e], engram_buf.data(), 0, total_floats * sizeof(float));
 +            }
