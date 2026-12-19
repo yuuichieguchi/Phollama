@@ -311,7 +311,8 @@ select:focus,input:focus,textarea:focus{
   padding:24px 16px 40px;gap:14px;
 }
 .welcome-icon{
-  width:56px;height:56px;border-radius:16px;
+)HTML";
+    s += R"HTML(  width:56px;height:56px;border-radius:16px;
   box-shadow:var(--shadow-md);
 }
 .welcome-title{
@@ -577,7 +578,8 @@ svg.spark{
 /* Tool Cards inside Chat */
 details.tool-card{margin:6px 0 8px;padding:8px 11px;border-radius:11px;background:var(--panel2);border:1px solid var(--border)}
 details.tool-card summary{cursor:pointer;font-size:12px;font-weight:500;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none}
-details.tool-card summary::-webkit-details-marker{display:none}
+)HTML";
+    s += R"HTML(details.tool-card summary::-webkit-details-marker{display:none}
 details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;background:var(--code);overflow-x:auto;font:12px/1.48 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:280px;overflow-y:auto}
 .msg.tool{
   background:var(--panel2);border:1px solid var(--border);
@@ -784,7 +786,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <button id="customPullBtn" class="primary">Pull Model</button>
     </div>
     <div id="pullStatusBox" style="display:none;margin-bottom:12px" class="tool-item">
-      <div class="tool-head"><b id="pullStatusLabel">Pulling…</b><span id="pullStatusPct" class="tool-where">0%</span></div>
+)HTML";
+    s += R"HTML(      <div class="tool-head"><b id="pullStatusLabel">Pulling…</b><span id="pullStatusPct" class="tool-where">0%</span></div>
       <div class="prog-bar"><div class="prog-fill" id="pullProgFill"></div></div>
     </div>
     <div id="catalogList"></div>
@@ -1161,7 +1164,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           html += '<tr>' + cells(lines[i]).map(c => `<td>${mdInline(c)}</td>`).join('') + '</tr>';
           i++;
         }
-        out.push(html + '</tbody></table></div>');
+)HTML";
+    s += R"HTML(        out.push(html + '</tbody></table></div>');
         continue;
       }
       if (quoteRe.test(line)) {
@@ -1465,7 +1469,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         rest.appendChild(det);
       });
     }
-    if (openCards.size) {
+)HTML";
+    s += R"HTML(    if (openCards.size) {
       rest.querySelectorAll('details.tool-card').forEach((d, idx) => {
         if (openCards.has(idx)) d.open = true;
       });
@@ -1730,7 +1735,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       x.className = 'sm';
       x.style.border = 'none';
       x.textContent = '×';
-      x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
+)HTML";
+    s += R"HTML(      x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
       chip.appendChild(x);
       bar.appendChild(chip);
     });
@@ -2189,7 +2195,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     try { localStorage.setItem('phollama_theme', h.dataset.theme); } catch (_) {}
   };
   $('sysPreset').onchange = () => { $('sysPrompt').value = $('sysPreset').value; };
-  $('thinkBudget').onchange = () => {
+)HTML";
+    s += R"HTML(  $('thinkBudget').onchange = () => {
     const tb = parseInt($('thinkBudget').value, 10);
     const mv = parseInt($('maxTokInput').value, 10);
     if (tb > 0 && (!Number.isFinite(mv) || mv <= tb)) {
@@ -2462,7 +2469,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         ' · Local: ' + (caps.local_tools ? (caps.tools_workdir || 'on') + (caps.shell_tool ? ' (shell on)' : ' (shell off)') : 'off (--enable-local-tools)') +
         ' · MCP: ' + (caps.mcp ? (caps.mcp_stdio ? 'http+stdio' : 'http') : 'off');
     }
-    const stdioHint = $('mcpStdioHint');
+)HTML";
+    s += R"HTML(    const stdioHint = $('mcpStdioHint');
     if (stdioHint) {
       stdioHint.textContent = caps.mcp_stdio
         ? 'stdio MCP is enabled on this server.'
@@ -2737,7 +2745,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (r.status === 401) {
         $('keyBtn').style.display = '';
         setStatus('offline', 'Auth Required');
-        return;
+)HTML";
+    s += R"HTML(        return;
       }
       if (!r.ok) {
         setStatus('offline', 'Offline');

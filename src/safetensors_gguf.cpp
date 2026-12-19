@@ -16,8 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
+#if !defined(_WIN32)
 #include <fcntl.h>
+#endif
 #include <exception>
 #include <fstream>
 #include <functional>
@@ -28,7 +29,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
+#include "posix_compat.hpp"
 #include <filesystem>
 #if !defined(_WIN32)
 #include <sys/ioctl.h>
@@ -44,7 +45,6 @@
 #include <unicode/utf16.h>
 #endif
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -259,15 +259,15 @@ bool starts_with(std::string_view s, std::string_view prefix) {
 }
 
 bool is_regular_file(const std::string& path, uint64_t* size_out = nullptr) {
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    PhollamaStat st {};
+    if (phollama_stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
     if (size_out) *size_out = static_cast<uint64_t>(st.st_size);
     return true;
 }
 
 bool is_dir(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    PhollamaStat st {};
+    return phollama_stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 std::string join_path(const std::string& a, const std::string& b) {
@@ -432,18 +432,17 @@ std::string derive_ollama_model_id(const std::string& manifest_path, const std::
 }
 
 void collect_files_recursive(const std::string& dir, std::vector<std::string>& out) {
-    DIR* d = ::opendir(dir.c_str());
-    if (!d) return;
+    std::error_code ec;
     std::vector<std::string> subdirs;
     std::vector<std::string> files;
-    while (dirent* ent = ::readdir(d)) {
-        std::string name = ent->d_name;
+    for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::path(dir), ec)) {
+        if (ec) break;
+        std::string name = ent.path().filename().string();
         if (name == "." || name == ".." || (!name.empty() && name[0] == '.')) continue;
         std::string full = join_path(dir, name);
         if (is_dir(full)) subdirs.push_back(std::move(full));
         else if (is_regular_file(full)) files.push_back(std::move(full));
     }
-    ::closedir(d);
     std::sort(files.begin(), files.end());
     std::sort(subdirs.begin(), subdirs.end());
     for (auto& f : files) out.push_back(std::move(f));
@@ -2368,11 +2367,12 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest,
             src.has_generation_config = true;
         }
 
-        DIR* d = ::opendir(dir.c_str());
         std::vector<std::string> st_files;
-        if (d) {
-            while (dirent* ent = ::readdir(d)) {
-                std::string nm = ent->d_name;
+        {
+            std::error_code ec;
+            for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::path(dir), ec)) {
+                if (ec) break;
+                std::string nm = ent.path().filename().string();
                 if (!nm.empty() && nm[0] != '.' && ends_with(nm, ".safetensors")) {
                     std::string fp = join_path(dir, nm);
                     uint64_t fsz = 0;
@@ -2382,7 +2382,6 @@ LoadedSourceModel load_source_model(const std::string& path_or_manifest,
                     }
                 }
             }
-            ::closedir(d);
         }
         std::sort(st_files.begin(), st_files.end());
 
@@ -3487,19 +3486,16 @@ bool is_huggingface_safetensors_dir(const std::string& path) {
         !is_regular_file(join_path(path, "params.json"))) {
         return false;
     }
-    DIR* d = ::opendir(path.c_str());
-    if (!d) return false;
-    bool found_st = false;
-    while (dirent* ent = ::readdir(d)) {
-        std::string nm = ent->d_name;
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::path(path), ec)) {
+        if (ec) break;
+        std::string nm = ent.path().filename().string();
         if (!nm.empty() && nm[0] != '.' && ends_with(nm, ".safetensors") &&
             is_regular_file(join_path(path, nm))) {
-            found_st = true;
-            break;
+            return true;
         }
     }
-    ::closedir(d);
-    return found_st;
+    return false;
 }
 
 bool is_ollama_models_root(const std::string& dir_path) {
@@ -6067,27 +6063,28 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
             std::string tek = join_path(dir, "tekken.json");
             if (is_regular_file(tek)) tok = tek;
         }
-        struct stat st {};
-        if (is_regular_file(tok) && ::stat(tok.c_str(), &st) == 0) {
+        PhollamaStat st {};
+        if (is_regular_file(tok) && phollama_stat(tok.c_str(), &st) == 0) {
             hasher.feed_str("tokenizer");
             hasher.feed_u64(static_cast<uint64_t>(st.st_size));
             hasher.feed_u64(static_cast<uint64_t>(st.st_mtime));
         }
         std::vector<std::string> st_files;
-        if (DIR* d = ::opendir(dir.c_str())) {
-            while (dirent* ent = ::readdir(d)) {
-                std::string nm = ent->d_name;
+        {
+            std::error_code ec;
+            for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::path(dir), ec)) {
+                if (ec) break;
+                std::string nm = ent.path().filename().string();
                 if (!nm.empty() && nm[0] != '.' && ends_with(nm, ".safetensors") &&
                     is_regular_file(join_path(dir, nm))) {
                     st_files.push_back(std::move(nm));
                 }
             }
-            ::closedir(d);
         }
         std::sort(st_files.begin(), st_files.end());
         for (const auto& nm : st_files) {
             std::string fp = join_path(dir, nm);
-            if (::stat(fp.c_str(), &st) == 0) {
+            if (phollama_stat(fp.c_str(), &st) == 0) {
                 hasher.feed_str(nm);
                 hasher.feed_u64(static_cast<uint64_t>(st.st_size));
                 hasher.feed_u64(static_cast<uint64_t>(st.st_mtime));
@@ -6194,7 +6191,7 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     }
 
     const std::string cache_path = join_path(chosen_dir, fname);
-    const std::string part_path = cache_path + ".part." + std::to_string(static_cast<long>(::getpid()));
+    const std::string part_path = cache_path + ".part." + std::to_string(static_cast<long>(phollama_getpid()));
 
     struct PartFileGuard {
         FILE* fp = nullptr;
@@ -6273,9 +6270,9 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
         throw std::runtime_error("Failed flushing GGUF cache file '" + part_path + "': " + std::strerror(errno));
     }
 #ifdef _WIN32
-    ::_commit(fileno(guard.fp));
+    ::_commit(phollama_fileno(guard.fp));
 #else
-    ::fsync(fileno(guard.fp));
+    ::fsync(phollama_fileno(guard.fp));
 #endif
     std::fclose(guard.fp);
     guard.fp = nullptr;
@@ -6542,36 +6539,62 @@ std::vector<uint64_t> compute_dsv41_engram_multipliers(const std::vector<uint32_
             gs[i] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
         }
 
-        constexpr __uint128_t kPcgMult =
-            (static_cast<__uint128_t>(0x2360ed051fc65da4ULL) << 64) |
-            static_cast<__uint128_t>(0x4385df649fccf645ULL);
-        __uint128_t init_state = (static_cast<__uint128_t>(gs[0]) << 64) | static_cast<__uint128_t>(gs[1]);
-        __uint128_t init_seq   = (static_cast<__uint128_t>(gs[2]) << 64) | static_cast<__uint128_t>(gs[3]);
-        __uint128_t inc = (init_seq << 1) | 1;
-        __uint128_t state = 0;
-        state = state * kPcgMult + inc;
-        state += init_state;
-        state = state * kPcgMult + inc;
+        struct U128 {
+            uint64_t hi = 0;
+            uint64_t lo = 0;
+
+            static U128 mul64(uint64_t a, uint64_t b) {
+                const uint64_t a0 = a & 0xFFFFFFFFULL;
+                const uint64_t a1 = a >> 32;
+                const uint64_t b0 = b & 0xFFFFFFFFULL;
+                const uint64_t b1 = b >> 32;
+                const uint64_t p00 = a0 * b0;
+                const uint64_t p01 = a0 * b1;
+                const uint64_t p10 = a1 * b0;
+                const uint64_t p11 = a1 * b1;
+                const uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+                return { p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), (p00 & 0xFFFFFFFFULL) | (mid << 32) };
+            }
+
+            static U128 add(U128 a, U128 b) {
+                uint64_t lo = a.lo + b.lo;
+                uint64_t carry = (lo < a.lo) ? 1ULL : 0ULL;
+                return { a.hi + b.hi + carry, lo };
+            }
+
+            static U128 mul(U128 a, U128 b) {
+                U128 r = mul64(a.lo, b.lo);
+                r.hi += a.lo * b.hi + a.hi * b.lo;
+                return r;
+            }
+        };
+
+        constexpr U128 kPcgMult{ 0x2360ed051fc65da4ULL, 0x4385df649fccf645ULL };
+        U128 init_state{ gs[0], gs[1] };
+        U128 init_seq{ gs[2], gs[3] };
+        U128 inc{ (init_seq.hi << 1) | (init_seq.lo >> 63), (init_seq.lo << 1) | 1ULL };
+        U128 state{ 0ULL, 0ULL };
+        state = U128::add(U128::mul(state, kPcgMult), inc);
+        state = U128::add(state, init_state);
+        state = U128::add(U128::mul(state, kPcgMult), inc);
 
         auto next64 = [&]() -> uint64_t {
-            state = state * kPcgMult + inc;
-            uint64_t x = static_cast<uint64_t>((state >> 64) ^ state);
-            unsigned rot = static_cast<unsigned>(state >> 122);
+            state = U128::add(U128::mul(state, kPcgMult), inc);
+            uint64_t x = state.hi ^ state.lo;
+            unsigned rot = static_cast<unsigned>(state.hi >> 58);
             return rot == 0 ? x : ((x >> rot) | (x << (64u - rot)));
         };
 
         auto bounded_u64 = [&](uint64_t s) -> uint64_t {
             if (s <= 1) return 0;
-            __uint128_t m = static_cast<__uint128_t>(next64()) * static_cast<__uint128_t>(s);
-            uint64_t l = static_cast<uint64_t>(m);
-            if (l < s) {
+            U128 m = U128::mul64(next64(), s);
+            if (m.lo < s) {
                 uint64_t t = (0ULL - s) % s;
-                while (l < t) {
-                    m = static_cast<__uint128_t>(next64()) * static_cast<__uint128_t>(s);
-                    l = static_cast<uint64_t>(m);
+                while (m.lo < t) {
+                    m = U128::mul64(next64(), s);
                 }
             }
-            return static_cast<uint64_t>(m >> 64);
+            return m.hi;
         };
 
         for (size_t i = 0; i < max_ngram_size; ++i) {
@@ -7296,12 +7319,13 @@ struct DenseDiskCache {
         }
 #endif
         if (!tmp_path.empty()) {
-            ::unlink(tmp_path.c_str());
+            phollama_unlink(tmp_path.c_str());
             tmp_path.clear();
         }
         writable = false;
     }
 
+#if !defined(_WIN32)
     static bool write_all_fd(int fd, const void* buf, size_t nbytes) {
         const uint8_t* p = static_cast<const uint8_t*>(buf);
         size_t done = 0;
@@ -7313,6 +7337,7 @@ struct DenseDiskCache {
         }
         return true;
     }
+#endif
 
     void init(const std::string& path_or_manifest,
               const std::string& arch,
@@ -7360,9 +7385,9 @@ struct DenseDiskCache {
             hasher.feed_str(base_name(fpath));
             auto it = file_meta_cache.find(fpath);
             if (it == file_meta_cache.end()) {
-                struct stat st{};
+                PhollamaStat st{};
                 std::pair<uint64_t, uint64_t> meta{0, 0};
-                if (::stat(fpath.c_str(), &st) == 0) {
+                if (phollama_stat(fpath.c_str(), &st) == 0) {
                     meta.first = static_cast<uint64_t>(st.st_size);
                     meta.second = static_cast<uint64_t>(st.st_mtime);
                 }

@@ -1,10 +1,19 @@
-# Install the native x86-64 CPU build in the current user's profile.
+# Install the native x86-64 build (CUDA 12 auto-selected on NVIDIA GPUs, or CPU) in the current user's profile.
+# Set $env:PHOLLAMA_BACKEND to 'auto' (default), 'cuda', or 'cpu'.
 & {
     $ErrorActionPreference = 'Stop'
     $repo = 'yuuichieguchi/Phollama'
-    $artifact = 'phollama-windows-x86_64.zip'
+    $cpuArtifact = 'phollama-windows-x86_64.zip'
+    $cudaArtifact = 'phollama-windows-x86_64-cuda.zip'
+    $cudaDlls = @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')
     $installDir = Join-Path $env:LOCALAPPDATA 'Phollama\bin'
     $version = $env:PHOLLAMA_VERSION
+    $backend = $env:PHOLLAMA_BACKEND
+    if (-not $backend) { $backend = 'auto' }
+    $backend = $backend.ToLowerInvariant()
+    if ($backend -ne 'auto' -and $backend -ne 'cuda' -and $backend -ne 'cpu') {
+        throw "Invalid PHOLLAMA_BACKEND '$backend' (expected 'auto', 'cuda', or 'cpu')."
+    }
     $selector = 'latest'
     if ($version -and $version -ne 'latest') {
         if ($version -notmatch '^v?\d+\.\d+\.\d+([+-][\w.-]+)?$') { throw 'Invalid PHOLLAMA_VERSION' }
@@ -12,8 +21,32 @@
     }
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$selector"
     $names = @($release.assets.name)
-    if ($names -notcontains $artifact -or $names -notcontains "$artifact.sha256") {
-        throw "Release $($release.tag_name) has no complete Windows package. Check https://github.com/$repo/releases."
+    $hasCpu = ($names -contains $cpuArtifact) -and ($names -contains "$cpuArtifact.sha256")
+    $hasCuda = ($names -contains $cudaArtifact) -and ($names -contains "$cudaArtifact.sha256")
+    $hasNvidia = $false
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $hasNvidia = $true
+    } elseif ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\nvcuda.dll'))) {
+        $hasNvidia = $true
+    }
+    if ($backend -eq 'cuda') {
+        if (-not $hasCuda) {
+            throw "Release $($release.tag_name) has no complete Windows CUDA package ($cudaArtifact). Check https://github.com/$repo/releases or set `$env:PHOLLAMA_BACKEND='cpu'."
+        }
+        $artifact = $cudaArtifact
+    } elseif ($backend -eq 'cpu') {
+        if (-not $hasCpu) {
+            throw "Release $($release.tag_name) has no complete Windows package. Check https://github.com/$repo/releases."
+        }
+        $artifact = $cpuArtifact
+    } else {
+        if ($hasNvidia -and $hasCuda) {
+            $artifact = $cudaArtifact
+        } elseif ($hasCpu) {
+            $artifact = $cpuArtifact
+        } else {
+            throw "Release $($release.tag_name) has no complete Windows package. Check https://github.com/$repo/releases."
+        }
     }
     $base = "https://github.com/$repo/releases/download/$($release.tag_name)"
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
@@ -37,13 +70,29 @@
             throw "The downloaded executable did not report $($release.tag_name)."
         }
         New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+        if ($artifact -eq $cudaArtifact) {
+            Get-ChildItem -LiteralPath $tmp -Filter '*.dll' -File | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $installDir -Force
+            }
+        } else {
+            foreach ($dll in $cudaDlls) {
+                $stale = Join-Path $installDir $dll
+                if (Test-Path -LiteralPath $stale) {
+                    Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
         Copy-Item -LiteralPath $exe -Destination $installDir -Force
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (($userPath -split ';') -notcontains $installDir) {
             [Environment]::SetEnvironmentVariable('Path', "$installDir;$userPath", 'User')
         }
         if (($env:Path -split ';') -notcontains $installDir) { $env:Path = "$installDir;$env:Path" }
-        Write-Host "Installed $reported in $installDir"
+        $kind = if ($artifact -eq $cudaArtifact) { 'CUDA 12' } else { 'CPU' }
+        Write-Host "Installed $reported ($kind) in $installDir"
+        if ($artifact -eq $cudaArtifact -and -not $hasNvidia) {
+            Write-Host 'Note: NVIDIA driver not detected. Install a CUDA 12 compatible driver for GPU acceleration.'
+        }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

@@ -1,0 +1,155 @@
+param(
+    [string]$BuildDir = 'build/windows-cuda',
+    [string]$CudaArchs = '',
+    [int]$Jobs = 0
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (Test-Path 'C:\Program Files\Git\bin\bash.exe') {
+    $env:Path = "C:\Program Files\Git\bin;$env:Path"
+}
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Set-Location $repoRoot
+
+foreach ($tool in @('cl.exe', 'cmake', 'ninja', 'nvcc')) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+        throw "Required tool '$tool' not found on PATH. Run from an x64 MSVC Developer Command Prompt with CUDA Toolkit on PATH."
+    }
+}
+
+if (-not (Test-Path 'third_party/llama.cpp/CMakeLists.txt')) {
+    throw 'third_party/llama.cpp submodule is not initialized.'
+}
+
+$cudaRoot = $env:CUDA_PATH
+if (-not $cudaRoot) {
+    $nvccPath = (Get-Command nvcc).Source
+    $cudaRoot = Split-Path (Split-Path $nvccPath -Parent) -Parent
+}
+$cudaBin = Join-Path $cudaRoot 'bin'
+foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
+    $dllPath = Join-Path $cudaBin $dll
+    if (-not (Test-Path $dllPath)) {
+        throw "Required CUDA 12 runtime DLL not found: $dllPath"
+    }
+}
+
+if ($Jobs -le 0) {
+    $cpuCount = [int]$env:NUMBER_OF_PROCESSORS
+    if ($cpuCount -le 0) { $cpuCount = 4 }
+    $Jobs = [Math]::Max(1, $cpuCount - 1)
+}
+
+$buildAbs = if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $repoRoot $BuildDir }
+New-Item -ItemType Directory -Force -Path $buildAbs | Out-Null
+
+$curlVersion = '8.24.0'
+$curlSha256 = 'fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174'
+$curlArchive = Join-Path $buildAbs "curl-$curlVersion.tar.xz"
+$curlSrc = Join-Path $buildAbs "curl-$curlVersion"
+$curlBuild = Join-Path $buildAbs 'curl-build'
+$depsDir = Join-Path $buildAbs 'deps'
+$appDir = Join-Path $buildAbs 'app'
+
+if (-not (Test-Path $curlArchive)) {
+    Write-Host "==> Downloading curl-$curlVersion.tar.xz..."
+    Invoke-WebRequest -UseBasicParsing -Uri "https://curl.se/download/curl-$curlVersion.tar.xz" -OutFile "$curlArchive.part"
+    Move-Item -Force -LiteralPath "$curlArchive.part" -Destination $curlArchive
+}
+
+$actualHash = (Get-FileHash -LiteralPath $curlArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualHash -ne $curlSha256) {
+    throw "SHA-256 mismatch for curl-$curlVersion.tar.xz (expected $curlSha256, got $actualHash)"
+}
+
+if (-not (Test-Path $curlSrc)) {
+    Write-Host "==> Extracting curl-$curlVersion.tar.xz..."
+    Push-Location $buildAbs
+    try {
+        & cmake -E tar xf $curlArchive
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to extract curl source archive.' }
+    } finally {
+        Pop-Location
+    }
+}
+
+Write-Host "==> Building static libcurl (Schannel, MSVC)..."
+& cmake -S $curlSrc -B $curlBuild -G Ninja `
+    -DCMAKE_BUILD_TYPE=Release `
+    "-DCMAKE_INSTALL_PREFIX=$depsDir" `
+    -DBUILD_SHARED_LIBS=OFF `
+    -DBUILD_CURL_EXE=OFF `
+    -DBUILD_TESTING=OFF `
+    -DCURL_USE_SCHANNEL=ON `
+    -DCURL_USE_OPENSSL=OFF `
+    -DCURL_DISABLE_LDAP=ON `
+    -DCURL_DISABLE_LDAPS=ON `
+    -DCURL_USE_LIBPSL=OFF `
+    -DCURL_USE_LIBSSH2=OFF `
+    -DCURL_ZLIB=OFF `
+    -DCURL_BROTLI=OFF `
+    -DCURL_ZSTD=OFF `
+    -DUSE_NGHTTP2=OFF `
+    -DCURL_USE_LIBIDN2=OFF `
+    -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON `
+    -DBUILD_LIBCURL_DOCS=OFF `
+    -DBUILD_MISC_DOCS=OFF
+if ($LASTEXITCODE -ne 0) { throw 'libcurl CMake configure failed.' }
+
+& cmake --build $curlBuild --target install --parallel $Jobs
+if ($LASTEXITCODE -ne 0) { throw 'libcurl build failed.' }
+
+Copy-Item -Force -LiteralPath (Join-Path $curlSrc 'COPYING') -Destination (Join-Path $buildAbs 'LICENSE-curl')
+
+$cmakeArgs = @(
+    '-S', $repoRoot,
+    '-B', $appDir,
+    '-G', 'Ninja',
+    '-DCMAKE_BUILD_TYPE=Release',
+    '-DPHOLLAMA_ENABLE_LLAMACPP=ON',
+    '-DPHOLLAMA_ENABLE_CURL=ON',
+    '-DPHOLLAMA_ENABLE_CUDA=ON',
+    '-DPHOLLAMA_PORTABLE_BUILD=ON',
+    "-DCURL_DIR=$depsDir/lib/cmake/CURL",
+    "-DCMAKE_PREFIX_PATH=$depsDir",
+    '-DCMAKE_REQUIRE_FIND_PACKAGE_CURL=ON'
+)
+if ($CudaArchs) {
+    $cmakeArgs += "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchs"
+}
+
+Write-Host "==> Configuring portable Windows x86-64 CUDA build in $appDir..."
+& cmake @cmakeArgs
+if ($LASTEXITCODE -ne 0) { throw 'Phollama CMake configure failed.' }
+
+Write-Host "==> Building Phollama.exe (-j$Jobs)..."
+& cmake --build $appDir --target Phollama --parallel $Jobs
+if ($LASTEXITCODE -ne 0) { throw 'Phollama build failed.' }
+
+Write-Host "==> Staging CUDA 12 runtime DLLs from $cudaBin..."
+foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
+    Copy-Item -Force -LiteralPath (Join-Path $cudaBin $dll) -Destination (Join-Path $appDir $dll)
+}
+
+$exePath = Join-Path $appDir 'Phollama.exe'
+if (-not (Test-Path $exePath)) {
+    throw "Expected executable missing: $exePath"
+}
+
+Write-Host "==> Verifying Phollama.exe startup without CUDA on PATH..."
+$origPath = $env:Path
+try {
+    $filtered = ($origPath -split ';') | Where-Object { $_ -and ($_ -notmatch 'NVIDIA GPU Computing Toolkit\\CUDA') }
+    $env:Path = ($filtered -join ';')
+    $verOut = & $exePath --version
+    if ($LASTEXITCODE -ne 0) { throw "Phollama.exe --version failed (exit $LASTEXITCODE)" }
+    Write-Host "Version: $verOut"
+    & $exePath doctor --json | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Phollama.exe doctor --json failed (exit $LASTEXITCODE)" }
+} finally {
+    $env:Path = $origPath
+}
+
+Write-Host "==> Windows CUDA build complete: $exePath"

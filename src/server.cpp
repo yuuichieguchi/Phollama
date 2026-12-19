@@ -2026,6 +2026,7 @@ void HttpServer::init_wake_pipe() {
 }
 
 void HttpServer::close_wake_pipe() {
+#ifndef _WIN32
     int wfd = wake_write_fd_.exchange(-1, std::memory_order_acq_rel);
     if (wfd >= 0) {
         ::close(wfd);
@@ -2034,6 +2035,7 @@ void HttpServer::close_wake_pipe() {
         ::close(wake_read_fd_);
         wake_read_fd_ = -1;
     }
+#endif
 }
 
 void HttpServer::close_listener() {
@@ -2211,8 +2213,10 @@ void HttpServer::run() {
         }
 
         if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+#ifndef _WIN32
             char drain[64];
             while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
+#endif
             if (stop_requested_.load(std::memory_order_acquire)) break;
         }
 
@@ -2271,12 +2275,14 @@ void HttpServer::run() {
 void HttpServer::request_stop_async_safe() noexcept {
     stop_requested_.store(true, std::memory_order_relaxed);
     running_.store(false, std::memory_order_relaxed);
+#ifndef _WIN32
     int wfd = wake_write_fd_.load(std::memory_order_relaxed);
     if (wfd >= 0) {
         char b = 1;
         ssize_t ignored = ::write(wfd, &b, 1);
         (void)ignored;
     }
+#endif
 }
 
 void HttpServer::stop() {

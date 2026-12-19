@@ -5,8 +5,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    echo "Usage: $0 <version> [--package-only | --publish]" >&2
+if [ $# -lt 1 ] || [ $# -gt 4 ]; then
+    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda]" >&2
     echo "Example: $0 0.7.2 --publish" >&2
     exit 1
 fi
@@ -14,15 +14,33 @@ fi
 RAW_VER="$1"
 VER="${RAW_VER#v}"
 TAG="v${VER}"
-MODE="${2:---package-only}"
+MODE="--package-only"
+SKIP_LINUX_CUDA=0
+SKIP_WINDOWS_CUDA=0
+shift
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --package-only|--publish)
+            MODE="$1"
+            shift
+            ;;
+        --skip-linux-cuda)
+            SKIP_LINUX_CUDA=1
+            shift
+            ;;
+        --skip-windows-cuda)
+            SKIP_WINDOWS_CUDA=1
+            shift
+            ;;
+        *)
+            echo "ERROR: Unknown option '$1' (expected --package-only, --publish, --skip-linux-cuda, or --skip-windows-cuda)" >&2
+            exit 1
+            ;;
+    esac
+done
 
 if ! [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
     echo "ERROR: Invalid version '${RAW_VER}' (expected X.Y.Z, optionally prefixed with v)" >&2
-    exit 1
-fi
-
-if [ "${MODE}" != "--package-only" ] && [ "${MODE}" != "--publish" ]; then
-    echo "ERROR: Unknown option '${MODE}' (expected --package-only or --publish)" >&2
     exit 1
 fi
 
@@ -30,6 +48,12 @@ MAC_PKG="Phollama-${TAG}-darwin-arm64.tar.gz"
 MAC_SUMS="SHA256SUMS.txt"
 WIN_PKG="phollama-windows-x86_64.zip"
 WIN_SUMS="phollama-windows-x86_64.zip.sha256"
+WIN_CUDA_PKG="phollama-windows-x86_64-cuda.zip"
+WIN_CUDA_SUMS="${WIN_CUDA_PKG}.sha256"
+LINUX_PKG="Phollama-${TAG}-linux-x86_64-cuda.tar.gz"
+LINUX_SUMS="${LINUX_PKG}.sha256"
+HAVE_LINUX_CUDA=0
+HAVE_WINDOWS_CUDA=0
 
 PUBLISHED=0
 BUMPED=0
@@ -205,7 +229,7 @@ fi
 COMMIT_SHA="$(git rev-parse --short HEAD)"
 FULL_SHA="$(git rev-parse HEAD)"
 
-rm -rf dist/stage "dist/${MAC_PKG}" "dist/${MAC_SUMS}" "dist/${WIN_PKG}" "dist/${WIN_SUMS}" dist/RELEASE_NOTES.md
+rm -rf dist/stage "dist/${MAC_PKG}" "dist/${MAC_SUMS}" "dist/${WIN_PKG}" "dist/${WIN_SUMS}" "dist/${WIN_CUDA_PKG}" "dist/${WIN_CUDA_SUMS}" "dist/${LINUX_PKG}" "dist/${LINUX_SUMS}" dist/RELEASE_NOTES.md
 mkdir -p dist/stage
 
 echo "==> Building & testing macOS arm64 Phollama ${TAG} (${COMMIT_SHA})..."
@@ -279,13 +303,238 @@ for asset in "${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}"; do
     fi
 done
 
-echo "==> All 4 release artifacts verified locally:"
-cat "dist/${MAC_SUMS}"
-cat "dist/${WIN_SUMS}"
+if [ "${SKIP_LINUX_CUDA}" -eq 0 ] && [ -n "${PHOLLAMA_LINUX_CUDA_DIR:-}" ]; then
+    echo "==> Using prebuilt Linux x86-64 CUDA artifacts from ${PHOLLAMA_LINUX_CUDA_DIR}..."
+    cp "${PHOLLAMA_LINUX_CUDA_DIR}/${LINUX_PKG}" "dist/${LINUX_PKG}"
+    cp "${PHOLLAMA_LINUX_CUDA_DIR}/${LINUX_SUMS}" "dist/${LINUX_SUMS}"
+    HAVE_LINUX_CUDA=1
+fi
+
+if [ "${SKIP_WINDOWS_CUDA}" -eq 0 ] && [ -n "${PHOLLAMA_WINDOWS_CUDA_DIR:-}" ]; then
+    echo "==> Using prebuilt Windows x86-64 CUDA artifacts from ${PHOLLAMA_WINDOWS_CUDA_DIR}..."
+    cp "${PHOLLAMA_WINDOWS_CUDA_DIR}/${WIN_CUDA_PKG}" "dist/${WIN_CUDA_PKG}"
+    cp "${PHOLLAMA_WINDOWS_CUDA_DIR}/${WIN_CUDA_SUMS}" "dist/${WIN_CUDA_SUMS}"
+    HAVE_WINDOWS_CUDA=1
+fi
+
+verify_linux_cuda_artifact() {
+    echo "==> Verifying dist/${LINUX_PKG}..."
+    test -s "dist/${LINUX_PKG}" || { echo "ERROR: dist/${LINUX_PKG} is missing or empty." >&2; exit 1; }
+    test -s "dist/${LINUX_SUMS}" || { echo "ERROR: dist/${LINUX_SUMS} is missing or empty." >&2; exit 1; }
+    (cd dist && shasum -a 256 -c "${LINUX_SUMS}")
+    if ! grep -qE "^[0-9a-f]{64}  ${LINUX_PKG//./\\.}\$" "dist/${LINUX_SUMS}"; then
+        echo "ERROR: Invalid checksum format in dist/${LINUX_SUMS}" >&2
+        exit 1
+    fi
+
+    local linux_list
+    linux_list="$(tar -tzf "dist/${LINUX_PKG}")"
+    for expected_entry in \
+        Phollama \
+        lib/libcudart.so.12 \
+        lib/libcublas.so.12 \
+        lib/libcublasLt.so.12 \
+        README.md \
+        LICENSE \
+        CHANGELOG.md \
+        LICENSE-llama.cpp; do
+        if ! printf '%s\n' "${linux_list}" | grep -Fxq "${expected_entry}"; then
+            echo "ERROR: Missing '${expected_entry}' in dist/${LINUX_PKG}" >&2
+            exit 1
+        fi
+    done
+
+    local verify_dir
+    verify_dir="$(mktemp -d)"
+    tar -xzf "dist/${LINUX_PKG}" -C "${verify_dir}" Phollama
+    local linux_info
+    linux_info="$(file "${verify_dir}/Phollama")"
+    echo "Linux CUDA binary format: ${linux_info}"
+    if ! printf '%s\n' "${linux_info}" | grep -qE 'ELF 64-bit LSB.*x86-64'; then
+        rm -rf "${verify_dir}"
+        echo "ERROR: Expected ELF 64-bit LSB x86-64 Linux executable." >&2
+        exit 1
+    fi
+    if [ "${MODE}" = "--publish" ]; then
+        if ! LC_ALL=C grep -aFq "${VER}" "${verify_dir}/Phollama"; then
+            rm -rf "${verify_dir}"
+            echo "ERROR: Linux CUDA binary does not embed version '${VER}'." >&2
+            exit 1
+        fi
+        if ! LC_ALL=C grep -aFq "${COMMIT_SHA}" "${verify_dir}/Phollama"; then
+            rm -rf "${verify_dir}"
+            echo "ERROR: Linux CUDA binary does not embed git SHA '${COMMIT_SHA}'." >&2
+            exit 1
+        fi
+    fi
+    rm -rf "${verify_dir}"
+}
+
+verify_windows_cuda_artifact() {
+    echo "==> Verifying dist/${WIN_CUDA_PKG}..."
+    test -s "dist/${WIN_CUDA_PKG}" || { echo "ERROR: dist/${WIN_CUDA_PKG} is missing or empty." >&2; exit 1; }
+    test -s "dist/${WIN_CUDA_SUMS}" || { echo "ERROR: dist/${WIN_CUDA_SUMS} is missing or empty." >&2; exit 1; }
+    (cd dist && shasum -a 256 -c "${WIN_CUDA_SUMS}")
+    if ! grep -qE "^[0-9a-f]{64}  ${WIN_CUDA_PKG//./\\.}\$" "dist/${WIN_CUDA_SUMS}"; then
+        echo "ERROR: Invalid checksum format in dist/${WIN_CUDA_SUMS}" >&2
+        exit 1
+    fi
+
+    local win_cuda_list
+    win_cuda_list="$(unzip -Z1 "dist/${WIN_CUDA_PKG}")"
+    for expected_entry in \
+        Phollama.exe \
+        cudart64_12.dll \
+        cublas64_12.dll \
+        cublasLt64_12.dll \
+        README.md \
+        LICENSE \
+        CHANGELOG.md \
+        LICENSE-llama.cpp \
+        LICENSE-curl; do
+        if ! printf '%s\n' "${win_cuda_list}" | grep -Fxq "${expected_entry}"; then
+            echo "ERROR: Missing '${expected_entry}' in dist/${WIN_CUDA_PKG}" >&2
+            exit 1
+        fi
+    done
+
+    local verify_dir
+    verify_dir="$(mktemp -d)"
+    unzip -q "dist/${WIN_CUDA_PKG}" Phollama.exe -d "${verify_dir}"
+    local win_info
+    win_info="$(file "${verify_dir}/Phollama.exe")"
+    echo "Windows CUDA binary format: ${win_info}"
+    if ! printf '%s\n' "${win_info}" | grep -qE 'PE32\+.*x86-64'; then
+        rm -rf "${verify_dir}"
+        echo "ERROR: Expected PE32+ x86-64 Windows CUDA executable." >&2
+        exit 1
+    fi
+    if [ "${MODE}" = "--publish" ]; then
+        if ! LC_ALL=C grep -aFq "${VER}" "${verify_dir}/Phollama.exe"; then
+            rm -rf "${verify_dir}"
+            echo "ERROR: Windows CUDA binary does not embed version '${VER}'." >&2
+            exit 1
+        fi
+        if ! LC_ALL=C grep -aFq "${COMMIT_SHA}" "${verify_dir}/Phollama.exe"; then
+            rm -rf "${verify_dir}"
+            echo "ERROR: Windows CUDA binary does not embed git SHA '${COMMIT_SHA}'." >&2
+            exit 1
+        fi
+    fi
+    rm -rf "${verify_dir}"
+}
+
+if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
+    verify_linux_cuda_artifact
+fi
+if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
+    verify_windows_cuda_artifact
+fi
 
 if [ "${MODE}" = "--package-only" ]; then
+    echo "==> Verified local release artifacts:"
+    cat "dist/${MAC_SUMS}"
+    cat "dist/${WIN_SUMS}"
+    if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
+        cat "dist/${LINUX_SUMS}"
+    elif [ "${SKIP_LINUX_CUDA}" -eq 0 ]; then
+        echo "NOTE: Linux x86-64 CUDA was not packaged locally. To build it in Docker:"
+        echo "  ./scripts/build-linux-cuda.sh --docker --arch amd64 && ./scripts/package-linux-cuda.sh"
+    fi
+    if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
+        cat "dist/${WIN_CUDA_SUMS}"
+    elif [ "${SKIP_WINDOWS_CUDA}" -eq 0 ]; then
+        echo "NOTE: Windows x86-64 CUDA is built on Windows via scripts/build-windows-cuda.ps1 or .github/workflows/windows-cuda.yml."
+    fi
     echo "==> Package-only build complete for ${TAG}."
     exit 0
+fi
+
+NEED_LINUX_CI=0
+NEED_WIN_CUDA_CI=0
+if [ "${SKIP_LINUX_CUDA}" -eq 0 ] && [ "${HAVE_LINUX_CUDA}" -eq 0 ]; then NEED_LINUX_CI=1; fi
+if [ "${SKIP_WINDOWS_CUDA}" -eq 0 ] && [ "${HAVE_WINDOWS_CUDA}" -eq 0 ]; then NEED_WIN_CUDA_CI=1; fi
+
+if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+    echo "==> Pushing main (without tag) so GitHub Actions can build CUDA artifacts for ${COMMIT_SHA}..."
+    git push origin main
+    DISPATCH_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    LINUX_RUN_ID=""
+    WIN_CUDA_RUN_ID=""
+
+    if [ "${NEED_LINUX_CI}" -eq 1 ]; then
+        echo "==> Dispatching linux-cuda.yml workflow on main..."
+        gh workflow run linux-cuda.yml --ref main
+    fi
+    if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+        echo "==> Dispatching windows-cuda.yml workflow on main..."
+        gh workflow run windows-cuda.yml --ref main
+    fi
+
+    find_workflow_run() {
+        local wf="$1"
+        local found=""
+        for _ in $(seq 1 30); do
+            found="$(gh run list --workflow="${wf}" --branch main --event workflow_dispatch --limit 10 \
+                --json databaseId,headSha,createdAt \
+                --jq "[.[] | select(.headSha == \"${FULL_SHA}\" and .createdAt >= \"${DISPATCH_TIME}\")][0].databaseId // empty")"
+            if [ -n "${found}" ]; then
+                printf '%s\n' "${found}"
+                return 0
+            fi
+            sleep 3
+        done
+        return 1
+    }
+
+    if [ "${NEED_LINUX_CI}" -eq 1 ]; then
+        LINUX_RUN_ID="$(find_workflow_run linux-cuda.yml)" || {
+            echo "ERROR: Could not locate dispatched linux-cuda.yml run for ${FULL_SHA}." >&2
+            exit 1
+        }
+    fi
+    if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+        WIN_CUDA_RUN_ID="$(find_workflow_run windows-cuda.yml)" || {
+            echo "ERROR: Could not locate dispatched windows-cuda.yml run for ${FULL_SHA}." >&2
+            exit 1
+        }
+    fi
+
+    if [ -n "${LINUX_RUN_ID}" ]; then
+        echo "==> Watching GitHub Actions run ${LINUX_RUN_ID} (linux-cuda.yml)..."
+        gh run watch "${LINUX_RUN_ID}" --exit-status
+        echo "==> Downloading linux-x86_64-cuda artifact from run ${LINUX_RUN_ID}..."
+        gh run download "${LINUX_RUN_ID}" --name linux-x86_64-cuda --dir dist
+        HAVE_LINUX_CUDA=1
+        verify_linux_cuda_artifact
+    fi
+    if [ -n "${WIN_CUDA_RUN_ID}" ]; then
+        echo "==> Watching GitHub Actions run ${WIN_CUDA_RUN_ID} (windows-cuda.yml)..."
+        gh run watch "${WIN_CUDA_RUN_ID}" --exit-status
+        echo "==> Downloading windows-x86_64-cuda artifact from run ${WIN_CUDA_RUN_ID}..."
+        gh run download "${WIN_CUDA_RUN_ID}" --name windows-x86_64-cuda --dir dist
+        HAVE_WINDOWS_CUDA=1
+        verify_windows_cuda_artifact
+    fi
+fi
+
+ASSETS=("${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}")
+if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
+    ASSETS+=("${LINUX_PKG}" "${LINUX_SUMS}")
+fi
+if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
+    ASSETS+=("${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}")
+fi
+
+echo "==> All ${#ASSETS[@]} release artifacts verified locally:"
+for sums_file in "${MAC_SUMS}" "${WIN_SUMS}"; do
+    cat "dist/${sums_file}"
+done
+if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
+    cat "dist/${LINUX_SUMS}"
+fi
+if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
+    cat "dist/${WIN_CUDA_SUMS}"
 fi
 
 echo "==> Creating draft GitHub Release ${TAG}..."
@@ -301,7 +550,7 @@ if ! [[ "${DRAFT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 
-for asset in "${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}"; do
+for asset in "${ASSETS[@]}"; do
     echo "==> Uploading ${asset} to draft release ${DRAFT_RELEASE_ID}..."
     gh api -X POST \
         "https://uploads.github.com/repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?name=${asset}" \
@@ -313,12 +562,12 @@ done
 echo "==> Verifying uploaded draft release assets..."
 ASSETS_JSON="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets")"
 ASSET_COUNT="$(printf '%s\n' "${ASSETS_JSON}" | jq 'length')"
-if [ "${ASSET_COUNT}" -ne 4 ]; then
-    echo "ERROR: Expected 4 assets on draft release ${DRAFT_RELEASE_ID}, found ${ASSET_COUNT}." >&2
+if [ "${ASSET_COUNT}" -ne "${#ASSETS[@]}" ]; then
+    echo "ERROR: Expected ${#ASSETS[@]} assets on draft release ${DRAFT_RELEASE_ID}, found ${ASSET_COUNT}." >&2
     exit 1
 fi
 
-for asset in "${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}"; do
+for asset in "${ASSETS[@]}"; do
     LOCAL_SIZE="$(stat -f%z "dist/${asset}")"
     REMOTE_INFO="$(printf '%s\n' "${ASSETS_JSON}" | jq -r --arg name "${asset}" '.[] | select(.name == $name) | "\(.state)\t\(.size)"')"
     if [ "${REMOTE_INFO}" != "uploaded	${LOCAL_SIZE}" ]; then

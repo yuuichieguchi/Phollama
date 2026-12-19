@@ -27,7 +27,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
-#include <unistd.h>
+#include "posix_compat.hpp"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -730,8 +730,8 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("Unknown argument for chat: " + arg);
                 }
             }
-            copts.interactive_tty = (::isatty(STDIN_FILENO) != 0 && ::isatty(STDOUT_FILENO) != 0);
-            copts.use_color = (::isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr);
+            copts.interactive_tty = (phollama::phollama_isatty(STDIN_FILENO) != 0 && phollama::phollama_isatty(STDOUT_FILENO) != 0);
+            copts.use_color = (phollama::phollama_isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr);
             auto backend = phollama::make_remote_chat_backend(rcfg);
             return phollama::run_chat_repl(*backend, copts);
         }
@@ -1052,7 +1052,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("--tui cannot be combined with --stdio");
             }
 
-            if (enable_tui && (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))) {
+            if (enable_tui && (!phollama::phollama_isatty(STDIN_FILENO) || !phollama::phollama_isatty(STDOUT_FILENO))) {
                 std::cerr << "Warning: --tui ignored because stdin/stdout is not an interactive TTY.\n";
                 enable_tui = false;
             }
@@ -1159,8 +1159,8 @@ int main(int argc, char** argv) {
                 if (!explicit_sampling.presence_penalty && ds.has_presence_penalty) copts.sampling.presence_penalty = ds.presence_penalty;
                 if (!explicit_sampling.frequency_penalty && ds.has_frequency_penalty) copts.sampling.frequency_penalty = ds.frequency_penalty;
             }
-            const bool stdin_is_tty = (::isatty(STDIN_FILENO) != 0);
-            const bool stdout_is_tty = (::isatty(STDOUT_FILENO) != 0);
+            const bool stdin_is_tty = (phollama::phollama_isatty(STDIN_FILENO) != 0);
+            const bool stdout_is_tty = (phollama::phollama_isatty(STDOUT_FILENO) != 0);
             if (force_interactive || (!has_prompt && stdin_is_tty)) {
                 if (!max_tokens_explicit) {
                     copts.sampling.max_tokens = 2048;

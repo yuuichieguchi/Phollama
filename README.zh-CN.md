@@ -18,7 +18,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 ## 安装
 
-在搭载 Apple Silicon 的 Mac 上执行以下命令。如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。Windows、Docker、从源码构建及更新说明请参见[更新与其他平台](#更新与其他平台)。
+在搭载 Apple Silicon 的 Mac 或 Linux x86_64（NVIDIA CUDA 12，仅需驱动，无需 CUDA Toolkit）上执行以下命令。如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。Windows、Docker、从源码构建及更新说明请参见[更新与其他平台](#更新与其他平台)。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
@@ -76,8 +76,8 @@ Phollama connect codex --url http://127.0.0.1:11435
 
 ## 更新与其他平台
 
-- **macOS** 可用 `Phollama update --check` 检查更新，再执行 `Phollama update` 安装更新。
-- **Windows x86-64** 使用 CPU 版本，可通过 [PowerShell 安装程序](install.ps1) 直接安装（更新时请先关闭 Phollama 再重新运行）。详见 [Windows 安装与构建指南](docs/WINDOWS.md)。
+- **macOS / Linux x86_64（CUDA 12）** 可用 `Phollama update --check` 检查更新，再执行 `Phollama update` 安装更新。Linux x86_64 预编译包已内置 `libcudart.so.12`、`libcublas.so.12` 和 `libcublasLt.so.12`，无需安装 CUDA Toolkit（仅需兼容 CUDA 12 的 NVIDIA 驱动）。
+- **Windows x86-64（CUDA 12 / CPU）** 可通过 [PowerShell 安装程序](install.ps1) 直接安装。检测到 NVIDIA GPU 驱动时会自动选择 CUDA 12 版本（仅需驱动，无需 CUDA Toolkit），否则安装 CPU 版本（可通过 `$env:PHOLLAMA_BACKEND` 指定 `'cuda'` 或 `'cpu'`；更新时请先关闭 Phollama 再重新运行）。详见 [Windows 安装与构建指南](docs/WINDOWS.md)。
 - **Docker** 用户可将模型放入 `~/.phollama/models`（或设置 `PHOLLAMA_MODELS`），然后在包含子模块的仓库中运行 `docker compose up --build -d`。
 
 ## 从源码构建

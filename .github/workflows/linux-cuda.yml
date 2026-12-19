@@ -1,0 +1,111 @@
+name: Linux x86-64 CUDA
+
+on:
+  push:
+    branches:
+      - feat/cuda-releases
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "Optional CMAKE_CUDA_ARCHITECTURES override (empty = full portable set)"
+        required: false
+        default: ""
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git \
+            build-essential \
+            cmake \
+            ninja-build \
+            libcurl4-openssl-dev \
+            file \
+            binutils \
+            ca-certificates \
+            curl \
+            python3
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory '*'
+
+      - name: Build, test, and package Linux x86-64 CUDA
+        shell: bash
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          set -euo pipefail
+          BUILD_ARGS=()
+          if [ -n "${CUDA_ARCHS}" ]; then
+            BUILD_ARGS+=("--cuda-archs" "${CUDA_ARCHS}")
+          fi
+          ./scripts/build-linux-cuda.sh "${BUILD_ARGS[@]}"
+          ./scripts/package-linux-cuda.sh
+
+          FILE_INFO="$(file build/linux-cuda/Phollama)"
+          echo "Binary format: ${FILE_INFO}"
+          echo "${FILE_INFO}" | grep -qE 'ELF 64-bit LSB.*x86-64'
+
+          ls -lh dist/Phollama-*-linux-x86_64-cuda.tar.gz*
+          (cd dist && sha256sum -c Phollama-*-linux-x86_64-cuda.tar.gz.sha256)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-cuda
+          path: |
+            dist/Phollama-*-linux-x86_64-cuda.tar.gz
+            dist/Phollama-*-linux-x86_64-cuda.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-cuda
+          path: dist
+
+      - name: Attach Linux CUDA assets if not already present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          PKG="Phollama-${TAG}-linux-x86_64-cuda.tar.gz"
+          SUMS="${PKG}.sha256"
+          (cd dist && sha256sum -c "${SUMS}")
+
+          EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+          if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
+            echo "Asset ${PKG} is already attached to release ${TAG}; skipping upload."
+            exit 0
+          fi
+
+          gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}"

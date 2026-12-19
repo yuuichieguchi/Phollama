@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef _WIN32
 #include <fcntl.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -22,7 +24,9 @@ extern char** environ;
 #endif
 #include <stdexcept>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 #if defined(__APPLE__)
@@ -265,7 +269,7 @@ void http_download_file(const std::string& url, const std::string& dest_path) {
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 900L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_file_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
 
@@ -284,6 +288,99 @@ void http_download_file(const std::string& url, const std::string& dest_path) {
 #endif
 
 #ifndef _WIN32
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+void extract_tar_gz_all(const std::string& archive_path, const std::string& dest_dir) {
+    // Reject absolute paths or parent-directory traversal entries before extracting.
+    {
+        std::string a = archive_path;
+        std::string tar_bin = "tar";
+        std::string list_flag = "-tzf";
+        char* list_argv[] = {
+            tar_bin.data(), list_flag.data(), a.data(), nullptr
+        };
+        int pfd[2]{};
+        if (::pipe(pfd) != 0) {
+            throw std::runtime_error("pipe() failed before tar listing");
+        }
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_addclose(&fa, pfd[0]);
+        posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&fa, pfd[1]);
+        pid_t pid = 0;
+        int sp_rc = ::posix_spawnp(&pid, "tar", &fa, nullptr, list_argv, environ);
+        posix_spawn_file_actions_destroy(&fa);
+        ::close(pfd[1]);
+        if (sp_rc != 0) {
+            ::close(pfd[0]);
+            throw std::runtime_error(std::string("Failed to spawn tar -tzf: ") + std::strerror(sp_rc));
+        }
+        std::string listing;
+        char buf[4096];
+        while (true) {
+            ssize_t n = ::read(pfd[0], buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            listing.append(buf, static_cast<size_t>(n));
+        }
+        ::close(pfd[0]);
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("waitpid(tar -tzf) failed");
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            throw std::runtime_error("tar listing failed for " + archive_path);
+        }
+        size_t pos = 0;
+        while (pos < listing.size()) {
+            size_t nl = listing.find('\n', pos);
+            std::string_view line = (nl == std::string::npos)
+                                        ? std::string_view(listing).substr(pos)
+                                        : std::string_view(listing).substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? listing.size() : nl + 1;
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (line.empty()) continue;
+            if (line.front() == '/' || line.front() == '\\') {
+                throw std::runtime_error("Refusing to extract archive with absolute path: " + std::string(line));
+            }
+            fs::path p(line);
+            for (const auto& part : p) {
+                if (part == "..") {
+                    throw std::runtime_error("Refusing to extract archive with path traversal: " + std::string(line));
+                }
+            }
+        }
+    }
+
+    std::string a = archive_path;
+    std::string d = dest_dir;
+    std::string tar_bin = "tar";
+    std::string flags = "-xzf";
+    std::string c_opt = "-C";
+    char* argv[] = {
+        tar_bin.data(), flags.data(), a.data(), c_opt.data(), d.data(), nullptr
+    };
+
+    pid_t pid = 0;
+    int sp_rc = ::posix_spawnp(&pid, "tar", nullptr, nullptr, argv, environ);
+    if (sp_rc != 0) {
+        throw std::runtime_error(std::string("Failed to spawn tar: ") + std::strerror(sp_rc));
+    }
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        throw std::runtime_error("waitpid(tar) failed");
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        throw std::runtime_error("tar extraction failed for " + archive_path);
+    }
+}
+#else
 void extract_tar_gz_member(const std::string& archive_path,
                            const std::string& dest_dir,
                            const std::string& member_name) {
@@ -312,25 +409,26 @@ void extract_tar_gz_member(const std::string& archive_path,
         throw std::runtime_error("tar extraction failed for " + archive_path);
     }
 }
+#endif
 
-void install_binary_atomic(const std::string& src_path, const std::string& target_path) {
+void install_file_atomic(const std::string& src_path, const std::string& target_path, mode_t mode) {
     fs::path tgt(target_path);
     fs::path dir = tgt.parent_path();
     if (dir.empty()) dir = fs::current_path();
 
     std::string staged_path =
-        (dir / (".Phollama.update." + std::to_string(static_cast<long>(::getpid())))).string();
+        (dir / ("." + tgt.filename().string() + ".update." + std::to_string(static_cast<long>(::getpid())))).string();
 
     int src_fd = ::open(src_path.c_str(), O_RDONLY);
     if (src_fd < 0) {
-        throw std::runtime_error("Cannot open extracted binary: " + src_path);
+        throw std::runtime_error("Cannot open extracted file: " + src_path);
     }
 
-    int dst_fd = ::open(staged_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int dst_fd = ::open(staged_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
     if (dst_fd < 0) {
         int err = errno;
         ::close(src_fd);
-        throw std::runtime_error("Cannot stage binary at '" + staged_path + "': " + std::strerror(err));
+        throw std::runtime_error("Cannot stage file at '" + staged_path + "': " + std::strerror(err));
     }
 
     char buf[65536];
@@ -357,7 +455,7 @@ void install_binary_atomic(const std::string& src_path, const std::string& targe
     }
 
     if (write_ok) {
-        (void)::fchmod(dst_fd, 0755);
+        (void)::fchmod(dst_fd, mode);
         (void)::fsync(dst_fd);
     }
     ::close(src_fd);
@@ -365,7 +463,7 @@ void install_binary_atomic(const std::string& src_path, const std::string& targe
 
     if (!write_ok) {
         ::unlink(staged_path.c_str());
-        throw std::runtime_error("Failed writing staged binary at " + staged_path);
+        throw std::runtime_error("Failed writing staged file at " + staged_path);
     }
 
     if (::rename(staged_path.c_str(), target_path.c_str()) != 0) {
@@ -374,6 +472,21 @@ void install_binary_atomic(const std::string& src_path, const std::string& targe
         throw std::runtime_error("Failed to replace '" + target_path + "': " + std::strerror(err));
     }
 }
+
+void install_binary_atomic(const std::string& src_path, const std::string& target_path) {
+    install_file_atomic(src_path, target_path, 0755);
+}
+
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+fs::path resolve_linux_cuda_lib_dir(const fs::path& bin_dir) {
+    if (bin_dir.filename() == "bin") {
+        fs::path parent = bin_dir.parent_path();
+        if (parent.empty()) parent = "/";
+        return parent / "lib" / "phollama";
+    }
+    return bin_dir / "lib";
+}
+#endif
 
 #endif
 } // namespace
@@ -598,10 +711,10 @@ UpdateResult run_self_update(
         if (on_status) on_status(msg);
     };
 
-#if !(defined(__APPLE__) && defined(__aarch64__))
+#if !((defined(__APPLE__) && defined(__aarch64__)) || (defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)))
     if (opts.download_base_url.empty()) {
         throw std::runtime_error(
-            "Prebuilt binaries are currently published for macOS Apple Silicon (Darwin arm64). "
+            "Prebuilt binaries are published for macOS Apple Silicon (arm64) and Linux x86_64 (CUDA). "
             "Please update via git pull && make -j.");
     }
 #endif
@@ -623,6 +736,25 @@ UpdateResult run_self_update(
             "'. Re-run with sudo (e.g., `sudo Phollama update`) or specify --target <writable_path>.");
     }
 
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+    const fs::path lib_dir = resolve_linux_cuda_lib_dir(tgt_dir);
+    {
+        fs::path probe = lib_dir;
+        std::error_code ec;
+        while (!probe.empty() && !fs::exists(probe, ec)) {
+            fs::path parent = probe.parent_path();
+            if (parent == probe) break;
+            probe = parent;
+        }
+        if (probe.empty()) probe = "/";
+        if (::access(probe.c_str(), W_OK) != 0) {
+            throw std::runtime_error(
+                "Permission denied writing runtime libraries to '" + lib_dir.string() +
+                "'. Re-run with sudo (e.g., `sudo Phollama update`) or specify --target <writable_path>.");
+        }
+    }
+#endif
+
     char tmpl[] = "/tmp/phollama_update_XXXXXX";
     char* tmp_c = ::mkdtemp(tmpl);
     if (!tmp_c) {
@@ -630,7 +762,13 @@ UpdateResult run_self_update(
     }
     ScopedTempDir tmp_guard(tmp_c);
 
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+    const std::string pkg_name = "Phollama-" + tag + "-linux-x86_64-cuda.tar.gz";
+    const std::string sums_name = pkg_name + ".sha256";
+#else
     const std::string pkg_name = "Phollama-" + tag + "-darwin-arm64.tar.gz";
+    const std::string sums_name = "SHA256SUMS.txt";
+#endif
     std::string base_dl = opts.download_base_url;
     while (!base_dl.empty() && base_dl.back() == '/') base_dl.pop_back();
     if (base_dl.empty()) {
@@ -638,7 +776,7 @@ UpdateResult run_self_update(
     }
 
     const std::string archive_path = (fs::path(tmp_guard.path) / pkg_name).string();
-    const std::string sums_url = base_dl + "/SHA256SUMS.txt";
+    const std::string sums_url = base_dl + "/" + sums_name;
     const std::string pkg_url = base_dl + "/" + pkg_name;
 
     notify("Downloading " + pkg_name + "...");
@@ -648,7 +786,7 @@ UpdateResult run_self_update(
     std::string sums_text = http_get_string(sums_url, false);
     std::string expected_sha = parse_sha256sums_for_file(sums_text, pkg_name);
     if (expected_sha.empty()) {
-        throw std::runtime_error("SHA256SUMS.txt does not contain an entry for " + pkg_name);
+        throw std::runtime_error(sums_name + " does not contain an entry for " + pkg_name);
     }
     std::string actual_sha = sha256_file_hex(archive_path);
     if (actual_sha != expected_sha) {
@@ -657,11 +795,33 @@ UpdateResult run_self_update(
     }
 
     notify("Extracting and installing to " + res.target_path + "...");
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+    extract_tar_gz_all(archive_path, tmp_guard.path);
+    std::string extracted_bin = (fs::path(tmp_guard.path) / "Phollama").string();
+    if (!fs::exists(extracted_bin)) {
+        throw std::runtime_error("Extracted archive did not contain 'Phollama' binary");
+    }
+    fs::path extracted_lib = fs::path(tmp_guard.path) / "lib";
+    if (fs::exists(extracted_lib) && fs::is_directory(extracted_lib)) {
+        std::error_code ec;
+        fs::create_directories(lib_dir, ec);
+        if (ec) {
+            throw std::runtime_error("Failed to create runtime library directory '" + lib_dir.string() + "': " + ec.message());
+        }
+        for (const auto& entry : fs::directory_iterator(extracted_lib)) {
+            if (!entry.is_regular_file()) continue;
+            const std::string fname = entry.path().filename().string();
+            if (fname.find(".so") == std::string::npos) continue;
+            install_file_atomic(entry.path().string(), (lib_dir / fname).string(), 0644);
+        }
+    }
+#else
     extract_tar_gz_member(archive_path, tmp_guard.path, "Phollama");
     std::string extracted_bin = (fs::path(tmp_guard.path) / "Phollama").string();
     if (!fs::exists(extracted_bin)) {
         throw std::runtime_error("Extracted archive did not contain 'Phollama' binary");
     }
+#endif
 
     install_binary_atomic(extracted_bin, res.target_path);
     res.updated = true;

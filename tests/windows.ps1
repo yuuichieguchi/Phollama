@@ -1,18 +1,28 @@
 # Exercise the actual installer against the CI artifact before publication.
+param(
+    [string]$Artifact = 'phollama-windows-x86_64.zip'
+)
 $ErrorActionPreference = 'Stop'
 $testTag = 'v' + (Get-Content -Raw "$PSScriptRoot/../VERSION").Trim()
 if ($env:GITHUB_EVENT_NAME -eq 'release' -and $env:GITHUB_REF_NAME -ne $testTag) {
     throw 'The release tag does not match VERSION.'
 }
-$zipName = 'phollama-windows-x86_64.zip'
+$zipName = $Artifact
+$isCuda = ($zipName -like '*-cuda.zip')
 $dist = (Resolve-Path "$PSScriptRoot/../dist").Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 $previousPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $previousLocal = $env:LOCALAPPDATA
 $previousModels = $env:PHOLLAMA_MODELS
+$previousBackend = $env:PHOLLAMA_BACKEND
 $previousProcessPath = $env:Path
 $env:LOCALAPPDATA = $root
 $env:PHOLLAMA_MODELS = Join-Path $root 'models'
+if ($isCuda) {
+    $env:PHOLLAMA_BACKEND = 'cuda'
+} else {
+    $env:PHOLLAMA_BACKEND = 'cpu'
+}
 $server = $null
 $scenario = 'missing'
 function Invoke-RestMethod {
@@ -36,7 +46,7 @@ try {
             & $installer
             throw 'Installer accepted invalid assets'
         } catch {
-            if ($scenario -eq 'missing' -and $_ -notmatch 'no complete Windows package') { throw }
+            if ($scenario -eq 'missing' -and $_ -notmatch 'no complete Windows') { throw }
             if ($scenario -eq 'corrupt' -and $_ -notmatch 'SHA-256 mismatch') { throw }
         }
     }
@@ -46,8 +56,16 @@ try {
     }
     $scenario = 'valid'
     & $installer
-    $exe = Join-Path $root 'Phollama\bin\Phollama.exe'
+    $binDir = Join-Path $root 'Phollama\bin'
+    $exe = Join-Path $binDir 'Phollama.exe'
     if ((Get-Command Phollama.exe).Source -ne $exe) { throw 'Installed program is not on PATH' }
+    if ($isCuda) {
+        foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $binDir $dll))) {
+                throw "Missing CUDA runtime DLL in install dir: $dll"
+            }
+        }
+    }
     & $exe doctor --json | ConvertFrom-Json | Out-Null
     if ($LASTEXITCODE) { throw 'doctor failed' }
     & $exe init-toy --out "$root/toy.phuf" --quant q8_0
@@ -81,6 +99,7 @@ try {
     if ($IsWindows) { [Environment]::SetEnvironmentVariable('Path', $previousPath, 'User') }
     $env:LOCALAPPDATA = $previousLocal
     $env:PHOLLAMA_MODELS = $previousModels
+    $env:PHOLLAMA_BACKEND = $previousBackend
     $env:Path = $previousProcessPath
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

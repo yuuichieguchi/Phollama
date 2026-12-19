@@ -10,7 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
-#include <sys/stat.h>
+#include "posix_compat.hpp"
 
 namespace phollama {
 
@@ -27,11 +27,46 @@ std::string filename_stem(const std::string& path) {
 }
 
 uint64_t get_file_size(const std::string& path) {
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    PhollamaStat st {};
+    if (phollama_stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
         return 0;
     }
     return static_cast<uint64_t>(st.st_size);
+}
+
+uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t d) {
+#if defined(__SIZEOF_INT128__)
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) / d);
+#else
+    auto mul64x64 = [](uint64_t x, uint64_t y, uint64_t& hi, uint64_t& lo) {
+        const uint64_t x0 = x & 0xFFFFFFFFULL;
+        const uint64_t x1 = x >> 32;
+        const uint64_t y0 = y & 0xFFFFFFFFULL;
+        const uint64_t y1 = y >> 32;
+        const uint64_t p00 = x0 * y0;
+        const uint64_t p01 = x0 * y1;
+        const uint64_t p10 = x1 * y0;
+        const uint64_t p11 = x1 * y1;
+        const uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+        lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+        hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    };
+    uint64_t hi = 0, lo = 0;
+    mul64x64(a, b, hi, lo);
+    if (hi == 0) return lo / d;
+    uint64_t q = 0;
+    uint64_t rem = hi % d;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t bit = (lo >> i) & 1ULL;
+        const bool carry = (rem >> 63) != 0;
+        rem = (rem << 1) | bit;
+        if (carry || rem >= d) {
+            rem -= d;
+            q |= (1ULL << i);
+        }
+    }
+    return q;
+#endif
 }
 
 template <typename T>
@@ -395,7 +430,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     }
 
     const uint64_t moe_weight_bytes = (total_params > 0 && moe_params > 0)
-        ? static_cast<uint64_t>((static_cast<unsigned __int128>(total_file_bytes) * moe_params) / total_params)
+        ? mul_div_u64(total_file_bytes, moe_params, total_params)
         : 0ULL;
 
     ModelMetadata meta;
@@ -422,8 +457,8 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
 } // namespace
 
 ModelFormat detect_model_format(const std::string& path) {
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0) {
+    PhollamaStat st {};
+    if (phollama_stat(path.c_str(), &st) != 0) {
         return ModelFormat::Unknown;
     }
     if (S_ISDIR(st.st_mode)) {

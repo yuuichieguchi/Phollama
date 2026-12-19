@@ -2,11 +2,11 @@
 #include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
-#include <dirent.h>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
-#include <sys/stat.h>
+#include "posix_compat.hpp"
 
 namespace phollama {
 
@@ -81,25 +81,24 @@ void collect_model_files(const std::string& dir_path, bool recursive, std::vecto
         return;
     }
 
-    DIR* dir = ::opendir(dir_path.c_str());
-    if (!dir) return;
-
     std::vector<std::string> subdirs;
     std::vector<std::string> files;
 
-    while (dirent* ent = ::readdir(dir)) {
-        std::string name = ent->d_name;
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::path(dir_path), ec)) {
+        if (ec) break;
+        std::string name = ent.path().filename().string();
         if (name == "." || name == ".." || (!name.empty() && name[0] == '.')) continue;
         if (is_ollama_root &&
             (name == "blobs" || name == "manifests" || name == "manifests-v2" || name == "metadata")) {
             continue;
         }
         std::string full = dir_path;
-        if (!full.empty() && full.back() != '/') full.push_back('/');
+        if (!full.empty() && full.back() != '/' && full.back() != '\\') full.push_back('/');
         full += name;
 
-        struct stat st {};
-        if (::stat(full.c_str(), &st) != 0) continue;
+        PhollamaStat st {};
+        if (phollama_stat(full.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
             if (is_ollama_models_root(full) || is_huggingface_safetensors_dir(full)) {
                 subdirs.push_back(full);
@@ -113,7 +112,6 @@ void collect_model_files(const std::string& dir_path, bool recursive, std::vecto
             }
         }
     }
-    ::closedir(dir);
 
     std::sort(files.begin(), files.end());
     std::sort(subdirs.begin(), subdirs.end());
@@ -280,8 +278,8 @@ std::string ModelRegistry::register_external_engine(std::shared_ptr<InferenceEng
 }
 
 size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive) {
-    struct stat st {};
-    if (::stat(dir_path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+    PhollamaStat st {};
+    if (phollama_stat(dir_path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
         throw std::runtime_error("Models directory does not exist: " + dir_path);
     }
 

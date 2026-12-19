@@ -1068,7 +1068,7 @@ void test_gbnf_grammar_and_tool_enforcement(const std::string& tmp_dir) {
     create_toy_gguf_llama_model(gguf_path, 314);
 
     phollama::EngineLoadOptions lopts;
-    lopts.context_size = 512;
+    lopts.context_size = 1024;
     lopts.n_parallel = 2;
     auto reg = std::make_shared<phollama::ModelRegistry>(lopts, 2);
     reg->register_model(gguf_path, "toy-gbnf", true);
@@ -1081,7 +1081,7 @@ void test_gbnf_grammar_and_tool_enforcement(const std::string& tmp_dir) {
         std::string body = R"({
             "model": "toy-gbnf",
             "messages": [{"role": "user", "content": "Return status"}],
-            "max_tokens": 96,
+            "max_tokens": 384,
             "temperature": 0.0,
             "response_format": {
                 "type": "json_schema",
@@ -1112,7 +1112,7 @@ void test_gbnf_grammar_and_tool_enforcement(const std::string& tmp_dir) {
         std::string body = R"({
             "model": "toy-gbnf",
             "messages": [{"role": "user", "content": "Call tool"}],
-            "max_tokens": 128,
+            "max_tokens": 512,
             "temperature": 0.0,
             "tools": [{
                 "type": "function",
@@ -4543,9 +4543,22 @@ void test_self_updater(const std::string& tmp_dir) {
             std::ofstream ofs(stage_dir + "/Phollama", std::ios::binary);
             ofs << new_payload;
         }
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+        const std::string pkg_name = "Phollama-v9.9.9-linux-x86_64-cuda.tar.gz";
+        const std::string sums_name = pkg_name + ".sha256";
+        std::filesystem::create_directories(stage_dir + "/lib");
+        const std::string fake_so_payload = "FAKE_CUDA_SO_V999";
+        {
+            std::ofstream ofs(stage_dir + "/lib/libcudart.so.12", std::ios::binary);
+            ofs << fake_so_payload;
+        }
+        std::string tar_cmd = "tar -C \"" + stage_dir + "\" -czf \"" + dl_dir + "/" + pkg_name + "\" Phollama lib/libcudart.so.12";
+#else
         const std::string pkg_name = "Phollama-v9.9.9-darwin-arm64.tar.gz";
+        const std::string sums_name = "SHA256SUMS.txt";
+        std::string tar_cmd = "tar -C \"" + stage_dir + "\" -czf \"" + dl_dir + "/" + pkg_name + "\" Phollama";
+#endif
         const std::string pkg_path = dl_dir + "/" + pkg_name;
-        std::string tar_cmd = "tar -C \"" + stage_dir + "\" -czf \"" + pkg_path + "\" Phollama";
         CHECK(std::system(tar_cmd.c_str()) == 0);
 
         std::string pkg_sha = phollama::sha256_file_hex(pkg_path);
@@ -4579,9 +4592,9 @@ void test_self_updater(const std::string& tmp_dir) {
             CHECK(cur == "OLD_BINARY");
         }
 
-        // 3b. Tampered SHA256SUMS.txt -> must reject and leave target untouched
+        // 3b. Tampered checksum file -> must reject and leave target untouched
         {
-            std::ofstream ofs(dl_dir + "/SHA256SUMS.txt", std::ios::binary);
+            std::ofstream ofs(dl_dir + "/" + sums_name, std::ios::binary);
             ofs << "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  " << pkg_name << "\n";
         }
         opts.check_only = false;
@@ -4598,9 +4611,9 @@ void test_self_updater(const std::string& tmp_dir) {
             CHECK(cur == "OLD_BINARY");
         }
 
-        // 3c. Valid SHA256SUMS.txt -> atomically replaces target with 0755 permissions
+        // 3c. Valid checksum file -> atomically replaces target with 0755 permissions
         {
-            std::ofstream ofs(dl_dir + "/SHA256SUMS.txt", std::ios::binary);
+            std::ofstream ofs(dl_dir + "/" + sums_name, std::ios::binary);
             ofs << pkg_sha << "  " << pkg_name << "\n";
         }
         auto upd = phollama::run_self_update(opts);
@@ -4614,6 +4627,13 @@ void test_self_updater(const std::string& tmp_dir) {
         struct stat st{};
         CHECK(::stat(target_bin.c_str(), &st) == 0);
         CHECK((st.st_mode & 0111) != 0);
+#if defined(__linux__) && defined(__x86_64__) && defined(PHOLLAMA_HAS_CUDA)
+        {
+            std::ifstream ifs(upd_dir + "/lib/libcudart.so.12", std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(cur == fake_so_payload);
+        }
+#endif
 
         // 4. check_for_update() (newer vs older) + HttpServer GET /v1/update + WebUI sidebar assertions
         std::string newer_json = upd_dir + "/release_newer.json";

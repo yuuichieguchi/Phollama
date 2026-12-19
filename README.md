@@ -18,7 +18,7 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ## Installation
 
-Install on an Apple Silicon Mac. For Windows, Linux, Docker and updates, see [Updating and other platforms](#updating-and-other-platforms).
+Install on an Apple Silicon Mac or Linux x86_64 (NVIDIA CUDA 12 driver-only, no CUDA Toolkit required). For Windows, Docker, source builds and updates, see [Updating and other platforms](#updating-and-other-platforms).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
@@ -144,17 +144,19 @@ Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical cont
 
 Use the [Installation](#installation) command above. If it prints an instruction to update `PATH`, run that command before starting Phollama. Set `PHOLLAMA_VERSION` or `PHOLLAMA_INSTALL_DIR` to override the release or installation directory.
 
-Run `Phollama update --check` to check for a new version and `Phollama update` to install it. Restart running servers to use the new executable.
+Run `Phollama update --check` to check for a new version and `Phollama update` to install it (supported on Apple Silicon macOS and prebuilt Linux x86_64 CUDA). Restart running servers to use the new executable.
+
+On Linux x86_64, the prebuilt CUDA 12 archive bundles `libcudart.so.12`, `libcublas.so.12`, and `libcublasLt.so.12`, so only a CUDA 12 compatible NVIDIA driver is required (no CUDA Toolkit). `install.sh` places the binary in `${INSTALL_DIR}` and the runtime libraries in the sibling `lib/phollama/` directory (or `${INSTALL_DIR}/lib/` for non-`bin` directories).
 
 ### Windows x86-64
 
-The native Windows build uses the CPU. Install the latest Windows x86-64 release from PowerShell, and close Phollama before rerunning the installer to update.
+Install the latest Windows x86-64 release from PowerShell. When an NVIDIA GPU driver is detected and the release includes the CUDA 12 package (`phollama-windows-x86_64-cuda.zip`, driver-only, no CUDA Toolkit required), `install.ps1` selects it automatically; otherwise it installs the CPU package. Set `$env:PHOLLAMA_BACKEND = 'cuda'` or `'cpu'` to override, and close Phollama before rerunning the installer to update.
 
 ```powershell
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-See [Windows build and testing](docs/WINDOWS.md) to build the executable from source.
+See [Windows build and testing](docs/WINDOWS.md) to build CPU or CUDA executables from source.
 
 ### Linux and macOS source builds
 

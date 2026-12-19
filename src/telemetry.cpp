@@ -19,7 +19,7 @@
 #include <sys/sysctl.h>
 #endif
 
-#include <unistd.h>
+#include "posix_compat.hpp"
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
@@ -601,6 +601,23 @@ ScopedStderrCapture::ScopedStderrCapture() {
 #endif
         return;
     }
+#ifdef _WIN32
+    saved_stderr_fd_ = ::_dup(STDERR_FILENO);
+    if (saved_stderr_fd_ < 0) {
+        ::_close(pipefd[0]);
+        ::_close(pipefd[1]);
+        return;
+    }
+    std::fflush(stderr);
+    if (::_dup2(pipefd[1], STDERR_FILENO) < 0) {
+        ::_close(saved_stderr_fd_);
+        saved_stderr_fd_ = -1;
+        ::_close(pipefd[0]);
+        ::_close(pipefd[1]);
+        return;
+    }
+    ::_close(pipefd[1]);
+#else
     saved_stderr_fd_ = ::dup(STDERR_FILENO);
     if (saved_stderr_fd_ < 0) {
         ::close(pipefd[0]);
@@ -616,6 +633,7 @@ ScopedStderrCapture::ScopedStderrCapture() {
         return;
     }
     ::close(pipefd[1]);
+#endif
     pipe_read_fd_ = pipefd[0];
     active_ = true;
     set_log_capture_enabled(true);
@@ -624,7 +642,11 @@ ScopedStderrCapture::ScopedStderrCapture() {
         std::string partial;
         char buf[1024];
         while (true) {
+#ifdef _WIN32
+            ssize_t n = ::_read(rfd, buf, sizeof(buf));
+#else
             ssize_t n = ::read(rfd, buf, sizeof(buf));
+#endif
             if (n < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -647,7 +669,11 @@ ScopedStderrCapture::ScopedStderrCapture() {
         if (!partial.empty()) {
             push_engine_log(partial);
         }
+#ifdef _WIN32
+        ::_close(rfd);
+#else
         ::close(rfd);
+#endif
     });
 }
 
@@ -656,8 +682,13 @@ ScopedStderrCapture::~ScopedStderrCapture() {
     if (active_) {
         std::fflush(stderr);
         if (saved_stderr_fd_ >= 0) {
+#ifdef _WIN32
+            ::_dup2(saved_stderr_fd_, STDERR_FILENO);
+            ::_close(saved_stderr_fd_);
+#else
             ::dup2(saved_stderr_fd_, STDERR_FILENO);
             ::close(saved_stderr_fd_);
+#endif
             saved_stderr_fd_ = -1;
         }
         if (reader_thread_.joinable()) {

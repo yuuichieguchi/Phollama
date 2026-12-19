@@ -3,7 +3,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <stdexcept>
-#include <unistd.h>
+#include "posix_compat.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -57,11 +57,11 @@ inline int poll_sockets(pollfd* fds, unsigned count, int timeout) {
     return socket_result(WSAPoll(fds, count, timeout));
 }
 inline ssize_t stream_read(Socket fd, char* buf, size_t len) {
-    if (fd == STDIN_FILENO) return _read(fd, buf, len);
+    if (fd == STDIN_FILENO) return _read(static_cast<int>(fd), buf, static_cast<unsigned int>(len));
     return socket_recv(fd, buf, len, 0);
 }
 inline ssize_t stream_write(Socket fd, const char* buf, size_t len) {
-    if (fd == STDOUT_FILENO) return _write(fd, buf, len);
+    if (fd == STDOUT_FILENO) return _write(static_cast<int>(fd), buf, static_cast<unsigned int>(len));
     return socket_send(fd, buf, len, 0);
 }
 inline void set_timeout(Socket fd, int option, int seconds) {

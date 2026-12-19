@@ -81,21 +81,27 @@ target_compile_definitions(phollama_core PUBLIC
     PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
     PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
 )
-target_compile_options(phollama_core PRIVATE -Wall -Wextra -Wpedantic)
+if(MSVC)
+    target_compile_options(phollama_core PRIVATE /W3 /utf-8 /bigobj /wd4244 /wd4267 /wd4996)
+else()
+    target_compile_options(phollama_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if(WIN32)
     target_compile_definitions(phollama_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 _FILE_OFFSET_BITS=64)
-    target_link_libraries(phollama_core PUBLIC ws2_32)
+    target_link_libraries(phollama_core PUBLIC ws2_32 psapi)
 endif()
 
 if(APPLE)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
     target_link_libraries(phollama_core PUBLIC "-framework Accelerate" "-framework CoreFoundation")
 elseif(UNIX)
-    find_package(ICU COMPONENTS uc QUIET)
-    if(ICU_FOUND)
-        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_ICU=1)
-        target_link_libraries(phollama_core PUBLIC ICU::uc)
+    if(NOT PHOLLAMA_PORTABLE_BUILD)
+        find_package(ICU COMPONENTS uc QUIET)
+        if(ICU_FOUND)
+            target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_ICU=1)
+            target_link_libraries(phollama_core PUBLIC ICU::uc)
+        endif()
     endif()
     if(NOT CMAKE_CROSSCOMPILING AND NOT PHOLLAMA_PORTABLE_BUILD)
         include(CheckCXXCompilerFlag)
@@ -167,6 +173,12 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     endif()
     if(PHOLLAMA_ENABLE_CUDA)
         set(GGML_CUDA ON CACHE BOOL "" FORCE)
+        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_CUDA=1)
+        if(PHOLLAMA_PORTABLE_BUILD)
+            set(GGML_CUDA_NO_VMM ON CACHE BOOL "" FORCE)
+            set(GGML_CUDA_NCCL OFF CACHE BOOL "" FORCE)
+            set(GGML_CUDA_COMPRESSION_MODE "size" CACHE STRING "" FORCE)
+        endif()
     endif()
     if(PHOLLAMA_ENABLE_VULKAN)
         set(GGML_VULKAN ON CACHE BOOL "" FORCE)
@@ -185,6 +197,13 @@ endif()
 add_executable(Phollama src/main.cpp)
 target_link_libraries(Phollama PRIVATE phollama_core)
 set_target_properties(Phollama PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_CUDA AND PHOLLAMA_PORTABLE_BUILD)
+    set_target_properties(Phollama PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN/../lib/phollama:\$ORIGIN"
+    )
+    target_link_options(Phollama PRIVATE -Wl,--disable-new-dtags)
+endif()
 
 enable_testing()
 if(WIN32)
@@ -198,4 +217,11 @@ set_target_properties(phollama_tests PROPERTIES
     OUTPUT_NAME test_all
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
+if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_CUDA AND PHOLLAMA_PORTABLE_BUILD)
+    set_target_properties(phollama_tests PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN/../lib/phollama:\$ORIGIN"
+    )
+    target_link_options(phollama_tests PRIVATE -Wl,--disable-new-dtags)
+endif()
 add_test(NAME phollama_tests COMMAND phollama_tests $<TARGET_FILE:Phollama>)

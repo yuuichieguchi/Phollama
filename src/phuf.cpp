@@ -13,8 +13,7 @@
 #else
 #include <sys/mman.h>
 #endif
-#include <sys/stat.h>
-#include <unistd.h>
+#include "posix_compat.hpp"
 
 namespace phollama {
 
@@ -60,13 +59,13 @@ std::string read_text_file(const std::string& path) {
 }
 
 bool file_exists(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    PhollamaStat st {};
+    return phollama_stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 bool is_directory(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    PhollamaStat st {};
+    return phollama_stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 float bf16_to_fp32(uint16_t b) {
@@ -217,7 +216,11 @@ void PhufFile::close() {
         unmap_file(mmap_addr_, mmap_size_);
     }
     if (fd_ >= 0) {
+#ifdef _WIN32
+        ::_close(fd_);
+#else
         ::close(fd_);
+#endif
     }
     fd_ = -1;
     mmap_addr_ = nullptr;
@@ -232,20 +235,32 @@ void PhufFile::open(const std::string& path) {
         throw std::runtime_error("'" + path + "' is a directory; run 'Phollama convert --in " + path +
                                  " --out model.phuf' first");
     }
+#ifdef _WIN32
+    fd_ = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
+#else
     fd_ = ::open(path.c_str(), O_RDONLY);
+#endif
     if (fd_ < 0) {
         throw std::runtime_error("Failed to open PHUF file: " + path);
     }
-    struct stat st {};
-    if (::fstat(fd_, &st) != 0 || st.st_size < 16) {
+    PhollamaStat st {};
+    if (phollama_fstat(fd_, &st) != 0 || st.st_size < 16) {
+#ifdef _WIN32
+        ::_close(fd_);
+#else
         ::close(fd_);
+#endif
         fd_ = -1;
         throw std::runtime_error("Invalid or empty PHUF file: " + path);
     }
     mmap_size_ = static_cast<size_t>(st.st_size);
     mmap_addr_ = map_readonly(fd_, mmap_size_);
     if (mmap_addr_ == nullptr) {
+#ifdef _WIN32
+        ::_close(fd_);
+#else
         ::close(fd_);
+#endif
         fd_ = -1;
         mmap_addr_ = nullptr;
         throw std::runtime_error("mmap failed for PHUF file: " + path);
@@ -649,17 +664,29 @@ void convert_safetensors_dir_to_phuf(const std::string& in_dir,
     }
 
     // mmap SafeTensors file: [8-byte uint64 LE header_len][JSON header][raw tensor buffers]
+#ifdef _WIN32
+    int fd = ::_open(st_path.c_str(), _O_RDONLY | _O_BINARY);
+#else
     int fd = ::open(st_path.c_str(), O_RDONLY);
+#endif
     if (fd < 0) throw std::runtime_error("Failed to open " + st_path);
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size < 8) {
+    PhollamaStat st {};
+    if (phollama_fstat(fd, &st) != 0 || st.st_size < 8) {
+#ifdef _WIN32
+        ::_close(fd);
+#else
         ::close(fd);
+#endif
         throw std::runtime_error("Invalid safetensors file: " + st_path);
     }
     size_t file_size = static_cast<size_t>(st.st_size);
     void* addr = map_readonly(fd, file_size);
     if (addr == nullptr) {
+#ifdef _WIN32
+        ::_close(fd);
+#else
         ::close(fd);
+#endif
         throw std::runtime_error("mmap failed on " + st_path);
     }
 
@@ -719,12 +746,20 @@ void convert_safetensors_dir_to_phuf(const std::string& in_dir,
         }
     } catch (...) {
         unmap_file(addr, file_size);
+#ifdef _WIN32
+        ::_close(fd);
+#else
         ::close(fd);
+#endif
         throw;
     }
 
     unmap_file(addr, file_size);
+#ifdef _WIN32
+    ::_close(fd);
+#else
     ::close(fd);
+#endif
 
     write_phuf_file(out_path, cfg, tok, raw_tensors, target_dtype);
 }

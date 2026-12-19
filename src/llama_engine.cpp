@@ -20,7 +20,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
+#include "posix_compat.hpp"
 #include <thread>
 
 #if defined(__APPLE__)
@@ -271,8 +271,8 @@ std::string filename_stem(const std::string& path) {
 }
 
 uint64_t get_file_size_bytes(const std::string& path) {
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    PhollamaStat st {};
+    if (phollama_stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
     return static_cast<uint64_t>(st.st_size);
 }
 
@@ -522,9 +522,9 @@ llama_sampler* resolve_draft_filter_chain(const llama_vocab* target_vocab,
 
 std::string read_small_regular_file(const std::string& path, size_t max_bytes = 1024 * 1024) {
     if (path.empty()) return "";
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        static_cast<size_t>(st.st_size) > max_bytes) {
+    PhollamaStat st{};
+    if (phollama_stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<uint64_t>(st.st_size) > max_bytes) {
         return "";
     }
     std::ifstream ifs(path, std::ios::binary);
@@ -902,8 +902,8 @@ bool LlamaEngine::prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, v
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
     if (!opts_.draft_model_path.empty()) {
-        struct stat st {};
-        if (::stat(opts_.draft_model_path.c_str(), &st) != 0) {
+        PhollamaStat st {};
+        if (phollama_stat(opts_.draft_model_path.c_str(), &st) != 0) {
             throw std::runtime_error("Draft model path does not exist: " + opts_.draft_model_path);
         }
     }

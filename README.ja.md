@@ -20,8 +20,8 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 ## インストール
 
-Apple Silicon 搭載の Mac では、次のコマンドでインストールします。
-インストーラーが `PATH` の設定方法を表示した場合は、そのコマンドも実行してください。Windows、Docker、ソースビルド、更新については [その他の環境と更新](#その他の環境と更新) を参照してください。
+Apple Silicon搭載のMacおよびLinux x86_64（NVIDIA CUDA 12対応、ドライバのみでCUDA Toolkit不要）では、次のコマンドでインストールします。
+インストーラーが`PATH`の設定方法を表示した場合は、そのコマンドも実行してください。Windows、Docker、ソースビルド、更新については[その他の環境と更新](#その他の環境と更新)を参照してください。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
@@ -103,8 +103,8 @@ LAN に公開する場合は `--access lan` を指定します。
 
 ## その他の環境と更新
 
-- **macOS** では `Phollama update --check` で更新の有無を確認し、`Phollama update` で更新します。
-- **Windows x86-64** 向けは CPU 版です。PowerShell から [インストーラー](install.ps1) でインストールできます（更新時は Phollama を終了して再実行）。詳しくは [Windows 版のインストールとビルド](docs/WINDOWS.md) を参照してください。
+- **macOS・Linux x86_64（CUDA 12）**では`Phollama update --check`で更新の有無を確認し、`Phollama update`で更新します。Linux x86_64のビルド済みパッケージには`libcudart.so.12`、`libcublas.so.12`、`libcublasLt.so.12`が同梱されているため、CUDA Toolkitの導入は不要です（CUDA 12対応NVIDIAドライバのみ必要）。
+- **Windows x86-64（CUDA 12 / CPU）**ではPowerShellから[インストーラー](install.ps1)でインストールできます。NVIDIA GPUドライバが検出された場合はCUDA 12版（CUDA Toolkit不要、ドライバのみ）を自動選択し、それ以外はCPU版を入れます（`$env:PHOLLAMA_BACKEND`で`'cuda'`/`'cpu'`を明示指定可能。更新時はPhollamaを終了して再実行）。詳しくは[Windows版のインストールとビルド](docs/WINDOWS.md)を参照してください。
 - **Docker** では、`~/.phollama/models`（または `PHOLLAMA_MODELS`）にモデルを置き、サブモジュールを含めて取得したリポジトリで `docker compose up --build -d` を実行します。
 
 macOS と Linux でソースからビルドするには、Git、Make、CMake 3.20 以降、C++20 対応コンパイラ、libcurl の開発用ファイルを用意します。

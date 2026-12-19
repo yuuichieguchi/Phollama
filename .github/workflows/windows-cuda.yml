@@ -1,0 +1,133 @@
+name: Windows x86-64 CUDA
+
+on:
+  push:
+    branches:
+      - feat/cuda-releases
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "Optional CMAKE_CUDA_ARCHITECTURES override (empty = full portable set)"
+        required: false
+        default: ""
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install CUDA 12.4 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaDir = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4'
+          New-Item -ItemType Directory -Force -Path $cudaDir | Out-Null
+          $tmp = Join-Path $env:RUNNER_TEMP 'cuda-12.4'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $zips = @(
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.4.131-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.4.5.8-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.4.127-archive.zip',
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.4.127-archive.zip'
+          )
+          foreach ($url in $zips) {
+            $name = Split-Path $url -Leaf
+            $out = Join-Path $tmp $name
+            Write-Host "Downloading $name..."
+            & curl.exe -fsSL --retry 3 -o $out $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $url" }
+            $ext = Join-Path $tmp ([IO.Path]::GetFileNameWithoutExtension($name))
+            New-Item -ItemType Directory -Force -Path $ext | Out-Null
+            & 7z x -y "-o$ext" $out | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $out" }
+            $inner = Get-ChildItem -LiteralPath $ext -Directory | Select-Object -First 1
+            & robocopy $inner.FullName $cudaDir /E /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $name (exit $LASTEXITCODE)" }
+            $global:LASTEXITCODE = 0
+          }
+          "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cudaDir\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V12_4=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Build and package Windows x86-64 CUDA
+        shell: cmd
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if defined CUDA_ARCHS (
+            pwsh -NoProfile -File scripts/build-windows-cuda.ps1 -CudaArchs "%CUDA_ARCHS%"
+          ) else (
+            pwsh -NoProfile -File scripts/build-windows-cuda.ps1
+          )
+          if errorlevel 1 exit /b %errorlevel%
+          pwsh -NoProfile -File scripts/package-windows-cuda.ps1
+          if errorlevel 1 exit /b %errorlevel%
+
+      - name: Smoke-test Windows CUDA installer and server
+        shell: pwsh
+        run: ./tests/windows.ps1 -Artifact phollama-windows-x86_64-cuda.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-cuda
+          path: |
+            dist/phollama-windows-x86_64-cuda.zip
+            dist/phollama-windows-x86_64-cuda.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64-cuda
+          path: dist
+
+      - name: Attach Windows CUDA assets if not already present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          PKG="phollama-windows-x86_64-cuda.zip"
+          SUMS="${PKG}.sha256"
+          (cd dist && sha256sum -c "${SUMS}")
+
+          EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+          if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
+            echo "Asset ${PKG} is already attached to release ${TAG}; skipping upload."
+            exit 0
+          fi
+
+          gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}"
