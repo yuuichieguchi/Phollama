@@ -154,7 +154,75 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               uint64_t total_ram_bytes,
                                               std::string_view arch = "");
 
+struct UmaKvLayerSpec {
+    uint32_t n_head_kv = 0;
+    uint32_t head_dim_k = 0;
+    uint32_t head_dim_v = 0;
+    uint32_t swa_window = 0; // 0 = full attention (non-SWA)
+};
+
+struct UmaKvComputeReserveInput {
+    std::vector<UmaKvLayerSpec> layers;
+    uint32_t n_ctx_total = 4096;
+    uint32_t n_batch = 512;
+    uint32_t n_parallel = 1;
+    uint32_t type_k = 1; // GGML_TYPE_F16 = 1, Q8_0 = 8, Q4_0 = 2, etc.
+    uint32_t type_v = 1;
+    uint32_t n_embd = 0;
+    uint32_t n_ff = 0;
+    uint32_t n_head = 0;
+    uint32_t head_dim_k = 0;
+    uint32_t vocab_size = 0;
+};
+
+struct UmaKvComputeReserveResult {
+    uint64_t kv_cache_bytes = 0;
+    uint64_t compute_buffer_bytes = 0;
+};
+
+UmaKvComputeReserveResult estimate_uma_kv_and_compute_bytes(const UmaKvComputeReserveInput& in);
+
+struct UmaDenseBudgetInput {
+    uint64_t gpu_working_set_bytes = 0;
+    uint64_t avail_ram_bytes = 0;        // real OS available RAM (0 = unknown); bounds partial offload to prevent swap/residency thrash
+    uint64_t input_layer_bytes = 0;      // dev_input (token_embd, stays on CPU)
+    uint64_t output_layer_gpu_bytes = 0; // dev_output (output + output_norm; offloaded when n_gpu_layers >= 1)
+    std::vector<uint64_t> layer_bytes;   // exact per-block bytes for blk.0 .. blk.(n_layers-1)
+    uint64_t kv_cache_bytes = 0;
+    uint64_t compute_buffer_bytes = 0;
+};
+
+struct UmaDenseBudgetResult {
+    bool capped = false;
+    int32_t gpu_layers = 999;            // llama.cpp n_gpu_layers (includes dev_output slot)
+    int32_t gpu_block_count = 0;         // transformer blocks placed on GPU (0..layer_bytes.size())
+    uint32_t total_block_count = 0;
+    uint64_t total_text_weight_bytes = 0;
+    uint64_t gpu_offloadable_bytes = 0;  // output_layer_gpu_bytes + sum(layer_bytes)
+    uint64_t gpu_weight_bytes = 0;       // exact weight bytes assigned to GPU
+    uint64_t gpu_budget_bytes = 0;       // gpu_working_set_bytes - kv - compute
+    uint64_t kv_cache_bytes = 0;
+    uint64_t compute_buffer_bytes = 0;
+};
+
+UmaDenseBudgetResult compute_uma_dense_gpu_layers(const UmaDenseBudgetInput& in);
+
+struct UmaDenseBudgetRequest {
+    bool enabled = false;
+    uint64_t gpu_working_set_bytes = 0;
+    uint64_t avail_ram_bytes = 0;
+    uint32_t context_size = 0;
+    uint32_t n_parallel = 1;
+    uint32_t n_batch = 512;
+    uint32_t type_k = 1;
+    uint32_t type_v = 1;
+};
+
 #if defined(PHOLLAMA_HAS_LLAMACPP)
+UmaDenseBudgetResult compute_uma_dense_gpu_layers_for_gguf_file(
+    const std::string& gguf_path,
+    const UmaDenseBudgetRequest& req);
+
 struct NativeSafeTensorsLoadResult {
     llama_model* model = nullptr;
     uint64_t total_weight_bytes = 0;
@@ -166,6 +234,7 @@ struct NativeSafeTensorsLoadResult {
     ModelSamplingDefaults default_sampling;
     std::string resolved_moe_quant = "none";
     std::string resolved_dense_quant = "none";
+    int32_t resolved_gpu_layers = -1;
 };
 
 NativeSafeTensorsLoadResult load_safetensors_model_native(
@@ -173,14 +242,26 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     const llama_model_params& mparams,
     bool verbose = false,
     const std::string& moe_quant = "none",
-    const std::string& dense_quant = "none");
+    const std::string& dense_quant = "none",
+    const UmaDenseBudgetRequest* uma_budget = nullptr);
 
 bool safetensors_has_dspark_draft(const std::string& path_or_manifest);
+
+bool safetensors_is_dflash_draft(const std::string& path_or_manifest);
 
 NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
     bool verbose = false,
+    const std::string& dense_quant = "none");
+
+NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
+    const std::string& draft_path_or_manifest,
+    const std::string& target_path_or_manifest,
+    const llama_model* target_model,
+    const llama_model_params& mparams,
+    bool verbose = false,
+    const std::string& moe_quant = "none",
     const std::string& dense_quant = "none");
 #endif
 

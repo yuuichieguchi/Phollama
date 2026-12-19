@@ -21,6 +21,7 @@ struct llama_context;
 struct llama_vocab;
 struct llama_sampler;
 struct llama_batch_ext;
+struct ggml_tensor;
 #endif
 
 namespace phollama {
@@ -200,13 +201,18 @@ private:
     uint32_t mtp_n_embd_ = 0;
     uint32_t n_rs_seq_ = 0;
 
-    // Optional companion draft GGUF or native DSpark model for speculative decoding
+    // Optional companion draft GGUF/SafeTensors or native DSpark model for speculative decoding
     llama_model* draft_model_ = nullptr;
     mutable llama_context* draft_ctx_ = nullptr;
     const llama_vocab* draft_vocab_ = nullptr;
     uint32_t draft_n_batch_ = 256;
     uint32_t draft_n_ctx_per_slot_ = 0;
+    int32_t draft_dflash_variant_ = -1; // LLAMA_DFLASH_VARIANT_NONE
+    bool draft_is_dflash_family_ = false;
     bool draft_is_dspark_ = false;
+    bool draft_is_dflash2_ = false;
+    bool dflash_causal_attn_ = false;
+    int32_t dflash2_selector_top_k_ = 0;
     bool dspark_sample_from_anchor_ = true;
     bool dspark_use_dev_features_ = false;
     uint32_t dspark_block_size_ = 5;
@@ -277,6 +283,17 @@ private:
     };
     mutable AbortContext abort_ctx_;
     static bool abort_callback_trampoline(void* user_data);
+
+    struct PrefillEvalProgressContext {
+        const LlamaEngine* engine = nullptr;
+        std::atomic<bool> active{false};
+        std::atomic<int32_t> slot_idx{-1};
+        std::atomic<size_t> base_tokens{0};
+        std::atomic<size_t> chunk_tokens{0};
+        std::atomic<int32_t> n_layers{0};
+    };
+    mutable PrefillEvalProgressContext prefill_eval_ctx_;
+    static bool prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, void* user_data);
     std::thread scheduler_thread_;
 
     struct KvSaveJob {
@@ -321,6 +338,9 @@ private:
                             size_t start_pos,
                             size_t count) const;
     std::vector<DraftProposal> propose_dspark_tokens(Slot& sl,
+                                                     llama_batch_ext* draft_batch,
+                                                     uint32_t max_draft) const;
+    std::vector<DraftProposal> propose_dflash_tokens(Slot& sl,
                                                      llama_batch_ext* draft_batch,
                                                      uint32_t max_draft) const;
     bool mtp_catchup_tokens(Slot& sl,

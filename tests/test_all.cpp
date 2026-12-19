@@ -9935,6 +9935,8 @@ for line in sys.stdin:
     CHECK(html.find("btn.classList.toggle('active-tab'") == std::string::npos);
     CHECK(html.find("thinkOpenState") != std::string::npos);
     CHECK(html.find("dataset.msgIdx") != std::string::npos);
+    CHECK(html.find("s.phase === 'decode'") != std::string::npos);
+    CHECK(html.find("'Generating…'") != std::string::npos);
 
     // 6. Real CLI binary `serve --stdio` enables local/shell/mcp_stdio by default without extra flags, and honors --no-local-tools
     if (!bin_path.empty()) {
@@ -10563,6 +10565,643 @@ void test_shared_runtime_cache_contracts(const std::string& tmp_dir) {
     if (prev_home) ::setenv("HOME", saved_home.c_str(), 1);
     else ::unsetenv("HOME");
 }
+
+void test_dflash_and_dflash2_e2e_safetensors(const std::string& tmp_dir) {
+    std::cout << "[44/45] Testing standard DFlash & DFlash2 speculative decoding (Muse-Glimmer target + SafeTensors draft)...\n";
+
+    constexpr uint32_t n_embd = 64;
+    constexpr uint32_t n_ff = 128;
+    constexpr uint32_t n_head = 2;
+    constexpr uint32_t n_kv = 1;
+    constexpr uint32_t head_dim = 32;
+    constexpr uint32_t n_vocab = 264;
+    constexpr uint32_t n_layers = 4;
+
+    phollama::JsonObject vocab_obj;
+    vocab_obj["<unk>"] = 0;
+    vocab_obj["<|begin_of_text|>"] = 1;
+    vocab_obj["<|end_of_text|>"] = 2;
+    vocab_obj["<|eot|>"] = 3;
+    vocab_obj["<|mask|>"] = 4;
+    vocab_obj[" "] = 5;
+    vocab_obj["Hello"] = 6;
+    vocab_obj["world"] = 7;
+    for (uint32_t b = 0; b < 256; ++b) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        vocab_obj[std::string(buf)] = static_cast<int64_t>(8 + b);
+    }
+    phollama::JsonArray added_toks;
+    for (const auto& [id, txt] : std::vector<std::pair<int, const char*>>{
+             {1, "<|begin_of_text|>"}, {2, "<|end_of_text|>"}, {3, "<|eot|>"}, {4, "<|mask|>"}}) {
+        phollama::JsonObject a;
+        a["id"] = id;
+        a["content"] = txt;
+        a["special"] = true;
+        added_toks.emplace_back(std::move(a));
+    }
+    phollama::JsonArray merges_arr;
+    merges_arr.emplace_back(phollama::JsonArray{"<0x48>", "<0x69>"});
+    phollama::JsonObject mod_obj;
+    mod_obj["type"] = "BPE";
+    mod_obj["vocab"] = std::move(vocab_obj);
+    mod_obj["merges"] = std::move(merges_arr);
+    phollama::JsonObject tok_root;
+    tok_root["version"] = "1.0";
+    tok_root["model"] = std::move(mod_obj);
+    tok_root["added_tokens"] = std::move(added_toks);
+    const std::string tok_json_str = phollama::JsonValue(std::move(tok_root)).dump();
+
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0f, 0.05f);
+    auto make_f32 = [&](size_t n, float fixed_val, bool fixed) {
+        std::vector<uint8_t> b(n * sizeof(float));
+        std::vector<float> f(n, fixed_val);
+        if (!fixed) {
+            for (float& v : f) v = dist(rng);
+        }
+        std::memcpy(b.data(), f.data(), b.size());
+        return b;
+    };
+
+    // 1. Synthetic Muse-Glimmer target SafeTensors directory
+    const std::string tgt_dir = tmp_dir + "/muse_glimmer_toy_target";
+    ::mkdir(tgt_dir.c_str(), 0755);
+    {
+        const std::string cfg = R"({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "vocab_size": 264,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 32,
+                "max_position_embeddings": 512,
+                "rms_norm_eps": 1e-5,
+                "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+                "sliding_window": 64,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.2,
+                "final_logit_softcapping": 20.0,
+                "tie_word_embeddings": false,
+                "bos_token_id": 1,
+                "eos_token_id": 2
+            }
+        })";
+        std::ofstream(tgt_dir + "/config.json") << cfg;
+        std::ofstream(tgt_dir + "/tokenizer.json") << tok_json_str;
+        std::ofstream(tgt_dir + "/tokenizer_config.json") << R"({"bos_token":"<|begin_of_text|>","eos_token":"<|end_of_text|>"})";
+
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        ts.emplace_back("model.language_model.embed_tokens.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32(n_vocab * n_embd, 0.0f, false));
+        ts.emplace_back("model.language_model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("lm_head.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32(n_vocab * n_embd, 0.0f, false));
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+            ts.emplace_back(p + "input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 0.0f, true));
+            ts.emplace_back(p + "post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 0.0f, true));
+            ts.emplace_back(p + "pre_feedforward_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 0.0f, true));
+            ts.emplace_back(p + "post_feedforward_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 0.0f, true));
+            ts.emplace_back(p + "self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_head * head_dim, n_embd}, make_f32(n_head * head_dim * n_embd, 0.0f, false));
+            ts.emplace_back(p + "self_attn.k_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+            ts.emplace_back(p + "self_attn.v_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+            ts.emplace_back(p + "self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_head * head_dim}, make_f32(n_embd * n_head * head_dim, 0.0f, false));
+            ts.emplace_back(p + "self_attn.gate_proj.weight", "F32", std::vector<int64_t>{n_head * head_dim, n_embd}, make_f32(n_head * head_dim * n_embd, 0.0f, false));
+            ts.emplace_back(p + "mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+            ts.emplace_back(p + "mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+            ts.emplace_back(p + "mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32(n_embd * n_ff, 0.0f, false));
+        }
+        write_safetensors_single(tgt_dir + "/model.safetensors", "", ts);
+    }
+    CHECK(!phollama::safetensors_is_dflash_draft(tgt_dir));
+
+    // 2. Synthetic MuseGlimmerAssistantModel (DFlash v1) SafeTensors (no tokenizer.json, borrows tok_embd & lm_head via ctx_other)
+    const std::string df1_dir = tmp_dir + "/muse_glimmer_dflash1_draft";
+    ::mkdir(df1_dir.c_str(), 0755);
+    {
+        const std::string cfg = R"({
+            "architectures": ["MuseGlimmerAssistantModel"],
+            "model_type": "muse_glimmer_assistant",
+            "vocab_size": 264,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "block_size": 6,
+            "mask_token_id": 4,
+            "target_layer_ids": [0, 2],
+            "sliding_window": 64,
+            "layer_types": ["sliding_attention"]
+        })";
+        std::ofstream(df1_dir + "/config.json") << cfg;
+
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        ts.emplace_back("encoder.fc.weight", "F32", std::vector<int64_t>{n_embd, 2 * n_embd}, make_f32(n_embd * 2 * n_embd, 0.0f, false));
+        ts.emplace_back("encoder.output_norm_enc.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("model.layers.0.input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("model.layers.0.post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("model.layers.0.self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_head * head_dim, n_embd}, make_f32(n_head * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("model.layers.0.self_attn.k_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("model.layers.0.self_attn.v_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("model.layers.0.self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_head * head_dim}, make_f32(n_embd * n_head * head_dim, 0.0f, false));
+        ts.emplace_back("model.layers.0.self_attn.q_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32(head_dim, 1.0f, true));
+        ts.emplace_back("model.layers.0.self_attn.k_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32(head_dim, 1.0f, true));
+        ts.emplace_back("model.layers.0.mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+        ts.emplace_back("model.layers.0.mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+        ts.emplace_back("model.layers.0.mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32(n_embd * n_ff, 0.0f, false));
+        write_safetensors_single(df1_dir + "/model.safetensors", "", ts);
+    }
+    CHECK(phollama::safetensors_is_dflash_draft(df1_dir));
+
+    // 3. Synthetic Muse-Glimmer-1.5-assistant (DFlash-2 mirroring real HF schema:
+    //    DFlash2DraftModel + model_type qwen3 + bare tensor names + SWA + is_causal=false + eos_token_id array + padded vocab)
+    const std::string df2_dir = tmp_dir + "/muse_glimmer_dflash2_draft";
+    ::mkdir(df2_dir.c_str(), 0755);
+    {
+        constexpr uint32_t conv_k = 2;
+        constexpr uint32_t conv_g = 16;
+        constexpr uint32_t conv_proj = 2 * conv_k * (n_embd / conv_g); // 16
+        constexpr uint32_t sel_rank = 16;
+        constexpr uint32_t padded_vocab = n_vocab + 8; // verify automatic row slicing
+
+        const std::string cfg = R"({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "vocab_size": 264,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+            "hidden_act": "silu",
+            "is_causal": false,
+            "num_target_layers": 4,
+            "bos_token_id": 1,
+            "eos_token_id": [2, 3],
+            "sliding_window": 64,
+            "use_sliding_window": true,
+            "max_window_layers": 1,
+            "layer_types": ["sliding_attention"],
+            "dflash_config": {
+                "block_size": 6,
+                "mask_token_id": 4,
+                "target_layer_ids": [0, 2],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 16,
+                "selector_top_k": 4
+            }
+        })";
+        std::ofstream(df2_dir + "/config.json") << cfg;
+
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        ts.emplace_back("fc.weight", "F32", std::vector<int64_t>{n_embd, 2 * n_embd}, make_f32(n_embd * 2 * n_embd, 0.0f, false));
+        ts.emplace_back("hidden_norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("candidate_selector.predecessor_codebook", "F32", std::vector<int64_t>{padded_vocab, sel_rank}, make_f32(padded_vocab * sel_rank, 0.0f, false));
+        ts.emplace_back("candidate_selector.successor_codebook", "F32", std::vector<int64_t>{padded_vocab, sel_rank}, make_f32(padded_vocab * sel_rank, 0.0f, false));
+        ts.emplace_back("candidate_selector.hidden_projection.weight", "F32", std::vector<int64_t>{sel_rank, n_embd}, make_f32(sel_rank * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("layers.0.post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("layers.0.self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_head * head_dim, n_embd}, make_f32(n_head * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.k_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.v_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_head * head_dim}, make_f32(n_embd * n_head * head_dim, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.q_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32(head_dim, 1.0f, true));
+        ts.emplace_back("layers.0.self_attn.k_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32(head_dim, 1.0f, true));
+        ts.emplace_back("layers.0.attention_conv.base_kernel", "F32", std::vector<int64_t>{2, conv_k, n_embd}, make_f32(2 * conv_k * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.attention_conv.kernel_projection.weight", "F32", std::vector<int64_t>{conv_proj, n_embd}, make_f32(conv_proj * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp_conv.base_kernel", "F32", std::vector<int64_t>{2, conv_k, n_embd}, make_f32(2 * conv_k * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp_conv.kernel_projection.weight", "F32", std::vector<int64_t>{conv_proj, n_embd}, make_f32(conv_proj * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32(n_embd * n_ff, 0.0f, false));
+        write_safetensors_single(df2_dir + "/model.safetensors", "", ts);
+    }
+    CHECK(phollama::safetensors_is_dflash_draft(df2_dir));
+
+    const std::vector<uint32_t> prompt_toks = {1, 6, 5, 7, 5, 6};
+
+    // 4. Target-only baseline (greedy)
+    std::vector<uint32_t> baseline_toks;
+    {
+        phollama::EngineLoadOptions lo;
+        lo.context_size = 256;
+        lo.n_batch = 64;
+        lo.n_gpu_layers = 0;
+        lo.spec_ngram = false;
+        lo.enable_mtp = false;
+        lo.enable_prefix_cache = false;
+        phollama::LlamaEngine eng(tgt_dir, lo);
+        phollama::SamplingParams sp;
+        sp.max_tokens = 14;
+        sp.temperature = 0.0f;
+        sp.enable_speculative = false;
+        auto res = eng.generate(prompt_toks, sp);
+        CHECK(res.token_ids.size() == 14);
+        baseline_toks = res.token_ids;
+    }
+
+    // 5. Target + DFlash v1 SafeTensors (greedy exact parity + stochastic + multi-turn)
+    {
+        phollama::EngineLoadOptions lo;
+        lo.context_size = 256;
+        lo.n_batch = 64;
+        lo.n_gpu_layers = 0;
+        lo.draft_gpu_layers = 0;
+        lo.draft_model_path = df1_dir;
+        lo.spec_ngram = false;
+        lo.spec_draft_max = 5;
+        lo.enable_prefix_cache = true;
+        phollama::LlamaEngine eng(tgt_dir, lo);
+        CHECK(eng.metadata().extra_details.count("dflash_variant") == 1);
+        CHECK(eng.metadata().extra_details.at("dflash_variant").as_string() == "dflash");
+        CHECK(eng.inspect_report().find("DFlash (6-token block") != std::string::npos);
+
+        phollama::SamplingParams sp;
+        sp.max_tokens = 14;
+        sp.temperature = 0.0f;
+        sp.enable_speculative = true;
+        auto res_greedy = eng.generate(prompt_toks, sp);
+        CHECK(res_greedy.token_ids == baseline_toks);
+        CHECK(res_greedy.stats.drafted_tokens > 0);
+
+        // Multi-turn continuation reusing prefix cache
+        std::vector<uint32_t> turn2_prompt = prompt_toks;
+        turn2_prompt.insert(turn2_prompt.end(), baseline_toks.begin(), baseline_toks.begin() + 4);
+        turn2_prompt.push_back(7);
+        auto res_turn2 = eng.generate(turn2_prompt, sp);
+        CHECK(res_turn2.token_ids.size() == 14);
+        CHECK(res_turn2.stats.drafted_tokens > 0);
+
+        // Stochastic rejection sampling
+        phollama::SamplingParams sp_stoch;
+        sp_stoch.max_tokens = 10;
+        sp_stoch.temperature = 0.7f;
+        sp_stoch.top_k = 16;
+        sp_stoch.seed = 777;
+        sp_stoch.enable_speculative = true;
+        auto res_stoch = eng.generate(prompt_toks, sp_stoch);
+        CHECK(!res_stoch.token_ids.empty());
+        CHECK(res_stoch.stats.drafted_tokens > 0);
+    }
+
+    // 6. Target + DFlash2 SafeTensors (greedy exact parity + stochastic + multi-turn)
+    {
+        phollama::EngineLoadOptions lo;
+        lo.context_size = 256;
+        lo.n_batch = 64;
+        lo.n_gpu_layers = 0;
+        lo.draft_gpu_layers = 0;
+        lo.draft_model_path = df2_dir;
+        lo.spec_ngram = false;
+        lo.spec_draft_max = 5;
+        lo.enable_prefix_cache = true;
+        phollama::LlamaEngine eng(tgt_dir, lo);
+        CHECK(eng.metadata().extra_details.count("dflash_variant") == 1);
+        CHECK(eng.metadata().extra_details.at("dflash_variant").as_string() == "dflash2");
+        CHECK(eng.inspect_report().find("DFlash2 (6-token block") != std::string::npos);
+
+        phollama::SamplingParams sp;
+        sp.max_tokens = 14;
+        sp.temperature = 0.0f;
+        sp.enable_speculative = true;
+        auto res_greedy = eng.generate(prompt_toks, sp);
+        CHECK(res_greedy.token_ids == baseline_toks);
+        CHECK(res_greedy.stats.drafted_tokens > 0);
+
+        // Multi-turn continuation reusing prefix cache
+        std::vector<uint32_t> turn2_prompt = prompt_toks;
+        turn2_prompt.insert(turn2_prompt.end(), baseline_toks.begin(), baseline_toks.begin() + 4);
+        turn2_prompt.push_back(7);
+        auto res_turn2 = eng.generate(turn2_prompt, sp);
+        CHECK(res_turn2.token_ids.size() == 14);
+        CHECK(res_turn2.stats.drafted_tokens > 0);
+
+        // Stochastic rejection sampling with DFlash2 selector lattice q_probs
+        phollama::SamplingParams sp_stoch;
+        sp_stoch.max_tokens = 10;
+        sp_stoch.temperature = 0.7f;
+        sp_stoch.top_k = 16;
+        sp_stoch.seed = 888;
+        sp_stoch.enable_speculative = true;
+        auto res_stoch = eng.generate(prompt_toks, sp_stoch);
+        CHECK(!res_stoch.token_ids.empty());
+        CHECK(res_stoch.stats.drafted_tokens > 0);
+    }
+
+    // 7. Metal/GPU offload path for DFlash2 (verifies device-buffer target features + GPU conv/selector kernels)
+    if (llama_supports_gpu_offload()) {
+        std::vector<uint32_t> gpu_baseline;
+        {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 256;
+            lo.n_batch = 64;
+            lo.n_gpu_layers = 999;
+            lo.spec_ngram = false;
+            lo.enable_mtp = false;
+            lo.enable_prefix_cache = false;
+            phollama::LlamaEngine eng(tgt_dir, lo);
+            phollama::SamplingParams sp;
+            sp.max_tokens = 12;
+            sp.temperature = 0.0f;
+            sp.enable_speculative = false;
+            auto res = eng.generate(prompt_toks, sp);
+            CHECK(res.token_ids.size() == 12);
+            gpu_baseline = res.token_ids;
+        }
+        {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 256;
+            lo.n_batch = 64;
+            lo.n_gpu_layers = 999;
+            lo.draft_gpu_layers = 999;
+            lo.draft_model_path = df2_dir;
+            lo.spec_ngram = false;
+            lo.spec_draft_max = 5;
+            lo.enable_prefix_cache = true;
+            phollama::LlamaEngine eng(tgt_dir, lo);
+            CHECK(eng.metadata().extra_details.at("dflash_variant").as_string() == "dflash2");
+            phollama::SamplingParams sp;
+            sp.max_tokens = 12;
+            sp.temperature = 0.0f;
+            sp.enable_speculative = true;
+            auto res = eng.generate(prompt_toks, sp);
+            CHECK(res.token_ids == gpu_baseline);
+            CHECK(res.stats.drafted_tokens > 0);
+        }
+    }
+}
+
+void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
+    std::cout << "[45/45] Testing exact Apple Silicon UMA Dense GPU layer & KV/compute budgeting...\n";
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+    // 1. Model fits completely -> uncapped (gpu_layers == 999)
+    {
+        phollama::UmaDenseBudgetInput in;
+        in.gpu_working_set_bytes = 25ULL * kGiB;
+        in.input_layer_bytes = 2ULL * kGiB;       // dev_input stays on CPU
+        in.output_layer_gpu_bytes = 2ULL * kGiB;  // dev_output on GPU
+        in.layer_bytes.assign(20, 800ULL * kMiB); // 16.0 GiB blocks + 2.0 GiB output = 18.0 GiB GPU-offloadable
+        in.kv_cache_bytes = 1ULL * kGiB;
+        in.compute_buffer_bytes = 1ULL * kGiB;
+        auto r = phollama::compute_uma_dense_gpu_layers(in);
+        CHECK(!r.capped);
+        CHECK(r.gpu_layers == 999);
+        CHECK(r.gpu_block_count == 20);
+        CHECK(r.total_text_weight_bytes == 2ULL * kGiB + 2ULL * kGiB + 20ULL * 800ULL * kMiB);
+        CHECK(r.gpu_offloadable_bytes == 2ULL * kGiB + 20ULL * 800ULL * kMiB);
+        CHECK(r.gpu_weight_bytes == r.gpu_offloadable_bytes);
+        CHECK(r.gpu_budget_bytes == 23ULL * kGiB);
+    }
+
+    // 2. Non-uniform layer sizes exceeding budget -> exact reverse-order packing (last layers first + dev_output slot)
+    {
+        phollama::UmaDenseBudgetInput in;
+        in.gpu_working_set_bytes = 10ULL * kGiB;
+        in.input_layer_bytes = 2ULL * kGiB;
+        in.output_layer_gpu_bytes = 1500ULL * kMiB; // dev_output
+        // Layers 0..5 from first to last:
+        // Last layers (5, 4, 3) = 2 GiB + 1 GiB + 2 GiB = 5 GiB; + output 1.5 GiB = 6.5 GiB <= 7.0 GiB budget
+        // Adding layer 2 (1.0 GiB) would be 7.5 GiB > 7.0 GiB budget -> stops at 3 blocks + output = gpu_layers 4!
+        in.layer_bytes = {
+            500ULL * kMiB,  // blk.0
+            500ULL * kMiB,  // blk.1
+            1024ULL * kMiB, // blk.2 (would push used to 7644 MiB > 7168 MiB)
+            2048ULL * kMiB, // blk.3
+            1024ULL * kMiB, // blk.4
+            2048ULL * kMiB, // blk.5
+        };
+        in.kv_cache_bytes = 1ULL * kGiB;
+        in.compute_buffer_bytes = 2ULL * kGiB; // budget = 7.0 GiB = 7168 MiB
+        auto r = phollama::compute_uma_dense_gpu_layers(in);
+        CHECK(r.capped);
+        CHECK(r.gpu_budget_bytes == 7ULL * kGiB);
+        CHECK(r.gpu_block_count == 3);
+        CHECK(r.gpu_layers == 4); // 3 blocks + 1 dev_output slot (llama.cpp i_gpu_start = 6 + 1 - 4 = 3)
+        CHECK(r.gpu_weight_bytes == (1500ULL + 2048ULL + 1024ULL + 2048ULL) * kMiB);
+        CHECK(r.gpu_weight_bytes <= r.gpu_budget_bytes);
+    }
+
+    // 3. Even output_layer_gpu_bytes alone exceeds budget -> 0 GPU layers
+    {
+        phollama::UmaDenseBudgetInput in;
+        in.gpu_working_set_bytes = 4ULL * kGiB;
+        in.output_layer_gpu_bytes = 3ULL * kGiB;
+        in.layer_bytes = {1ULL * kGiB, 1ULL * kGiB};
+        in.kv_cache_bytes = 1ULL * kGiB;
+        in.compute_buffer_bytes = 1ULL * kGiB; // budget = 2 GiB < 3 GiB output
+        auto r = phollama::compute_uma_dense_gpu_layers(in);
+        CHECK(r.capped);
+        CHECK(r.gpu_block_count == 0);
+        CHECK(r.gpu_layers == 0);
+        CHECK(r.gpu_weight_bytes == 0);
+    }
+
+    // 3b. Partial offload respects avail_ram_bytes + OS/CPU streaming headroom (prevents swap/residency livelock),
+    //     while full-fit models remain completely uncapped even when avail_ram_bytes is tight.
+    {
+        phollama::UmaDenseBudgetInput partial_in;
+        partial_in.gpu_working_set_bytes = 25ULL * kGiB;
+        partial_in.avail_ram_bytes = 18ULL * kGiB;
+        partial_in.output_layer_gpu_bytes = 2ULL * kGiB;
+        partial_in.layer_bytes.assign(40, 1ULL * kGiB); // 42 GiB GPU-offloadable > 23 GiB Metal budget -> partial
+        partial_in.kv_cache_bytes = 1ULL * kGiB;
+        partial_in.compute_buffer_bytes = 1ULL * kGiB;
+        // ram_gpu_cap = 18 - (1 + 1 + 3 OS + 3 CPU stream) = 10 GiB -> output (2) + 8 blocks = 10 GiB, gpu_layers = 9
+        auto rp = phollama::compute_uma_dense_gpu_layers(partial_in);
+        CHECK(rp.capped);
+        CHECK(rp.gpu_budget_bytes == 10ULL * kGiB);
+        CHECK(rp.gpu_block_count == 8);
+        CHECK(rp.gpu_layers == 9);
+        CHECK(rp.gpu_weight_bytes == 10ULL * kGiB);
+
+        // Full-fit model (e.g. --fast q4_0 = 16 GiB <= 23 GiB Metal budget) stays uncapped (999)
+        phollama::UmaDenseBudgetInput fit_in = partial_in;
+        fit_in.layer_bytes.assign(14, 1ULL * kGiB); // 16 GiB GPU-offloadable <= 23 GiB Metal budget
+        auto rf = phollama::compute_uma_dense_gpu_layers(fit_in);
+        CHECK(!rf.capped);
+        CHECK(rf.gpu_layers == 999);
+    }
+
+    // 4. KV cache sensitivity: ctx_size, KV dtype (F16 vs Q8_0 vs Q4_0), SWA vs full, and recurrent (n_head_kv=0)
+    {
+        phollama::UmaKvComputeReserveInput kv_f16_4k;
+        kv_f16_4k.n_ctx_total = 4096;
+        kv_f16_4k.n_batch = 512;
+        kv_f16_4k.n_parallel = 1;
+        kv_f16_4k.type_k = GGML_TYPE_F16;
+        kv_f16_4k.type_v = GGML_TYPE_F16;
+        kv_f16_4k.n_embd = 6656;
+        kv_f16_4k.n_ff = 26624;
+        kv_f16_4k.n_head = 32;
+        kv_f16_4k.head_dim_k = 128;
+        kv_f16_4k.vocab_size = 202048;
+        // 39 SWA layers (window 2048) + 13 full attention layers (Muse-Glimmer-1.5-30B layout)
+        for (int il = 0; il < 52; ++il) {
+            phollama::UmaKvLayerSpec sp;
+            sp.n_head_kv = 8;
+            sp.head_dim_k = 128;
+            sp.head_dim_v = 128;
+            sp.swa_window = ((il + 1) % 4 == 0) ? 0u : 2048u;
+            kv_f16_4k.layers.push_back(sp);
+        }
+        auto r_f16_4k = phollama::estimate_uma_kv_and_compute_bytes(kv_f16_4k);
+
+        auto kv_q8_4k = kv_f16_4k;
+        kv_q8_4k.type_k = GGML_TYPE_Q8_0;
+        kv_q8_4k.type_v = GGML_TYPE_Q8_0;
+        auto r_q8_4k = phollama::estimate_uma_kv_and_compute_bytes(kv_q8_4k);
+
+        auto kv_q4_4k = kv_f16_4k;
+        kv_q4_4k.type_k = GGML_TYPE_Q4_0;
+        kv_q4_4k.type_v = GGML_TYPE_Q4_0;
+        auto r_q4_4k = phollama::estimate_uma_kv_and_compute_bytes(kv_q4_4k);
+
+        auto kv_f16_32k = kv_f16_4k;
+        kv_f16_32k.n_ctx_total = 32768;
+        auto r_f16_32k = phollama::estimate_uma_kv_and_compute_bytes(kv_f16_32k);
+
+        CHECK(r_f16_4k.kv_cache_bytes > r_q8_4k.kv_cache_bytes);
+        CHECK(r_q8_4k.kv_cache_bytes > r_q4_4k.kv_cache_bytes);
+        CHECK(r_f16_32k.kv_cache_bytes > r_f16_4k.kv_cache_bytes * 2);
+        // Verify exact F16 4k KV math: 13 full * 4096 * (1024*2*2) + 39 SWA * (2048+512) * (1024*2*2)
+        const uint64_t expected_f16_4k =
+            13ULL * 4096ULL * 4096ULL + 39ULL * 2560ULL * 4096ULL;
+        CHECK(r_f16_4k.kv_cache_bytes == expected_f16_4k);
+        CHECK(r_f16_4k.compute_buffer_bytes > 512ULL * kMiB);
+
+        // Verify recurrent layers (n_head_kv == 0) contribute 0 KV bytes
+        auto kv_rec = kv_f16_4k;
+        for (auto& sp : kv_rec.layers) sp.n_head_kv = 0;
+        CHECK(phollama::estimate_uma_kv_and_compute_bytes(kv_rec).kv_cache_bytes == 0);
+    }
+
+    // 5. Real GGUF header inspection (Dense fits, Dense capped, MoE strictly uncapped)
+    {
+        // Dense GGUF
+        const std::string dense_gguf = tmp_dir + "/uma_budget_dense.gguf";
+        {
+            struct gguf_context* gctx = gguf_init_empty();
+            CHECK(gctx != nullptr);
+            gguf_set_val_str(gctx, "general.architecture", "llama");
+            gguf_set_val_u32(gctx, "llama.block_count", 4);
+            gguf_set_val_u32(gctx, "llama.context_length", 4096);
+            gguf_set_val_u32(gctx, "llama.embedding_length", 256);
+            gguf_set_val_u32(gctx, "llama.feed_forward_length", 512);
+            gguf_set_val_u32(gctx, "llama.attention.head_count", 4);
+            gguf_set_val_u32(gctx, "llama.attention.head_count_kv", 2);
+            gguf_set_val_u32(gctx, "llama.vocab_size", 1024);
+
+            struct ggml_init_params gp = { ggml_tensor_overhead() * 16, nullptr, true };
+            struct ggml_context* mctx = ggml_init(gp);
+            auto add_t = [&](const char* name, int64_t n0, int64_t n1) {
+                ggml_tensor* t = ggml_new_tensor_2d(mctx, GGML_TYPE_F16, n0, n1);
+                ggml_set_name(t, name);
+                gguf_add_tensor(gctx, t);
+            };
+            add_t("token_embd.weight", 256, 1024);
+            add_t("output.weight", 256, 1024); // 512 KiB
+            for (int il = 0; il < 4; ++il) {
+                std::string p = "blk." + std::to_string(il) + ".ffn_gate.weight";
+                add_t(p.c_str(), 1024, 512); // 1 MiB per block
+            }
+            gguf_write_to_file(gctx, dense_gguf.c_str(), /*only_meta=*/true);
+            ggml_free(mctx);
+            gguf_free(gctx);
+        }
+
+        // Large working set -> fits completely, uncapped
+        {
+            phollama::UmaDenseBudgetRequest req;
+            req.enabled = true;
+            req.gpu_working_set_bytes = 8ULL * kGiB;
+            req.context_size = 512;
+            req.n_parallel = 1;
+            req.n_batch = 64;
+            req.type_k = GGML_TYPE_F16;
+            req.type_v = GGML_TYPE_F16;
+            auto r = phollama::compute_uma_dense_gpu_layers_for_gguf_file(dense_gguf, req);
+            CHECK(!r.capped);
+            CHECK(r.gpu_layers == 999);
+            CHECK(r.total_block_count == 4);
+        }
+
+        // Tight working set -> exact cap (reserve ~512 MiB + KV + acts; allow output 512 KiB + 2 blocks 2 MiB)
+        {
+            phollama::UmaDenseBudgetRequest probe_req;
+            probe_req.enabled = true;
+            probe_req.gpu_working_set_bytes = 8ULL * kGiB;
+            probe_req.context_size = 512;
+            probe_req.n_parallel = 1;
+            probe_req.n_batch = 64;
+            probe_req.type_k = GGML_TYPE_F16;
+            probe_req.type_v = GGML_TYPE_F16;
+            auto r_probe = phollama::compute_uma_dense_gpu_layers_for_gguf_file(dense_gguf, probe_req);
+
+            phollama::UmaDenseBudgetRequest tight_req = probe_req;
+            tight_req.gpu_working_set_bytes =
+                r_probe.kv_cache_bytes + r_probe.compute_buffer_bytes + 512ULL * 1024ULL + 2ULL * kMiB;
+            auto r_tight = phollama::compute_uma_dense_gpu_layers_for_gguf_file(dense_gguf, tight_req);
+            CHECK(r_tight.capped);
+            CHECK(r_tight.gpu_block_count == 2);
+            CHECK(r_tight.gpu_layers == 3); // 2 blocks + dev_output
+        }
+
+        // MoE GGUF -> strictly uncapped even on tight working set
+        const std::string moe_gguf = tmp_dir + "/uma_budget_moe.gguf";
+        {
+            struct gguf_context* gctx = gguf_init_empty();
+            CHECK(gctx != nullptr);
+            gguf_set_val_str(gctx, "general.architecture", "qwen3moe");
+            gguf_set_val_u32(gctx, "qwen3moe.block_count", 4);
+            gguf_set_val_u32(gctx, "qwen3moe.expert_count", 16);
+            gguf_set_val_u32(gctx, "qwen3moe.context_length", 4096);
+            gguf_set_val_u32(gctx, "qwen3moe.embedding_length", 256);
+            gguf_set_val_u32(gctx, "qwen3moe.feed_forward_length", 512);
+            gguf_set_val_u32(gctx, "qwen3moe.attention.head_count", 4);
+            gguf_set_val_u32(gctx, "qwen3moe.attention.head_count_kv", 2);
+            struct ggml_init_params gp = { ggml_tensor_overhead() * 8, nullptr, true };
+            struct ggml_context* mctx = ggml_init(gp);
+            ggml_tensor* t = ggml_new_tensor_2d(mctx, GGML_TYPE_F16, 1024, 512);
+            ggml_set_name(t, "blk.0.ffn_gate_exps.weight");
+            gguf_add_tensor(gctx, t);
+            gguf_write_to_file(gctx, moe_gguf.c_str(), /*only_meta=*/true);
+            ggml_free(mctx);
+            gguf_free(gctx);
+        }
+        {
+            phollama::UmaDenseBudgetRequest req;
+            req.enabled = true;
+            req.gpu_working_set_bytes = 600ULL * kMiB;
+            req.context_size = 512;
+            req.n_parallel = 1;
+            req.n_batch = 64;
+            req.type_k = GGML_TYPE_F16;
+            req.type_v = GGML_TYPE_F16;
+            auto r = phollama::compute_uma_dense_gpu_layers_for_gguf_file(moe_gguf, req);
+            CHECK(!r.capped);
+            CHECK(r.gpu_layers == 999);
+        }
+    }
+}
 #endif
 
 } // namespace
@@ -10650,6 +11289,8 @@ int main(int argc, char** argv) {
     test_model_convert_profiles();
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     test_shared_runtime_cache_contracts(tmp_dir);
+    test_dflash_and_dflash2_e2e_safetensors(tmp_dir);
+    test_uma_dense_gpu_budget_exact(tmp_dir);
 #endif
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";

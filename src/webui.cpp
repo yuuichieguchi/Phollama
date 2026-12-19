@@ -2247,6 +2247,7 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
         const ld = t.loading || {};
         const slots = Array.isArray(eng.slots) ? eng.slots : [];
         const pf = slots.find(s => s && s.phase === 'prefill' && Number(s.prompt_tokens || 0) > 0);
+        const dc = slots.find(s => s && s.phase === 'decode');
         if (ld.active) {
           const pct = Math.max(0, Math.min(99, Math.round(Number(ld.progress || 0) * 100)));
           const st = ld.stage ? (' (' + ld.stage + ')') : '';
@@ -2256,6 +2257,15 @@ details.tool-card pre{margin:8px 0 0;padding:8px 10px;border-radius:6px;backgrou
           const tot = Number(pf.prompt_tokens || 0);
           const pct = tot > 0 ? Math.max(0, Math.min(99, Math.round((done / tot) * 100))) : 0;
           liveWaitStatus = {label: 'Reading prompt… ' + done + ' / ' + tot + ' tok (' + pct + '%)', pct: (done > 0 && pct > 0) ? pct : null};
+        } else if (dc) {
+          const gen = Number(dc.generated_tokens || 0);
+          const dtps = Number(dc.current_tok_per_sec || 0);
+          const extra = gen > 0
+            ? (' ' + gen + ' tok' + (dtps > 0 ? (' · ' + dtps.toFixed(dtps < 1 ? 2 : 1) + ' tok/s') : ''))
+            : '';
+          liveWaitStatus = {label: 'Generating…' + extra, pct: null};
+        } else {
+          liveWaitStatus = null;
         }
         const th = activeThread();
         const last = th && th.messages && th.messages[th.messages.length - 1];

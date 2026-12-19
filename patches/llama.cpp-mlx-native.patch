@@ -14215,14 +14215,16 @@ index e2db739..758b391 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 0cc4421..d9d215f 100644
+index 0cc4421..23ce6f9 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -26,7 +26,12 @@
+@@ -26,21 +26,43 @@
  #include "ggml-cpp.h"
  
  #include <algorithm>
 +#include <atomic>
++#include <chrono>
++#include <condition_variable>
 +#include <exception>
  #include <cassert>
 +#if !defined(_WIN32)
@@ -14231,8 +14233,9 @@ index 0cc4421..d9d215f 100644
  #include <cfloat>
  #include <cstdint>
  #include <cstdlib>
-@@ -34,13 +39,26 @@
+ #include <cstring>
  #include <cmath>
++#include <fstream>
  #include <functional>
  #include <map>
 +#include <mutex>
@@ -14252,13 +14255,14 @@ index 0cc4421..d9d215f 100644
 +#endif
 +#if defined(__APPLE__)
 +#include <dispatch/dispatch.h>
++#include <mach/mach.h>
 +#include <sys/sysctl.h>
 +#endif
 +
  static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
      switch (arch) {
          case LLM_ARCH_CLIP:
-@@ -231,6 +249,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+@@ -231,6 +253,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
              return new llama_model_mistral4(params);
          case LLM_ARCH_MISTRAL_LARGE4:
              return new llama_model_mistral_large4(params);
@@ -14267,7 +14271,7 @@ index 0cc4421..d9d215f 100644
          case LLM_ARCH_CHATGLM:
              return new llama_model_chatglm(params);
          case LLM_ARCH_GLM4:
-@@ -1469,6 +1489,48 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
+@@ -1469,6 +1493,48 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
      return buft_list;
  }
  
@@ -14316,7 +14320,7 @@ index 0cc4421..d9d215f 100644
  struct llama_model::impl {
      impl() = default;
      ~impl() = default;
-@@ -1489,6 +1551,21 @@ struct llama_model::impl {
+@@ -1489,6 +1555,21 @@ struct llama_model::impl {
      llama_mlocks mlock_bufs;
      llama_mlocks mlock_mmaps;
  
@@ -14338,7 +14342,7 @@ index 0cc4421..d9d215f 100644
      // contexts where the model tensors metadata is stored as well as the corresponding buffers:
      std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
  
-@@ -1679,10 +1756,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1679,10 +1760,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
      // models may route a different number of experts per layer, so validate the maximum
      uint32_t n_expert_used_max = hparams.n_expert_used_max();
  
@@ -14353,7 +14357,7 @@ index 0cc4421..d9d215f 100644
          GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
          if (hparams.n_expert_groups > 1) {
              GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
-@@ -1690,7 +1768,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1690,7 +1772,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
              GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
          }
      } else {
@@ -14361,7 +14365,7 @@ index 0cc4421..d9d215f 100644
          GGML_ASSERT(hparams.n_expert_groups == 0);
      }
  
-@@ -2029,6 +2106,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2029,6 +2110,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_prec_policy(ml);
  
@@ -14372,7 +14376,7 @@ index 0cc4421..d9d215f 100644
      ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -2187,6 +2268,933 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2187,6 +2272,1108 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -14562,6 +14566,87 @@ index 0cc4421..d9d215f 100644
 +        }
 +    }
 +
++    uint64_t total_non_lazy_map_bytes = 0;
++    for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++        if (ctx_key.lazy) {
++            continue;
++        }
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
++            const auto & ext = ml.ext_tensors.at(ggml_get_name(t));
++            if (!ext.shards.empty() || !ext.experts.empty()) {
++                continue;
++            }
++            if (!ext.weight_file.empty()) {
++                const auto it = file_tracks.find(ext.weight_file);
++                if (it != file_tracks.end() && it->second.non_lazy_used && !it->second.has_lazy_used) {
++                    total_non_lazy_map_bytes += ggml_nbytes(t);
++                }
++            }
++            if (!ext.scale_file.empty() && t->mlx_scales) {
++                const auto it = file_tracks.find(ext.scale_file);
++                if (it != file_tracks.end() && it->second.non_lazy_used && !it->second.has_lazy_used) {
++                    total_non_lazy_map_bytes += ggml_nbytes(t->mlx_scales);
++                }
++            }
++        }
++    }
++
++    auto query_avail_sys_ram = []() -> uint64_t {
++#if defined(__APPLE__)
++        uint64_t total_ram = 0;
++        size_t sz = sizeof(total_ram);
++        ::sysctlbyname("hw.memsize", &total_ram, &sz, nullptr, 0);
++        vm_size_t page_sz = 16384;
++        ::host_page_size(::mach_host_self(), &page_sz);
++        vm_statistics64_data_t vm{};
++        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
++        if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
++                               reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
++            const uint64_t classic_avail = (static_cast<uint64_t>(vm.free_count) +
++                                            static_cast<uint64_t>(vm.inactive_count) +
++                                            static_cast<uint64_t>(vm.speculative_count) +
++                                            static_cast<uint64_t>(vm.purgeable_count)) *
++                                           static_cast<uint64_t>(page_sz);
++            const uint64_t anon_pages = (vm.internal_page_count > vm.purgeable_count)
++                                            ? static_cast<uint64_t>(vm.internal_page_count - vm.purgeable_count)
++                                            : 0ULL;
++            const uint64_t non_evict_bytes = (anon_pages +
++                                              static_cast<uint64_t>(vm.wire_count) +
++                                              static_cast<uint64_t>(vm.compressor_page_count)) *
++                                             static_cast<uint64_t>(page_sz);
++            const uint64_t reclaimable = (total_ram > non_evict_bytes)
++                                             ? (total_ram - non_evict_bytes)
++                                             : 0ULL;
++            return std::max(classic_avail, reclaimable);
++        }
++        return total_ram;
++#elif defined(__linux__)
++        std::ifstream f("/proc/meminfo");
++        std::string line;
++        while (std::getline(f, line)) {
++            if (line.rfind("MemAvailable:", 0) == 0) {
++                const char * p = line.c_str() + 13;
++                char * end = nullptr;
++                const unsigned long long kb = std::strtoull(p, &end, 10);
++                if (end != p) {
++                    return static_cast<uint64_t>(kb) * 1024ULL;
++                }
++            }
++        }
++        const long pg_sz = ::sysconf(_SC_PAGESIZE);
++        const long av_pg = ::sysconf(_SC_AVPHYS_PAGES);
++        return (pg_sz > 0 && av_pg > 0) ? (uint64_t) pg_sz * (uint64_t) av_pg : 0ULL;
++#elif !defined(_WIN32)
++        const long pg_sz = ::sysconf(_SC_PAGESIZE);
++        const long av_pg = ::sysconf(_SC_AVPHYS_PAGES);
++        return (pg_sz > 0 && av_pg > 0) ? (uint64_t) pg_sz * (uint64_t) av_pg : 0ULL;
++#else
++        return 0ULL;
++#endif
++    };
++    const uint64_t avail_sys_ram = query_avail_sys_ram();
++    const bool exceeds_avail_ram = (avail_sys_ram > 0 && total_non_lazy_map_bytes > avail_sys_ram);
++
 +    bool is_numa = false;
 +    if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
 +        auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
@@ -14598,6 +14683,7 @@ index 0cc4421..d9d215f 100644
 +                        const std::string & path = *track_jobs[k].first;
 +                        ExtFileTrack & tr        = *track_jobs[k].second;
 +                        const bool skip_prefetch = !tr.non_lazy_used || tr.has_lazy_used || !ml.use_mmap ||
++                            exceeds_avail_ram ||
 +                            (n_gpu_unique_files > k_max_direct_gpu_files && !tr.host_used);
 +                        const size_t prefetch_sz = skip_prefetch ? 0 : (size_t) -1;
 +                        const llama_mmap::ranges lazy_r = (tr.non_lazy_used && !tr.has_lazy_used)
@@ -14632,6 +14718,7 @@ index 0cc4421..d9d215f 100644
 +    } else {
 +        for (auto & [path, tr] : file_tracks) {
 +            const bool skip_prefetch = !tr.non_lazy_used || tr.has_lazy_used || !ml.use_mmap ||
++                exceeds_avail_ram ||
 +                (n_gpu_unique_files > k_max_direct_gpu_files && !tr.host_used);
 +            const size_t prefetch_sz = skip_prefetch ? 0 : (size_t) -1;
 +            const llama_mmap::ranges lazy_r = (tr.non_lazy_used && !tr.has_lazy_used)
@@ -14646,7 +14733,6 @@ index 0cc4421..d9d215f 100644
 +        }
 +    }
 +
-+    std::map<std::pair<ggml_backend_dev_t, std::string>, ggml_backend_buffer_t> zero_copy_bufs;
 +    std::set<std::string> retained_mapping_paths;
 +
 +    size_t total_load_bytes = 0;
@@ -14707,25 +14793,12 @@ index 0cc4421..d9d215f 100644
 +            return true;
 +        };
 +
-+        auto alloc_zero_copy = [&](ggml_tensor * target, const std::string & fpath, uint64_t offs) {
-+            const auto & tr = file_tracks.at(fpath);
-+            auto key = std::make_pair(dev, fpath);
-+            auto it = zero_copy_bufs.find(key);
-+            ggml_backend_buffer_t zbuf = nullptr;
-+            if (it == zero_copy_bufs.end()) {
-+                zbuf = ggml_backend_dev_buffer_from_host_ptr(dev, tr.mapping->addr(), tr.mapping->size(), tr.max_tensor_size);
-+                if (!zbuf) {
-+                    throw std::runtime_error(format("%s: unable to zero-copy map '%s' for %s", __func__, fpath.c_str(), ggml_backend_buft_name(buft)));
-+                }
-+                ggml_backend_buffer_set_usage(zbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-+                bufs.emplace_back(zbuf);
-+                zero_copy_bufs.emplace(std::move(key), zbuf);
-+                retained_mapping_paths.insert(fpath);
-+            } else {
-+                zbuf = it->second;
-+            }
-+            ggml_backend_tensor_alloc(zbuf, target, (uint8_t *) tr.mapping->addr() + offs);
++        struct ZeroCopyItem {
++            ggml_tensor * tensor = nullptr;
++            uint64_t      offset = 0;
++            size_t        nbytes = 0;
 +        };
++        std::map<std::string, std::vector<ZeroCopyItem>> zc_by_file;
 +
 +        struct PackedItem {
 +            ggml_tensor * tensor = nullptr;
@@ -14753,8 +14826,7 @@ index 0cc4421..d9d215f 100644
 +
 +            bool t_needs_callback = ext.weight_file.empty();
 +            if (!t_needs_callback && can_zero_copy(ext.weight_file, ext.weight_offset, ggml_nbytes(t))) {
-+                alloc_zero_copy(t, ext.weight_file, ext.weight_offset);
-+                done_load_bytes += ggml_nbytes(t);
++                zc_by_file[ext.weight_file].push_back({ t, ext.weight_offset, ggml_nbytes(t) });
 +            } else {
 +                packed_items.push_back({ t, ext.weight_file, ext.weight_offset, true, t_needs_callback });
 +                packed_ptrs.push_back(t);
@@ -14764,8 +14836,7 @@ index 0cc4421..d9d215f 100644
 +                ggml_tensor * ms = t->mlx_scales;
 +                bool s_needs_callback = ext.scale_file.empty();
 +                if (!s_needs_callback && can_zero_copy(ext.scale_file, ext.scale_offset, ggml_nbytes(ms))) {
-+                    alloc_zero_copy(ms, ext.scale_file, ext.scale_offset);
-+                    done_load_bytes += ggml_nbytes(ms);
++                    zc_by_file[ext.scale_file].push_back({ ms, ext.scale_offset, ggml_nbytes(ms) });
 +                } else {
 +                    packed_items.push_back({ ms, ext.scale_file, ext.scale_offset, false, s_needs_callback });
 +                    packed_ptrs.push_back(ms);
@@ -14774,6 +14845,75 @@ index 0cc4421..d9d215f 100644
 +
 +            if (t_needs_callback) {
 +                callback_tensors.push_back(t);
++            }
++        }
++
++        // Map only the page-aligned byte spans belonging to this context per file
++        // so Apple Metal residency sets never pin CPU layers or unused VLM weights.
++        if (!zc_by_file.empty()) {
++#if !defined(_WIN32)
++            const uint64_t zc_page_sz = (uint64_t) std::max<long>(4096L, ::sysconf(_SC_PAGESIZE));
++#else
++            const uint64_t zc_page_sz = 4096ULL;
++#endif
++            constexpr uint64_t k_merge_gap = 1ULL << 20; // 1 MiB
++            for (auto & [fpath, items] : zc_by_file) {
++                if (items.empty()) {
++                    continue;
++                }
++                const auto & tr = file_tracks.at(fpath);
++                const uint64_t file_sz = (uint64_t) tr.mapping->size();
++                std::sort(items.begin(), items.end(), [](const ZeroCopyItem & a, const ZeroCopyItem & b) {
++                    return a.offset < b.offset;
++                });
++                size_t i = 0;
++                while (i < items.size()) {
++                    const uint64_t r_begin = (items[i].offset / zc_page_sz) * zc_page_sz;
++                    uint64_t r_end = std::min<uint64_t>(
++                        file_sz,
++                        ((items[i].offset + items[i].nbytes + zc_page_sz - 1) / zc_page_sz) * zc_page_sz);
++                    size_t r_max_tensor = items[i].nbytes;
++                    size_t j = i + 1;
++                    while (j < items.size()) {
++                        const uint64_t next_begin = (items[j].offset / zc_page_sz) * zc_page_sz;
++                        const uint64_t next_end = std::min<uint64_t>(
++                            file_sz,
++                            ((items[j].offset + items[j].nbytes + zc_page_sz - 1) / zc_page_sz) * zc_page_sz);
++                        if (next_begin <= r_end + k_merge_gap) {
++                            r_end = std::max(r_end, next_end);
++                            r_max_tensor = std::max(r_max_tensor, items[j].nbytes);
++                            ++j;
++                        } else {
++                            break;
++                        }
++                    }
++                    const size_t span_len = (size_t) (r_end - r_begin);
++                    ggml_backend_buffer_t zbuf = ggml_backend_dev_buffer_from_host_ptr(
++                        dev, (uint8_t *) tr.mapping->addr() + r_begin, span_len, r_max_tensor);
++                    if (!zbuf) {
++                        throw std::runtime_error(format("%s: unable to zero-copy map '%s' [%llu..%llu) for %s",
++                            __func__, fpath.c_str(), (unsigned long long) r_begin, (unsigned long long) r_end,
++                            ggml_backend_buft_name(buft)));
++                    }
++                    ggml_backend_buffer_set_usage(zbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    bufs.emplace_back(zbuf);
++                    retained_mapping_paths.insert(fpath);
++#if !defined(_WIN32)
++                    if (exceeds_avail_ram && is_host_dev && span_len > 0) {
++                        (void) ::posix_madvise((uint8_t *) tr.mapping->addr() + r_begin, span_len, POSIX_MADV_SEQUENTIAL);
++                    }
++#endif
++                    for (size_t k = i; k < j; ++k) {
++                        ggml_backend_tensor_alloc(zbuf, items[k].tensor, (uint8_t *) tr.mapping->addr() + items[k].offset);
++                        done_load_bytes += items[k].nbytes;
++                    }
++                    if (params.progress_callback && total_load_bytes > 0) {
++                        if (!params.progress_callback((float) done_load_bytes / (float) total_load_bytes, params.progress_callback_user_data)) {
++                            return false;
++                        }
++                    }
++                    i = j;
++                }
 +            }
 +        }
 +
@@ -15145,6 +15285,10 @@ index 0cc4421..d9d215f 100644
 +                    8, std::max<size_t>(1, std::thread::hardware_concurrency()));
 +                std::atomic<size_t> next_idx{0};
 +                std::atomic<size_t> copied_bytes{0};
++                std::atomic<bool> copy_cancelled{false};
++                std::atomic<size_t> workers_done{0};
++                std::mutex done_mtx;
++                std::condition_variable done_cv;
 +                std::vector<std::thread> workers;
 +                workers.reserve(n_threads);
 +                for (size_t wi = 0; wi < n_threads; ++wi) {
@@ -15160,7 +15304,7 @@ index 0cc4421..d9d215f 100644
 +                            }
 +                        };
 +#endif
-+                        while (true) {
++                        while (!copy_cancelled.load(std::memory_order_relaxed)) {
 +                            const size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
 +                            if (k >= copy_indices.size()) {
 +                                break;
@@ -15184,10 +15328,16 @@ index 0cc4421..d9d215f 100644
 +                                    }
 +                                }
 +                                if (cached_fd >= 0) {
++                                    constexpr size_t k_pread_chunk = 4ULL * 1024ULL * 1024ULL;
 +                                    size_t done = 0;
 +                                    bool ok_rd = true;
 +                                    while (done < nbytes) {
-+                                        const ssize_t r = ::pread(cached_fd, (uint8_t *) dst_uma + done, nbytes - done, (off_t) (item.src_offset + done));
++                                        if (copy_cancelled.load(std::memory_order_relaxed)) {
++                                            ok_rd = true;
++                                            break;
++                                        }
++                                        const size_t want = std::min<size_t>(k_pread_chunk, nbytes - done);
++                                        const ssize_t r = ::pread(cached_fd, (uint8_t *) dst_uma + done, want, (off_t) (item.src_offset + done));
 +                                        if (r < 0 && errno == EINTR) {
 +                                            continue;
 +                                        }
@@ -15196,14 +15346,20 @@ index 0cc4421..d9d215f 100644
 +                                            break;
 +                                        }
 +                                        done += (size_t) r;
++                                        copied_bytes.fetch_add((size_t) r, std::memory_order_relaxed);
 +                                    }
 +                                    if (ok_rd) {
-+                                        copied_bytes.fetch_add(nbytes, std::memory_order_relaxed);
 +                                        continue;
++                                    }
++                                    if (done > 0) {
++                                        copied_bytes.fetch_sub(done, std::memory_order_relaxed);
 +                                    }
 +                                }
 +                            }
 +#endif
++                            if (copy_cancelled.load(std::memory_order_relaxed)) {
++                                break;
++                            }
 +                            const void * src_ptr = (const uint8_t *) tr.mapping->addr() + item.src_offset;
 +                            ggml_backend_tensor_set(item.tensor, src_ptr, 0, nbytes);
 +                            copied_bytes.fetch_add(nbytes, std::memory_order_relaxed);
@@ -15211,10 +15367,33 @@ index 0cc4421..d9d215f 100644
 +#if defined(__APPLE__)
 +                        close_fd();
 +#endif
++                        if (workers_done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads) {
++                            std::lock_guard<std::mutex> lk(done_mtx);
++                            done_cv.notify_one();
++                        }
 +                    });
++                }
++                while (workers_done.load(std::memory_order_acquire) < n_threads) {
++                    {
++                        std::unique_lock<std::mutex> lk(done_mtx);
++                        done_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
++                            return workers_done.load(std::memory_order_acquire) >= n_threads;
++                        });
++                    }
++                    if (params.progress_callback && total_load_bytes > 0) {
++                        const size_t cur_done = done_load_bytes + copied_bytes.load(std::memory_order_relaxed);
++                        const float ratio = std::min<float>(1.0f, (float) cur_done / (float) total_load_bytes);
++                        if (!params.progress_callback(ratio, params.progress_callback_user_data)) {
++                            copy_cancelled.store(true, std::memory_order_relaxed);
++                            break;
++                        }
++                    }
 +                }
 +                for (auto & th : workers) {
 +                    th.join();
++                }
++                if (copy_cancelled.load(std::memory_order_relaxed)) {
++                    return false;
 +                }
 +                done_load_bytes += copied_bytes.load(std::memory_order_relaxed);
 +                if (params.progress_callback && total_load_bytes > 0) {
@@ -15306,7 +15485,7 @@ index 0cc4421..d9d215f 100644
      if (per_layer_tok_embd_s) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
-@@ -2549,7 +3557,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2549,7 +3736,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
          return t;
      }
@@ -15317,7 +15496,7 @@ index 0cc4421..d9d215f 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -2647,6 +3657,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
+@@ -2647,6 +3836,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
      return res;
  }
  
@@ -15333,7 +15512,7 @@ index 0cc4421..d9d215f 100644
  bool llama_model::no_alloc() const {
      return params.no_alloc;
  }
-@@ -3463,7 +4482,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3463,7 +4661,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      // only the sparse-attention architectures use llama_memory_hybrid_idx
                      // a null filter_idx means the GGUF has no indexer tensors
                      llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
@@ -15342,7 +15521,7 @@ index 0cc4421..d9d215f 100644
                      if (arch == LLM_ARCH_KIMI_K31) {
                          // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                          // the KDA layers stay recurrent
-@@ -3487,7 +4506,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3487,7 +4685,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                          };
                      } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
@@ -15351,7 +15530,7 @@ index 0cc4421..d9d215f 100644
                          filter_attn = [&](uint32_t il) {
                              return il < hparams.n_layer() && !hparams.is_recr(il);
                          };
-@@ -3495,15 +4514,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3495,15 +4693,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return il < hparams.n_layer() && hparams.is_recr(il);
                          };
  
@@ -15370,7 +15549,7 @@ index 0cc4421..d9d215f 100644
                              filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                              filter_recr = [&](uint32_t)    { return false; };
                              if (filter_idx) {
-@@ -3678,6 +4694,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3678,6 +4873,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -15381,7 +15560,7 @@ index 0cc4421..d9d215f 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3700,6 +4720,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3700,6 +4899,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -15395,7 +15574,7 @@ index 0cc4421..d9d215f 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -3852,6 +4879,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3852,6 +5058,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_RWKV7:
          case LLM_ARCH_ARWKV7:
          case LLM_ARCH_WAVTOKENIZER_DEC:
@@ -15403,7 +15582,7 @@ index 0cc4421..d9d215f 100644
          case LLM_ARCH_NEMOTRON_H:
          case LLM_ARCH_NEMOTRON_H_MOE:
          case LLM_ARCH_METIS16:
-@@ -4407,3 +5435,108 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4407,3 +5614,108 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }

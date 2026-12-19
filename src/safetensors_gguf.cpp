@@ -1122,6 +1122,7 @@ enum class TensorTransform {
     DiagRetentionMixF32,    // [N] retention_logit -> [N, N] diagonal F32 matrix
     InterleavedHeadReorder, // reshape (n_heads, group_size, -1, cols) -> transpose(0, 1)
     UnpermuteRope,          // invert HF rotate_half Q/K layout to llama.cpp interleaved (NORM) layout
+    PermuteRope,            // convert interleaved Q/K layout to NeoX (rotate_half) layout
     ConcatConv1dQkv,        // concat q_conv1d, reorder(k_conv1d), reorder(v_conv1d) along rows -> F32
 };
 
@@ -1309,6 +1310,43 @@ void unpermute_for_rope_f32(uint32_t n_heads_u,
     }
 }
 
+void permute_for_rope_f32(uint32_t n_heads_u,
+                          size_t n_rows,
+                          size_t n_cols,
+                          std::vector<float>& f32) {
+    const size_t n_heads = static_cast<size_t>(n_heads_u);
+    if (n_heads == 0) return;
+    if (n_rows == 1) {
+        if (n_cols % (n_heads * 2) != 0) return;
+        const size_t head_dim = n_cols / n_heads;
+        const size_t half = head_dim / 2;
+        std::vector<float> tmp = f32;
+        for (size_t h = 0; h < n_heads; ++h) {
+            const size_t base = h * head_dim;
+            for (size_t p = 0; p < half; ++p) {
+                f32[base + p] = tmp[base + p * 2];
+                f32[base + half + p] = tmp[base + p * 2 + 1];
+            }
+        }
+        return;
+    }
+    if (n_rows % (n_heads * 2) != 0) return;
+    const size_t head_dim = n_rows / n_heads;
+    const size_t half = head_dim / 2;
+    std::vector<float> tmp = f32;
+    for (size_t h = 0; h < n_heads; ++h) {
+        const size_t base = h * head_dim;
+        for (size_t p = 0; p < half; ++p) {
+            const size_t src0 = base + p * 2;
+            const size_t src1 = src0 + 1;
+            const size_t dst0 = base + p;
+            const size_t dst1 = base + half + p;
+            std::memcpy(f32.data() + dst0 * n_cols, tmp.data() + src0 * n_cols, n_cols * sizeof(float));
+            std::memcpy(f32.data() + dst1 * n_cols, tmp.data() + src1 * n_cols, n_cols * sizeof(float));
+        }
+    }
+}
+
 void apply_vhead_f32_transform(const VirtualTensorPlan& plan,
                                TensorTransform xf,
                                size_t n_rows,
@@ -1316,6 +1354,10 @@ void apply_vhead_f32_transform(const VirtualTensorPlan& plan,
                                std::vector<float>& f32) {
     if (xf == TensorTransform::UnpermuteRope) {
         unpermute_for_rope_f32(plan.reorder_n_heads, n_rows, n_cols, f32);
+        return;
+    }
+    if (xf == TensorTransform::PermuteRope) {
+        permute_for_rope_f32(plan.reorder_n_heads, n_rows, n_cols, f32);
         return;
     }
     if (xf == TensorTransform::InterleavedHeadReorder) {
@@ -1509,15 +1551,28 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         src_rows = static_cast<size_t>(plan.bundle.weight.shape[0]);
     }
 
-    // Fast path for unquantized BF16/F16/F32 without F32-only transforms
+    // Fast path for unquantized BF16/F16/F32/I64 without F32-only transforms
     if (plan.bundle.quant_type.empty() &&
         plan.xform == TensorTransform::None &&
         ((plan.ggml_type == kGgmlTypeBF16 && plan.bundle.weight.dtype == "BF16") ||
          (plan.ggml_type == kGgmlTypeF16  && plan.bundle.weight.dtype == "F16")  ||
-         (plan.ggml_type == kGgmlTypeF32  && plan.bundle.weight.dtype == "F32"))) {
+         (plan.ggml_type == kGgmlTypeF32  && plan.bundle.weight.dtype == "F32")  ||
+         (plan.ggml_type == kGgmlTypeI64  && plan.bundle.weight.dtype == "I64"))) {
         read_file_slice(plan.bundle.weight.file_path,
                         plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
                         out.data(), out.size());
+        return out;
+    }
+    if (plan.ggml_type == kGgmlTypeI64 && plan.bundle.weight.dtype == "I32") {
+        const size_t n_el = n_rows * n_cols;
+        std::vector<int32_t> raw32(n_el);
+        read_file_slice(plan.bundle.weight.file_path,
+                        plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                        raw32.data(), raw32.size() * sizeof(int32_t));
+        auto* dst64 = reinterpret_cast<int64_t*>(out.data());
+        for (size_t i = 0; i < n_el; ++i) {
+            dst64[i] = static_cast<int64_t>(raw32[i]);
+        }
         return out;
     }
 
@@ -3756,6 +3811,128 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
     return out;
 }
 
+UmaKvComputeReserveResult estimate_uma_kv_and_compute_bytes(const UmaKvComputeReserveInput& in) {
+    UmaKvComputeReserveResult out;
+    const uint32_t n_slots = std::max<uint32_t>(1u, in.n_parallel);
+    const uint32_t n_ctx_total = std::max<uint32_t>(32u, in.n_ctx_total);
+    const uint32_t n_batch = std::max<uint32_t>(1u, in.n_batch > 0 ? in.n_batch : 512u);
+    const uint32_t per_slot_ctx = std::max<uint32_t>(32u, n_ctx_total / n_slots);
+
+    auto row_bytes_for_type = [](uint32_t t, uint64_t n_elem) -> uint64_t {
+        if (n_elem == 0) return 0ULL;
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        return static_cast<uint64_t>(ggml_row_size(static_cast<ggml_type>(t), static_cast<int64_t>(n_elem)));
+#else
+        return static_cast<uint64_t>(ggml_row_bytes(t, static_cast<size_t>(n_elem)));
+#endif
+    };
+
+    for (const auto& layer : in.layers) {
+        if (layer.n_head_kv == 0 || (layer.head_dim_k == 0 && layer.head_dim_v == 0)) {
+            continue;
+        }
+        uint64_t eff_ctx = n_ctx_total;
+        if (layer.swa_window > 0) {
+            const uint64_t swa_cells_per_slot =
+                static_cast<uint64_t>(layer.swa_window) + std::min<uint64_t>(n_batch, per_slot_ctx);
+            eff_ctx = std::min<uint64_t>(n_ctx_total, swa_cells_per_slot * n_slots);
+        }
+        const uint64_t k_row = row_bytes_for_type(in.type_k, static_cast<uint64_t>(layer.n_head_kv) * layer.head_dim_k);
+        const uint64_t v_row = row_bytes_for_type(in.type_v, static_cast<uint64_t>(layer.n_head_kv) * layer.head_dim_v);
+        out.kv_cache_bytes += eff_ctx * (k_row + v_row);
+    }
+
+    const uint64_t ubatch = std::min<uint64_t>(n_batch, 512ULL);
+    const uint64_t act_bytes = ubatch *
+        (4ULL * in.n_embd + 2ULL * in.n_ff + static_cast<uint64_t>(in.n_head) * in.head_dim_k) * 4ULL;
+    const uint64_t logit_bytes = ubatch * static_cast<uint64_t>(in.vocab_size) * 4ULL;
+    constexpr uint64_t kMetalRuntimeOverheadBytes = 512ULL * 1024ULL * 1024ULL;
+    out.compute_buffer_bytes = act_bytes + logit_bytes + kMetalRuntimeOverheadBytes;
+    return out;
+}
+
+UmaDenseBudgetResult compute_uma_dense_gpu_layers(const UmaDenseBudgetInput& in) {
+    UmaDenseBudgetResult out;
+    out.total_block_count = static_cast<uint32_t>(in.layer_bytes.size());
+    out.kv_cache_bytes = in.kv_cache_bytes;
+    out.compute_buffer_bytes = in.compute_buffer_bytes;
+
+    uint64_t sum_layers = 0;
+    for (uint64_t lb : in.layer_bytes) {
+        sum_layers += lb;
+    }
+    out.total_text_weight_bytes = in.input_layer_bytes + in.output_layer_gpu_bytes + sum_layers;
+    out.gpu_offloadable_bytes = in.output_layer_gpu_bytes + sum_layers;
+
+    const uint64_t reserve = in.kv_cache_bytes + in.compute_buffer_bytes;
+    out.gpu_budget_bytes = (in.gpu_working_set_bytes > reserve)
+        ? (in.gpu_working_set_bytes - reserve)
+        : 0ULL;
+
+    if (in.gpu_working_set_bytes == 0 || in.layer_bytes.empty()) {
+        out.capped = false;
+        out.gpu_layers = 999;
+        out.gpu_block_count = static_cast<int32_t>(in.layer_bytes.size());
+        out.gpu_weight_bytes = out.gpu_offloadable_bytes;
+        return out;
+    }
+
+    if (out.gpu_offloadable_bytes <= out.gpu_budget_bytes) {
+        out.capped = false;
+        out.gpu_layers = 999;
+        out.gpu_block_count = static_cast<int32_t>(in.layer_bytes.size());
+        out.gpu_weight_bytes = out.gpu_offloadable_bytes;
+        return out;
+    }
+
+    out.capped = true;
+    // Partial offload requires CPU layers to stream through the OS page cache via mmap.
+    // Bound Metal wired residency by real available RAM minus OS & CPU-layer streaming headroom
+    // so Metal's 5ms requestResidency loop never pushes macOS into swap or livelocks against CPU faults.
+    if (in.avail_ram_bytes > 0) {
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        uint64_t max_layer_bytes = 0;
+        for (uint64_t lb : in.layer_bytes) {
+            max_layer_bytes = std::max(max_layer_bytes, lb);
+        }
+        // Keep >= 3 GiB above macOS vm_page_free_target + >= 3 GiB (or 2x max layer)
+        // for BLAS FP32 scratch & sequential CPU-layer mmap streaming so vm_pageout never swaps.
+        const uint64_t os_free_headroom = 3ULL * kGiB;
+        const uint64_t cpu_stream_headroom = std::max<uint64_t>(3ULL * kGiB, 2ULL * max_layer_bytes);
+        const uint64_t total_ram_reserve = reserve + os_free_headroom + cpu_stream_headroom;
+        const uint64_t ram_gpu_cap = (in.avail_ram_bytes > total_ram_reserve)
+            ? (in.avail_ram_bytes - total_ram_reserve)
+            : 0ULL;
+        out.gpu_budget_bytes = std::min(out.gpu_budget_bytes, ram_gpu_cap);
+    }
+
+    if (in.output_layer_gpu_bytes > out.gpu_budget_bytes) {
+        out.gpu_layers = 0;
+        out.gpu_block_count = 0;
+        out.gpu_weight_bytes = 0;
+        return out;
+    }
+
+    // llama.cpp assigns dev_output (slot n_layers) first when n_gpu_layers >= 1,
+    // then transformer blocks in reverse order from (n_layers - 1) down to 0:
+    //   i_gpu_start = max(n_layer_all + 1 - n_gpu_layers, 0)
+    uint64_t used = in.output_layer_gpu_bytes;
+    int32_t blocks = 0;
+    for (size_t i = in.layer_bytes.size(); i > 0; --i) {
+        const uint64_t lb = in.layer_bytes[i - 1];
+        if (used + lb <= out.gpu_budget_bytes) {
+            used += lb;
+            ++blocks;
+        } else {
+            break;
+        }
+    }
+    out.gpu_block_count = blocks;
+    out.gpu_layers = blocks + 1;
+    out.gpu_weight_bytes = used;
+    return out;
+}
+
 ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias) {
     LoadedSourceModel src = load_source_model(path, false);
     std::string arch = resolve_convert_arch_name(src.config, src.text_config);
@@ -5199,6 +5376,573 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
     append_mxfp4_expert_plans(plans, dspark_experts, kDsparkProjs, 1, dspark_experts.size(), true, moe_quant);
     return plans;
 }
+
+bool is_safetensors_dflash_config(const JsonValue& cfg, const JsonValue& tcfg) {
+    auto check_obj = [](const JsonValue& obj) -> bool {
+        if (!obj.is_object()) return false;
+        const JsonValue& archs = obj.at_or_null("architectures");
+        if (archs.is_array()) {
+            for (const auto& a : archs.as_array()) {
+                const std::string ar = a.as_string();
+                if (ar.find("MuseGlimmerAssistant") != std::string::npos ||
+                    ar.find("DFlash") != std::string::npos ||
+                    ar.find("DSpark") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        const std::string mt = ascii_lower(obj.at_or_null("model_type").as_string());
+        if (mt == "dflash" || mt == "dflash2" || mt == "muse_glimmer_assistant" || mt == "dspark") {
+            return true;
+        }
+        const JsonValue& dc = obj.at_or_null("dflash_config");
+        if (dc.is_object() && !dc.as_object().empty()) {
+            return true;
+        }
+        const JsonValue& tl = obj.at_or_null("target_layer_ids");
+        if (tl.is_array() && !tl.as_array().empty()) {
+            return true;
+        }
+        return false;
+    };
+    return check_obj(cfg) || check_obj(tcfg);
+}
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+void write_tokenizer_kv_from_target_llama_model(KvWriter& gw, const llama_model* target_model) {
+    const llama_vocab* tv = llama_model_get_vocab(target_model);
+    if (!tv) {
+        throw std::runtime_error("Target llama_model has no vocab for DFlash draft tokenizer");
+    }
+    const int32_t n_tok = llama_vocab_n_tokens(tv);
+    if (n_tok <= 0) {
+        throw std::runtime_error("Target llama_model vocab is empty");
+    }
+
+    char meta_buf[128] = {};
+    std::string tok_model;
+    if (llama_model_meta_val_str(target_model, "tokenizer.ggml.model", meta_buf, sizeof(meta_buf)) >= 0) {
+        tok_model = meta_buf;
+    } else {
+        switch (llama_vocab_type(tv)) {
+            case LLAMA_VOCAB_TYPE_BPE:    tok_model = "gpt2"; break;
+            case LLAMA_VOCAB_TYPE_WPM:    tok_model = "bert"; break;
+            case LLAMA_VOCAB_TYPE_UGM:    tok_model = "t5"; break;
+            case LLAMA_VOCAB_TYPE_RWKV:   tok_model = "rwkv"; break;
+            case LLAMA_VOCAB_TYPE_PLAMO2: tok_model = "plamo2"; break;
+            default:                      tok_model = "llama"; break;
+        }
+    }
+    gw.add_kv_string("tokenizer.ggml.model", tok_model);
+    if (llama_model_meta_val_str(target_model, "tokenizer.ggml.pre", meta_buf, sizeof(meta_buf)) >= 0 &&
+        meta_buf[0] != '\0') {
+        gw.add_kv_string("tokenizer.ggml.pre", meta_buf);
+    }
+
+    std::vector<std::string> tokens;
+    std::vector<float> scores;
+    std::vector<int32_t> token_types;
+    tokens.reserve(static_cast<size_t>(n_tok));
+    scores.reserve(static_cast<size_t>(n_tok));
+    token_types.reserve(static_cast<size_t>(n_tok));
+    for (int32_t id = 0; id < n_tok; ++id) {
+        const char* txt = llama_vocab_get_text(tv, id);
+        tokens.emplace_back(txt ? txt : "");
+        scores.push_back(llama_vocab_get_score(tv, id));
+        const enum llama_token_attr attr = llama_vocab_get_attr(tv, id);
+        int32_t tt = 1; // NORMAL
+        if (attr & LLAMA_TOKEN_ATTR_CONTROL) tt = 3;
+        else if (attr & LLAMA_TOKEN_ATTR_USER_DEFINED) tt = 4;
+        else if (attr & LLAMA_TOKEN_ATTR_UNUSED) tt = 5;
+        else if (attr & LLAMA_TOKEN_ATTR_BYTE) tt = 6;
+        else if (attr & LLAMA_TOKEN_ATTR_UNKNOWN) tt = 2;
+        token_types.push_back(tt);
+    }
+    gw.add_kv_array_str("tokenizer.ggml.tokens", tokens);
+    gw.add_kv_array_f32("tokenizer.ggml.scores", scores);
+    gw.add_kv_array_i32("tokenizer.ggml.token_type", token_types);
+    if (tok_model == "gpt2" || tok_model == "gemma4" || tok_model == "hybriddna" || tok_model == "whitespace") {
+        gw.add_kv_array_str("tokenizer.ggml.merges", {});
+    }
+
+    if (llama_vocab_bos(tv) != LLAMA_TOKEN_NULL) {
+        gw.add_kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(llama_vocab_bos(tv)));
+    }
+    if (llama_vocab_eos(tv) != LLAMA_TOKEN_NULL) {
+        gw.add_kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(llama_vocab_eos(tv)));
+    }
+    if (llama_vocab_eot(tv) != LLAMA_TOKEN_NULL) {
+        gw.add_kv_u32("tokenizer.ggml.eot_token_id", static_cast<uint32_t>(llama_vocab_eot(tv)));
+    }
+    if (llama_vocab_pad(tv) != LLAMA_TOKEN_NULL) {
+        gw.add_kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(llama_vocab_pad(tv)));
+    }
+    gw.add_kv_bool("tokenizer.ggml.add_bos_token", llama_vocab_get_add_bos(tv));
+    gw.add_kv_bool("tokenizer.ggml.add_eos_token", llama_vocab_get_add_eos(tv));
+}
+
+std::vector<VirtualTensorPlan> populate_dflash_kv_and_plans(
+    KvWriter& gw,
+    const LoadedSourceModel& src,
+    const std::string& target_path_or_manifest,
+    const llama_model* target_model,
+    const std::string& dense_quant = "none") {
+    const std::string arch = "dflash";
+    const JsonValue& dcfg = src.text_config.contains("dflash_config")
+        ? src.text_config.at_or_null("dflash_config")
+        : src.config.at_or_null("dflash_config");
+
+    auto get_dflash_int = [&](std::initializer_list<const char*> keys, int64_t def) -> int64_t {
+        if (dcfg.is_object()) {
+            for (const char* k : keys) {
+                if (dcfg.contains(k) && !dcfg.at_or_null(k).is_null()) {
+                    return dcfg.at_or_null(k).as_int(def);
+                }
+            }
+        }
+        return get_hparam_int(src, keys, def);
+    };
+    auto has_dflash_key = [&](const char* key) -> bool {
+        if (dcfg.is_object() && dcfg.contains(key) && !dcfg.at_or_null(key).is_null()) return true;
+        if (src.text_config.is_object() && src.text_config.contains(key) && !src.text_config.at_or_null(key).is_null()) return true;
+        if (src.config.is_object() && src.config.contains(key) && !src.config.at_or_null(key).is_null()) return true;
+        return false;
+    };
+    auto get_dflash_double = [&](std::initializer_list<const char*> keys, double def) -> double {
+        if (dcfg.is_object()) {
+            for (const char* k : keys) {
+                if (dcfg.contains(k) && !dcfg.at_or_null(k).is_null()) {
+                    return dcfg.at_or_null(k).as_double(def);
+                }
+            }
+        }
+        return get_hparam_double(src, keys, def);
+    };
+    auto get_dflash_bool = [&](std::initializer_list<const char*> keys, bool def) -> bool {
+        if (dcfg.is_object()) {
+            for (const char* k : keys) {
+                if (dcfg.contains(k) && !dcfg.at_or_null(k).is_null()) {
+                    return dcfg.at_or_null(k).as_bool(def);
+                }
+            }
+        }
+        return get_hparam_bool(src, keys, def);
+    };
+    auto get_dflash_string = [&](std::initializer_list<const char*> keys, const std::string& def) -> std::string {
+        if (dcfg.is_object()) {
+            for (const char* k : keys) {
+                if (dcfg.contains(k) && dcfg.at_or_null(k).is_string()) {
+                    return dcfg.at_or_null(k).as_string();
+                }
+            }
+        }
+        for (const char* k : keys) {
+            if (src.text_config.is_object() && src.text_config.contains(k) && src.text_config.at_or_null(k).is_string()) {
+                return src.text_config.at_or_null(k).as_string();
+            }
+            if (src.config.is_object() && src.config.contains(k) && src.config.at_or_null(k).is_string()) {
+                return src.config.at_or_null(k).as_string();
+            }
+        }
+        return def;
+    };
+
+    const llama_vocab* target_vocab = target_model ? llama_model_get_vocab(target_model) : nullptr;
+    uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
+    if (vocab_size == 0 && target_vocab) {
+        vocab_size = static_cast<uint32_t>(std::max<int32_t>(0, llama_vocab_n_tokens(target_vocab)));
+    }
+    const uint32_t n_layers = static_cast<uint32_t>(get_hparam_int(src, {"num_hidden_layers", "n_layer"}, 0));
+    uint32_t n_embd = static_cast<uint32_t>(get_hparam_int(src, {"hidden_size", "n_embd"}, 0));
+    if (n_embd == 0 && target_model) {
+        n_embd = static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_embd(target_model)));
+    }
+    const uint32_t n_ff = static_cast<uint32_t>(get_hparam_int(src, {"intermediate_size", "n_ff"}, 0));
+    const uint32_t n_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_attention_heads", "n_head"}, 0));
+    const uint32_t n_kv_heads = static_cast<uint32_t>(get_hparam_int(src, {"num_key_value_heads", "n_head_kv"}, n_heads));
+    const uint32_t head_dim = static_cast<uint32_t>(
+        get_hparam_int(src, {"head_dim"}, (n_heads > 0 && n_embd > 0) ? (n_embd / n_heads) : 128));
+    uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 0));
+    if (ctx_len == 0) {
+        ctx_len = (target_model && llama_model_n_ctx_train(target_model) > 0)
+            ? static_cast<uint32_t>(llama_model_n_ctx_train(target_model))
+            : 131072u;
+    }
+
+    double rope_theta = get_hparam_double(src, {"rope_theta"}, 10000.0);
+    const JsonValue& rope_params = src.text_config.contains("rope_parameters")
+        ? src.text_config.at_or_null("rope_parameters")
+        : src.config.at_or_null("rope_parameters");
+    if (rope_params.is_object() && rope_params.contains("rope_theta")) {
+        rope_theta = rope_params.at_or_null("rope_theta").as_double(rope_theta);
+    }
+    const float rms_eps = static_cast<float>(get_hparam_double(src, {"rms_norm_eps"}, 1e-6));
+    const uint32_t block_size = static_cast<uint32_t>(std::max<int64_t>(2, get_dflash_int({"block_size"}, 16)));
+
+    std::vector<int32_t> raw_target_layers;
+    if (dcfg.is_object() && dcfg.at_or_null("target_layer_ids").is_array()) {
+        for (const auto& v : dcfg.at_or_null("target_layer_ids").as_array()) {
+            raw_target_layers.push_back(static_cast<int32_t>(v.as_int(0)));
+        }
+    } else {
+        raw_target_layers = get_hparam_i32_array(src, "target_layer_ids");
+    }
+    if (n_layers == 0 || n_embd == 0 || n_heads == 0 || raw_target_layers.empty()) {
+        throw std::runtime_error("DFlash SafeTensors config is missing required hyperparameters (layers/hidden_size/heads/target_layer_ids)");
+    }
+
+    // HF config target_layer_ids refer to recorded layer outputs; llama.cpp extracts the input of layer (id + 1).
+    std::vector<int32_t> extract_layers;
+    extract_layers.reserve(raw_target_layers.size());
+    for (int32_t id : raw_target_layers) {
+        extract_layers.push_back(id + 1);
+    }
+
+    size_t fp8_block_r = 32;
+    size_t fp8_block_c = 32;
+    read_fp8_block_size(src, fp8_block_r, fp8_block_c);
+
+    gw.add_kv_string("general.architecture", arch);
+    gw.add_kv_string("general.type", "model");
+    gw.add_kv_string("general.name", src.display_name);
+
+    gw.add_kv_u32(arch + ".vocab_size", vocab_size);
+    gw.add_kv_u32(arch + ".block_count", n_layers);
+    gw.add_kv_u32(arch + ".context_length", ctx_len);
+    gw.add_kv_u32(arch + ".embedding_length", n_embd);
+    gw.add_kv_u32(arch + ".feed_forward_length", n_ff);
+    gw.add_kv_u32(arch + ".attention.head_count", n_heads);
+    gw.add_kv_u32(arch + ".attention.head_count_kv", n_kv_heads);
+    gw.add_kv_u32(arch + ".attention.key_length", head_dim);
+    gw.add_kv_u32(arch + ".attention.value_length", head_dim);
+    gw.add_kv_f32(arch + ".rope.freq_base", static_cast<float>(rope_theta));
+    gw.add_kv_f32(arch + ".attention.layer_norm_rms_epsilon", rms_eps);
+    gw.add_kv_u32(arch + ".block_size", block_size);
+    gw.add_kv_array_i32(arch + ".target_layers", extract_layers);
+
+    double partial_rot = -1.0;
+    if (rope_params.is_object() && rope_params.contains("partial_rotary_factor")) {
+        partial_rot = rope_params.at_or_null("partial_rotary_factor").as_double(-1.0);
+    } else if (has_dflash_key("partial_rotary_factor")) {
+        partial_rot = get_dflash_double({"partial_rotary_factor"}, -1.0);
+    }
+    if (partial_rot > 0.0) {
+        gw.add_kv_u32(arch + ".rope.dimension_count",
+                      static_cast<uint32_t>(std::round(static_cast<double>(head_dim) * partial_rot)));
+    }
+
+    const std::string hidden_act = ascii_lower(get_dflash_string({"hidden_act", "hidden_activation"}, "silu"));
+    if (!hidden_act.empty() && hidden_act != "silu") {
+        gw.add_kv_string(arch + ".hidden_act", hidden_act);
+    }
+
+    if (has_dflash_key("attention_value_scale")) {
+        gw.add_kv_f32(arch + ".attention.value_scale",
+                      static_cast<float>(get_dflash_double({"attention_value_scale"}, 1.0)));
+    }
+    if (has_dflash_key("output_multiplier")) {
+        gw.add_kv_f32(arch + ".logit_scale",
+                      static_cast<float>(get_dflash_double({"output_multiplier"}, 1.0)));
+    }
+    if (has_dflash_key("final_logit_softcapping")) {
+        const float softcap = static_cast<float>(get_dflash_double({"final_logit_softcapping"}, 0.0));
+        if (softcap > 0.0f) {
+            gw.add_kv_f32(arch + ".final_logit_softcapping", softcap);
+        }
+    }
+    if (has_dflash_key("input_embedding_scale")) {
+        gw.add_kv_f32(arch + ".embedding_scale",
+                      static_cast<float>(get_dflash_double({"input_embedding_scale"}, 1.0)));
+    } else if (target_model) {
+        char tarch[64] = {};
+        if (llama_model_meta_val_str(target_model, "general.architecture", tarch, sizeof(tarch)) >= 0) {
+            const std::string ta = ascii_lower(tarch);
+            if (starts_with(ta, "gemma")) {
+                gw.add_kv_f32(arch + ".embedding_scale", std::sqrt(static_cast<float>(n_embd)));
+            }
+        }
+    }
+
+    if (has_dflash_key("conv_kernel_size")) {
+        gw.add_kv_u32(arch + ".conv_kernel_size", static_cast<uint32_t>(get_dflash_int({"conv_kernel_size"}, 0)));
+        gw.add_kv_u32(arch + ".conv_group_size", static_cast<uint32_t>(get_dflash_int({"conv_group_size"}, 0)));
+        gw.add_kv_u32(arch + ".selector_rank", static_cast<uint32_t>(get_dflash_int({"selector_rank"}, 0)));
+        gw.add_kv_u32(arch + ".selector_top_k", static_cast<uint32_t>(get_dflash_int({"selector_top_k"}, 0)));
+        const std::string softcap_mode = get_dflash_string({"selector_softcap_mode"}, "before_correction");
+        if (softcap_mode == "after_correction" || get_dflash_bool({"selector_softcap_after_correction"}, false)) {
+            gw.add_kv_bool(arch + ".selector_softcap_after_correction", true);
+        }
+    }
+
+    const int64_t swa_window = get_dflash_int({"swa_window_size", "sliding_window"}, 0);
+    const bool has_use_swa = has_dflash_key("use_swa") || has_dflash_key("use_sliding_window");
+    const bool use_swa_flag = get_dflash_bool({"use_swa", "use_sliding_window"}, false);
+    const JsonValue& layer_types = src.text_config.contains("layer_types")
+        ? src.text_config.at_or_null("layer_types")
+        : src.config.at_or_null("layer_types");
+    bool has_sliding_layer = false;
+    if (layer_types.is_array()) {
+        for (const auto& t : layer_types.as_array()) {
+            if (t.as_string() == "sliding_attention") {
+                has_sliding_layer = true;
+                break;
+            }
+        }
+    }
+    if (swa_window > 0 && (use_swa_flag || (!has_use_swa && has_sliding_layer))) {
+        gw.add_kv_u32(arch + ".attention.sliding_window", static_cast<uint32_t>(swa_window));
+        std::vector<uint8_t> swa_pattern;
+        if (dcfg.is_object() && dcfg.at_or_null("use_swa").as_bool(false)) {
+            swa_pattern.assign(n_layers, 1u);
+        } else if (layer_types.is_array() && !layer_types.as_array().empty()) {
+            swa_pattern.reserve(layer_types.as_array().size());
+            for (const auto& t : layer_types.as_array()) {
+                swa_pattern.push_back(t.as_string() == "sliding_attention" ? 1u : 0u);
+            }
+        } else {
+            swa_pattern.assign(n_layers, 1u);
+        }
+        gw.add_kv_array_bool(arch + ".attention.sliding_window_pattern", swa_pattern);
+    }
+
+    if (has_dflash_key("is_causal") || has_dflash_key("causal")) {
+        gw.add_kv_bool(arch + ".attention.causal", get_dflash_bool({"is_causal", "causal"}, false));
+    }
+
+    if (target_model) {
+        char mrope_buf[64] = {};
+        if (llama_model_meta_val_str(target_model, "qwen35.rope.dimension_sections", mrope_buf, sizeof(mrope_buf)) >= 0 ||
+            llama_model_meta_val_str(target_model, "qwen35moe.rope.dimension_sections", mrope_buf, sizeof(mrope_buf)) >= 0 ||
+            llama_model_meta_val_str(target_model, "qwen2vl.rope.dimension_sections", mrope_buf, sizeof(mrope_buf)) >= 0) {
+            gw.add_kv_array_i32(arch + ".rope.dimension_sections",
+                                {static_cast<int32_t>(head_dim / 2), 0, 0, 0});
+        }
+    }
+
+    if (src.has_tokenizer_json || src.has_tekken_json) {
+        write_tokenizer_kv(gw, src, get_model_convert_profile(arch), vocab_size, nullptr);
+    } else if (target_model) {
+        write_tokenizer_kv_from_target_llama_model(gw, target_model);
+    } else if (!target_path_or_manifest.empty()) {
+        LoadedSourceModel tsrc = load_source_model(target_path_or_manifest, true);
+        const std::string tarch = resolve_convert_arch_name(tsrc.config, tsrc.text_config);
+        write_tokenizer_kv(gw, tsrc, get_model_convert_profile(tarch), vocab_size, nullptr);
+    } else {
+        throw std::runtime_error("DFlash SafeTensors draft has no tokenizer and no target model was provided");
+    }
+
+    const int64_t mask_id = get_dflash_int({"mask_token_id"}, -1);
+    if (mask_id >= 0) {
+        gw.add_kv_u32("tokenizer.ggml.mask_token_id", static_cast<uint32_t>(mask_id));
+    }
+
+    const bool rope_is_neox = get_dflash_bool({"rope_is_neox_style"}, true);
+    const bool has_embed_tokens_flag = get_dflash_bool({"has_embed_tokens"}, true);
+
+    bool has_pre_ffn_norm = false;
+    for (const auto& [raw_name, _] : src.bundles) {
+        if (raw_name.find("pre_feedforward_layernorm.weight") != std::string::npos) {
+            has_pre_ffn_norm = true;
+            break;
+        }
+    }
+
+    std::vector<VirtualTensorPlan> plans;
+    for (const auto& [raw_name, orig_bundle] : src.bundles) {
+        bool skipped = false;
+        std::string s = strip_model_prefixes(raw_name, skipped);
+        if (skipped) continue;
+
+        StQuantBundle b = orig_bundle;
+
+        auto emit_plan = [&](const std::string& gname,
+                             TensorTransform xf,
+                             bool is_norm,
+                             bool is_embd,
+                             bool force_i64,
+                             uint32_t rope_heads) {
+            VirtualTensorPlan p;
+            p.gguf_name = gname;
+            p.gguf_dims = gguf_dims_for_bundle(b, false);
+            if (xf == TensorTransform::None && b.quant_type == "fp8_block32") {
+                xf = TensorTransform::DequantFP8Block32;
+            }
+            if (force_i64) {
+                p.ggml_type = kGgmlTypeI64;
+            } else {
+                p.ggml_type = choose_ggml_type(b, is_norm, is_embd, false, true, 1);
+            }
+            p.xform = xf;
+            p.bundle = b;
+            p.fp8_block_r = fp8_block_r;
+            p.fp8_block_c = fp8_block_c;
+            p.reorder_n_heads = rope_heads;
+
+            uint32_t dense_qtype = 0;
+            size_t dense_blck = 0;
+            const bool xf_ok =
+                (xf == TensorTransform::None ||
+                 xf == TensorTransform::DequantFP8Block32 ||
+                 xf == TensorTransform::PermuteRope);
+            const bool src_quantizable =
+                (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" || b.quant_type == "fp8_block32") ||
+                (b.quant_type.empty() &&
+                 (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+            const bool sensitive = is_precision_sensitive_dense_tensor(gname, is_embd);
+            const bool is_4bit_dense = (dense_quant == "q4_0" || dense_quant == "q4_k");
+            const std::string& eff_dq = (sensitive && is_4bit_dense) ? std::string("q8_0") : dense_quant;
+            if (!force_i64 && !is_norm && xf_ok && src_quantizable &&
+                p.gguf_dims.size() == 2 && p.gguf_dims[0] >= 256 && p.gguf_dims[1] >= 64 &&
+                resolve_dense_quant_type(eff_dq, dense_qtype, dense_blck) &&
+                (p.gguf_dims[0] % dense_blck == 0)) {
+                p.pre_xform = xf;
+                p.xform = TensorTransform::QuantizeDense;
+                p.ggml_type = dense_qtype;
+            }
+            push_plan_with_bytes(plans, std::move(p));
+        };
+
+        auto slice_vocab_rows_if_padded = [&]() {
+            if (vocab_size > 0 && b.quant_type.empty() &&
+                b.weight.shape.size() == 2 &&
+                static_cast<uint64_t>(b.weight.shape[0]) > static_cast<uint64_t>(vocab_size)) {
+                size_t elem_bytes = 2;
+                if (b.weight.dtype == "F32" || b.weight.dtype == "I32") elem_bytes = 4;
+                else if (b.weight.dtype == "I64") elem_bytes = 8;
+                const uint64_t keep_bytes =
+                    static_cast<uint64_t>(vocab_size) * static_cast<uint64_t>(b.weight.shape[1]) * elem_bytes;
+                b.weight.shape[0] = static_cast<int64_t>(vocab_size);
+                b.weight.offset_end = b.weight.offset_begin + keep_bytes;
+            }
+        };
+
+        // Global DFlash / DFlash2 tensors
+        if (s == "fc.weight" || s == "encoder.fc.weight") {
+            emit_plan("fc.weight", TensorTransform::None, false, false, false, 0);
+            continue;
+        }
+        if (s == "fc_norm.weight" || s == "encoder.fc_norm.weight") {
+            emit_plan("fc_norm.weight", TensorTransform::None, true, false, false, 0);
+            continue;
+        }
+        if (s == "hidden_norm.weight" || s == "encoder.output_norm_enc.weight" || s == "output_norm_enc.weight") {
+            emit_plan("enc.output_norm.weight", TensorTransform::None, true, false, false, 0);
+            continue;
+        }
+        if (s == "norm.weight" || s == "decoder.norm.weight") {
+            emit_plan("output_norm.weight", TensorTransform::None, true, false, false, 0);
+            continue;
+        }
+        if (s == "embed_norm.weight") {
+            emit_plan("token_embd_norm.weight", TensorTransform::None, true, false, false, 0);
+            continue;
+        }
+        if (s == "embed_tokens.weight") {
+            if (has_embed_tokens_flag) {
+                emit_plan("token_embd.weight", TensorTransform::None, false, true, false, 0);
+            }
+            continue;
+        }
+        if (s == "lm_head.weight") {
+            emit_plan("output.weight", TensorTransform::None, false, false, false, 0);
+            continue;
+        }
+        if (s == "d2t") {
+            emit_plan("d2t", TensorTransform::None, false, false, true, 0);
+            continue;
+        }
+        if (s == "candidate_selector.predecessor_codebook" || s == "candidate_selector.predecessor_codebook.weight") {
+            slice_vocab_rows_if_padded();
+            emit_plan("selector_predecessor.weight", TensorTransform::None, false, true, false, 0);
+            continue;
+        }
+        if (s == "candidate_selector.successor_codebook" || s == "candidate_selector.successor_codebook.weight") {
+            slice_vocab_rows_if_padded();
+            emit_plan("selector_successor.weight", TensorTransform::None, false, true, false, 0);
+            continue;
+        }
+        if (s == "candidate_selector.hidden_projection.weight") {
+            emit_plan("selector_hidden.weight", TensorTransform::None, false, false, false, 0);
+            continue;
+        }
+
+        // Per-layer tensors (`layers.{i}.*` or `decoder.layers.{i}.*`)
+        std::string ls = starts_with(s, "decoder.") ? s.substr(8) : s;
+        std::string tail;
+        const int lid = extract_layer_index(ls, tail);
+        if (lid < 0 || static_cast<uint32_t>(lid) >= n_layers) {
+            continue;
+        }
+        const std::string pfx = "blk." + std::to_string(lid) + ".";
+        const TensorTransform rope_xf_q = rope_is_neox ? TensorTransform::None : TensorTransform::PermuteRope;
+        const TensorTransform rope_xf_k = rope_is_neox ? TensorTransform::None : TensorTransform::PermuteRope;
+
+        if (tail == "input_layernorm.weight") {
+            emit_plan(pfx + "attn_norm.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "post_attention_layernorm.weight") {
+            emit_plan(pfx + (has_pre_ffn_norm ? "post_attention_norm.weight" : "ffn_norm.weight"),
+                      TensorTransform::None, true, false, false, 0);
+        } else if (tail == "pre_feedforward_layernorm.weight") {
+            emit_plan(pfx + "ffn_norm.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "post_feedforward_layernorm.weight") {
+            emit_plan(pfx + "post_ffw_norm.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "layer_scalar" || tail == "layer_output_scale.weight") {
+            emit_plan(pfx + "layer_output_scale.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "self_attn.q_proj.weight") {
+            emit_plan(pfx + "attn_q.weight", rope_xf_q, false, false, false, n_heads);
+        } else if (tail == "self_attn.q_proj.bias") {
+            emit_plan(pfx + "attn_q.bias", rope_xf_q, true, false, false, n_heads);
+        } else if (tail == "self_attn.k_proj.weight") {
+            emit_plan(pfx + "attn_k.weight", rope_xf_k, false, false, false, n_kv_heads);
+        } else if (tail == "self_attn.k_proj.bias") {
+            emit_plan(pfx + "attn_k.bias", rope_xf_k, true, false, false, n_kv_heads);
+        } else if (tail == "self_attn.v_proj.weight") {
+            emit_plan(pfx + "attn_v.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "self_attn.v_proj.bias") {
+            emit_plan(pfx + "attn_v.bias", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "self_attn.o_proj.weight") {
+            emit_plan(pfx + "attn_output.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "self_attn.o_proj.bias") {
+            emit_plan(pfx + "attn_output.bias", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "self_attn.q_norm.weight") {
+            emit_plan(pfx + "attn_q_norm.weight", rope_xf_q, true, false, false, 1);
+        } else if (tail == "self_attn.k_norm.weight") {
+            emit_plan(pfx + "attn_k_norm.weight", rope_xf_k, true, false, false, 1);
+        } else if (tail == "self_attn.gate_proj.weight") {
+            emit_plan(pfx + "attn_gate.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "self_attn.sinks" || tail == "self_attn.sinks.weight" ||
+                   tail == "self_attn.attention_sink_bias") {
+            emit_plan(pfx + "attn_sinks.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "mlp.gate_proj.weight") {
+            emit_plan(pfx + "ffn_gate.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "mlp.up_proj.weight") {
+            emit_plan(pfx + "ffn_up.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "mlp.down_proj.weight") {
+            emit_plan(pfx + "ffn_down.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "attention_conv.base_kernel" || tail == "attention_conv.base_kernel.weight") {
+            emit_plan(pfx + "attn_conv_base", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "attention_conv.kernel_projection.weight") {
+            emit_plan(pfx + "attn_conv_proj.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "mlp_conv.base_kernel" || tail == "mlp_conv.base_kernel.weight") {
+            emit_plan(pfx + "ffn_conv_base", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "mlp_conv.kernel_projection.weight") {
+            emit_plan(pfx + "ffn_conv_proj.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "ctx_mix.weight") {
+            emit_plan(pfx + "ctx_mix.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "ctx_norm.weight") {
+            emit_plan(pfx + "ctx_norm.weight", TensorTransform::None, true, false, false, 0);
+        } else if (tail == "self_attn.k_ctx_proj.weight") {
+            emit_plan(pfx + "attn_k_ctx.weight", rope_xf_k, false, false, false, n_kv_heads);
+        } else if (tail == "self_attn.v_ctx_proj.weight") {
+            emit_plan(pfx + "attn_v_ctx.weight", TensorTransform::None, false, false, false, 0);
+        } else if (tail == "self_attn.k_ctx_norm.weight") {
+            emit_plan(pfx + "attn_k_ctx_norm.weight", rope_xf_k, true, false, false, 1);
+        }
+    }
+
+    return plans;
+}
+#endif
 
 BuiltVirtualGguf build_virtual_gguf(const std::string& path_or_manifest) {
     LoadPhaseProgress pre_prog(base_name(path_or_manifest));
@@ -7707,7 +8451,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                        plan.pre_xform == TensorTransform::VHeadRowReorderTailV ||
                        plan.pre_xform == TensorTransform::VHeadColReorder ||
                        plan.pre_xform == TensorTransform::InterleavedHeadReorder ||
-                       plan.pre_xform == TensorTransform::UnpermuteRope) {
+                       plan.pre_xform == TensorTransform::UnpermuteRope ||
+                       plan.pre_xform == TensorTransform::PermuteRope) {
                 std::vector<float> f32 = load_bundle_as_f32(plan.bundle, n_rows, n_cols);
                 apply_vhead_f32_transform(plan, plan.pre_xform, n_rows, n_cols, f32);
                 std::vector<uint8_t> q_buf(n_rows * q_row_bytes);
@@ -8078,12 +8823,306 @@ NativeSafeTensorsLoadResult load_safetensors_dspark_model_native(
         path_or_manifest, src, "dflash", gctx, plans, mp_draft, verbose, norm_moe_quant, norm_dense_quant);
 }
 
+bool safetensors_is_dflash_draft(const std::string& path_or_manifest) {
+    try {
+        LoadedSourceModel src = load_source_model(path_or_manifest, false);
+        return is_safetensors_dflash_config(src.config, src.text_config);
+    } catch (...) {
+        return false;
+    }
+}
+
+NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
+    const std::string& draft_path_or_manifest,
+    const std::string& target_path_or_manifest,
+    const llama_model* target_model,
+    const llama_model_params& mparams,
+    bool verbose,
+    const std::string& moe_quant,
+    const std::string& dense_quant) {
+    std::string norm_moe_quant = "none";
+    if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
+        throw std::runtime_error("Unsupported --moe-quant mode '" + moe_quant + "'");
+    }
+    std::string norm_dense_quant = "none";
+    if (!normalize_dense_quant_mode(dense_quant, norm_dense_quant)) {
+        throw std::runtime_error("Unsupported --dense-quant mode '" + dense_quant + "'");
+    }
+
+    LoadPhaseProgress pre_prog(base_name(draft_path_or_manifest));
+    pre_prog.update(0.0, "preparing draft", true);
+    const StageProgressFn stage_cb = [&](double ratio, std::string_view detail) {
+        pre_prog.update(ratio, detail);
+    };
+
+    LoadedSourceModel src = load_source_model(draft_path_or_manifest, true, stage_cb);
+    if (!is_safetensors_dflash_config(src.config, src.text_config)) {
+        return load_safetensors_model_native(
+            draft_path_or_manifest, mparams, verbose, norm_moe_quant, norm_dense_quant);
+    }
+
+    struct gguf_context* gctx = gguf_init_empty();
+    if (!gctx) {
+        throw std::runtime_error("Failed to allocate empty gguf_context for native DFlash draft load");
+    }
+    struct GgufGuard {
+        struct gguf_context* ctx = nullptr;
+        ~GgufGuard() {
+            if (ctx) gguf_free(ctx);
+        }
+    } gguard{gctx};
+
+    GgufCtxKvWriter gkw(gctx);
+    std::vector<VirtualTensorPlan> plans = populate_dflash_kv_and_plans(
+        gkw, src, target_path_or_manifest, target_model, norm_dense_quant);
+
+    llama_model_params mp_draft = mparams;
+    mp_draft.load_mtp = false;
+    return load_native_plans_with_llama(
+        draft_path_or_manifest, src, "dflash", gctx, plans, mp_draft, verbose, "none", norm_dense_quant);
+}
+
+namespace {
+
+uint32_t gguf_get_u32_any(const struct gguf_context* gctx, const std::string& key, uint32_t def) {
+    if (!gctx) return def;
+    const int64_t kid = gguf_find_key(gctx, key.c_str());
+    if (kid < 0) return def;
+    switch (gguf_get_kv_type(gctx, kid)) {
+        case GGUF_TYPE_UINT32: return gguf_get_val_u32(gctx, kid);
+        case GGUF_TYPE_INT32:  return static_cast<uint32_t>(std::max<int32_t>(0, gguf_get_val_i32(gctx, kid)));
+        case GGUF_TYPE_UINT64: return static_cast<uint32_t>(gguf_get_val_u64(gctx, kid));
+        case GGUF_TYPE_INT64:  return static_cast<uint32_t>(std::max<int64_t>(0, gguf_get_val_i64(gctx, kid)));
+        case GGUF_TYPE_UINT16: return gguf_get_val_u16(gctx, kid);
+        case GGUF_TYPE_INT16:  return static_cast<uint32_t>(std::max<int16_t>(0, gguf_get_val_i16(gctx, kid)));
+        case GGUF_TYPE_UINT8:  return gguf_get_val_u8(gctx, kid);
+        case GGUF_TYPE_INT8:   return static_cast<uint32_t>(std::max<int8_t>(0, gguf_get_val_i8(gctx, kid)));
+        default: return def;
+    }
+}
+
+std::vector<uint32_t> gguf_get_u32_array_or_scalar(const struct gguf_context* gctx,
+                                                   const std::string& key,
+                                                   size_t n_layers,
+                                                   uint32_t def) {
+    std::vector<uint32_t> out(n_layers, def);
+    if (!gctx || n_layers == 0) return out;
+    const int64_t kid = gguf_find_key(gctx, key.c_str());
+    if (kid < 0) return out;
+    if (gguf_get_kv_type(gctx, kid) != GGUF_TYPE_ARRAY) {
+        const uint32_t v = gguf_get_u32_any(gctx, key, def);
+        std::fill(out.begin(), out.end(), v);
+        return out;
+    }
+    const size_t n = gguf_get_arr_n(gctx, kid);
+    const gguf_type et = gguf_get_arr_type(gctx, kid);
+    const void* data = gguf_get_arr_data(gctx, kid);
+    if (!data || n == 0) return out;
+    for (size_t i = 0; i < std::min(n_layers, n); ++i) {
+        switch (et) {
+            case GGUF_TYPE_UINT32: out[i] = static_cast<const uint32_t*>(data)[i]; break;
+            case GGUF_TYPE_INT32:  out[i] = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<const int32_t*>(data)[i])); break;
+            case GGUF_TYPE_UINT64: out[i] = static_cast<uint32_t>(static_cast<const uint64_t*>(data)[i]); break;
+            case GGUF_TYPE_INT64:  out[i] = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<const int64_t*>(data)[i])); break;
+            case GGUF_TYPE_BOOL:   out[i] = static_cast<const int8_t*>(data)[i] ? 1u : 0u; break;
+            case GGUF_TYPE_UINT8:  out[i] = static_cast<const uint8_t*>(data)[i]; break;
+            default: break;
+        }
+    }
+    return out;
+}
+
+UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
+    const struct gguf_context* gctx,
+    const std::vector<std::pair<std::string, uint64_t>>& tensor_sizes,
+    const UmaDenseBudgetRequest& req) {
+    UmaDenseBudgetResult empty_res;
+    if (!req.enabled || req.gpu_working_set_bytes == 0 || !gctx) {
+        return empty_res;
+    }
+
+    const int64_t arch_kid = gguf_find_key(gctx, "general.architecture");
+    if (arch_kid < 0 || gguf_get_kv_type(gctx, arch_kid) != GGUF_TYPE_STRING) {
+        return empty_res;
+    }
+    const std::string arch = gguf_get_val_str(gctx, arch_kid);
+    if (arch.empty()) {
+        return empty_res;
+    }
+
+    // Never cap MoE models here (they have dedicated MoE cache / CPU-MoE routing).
+    if (gguf_get_u32_any(gctx, arch + ".expert_count", 0u) > 0u) {
+        return empty_res;
+    }
+    uint32_t max_blk_seen = 0;
+    bool has_blk_seen = false;
+    for (const auto& [name, _] : tensor_sizes) {
+        if (name.find("_exps.") != std::string::npos ||
+            ends_with(name, "ffn_gate_inp.weight") ||
+            ends_with(name, "ffn_gate_inp.bias")) {
+            return empty_res;
+        }
+        if (starts_with(name, "blk.")) {
+            const size_t dot = name.find('.', 4);
+            if (dot != std::string::npos && dot > 4) {
+                bool digits = true;
+                for (size_t i = 4; i < dot; ++i) {
+                    if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+                        digits = false;
+                        break;
+                    }
+                }
+                if (digits) {
+                    const uint32_t il = static_cast<uint32_t>(std::stoul(name.substr(4, dot - 4)));
+                    max_blk_seen = std::max(max_blk_seen, il);
+                    has_blk_seen = true;
+                }
+            }
+        }
+    }
+
+    uint32_t n_blocks = gguf_get_u32_any(gctx, arch + ".block_count", 0u);
+    if (has_blk_seen) {
+        n_blocks = std::max(n_blocks, max_blk_seen + 1u);
+    }
+    if (n_blocks == 0) {
+        return empty_res;
+    }
+
+    UmaDenseBudgetInput bud;
+    bud.gpu_working_set_bytes = req.gpu_working_set_bytes;
+    bud.avail_ram_bytes = req.avail_ram_bytes;
+    bud.layer_bytes.assign(n_blocks, 0ULL);
+
+    for (const auto& [name, bytes] : tensor_sizes) {
+        if (starts_with(name, "blk.")) {
+            const size_t dot = name.find('.', 4);
+            if (dot != std::string::npos && dot > 4) {
+                bool digits = true;
+                for (size_t i = 4; i < dot; ++i) {
+                    if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+                        digits = false;
+                        break;
+                    }
+                }
+                if (digits) {
+                    const uint32_t il = static_cast<uint32_t>(std::stoul(name.substr(4, dot - 4)));
+                    if (il < n_blocks) {
+                        bud.layer_bytes[il] += bytes;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (name == "token_embd.weight" ||
+            name == "token_embd_norm.weight" ||
+            name == "per_layer_token_embd.weight" ||
+            starts_with(name, "pos_embd.")) {
+            bud.input_layer_bytes += bytes;
+        } else {
+            bud.output_layer_gpu_bytes += bytes;
+        }
+    }
+
+    const uint32_t n_ctx_train = gguf_get_u32_any(gctx, arch + ".context_length", 4096u);
+    const uint32_t n_embd = gguf_get_u32_any(gctx, arch + ".embedding_length", 0u);
+    const uint32_t n_head = gguf_get_u32_any(gctx, arch + ".attention.head_count", 0u);
+    const std::vector<uint32_t> n_ff_arr = gguf_get_u32_array_or_scalar(gctx, arch + ".feed_forward_length", n_blocks, 0u);
+    uint32_t max_n_ff = 0;
+    for (uint32_t v : n_ff_arr) max_n_ff = std::max(max_n_ff, v);
+
+    uint32_t vocab_size = gguf_get_u32_any(gctx, arch + ".vocab_size", 0u);
+    if (vocab_size == 0) {
+        const int64_t tok_kid = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+        if (tok_kid >= 0 && gguf_get_kv_type(gctx, tok_kid) == GGUF_TYPE_ARRAY) {
+            vocab_size = static_cast<uint32_t>(gguf_get_arr_n(gctx, tok_kid));
+        }
+    }
+
+    const uint32_t default_hd = (n_head > 0 && n_embd > 0) ? (n_embd / n_head) : 128u;
+    const uint32_t head_dim_k = gguf_get_u32_any(gctx, arch + ".attention.key_length", default_hd);
+    const uint32_t head_dim_v = gguf_get_u32_any(gctx, arch + ".attention.value_length", head_dim_k);
+    const std::vector<uint32_t> head_kv_arr =
+        gguf_get_u32_array_or_scalar(gctx, arch + ".attention.head_count_kv", n_blocks, n_head);
+    const uint32_t swa_window = gguf_get_u32_any(gctx, arch + ".attention.sliding_window", 0u);
+    std::vector<uint32_t> swa_pattern(n_blocks, swa_window > 0 ? 1u : 0u);
+    if (swa_window > 0 && gguf_find_key(gctx, (arch + ".attention.sliding_window_pattern").c_str()) >= 0) {
+        swa_pattern = gguf_get_u32_array_or_scalar(gctx, arch + ".attention.sliding_window_pattern", n_blocks, 0u);
+    }
+
+    const uint32_t n_slots = std::max<uint32_t>(1u, req.n_parallel);
+    uint32_t per_slot_ctx = (req.context_size > 0)
+        ? req.context_size
+        : std::min<uint32_t>(n_ctx_train > 0 ? n_ctx_train : 4096u, 8192u);
+    if (per_slot_ctx < 32u) per_slot_ctx = 32u;
+
+    UmaKvComputeReserveInput kv_in;
+    kv_in.n_ctx_total = per_slot_ctx * n_slots;
+    kv_in.n_batch = (req.n_batch > 0) ? req.n_batch : 512u;
+    kv_in.n_parallel = n_slots;
+    kv_in.type_k = req.type_k;
+    kv_in.type_v = req.type_v;
+    kv_in.n_embd = n_embd;
+    kv_in.n_ff = max_n_ff;
+    kv_in.n_head = n_head;
+    kv_in.head_dim_k = head_dim_k;
+    kv_in.vocab_size = vocab_size;
+    kv_in.layers.reserve(n_blocks);
+    for (uint32_t il = 0; il < n_blocks; ++il) {
+        UmaKvLayerSpec sp;
+        sp.n_head_kv = head_kv_arr[il];
+        sp.head_dim_k = head_dim_k;
+        sp.head_dim_v = head_dim_v;
+        sp.swa_window = (swa_window > 0 && swa_pattern[il] != 0) ? swa_window : 0u;
+        kv_in.layers.push_back(sp);
+    }
+
+    const UmaKvComputeReserveResult resv = estimate_uma_kv_and_compute_bytes(kv_in);
+    bud.kv_cache_bytes = resv.kv_cache_bytes;
+    bud.compute_buffer_bytes = resv.compute_buffer_bytes;
+    return compute_uma_dense_gpu_layers(bud);
+}
+
+} // namespace
+
+UmaDenseBudgetResult compute_uma_dense_gpu_layers_for_gguf_file(
+    const std::string& gguf_path,
+    const UmaDenseBudgetRequest& req) {
+    UmaDenseBudgetResult empty_res;
+    if (!req.enabled || req.gpu_working_set_bytes == 0 || gguf_path.empty()) {
+        return empty_res;
+    }
+    struct gguf_init_params params = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    struct gguf_context* gctx = gguf_init_from_file(gguf_path.c_str(), params);
+    if (!gctx) {
+        return empty_res;
+    }
+    struct Guard {
+        struct gguf_context* c = nullptr;
+        ~Guard() { if (c) gguf_free(c); }
+    } guard{gctx};
+
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+    std::vector<std::pair<std::string, uint64_t>> tensor_sizes;
+    tensor_sizes.reserve(static_cast<size_t>(std::max<int64_t>(0, n_tensors)));
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char* tname = gguf_get_tensor_name(gctx, i);
+        if (!tname) continue;
+        tensor_sizes.emplace_back(tname, static_cast<uint64_t>(gguf_get_tensor_size(gctx, i)));
+    }
+    return compute_uma_dense_gpu_layers_from_gguf_and_tensors(gctx, tensor_sizes, req);
+}
+
 NativeSafeTensorsLoadResult load_safetensors_model_native(
     const std::string& path_or_manifest,
     const llama_model_params& mparams,
     bool verbose,
     const std::string& moe_quant,
-    const std::string& dense_quant) {
+    const std::string& dense_quant,
+    const UmaDenseBudgetRequest* uma_budget) {
     std::string norm_moe_quant = "none";
     if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
         throw std::runtime_error(
@@ -8190,8 +9229,55 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
         gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant, stage_cb);
 
-    return load_native_plans_with_llama(
-        path_or_manifest, src, std::move(arch), gctx, plans, mparams, verbose, norm_moe_quant, norm_dense_quant, &pre_prog);
+    llama_model_params mp_eff = mparams;
+    int32_t resolved_gpu_layers = mparams.n_gpu_layers;
+    if (uma_budget && uma_budget->enabled && mp_eff.n_gpu_layers > 0) {
+        std::vector<std::pair<std::string, uint64_t>> tensor_sizes;
+        tensor_sizes.reserve(plans.size());
+        for (const auto& p : plans) {
+            uint64_t bsz = p.byte_size;
+            if ((p.ggml_type == kGgmlTypeMlxNvfp4 || p.ggml_type == kGgmlTypeMlxMxfp8) &&
+                p.xform != TensorTransform::ConcatShardsQ4_0 &&
+                p.xform != TensorTransform::ExternalMoeMxfp4 &&
+                !p.gguf_dims.empty()) {
+                const uint64_t n_cols = p.gguf_dims[0];
+                uint64_t n_rows = 1;
+                for (size_t i = 1; i < p.gguf_dims.size(); ++i) n_rows *= p.gguf_dims[i];
+                const uint64_t s_row = (p.ggml_type == kGgmlTypeMlxNvfp4) ? (n_cols / 16) : (n_cols / 32);
+                bsz += n_rows * s_row;
+            }
+            tensor_sizes.emplace_back(p.gguf_name, bsz);
+        }
+        const UmaDenseBudgetResult bres =
+            compute_uma_dense_gpu_layers_from_gguf_and_tensors(gctx, tensor_sizes, *uma_budget);
+        if (bres.capped) {
+            mp_eff.n_gpu_layers = bres.gpu_layers;
+            resolved_gpu_layers = bres.gpu_layers;
+            pre_prog.clear();
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[phollama] Dense text weights (%.2f GiB, %.2f GiB GPU-offloadable) exceed Metal/RAM budget "
+                         "(budget %.2f GiB from %.2f GiB working set, %.2f GiB avail RAM, %.2f GiB KV, %.2f GiB compute); "
+                         "auto-offloading %d/%u blocks%s (%.2f GiB) to GPU (override with --gpu-layers)\n",
+                         static_cast<double>(bres.total_text_weight_bytes) / kGiB,
+                         static_cast<double>(bres.gpu_offloadable_bytes) / kGiB,
+                         static_cast<double>(bres.gpu_budget_bytes) / kGiB,
+                         static_cast<double>(uma_budget->gpu_working_set_bytes) / kGiB,
+                         static_cast<double>(uma_budget->avail_ram_bytes) / kGiB,
+                         static_cast<double>(bres.kv_cache_bytes) / kGiB,
+                         static_cast<double>(bres.compute_buffer_bytes) / kGiB,
+                         bres.gpu_block_count,
+                         bres.total_block_count,
+                         (bres.gpu_layers > 0 ? " + output" : ""),
+                         static_cast<double>(bres.gpu_weight_bytes) / kGiB);
+            std::fflush(stderr);
+        }
+    }
+
+    NativeSafeTensorsLoadResult out = load_native_plans_with_llama(
+        path_or_manifest, src, std::move(arch), gctx, plans, mp_eff, verbose, norm_moe_quant, norm_dense_quant, &pre_prog);
+    out.resolved_gpu_layers = resolved_gpu_layers;
+    return out;
 }
 #endif
 
