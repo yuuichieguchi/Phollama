@@ -1,4 +1,5 @@
 #include "phollama/tui.hpp"
+#include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/json.hpp"
 #include "phollama/server.hpp"
@@ -1433,6 +1434,15 @@ bool tui_apply_key_sequence_for_test(std::string& buf,
 
 int run_server_tui(HttpServer& server, int refresh_ms) {
     refresh_ms = std::clamp(refresh_ms, 50, 2000);
+    struct ScopedDiskPromptSuspend {
+        bool prev = false;
+        ScopedDiskPromptSuspend() : prev(disk_cache_prompts_suspended()) {
+            set_disk_cache_prompts_suspended(true);
+        }
+        ~ScopedDiskPromptSuspend() {
+            set_disk_cache_prompts_suspended(prev);
+        }
+    } suspend_disk_prompts;
     ScopedStderrCapture stderr_capture;
     ScopedTerminalMode term;
     if (!term.active()) {

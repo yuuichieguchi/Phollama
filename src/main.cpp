@@ -1,6 +1,7 @@
 #include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
 #include "phollama/connect.hpp"
+#include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/json.hpp"
 #include "phollama/photon.hpp"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -246,6 +248,17 @@ bool try_parse_chat_sampling_opt(int& i,
     return false;
 }
 
+phollama::DiskCachePolicy g_cli_cache_policy;
+
+uint64_t parse_cli_gib_bytes(const char* raw, const char* opt_name) {
+    char* end = nullptr;
+    const double val = std::strtod(raw, &end);
+    if (end == raw || !std::isfinite(val) || val < 0.0) {
+        throw std::runtime_error(std::string("Invalid value for ") + opt_name + ": " + raw);
+    }
+    return static_cast<uint64_t>(std::llround(val * 1024.0 * 1024.0 * 1024.0));
+}
+
 bool try_parse_engine_opt(int& i,
                           int argc,
                           char** argv,
@@ -418,6 +431,42 @@ bool try_parse_engine_opt(int& i,
         lopts.persist_kv_cache = false;
         return true;
     }
+    if (arg == "--disk-reserve-gib" && i + 1 < argc) {
+        g_cli_cache_policy.system_reserve_bytes = parse_cli_gib_bytes(argv[++i], "--disk-reserve-gib");
+        g_cli_cache_policy.has_system_reserve_override = true;
+        phollama::set_runtime_disk_cache_policy(g_cli_cache_policy);
+        return true;
+    }
+    if (arg == "--external-reserve-gib" && i + 1 < argc) {
+        g_cli_cache_policy.external_reserve_bytes = parse_cli_gib_bytes(argv[++i], "--external-reserve-gib");
+        g_cli_cache_policy.has_external_reserve_override = true;
+        phollama::set_runtime_disk_cache_policy(g_cli_cache_policy);
+        return true;
+    }
+    if (arg == "--cache-max-gib" && i + 1 < argc) {
+        g_cli_cache_policy.total_cache_max_bytes = parse_cli_gib_bytes(argv[++i], "--cache-max-gib");
+        g_cli_cache_policy.has_total_cache_max_override = true;
+        phollama::set_runtime_disk_cache_policy(g_cli_cache_policy);
+        return true;
+    }
+    if (arg == "--moe-disk-cache-max-gib" && i + 1 < argc) {
+        g_cli_cache_policy.moe_file_max_bytes = parse_cli_gib_bytes(argv[++i], "--moe-disk-cache-max-gib");
+        g_cli_cache_policy.has_moe_file_max_override = true;
+        phollama::set_runtime_disk_cache_policy(g_cli_cache_policy);
+        return true;
+    }
+    if (arg == "--cache-yes") {
+        g_cli_cache_policy.prompt_policy = phollama::CachePromptPolicy::Yes;
+        g_cli_cache_policy.has_prompt_policy_override = true;
+        phollama::set_runtime_disk_cache_policy(g_cli_cache_policy);
+        return true;
+    }
+    if (arg == "--cache-no") {
+        g_cli_cache_policy.prompt_policy = phollama::CachePromptPolicy::No;
+        g_cli_cache_policy.has_prompt_policy_override = true;
+        phollama::set_runtime_disk_cache_policy(g_cli_cache_policy);
+        return true;
+    }
     if (arg == "--warmup") {
         lopts.warmup = true;
         return true;
@@ -486,6 +535,7 @@ Supports PHOTON (.phuf), GGUF, HuggingFace SafeTensors directories, and Ollama m
 
 Usage:
   Phollama doctor [--json] [--models-dir <dir>]
+  Phollama cache [status | config [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--prompt ask|yes|no] [--reset] | prune [--all|--moe|--gguf|--dense|--kv] [--yes]]
   Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--model <id>] [--api-key <token>]
   Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
                  [--host 127.0.0.1] [--port 11435] [--access local|lan] [--cors-origin <origin>] [--no-ui]
@@ -501,6 +551,7 @@ Usage:
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
+                 [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
                  [--no-web-tools] [--web-search-url <url>]
                  [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--no-shell-tool]
@@ -522,6 +573,7 @@ Usage:
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
+               [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]
                [--ctx-size <n>] [--gpu-layers <n>]
   Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>]
@@ -598,6 +650,10 @@ int main(int argc, char** argv) {
 
         if (cmd == "doctor") {
             return phollama::run_doctor_cli(argc - 2, argv + 2);
+        }
+
+        if (cmd == "cache") {
+            return phollama::run_cache_cli(argc - 2, argv + 2);
         }
 
         if (cmd == "connect") {
@@ -877,7 +933,10 @@ int main(int argc, char** argv) {
                 else if (arg == "--cors-origin" && i + 1 < argc) scfg.cors_origin = argv[++i];
                 else if (arg == "--no-ui") scfg.enable_webui = false;
                 else if (arg == "--socket" && i + 1 < argc) scfg.unix_socket_path = argv[++i];
-                else if (arg == "--stdio") scfg.stdio_mode = true;
+                else if (arg == "--stdio") {
+                    scfg.stdio_mode = true;
+                    phollama::set_disk_cache_prompts_suspended(true);
+                }
                 else if (arg == "--tui") enable_tui = true;
                 else if (arg == "--ollama-compat") scfg.ollama_compat = true;
                 else if (arg == "--mode" && i + 1 < argc) scfg.default_mode = parse_mode(argv[++i]);

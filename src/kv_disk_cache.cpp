@@ -1,12 +1,15 @@
 #include "phollama/kv_disk_cache.hpp"
+#include "phollama/disk_cache_guard.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <thread>
 
@@ -386,6 +389,19 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
                                       static_cast<uint64_t>(tokens.size()) * sizeof(uint32_t) +
                                       static_cast<uint64_t>(payload.size());
     if (total_file_bytes > max_bytes_) {
+        return false;
+    }
+
+    uint64_t free_b = 0;
+    uint64_t reserve_b = 0;
+    if (!check_runtime_disk_floor(cache_dir_, total_file_bytes, &free_b, &reserve_b)) {
+        static std::atomic<bool> warned_kv_floor{false};
+        if (!warned_kv_floor.exchange(true, std::memory_order_acq_rel)) {
+            std::cerr << "[phollama] Disk Cache Alert: skipping persistent KV cache save in '"
+                      << cache_dir_ << "' (free " << format_gib_human(free_b)
+                      << " would drop below safety floor " << format_gib_human(reserve_b)
+                      << "; adjust with `Phollama cache config --disk-reserve-gib`).\n";
+        }
         return false;
     }
 

@@ -1,6 +1,7 @@
 #include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
 #include "phollama/connect.hpp"
+#include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
@@ -11206,6 +11207,280 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 
 } // namespace
 
+void test_disk_cache_guard_and_alerts(const std::string& bin_path, const std::string& tmp_dir) {
+    std::cout << "[DiskCacheGuard] Testing user-configurable safety floor, [y/N] alerts, no-silent-delete, and CLI...\n";
+    namespace fs = std::filesystem;
+
+    struct ScopedEnv {
+        std::string key;
+        bool had = false;
+        std::string old_val;
+        explicit ScopedEnv(std::string k) : key(std::move(k)) {
+            if (const char* v = std::getenv(key.c_str())) {
+                had = true;
+                old_val = v;
+            }
+        }
+        ~ScopedEnv() {
+            if (had) ::setenv(key.c_str(), old_val.c_str(), 1);
+            else ::unsetenv(key.c_str());
+        }
+    };
+
+    ScopedEnv env_cfg("PHOLLAMA_CACHE_CONFIG");
+    ScopedEnv env_xdg("XDG_CACHE_HOME");
+    ScopedEnv env_res("PHOLLAMA_DISK_RESERVE_GIB");
+    ScopedEnv env_max("PHOLLAMA_CACHE_MAX_GIB");
+    ScopedEnv env_moe("PHOLLAMA_MOE_CACHE_MAX_GIB");
+    ScopedEnv env_prm("PHOLLAMA_CACHE_PROMPT");
+
+    struct GuardReset {
+        ~GuardReset() {
+            phollama::set_disk_cache_confirm_handler(nullptr);
+            phollama::clear_runtime_disk_cache_policy();
+            phollama::set_disk_cache_prompts_suspended(false);
+        }
+    } guard_reset;
+
+    const fs::path base = fs::path(tmp_dir) / "disk_cache_guard_test";
+    const fs::path cfg_path = base / "config" / "cache.json";
+    const fs::path xdg_cache = base / "xdg_cache";
+    const fs::path cache_root = xdg_cache / "phollama";
+    fs::create_directories(cache_root / "moe");
+    fs::create_directories(cache_root / "dense");
+    fs::create_directories(cache_root / "kv");
+
+    ::setenv("PHOLLAMA_CACHE_CONFIG", cfg_path.c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", xdg_cache.c_str(), 1);
+    ::unsetenv("PHOLLAMA_DISK_RESERVE_GIB");
+    ::unsetenv("PHOLLAMA_CACHE_MAX_GIB");
+    ::unsetenv("PHOLLAMA_MOE_CACHE_MAX_GIB");
+    ::unsetenv("PHOLLAMA_CACHE_PROMPT");
+
+    // 1. Persistence & precedence: config file -> env -> CLI runtime override
+    {
+        phollama::DiskCachePolicy custom;
+        custom.system_reserve_bytes = 25ULL << 30;
+        custom.external_reserve_bytes = 10ULL << 30;
+        custom.total_cache_max_bytes = 48ULL << 30;
+        custom.moe_file_max_bytes = 16ULL << 30;
+        custom.prompt_policy = phollama::CachePromptPolicy::Ask;
+        std::string err;
+        CHECK(phollama::save_persisted_disk_cache_policy(custom, &err));
+
+        bool found = false;
+        const auto loaded = phollama::load_persisted_disk_cache_policy(&found);
+        CHECK(found);
+        CHECK(loaded.system_reserve_bytes == (25ULL << 30));
+        CHECK(loaded.total_cache_max_bytes == (48ULL << 30));
+        CHECK(loaded.moe_file_max_bytes == (16ULL << 30));
+
+        ::setenv("PHOLLAMA_DISK_RESERVE_GIB", "30", 1);
+        const auto with_env = phollama::effective_disk_cache_policy();
+        CHECK(with_env.system_reserve_bytes == (30ULL << 30));
+
+        phollama::DiskCachePolicy rt;
+        rt.system_reserve_bytes = 40ULL << 30;
+        rt.has_system_reserve_override = true;
+        phollama::set_runtime_disk_cache_policy(rt);
+        const auto with_rt = phollama::effective_disk_cache_policy();
+        CHECK(with_rt.system_reserve_bytes == (40ULL << 30));
+
+        phollama::clear_runtime_disk_cache_policy();
+        ::unsetenv("PHOLLAMA_DISK_RESERVE_GIB");
+    }
+
+    uint64_t vol_free = 0, vol_cap = 0;
+    CHECK(phollama::query_volume_space(cache_root.string(), vol_free, vol_cap));
+    CHECK(vol_free > (4ULL << 30));
+
+    // 2. Safety floor violation asks [y/N] and respects decline vs approve
+    {
+        phollama::DiskCachePolicy pol;
+        pol.system_reserve_bytes = vol_free - (1ULL << 30);
+        pol.external_reserve_bytes = vol_free - (1ULL << 30);
+        pol.hard_min_free_bytes = 1ULL << 30;
+        pol.total_cache_max_bytes = 0;
+        pol.prompt_policy = phollama::CachePromptPolicy::Ask;
+
+        phollama::CacheWriteRequest req;
+        req.cache_kind = "MoE expert disk cache (.phmc)";
+        req.target_dir = (cache_root / "moe").string();
+        req.target_filename = "moe-test-new.phmc";
+        req.estimated_bytes = 1536ULL << 20; // 1.5 GiB -> leaves > 1 GiB (above hard floor) but below reserve
+
+        std::string captured_prompt;
+        int prompt_count = 0;
+        phollama::set_disk_cache_confirm_handler([&](const std::string& p) {
+            captured_prompt = p;
+            ++prompt_count;
+            return false; // User chooses 'n'
+        });
+        auto dec_no = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(dec_no.verdict == phollama::CacheWriteVerdict::Declined);
+        CHECK(prompt_count == 1);
+        CHECK(captured_prompt.find("Safety floor") != std::string::npos);
+        CHECK(captured_prompt.find("[y/N]") != std::string::npos);
+
+        phollama::set_disk_cache_confirm_handler([&](const std::string&) {
+            ++prompt_count;
+            return true; // User chooses 'y'
+        });
+        auto dec_yes = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(dec_yes.verdict == phollama::CacheWriteVerdict::Allow);
+        CHECK(prompt_count == 2);
+    }
+
+    // 3. Hard OS crash floor cannot be overridden even when user answers 'y'
+    {
+        phollama::DiskCachePolicy pol;
+        pol.hard_min_free_bytes = 2ULL << 30;
+        pol.total_cache_max_bytes = 0;
+        pol.prompt_policy = phollama::CachePromptPolicy::Yes;
+        phollama::set_disk_cache_confirm_handler([](const std::string&) { return true; });
+
+        phollama::CacheWriteRequest req;
+        req.cache_kind = "SafeTensors mmap GGUF cache (.gguf)";
+        req.target_dir = (cache_root / "gguf").string();
+        req.target_filename = "huge.gguf";
+        req.estimated_bytes = vol_free; // Would leave 0 B free < 2 GiB hard floor
+
+        auto dec_blk = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(dec_blk.verdict == phollama::CacheWriteVerdict::HardBlocked);
+    }
+
+    // 4. Auto-tiering / fallback to system drive always alerts and asks [y/N]
+    if (phollama::is_system_volume_path(cache_root.string())) {
+        phollama::DiskCachePolicy pol;
+        pol.system_reserve_bytes = 2ULL << 30;
+        pol.total_cache_max_bytes = 0;
+        pol.prompt_policy = phollama::CachePromptPolicy::Ask;
+
+        phollama::CacheWriteRequest req;
+        req.cache_kind = "MoE expert disk cache (.phmc)";
+        req.target_dir = (cache_root / "moe").string();
+        req.target_filename = "moe-autotier.phmc";
+        req.estimated_bytes = 64ULL << 20;
+        req.is_auto_tier_or_fallback = true;
+
+        int calls = 0;
+        phollama::set_disk_cache_confirm_handler([&](const std::string& p) {
+            ++calls;
+            CHECK(p.find("system (boot) drive") != std::string::npos);
+            return false;
+        });
+        auto dec_no = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(calls == 1);
+        CHECK(dec_no.verdict == phollama::CacheWriteVerdict::Declined);
+
+        phollama::set_disk_cache_confirm_handler([&](const std::string&) {
+            ++calls;
+            return true;
+        });
+        auto dec_yes = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(calls == 2);
+        CHECK(dec_yes.verdict == phollama::CacheWriteVerdict::Allow);
+    }
+
+    // 5. Total cache cap: NEVER silently deletes old cache files; only deletes when user approves [y/N]
+    {
+        const fs::path old_moe = cache_root / "moe" / "moe-old-0001.phmc";
+        const fs::path old_freq = cache_root / "moe" / "moe-old-0001.phmc.freq";
+        {
+            std::ofstream ofs(old_moe, std::ios::binary);
+            std::string blob(4ULL << 20, 'A'); // 4 MiB
+            ofs.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+            std::ofstream fofs(old_freq, std::ios::binary);
+            fofs << "freq";
+        }
+        CHECK(fs::exists(old_moe));
+        CHECK(fs::exists(old_freq));
+
+        phollama::DiskCachePolicy pol;
+        pol.system_reserve_bytes = 2ULL << 30;
+        pol.external_reserve_bytes = 2ULL << 30;
+        pol.total_cache_max_bytes = 5ULL << 20; // 5 MiB total cap (4 MiB existing + 3 MiB new > 5 MiB)
+        pol.prompt_policy = phollama::CachePromptPolicy::Ask;
+
+        phollama::CacheWriteRequest req;
+        req.cache_kind = "Dense quantized weight cache (.phdc)";
+        req.target_dir = (cache_root / "dense").string();
+        req.target_filename = "dense-new.phdc";
+        req.estimated_bytes = 3ULL << 20;
+
+        // First: user says 'n' to both prune and cap-override -> old file MUST remain untouched!
+        int deny_calls = 0;
+        phollama::set_disk_cache_confirm_handler([&](const std::string&) {
+            ++deny_calls;
+            return false;
+        });
+        auto dec_deny = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(dec_deny.verdict == phollama::CacheWriteVerdict::Declined);
+        CHECK(deny_calls >= 1);
+        CHECK(fs::exists(old_moe));
+        CHECK(fs::exists(old_freq));
+
+        // Second: user says 'y' to deleting old cache -> old file & .freq sidecar are deleted and write allowed!
+        int allow_calls = 0;
+        phollama::set_disk_cache_confirm_handler([&](const std::string& p) {
+            ++allow_calls;
+            CHECK(p.find("moe-old-0001.phmc") != std::string::npos);
+            return true;
+        });
+        auto dec_allow = phollama::evaluate_disk_cache_write(req, &pol);
+        CHECK(dec_allow.verdict == phollama::CacheWriteVerdict::Allow);
+        CHECK(dec_allow.deleted_old_caches);
+        CHECK(dec_allow.reclaimed_bytes >= (4ULL << 20));
+        CHECK(!fs::exists(old_moe));
+        CHECK(!fs::exists(old_freq));
+        CHECK(allow_calls == 1);
+    }
+
+    // 6. Runtime floor check blocks KvDiskCache writes when disk free space is below reserve floor
+    {
+        phollama::DiskCachePolicy rt;
+        rt.system_reserve_bytes = vol_free + (10ULL << 30);
+        rt.external_reserve_bytes = vol_free + (10ULL << 30);
+        rt.has_system_reserve_override = true;
+        rt.has_external_reserve_override = true;
+        phollama::set_runtime_disk_cache_policy(rt);
+
+        CHECK(!phollama::check_runtime_disk_floor((cache_root / "kv").string(), 4096));
+
+        phollama::KvDiskCache kvc((cache_root / "kv").string(), 0x12345678ULL, 16ULL << 20);
+        std::vector<uint32_t> toks = {1, 2, 3, 4};
+        std::vector<uint8_t> payload(1024, 0x42);
+        CHECK(!kvc.save_entry(toks, payload, false));
+        CHECK(kvc.entry_count() == 0);
+
+        phollama::clear_runtime_disk_cache_policy();
+    }
+
+    // 7. CLI `Phollama cache config` and `Phollama cache status` subprocess E2E
+    if (!bin_path.empty()) {
+        const fs::path out_file = base / "cache_cli_out.txt";
+        std::string cmd = "PHOLLAMA_CACHE_CONFIG=\"" + cfg_path.string() + "\" XDG_CACHE_HOME=\"" +
+                          xdg_cache.string() + "\" \"" + bin_path +
+                          "\" cache config --disk-reserve-gib 28 --cache-max-gib 50 --moe-disk-cache-max-gib 20 > \"" +
+                          out_file.string() + "\" 2>&1";
+        CHECK(std::system(cmd.c_str()) == 0);
+
+        std::string cmd_st = "PHOLLAMA_CACHE_CONFIG=\"" + cfg_path.string() + "\" XDG_CACHE_HOME=\"" +
+                             xdg_cache.string() + "\" \"" + bin_path +
+                             "\" cache status >> \"" + out_file.string() + "\" 2>&1";
+        CHECK(std::system(cmd_st.c_str()) == 0);
+
+        std::ifstream ifs(out_file);
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string out = ss.str();
+        CHECK(out.find("28.00 GiB") != std::string::npos);
+        CHECK(out.find("50.00 GiB") != std::string::npos);
+        CHECK(out.find("20.00 GiB") != std::string::npos);
+        CHECK(out.find("Phollama Disk Cache Status") != std::string::npos);
+    }
+}
+
 int main(int argc, char** argv) {
     char tmpl[] = "/tmp/phollama_test_XXXXXX";
     char* dir_ptr = ::mkdtemp(tmpl);
@@ -11292,6 +11567,7 @@ int main(int argc, char** argv) {
     test_dflash_and_dflash2_e2e_safetensors(tmp_dir);
     test_uma_dense_gpu_budget_exact(tmp_dir);
 #endif
+    test_disk_cache_guard_and_alerts(argc >= 2 ? argv[1] : "", tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

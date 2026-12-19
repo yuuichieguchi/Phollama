@@ -1,4 +1,5 @@
 #include "phollama/llama_engine.hpp"
+#include "phollama/disk_cache_guard.hpp"
 #include "phollama/model_chat_profile.hpp"
 #include "phollama/safetensors_gguf.hpp"
 
@@ -73,12 +74,61 @@ void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*
         }
     }
     // Never write to stdout (breaks `--stdio` HTTP transport).
-    if (level == GGML_LOG_LEVEL_ERROR || verbose) {
+    const bool is_disk_alert = (std::strstr(text, "[Disk Cache Alert]") != nullptr);
+    if (level == GGML_LOG_LEVEL_ERROR || is_disk_alert || verbose) {
         if (is_log_capture_enabled()) {
             push_engine_log(text);
         } else {
             std::fputs(text, stderr);
         }
+    }
+}
+
+bool phmc_guard_confirm_create(const char* target_dir,
+                               const char* filename,
+                               uint64_t estimated_bytes,
+                               bool is_auto_tier,
+                               uint64_t* out_allowed_bytes,
+                               void* /*user_data*/) {
+    if (!target_dir || !filename) return false;
+    CacheWriteRequest req;
+    req.cache_kind = "MoE expert disk cache (.phmc)";
+    req.target_dir = target_dir;
+    req.target_filename = filename;
+    req.estimated_bytes = estimated_bytes;
+    req.is_auto_tier_or_fallback = is_auto_tier;
+    req.skip_hint = is_auto_tier
+        ? "Do not use system drive; fall back to model drive or stream without .phmc cache."
+        : "Skip .phmc disk cache and stream experts directly from the model files.";
+    const CacheWriteDecision dec = evaluate_disk_cache_write(req);
+    if (dec.verdict != CacheWriteVerdict::Allow) {
+        return false;
+    }
+    if (out_allowed_bytes) {
+        *out_allowed_bytes = dec.allowed_budget_bytes > 0 ? dec.allowed_budget_bytes : estimated_bytes;
+    }
+    return true;
+}
+
+bool phmc_guard_check_runtime_floor(const char* target_dir,
+                                    uint64_t additional_bytes,
+                                    uint64_t* out_free_bytes,
+                                    uint64_t* out_reserve_bytes,
+                                    void* /*user_data*/) {
+    if (!target_dir) return false;
+    return check_runtime_disk_floor(target_dir, additional_bytes, out_free_bytes, out_reserve_bytes);
+}
+
+void phmc_guard_get_limits(const char* target_dir,
+                           uint64_t* out_reserve_bytes,
+                           uint64_t* out_file_cap_bytes,
+                           void* /*user_data*/) {
+    const DiskCachePolicy pol = effective_disk_cache_policy();
+    if (out_reserve_bytes) {
+        *out_reserve_bytes = reserve_bytes_for_path(target_dir ? std::string(target_dir) : std::string(), pol);
+    }
+    if (out_file_cap_bytes) {
+        *out_file_cap_bytes = pol.moe_file_max_bytes;
     }
 }
 
@@ -88,6 +138,12 @@ void ensure_llama_backend(bool verbose) {
     }
     std::call_once(g_llama_backend_once, []() {
         llama_log_set(phollama_llama_log_cb, nullptr);
+        llama_phmc_disk_guard guard{};
+        guard.confirm_create = phmc_guard_confirm_create;
+        guard.check_runtime_floor = phmc_guard_check_runtime_floor;
+        guard.get_limits = phmc_guard_get_limits;
+        guard.user_data = nullptr;
+        llama_set_phmc_disk_guard(&guard);
         llama_backend_init();
     });
 }

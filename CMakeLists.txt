@@ -44,6 +44,7 @@ add_library(phollama_core STATIC
     src/photon.cpp
     src/grammar.cpp
     src/safetensors_gguf.cpp
+    src/disk_cache_guard.cpp
     src/engine.cpp
     src/kv_disk_cache.cpp
     src/models/chat_profile.cpp

@@ -1,4 +1,5 @@
 #include "phollama/safetensors_gguf.hpp"
+#include "phollama/disk_cache_guard.hpp"
 #include "phollama/json.hpp"
 #include "phollama/model_convert_profile.hpp"
 #include "phollama/tensor.hpp"
@@ -1874,19 +1875,22 @@ std::vector<std::string> build_cache_dir_candidates(const std::string& cache_dir
             return dirs;
         }
     }
+    // Prefer keeping the GGUF cache alongside the source model volume so external models
+    // do not silently consume boot/system drive capacity.
+    if (!source_cache_anchor.empty()) {
+        std::string local_cache = join_path(source_cache_anchor, ".phollama-cache/gguf");
+        dirs.push_back(std::move(local_cache));
+    }
 #ifdef _WIN32
     if (const char* home = std::getenv("USERPROFILE")) {
 #else
     if (const char* home = std::getenv("HOME")) {
 #endif
         if (home[0] != '\0') {
-            dirs.push_back(join_path(home, ".cache/phollama/gguf"));
-        }
-    }
-    if (!source_cache_anchor.empty()) {
-        std::string local_cache = join_path(source_cache_anchor, ".phollama-cache/gguf");
-        if (std::find(dirs.begin(), dirs.end(), local_cache) == dirs.end()) {
-            dirs.push_back(std::move(local_cache));
+            std::string user_cache = join_path(home, ".cache/phollama/gguf");
+            if (std::find(dirs.begin(), dirs.end(), user_cache) == dirs.end()) {
+                dirs.push_back(std::move(user_cache));
+            }
         }
     }
     dirs.emplace_back((std::filesystem::temp_directory_path() / "phollama-gguf-cache").string());
@@ -6110,11 +6114,10 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
 
     BuiltVirtualGguf built = build_virtual_gguf(path_or_manifest);
     const uint64_t total_size = built.state->total_size;
-    const uint64_t margin = std::min<uint64_t>(512ULL << 20, total_size / 8 + (16ULL << 20));
-    const uint64_t required_bytes = total_size + margin;
+    const DiskCachePolicy policy = effective_disk_cache_policy();
+    const bool source_on_system = !source_cache_anchor.empty() && is_system_volume_path(source_cache_anchor);
 
-    std::string chosen_dir;
-    uint64_t best_avail = 0;
+    std::vector<std::string> writable_dirs;
     for (const auto& dir : candidates) {
         if (!mkdir_p(dir)) continue;
 #ifdef _WIN32
@@ -6122,19 +6125,72 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
 #else
         if (::access(dir.c_str(), W_OK | X_OK) != 0) continue;
 #endif
-        uint64_t avail = dir_free_bytes(dir);
+        writable_dirs.push_back(dir);
+    }
+
+    std::string chosen_dir;
+    std::string last_guard_msg;
+    uint64_t best_avail = 0;
+
+    // Pass 1: pick the first writable directory that satisfies its safety floor without needing a risky override.
+    for (const auto& dir : writable_dirs) {
+        const uint64_t avail = dir_free_bytes(dir);
         best_avail = std::max(best_avail, avail);
-        if (avail >= required_bytes) {
-            chosen_dir = dir;
-            break;
+        const uint64_t reserve = reserve_bytes_for_path(dir, policy);
+        if (avail >= total_size + reserve) {
+            CacheWriteRequest req;
+            req.cache_kind = "SafeTensors mmap GGUF cache (.gguf)";
+            req.target_dir = dir;
+            req.target_filename = fname;
+            req.estimated_bytes = total_size;
+            req.is_auto_tier_or_fallback = (!source_on_system && is_system_volume_path(dir));
+            req.skip_hint = "Abort model load (re-run with --gguf-cache-dir <external_dir> or --no-gguf-cache).";
+            const CacheWriteDecision dec = evaluate_disk_cache_write(req, &policy);
+            if (dec.verdict == CacheWriteVerdict::Allow) {
+                chosen_dir = dir;
+                break;
+            }
+            last_guard_msg = dec.message;
         }
     }
+
+    // Pass 2: if no directory satisfied its safety floor, evaluate the roomiest candidate
+    // (which will offer pruning old caches or ask [y/N] before crossing the reserve floor).
+    if (chosen_dir.empty() && !writable_dirs.empty() && last_guard_msg.empty()) {
+        std::string best_dir;
+        uint64_t max_free = 0;
+        for (const auto& dir : writable_dirs) {
+            const uint64_t avail = dir_free_bytes(dir);
+            if (avail >= max_free) {
+                max_free = avail;
+                best_dir = dir;
+            }
+        }
+        if (!best_dir.empty()) {
+            CacheWriteRequest req;
+            req.cache_kind = "SafeTensors mmap GGUF cache (.gguf)";
+            req.target_dir = best_dir;
+            req.target_filename = fname;
+            req.estimated_bytes = total_size;
+            req.is_auto_tier_or_fallback = (!source_on_system && is_system_volume_path(best_dir));
+            req.skip_hint = "Abort model load (re-run with --gguf-cache-dir <external_dir> or --no-gguf-cache).";
+            const CacheWriteDecision dec = evaluate_disk_cache_write(req, &policy);
+            if (dec.verdict == CacheWriteVerdict::Allow) {
+                chosen_dir = best_dir;
+            } else {
+                last_guard_msg = dec.message;
+            }
+        }
+    }
+
     if (chosen_dir.empty()) {
+        std::string detail = last_guard_msg.empty()
+            ? ("Insufficient writable disk space for SafeTensors mmap GGUF cache '" + fname +
+               "' (size ~" + format_gib_human(total_size) + ", max available " +
+               format_gib_human(best_avail) + ")")
+            : last_guard_msg;
         throw std::runtime_error(
-            "Insufficient writable disk space for SafeTensors mmap GGUF cache '" + fname +
-            "' (required ~" + std::to_string(required_bytes / (1024ULL * 1024ULL)) +
-            " MiB, max available " + std::to_string(best_avail / (1024ULL * 1024ULL)) +
-            " MiB). Specify --gguf-cache-dir <dir> or disable caching with --no-gguf-cache.");
+            detail + " Specify --gguf-cache-dir <dir>, adjust limits with `Phollama cache config`, or disable caching with --no-gguf-cache.");
     }
 
     const std::string cache_path = join_path(chosen_dir, fname);
@@ -7386,11 +7442,28 @@ struct DenseDiskCache {
             }
         }
 
-        // Otherwise open a temporary cache writer in the first writable directory with enough space.
-        const uint64_t min_free = dense_quant_dst_total + (1024ULL * 1024ULL * 1024ULL);
-        for (const auto& dir : dir_candidates) {
+        // Otherwise open a temporary cache writer in the first writable directory approved by the disk cache guard.
+        const DiskCachePolicy policy = effective_disk_cache_policy();
+        const bool source_on_system = !source_cache_anchor.empty() && is_system_volume_path(source_cache_anchor);
+        const uint64_t est_bytes = kPhdcDataStart + dense_quant_dst_total +
+                                   dense_quant_tensor_total * (sizeof(PhdcIndexRec) + 64ULL);
+        for (size_t di = 0; di < dir_candidates.size(); ++di) {
+            const std::string& dir = dir_candidates[di];
             if (!mkdir_p(dir)) continue;
-            if (dir_free_bytes(dir) < min_free) continue;
+            CacheWriteRequest req;
+            req.cache_kind = "Dense quantized weight cache (.phdc)";
+            req.target_dir = dir;
+            req.target_filename = fname;
+            req.estimated_bytes = est_bytes;
+            req.is_auto_tier_or_fallback = (di > 0 && !source_on_system && is_system_volume_path(dir));
+            req.skip_hint = "Skip disk cache and quantize dense weights in memory (no disk space used).";
+            const CacheWriteDecision dec = evaluate_disk_cache_write(req, &policy);
+            if (dec.verdict != CacheWriteVerdict::Allow) {
+                if (dec.verdict == CacheWriteVerdict::Declined && req.is_auto_tier_or_fallback) {
+                    break;
+                }
+                continue;
+            }
             const std::string cand = join_path(dir, fname);
             const std::string tmp = cand + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
             int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
