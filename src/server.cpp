@@ -548,6 +548,17 @@ void send_openai_error(Socket fd, int status, std::string_view status_text,
     send_json_response(fd, status, status_text, JsonValue(std::move(root)), keep_alive, cors_origin);
 }
 
+void send_model_acquire_error(Socket fd, const std::exception& e, bool keep_alive,
+                              std::string_view cors_origin = "") {
+    if (dynamic_cast<const ModelNotFoundError*>(&e) != nullptr) {
+        send_openai_error(fd, 404, "Not Found", e.what(),
+                          "invalid_request_error", "model_not_found", keep_alive, cors_origin);
+        return;
+    }
+    send_openai_error(fd, 500, "Internal Server Error", e.what(),
+                      "server_error", "model_load_failed", keep_alive, cors_origin);
+}
+
 void send_anthropic_error(Socket fd, int status, std::string_view status_text,
                           std::string_view message, std::string_view err_type,
                           bool keep_alive, std::string_view cors_origin = "") {
@@ -2822,8 +2833,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             try {
                 engine = registry_.acquire(req_model);
             } catch (const std::exception& e) {
-                send_openai_error(out_fd, 404, "Not Found", e.what(),
-                                  "invalid_request_error", "model_not_found", stay_alive);
+                send_model_acquire_error(out_fd, e, stay_alive);
                 if (!stay_alive) break;
                 continue;
             }
@@ -3315,8 +3325,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             try {
                 engine = registry_.acquire(req_model);
             } catch (const std::exception& e) {
-                send_openai_error(out_fd, 404, "Not Found", e.what(),
-                                  "invalid_request_error", "model_not_found", stay_alive);
+                send_model_acquire_error(out_fd, e, stay_alive);
                 if (!stay_alive) break;
                 continue;
             }
@@ -3769,8 +3778,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             try {
                 engine = registry_.acquire(req_model);
             } catch (const std::exception& e) {
-                send_openai_error(out_fd, 404, "Not Found", e.what(),
-                                  "invalid_request_error", "model_not_found", stay_alive);
+                send_model_acquire_error(out_fd, e, stay_alive);
                 if (!stay_alive) break;
                 continue;
             }
@@ -3973,8 +3981,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             try {
                 engine = registry_.acquire(req_model);
             } catch (const std::exception& e) {
-                send_openai_error(out_fd, 404, "Not Found", e.what(),
-                                  "invalid_request_error", "model_not_found", stay_alive);
+                send_model_acquire_error(out_fd, e, stay_alive);
                 if (!stay_alive) break;
                 continue;
             }

@@ -39,5 +39,6 @@ const ModelConvertProfile& get_qwen_legacy_convert_profile();
 const ModelConvertProfile& get_gemma4_convert_profile();
 const ModelConvertProfile& get_gemma23_convert_profile();
 const ModelConvertProfile& get_nemochonk_convert_profile();
+const ModelConvertProfile& get_muse_glimmer_convert_profile();
 
 } // namespace phollama

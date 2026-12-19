@@ -1121,6 +1121,7 @@ enum class TensorTransform {
     TwoSigmoidF32,          // 2 / (1 + exp(-x)) -> F32
     DiagRetentionMixF32,    // [N] retention_logit -> [N, N] diagonal F32 matrix
     InterleavedHeadReorder, // reshape (n_heads, group_size, -1, cols) -> transpose(0, 1)
+    UnpermuteRope,          // invert HF rotate_half Q/K layout to llama.cpp interleaved (NORM) layout
     ConcatConv1dQkv,        // concat q_conv1d, reorder(k_conv1d), reorder(v_conv1d) along rows -> F32
 };
 
@@ -1271,11 +1272,52 @@ void reorder_interleaved_head_updates_f32(uint32_t n_heads,
     }
 }
 
+void unpermute_for_rope_f32(uint32_t n_heads_u,
+                            size_t n_rows,
+                            size_t n_cols,
+                            std::vector<float>& f32) {
+    const size_t n_heads = static_cast<size_t>(n_heads_u);
+    if (n_heads == 0) return;
+    if (n_rows == 1) {
+        if (n_cols % (n_heads * 2) != 0) return;
+        const size_t head_dim = n_cols / n_heads;
+        const size_t half = head_dim / 2;
+        std::vector<float> tmp = f32;
+        for (size_t h = 0; h < n_heads; ++h) {
+            const size_t base = h * head_dim;
+            for (size_t p = 0; p < half; ++p) {
+                f32[base + p * 2] = tmp[base + p];
+                f32[base + p * 2 + 1] = tmp[base + half + p];
+            }
+        }
+        return;
+    }
+    if (n_rows % (n_heads * 2) != 0) return;
+    const size_t head_dim = n_rows / n_heads;
+    const size_t half = head_dim / 2;
+    std::vector<float> tmp = f32;
+    for (size_t h = 0; h < n_heads; ++h) {
+        const size_t base = h * head_dim;
+        for (size_t p = 0; p < half; ++p) {
+            const size_t dst0 = base + p * 2;
+            const size_t dst1 = dst0 + 1;
+            const size_t src0 = base + p;
+            const size_t src1 = base + half + p;
+            std::memcpy(f32.data() + dst0 * n_cols, tmp.data() + src0 * n_cols, n_cols * sizeof(float));
+            std::memcpy(f32.data() + dst1 * n_cols, tmp.data() + src1 * n_cols, n_cols * sizeof(float));
+        }
+    }
+}
+
 void apply_vhead_f32_transform(const VirtualTensorPlan& plan,
                                TensorTransform xf,
                                size_t n_rows,
                                size_t n_cols,
                                std::vector<float>& f32) {
+    if (xf == TensorTransform::UnpermuteRope) {
+        unpermute_for_rope_f32(plan.reorder_n_heads, n_rows, n_cols, f32);
+        return;
+    }
     if (xf == TensorTransform::InterleavedHeadReorder) {
         reorder_interleaved_head_updates_f32(plan.reorder_n_heads, plan.reorder_group_size, n_rows, n_cols, f32);
         return;
@@ -2023,6 +2065,7 @@ std::string strip_model_prefixes(const std::string& raw, bool& is_skipped) {
         starts_with(s, "model.vision.") || starts_with(s, "vision_tower.") ||
         starts_with(s, "vision_model.") ||
         starts_with(s, "model.visual.") || starts_with(s, "model.vision_tower.") ||
+        starts_with(s, "model.vision_adapter.") || starts_with(s, "model.vision_projection.") ||
         starts_with(s, "aligner.") || starts_with(s, "model.aligner.") ||
         starts_with(s, "image_") || starts_with(s, "model.image_") ||
         starts_with(s, "audio_tower.") || starts_with(s, "model.audio_tower.") ||
@@ -2935,6 +2978,13 @@ void write_tokenizer_kv(KvWriter& gw,
     if (bos_id >= 0) gw.add_kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(bos_id));
     if (eos_id >= 0) gw.add_kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(eos_id));
     if (pad_id >= 0) gw.add_kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(pad_id));
+    const std::string_view eot_text = profile.extra_eot_token_text();
+    if (!eot_text.empty()) {
+        auto eit = tok_to_id.find(std::string(eot_text));
+        if (eit != tok_to_id.end()) {
+            gw.add_kv_u32("tokenizer.ggml.eot_token_id", static_cast<uint32_t>(eit->second));
+        }
+    }
 
     profile.write_extra_tokenizer_kv(gw, src.tokenizer_config, src.has_tokenizer_config);
 
@@ -4345,7 +4395,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                             bool is_norm = false,
                             bool is_embd = false,
                             bool is_gate = false,
-                            bool squeeze1d = false) {
+                            bool squeeze1d = false,
+                            uint32_t rope_unpermute_heads = 0) {
             VirtualTensorPlan p;
             p.gguf_name = gname;
             p.gguf_dims = gguf_dims_for_bundle(b, squeeze1d);
@@ -4367,7 +4418,9 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             p.bundle = b;
             p.fp8_block_r = fp8_block_r;
             p.fp8_block_c = fp8_block_c;
-            p.reorder_n_heads = custom_layout.reorder_n_heads;
+            p.reorder_n_heads = (xf == TensorTransform::UnpermuteRope)
+                ? rope_unpermute_heads
+                : custom_layout.reorder_n_heads;
             p.reorder_group_size = custom_layout.reorder_group_size;
             p.max_forget = custom_layout.mix_max_forget;
             if (xf == TensorTransform::VHeadRowReorderFull ||
@@ -4389,7 +4442,8 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
                  xf == TensorTransform::VHeadRowReorderFull ||
                  xf == TensorTransform::VHeadRowReorderTailV ||
                  xf == TensorTransform::VHeadColReorder ||
-                 xf == TensorTransform::InterleavedHeadReorder);
+                 xf == TensorTransform::InterleavedHeadReorder ||
+                 xf == TensorTransform::UnpermuteRope);
             const bool src_quantizable =
                 (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" || b.quant_type == "fp8_block32") ||
                 (b.quant_type.empty() &&
@@ -4420,6 +4474,7 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
 
         auto to_tensor_transform = [&](ConvertTailTransform ct, bool is_recr_blk) {
             switch (ct) {
+                case ConvertTailTransform::NormPlusOne: return TensorTransform::NormPlusOne;
                 case ConvertTailTransform::NegExp: return TensorTransform::NegExp;
                 case ConvertTailTransform::SigmoidF32: return TensorTransform::SigmoidF32;
                 case ConvertTailTransform::TwoSigmoidF32: return TensorTransform::TwoSigmoidF32;
@@ -4656,6 +4711,16 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             continue;
         }
 
+        {
+            ConvertLayerTailMapping sp;
+            if (profile.lookup_custom_layer_tail(tail, sp) && sp.gguf_suffix) {
+                make_std(pfx + sp.gguf_suffix,
+                         to_tensor_transform(sp.transform, false),
+                         sp.is_norm, false, sp.is_gate);
+                continue;
+            }
+        }
+
         // Norms
         if (tail == "input_layernorm.weight") {
             make_std(pfx + "attn_norm.weight", qwen_norm_plus1 ? TensorTransform::NormPlusOne : TensorTransform::None, true);
@@ -4672,9 +4737,38 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
         } else if (tail == "layer_scalar") {
             make_std(pfx + "layer_output_scale.weight", TensorTransform::None, true);
         } else if (tail == "self_attn.q_proj.weight") {
-            make_std(pfx + "attn_q.weight");
+            uint32_t unperm_heads = 0;
+            if (profile.unpermute_rope_for_tail(tail, n_heads, n_kv_heads, unperm_heads)) {
+                make_std(pfx + "attn_q.weight", TensorTransform::UnpermuteRope, false, false, false, false, unperm_heads);
+            } else {
+                make_std(pfx + "attn_q.weight");
+            }
+            float q_norm_scale = 1.0f;
+            float k_norm_scale = 1.0f;
+            if (profile.synthesize_qk_norm_weights(src.config, src.text_config, q_norm_scale, k_norm_scale)) {
+                VirtualTensorPlan qnp;
+                qnp.gguf_name = pfx + "attn_q_norm.weight";
+                qnp.gguf_dims = {head_dim};
+                qnp.ggml_type = kGgmlTypeF32;
+                qnp.xform = TensorTransform::SyntheticF32;
+                qnp.synthetic_f32.assign(head_dim, q_norm_scale);
+                push_cur_plan(std::move(qnp));
+
+                VirtualTensorPlan knp;
+                knp.gguf_name = pfx + "attn_k_norm.weight";
+                knp.gguf_dims = {head_dim};
+                knp.ggml_type = kGgmlTypeF32;
+                knp.xform = TensorTransform::SyntheticF32;
+                knp.synthetic_f32.assign(head_dim, k_norm_scale);
+                push_cur_plan(std::move(knp));
+            }
         } else if (tail == "self_attn.k_proj.weight") {
-            make_std(pfx + "attn_k.weight");
+            uint32_t unperm_heads = 0;
+            if (profile.unpermute_rope_for_tail(tail, n_heads, n_kv_heads, unperm_heads)) {
+                make_std(pfx + "attn_k.weight", TensorTransform::UnpermuteRope, false, false, false, false, unperm_heads);
+            } else {
+                make_std(pfx + "attn_k.weight");
+            }
         } else if (tail == "self_attn.v_proj.weight") {
             make_std(pfx + "attn_v.weight");
         } else if (tail == "self_attn.o_proj.weight") {
@@ -7612,7 +7706,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             } else if (plan.pre_xform == TensorTransform::VHeadRowReorderFull ||
                        plan.pre_xform == TensorTransform::VHeadRowReorderTailV ||
                        plan.pre_xform == TensorTransform::VHeadColReorder ||
-                       plan.pre_xform == TensorTransform::InterleavedHeadReorder) {
+                       plan.pre_xform == TensorTransform::InterleavedHeadReorder ||
+                       plan.pre_xform == TensorTransform::UnpermuteRope) {
                 std::vector<float> f32 = load_bundle_as_f32(plan.bundle, n_rows, n_cols);
                 apply_vhead_f32_transform(plan, plan.pre_xform, n_rows, n_cols, f32);
                 std::vector<uint8_t> q_buf(n_rows * q_row_bytes);

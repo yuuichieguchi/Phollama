@@ -39,6 +39,7 @@ enum class NormPlusOnePolicy {
 
 enum class ConvertTailTransform {
     None,
+    NormPlusOne,
     NegExp,
     SigmoidF32,
     TwoSigmoidF32,
@@ -145,6 +146,27 @@ public:
     virtual bool supports_mtp_global_tensors() const { return false; }
     virtual bool uses_dsv41_layer_layout() const { return false; }
     virtual bool lookup_custom_layer_tail(std::string_view tail, ConvertLayerTailMapping& out) const;
+    virtual bool unpermute_rope_for_tail(std::string_view tail,
+                                         uint32_t n_heads,
+                                         uint32_t n_kv_heads,
+                                         uint32_t& heads_out) const {
+        (void)tail;
+        (void)n_heads;
+        (void)n_kv_heads;
+        (void)heads_out;
+        return false;
+    }
+    virtual bool synthesize_qk_norm_weights(const JsonValue& cfg,
+                                          const JsonValue& tcfg,
+                                          float& q_scale_out,
+                                          float& k_scale_out) const {
+        (void)cfg;
+        (void)tcfg;
+        (void)q_scale_out;
+        (void)k_scale_out;
+        return false;
+    }
+    virtual std::string_view extra_eot_token_text() const { return ""; }
 
     virtual bool supports_dspark_draft() const { return false; }
     virtual std::string_view auto_moe_quant_override() const { return ""; }

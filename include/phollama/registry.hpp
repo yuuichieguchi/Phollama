@@ -7,10 +7,16 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace phollama {
+
+class ModelNotFoundError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct RegisteredModelInfo {
     std::string id;

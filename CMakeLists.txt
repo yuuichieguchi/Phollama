@@ -56,6 +56,7 @@ add_library(phollama_core STATIC
     src/models/nemochonk_convert.cpp
     src/models/qwen_convert.cpp
     src/models/gemma_convert.cpp
+    src/models/muse_glimmer_convert.cpp
     src/llama_engine.cpp
     src/pull.cpp
     src/registry.cpp

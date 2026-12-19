@@ -198,6 +198,7 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
         if (ar.find("Qwen4") != std::string::npos) return "qwen4exp";
         if (ar.find("Qwen3_5Moe") != std::string::npos) return "qwen35moe";
         if (ar.find("Qwen3_5") != std::string::npos) return "qwen35";
+        if (ar.find("MuseGlimmer") != std::string::npos) return "muse-glimmer";
         if (ar.find("Gemma4") != std::string::npos) return "gemma4";
         if (ar.find("Gemma3") != std::string::npos) return "gemma3";
         if (ar.find("Gemma2") != std::string::npos) return "gemma2";
@@ -211,6 +212,7 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
     if (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" || mt == "qwen4exp") return "qwen4exp";
     if (mt == "qwen3_5_moe" || mt == "qwen3_5_moe_text") return "qwen35moe";
     if (mt == "qwen3_5" || mt == "qwen3_5_text") return "qwen35";
+    if (mt == "muse_glimmer" || mt == "muse_glimmer_text" || mt == "muse-glimmer") return "muse-glimmer";
     if (mt == "gemma4" || mt == "gemma4_unified" || mt == "gemma4_unified_text" || mt == "gemma4_text") return "gemma4";
     if (mt == "gemma3" || mt == "gemma3_text") return "gemma3";
     if (mt == "gemma2") return "gemma2";
@@ -231,6 +233,7 @@ const ModelConvertProfile& get_model_convert_profile(std::string_view arch) {
     if (arch == "qwen35moe") return get_qwen35_convert_profile(true);
     if (arch == "qwen3moe") return get_qwen3moe_convert_profile();
     if (arch == "qwen2" || arch == "qwen3") return get_qwen_legacy_convert_profile();
+    if (arch == "muse-glimmer") return get_muse_glimmer_convert_profile();
     if (arch == "gemma4") return get_gemma4_convert_profile();
     if (arch == "gemma2" || arch == "gemma3") return get_gemma23_convert_profile();
     if (arch == "nemochonk") return get_nemochonk_convert_profile();

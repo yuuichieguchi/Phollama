@@ -317,7 +317,7 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
         std::lock_guard<std::mutex> lock(mutex_);
         int idx = resolve_index_locked(requested_model);
         if (idx < 0) {
-            throw std::runtime_error("Model not found: " +
+            throw ModelNotFoundError("Model not found: " +
                                      (requested_model.empty() ? "<default>" : requested_model));
         }
         Entry& entry = entries_[static_cast<size_t>(idx)];
@@ -331,7 +331,7 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
     std::unique_lock<std::mutex> lock(mutex_);
     int idx = resolve_index_locked(requested_model);
     if (idx < 0) {
-        throw std::runtime_error("Model not found: " +
+        throw ModelNotFoundError("Model not found: " +
                                  (requested_model.empty() ? "<default>" : requested_model));
     }
     if (entries_[static_cast<size_t>(idx)].engine) {
