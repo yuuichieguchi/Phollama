@@ -2,6 +2,15 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.11.1] - 2026-12-19
+
+- **Web UI Tools Toggle & Preset Fixes**:
+  - Fixed the `Disable All` button in the embedded Web UI Tools modal (`src/webui.cpp`) so disabling tools updates all browser, server, and MCP per-tool checkboxes and HUD badge consistently (including existing saved disabled states).
+  - Fixed individual tool toggles (`setToolPref`) and MCP server connections so re-enabling a single tool after `Disable All` activates only that tool, and unchecking the last active tool cleanly transitions back to `Tools`.
+  - Replaced the Japanese-only `簡潔な日本語` system prompt preset with the language-agnostic `Concise Assistant` preset, and added regression assertions in `tests/test_all.cpp`.
+- **Demo Animation Refresh**:
+  - Updated the README Web UI animation (`assets/phollama-demo.gif`) to match the Local AI Studio design.
+
 ## [0.11.0] - 2026-12-19
 
 - **Disk Cache Safety Guard, Interactive `[y/N]` Alerts & `Phollama cache` CLI**:
