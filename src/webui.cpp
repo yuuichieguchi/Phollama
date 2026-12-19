@@ -739,7 +739,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             <select id="sysPreset" style="width:100%;margin-top:4px">
               <option value="">None (Model Default)</option>
               <option value="You are a senior systems engineer. Answer concisely with accurate, production-ready code.">Senior Coder</option>
-              <option value="簡潔で分かりやすい日本語で回答してください。結論を先に述べ、必要な具体例のみ添えてください。">簡潔な日本語</option>
+              <option value="Respond concisely and clearly in the user's language. State the conclusion first and include only necessary examples.">Concise Assistant</option>
               <option value="Review the user's code strictly for bugs, race conditions, and security issues. List concrete fixes.">Strict Code Reviewer</option>
             </select>
             <textarea id="sysPrompt" rows="2" placeholder="Optional custom system prompt…" style="width:100%;margin-top:6px;font-size:12px"></textarea>
@@ -1000,18 +1000,43 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     });
   }
 
+  function disableAllKnownToolPrefs() {
+    if (!toolPrefs.perTool) toolPrefs.perTool = {};
+    BROWSER_TOOLS.forEach(t => {
+      toolPrefs.perTool[t.name] = Object.assign({}, toolPrefs.perTool[t.name], {enabled: false});
+    });
+    (serverToolsData.tools || []).forEach(t => {
+      toolPrefs.perTool[t.name] = Object.assign({}, toolPrefs.perTool[t.name], {enabled: false});
+    });
+    (serverToolsData.mcp_servers || []).forEach(srv => {
+      (srv.tools || []).forEach(mt => {
+        if (mt && mt.exposed_name) {
+          toolPrefs.perTool[mt.exposed_name] = Object.assign({}, toolPrefs.perTool[mt.exposed_name], {enabled: false});
+        }
+      });
+    });
+  }
   function getToolPref(name, defaultEnabled, defaultPolicy) {
     const p = toolPrefs.perTool && toolPrefs.perTool[name];
     return {
-      enabled: (p && typeof p.enabled === 'boolean') ? p.enabled : defaultEnabled,
+      enabled: toolPrefs.enabled ? ((p && typeof p.enabled === 'boolean') ? p.enabled : defaultEnabled) : false,
       policy: (p && (p.policy === 'auto' || p.policy === 'ask')) ? p.policy : defaultPolicy
     };
   }
   function setToolPref(name, patch) {
     if (!toolPrefs.perTool) toolPrefs.perTool = {};
+    const wasMasterDisabled = !toolPrefs.enabled;
+    if (patch && patch.enabled === true && wasMasterDisabled) {
+      disableAllKnownToolPrefs();
+      toolPrefs.enabled = true;
+    }
     const prev = toolPrefs.perTool[name] || {};
     toolPrefs.perTool[name] = Object.assign({}, prev, patch);
+    if (patch && patch.enabled === false && collectActiveTools().apiTools.length === 0) {
+      toolPrefs.enabled = false;
+    }
     saveToolState();
+    if (wasMasterDisabled && toolPrefs.enabled) renderToolsModalLists();
     updateToolsHud();
   }
 
@@ -1046,9 +1071,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   function updateToolsHud() {
     const {apiTools} = collectActiveTools();
+    const activeCount = toolPrefs.enabled ? apiTools.length : 0;
     const btn = $('toolsBtn');
     if (btn) {
-      btn.textContent = toolPrefs.enabled ? ('Tools (' + apiTools.length + ')') : 'Tools';
+      btn.textContent = activeCount > 0 ? ('Tools (' + activeCount + ')') : 'Tools';
     }
   }
 
@@ -2582,6 +2608,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     updateToolsHud();
   };
   $('presetDisableToolsBtn').onclick = () => {
+    disableAllKnownToolPrefs();
     toolPrefs.enabled = false;
     saveToolState();
     renderToolsModalLists();
@@ -2623,7 +2650,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (!r.ok) throw new Error((j.error && j.error.message) ? j.error.message : ('HTTP ' + r.status));
       st.style.color = 'var(--ok)';
       st.textContent = 'Connected (' + (j.server && j.server.tool_count || 0) + ' tools)';
-      toolPrefs.enabled = true;
+      if (!toolPrefs.enabled) {
+        disableAllKnownToolPrefs();
+        toolPrefs.enabled = true;
+      }
       saveToolState();
       await refreshServerTools();
     } catch (e) {

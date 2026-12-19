@@ -9938,6 +9938,12 @@ for line in sys.stdin:
     CHECK(html.find("dataset.msgIdx") != std::string::npos);
     CHECK(html.find("s.phase === 'decode'") != std::string::npos);
     CHECK(html.find("'Generating…'") != std::string::npos);
+    CHECK(html.find("function disableAllKnownToolPrefs()") != std::string::npos);
+    CHECK(html.find("disableAllKnownToolPrefs();\n    toolPrefs.enabled = false;") != std::string::npos);
+    CHECK(html.find("if (patch && patch.enabled === true && wasMasterDisabled)") != std::string::npos);
+    CHECK(html.find("enabled: toolPrefs.enabled ?") != std::string::npos);
+    CHECK(html.find("Concise Assistant") != std::string::npos);
+    CHECK(html.find("簡潔な日本語") == std::string::npos);
 
     // 6. Real CLI binary `serve --stdio` enables local/shell/mcp_stdio by default without extra flags, and honors --no-local-tools
     if (!bin_path.empty()) {
