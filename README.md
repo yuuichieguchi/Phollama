@@ -45,7 +45,7 @@ Phollama serve --port 11435
 Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
 ```
 
-**Running `deepseek-ai/DeepSeek-V4.1-Flash-1214` on an M1 Pro (32 GB RAM) + external storage (Experimental):** Phollama auto-tunes `--cpu-moe`, Metal hot-expert LRU caching, `--lazy-mode on`, `F_NOCACHE=1` Direct-I/O for both MXFP4 experts & 256 MiB Engram lookup cache, Q8_0 KV cache, and `--batch-size 32`:
+**Running `deepseek-ai/DeepSeek-V4.1-Flash-1214` on an M1 Pro (32 GB RAM) + external storage (Experimental):** On `<= 40 GiB` RAM, Phollama auto-tunes `--cpu-moe`, `--dense-quant q4_k`, `--moe-cache-mib` (up to `10240`), `--moe-cache-aware`, `--lazy-mode on`, `F_NOCACHE=1` Direct-I/O for both MXFP4 experts & 256 MiB Engram lookup cache, Q8_0 KV cache, and `--batch-size 256` with no extra flags required:
 
 ```sh
 export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models
@@ -55,13 +55,9 @@ Phollama pull deepseek-v4.1-flash:iq2_xxs
 Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-*.gguf --tui
 
 # Option B: Native Hugging Face SafeTensors directory (~475.3 GiB storage, zero conversion)
-# (~4.3 GiB dense weights / ~5.7 GiB RSS / zero swap on a 32 GB Mac with desktop apps open)
+# All optimal 32 GB flags above are applied automatically (override explicitly if needed)
 Phollama pull deepseek-v4.1-flash
-Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --dense-quant q4_k --moe-cache-mib 1024 --tui
-
-# Optional: add --moe-cache-aware for guarded L1/L2 MoE cache-aware routing
-# (measured 9.37 tok/s cold 3-turn avg on L4 24 GB + 32 GB RAM + Local NVMe SSD, Swap +0)
-Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --dense-quant q4_k --moe-cache-mib 16384 --moe-cache-aware --tui
+Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --tui
 ```
 
 Leave the server running and open [http://127.0.0.1:11435/](http://127.0.0.1:11435/). Press Ctrl+C in the server terminal to stop it.
