@@ -15831,11 +15831,12 @@ index 2dbca03..705175e 100644
  #include <unistd.h>
  #elif defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
-@@ -41,8 +51,637 @@
+@@ -41,8 +51,638 @@
  #include <io.h>
 +#if defined(_MSC_VER)
 +#include <BaseTsd.h>
 +typedef SSIZE_T ssize_t;
++#define fseeko(fp, off, origin) _fseeki64((fp), (long long) (off), (origin))
 +#endif
  #endif
  
@@ -17018,7 +17019,7 @@ index 2dbca03..705175e 100644
 +        auto read_file_slice = [](const std::string & path, uint64_t off, uint8_t * buf, size_t nbytes) -> bool {
 +            FILE * fp = std::fopen(path.c_str(), "rb");
 +            if (!fp) return false;
-+            bool ok = (fseeko(fp, (off_t) off, SEEK_SET) == 0) && (std::fread(buf, 1, nbytes, fp) == nbytes);
++            bool ok = (fseeko(fp, (int64_t) off, SEEK_SET) == 0) && (std::fread(buf, 1, nbytes, fp) == nbytes);
 +            std::fclose(fp);
 +            return ok;
 +        };
@@ -20075,7 +20076,7 @@ index 2dbca03..705175e 100644
 +                std::vector<uint8_t> out(r.size);
 +                bool read_ok = false;
 +                if (FILE * fp = std::fopen(wf.c_str(), "rb")) {
-+                    if (fseeko(fp, (off_t) r.ext_loc->weight_offset, SEEK_SET) == 0 &&
++                    if (fseeko(fp, (int64_t) r.ext_loc->weight_offset, SEEK_SET) == 0 &&
 +                        std::fread(wbuf.data(), 1, wbuf.size(), fp) == wbuf.size()) {
 +                        read_ok = true;
 +                    }
@@ -20084,7 +20085,7 @@ index 2dbca03..705175e 100644
 +                if (read_ok) {
 +                    read_ok = false;
 +                    if (FILE * fp = std::fopen(sf.c_str(), "rb")) {
-+                        if (fseeko(fp, (off_t) r.ext_loc->scale_offset, SEEK_SET) == 0 &&
++                        if (fseeko(fp, (int64_t) r.ext_loc->scale_offset, SEEK_SET) == 0 &&
 +                            std::fread(sbuf.data(), 1, sbuf.size(), fp) == sbuf.size()) {
 +                            read_ok = true;
 +                        }
@@ -23757,7 +23758,7 @@ index 2dbca03..705175e 100644
 +                        std::vector<uint8_t> out(expert_size);
 +                        bool read_ok = false;
 +                        if (FILE * fp = std::fopen(ext_files[loc.weight_file_idx].c_str(), "rb")) {
-+                            if (fseeko(fp, (off_t) loc.weight_offset, SEEK_SET) == 0 &&
++                            if (fseeko(fp, (int64_t) loc.weight_offset, SEEK_SET) == 0 &&
 +                                std::fread(wbuf.data(), 1, wbuf.size(), fp) == wbuf.size()) {
 +                                read_ok = true;
 +                            }
@@ -23766,7 +23767,7 @@ index 2dbca03..705175e 100644
 +                        if (read_ok) {
 +                            read_ok = false;
 +                            if (FILE * fp = std::fopen(ext_files[loc.scale_file_idx].c_str(), "rb")) {
-+                                if (fseeko(fp, (off_t) loc.scale_offset, SEEK_SET) == 0 &&
++                                if (fseeko(fp, (int64_t) loc.scale_offset, SEEK_SET) == 0 &&
 +                                    std::fread(sbuf.data(), 1, sbuf.size(), fp) == sbuf.size()) {
 +                                    read_ok = true;
 +                                }
@@ -24505,7 +24506,7 @@ index 2dbca03..705175e 100644
 +        auto read_file_slice = [](const std::string & path, uint64_t off, uint8_t * buf, size_t nbytes) -> bool {
 +            FILE * fp = std::fopen(path.c_str(), "rb");
 +            if (!fp) return false;
-+            bool ok = (fseeko(fp, (off_t) off, SEEK_SET) == 0) && (std::fread(buf, 1, nbytes, fp) == nbytes);
++            bool ok = (fseeko(fp, (int64_t) off, SEEK_SET) == 0) && (std::fread(buf, 1, nbytes, fp) == nbytes);
 +            std::fclose(fp);
 +            return ok;
 +        };
