@@ -187,7 +187,10 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
         set(GGML_HIP ON CACHE BOOL "" FORCE)
     endif()
 
+    set(PHOLLAMA_SAVED_CXX_STANDARD "${CMAKE_CXX_STANDARD}")
+    set(CMAKE_CXX_STANDARD 17)
     add_subdirectory("${PHOLLAMA_LLAMA_SRC_DIR}" "${CMAKE_BINARY_DIR}/third_party/llama.cpp" EXCLUDE_FROM_ALL)
+    set(CMAKE_CXX_STANDARD "${PHOLLAMA_SAVED_CXX_STANDARD}")
     target_link_libraries(phollama_core PUBLIC llama)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_LLAMACPP=1)
 elseif(PHOLLAMA_ENABLE_LLAMACPP)

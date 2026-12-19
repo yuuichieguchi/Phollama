@@ -103,6 +103,21 @@ if ($LASTEXITCODE -ne 0) { throw 'libcurl build failed.' }
 
 Copy-Item -Force -LiteralPath (Join-Path $curlSrc 'COPYING') -Destination (Join-Path $buildAbs 'LICENSE-curl')
 
+if (-not $CudaArchs) {
+    $nvccVerText = (& nvcc --version 2>$null | Out-String)
+    if ($nvccVerText -match 'release (\d+)\.(\d+)') {
+        $cudaMaj = [int]$Matches[1]
+        $cudaMin = [int]$Matches[2]
+        if ($cudaMaj -gt 12 -or ($cudaMaj -eq 12 -and $cudaMin -ge 8)) {
+            $CudaArchs = '75-virtual;80-virtual;86-real;89-real;120a-real'
+        } else {
+            $CudaArchs = '75-virtual;80-virtual;86-real;89-real'
+        }
+    } else {
+        $CudaArchs = '75-virtual;80-virtual;86-real;89-real'
+    }
+}
+
 $cmakeArgs = @(
     '-S', $repoRoot,
     '-B', $appDir,
@@ -114,19 +129,37 @@ $cmakeArgs = @(
     '-DPHOLLAMA_PORTABLE_BUILD=ON',
     "-DCURL_DIR=$depsDir/lib/cmake/CURL",
     "-DCMAKE_PREFIX_PATH=$depsDir",
-    '-DCMAKE_REQUIRE_FIND_PACKAGE_CURL=ON'
+    '-DCMAKE_REQUIRE_FIND_PACKAGE_CURL=ON',
+    "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchs"
 )
-if ($CudaArchs) {
-    $cmakeArgs += "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchs"
+
+$haveCcache = [bool](Get-Command ccache -ErrorAction SilentlyContinue)
+if ($haveCcache) {
+    $env:CCACHE_BASEDIR = $repoRoot
+    $env:CCACHE_NOHASHDIR = '1'
+    $env:CCACHE_SLOPPINESS = 'time_macros,include_file_mtime,include_file_ctime,pch_defines'
+    $cmakeArgs += '-DCMAKE_C_COMPILER_LAUNCHER=ccache'
+    $cmakeArgs += '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+    $cmakeArgs += '-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache'
+    Write-Host "==> ccache enabled (base=$repoRoot)"
 }
 
-Write-Host "==> Configuring portable Windows x86-64 CUDA build in $appDir..."
+Write-Host "==> Configuring portable Windows x86-64 CUDA build in $appDir (archs=$CudaArchs)..."
 & cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw 'Phollama CMake configure failed.' }
+
+Write-Host "==> Building phollama_core and llama (fail-fast C++ check, -j$Jobs)..."
+& cmake --build $appDir --target phollama_core llama --parallel $Jobs
+if ($LASTEXITCODE -ne 0) { throw 'C++ build (phollama_core/llama) failed.' }
 
 Write-Host "==> Building Phollama.exe (-j$Jobs)..."
 & cmake --build $appDir --target Phollama --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw 'Phollama build failed.' }
+
+if ($haveCcache) {
+    Write-Host '==> ccache stats:'
+    & ccache -s
+}
 
 Write-Host "==> Staging CUDA 12 runtime DLLs from $cudaBin..."
 foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {

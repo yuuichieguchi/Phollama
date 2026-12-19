@@ -502,7 +502,7 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
 
     if [ -n "${LINUX_RUN_ID}" ]; then
         echo "==> Watching GitHub Actions run ${LINUX_RUN_ID} (linux-cuda.yml)..."
-        gh run watch "${LINUX_RUN_ID}" --exit-status
+        gh run watch "${LINUX_RUN_ID}" -i 30 --exit-status
         echo "==> Downloading linux-x86_64-cuda artifact from run ${LINUX_RUN_ID}..."
         gh run download "${LINUX_RUN_ID}" --name linux-x86_64-cuda --dir dist
         HAVE_LINUX_CUDA=1
@@ -510,7 +510,7 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     fi
     if [ -n "${WIN_CUDA_RUN_ID}" ]; then
         echo "==> Watching GitHub Actions run ${WIN_CUDA_RUN_ID} (windows-cuda.yml)..."
-        gh run watch "${WIN_CUDA_RUN_ID}" --exit-status
+        gh run watch "${WIN_CUDA_RUN_ID}" -i 30 --exit-status
         echo "==> Downloading windows-x86_64-cuda artifact from run ${WIN_CUDA_RUN_ID}..."
         gh run download "${WIN_CUDA_RUN_ID}" --name windows-x86_64-cuda --dir dist
         HAVE_WINDOWS_CUDA=1

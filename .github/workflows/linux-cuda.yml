@@ -37,6 +37,7 @@ jobs:
             file \
             binutils \
             ca-certificates \
+            ccache \
             curl \
             python3
 
@@ -49,6 +50,12 @@ jobs:
 
       - name: Configure git safe directory
         run: git config --global --add safe.directory '*'
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x86_64-cuda-12.8
+          max-size: 2G
 
       - name: Build, test, and package Linux x86-64 CUDA
         shell: bash

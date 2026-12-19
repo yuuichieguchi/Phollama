@@ -73,6 +73,12 @@ jobs:
       - name: Install Ninja
         run: choco install ninja -y
 
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-x86_64-cuda-12.4
+          max-size: 2G
+
       - name: Build and package Windows x86-64 CUDA
         shell: cmd
         env:

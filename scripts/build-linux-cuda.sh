@@ -138,6 +138,18 @@ if [ -z "${JOBS}" ]; then
     JOBS="$(nproc 2>/dev/null || echo 4)"
 fi
 
+if [ -z "${CUDA_ARCHS}" ]; then
+    CUDA_VER_RAW="$(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p' | head -n 1 || true)"
+    CUDA_MAJOR="${CUDA_VER_RAW%%.*}"
+    CUDA_MINOR="${CUDA_VER_RAW#*.}"
+    if [ -n "${CUDA_MAJOR}" ] && [ -n "${CUDA_MINOR}" ] && \
+       { [ "${CUDA_MAJOR}" -gt 12 ] || { [ "${CUDA_MAJOR}" -eq 12 ] && [ "${CUDA_MINOR}" -ge 8 ]; }; }; then
+        CUDA_ARCHS="75-virtual;80-virtual;86-real;89-real;120a-real"
+    else
+        CUDA_ARCHS="75-virtual;80-virtual;86-real;89-real"
+    fi
+fi
+
 CMAKE_ARGS=(
     -B "${BUILD_DIR}"
     -G Ninja
@@ -146,16 +158,36 @@ CMAKE_ARGS=(
     -DPHOLLAMA_ENABLE_CURL=ON
     -DPHOLLAMA_ENABLE_CUDA=ON
     -DPHOLLAMA_PORTABLE_BUILD=ON
+    "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}"
 )
-if [ -n "${CUDA_ARCHS}" ]; then
-    CMAKE_ARGS+=("-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}")
+
+HAVE_CCACHE=0
+if command -v ccache >/dev/null 2>&1; then
+    HAVE_CCACHE=1
+    export CCACHE_BASEDIR="${ROOT_DIR}"
+    export CCACHE_NOHASHDIR=1
+    export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime"
+    CMAKE_ARGS+=(
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+    )
+    echo "==> ccache enabled (base=${ROOT_DIR})"
 fi
 
-echo "==> Configuring portable Linux CUDA build in ${BUILD_DIR}..."
+echo "==> Configuring portable Linux CUDA build in ${BUILD_DIR} (archs=${CUDA_ARCHS})..."
 cmake "${CMAKE_ARGS[@]}"
+
+echo "==> Building phollama_core and llama (fail-fast C++ check, -j${JOBS})..."
+cmake --build "${BUILD_DIR}" --target phollama_core llama -j "${JOBS}"
 
 echo "==> Building Phollama and phollama_tests (-j${JOBS})..."
 cmake --build "${BUILD_DIR}" --target Phollama phollama_tests -j "${JOBS}"
+
+if [ "${HAVE_CCACHE}" -eq 1 ]; then
+    echo "==> ccache stats:"
+    ccache -s || true
+fi
 
 BIN_PATH="${BUILD_DIR}/Phollama"
 TEST_PATH="${BUILD_DIR}/test_all"
