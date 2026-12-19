@@ -864,7 +864,16 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         visible += raw_text.substr(tpos, om.pos - tpos);
         const size_t tbody = om.pos + om.len;
         const std::string_view close_tag = kThinkTagPairs[om.pair_idx].close;
-        const size_t tend = raw_text.find(close_tag, tbody);
+        size_t tend = raw_text.find(close_tag, tbody);
+        size_t tend_len = close_tag.size();
+        if (close_tag == "<|eom|>") {
+            const ThinkTagMatch imp = find_earliest_marker(
+                raw_text, kMuseImplicitThinkCloseMarkers, std::size(kMuseImplicitThinkCloseMarkers), tbody);
+            if (imp.pos != std::string_view::npos && (tend == std::string_view::npos || imp.pos < tend)) {
+                tend = imp.pos;
+                tend_len = imp.len;
+            }
+        }
         auto [dsml_pos, dsml_idx] = find_earliest_dsml_block(raw_text, tbody);
         size_t mtc_pos = raw_text.find("[TOOL_CALLS]", tbody);
         size_t early_tool = dsml_pos;
@@ -881,7 +890,7 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
             tpos = raw_text.size();
         } else {
             thought = raw_text.substr(tbody, tend - tbody);
-            tpos = tend + close_tag.size();
+            tpos = tend + tend_len;
         }
         while (!thought.empty() && (thought.front() == '\n' || thought.front() == '\r')) {
             thought.remove_prefix(1);
@@ -897,7 +906,22 @@ ParsedAssistantReply parse_assistant_output_text(std::string_view raw_text) {
         extracted_think = true;
     }
 
-    std::string_view rem = visible;
+    std::string cleaned_visible;
+    {
+        cleaned_visible.reserve(visible.size());
+        size_t vpos = 0;
+        while (vpos < visible.size()) {
+            const ThinkTagMatch sm = find_earliest_marker(
+                visible, kStripAssistantMarkers, std::size(kStripAssistantMarkers), vpos);
+            if (sm.pos == std::string_view::npos) {
+                cleaned_visible.append(visible.data() + vpos, visible.size() - vpos);
+                break;
+            }
+            cleaned_visible.append(visible.data() + vpos, sm.pos - vpos);
+            vpos = sm.pos + sm.len;
+        }
+    }
+    std::string_view rem = cleaned_visible;
     if (extracted_think) {
         while (!rem.empty() && (rem.front() == '\n' || rem.front() == '\r')) {
             rem.remove_prefix(1);

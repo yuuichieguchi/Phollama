@@ -507,6 +507,7 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
         "<tool_call>", "</tool_call>",
         "<tool_response>", "</tool_response>",
         "<|channel>", "<channel|>",
+        "<|start|>", "<|message|>", "<|eom|>",
         "<|tool_call>", "<tool_call|>",
         "<|tool_response>", "<tool_response|>",
         "<|\"|>",

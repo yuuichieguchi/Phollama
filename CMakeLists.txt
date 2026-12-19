@@ -51,6 +51,7 @@ add_library(phollama_core STATIC
     src/models/qwen_chat.cpp
     src/models/gemma_chat.cpp
     src/models/nemochonk_chat.cpp
+    src/models/muse_glimmer_chat.cpp
     src/models/convert_profile.cpp
     src/models/deepseek41_convert.cpp
     src/models/nemochonk_convert.cpp

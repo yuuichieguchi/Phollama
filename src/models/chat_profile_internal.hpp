@@ -23,6 +23,7 @@ const ModelChatProfile& get_qwen4exp_chat_profile();
 const ModelChatProfile& get_qwen35_chat_profile();
 const ModelChatProfile& get_gemma4_chat_profile();
 const ModelChatProfile& get_nemochonk_chat_profile();
+const ModelChatProfile& get_muse_glimmer_chat_profile();
 
 std::string build_dsml_tool_preamble(const JsonArray& tools, bool is_v41);
 std::string format_dsml_assistant_tool_calls(const JsonArray& tool_calls, bool is_v41);

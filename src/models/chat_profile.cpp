@@ -114,6 +114,7 @@ const ModelChatProfile& get_model_chat_profile(std::string_view arch) {
     if (arch == "qwen35" || arch == "qwen35moe") return get_qwen35_chat_profile();
     if (arch == "gemma4") return get_gemma4_chat_profile();
     if (arch == "nemochonk") return get_nemochonk_chat_profile();
+    if (arch == "muse-glimmer") return get_muse_glimmer_chat_profile();
     return kDefaultProfile;
 }
 

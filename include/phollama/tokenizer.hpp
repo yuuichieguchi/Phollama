@@ -111,6 +111,24 @@ inline constexpr ThinkTagPair kThinkTagPairs[] = {
     {"<think>", "</think>"},
     {"[THINK]", "[/THINK]"},
     {"<|channel>thought", "<channel|>"},
+    {"to=self<|message|>", "<|eom|>"},
+};
+
+// MuseGlimmer assistant reply framing markers stripped from visible content.
+// Ordered longest-first so compound headers are removed atomically.
+inline constexpr std::string_view kStripAssistantMarkers[] = {
+    "<|start|>assistant to=user<|message|>",
+    "<|start|>assistant",
+    "to=user<|message|>",
+    "<|eom|>",
+    "<|eot|>",
+};
+
+// Assistant message-turn headers that also implicitly close a preceding
+// `to=self<|message|>` thought block if `<|eom|>` was omitted by the detokenizer.
+inline constexpr std::string_view kMuseImplicitThinkCloseMarkers[] = {
+    "<|start|>assistant to=user<|message|>",
+    "to=user<|message|>",
 };
 
 struct ThinkTagMatch {
@@ -136,6 +154,22 @@ inline ThinkTagMatch find_earliest_think_close(std::string_view sv, size_t from 
         size_t p = sv.find(kThinkTagPairs[i].close, from);
         if (p != std::string_view::npos && (best.pos == std::string_view::npos || p < best.pos)) {
             best = {p, kThinkTagPairs[i].close.size(), i};
+        }
+    }
+    return best;
+}
+
+inline ThinkTagMatch find_earliest_marker(std::string_view sv,
+                                          const std::string_view* markers,
+                                          size_t count,
+                                          size_t from = 0) {
+    ThinkTagMatch best;
+    for (size_t i = 0; i < count; ++i) {
+        size_t p = sv.find(markers[i], from);
+        if (p != std::string_view::npos &&
+            (best.pos == std::string_view::npos || p < best.pos ||
+             (p == best.pos && markers[i].size() > best.len))) {
+            best = {p, markers[i].size(), i};
         }
     }
     return best;

@@ -1565,6 +1565,8 @@ bool process_stream_sections(std::string& buf,
     while (!buf.empty()) {
         if (state == StreamSection::Normal) {
             const ThinkTagMatch tm = find_earliest_think_open(buf);
+            const ThinkTagMatch sm = find_earliest_marker(
+                buf, kStripAssistantMarkers, std::size(kStripAssistantMarkers));
             size_t t_pos = tm.pos;
             size_t tc_pos = has_tools ? buf.find("<tool_call>") : std::string::npos;
             size_t fn_pos = has_tools ? buf.find("<function=") : std::string::npos;
@@ -1572,10 +1574,14 @@ bool process_stream_sections(std::string& buf,
                                               : std::pair<size_t, size_t>{std::string::npos, std::string::npos};
 
             size_t best_pos = std::string::npos;
-            int kind = 0; // 1 = think, 2 = tool_call, 3 = bare function, 4 = DSML calls
+            int kind = 0; // 1 = think, 2 = tool_call, 3 = bare function, 4 = DSML calls, 5 = strip marker
             if (t_pos != std::string::npos) {
                 best_pos = t_pos;
                 kind = 1;
+            }
+            if (sm.pos != std::string::npos && (best_pos == std::string::npos || sm.pos < best_pos)) {
+                best_pos = sm.pos;
+                kind = 5;
             }
             if (tc_pos != std::string::npos && (best_pos == std::string::npos || tc_pos < best_pos)) {
                 best_pos = tc_pos;
@@ -1594,6 +1600,15 @@ bool process_stream_sections(std::string& buf,
                 if (!emit_text(buf.substr(0, best_pos))) return false;
                 buf.erase(0, best_pos + tm.len);
                 state = StreamSection::InThinkLeadingNl;
+            } else if (kind == 5) {
+                if (!emit_text(buf.substr(0, best_pos))) return false;
+                buf.erase(0, best_pos + sm.len);
+                // Hold if a compound header like `<|start|>assistant` might be followed by ` to=user<|message|>`.
+                if (sm.len == std::string_view("<|start|>assistant").size() &&
+                    buf.size() < std::string_view(" to=user<|message|>").size() &&
+                    std::string_view(" to=user<|message|>").rfind(buf, 0) == 0) {
+                    break;
+                }
             } else if (kind == 2) {
                 if (!emit_text(buf.substr(0, best_pos))) return false;
                 buf.erase(0, best_pos + 11);
@@ -1612,6 +1627,9 @@ bool process_stream_sections(std::string& buf,
                 size_t hold = 0;
                 for (const auto& pair : kThinkTagPairs) {
                     hold = std::max(hold, longest_suffix_prefix_len(buf, pair.open));
+                }
+                for (std::string_view m : kStripAssistantMarkers) {
+                    hold = std::max(hold, longest_suffix_prefix_len(buf, m));
                 }
                 if (has_tools) {
                     hold = std::max(hold, longest_suffix_prefix_len(buf, "<tool_call>"));
@@ -1636,7 +1654,12 @@ bool process_stream_sections(std::string& buf,
             state = StreamSection::InThink;
             continue;
         } else if (state == StreamSection::InThink) {
-            const ThinkTagMatch cm = find_earliest_think_close(buf);
+            ThinkTagMatch cm = find_earliest_think_close(buf);
+            const ThinkTagMatch imp = find_earliest_marker(
+                buf, kMuseImplicitThinkCloseMarkers, std::size(kMuseImplicitThinkCloseMarkers));
+            if (imp.pos != std::string::npos && (cm.pos == std::string::npos || imp.pos < cm.pos)) {
+                cm = imp;
+            }
             size_t end_pos = cm.pos;
             auto [ds_pos, ds_idx] = has_tools ? find_earliest_stream_dsml(buf)
                                               : std::pair<size_t, size_t>{std::string::npos, std::string::npos};
@@ -1656,6 +1679,9 @@ bool process_stream_sections(std::string& buf,
                 size_t hold = 0;
                 for (const auto& pair : kThinkTagPairs) {
                     hold = std::max(hold, longest_suffix_prefix_len(buf, pair.close));
+                }
+                for (std::string_view m : kMuseImplicitThinkCloseMarkers) {
+                    hold = std::max(hold, longest_suffix_prefix_len(buf, m));
                 }
                 if (has_tools) {
                     for (const auto& delim : kStreamDsmlBlocks) {

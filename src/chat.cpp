@@ -1464,16 +1464,24 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
     while (!buf_.empty()) {
         if (!in_think_) {
             const ThinkTagMatch om = find_earliest_think_open(buf_);
-            if (om.pos != std::string::npos) {
+            const ThinkTagMatch sm = find_earliest_marker(
+                buf_, kStripAssistantMarkers, std::size(kStripAssistantMarkers));
+            if (om.pos != std::string::npos && (sm.pos == std::string::npos || om.pos <= sm.pos)) {
                 emit_content(std::string_view(buf_.data(), om.pos), cb);
                 buf_.erase(0, om.pos + om.len);
                 in_think_ = true;
                 just_entered_think_ = true;
                 just_exited_think_ = false;
+            } else if (sm.pos != std::string::npos) {
+                emit_content(std::string_view(buf_.data(), sm.pos), cb);
+                buf_.erase(0, sm.pos + sm.len);
             } else {
                 size_t hold = 0;
                 for (const auto& pair : kThinkTagPairs) {
                     hold = std::max(hold, trailing_tag_prefix_len(buf_, pair.open));
+                }
+                for (std::string_view m : kStripAssistantMarkers) {
+                    hold = std::max(hold, trailing_tag_prefix_len(buf_, m));
                 }
                 size_t emit_len = buf_.size() - hold;
                 if (emit_len > 0) {
@@ -1490,7 +1498,12 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
                 if (buf_.empty()) break;
                 just_entered_think_ = false;
             }
-            const ThinkTagMatch cm = find_earliest_think_close(buf_);
+            ThinkTagMatch cm = find_earliest_think_close(buf_);
+            const ThinkTagMatch imp = find_earliest_marker(
+                buf_, kMuseImplicitThinkCloseMarkers, std::size(kMuseImplicitThinkCloseMarkers));
+            if (imp.pos != std::string::npos && (cm.pos == std::string::npos || imp.pos < cm.pos)) {
+                cm = imp;
+            }
             if (cm.pos != std::string::npos) {
                 if (cm.pos > 0 && cb.on_reasoning) {
                     cb.on_reasoning(std::string_view(buf_.data(), cm.pos));
@@ -1503,6 +1516,9 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
                 size_t hold = 0;
                 for (const auto& pair : kThinkTagPairs) {
                     hold = std::max(hold, trailing_tag_prefix_len(buf_, pair.close));
+                }
+                for (std::string_view m : kMuseImplicitThinkCloseMarkers) {
+                    hold = std::max(hold, trailing_tag_prefix_len(buf_, m));
                 }
                 size_t emit_len = buf_.size() - hold;
                 if (emit_len > 0 && cb.on_reasoning) {

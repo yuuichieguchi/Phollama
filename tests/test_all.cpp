@@ -1300,6 +1300,21 @@ void test_reasoning_content_separation() {
         auto pm_mis = phollama::parse_assistant_output_text("[THINK]\nPlan\n[/THINK]\nDone");
         CHECK(pm_mis.reasoning_content == "Plan");
         CHECK(pm_mis.content == "Done");
+
+        auto mg_eom = phollama::parse_assistant_output_text(
+            "to=self<|message|>Plan step<|eom|><|start|>assistant to=user<|message|>Answer!<|eot|>");
+        CHECK(mg_eom.reasoning_content == "Plan step");
+        CHECK(mg_eom.content == "Answer!");
+
+        auto mg_no_eom = phollama::parse_assistant_output_text(
+            "to=self<|message|>Hello user<|start|>assistant to=user<|message|>Hello! How can I help you today?");
+        CHECK(mg_no_eom.reasoning_content == "Hello user");
+        CHECK(mg_no_eom.content == "Hello! How can I help you today?");
+
+        auto mg_reply_only = phollama::parse_assistant_output_text(
+            "to=user<|message|>Hello there!<|eot|>");
+        CHECK(mg_reply_only.reasoning_content.empty());
+        CHECK(mg_reply_only.content == "Hello there!");
     }
 
     phollama::ModelRegistry reg;
@@ -4695,6 +4710,24 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
         sp.finish(cb);
         CHECK(reasoning == "still thinking");
         CHECK(content.empty());
+    }
+    {
+        std::string reasoning, content;
+        phollama::ChatStreamCallbacks cb;
+        cb.on_reasoning = [&](std::string_view sv) { reasoning.append(sv); };
+        cb.on_content = [&](std::string_view sv) { content.append(sv); };
+
+        phollama::ThinkStreamSplitter sp(false);
+        const char* pieces[] = {
+            "to=se", "lf<|mes", "sage|>Hello ", "user<|st",
+            "art|>assistant ", "to=user<|message|>", "Hello! ", "How can I help?"
+        };
+        for (const char* p : pieces) {
+            sp.feed(p, cb);
+        }
+        sp.finish(cb);
+        CHECK(reasoning == "Hello user");
+        CHECK(content == "Hello! How can I help?");
     }
     {
         std::string reasoning, content;
