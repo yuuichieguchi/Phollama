@@ -457,12 +457,12 @@ std::vector<ModelRecommendation> recommend_models(const HardwareProfile& hw) {
 
     std::ostringstream flags;
     if (is_ultra_ssd_moe) {
-      if (total_gib >= 30.0) {
-        flags << "--cpu-moe --moe-cache-mib 8192 --lazy-mode on";
-        if (entry.alias == "deepseek-v4.1-flash") flags << " --dense-quant q8_0";
-      } else {
-        flags << "--cpu-moe --moe-cache-mib 4096 --lazy-mode on";
-        if (entry.alias == "deepseek-v4.1-flash") flags << " --dense-quant q4_0";
+      const size_t total_ram_mib = static_cast<size_t>(hw.total_ram_bytes / (1024ULL * 1024ULL));
+      const size_t auto_cache_mib = std::clamp<size_t>((total_ram_mib * 5u) / 16u, 2048u, 10240u);
+      flags << "--cpu-moe --moe-cache-mib " << auto_cache_mib
+            << " --moe-cache-aware --lazy-mode on --batch-size 256";
+      if (entry.alias == "deepseek-v4.1-flash" && total_gib <= 40.0) {
+        flags << " --dense-quant q4_k";
       }
     } else if (entry.is_moe) {
       if (total_gib >= 30.0) {

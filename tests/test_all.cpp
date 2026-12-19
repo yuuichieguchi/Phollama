@@ -7693,7 +7693,9 @@ void test_deepseek_v41_math_and_formats(const std::string& tmp_dir) {
         hw32.total_ram_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
         auto doc = phollama::format_doctor_report(hw32, phollama::recommend_models(hw32), local, true);
         CHECK(doc.find("deepseek-v4.1-flash") != std::string::npos);
-        CHECK(doc.find("--moe-cache-mib 8192") != std::string::npos);
+        CHECK(doc.find("--moe-cache-mib 10240") != std::string::npos);
+        CHECK(doc.find("--moe-cache-aware") != std::string::npos);
+        CHECK(doc.find("--dense-quant q4_k") != std::string::npos);
     }
 }
 
