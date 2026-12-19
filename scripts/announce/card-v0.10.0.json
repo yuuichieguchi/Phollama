@@ -1,0 +1,168 @@
+{
+  "version": "0.10.0",
+  "width": 864,
+  "height": 1080,
+  "scale": 2,
+  "fps": 20,
+  "durationSec": 11.0,
+  "outputGif": "dist/announce/phollama-v0.10.0-x-announce.gif",
+  "outputMp4": "dist/announce/phollama-v0.10.0-x-announce.mp4",
+  "hero": {
+    "eyebrow": "PHOLLAMA / RELEASE CANDIDATE",
+    "statusPill": "VS STRATA",
+    "versionPrefix": "v",
+    "headline": "1.34x faster than Strata v0.2.34.",
+    "highlightPill": "2.13x faster prefill. 1.69x faster boot.",
+    "spec": {
+      "kicker": "Cold 3-Turn Head-to-Head",
+      "title": "Qwen4-35B-A3B (temp=0, 128 tok)",
+      "lines": [
+        "Apple M1 Pro · 32 GB Unified Memory",
+        "Storage: External USB SSD (SP_SSD_1TB)",
+        "Phollama q2_k vs Strata Compact"
+      ]
+    }
+  },
+  "sectionBar": {
+    "left": "Qwen4-35B-A3B vs Strata v0.2.34 (M1 Pro 32 GB)",
+    "right": "Same 3 prompts · temp=0 · Zero extra swap"
+  },
+  "cards": [
+    {
+      "type": "bars",
+      "indexLabel": "01 · 3-TURN DECODE",
+      "badge": {
+        "text": "1.34x FASTER",
+        "tone": "blue"
+      },
+      "title": "37.22 tok/s avg",
+      "spotlight": [0.70, 2.60],
+      "bars": [
+        {
+          "label": "Strata v0.2.34 (Compact)",
+          "valueText": "27.77 tok/s",
+          "pct": 74.6,
+          "tone": "gray"
+        },
+        {
+          "label": "Phollama v0.10.0 (q2_k)",
+          "strong": true,
+          "startNum": 27.77,
+          "endNum": 37.22,
+          "decimals": 2,
+          "unit": " tok/s",
+          "startPct": 74.6,
+          "endPct": 100.0,
+          "tone": "blue",
+          "animDur": 0.90
+        }
+      ],
+      "chips": ["T1: 33.83", "T2: 37.27", "T3: 40.58 tok/s"],
+      "okPills": ["✓ Zero extra swap", "✓ T3 Math: 42 croissants"]
+    },
+    {
+      "type": "bars",
+      "indexLabel": "02 · COLD PREFILL",
+      "badge": {
+        "text": "2.13x FASTER",
+        "tone": "emerald"
+      },
+      "title": "1,080.9 ms total",
+      "spotlight": [2.60, 4.50],
+      "bars": [
+        {
+          "label": "Strata v0.2.34 (Compact)",
+          "valueText": "2,298.3 ms",
+          "pct": 100.0,
+          "tone": "gray"
+        },
+        {
+          "label": "Phollama v0.10.0 (q2_k)",
+          "strong": true,
+          "startNum": 2298.3,
+          "endNum": 1080.9,
+          "decimals": 1,
+          "unit": " ms",
+          "startPct": 100.0,
+          "endPct": 47.0,
+          "tone": "emerald",
+          "animDur": 0.95
+        }
+      ],
+      "chips": ["T1: 310.1 ms", "T2: 263.2 ms", "T3: 507.6 ms"],
+      "note": "Cold boot: 37.94 s vs 64 s (1.69x faster)"
+    },
+    {
+      "type": "memory",
+      "indexLabel": "03 · DEEPSEEK-V4.1-FLASH",
+      "badge": {
+        "text": "ZERO SWAP",
+        "tone": "emerald"
+      },
+      "title": "3.32 tok/s · pred 0 ms",
+      "spotlight": [4.50, 6.10],
+      "bar": {
+        "label": "32.00 GiB UMA Footprint",
+        "strong": true,
+        "startNum": 0.0,
+        "endNum": 17.49,
+        "decimals": 2,
+        "unit": " GiB",
+        "startPct": 0.0,
+        "endPct": 54.7,
+        "tone": "sky",
+        "animDur": 0.85
+      },
+      "stats": [
+        {
+          "label": "3-Turn Prefill",
+          "value": "11.53 s"
+        },
+        {
+          "label": "Resident RSS",
+          "value": "16.54 GiB"
+        }
+      ],
+      "banner": {
+        "left": "✓ Non-blocking PHMC",
+        "right": "Swap +0 (peak 3.63 tok/s)"
+      }
+    },
+    {
+      "type": "checklist",
+      "indexLabel": "04 · NEW IN v0.10.0",
+      "badge": {
+        "text": "HIGHLIGHTS",
+        "tone": "orange"
+      },
+      "title": "4 major upgrades",
+      "spotlight": [6.10, 8.10],
+      "items": [
+        {
+          "name": "NemoChonk-Nano",
+          "detail": "Convert, chat & tokenizer"
+        },
+        {
+          "name": "Non-blocking Prefetch",
+          "detail": "4K-aligned double buffer"
+        },
+        {
+          "name": "DSpark EV Gate",
+          "detail": "GPU clamp + auto-tune"
+        },
+        {
+          "name": "WebUI & Refactor",
+          "detail": "Update notice & profiles"
+        }
+      ]
+    }
+  ],
+  "footer": {
+    "command": "Phollama update",
+    "typingWindow": [6.40, 7.40],
+    "cursorStopSec": 8.20,
+    "platforms": "macOS arm64 · Windows x86-64 · Linux CUDA",
+    "leftMeta": "github.com/yuuichieguchi/Phollama",
+    "rightMeta": "MIT · Single C++20 Executable"
+  }
+}

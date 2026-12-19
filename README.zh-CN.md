@@ -13,6 +13,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 ## 为什么选择 Phollama？
 
 - **面向内存受限的 MoE 与长提示词场景**：支持流式 MoE/Dense 量化、Direct-I/O 权重缓存，以及跨重启保留的持久化磁盘 Radix KV 缓存。
+- **实测基准（32 GB M1 Pro + 外置 USB SSD，`Qwen4-35B-A3B` 冷启动 3 轮对话）**：相比 Strata `v0.2.34`（`Compact`），解码速度 **1.34×**（`37.22` vs `27.77 tok/s`）、总预填充 **2.13×**（`1,080.9` vs `2,298.3 ms`）、冷启动 **1.69×**（`37.94` vs `64 s`），无额外交换（[基准测试详情](docs/BENCHMARKS.md)）。
 - **实测基准（32 GB M1 Pro + 外置 USB SSD，12 工具代理提示词）**：无损 NVFP4 相比 Strata `v0.1.77-metal` 实现了 **2.63×** 冷预填充加速、**10.5×** 重启后 KV 恢复加速和 **>56×** VM 交换减少（[基准测试详情](docs/BENCHMARKS.md)）。
 
 ## 安装

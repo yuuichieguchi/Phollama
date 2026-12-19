@@ -2,6 +2,20 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.10.0] - 2026-12-19
+
+- **NemoChonk-Nano Support**:
+  - Added full `NemoChonk-Nano` support with dedicated SafeTensors conversion and chat/tool-call profiles, tokenizer handling, `llama.cpp` patch updates, and unit tests.
+- **Non-Blocking 4K-Aligned Predictive MoE Prefetch & DSpark UMA/EV Tuning**:
+  - Unified macOS UMA GPU free-memory clamping (`kReserveBytes=5632 MiB`, `kGpuReserveBytes=2560 MiB`, `draft_ram_floor=2048 MiB`), added expected-value (EV) draft cutoff gating for `DSpark`, and updated ultra-MoE SafeTensors auto-tune defaults on `<= 40 GiB` RAM systems (`--dense-quant q4_k --moe-cache-mib 10240 --moe-cache-aware --batch-size 256`).
+  - Switched predictive MoE prefetching to 4K-aligned `phmc_aligned_buf` for zero-copy reads and replaced the blocking queue with a double-buffered, non-blocking 4-thread worker pool (`O(1)` cancellation, `pred=0 ms`).
+  - Official cold 3-turn `Phollama serve --tui` benchmark on **Apple M1 Pro 32 GB Unified Memory + External USB SSD (`SP_SSD_1TB`) + Local NVMe `.phmc`** (`DeepSeek-V4.1-Flash-1214`, `475.3 GiB` native SafeTensors, `--ctx-size 2048 --no-spec-ngram --max-tokens 128`): **3-turn avg `3.32 tok/s`** (Turn 1: `2.92`, Turn 2: `3.40`, Turn 3: `3.63 tok/s`), total prefill **`11.53 s`**, `Process Mem 17.49 GiB (RSS 16.54 GiB)`, **`Swap +0`**.
+- **Head-to-Head Benchmark vs. Strata `v0.2.34` (`Qwen4-35B-A3B`)**:
+  - On **Apple M1 Pro 32 GB Unified Memory + External USB SSD (`SP_SSD_1TB`)** (identical 3 unseen English prompts, `temp=0`, `max_tokens=128`, cold boot): Phollama `v0.10.0` (`q2_k`) achieved **`37.22 tok/s`** avg decode (`1.34x` faster than Strata `v0.2.34` Compact at `27.77 tok/s`), **`1,080.9 ms`** total prefill (`2.13x` faster than `2,298.3 ms`), **`37.94 s`** cold boot (`1.69x` faster than `64 s`), and exact Turn 3 math reasoning (`42 croissants`) with `0` extra swap.
+- **Model Profile Refactoring & WebUI Version / Update Notice**:
+  - Extracted model-specific SafeTensors conversion profiles and chat/tool-call profiles from `LlamaEngine`, and isolated Engram disk cache and MoE cache policy contracts.
+  - Added version display and update notice in the centered WebUI sidebar footer and enabled scanning HF directories alongside the Ollama store.
+
 ## [0.9.0] - 2026-12-19
 
 - **Embedded Web UI Tool Calling & Multi-Step Agent Loop**:

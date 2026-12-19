@@ -18,6 +18,28 @@ The tables below cover different workloads, models and cache states. Keep these 
 
 ## 1. Phollama vs. Strata (Apple M1 Pro 32 GiB, External USB SSD)
 
+### 1a. `Qwen4-35B-A3B` Cold 3-Turn Chat (vs. Strata `v0.2.34`)
+
+Hardware & storage: Apple M1 Pro 32 GiB Unified Memory + external USB SSD (`SP_SSD_1TB`).
+Workload: identical 3 unseen English conversational prompts (`temp=0.0`, `max_tokens=128`, cold server boot):
+- **Phollama (`v0.10.0` / `main`)**: `qwen4:35b-a3b` Ollama SafeTensors/MLX manifest (`--fast --moe-quant q2_k --ctx-size 2048`)
+- **Strata (`v0.2.34` / build `0.1.84`)**: `Qwen4-35B-A3B Compact` (`14 GB .strata + 11 GB PLE-Q4.gguf + 358 MB MTP`, `--context 4k --vision off`)
+
+| Metric | Strata (`v0.2.34` `Compact`) | Phollama (`q2_k`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| Cold Boot | `64 s` | **`37.94 s`** | **1.69x faster** |
+| Turn 1 Prefill | `857.1 ms` | **`310.1 ms`** | **2.76x faster** |
+| Turn 2 Prefill | `561.7 ms` | **`263.2 ms`** | **2.13x faster** |
+| Turn 3 Prefill | `879.5 ms` | **`507.6 ms`** | **1.73x faster** |
+| Total 3-Turn Prefill | `2,298.3 ms` | **`1,080.9 ms`** | **2.13x faster** |
+| Turn 1 Decode | `28.26 tok/s` (`spec 71.6%`) | **`33.83 tok/s`** (`spec 57.0%`) | **+19.7%** |
+| Turn 2 Decode | `26.93 tok/s` (`spec 62.8%`) | **`37.27 tok/s`** (`spec 61.7%`) | **+38.4%** |
+| Turn 3 Decode | `28.12 tok/s` (`spec 70.1%`) | **`40.58 tok/s`** (`spec 61.0%`) | **+44.3%** |
+| 3-Turn Avg Decode | `27.77 tok/s` | **`37.22 tok/s`** | **1.34x (+9.45 tok/s)** |
+| Swap Delta | `-32.00 MiB` | **`-16.00 MiB`** | **Zero extra swap** |
+
+### 1b. 12-Tool Agentic Prompt (vs. Strata `v0.1.77-metal`)
+
 Workload: 12-tool MomongaAI GBNF agentic prompt (`temp=0`, `max_tokens=128`), comparing:
 - **Phollama**: `17.28 GiB` lossless NVFP4 (`--moe-cache-mib 4096`)
 - **Strata**: `v0.1.77-metal` (`8.00 GiB` lossy Q2/Q3)
