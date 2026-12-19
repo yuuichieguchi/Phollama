@@ -2,6 +2,12 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.10.1] - 2026-12-19
+
+- **Catalog Recommended Flags Alignment**:
+  - Updated `recommend_models` in `src/catalog.cpp` so suggested ultra-MoE flags match `apply_smart_load_defaults` dynamically (`--cpu-moe --moe-cache-mib <auto> --moe-cache-aware --lazy-mode on --batch-size 256`, adding `--dense-quant q4_k` when RAM is `<= 40 GiB`).
+  - Updated the corresponding assertion in `tests/test_all.cpp` and aligned `README.md` / `README.ja.md` `DeepSeek-V4.1-Flash-1214` quickstarts with zero-flag auto-tune defaults.
+
 ## [0.10.0] - 2026-12-19
 
 - **NemoChonk-Nano Support**:
