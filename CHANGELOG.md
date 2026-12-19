@@ -2,6 +2,22 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.11.0] - 2026-12-19
+
+- **Disk Cache Safety Guard, Interactive `[y/N]` Alerts & `Phollama cache` CLI**:
+  - Added a unified, user-configurable disk cache safety guard (`include/phollama/disk_cache_guard.hpp`, `src/disk_cache_guard.cpp`) covering all four persistent disk caches (`.phmc` MoE expert cache, `.gguf` SafeTensors mmap cache, `.phdc` quantized dense cache, and `.kvcache` persistent KV cache).
+  - Replaced loose per-cache margins (`512 MiB` / `1 GiB`) with configurable free-space safety floors (default `20 GiB` on system/boot volumes, `8 GiB` on external volumes, plus a `2 GiB` hard OS crash floor), a default `64 GiB` total cache cap across `~/.cache/phollama`, and a `32 GiB` per-file `.phmc` cap.
+  - Added interactive `[y/N]` confirmation alerts (defaulting safely to `No` in non-interactive, `--stdio`, and active TUI sessions) before placing large/auto-tiered caches onto the system drive, crossing the user's safety floor, or deleting oldest unused cache files to reclaim space (never silently deleting old caches).
+  - Added `llama_set_phmc_disk_guard` to `patches/llama.cpp-mlx-native.patch` so `.phmc` caches re-check free disk space on reopen and runtime file growth, pausing further growth and reusing materialized slots if disk space reaches the safety floor.
+  - Added `Phollama cache status`, `Phollama cache config`, and `Phollama cache prune` subcommands alongside `--disk-reserve-gib`, `--external-reserve-gib`, `--cache-max-gib`, `--moe-disk-cache-max-gib`, `--cache-yes`, and `--cache-no` flags.
+- **DFlash / DFlash2 SafeTensors Support & Exact UMA Dense Budgeting**:
+  - Added standard DFlash and DFlash2 speculative decoding for GGUF and direct SafeTensors draft models (matching `DFlash2DraftModel` / `Muse-Glimmer-1.5-30B-assistant`).
+  - Added exact byte-level Apple Silicon UMA dense GPU layer budgeting (excluding VLM vision weights, computing exact KV/compute reserves, and bounding partial offload by swap-free reclaimable RAM) plus improved external tensor prefetch throttling and live progress/cancellation.
+- **Native Muse-Glimmer Model Support**:
+  - Added native SafeTensors conversion and chat profiles for `muse-glimmer`, stripped message framing tokens across CLI/server responses, and returned HTTP `500` on model load failures.
+- **Embedded Web UI Redesign (Local AI Studio)**:
+  - Redesigned the embedded Web UI (`src/webui.cpp`) with refreshed dark/light themes, translucent glass surfaces, a welcome hero with quick-start prompt chips, sparkline area fill, and improved prefill-to-decode live status transitions.
+
 ## [0.10.1] - 2026-12-19
 
 - **Catalog Recommended Flags Alignment**:
