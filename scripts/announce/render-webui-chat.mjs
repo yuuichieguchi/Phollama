@@ -95,7 +95,7 @@ function encodeGifPass(ffmpeg, mp4Path, gifPath, w, h, gifFps, maxColors) {
       '-i',
       mp4Path,
       '-vf',
-      `fps=${gifFps},scale=${w}:${h}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=${maxColors}:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`,
+      `fps=${gifFps},scale=${w}:${h}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=${maxColors}:stats_mode=full[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle`,
       '-loop',
       '0',
       gifPath,
@@ -381,19 +381,38 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
 <meta charset="utf-8" />
 <style>
   :root {
-    --bg: #0b1120;
-    --panel: #111827;
-    --panel2: #1e293b;
-    --border: #273449;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --accent2: #6366f1;
-    --ok: #34d399;
-    --warn: #fbbf24;
-    --danger: #f87171;
-    --code: #090f1d;
-    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+    --bg: #121212;
+    --bg-glow: none;
+    --sidebar-bg: #1c1c1c;
+    --topbar-bg: #181818;
+    --panel: #242424;
+    --panel-solid: #1c1c1c;
+    --panel2: rgba(255, 255, 255, 0.055);
+    --panel2-hover: rgba(255, 255, 255, 0.09);
+    --surface-elev: #2c2c2c;
+    --border: rgba(255, 255, 255, 0.085);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --text: #f5f5f7;
+    --text-soft: #d1d1d6;
+    --muted: #8e8e93;
+    --accent: #0a84ff;
+    --accent-soft: rgba(10, 132, 255, 0.15);
+    --accent-ring: rgba(10, 132, 255, 0.28);
+    --accent2: #5e5ce6;
+    --user-bubble: rgba(255, 255, 255, 0.085);
+    --user-bubble-border: rgba(255, 255, 255, 0.07);
+    --ok: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.14);
+    --warn: #ffd60a;
+    --warn-soft: rgba(255, 214, 10, 0.14);
+    --danger: #ff453a;
+    --danger-soft: rgba(255, 69, 58, 0.14);
+    --code: #0e0e0e;
+    --composer-bg: #242424;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.38), 0 2px 6px rgba(0, 0, 0, 0.28);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, sans-serif;
     --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, monospace;
   }
 
@@ -405,8 +424,9 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     overflow: hidden;
     background: var(--bg);
     color: var(--text);
-    font: 18px/1.55 var(--sans);
+    font: 17.5px/1.55 var(--sans);
     -webkit-font-smoothing: antialiased;
+    letter-spacing: -0.006em;
   }
 
   #viewport {
@@ -415,14 +435,15 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     height: ${height}px;
     overflow: hidden;
     background: var(--bg);
+    background-image: var(--bg-glow);
   }
 
   .app {
     display: grid;
-    grid-template-rows: 68px 1fr;
+    grid-template-rows: 64px 1fr;
     width: ${width}px;
     height: ${height}px;
-    background: var(--bg);
+    background: transparent;
     transform-origin: 0 0;
     will-change: transform;
   }
@@ -431,29 +452,30 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 22px;
-    background: var(--panel);
+    padding: 0 20px;
+    background: var(--topbar-bg);
     border-bottom: 1px solid var(--border);
-    gap: 14px;
+    gap: 12px;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 12px;
-    font-weight: 700;
-    font-size: 21px;
-    letter-spacing: -0.01em;
+    gap: 11px;
+    font-weight: 600;
+    font-size: 19px;
+    letter-spacing: -0.015em;
+    color: var(--text);
   }
 
   .btn {
     background: var(--panel2);
-    color: var(--text);
+    color: var(--text-soft);
     border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 7px 14px;
+    border-radius: 10px;
+    padding: 7px 13px;
     font: inherit;
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 500;
     white-space: nowrap;
   }
@@ -462,48 +484,77 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     font-size: 14px;
     padding: 5px 10px;
     border-radius: 8px;
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
   }
 
   .btn.primary {
-    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    background: var(--accent);
     color: #fff;
-    border: none;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   }
 
   .btn.danger {
-    border-color: var(--danger);
+    border-color: rgba(255, 69, 58, 0.34);
     color: var(--danger);
-    background: rgba(248, 113, 113, 0.08);
+    background: var(--danger-soft);
     font-weight: 600;
   }
 
   .badge {
-    font-size: 13px;
-    font-weight: 600;
-    padding: 3px 11px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 3px 10px;
     border-radius: 999px;
-    background: rgba(56, 189, 248, 0.14);
-    color: var(--accent);
-    border: 1px solid rgba(56, 189, 248, 0.32);
+    background: var(--panel2);
+    color: var(--text-soft);
+    border: 1px solid var(--border);
+  }
+
+  .badge::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.85;
   }
 
   .badge.online {
-    background: rgba(52, 211, 153, 0.14);
+    background: var(--ok-soft);
     color: var(--ok);
-    border-color: rgba(52, 211, 153, 0.36);
+    border-color: rgba(48, 209, 88, 0.28);
   }
 
   .badge.exp {
-    background: rgba(251, 191, 36, 0.13);
-    color: var(--warn);
-    border-color: rgba(251, 191, 36, 0.35);
+    background: var(--panel2);
+    color: var(--text-soft);
+    border-color: var(--border-strong);
+  }
+
+  .badge.exp::before {
+    display: none;
   }
 
   .controls {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 6px;
+  }
+
+  header .controls .btn {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-soft);
+    padding: 6px 11px;
+    border-radius: 8px;
+    font-size: 14.5px;
   }
 
   .model-select {
@@ -512,16 +563,18 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     gap: 10px;
     background: var(--panel2);
     border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 7px 14px;
-    font-size: 15px;
+    border-radius: 10px;
+    padding: 6px 14px;
+    font-size: 14.5px;
+    font-weight: 500;
     font-family: var(--mono);
     color: var(--text);
+    box-shadow: var(--shadow-sm);
   }
 
   .shell {
     display: grid;
-    grid-template-columns: 270px 1fr 356px;
+    grid-template-columns: 268px 1fr 352px;
     min-height: 0;
     overflow: hidden;
   }
@@ -529,26 +582,51 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   .sidebar {
     display: flex;
     flex-direction: column;
-    background: var(--panel);
+    background: var(--sidebar-bg);
     border-right: 1px solid var(--border);
-    padding: 16px 14px;
-    gap: 12px;
+    padding: 16px 12px 14px;
+    gap: 11px;
     min-height: 0;
+  }
+
+  .new-chat-btn {
+    height: 40px;
+    border-radius: 11px;
+    background: var(--surface-elev);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    font-weight: 600;
+    font-size: 14.5px;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: var(--inset-hi), var(--shadow-sm);
   }
 
   .search-box {
     background: var(--panel2);
-    border: 1px solid var(--border);
-    border-radius: 9px;
+    border: 1px solid transparent;
+    border-radius: 10px;
     padding: 8px 12px;
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--muted);
+  }
+
+  .sidebar-section-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 6px 10px 0;
   }
 
   .thread-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
+    flex: 1;
   }
 
   .thread-item {
@@ -556,17 +634,18 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     align-items: center;
     justify-content: space-between;
     padding: 10px 12px;
-    border-radius: 9px;
+    border-radius: 10px;
     border: 1px solid transparent;
-    font-size: 14.5px;
+    font-size: 14px;
     color: var(--muted);
   }
 
   .thread-item.active {
-    background: var(--panel2);
-    border-color: var(--accent);
+    background: var(--panel2-hover);
+    border-color: var(--border);
     color: var(--text);
     font-weight: 600;
+    box-shadow: var(--inset-hi);
   }
 
   .thread-title {
@@ -575,63 +654,89 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     white-space: nowrap;
   }
 
+  .sidebar-foot {
+    padding: 8px 10px 0;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+    text-align: center;
+  }
+
   .chat-pane {
     display: flex;
     flex-direction: column;
     min-height: 0;
-    background:
-      radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.05), transparent 55%),
-      var(--bg);
+    background: transparent;
   }
 
   .messages {
     position: relative;
     flex: 1;
     overflow-y: hidden;
-    padding: 24px 36px;
+    padding: 26px 40px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 20px;
   }
 
   .msg {
     width: 100%;
-    max-width: 1060px;
-    padding: 16px 20px;
+    max-width: 1040px;
+    padding: 6px 8px;
     border-radius: 14px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    box-shadow: 0 10px 26px rgba(2, 6, 23, 0.35);
+    border: none;
+    background: transparent;
+    box-shadow: none;
   }
 
   .msg.user {
     align-self: flex-end;
-    background: rgba(56, 189, 248, 0.11);
-    border-color: rgba(56, 189, 248, 0.36);
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
     max-width: 820px;
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
   }
 
   .msg-role {
-    font-size: 13px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    font-size: 12px;
+    font-weight: 600;
     color: var(--muted);
-    margin-bottom: 8px;
+    margin-bottom: 6px;
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 10px;
+    width: 100%;
   }
 
-  .msg.user .msg-role { color: var(--accent); }
+  .msg.user .msg-role {
+    color: var(--muted);
+    justify-content: flex-end;
+    padding-right: 4px;
+    gap: 8px;
+  }
+
+  .msg.user .msg-body {
+    background: var(--user-bubble);
+    border: 1px solid var(--user-bubble-border);
+    box-shadow: var(--inset-hi), var(--shadow-sm);
+    border-radius: 18px 18px 6px 18px;
+    padding: 10px 16px;
+    color: var(--text);
+  }
 
   .msg-meta {
     display: flex;
     align-items: center;
     gap: 8px;
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--muted);
     font-weight: 500;
   }
@@ -639,26 +744,26 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   .msg-actions { display: flex; gap: 6px; }
 
   .msg-btn {
-    background: var(--panel2);
-    border: 1px solid var(--border);
+    background: transparent;
+    border: 1px solid transparent;
     color: var(--muted);
     font-size: 12px;
-    padding: 3px 9px;
+    padding: 2px 8px;
     border-radius: 6px;
   }
 
   .msg-body {
-    font-size: 19px;
-    line-height: 1.56;
-    color: var(--text);
+    font-size: 18px;
+    line-height: 1.62;
+    color: var(--text-soft);
     white-space: pre-wrap;
     word-break: break-word;
   }
 
   details.think {
     margin: 4px 0 12px;
-    padding: 10px 14px;
-    border-radius: 10px;
+    padding: 7px 12px;
+    border-radius: 11px;
     background: var(--panel2);
     border: 1px solid var(--border);
   }
@@ -666,8 +771,8 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   details.think summary {
     list-style: none;
     color: var(--muted);
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 13.5px;
+    font-weight: 500;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -677,39 +782,51 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   details.think[open] summary::before { content: '▾'; }
 
   details.think pre {
-    margin-top: 8px;
+    margin: 8px 0 2px;
     white-space: pre-wrap;
     font-family: var(--mono);
-    font-size: 14.5px;
-    line-height: 1.48;
-    color: #94a3b8;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--muted);
   }
 
   .code-wrap {
     margin: 12px 0;
     border: 1px solid var(--border);
-    border-radius: 11px;
+    border-radius: 12px;
     overflow: hidden;
     background: var(--code);
+    box-shadow: var(--shadow-sm);
   }
 
   .code-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 6px 14px;
+    padding: 6px 12px;
     background: var(--panel2);
     border-bottom: 1px solid var(--border);
     font-family: var(--mono);
-    font-size: 13px;
+    font-size: 12px;
+    font-weight: 500;
     color: var(--muted);
+  }
+
+  .code-head span:last-child {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px 9px;
+    font-family: var(--sans);
+    font-size: 11.5px;
+    color: var(--text-soft);
   }
 
   .code-wrap pre {
     margin: 0;
-    padding: 14px 16px;
-    font: 16.5px/1.52 var(--mono);
-    color: #7dd3fc;
+    padding: 13px 14px;
+    font: 15.5px/1.55 var(--mono);
+    color: var(--text);
     white-space: pre-wrap;
   }
 
@@ -719,13 +836,13 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     align-items: center;
     gap: 10px;
     padding: 9px 16px;
-    border-radius: 10px;
-    background: rgba(56, 189, 248, 0.13);
-    border: 1px solid rgba(56, 189, 248, 0.42);
+    border-radius: 11px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(10, 132, 255, 0.34);
     font-family: var(--mono);
-    font-size: 17.5px;
-    font-weight: 700;
-    color: #7dd3fc;
+    font-size: 16.5px;
+    font-weight: 600;
+    color: #64b5ff;
   }
 
   .caret {
@@ -735,46 +852,47 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     vertical-align: -3px;
     margin-left: 2px;
     background: var(--accent);
-    border-radius: 1px;
+    border-radius: 2px;
   }
 
   .composer {
-    padding: 14px 36px 20px;
-    border-top: 1px solid var(--border);
-    background: var(--panel);
+    padding: 10px 40px 22px;
+    border-top: none;
+    background: transparent;
   }
 
   .composer-box {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 10px 14px;
-    border-radius: 15px;
-    border: 1px solid var(--border);
-    background: var(--panel2);
-    max-width: 1180px;
+    gap: 8px;
+    padding: 7px 8px 7px 9px;
+    border-radius: 18px;
+    border: 1px solid var(--border-strong);
+    background: var(--composer-bg);
+    max-width: 1040px;
     margin: 0 auto;
+    box-shadow: var(--inset-hi), var(--shadow-md);
   }
 
   .composer-box.typing {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    border-color: rgba(10, 132, 255, 0.55);
+    box-shadow: var(--shadow-md), 0 0 0 2.5px var(--accent-ring), var(--inset-hi);
   }
 
   .icon-btn {
-    width: 38px;
-    height: 38px;
+    width: 36px;
+    height: 36px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: 9px;
+    border-radius: 999px;
     font-size: 22px;
     color: var(--muted);
   }
 
   .composer-input {
     flex: 1;
-    font-size: 17.5px;
+    font-size: 17px;
     line-height: 26px;
     min-height: 28px;
     color: var(--text);
@@ -784,10 +902,10 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   .composer-placeholder { color: var(--muted); }
 
   .send-btn {
-    height: 40px;
-    padding: 0 20px;
-    border-radius: 10px;
-    font-size: 15.5px;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 999px;
+    font-size: 14px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -795,31 +913,33 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
 
   .send-btn.pressed {
     transform: scale(0.96);
-    filter: brightness(1.15);
+    filter: brightness(1.1);
   }
 
   .hud {
     border-left: 1px solid var(--border);
-    background: var(--panel);
-    padding: 16px;
+    background: var(--sidebar-bg);
+    padding: 16px 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 13px;
     min-height: 0;
   }
 
   .card {
     background: var(--panel2);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 14px;
+    border-radius: 14px;
+    padding: 13px;
+    box-shadow: var(--inset-hi);
   }
 
   .card h3 {
-    margin: 0 0 10px;
-    font-size: 13px;
+    margin: 0 0 11px;
+    font-size: 11.5px;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.055em;
     color: var(--muted);
     display: flex;
     justify-content: space-between;
@@ -829,60 +949,65 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   .metrics {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 8px;
+    gap: 9px;
   }
 
   .metric {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 9px 11px;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 6px 4px;
   }
 
-  .metric .k { font-size: 12.5px; color: var(--muted); }
-  .metric .v { font-size: 17.5px; font-weight: 700; margin-top: 3px; }
+  .metric .k { font-size: 11.5px; color: var(--muted); }
+  .metric .v { font-size: 17.5px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; color: var(--text); }
   .v.warn { color: var(--warn); }
-  .v.ok { color: var(--ok); }
+  .v.ok { color: var(--text); }
   .v.accent { color: var(--accent); }
 
   svg.spark {
     width: 100%;
-    height: 54px;
+    height: 52px;
     display: block;
-    margin-top: 10px;
-    background: var(--panel);
-    border-radius: 9px;
-    border: 1px solid var(--border);
+    margin-top: 8px;
+    background: transparent;
+    border-radius: 10px;
+    border: none;
   }
 
-  .kv-list { display: grid; gap: 8px; font-size: 14.5px; }
+  .kv-list { display: grid; gap: 7px; font-size: 13.5px; }
 
   .kv-row {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 7px 11px;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    padding: 6px 2px;
   }
 
+  .kv-row:last-child { border-bottom: none; padding-bottom: 2px; }
+
   .kv-k { color: var(--muted); }
-  .kv-v { font-family: var(--mono); font-weight: 600; color: var(--text); font-size: 13.5px; }
+  .kv-v { font-family: var(--mono); font-weight: 500; color: var(--text); font-size: 12.5px; }
 
   .repo-box {
-    background: var(--panel);
-    border: 1px solid rgba(56, 189, 248, 0.3);
-    border-radius: 9px;
-    padding: 10px 10px;
+    background: var(--panel2);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 9px 10px;
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 10.5px;
     letter-spacing: -0.02em;
     color: var(--accent);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .plat-note { margin-top: 8px; font-size: 13px; color: var(--muted); }
+  .plat-note { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -893,22 +1018,27 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
       <div class="btn sm">☰</div>
       <svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
         <defs>
+          <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#2c2c32"/>
+            <stop offset="100%" stop-color="#141418"/>
+          </linearGradient>
           <linearGradient id="pg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="#38bdf8"/>
-            <stop offset="100%" stop-color="#6366f1"/>
+            <stop offset="0%" stop-color="#f5f5f7"/>
+            <stop offset="100%" stop-color="#a1a1aa"/>
           </linearGradient>
         </defs>
-        <rect width="64" height="64" rx="14" fill="#0f172a"/>
-        <path d="M18 46V18h15c8 0 13 4.2 13 10.8S41 39.5 33 39.5h-7.5V46H18zm7.5-13h7c3.9 0 6-1.8 6-4.2s-2.1-4.3-6-4.3h-7V33z" fill="url(#pg)"/>
-        <circle cx="46" cy="46" r="5" fill="#34d399"/>
+        <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#pbg)" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+        <path d="M19 45V19h14c7.2 0 12 3.8 12 9.8s-4.8 9.8-12 9.8h-6.8V45H19zm7.2-12.5h6.3c3.5 0 5.4-1.5 5.4-3.7s-1.9-3.7-5.4-3.7h-6.3v7.4z" fill="url(#pg)"/>
+        <circle cx="46" cy="45" r="4.5" fill="#0a84ff"/>
       </svg>
       <span>Phollama</span>
-      <span class="badge">${escapeHtml(header.badgeVersion || 'v0.8.0')}</span>
+      <span class="badge">${escapeHtml(header.badgeVersion || 'v0.11.0')}</span>
       <span class="badge online">${escapeHtml(header.statusLabel || 'Online')}</span>
       ${header.extraBadge ? `<span class="badge exp">${escapeHtml(header.extraBadge)}</span>` : ''}
     </div>
     <div class="controls">
       <div class="model-select">${escapeHtml(header.modelName || 'Phollama')} ▾</div>
+      <div class="btn">Tools (11)</div>
       <div class="btn">Arena</div>
       <div class="btn">Models</div>
       <div class="btn">Connect Agents</div>
@@ -918,14 +1048,16 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
 
   <div class="shell">
     <aside class="sidebar">
-      <div class="btn primary" style="text-align:center">+ New Chat</div>
+      <div class="new-chat-btn">+ New Chat</div>
       <div class="search-box">Search chats…</div>
+      <div class="sidebar-section-label">Conversations</div>
       <div class="thread-list">
         <div class="thread-item active">
           <span class="thread-title">${escapeHtml(sidebar.activeThread || 'Phollama Release')}</span>
         </div>
         ${pastThreadsHtml}
       </div>
+      <div class="sidebar-foot">Phollama ${escapeHtml(header.badgeVersion || 'v0.11.0')}</div>
     </aside>
 
     <section class="chat-pane">
@@ -936,7 +1068,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
         <div class="composer-box" id="composerBox">
           <div class="icon-btn">+</div>
           <div class="composer-input" id="composerInput">
-            <span class="composer-placeholder">Message Phollama… (Enter to send, Shift+Enter for newline)</span>
+            <span class="composer-placeholder">Message Phollama…</span>
           </div>
           <div class="btn primary send-btn" id="sendBtn">Send</div>
           <div class="btn danger send-btn" id="stopBtn" style="display:none">Stop</div>
@@ -949,7 +1081,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
         <h3>${escapeHtml(hud.metricsTitle || 'Verified Metrics')} <span style="color:var(--ok);font-weight:600">${escapeHtml(hud.metricsBadge || '')}</span></h3>
         <div class="metrics">${metricsHtml}</div>
         <svg class="spark" viewBox="0 0 280 50" preserveAspectRatio="none">
-          <polyline id="sparkLine" fill="none" stroke="#38bdf8" stroke-width="2.2" points="0,44 280,44"/>
+          <polyline id="sparkLine" fill="none" stroke="#0a84ff" stroke-width="2.2" points="0,44 280,44"/>
         </svg>
         ${hud.sparkNote ? `<div style="font-size:12.5px;color:var(--muted);margin-top:6px">${escapeHtml(hud.sparkNote)}</div>` : ''}
       </div>
@@ -1034,12 +1166,12 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     if (activeStream) {
       sendBtn.style.display = 'none';
       stopBtn.style.display = 'inline-flex';
-      if (mSlots) { mSlots.textContent = '1 / 1'; mSlots.style.color = '#34d399'; }
+      if (mSlots) { mSlots.textContent = '1 / 1'; mSlots.style.color = '#30d158'; }
     } else {
       sendBtn.style.display = 'inline-flex';
       sendBtn.className = sendPressed ? 'btn primary send-btn pressed' : 'btn primary send-btn';
       stopBtn.style.display = 'none';
-      if (mSlots) { mSlots.textContent = '0 / 1'; mSlots.style.color = '#38bdf8'; }
+      if (mSlots) { mSlots.textContent = '0 / 1'; mSlots.style.color = '#0a84ff'; }
     }
 
     const pts = [];
@@ -1118,10 +1250,10 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
               repoEl.style.opacity = alpha.toFixed(3);
               if (t >= tr.aiEnd) {
                 const s = 0.5 + 0.5 * Math.sin((t - tr.aiEnd) * 3.5);
-                repoEl.style.borderColor = 'rgba(56, 189, 248, ' + (0.42 + 0.28 * s).toFixed(3) + ')';
-                repoEl.style.boxShadow = '0 0 24px rgba(56, 189, 248, ' + (0.22 * s).toFixed(3) + ')';
+                repoEl.style.borderColor = 'rgba(10, 132, 255, ' + (0.42 + 0.28 * s).toFixed(3) + ')';
+                repoEl.style.boxShadow = '0 0 24px rgba(10, 132, 255, ' + (0.22 * s).toFixed(3) + ')';
               } else {
-                repoEl.style.borderColor = 'rgba(56, 189, 248, 0.42)';
+                repoEl.style.borderColor = 'rgba(10, 132, 255, 0.42)';
                 repoEl.style.boxShadow = 'none';
               }
             }
@@ -1333,6 +1465,16 @@ async function main() {
         'libx264',
         '-pix_fmt',
         'yuv420p',
+        '-colorspace',
+        'bt709',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-color_range',
+        'tv',
+        '-x264-params',
+        'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off',
         '-crf',
         '17',
         '-preset',
