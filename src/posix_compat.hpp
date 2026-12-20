@@ -27,8 +27,11 @@ using ssize_t = SSIZE_T;
 #define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
 #endif
 
+// Bind in global scope so `struct _stat64` always resolves to UCRT's global struct, not a nested type.
+using PhollamaStatGlobal = struct _stat64;
+
 namespace phollama {
-using PhollamaStat = struct __stat64;
+using PhollamaStat = PhollamaStatGlobal;
 inline int phollama_stat(const char* path, PhollamaStat* st) { return ::_stat64(path, st); }
 inline int phollama_fstat(int fd, PhollamaStat* st) { return ::_fstat64(fd, st); }
 inline int phollama_isatty(int fd) { return ::_isatty(fd); }
@@ -43,11 +46,12 @@ inline int phollama_fileno(std::FILE* fp) { return ::_fileno(fp); }
 #if defined(_WIN32)
 #include <io.h>
 #include <process.h>
+using PhollamaStatGlobal = struct _stat64;
 #endif
 
 namespace phollama {
 #if defined(_WIN32)
-using PhollamaStat = struct __stat64;
+using PhollamaStat = PhollamaStatGlobal;
 inline int phollama_stat(const char* path, PhollamaStat* st) { return ::_stat64(path, st); }
 inline int phollama_fstat(int fd, PhollamaStat* st) { return ::_fstat64(fd, st); }
 inline int phollama_isatty(int fd) { return ::_isatty(fd); }
