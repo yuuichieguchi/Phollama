@@ -2,6 +2,19 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.13.0] - 2026-12-20
+
+- **`--hyper-fast` Lossless DFlash-2 Speculative Decoding (`Muse-Glimmer-1.5-30B`)**:
+  - Added `--hyper-fast` across `serve`, `run`, `inspect`, and `bench`, applying Q4_0 dense quantization, Q8_0 KV cache, and single-slot UMA defaults (`--ctx-size 4096`, `--parallel 1`) and automatically pairing Meta's official DFlash-2 companion drafter (`spec_draft_max = 7`, 8-token Metal MMA verification block).
+  - Automatically discovers a local sibling or cached `Muse-Glimmer-1.5-30B-assistant` SafeTensors directory (preserving DFlash-2's 5 selector and dynamic-convolution weights in BF16 while quantizing the 5-layer backbone to Q4_0) or downloads the companion INT4 DFlash-2 draft GGUF (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, ~1.75 GiB) into `~/.phollama/drafts/` with `>= 3.0 GiB` free-space validation and automatic fallback to `--fast` when offline.
+  - Added zero-copy `draft_only` anchor-row skipping in `dflash2.cpp` (`patches/llama.cpp-mlx-native.patch`), pre-detected external DFlash/DFlash2 drafts before context creation to avoid oversized `4096` logical batch reservation (~3.3 GiB UMA savings on 32 GB Macs), and synchronized DFlash/DFlash2 KV positions on final decode steps for multi-turn prefix-cache continuation.
+  - Official cold 3-turn `Phollama serve --tui` + `Phollama chat` benchmark on **Apple M1 Pro 32 GB Unified Memory + External USB SSD + Local NVMe cache** (`Muse-Glimmer-1.5-30B` SafeTensors, `--hyper-fast --no-persist-kv`): **3-turn avg `13.69 tok/s`** (Turn 1: `11.24`, Turn 2: `12.43`, Turn 3: `17.41 tok/s`, `+3.12 tok/s` over `--fast` at `10.58 tok/s`), `Process Mem 17.65 GiB (RSS 16.76 GiB)`, **`Swap +0`**.
+- **GPU-Synchronized Prefill Telemetry & `Muse-Glimmer` Thinking-Budget Wrap-Up Fix**:
+  - Synchronized GPU execution at the end of `PrefillChunk` steps (`src/llama_engine.cpp`) before recording `prefill_ms`, `last_prefill_tps`, and `decode_ms` start timestamps so single-batch Metal prefills report true GPU prefill latency rather than asynchronous command-buffer submission time.
+  - Added `ModelChatProfile::post_think_close_suffix()` (`"<|start|>assistant to=user<|message|>"` on `muse-glimmer`) so forced Thinking Budget wrap-ups transition cleanly into the user-facing response envelope without leaking internal reasoning.
+- **Side-by-Side Web UI Demo Comparison & Documentation**:
+  - Added 1.0x real-time side-by-side Web UI comparison recording and `--disable-tools` support to `scripts/demo-video.sh` and `scripts/demo/webui.mjs`, fixed 80-column wrapped stats parsing in `scripts/demo/record.py`, and documented `--hyper-fast` across `README.md`, `README.ja.md`, and `README.zh-CN.md`.
+
 ## [0.12.0] - 2026-12-20
 
 - **Portable Linux x86-64 CUDA 12 Releases (`Phollama-v0.12.0-linux-x86_64-cuda.tar.gz`)**:
