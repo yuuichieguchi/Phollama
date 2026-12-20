@@ -458,7 +458,7 @@ if [ "${SKIP_WINDOWS_CUDA}" -eq 0 ] && [ "${HAVE_WINDOWS_CUDA}" -eq 0 ]; then NE
 if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     echo "==> Pushing main (without tag) so GitHub Actions can build CUDA artifacts for ${COMMIT_SHA}..."
     git push origin main
-    DISPATCH_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
     LINUX_RUN_ID=""
     WIN_CUDA_RUN_ID=""
 

@@ -1,9 +1,6 @@
 name: Linux x86-64 CUDA
 
 on:
-  push:
-    branches:
-      - feat/cuda-releases
   workflow_dispatch:
     inputs:
       cuda_archs:
