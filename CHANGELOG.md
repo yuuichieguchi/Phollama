@@ -2,6 +2,18 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.12.0] - 2026-12-20
+
+- **Portable Linux x86-64 CUDA 12 Releases (`Phollama-v0.12.0-linux-x86_64-cuda.tar.gz`)**:
+  - Added portable driver-only Linux x86-64 CUDA 12.8 builds (`scripts/build-linux-cuda.sh`, `scripts/package-linux-cuda.sh`, `.github/workflows/linux-cuda.yml`) bundling `lib/libcudart.so.12`, `lib/libcublas.so.12`, and `lib/libcublasLt.so.12` with `$ORIGIN` RPATH (`-Wl,--disable-new-dtags`), `GGML_CUDA_NO_VMM=ON`, `GGML_CUDA_NCCL=OFF`, and Turing+ (`sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a`) CUDA architectures.
+  - Updated `install.sh` and `Phollama update` (`src/updater.cpp`) to install, SHA-256 verify, and atomically self-update Linux x86-64 CUDA binaries and bundled shared libraries.
+- **Portable Windows x86-64 CUDA 12 Releases (`phollama-windows-x86_64-cuda.zip`)**:
+  - Added native MSVC + Ninja + CUDA 12.4 portable Windows x86-64 builds (`scripts/build-windows-cuda.ps1`, `scripts/package-windows-cuda.ps1`, `.github/workflows/windows-cuda.yml`) with static Schannel `libcurl` and bundled `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll`.
+  - Updated `install.ps1` and `tests/windows.ps1` to auto-detect NVIDIA drivers (`nvidia-smi` / `nvcuda.dll`) and select the CUDA package when available, with `$env:PHOLLAMA_BACKEND` (`auto`, `cuda`, `cpu`) override and CPU fallback.
+- **Cross-Platform MSVC/Linux Portability & Atomic 8-Asset Release Pipeline**:
+  - Added `src/posix_compat.hpp` (64-bit `_stat64` for >2 GiB models on Windows, POSIX compatibility helpers), MSVC `fseeko` (`_fseeki64`) support in `patches/llama.cpp-mlx-native.patch`, portable 128-bit PCG64 and `mul_div_u64`, `std::filesystem` directory traversal, `src/webui.cpp` string literal chunking for MSVC `C2026`, and C++17 isolation for `third_party/llama.cpp`.
+  - Integrated parallel Linux/Windows CUDA GitHub Actions builds with `ccache` into `scripts/release.sh` to verify and publish all 8 release assets atomically, and updated `README.md`, `README.ja.md`, `README.zh-CN.md`, and `docs/WINDOWS.md`.
+
 ## [0.11.1] - 2026-12-19
 
 - **Web UI Tools Toggle & Preset Fixes**:
