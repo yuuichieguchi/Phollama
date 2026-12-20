@@ -60,6 +60,7 @@ BUMPED=0
 CREATED_COMMIT=0
 CREATED_TAG=0
 PUSHED_REFS=0
+PUSHED_MAIN=0
 DRAFT_RELEASE_ID=""
 TMP_CL=""
 REPO=""
@@ -96,10 +97,10 @@ cleanup() {
             git tag -d "${TAG}" >/dev/null 2>&1 \
                 || echo "WARNING: Failed to delete local tag ${TAG}." >&2
         fi
-        if [ "${CREATED_COMMIT}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ] && [ -n "${ORIG_HEAD}" ]; then
+        if [ "${CREATED_COMMIT}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ] && [ "${PUSHED_MAIN}" -eq 0 ] && [ -n "${ORIG_HEAD}" ]; then
             git reset --hard "${ORIG_HEAD}" >/dev/null 2>&1 \
                 || echo "WARNING: Failed to reset HEAD to ${ORIG_HEAD}." >&2
-        elif [ "${BUMPED}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ]; then
+        elif [ "${BUMPED}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ] && [ "${PUSHED_MAIN}" -eq 0 ]; then
             git checkout -- VERSION CHANGELOG.md >/dev/null 2>&1 \
                 || echo "WARNING: Failed to restore VERSION and CHANGELOG.md." >&2
         fi
@@ -455,20 +456,59 @@ NEED_WIN_CUDA_CI=0
 if [ "${SKIP_LINUX_CUDA}" -eq 0 ] && [ "${HAVE_LINUX_CUDA}" -eq 0 ]; then NEED_LINUX_CI=1; fi
 if [ "${SKIP_WINDOWS_CUDA}" -eq 0 ] && [ "${HAVE_WINDOWS_CUDA}" -eq 0 ]; then NEED_WIN_CUDA_CI=1; fi
 
+LOCAL_ASSETS=("${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}")
+EXPECTED_ASSETS=("${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}")
+if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
+    LOCAL_ASSETS+=("${LINUX_PKG}" "${LINUX_SUMS}")
+fi
+if [ "${HAVE_LINUX_CUDA}" -eq 1 ] || [ "${NEED_LINUX_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${LINUX_PKG}" "${LINUX_SUMS}")
+fi
+if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
+    LOCAL_ASSETS+=("${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}")
+fi
+if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}")
+fi
+
 if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     echo "==> Pushing main (without tag) so GitHub Actions can build CUDA artifacts for ${COMMIT_SHA}..."
     git push origin main
+    PUSHED_MAIN=1
+fi
+
+echo "==> Creating draft GitHub Release ${TAG}..."
+DRAFT_RELEASE_ID="$(jq -n \
+    --arg tag "${TAG}" \
+    --arg target "${FULL_SHA}" \
+    --arg name "Phollama ${TAG}" \
+    --rawfile body dist/RELEASE_NOTES.md \
+    '{tag_name: $tag, target_commitish: $target, name: $name, body: $body, draft: true, prerelease: false}' \
+  | gh api -X POST "repos/${REPO}/releases" --input - --jq '.id')"
+
+if ! [[ "${DRAFT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Failed to create draft release (got id='${DRAFT_RELEASE_ID}')." >&2
+    exit 1
+fi
+
+LINUX_RUN_ID=""
+WIN_CUDA_RUN_ID=""
+if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
-    LINUX_RUN_ID=""
-    WIN_CUDA_RUN_ID=""
 
     if [ "${NEED_LINUX_CI}" -eq 1 ]; then
-        echo "==> Dispatching linux-cuda.yml workflow on main..."
-        gh workflow run linux-cuda.yml --ref main
+        echo "==> Dispatching linux-cuda.yml workflow on main (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run linux-cuda.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" \
+            -f release_tag="${TAG}" \
+            -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
-        echo "==> Dispatching windows-cuda.yml workflow on main..."
-        gh workflow run windows-cuda.yml --ref main
+        echo "==> Dispatching windows-cuda.yml workflow on main (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run windows-cuda.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" \
+            -f release_tag="${TAG}" \
+            -f expected_sha="${FULL_SHA}"
     fi
 
     find_workflow_run() {
@@ -499,58 +539,9 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
             exit 1
         }
     fi
-
-    if [ -n "${LINUX_RUN_ID}" ]; then
-        echo "==> Watching GitHub Actions run ${LINUX_RUN_ID} (linux-cuda.yml)..."
-        gh run watch "${LINUX_RUN_ID}" -i 30 --exit-status
-        echo "==> Downloading linux-x86_64-cuda artifact from run ${LINUX_RUN_ID}..."
-        gh run download "${LINUX_RUN_ID}" --name linux-x86_64-cuda --dir dist
-        HAVE_LINUX_CUDA=1
-        verify_linux_cuda_artifact
-    fi
-    if [ -n "${WIN_CUDA_RUN_ID}" ]; then
-        echo "==> Watching GitHub Actions run ${WIN_CUDA_RUN_ID} (windows-cuda.yml)..."
-        gh run watch "${WIN_CUDA_RUN_ID}" -i 30 --exit-status
-        echo "==> Downloading windows-x86_64-cuda artifact from run ${WIN_CUDA_RUN_ID}..."
-        gh run download "${WIN_CUDA_RUN_ID}" --name windows-x86_64-cuda --dir dist
-        HAVE_WINDOWS_CUDA=1
-        verify_windows_cuda_artifact
-    fi
 fi
 
-ASSETS=("${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}")
-if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
-    ASSETS+=("${LINUX_PKG}" "${LINUX_SUMS}")
-fi
-if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
-    ASSETS+=("${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}")
-fi
-
-echo "==> All ${#ASSETS[@]} release artifacts verified locally:"
-for sums_file in "${MAC_SUMS}" "${WIN_SUMS}"; do
-    cat "dist/${sums_file}"
-done
-if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
-    cat "dist/${LINUX_SUMS}"
-fi
-if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ]; then
-    cat "dist/${WIN_CUDA_SUMS}"
-fi
-
-echo "==> Creating draft GitHub Release ${TAG}..."
-DRAFT_RELEASE_ID="$(jq -n \
-    --arg tag "${TAG}" \
-    --arg name "Phollama ${TAG}" \
-    --rawfile body dist/RELEASE_NOTES.md \
-    '{tag_name: $tag, name: $name, body: $body, draft: true, prerelease: false}' \
-  | gh api -X POST "repos/${REPO}/releases" --input - --jq '.id')"
-
-if ! [[ "${DRAFT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: Failed to create draft release (got id='${DRAFT_RELEASE_ID}')." >&2
-    exit 1
-fi
-
-for asset in "${ASSETS[@]}"; do
+for asset in "${LOCAL_ASSETS[@]}"; do
     echo "==> Uploading ${asset} to draft release ${DRAFT_RELEASE_ID}..."
     gh api -X POST \
         "https://uploads.github.com/repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?name=${asset}" \
@@ -559,22 +550,82 @@ for asset in "${ASSETS[@]}"; do
         --jq '.id' >/dev/null
 done
 
-echo "==> Verifying uploaded draft release assets..."
+if [ -n "${LINUX_RUN_ID}" ]; then
+    echo "==> Watching GitHub Actions run ${LINUX_RUN_ID} (linux-cuda.yml)..."
+    gh run watch "${LINUX_RUN_ID}" -i 30 --exit-status
+fi
+if [ -n "${WIN_CUDA_RUN_ID}" ]; then
+    echo "==> Watching GitHub Actions run ${WIN_CUDA_RUN_ID} (windows-cuda.yml)..."
+    gh run watch "${WIN_CUDA_RUN_ID}" -i 30 --exit-status
+fi
+
+echo "==> Verifying all ${#EXPECTED_ASSETS[@]} uploaded draft release assets..."
 ASSETS_JSON="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets")"
 ASSET_COUNT="$(printf '%s\n' "${ASSETS_JSON}" | jq 'length')"
-if [ "${ASSET_COUNT}" -ne "${#ASSETS[@]}" ]; then
-    echo "ERROR: Expected ${#ASSETS[@]} assets on draft release ${DRAFT_RELEASE_ID}, found ${ASSET_COUNT}." >&2
+if [ "${ASSET_COUNT}" -ne "${#EXPECTED_ASSETS[@]}" ]; then
+    echo "ERROR: Expected ${#EXPECTED_ASSETS[@]} assets on draft release ${DRAFT_RELEASE_ID}, found ${ASSET_COUNT}." >&2
     exit 1
 fi
 
-for asset in "${ASSETS[@]}"; do
+for asset in "${LOCAL_ASSETS[@]}"; do
     LOCAL_SIZE="$(stat -f%z "dist/${asset}")"
-    REMOTE_INFO="$(printf '%s\n' "${ASSETS_JSON}" | jq -r --arg name "${asset}" '.[] | select(.name == $name) | "\(.state)\t\(.size)"')"
-    if [ "${REMOTE_INFO}" != "uploaded	${LOCAL_SIZE}" ]; then
-        echo "ERROR: Asset verification failed for '${asset}': got '${REMOTE_INFO}', expected 'uploaded	${LOCAL_SIZE}'." >&2
+    REMOTE_INFO="$(printf '%s\n' "${ASSETS_JSON}" | jq -r --arg name "${asset}" '.[] | select(.name == $name) | "\(.state):\(.size)"')"
+    if [ "${REMOTE_INFO}" != "uploaded:${LOCAL_SIZE}" ]; then
+        echo "ERROR: Asset verification failed for '${asset}': got '${REMOTE_INFO}', expected 'uploaded:${LOCAL_SIZE}'." >&2
         exit 1
     fi
 done
+
+verify_ci_uploaded_pair() {
+    local pkg_name="$1"
+    local sums_name="$2"
+    local pkg_info sums_info sums_id expected_hash remote_digest
+
+    pkg_info="$(printf '%s\n' "${ASSETS_JSON}" | jq -r --arg name "${pkg_name}" '.[] | select(.name == $name) | "\(.state):\(.size)"')"
+    if [[ ! "${pkg_info}" =~ ^uploaded:([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" -le 0 ]; then
+        echo "ERROR: CI-uploaded asset verification failed for '${pkg_name}': got '${pkg_info}'." >&2
+        exit 1
+    fi
+
+    sums_info="$(printf '%s\n' "${ASSETS_JSON}" | jq -r --arg name "${sums_name}" '.[] | select(.name == $name) | "\(.state):\(.size):\(.id)"')"
+    if [[ ! "${sums_info}" =~ ^uploaded:([0-9]+):([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" -le 0 ]; then
+        echo "ERROR: CI-uploaded asset verification failed for '${sums_name}': got '${sums_info}'." >&2
+        exit 1
+    fi
+    sums_id="${BASH_REMATCH[2]}"
+
+    gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${sums_id}" > "dist/${sums_name}"
+    if ! grep -qE "^[0-9a-f]{64}  ${pkg_name//./\\.}\$" "dist/${sums_name}"; then
+        echo "ERROR: Invalid checksum format in downloaded dist/${sums_name}" >&2
+        exit 1
+    fi
+
+    expected_hash="$(awk '{print $1}' "dist/${sums_name}")"
+    remote_digest="$(printf '%s\n' "${ASSETS_JSON}" | jq -r --arg name "${pkg_name}" '.[] | select(.name == $name) | (.digest // "")')"
+    if [ -n "${remote_digest}" ] && [ "${remote_digest}" != "null" ]; then
+        if [ "${remote_digest}" != "sha256:${expected_hash}" ]; then
+            echo "ERROR: Digest mismatch for '${pkg_name}': remote '${remote_digest}' vs checksum 'sha256:${expected_hash}'." >&2
+            exit 1
+        fi
+    fi
+}
+
+if [ "${NEED_LINUX_CI}" -eq 1 ]; then
+    verify_ci_uploaded_pair "${LINUX_PKG}" "${LINUX_SUMS}"
+fi
+if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+    verify_ci_uploaded_pair "${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}"
+fi
+
+echo "==> All ${#EXPECTED_ASSETS[@]} release artifacts verified:"
+cat "dist/${MAC_SUMS}"
+cat "dist/${WIN_SUMS}"
+if [ "${HAVE_LINUX_CUDA}" -eq 1 ] || [ "${NEED_LINUX_CI}" -eq 1 ]; then
+    cat "dist/${LINUX_SUMS}"
+fi
+if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+    cat "dist/${WIN_CUDA_SUMS}"
+fi
 
 echo "==> Creating tag ${TAG} and pushing atomically..."
 git tag -a "${TAG}" -m "Phollama ${TAG}"

@@ -8,6 +8,21 @@ on:
         required: false
         default: ""
         type: string
+      release_id:
+        description: "Optional GitHub Release ID (including draft) to upload assets directly to"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Optional release tag (e.g. v0.13.0) for binary and asset verification"
+        required: false
+        default: ""
+        type: string
+      expected_sha:
+        description: "Optional exact git commit SHA to checkout and verify"
+        required: false
+        default: ""
+        type: string
   release:
     types: [published]
 
@@ -15,16 +30,54 @@ permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.probe.outputs.should_build }}
+    steps:
+      - name: Check whether release asset already exists
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "release" ] && [ -n "${TAG}" ]; then
+            PKG="phollama-windows-x86_64-cuda.zip"
+            EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' || true)"
+            if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
+              echo "Asset ${PKG} is already attached to release ${TAG}; skipping redundant rebuild."
+              echo "should_build=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "should_build=true" >> "${GITHUB_OUTPUT}"
+
   build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: windows-2022
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.expected_sha }}
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify checked-out commit SHA
+        if: inputs.expected_sha != ''
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          $actual = (& git rev-parse HEAD).Trim()
+          if ($actual -ne $env:EXPECTED_SHA) {
+            throw "Checked-out SHA '$actual' does not match expected '$($env:EXPECTED_SHA)'."
+          }
 
       - name: Install CUDA 12.4 Toolkit
         shell: pwsh
@@ -105,7 +158,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -117,20 +170,112 @@ jobs:
           name: windows-x86_64-cuda
           path: dist
 
-      - name: Attach Windows CUDA assets if not already present
+      - name: Verify and attach Windows CUDA assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
+          if [ "${EVENT_NAME}" = "release" ]; then
+            TAG="${EVENT_TAG}"
+          else
+            TAG="${INPUT_RELEASE_TAG}"
+          fi
+          if [ -z "${TAG}" ]; then
+            echo "ERROR: Release tag is empty." >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
           PKG="phollama-windows-x86_64-cuda.zip"
           SUMS="${PKG}.sha256"
-          (cd dist && sha256sum -c "${SUMS}")
 
-          EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
-          if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
-            echo "Asset ${PKG} is already attached to release ${TAG}; skipping upload."
-            exit 0
+          test -s "dist/${PKG}" || { echo "ERROR: dist/${PKG} is missing or empty." >&2; exit 1; }
+          test -s "dist/${SUMS}" || { echo "ERROR: dist/${SUMS} is missing or empty." >&2; exit 1; }
+          (cd dist && sha256sum -c "${SUMS}")
+          if ! grep -qE "^[0-9a-f]{64}  ${PKG//./\\.}\$" "dist/${SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${SUMS}" >&2
+            exit 1
           fi
 
-          gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}"
+          WIN_CUDA_LIST="$(unzip -Z1 "dist/${PKG}")"
+          for expected_entry in \
+            Phollama.exe \
+            cudart64_12.dll \
+            cublas64_12.dll \
+            cublasLt64_12.dll \
+            README.md \
+            LICENSE \
+            CHANGELOG.md \
+            LICENSE-llama.cpp \
+            LICENSE-curl; do
+            if ! printf '%s\n' "${WIN_CUDA_LIST}" | grep -Fxq "${expected_entry}"; then
+              echo "ERROR: Missing '${expected_entry}' in dist/${PKG}" >&2
+              exit 1
+            fi
+          done
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          unzip -q "dist/${PKG}" Phollama.exe -d "${VERIFY_DIR}"
+          WIN_INFO="$(file "${VERIFY_DIR}/Phollama.exe")"
+          echo "Windows CUDA binary format: ${WIN_INFO}"
+          if ! printf '%s\n' "${WIN_INFO}" | grep -qE 'PE32\+.*x86-64'; then
+            echo "ERROR: Expected PE32+ x86-64 Windows CUDA executable." >&2
+            exit 1
+          fi
+          if ! LC_ALL=C grep -aFq "${VER}" "${VERIFY_DIR}/Phollama.exe"; then
+            echo "ERROR: Windows CUDA binary does not embed version '${VER}'." >&2
+            exit 1
+          fi
+          if [ -n "${EXPECTED_SHA}" ]; then
+            SHORT_PREFIX="${EXPECTED_SHA:0:7}"
+            if ! LC_ALL=C grep -aFq "${SHORT_PREFIX}" "${VERIFY_DIR}/Phollama.exe"; then
+              echo "ERROR: Windows CUDA binary does not embed git SHA prefix '${SHORT_PREFIX}'." >&2
+              exit 1
+            fi
+          fi
+
+          if [ -n "${INPUT_RELEASE_ID}" ]; then
+            if ! [[ "${INPUT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: Invalid release_id '${INPUT_RELEASE_ID}'." >&2
+              exit 1
+            fi
+            for asset in "${PKG}" "${SUMS}"; do
+              LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
+              UPLOAD_OK=0
+              for attempt in 1 2 3; do
+                EXISTING_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets" \
+                  --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
+                for eid in ${EXISTING_IDS}; do
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${eid}" || true
+                done
+                echo "Uploading ${asset} (${LOCAL_SIZE} bytes) to release ${INPUT_RELEASE_ID} (attempt ${attempt}/3)..."
+                REMOTE_INFO="$(gh api -X POST \
+                  "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --input "dist/${asset}" \
+                  --jq '"\(.state):\(.size)"' || true)"
+                if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
+                  UPLOAD_OK=1
+                  break
+                fi
+                echo "WARNING: Upload attempt ${attempt} for '${asset}' returned '${REMOTE_INFO}'; retrying..." >&2
+                sleep 3
+              done
+              if [ "${UPLOAD_OK}" -ne 1 ]; then
+                echo "ERROR: Failed to upload '${asset}' to release ${INPUT_RELEASE_ID} after 3 attempts." >&2
+                exit 1
+              fi
+            done
+          else
+            EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
+              echo "Asset ${PKG} is already attached to release ${TAG}; skipping upload."
+              exit 0
+            fi
+            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}"
+          fi
