@@ -18,11 +18,19 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ## Installation
 
-Install on an Apple Silicon Mac or Linux x86_64 (NVIDIA CUDA 12 driver-only, no CUDA Toolkit required). For Windows, Docker, source builds and updates, see [Updating and other platforms](#updating-and-other-platforms).
+**macOS (Apple Silicon) & Linux x86-64** (NVIDIA CUDA 12, driver-only, no CUDA Toolkit required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
+
+**Windows x86-64** (PowerShell, auto-detects NVIDIA CUDA 12 driver or falls back to CPU):
+
+```powershell
+irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
+```
+
+For Docker, source builds, platform details and updates, see [Updating and other platforms](#updating-and-other-platforms).
 
 ## Quick Start
 
@@ -140,7 +148,7 @@ Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical cont
 
 ## Updating and other platforms
 
-### Apple Silicon macOS
+### Apple Silicon macOS & Linux x86-64
 
 Use the [Installation](#installation) command above. If it prints an instruction to update `PATH`, run that command before starting Phollama. Set `PHOLLAMA_VERSION` or `PHOLLAMA_INSTALL_DIR` to override the release or installation directory.
 
@@ -150,11 +158,7 @@ On Linux x86_64, the prebuilt CUDA 12 archive bundles `libcudart.so.12`, `libcub
 
 ### Windows x86-64
 
-Install the latest Windows x86-64 release from PowerShell. When an NVIDIA GPU driver is detected and the release includes the CUDA 12 package (`phollama-windows-x86_64-cuda.zip`, driver-only, no CUDA Toolkit required), `install.ps1` selects it automatically; otherwise it installs the CPU package. Set `$env:PHOLLAMA_BACKEND = 'cuda'` or `'cpu'` to override, and close Phollama before rerunning the installer to update.
-
-```powershell
-irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
-```
+Use the [Installation](#installation) PowerShell command above. When an NVIDIA GPU driver is detected and the release includes the CUDA 12 package (`phollama-windows-x86_64-cuda.zip`, driver-only, no CUDA Toolkit required), `install.ps1` selects it automatically; otherwise it installs the CPU package. Set `$env:PHOLLAMA_BACKEND = 'cuda'` or `'cpu'` to override, and close Phollama before rerunning the installer to update.
 
 See [Windows build and testing](docs/WINDOWS.md) to build CPU or CUDA executables from source.
 

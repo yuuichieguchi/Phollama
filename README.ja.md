@@ -20,12 +20,19 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 ## インストール
 
-Apple Silicon搭載のMacおよびLinux x86_64（NVIDIA CUDA 12対応、ドライバのみでCUDA Toolkit不要）では、次のコマンドでインストールします。
-インストーラーが`PATH`の設定方法を表示した場合は、そのコマンドも実行してください。Windows、Docker、ソースビルド、更新については[その他の環境と更新](#その他の環境と更新)を参照してください。
+**macOS（Apple Silicon）・Linux x86-64**（NVIDIA CUDA 12対応、ドライバのみでCUDA Toolkit不要）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
+
+**Windows x86-64**（PowerShell、NVIDIA CUDA 12ドライバを自動検出、未検出時はCPU版をインストール）：
+
+```powershell
+irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
+```
+
+インストーラーが`PATH`の設定方法を表示した場合は、そのコマンドも実行してください。Docker、ソースビルド、各環境の詳細、更新については[その他の環境と更新](#その他の環境と更新)を参照してください。
 
 ## クイックスタート
 
