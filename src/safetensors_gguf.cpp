@@ -2,6 +2,7 @@
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/json.hpp"
 #include "phollama/model_convert_profile.hpp"
+#include "phollama/pull.hpp"
 #include "phollama/tensor.hpp"
 
 #include <algorithm>
@@ -3789,6 +3790,34 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         }
     }
 
+    if (lopts.hyper_fast) {
+        if (!explicit_opts.dense_quant && (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
+            lopts.dense_quant = "q4_0";
+            applied_items.push_back("--dense-quant q4_0");
+        }
+        bool kv_changed = false;
+        if (!explicit_opts.cache_type_k && lopts.cache_type_k != "q8_0") {
+            lopts.cache_type_k = "q8_0";
+            kv_changed = true;
+        }
+        if (!explicit_opts.cache_type_v && lopts.cache_type_v != "q8_0") {
+            lopts.cache_type_v = "q8_0";
+            kv_changed = true;
+        }
+        if (kv_changed && lopts.cache_type_k == "q8_0" && lopts.cache_type_v == "q8_0" &&
+            std::find(applied_items.begin(), applied_items.end(), "KV q8_0") == applied_items.end()) {
+            applied_items.push_back("KV q8_0");
+        }
+        if (!explicit_opts.n_parallel && lopts.n_parallel > 1) {
+            lopts.n_parallel = 1;
+            applied_items.push_back("--parallel 1");
+        }
+        if (!explicit_opts.context_size && lopts.context_size == 0) {
+            lopts.context_size = 4096u;
+            applied_items.push_back("--ctx-size 4096");
+        }
+    }
+
     if (applied_items.empty()) {
         return out;
     }
@@ -3864,7 +3893,7 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers(const UmaDenseBudgetInput& in)
     out.total_text_weight_bytes = in.input_layer_bytes + in.output_layer_gpu_bytes + sum_layers;
     out.gpu_offloadable_bytes = in.output_layer_gpu_bytes + sum_layers;
 
-    const uint64_t reserve = in.kv_cache_bytes + in.compute_buffer_bytes;
+    const uint64_t reserve = in.kv_cache_bytes + in.compute_buffer_bytes + in.external_reserve_bytes;
     out.gpu_budget_bytes = (in.gpu_working_set_bytes > reserve)
         ? (in.gpu_working_set_bytes - reserve)
         : 0ULL;
@@ -5788,10 +5817,16 @@ std::vector<VirtualTensorPlan> populate_dflash_kv_and_plans(
                 (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" || b.quant_type == "fp8_block32") ||
                 (b.quant_type.empty() &&
                  (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+            const bool keep_native_dflash2_precision =
+                (gname == "selector_hidden.weight" ||
+                 gname == "selector_predecessor.weight" ||
+                 gname == "selector_successor.weight" ||
+                 ends_with(gname, ".attn_conv_proj.weight") ||
+                 ends_with(gname, ".ffn_conv_proj.weight"));
             const bool sensitive = is_precision_sensitive_dense_tensor(gname, is_embd);
             const bool is_4bit_dense = (dense_quant == "q4_0" || dense_quant == "q4_k");
             const std::string& eff_dq = (sensitive && is_4bit_dense) ? std::string("q8_0") : dense_quant;
-            if (!force_i64 && !is_norm && xf_ok && src_quantizable &&
+            if (!keep_native_dflash2_precision && !force_i64 && !is_norm && xf_ok && src_quantizable &&
                 p.gguf_dims.size() == 2 && p.gguf_dims[0] >= 256 && p.gguf_dims[1] >= 64 &&
                 resolve_dense_quant_type(eff_dq, dense_qtype, dense_blck) &&
                 (p.gguf_dims[0] % dense_blck == 0)) {
@@ -8959,6 +8994,18 @@ NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
             draft_path_or_manifest, mparams, verbose, norm_moe_quant, norm_dense_quant);
     }
 
+    if (const char* env_dq = std::getenv("PHOLLAMA_DFLASH_DENSE_QUANT"); env_dq != nullptr && *env_dq != '\0') {
+        std::string env_norm = "none";
+        if (!normalize_dense_quant_mode(env_dq, env_norm)) {
+            throw std::runtime_error("Unsupported PHOLLAMA_DFLASH_DENSE_QUANT mode '" + std::string(env_dq) + "'");
+        }
+        norm_dense_quant = env_norm;
+    } else if (norm_dense_quant == "q4_0" || norm_dense_quant == "q4_k") {
+        // Selector codebooks and conv projections stay in native 16-bit inside populate_dflash_kv_and_plans,
+        // so Q4_0 on the 5-layer backbone preserves acceptance while saving ~1.2 GiB RAM (Swap +0 on 32 GiB).
+        norm_dense_quant = "q4_0";
+    }
+
     struct gguf_context* gctx = gguf_init_empty();
     if (!gctx) {
         throw std::runtime_error("Failed to allocate empty gguf_context for native DFlash draft load");
@@ -9090,6 +9137,7 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
     UmaDenseBudgetInput bud;
     bud.gpu_working_set_bytes = req.gpu_working_set_bytes;
     bud.avail_ram_bytes = req.avail_ram_bytes;
+    bud.external_reserve_bytes = req.external_reserve_bytes;
     bud.layer_bytes.assign(n_blocks, 0ULL);
 
     for (const auto& [name, bytes] : tensor_sizes) {
@@ -9395,6 +9443,274 @@ ScopedLoadProgressSink::~ScopedLoadProgressSink() {
 void report_load_progress(std::string_view stage, double progress) {
     if (g_load_progress_sink) {
         g_load_progress_sink(stage, std::clamp(progress, 0.0, 1.0));
+    }
+}
+
+namespace {
+
+bool is_valid_local_dflash_draft(const std::string& p) {
+    uint64_t fsz = 0;
+    if (is_regular_file(p, &fsz)) {
+        return fsz >= 4096ULL && detect_model_format(p) == ModelFormat::Gguf;
+    }
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    if (is_dir(p)) {
+        return safetensors_is_dflash_draft(p);
+    }
+#endif
+    return false;
+}
+
+} // namespace
+
+bool is_muse_glimmer_30b_target(const std::string& path_or_manifest) {
+    try {
+        const ModelFormat fmt = detect_model_format(path_or_manifest);
+        bool check_st = (fmt == ModelFormat::SafeTensors);
+        std::string gguf_path;
+
+        if (fmt == ModelFormat::OllamaManifest) {
+            OllamaManifestInfo mi;
+            if (!parse_ollama_manifest(path_or_manifest, mi, nullptr)) {
+                return false;
+            }
+            if (mi.is_gguf) {
+                gguf_path = mi.gguf_blob_path;
+            } else {
+                check_st = true;
+            }
+        } else if (fmt == ModelFormat::Gguf) {
+            gguf_path = path_or_manifest;
+        }
+
+        if (check_st) {
+            LoadedSourceModel src = load_source_model(path_or_manifest, /*scan_tensors=*/false);
+            const std::string arch = resolve_convert_arch_name(src.config, src.text_config);
+            if (arch != "muse-glimmer") {
+                return false;
+            }
+            const int64_t n_layers = get_hparam_int(src, {"num_hidden_layers"}, 0);
+            const int64_t n_embd = get_hparam_int(src, {"hidden_size"}, 0);
+            const int64_t vocab_sz = get_hparam_int(src, {"vocab_size"}, 0);
+            return n_layers == 52 && n_embd == 6656 && vocab_sz == 202048;
+        }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        if (!gguf_path.empty()) {
+            struct gguf_init_params params = {
+                /*.no_alloc =*/ true,
+                /*.ctx      =*/ nullptr,
+            };
+            struct gguf_context* gctx = gguf_init_from_file(gguf_path.c_str(), params);
+            if (!gctx) {
+                return false;
+            }
+            struct Guard {
+                struct gguf_context* c = nullptr;
+                ~Guard() { if (c) gguf_free(c); }
+            } guard{gctx};
+
+            const int64_t arch_kid = gguf_find_key(gctx, "general.architecture");
+            if (arch_kid < 0 || gguf_get_kv_type(gctx, arch_kid) != GGUF_TYPE_STRING) {
+                return false;
+            }
+            const std::string arch = gguf_get_val_str(gctx, arch_kid);
+            if (arch != "muse-glimmer") {
+                return false;
+            }
+            const uint32_t n_layers = gguf_get_u32_any(gctx, arch + ".block_count", 0u);
+            const uint32_t n_embd = gguf_get_u32_any(gctx, arch + ".embedding_length", 0u);
+            uint32_t vocab_sz = gguf_get_u32_any(gctx, arch + ".vocab_size", 0u);
+            if (vocab_sz == 0) {
+                const int64_t tok_kid = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+                if (tok_kid >= 0 && gguf_get_kv_type(gctx, tok_kid) == GGUF_TYPE_ARRAY) {
+                    vocab_sz = static_cast<uint32_t>(gguf_get_arr_n(gctx, tok_kid));
+                }
+            }
+            return n_layers == 52u && n_embd == 6656u && vocab_sz == 202048u;
+        }
+#else
+        (void) gguf_path;
+#endif
+    } catch (...) {
+    }
+    return false;
+}
+
+std::string resolve_hyper_fast_companion_draft(const std::string& target_model_path,
+                                               bool allow_pull,
+                                               bool verbose) {
+    if (!is_muse_glimmer_30b_target(target_model_path)) {
+        return "";
+    }
+
+    constexpr const char* kDraftFilename = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+    constexpr const char* kDraftPullSpec =
+        "hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+    constexpr uint64_t kMinPullFreeBytes = 3ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    const std::string target_parent = parent_path(target_model_path);
+    const char* env_draft_dir = std::getenv("PHOLLAMA_DRAFT_DIR");
+    const char* env_models_dir = std::getenv("PHOLLAMA_MODELS");
+#ifdef _WIN32
+    const char* env_home = std::getenv("USERPROFILE");
+#else
+    const char* env_home = std::getenv("HOME");
+#endif
+
+    bool target_is_safetensors = false;
+    try {
+        const ModelFormat fmt = detect_model_format(target_model_path);
+        if (fmt == ModelFormat::SafeTensors) {
+            target_is_safetensors = true;
+        } else if (fmt == ModelFormat::OllamaManifest) {
+            OllamaManifestInfo mi;
+            if (parse_ollama_manifest(target_model_path, mi, nullptr) && !mi.is_gguf) {
+                target_is_safetensors = true;
+            }
+        }
+    } catch (...) {
+    }
+
+    std::vector<std::string> candidates;
+    auto push_assistant_candidates = [&]() {
+        if (env_draft_dir && env_draft_dir[0] != '\0') {
+            candidates.push_back(join_path(env_draft_dir, "Muse-Glimmer-1.5-30B-assistant"));
+        }
+        if (!target_parent.empty()) {
+            candidates.push_back(join_path(target_parent, "Muse-Glimmer-1.5-30B-assistant"));
+        }
+        if (env_home && env_home[0] != '\0') {
+            candidates.push_back(join_path(env_home, ".phollama/drafts/Muse-Glimmer-1.5-30B-assistant"));
+        }
+        if (env_models_dir && env_models_dir[0] != '\0') {
+            candidates.push_back(join_path(env_models_dir, "Muse-Glimmer-1.5-30B-assistant"));
+        }
+    };
+    auto push_gguf_candidates = [&]() {
+        if (env_draft_dir && env_draft_dir[0] != '\0') {
+            candidates.push_back(join_path(env_draft_dir, kDraftFilename));
+        }
+        if (env_home && env_home[0] != '\0') {
+            candidates.push_back(join_path(env_home, std::string(".phollama/drafts/") + kDraftFilename));
+        }
+        if (!target_parent.empty()) {
+            candidates.push_back(join_path(target_parent, std::string(".phollama-drafts/") + kDraftFilename));
+            candidates.push_back(join_path(target_parent, kDraftFilename));
+        }
+        if (env_models_dir && env_models_dir[0] != '\0') {
+            candidates.push_back(join_path(env_models_dir, std::string(".phollama-drafts/") + kDraftFilename));
+            candidates.push_back(join_path(env_models_dir, kDraftFilename));
+        }
+    };
+    auto push_nvfp4_candidates = [&]() {
+        if (env_draft_dir && env_draft_dir[0] != '\0') {
+            candidates.push_back(join_path(env_draft_dir, "Muse-Glimmer-1.5-30B-NVFP4-assistant"));
+        }
+        if (!target_parent.empty()) {
+            candidates.push_back(join_path(target_parent, "Muse-Glimmer-1.5-30B-NVFP4-assistant"));
+        }
+    };
+    if (target_is_safetensors) {
+        push_assistant_candidates();
+        push_gguf_candidates();
+        push_nvfp4_candidates();
+    } else {
+        push_gguf_candidates();
+        push_assistant_candidates();
+        push_nvfp4_candidates();
+    }
+
+    for (const auto& cand : candidates) {
+        if (is_valid_local_dflash_draft(cand)) {
+            if (verbose) {
+                std::fprintf(stderr, "[phollama] --hyper-fast: found local companion draft '%s'\n", cand.c_str());
+                std::fflush(stderr);
+            }
+            return cand;
+        }
+    }
+
+    if (!allow_pull || !has_pull_support()) {
+        return "";
+    }
+    if (const char* nap = std::getenv("PHOLLAMA_NO_AUTO_PULL"); nap != nullptr && std::atoi(nap) != 0) {
+        return "";
+    }
+
+    std::vector<std::string> dl_dirs;
+    if (env_draft_dir && env_draft_dir[0] != '\0') {
+        dl_dirs.emplace_back(env_draft_dir);
+    }
+    if (env_home && env_home[0] != '\0') {
+        dl_dirs.push_back(join_path(env_home, ".phollama/drafts"));
+    }
+    if (!target_parent.empty()) {
+        dl_dirs.push_back(join_path(target_parent, ".phollama-drafts"));
+    }
+    if (env_models_dir && env_models_dir[0] != '\0') {
+        dl_dirs.push_back(join_path(env_models_dir, ".phollama-drafts"));
+    }
+
+    std::string chosen_dir;
+    for (const auto& dir : dl_dirs) {
+        if (!mkdir_p(dir)) continue;
+#ifdef _WIN32
+        if (::_access(dir.c_str(), 2) != 0) continue;
+#else
+        if (::access(dir.c_str(), W_OK | X_OK) != 0) continue;
+#endif
+        if (dir_free_bytes(dir) >= kMinPullFreeBytes) {
+            chosen_dir = dir;
+            break;
+        }
+    }
+
+    if (chosen_dir.empty()) {
+        std::fprintf(stderr,
+                     "[phollama] WARNING: --hyper-fast needs >= 3.0 GiB free to download companion DFlash2 draft '%s'; continuing with --fast\n",
+                     kDraftFilename);
+        std::fflush(stderr);
+        return "";
+    }
+
+    std::fprintf(stderr,
+                 "[phollama] --hyper-fast: downloading companion DFlash2 draft '%s' (~1.75 GiB) -> %s\n",
+                 kDraftFilename, chosen_dir.c_str());
+    std::fflush(stderr);
+
+    PullOptions popts;
+    popts.models_dir = chosen_dir;
+    popts.allow_resume = true;
+    popts.verify_magic = true;
+
+    try {
+        uint64_t last_pct = 999;
+        PullResult res = pull_model(kDraftPullSpec, popts, [&](const PullProgress& p) {
+            if (p.status == "downloading" && p.total_bytes > 0) {
+                const uint64_t pct = (p.completed_bytes * 100ULL) / p.total_bytes;
+                const double ratio = static_cast<double>(p.completed_bytes) / static_cast<double>(p.total_bytes);
+                report_load_progress("downloading companion draft", std::clamp(ratio, 0.0, 1.0));
+                if (pct != last_pct && (pct % 10 == 0 || pct == 100)) {
+                    last_pct = pct;
+                    std::fprintf(stderr,
+                                 "[phollama] downloading %s: %llu%% (%s / %s)\n",
+                                 p.filename.c_str(),
+                                 static_cast<unsigned long long>(pct),
+                                 format_bytes_human(p.completed_bytes).c_str(),
+                                 format_bytes_human(p.total_bytes).c_str());
+                    std::fflush(stderr);
+                }
+            }
+            return true;
+        });
+        return res.saved_path;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,
+                     "[phollama] WARNING: --hyper-fast companion draft download failed (%s); continuing with --fast\n",
+                     e.what());
+        std::fflush(stderr);
+        return "";
     }
 }
 

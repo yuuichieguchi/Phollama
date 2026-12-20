@@ -48,6 +48,9 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     eo.cache_type_v = (base_opts.cache_type_v != def.cache_type_v);
     eo.moe_quant = (base_opts.moe_quant != def.moe_quant);
     eo.dense_quant = (base_opts.dense_quant != def.dense_quant);
+    eo.hyper_fast = base_opts.hyper_fast;
+    eo.draft_model_path = !base_opts.draft_model_path.empty();
+    eo.spec_draft_max = base_opts.spec_draft_max_explicit || (base_opts.spec_draft_max != def.spec_draft_max);
     eo.lazy_mode = (base_opts.lazy_mode != def.lazy_mode);
     eo.cpu_moe = (base_opts.cpu_moe != def.cpu_moe);
     eo.n_cpu_moe = (base_opts.n_cpu_moe != def.n_cpu_moe);

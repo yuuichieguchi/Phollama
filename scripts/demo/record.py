@@ -897,30 +897,42 @@ def main() -> int:
             r"prefill\s+([0-9.]+)\s*(ms|s)\s*\|\s*cached\s+([^|]+)\|\s*decode\s+([0-9.]+)\s+tok/s[^|]*(?:\|\s*[^|]*\|\s*spec\s+\d+/\d+\s+\(([0-9.]+)%\))?"
         )
 
+        def join_wrapped_rows(raw_rows: list[str], cols: int) -> str:
+            if not raw_rows:
+                return ""
+            parts: list[str] = [raw_rows[0].strip()]
+            for j in range(len(raw_rows) - 1):
+                nxt = raw_rows[j + 1].strip()
+                if not nxt:
+                    continue
+                if len(raw_rows[j]) >= cols:
+                    parts.append(nxt)
+                else:
+                    parts.append(" " + nxt)
+            return "".join(parts)
+
         def find_stats_matches() -> list[tuple[int, re.Match[str]]]:
             lines = right_pty.vt.plain_lines()
             found: list[tuple[int, re.Match[str]]] = []
             idx = 0
             while idx < len(lines):
-                chunk = lines[idx].strip()
-                two = chunk + (" " + lines[idx + 1].strip() if idx + 1 < len(lines) else "")
-                three = two + (" " + lines[idx + 2].strip() if idx + 2 < len(lines) else "")
-                m1 = stats_re.search(chunk)
-                if m1:
-                    found.append((idx, m1))
+                head = lines[idx].strip()
+                if "[" not in head and "prefill" not in head:
                     idx += 1
                     continue
-                m2 = stats_re.search(two)
-                if m2 and "prefill" in chunk:
-                    found.append((idx, m2))
-                    idx += 2
-                    continue
-                m3 = stats_re.search(three)
-                if m3 and "prefill" in chunk:
-                    found.append((idx, m3))
-                    idx += 3
-                    continue
-                idx += 1
+                matched = False
+                for k in (1, 2, 3, 4):
+                    if idx + k > len(lines):
+                        break
+                    joined = join_wrapped_rows(lines[idx : idx + k], args.cols)
+                    m = stats_re.search(joined)
+                    if m and (k == 1 or "prefill" in joined):
+                        found.append((idx, m))
+                        idx += k
+                        matched = True
+                        break
+                if not matched:
+                    idx += 1
             return found
 
         def wait_for_turn_done(expected_count: int, prev_sig: str | None = None, timeout_s: float = 120.0) -> tuple[int, re.Match[str], str]:
@@ -938,7 +950,8 @@ def main() -> int:
                     if has_prompt and (len(matches) >= expected_count or sig != prev_sig):
                         return last_row, last_m, sig
                 time.sleep(0.05)
-            raise TimeoutError(f"Timed out waiting for turn {expected_count} completion.")
+            tail = [ln.strip() for ln in right_pty.vt.plain_lines() if ln.strip()][-12:]
+            raise TimeoutError(f"Timed out waiting for turn {expected_count} completion. Tail:\n" + "\n".join(tail))
 
         # Hold initial idle ready state
         time.sleep(0.6)
@@ -957,6 +970,7 @@ def main() -> int:
             tps_val = float(m_turn.group(4))
             spec_val = float(m_turn.group(5)) if m_turn.group(5) else 0.0
             prefill_str = f"{m_turn.group(1)} {m_turn.group(2)}"
+            plain_tail = [ln for ln in right_pty.vt.plain_lines() if ln.strip()][-20:]
             print(f"[demo:record] Turn {idx_turn} done: decode {tps_val:.2f} tok/s (spec {spec_val:.1f}%)", flush=True)
             turns.append(
                 {
@@ -969,6 +983,7 @@ def main() -> int:
                     "prefill": prefill_str,
                     "decode_tps": tps_val,
                     "spec_pct": spec_val,
+                    "plain_tail": plain_tail,
                 }
             )
             time.sleep(2.4 if idx_turn == len(prompts) else 2.1)

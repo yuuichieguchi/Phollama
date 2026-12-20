@@ -1079,14 +1079,15 @@ GenerationResult run_engine_with_budget_guard(
         return engine.generate(prompt_ids, sp, downstream_cb);
     }
 
-    const std::string close_tag(
-        get_model_chat_profile(engine.metadata().architecture).close_think_tag());
+    const auto& chat_prof = get_model_chat_profile(engine.metadata().architecture);
+    const std::string close_tag(chat_prof.close_think_tag());
+    const std::string close_suffix(chat_prof.post_think_close_suffix());
     std::string wrap_str = sp.reasoning_budget_message.empty()
-                               ? ("\n" + close_tag + "\n\n")
-                               : ("\n" + sp.reasoning_budget_message + "\n" + close_tag + "\n\n");
+                               ? ("\n" + close_tag + close_suffix)
+                               : ("\n" + sp.reasoning_budget_message + "\n" + close_tag + close_suffix);
     const std::string native_wrap_str =
         sp.reasoning_budget_message.empty()
-            ? ("\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n" + close_tag + "\n\n")
+            ? ("\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n" + close_tag + close_suffix)
             : wrap_str;
     std::vector<uint32_t> wrap_toks = engine.tokenize(wrap_str, false);
     size_t wrap_len = std::max<size_t>(1, wrap_toks.size());

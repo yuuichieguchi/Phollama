@@ -18,11 +18,15 @@ MODEL_LABEL=""
 PORT="${PHOLLAMA_DEMO_PORT:-11437}"
 MODE="tui"
 SERVE_ARGS=""
+COMPARE_SERVE_ARGS=""
+COMPARE_LEFT_LABEL=""
+COMPARE_RIGHT_LABEL=""
 PROMPTS=()
 RENDER_ONLY=0
 CUSTOM_REC_JSON=""
 NO_README_GIF=0
 NO_SUMMARY=0
+DISABLE_TOOLS=0
 
 usage() {
     cat <<'EOF'
@@ -41,10 +45,14 @@ Options:
   --model-label <str>        Display model name in titlebar & summary card
   --port <port>              Server port (default: 11437 or $PHOLLAMA_DEMO_PORT)
   --serve-args "<args>"      Extra serve flags override (e.g. "--fast --moe-quant q2_k")
+  --compare-serve-args "<s>" Record side-by-side Web UI comparison (left flags vs --serve-args right flags)
+  --compare-left-label <s>   Left pane label for side-by-side Web UI comparison
+  --compare-right-label <s>  Right pane label for side-by-side Web UI comparison
   --prompt <text>            Prompt to type (repeatable; overrides config prompts)
   --render-only [<json>]     Re-render MP4/GIF from existing recording JSON without recording
   --no-readme-gif            Write MP4/GIF to dist/demo/ only (do not overwrite assets/phollama-demo.gif)
   --no-summary               Omit trailing benchmark summary card
+  --disable-tools            Disable all Web UI tools before recording (avoids ~1k-tok tool schema prefill)
   -h, --help                 Show this help
 EOF
 }
@@ -87,6 +95,18 @@ while [ $# -gt 0 ]; do
             SERVE_ARGS="$2"
             shift 2
             ;;
+        --compare-serve-args)
+            COMPARE_SERVE_ARGS="$2"
+            shift 2
+            ;;
+        --compare-left-label)
+            COMPARE_LEFT_LABEL="$2"
+            shift 2
+            ;;
+        --compare-right-label)
+            COMPARE_RIGHT_LABEL="$2"
+            shift 2
+            ;;
         --prompt)
             PROMPTS+=("$2")
             shift 2
@@ -106,6 +126,10 @@ while [ $# -gt 0 ]; do
             ;;
         --no-summary)
             NO_SUMMARY=1
+            shift
+            ;;
+        --disable-tools)
+            DISABLE_TOOLS=1
             shift
             ;;
         -h|--help)
@@ -149,6 +173,15 @@ if [ "${MODE}" = "webui" ]; then
     if [ -n "${SERVE_ARGS}" ]; then
         WEBUI_CMD+=(--serve-args "${SERVE_ARGS}")
     fi
+    if [ -n "${COMPARE_SERVE_ARGS}" ]; then
+        WEBUI_CMD+=(--compare-serve-args "${COMPARE_SERVE_ARGS}")
+    fi
+    if [ -n "${COMPARE_LEFT_LABEL}" ]; then
+        WEBUI_CMD+=(--compare-left-label "${COMPARE_LEFT_LABEL}")
+    fi
+    if [ -n "${COMPARE_RIGHT_LABEL}" ]; then
+        WEBUI_CMD+=(--compare-right-label "${COMPARE_RIGHT_LABEL}")
+    fi
     if [ "${RENDER_ONLY}" -eq 1 ]; then
         WEBUI_CMD+=(--render-only)
     fi
@@ -157,6 +190,9 @@ if [ "${MODE}" = "webui" ]; then
     fi
     if [ "${NO_SUMMARY}" -eq 1 ]; then
         WEBUI_CMD+=(--no-summary)
+    fi
+    if [ "${DISABLE_TOOLS}" -eq 1 ]; then
+        WEBUI_CMD+=(--disable-tools)
     fi
 
     "${WEBUI_CMD[@]}"

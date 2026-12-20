@@ -36,7 +36,7 @@ irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | 
 
 ## クイックスタート
 
-以下の3つから、手元の環境に合う起動方法を**1つ**選んでください。
+以下の方法から、手元の環境に合う起動方法を**1つ**選んでください。
 
 ### 手元のモデルを使う
 
@@ -62,6 +62,14 @@ Ollama のマニフェストを指定し、読み込み時に重みを量子化�
 
 ```sh
 Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
+```
+
+### 32GBのMacで`Muse-Glimmer-1.5-30B`を`--hyper-fast`で動かす
+
+`--hyper-fast`を指定すると、Dense重みの`q4_0`量子化とKVキャッシュの`q8_0`化に加えて、公式DFlash-2ドラフトモデルを自動で組み合わせてロスレス投機デコーディングを有効にします。同じ親ディレクトリ（または`~/.phollama/drafts/`）に`Muse-Glimmer-1.5-30B-assistant`があれば優先利用し、未配置の場合はINT4 DFlash-2ドラフトGGUFを`~/.phollama/drafts/`へ自動取得します（32GB Apple M1 Pro＋外付けUSB SSD＋ローカルNVMeキャッシュでのコールド3ターン英語対話実測: `--fast`の3ターン平均`10.58 tok/s`に対し平均`13.69 tok/s`、コード生成ターン最大`17.41 tok/s`、Process Mem `17.65 GiB`、スワップゼロ）。
+
+```sh
+Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
 ```
 
 **M1 Pro（32GB RAM）＋外付けストレージで`deepseek-ai/DeepSeek-V4.1-Flash-1214`を動かす場合（Experimental）：**

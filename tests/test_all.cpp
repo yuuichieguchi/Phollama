@@ -847,6 +847,9 @@ void test_gguf_llama_engine_and_prefix_cache(const std::string& tmp_dir) {
     auto r1 = eng->generate(p1, sp);
     CHECK(r1.token_ids.size() == 10);
     CHECK(r1.stats.cached_prompt_tokens == 0);
+    CHECK(r1.stats.prefill_ms > 0.0);
+    CHECK(r1.stats.decode_ms > 0.0);
+    CHECK(eng->telemetry_snapshot().last_prefill_tps > 0.0);
     CHECK(r1.stats.backend == "llama.cpp");
     CHECK(r1.stats.architecture == "llama");
 
@@ -856,6 +859,9 @@ void test_gguf_llama_engine_and_prefix_cache(const std::string& tmp_dir) {
     auto r2 = eng->generate(p2, sp);
     CHECK(r2.token_ids.size() == 10);
     CHECK(r2.stats.cached_prompt_tokens == p1.size() + 3);
+    CHECK(r2.stats.prefill_ms > 0.0);
+    CHECK(r2.stats.decode_ms > 0.0);
+    CHECK(eng->telemetry_snapshot().last_prefill_tps > 0.0);
 }
 
 void test_hybrid_registry_and_http_server(const std::string& tmp_dir) {
@@ -10174,6 +10180,14 @@ void test_model_chat_profiles() {
         CHECK(cllama.uses_xml_tool_calls == false);
         CHECK(cllama.uses_tool_response_tag == false);
 
+        CHECK(pllama.post_think_close_suffix() == "\n\n");
+        const auto& pmg = get_model_chat_profile("muse-glimmer");
+        CHECK(pmg.close_think_tag() == "<|eom|>");
+        CHECK(pmg.post_think_close_suffix() == "<|start|>assistant to=user<|message|>");
+        auto mg_budget = phollama::parse_assistant_output_text(
+            "to=self<|message|>Step 1\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n<|eom|><|start|>assistant to=user<|message|>Clean final answer.<|eot|>");
+        CHECK(mg_budget.content == "Clean final answer.");
+        CHECK(mg_budget.reasoning_content.find("Step 1") != std::string::npos);
         CHECK(pllama.detect_tool_capabilities("<｜DSML｜ calls>").tool_call_format == ToolCallFormat::DeepSeekDsmlV41);
         CHECK(pllama.detect_tool_capabilities("<｜DSML｜tool_calls>").tool_call_format == ToolCallFormat::DeepSeekDsmlV4);
         CHECK(pllama.detect_tool_capabilities("<function=foo><parameter=bar>").tool_call_format == ToolCallFormat::QwenXml);
@@ -10867,14 +10881,25 @@ void test_dflash_and_dflash2_e2e_safetensors(const std::string& tmp_dir) {
         auto res_greedy = eng.generate(prompt_toks, sp);
         CHECK(res_greedy.token_ids == baseline_toks);
         CHECK(res_greedy.stats.drafted_tokens > 0);
+        CHECK(res_greedy.stats.prefill_ms > 0.0);
+        CHECK(res_greedy.stats.decode_ms > 0.0);
+        CHECK(eng.telemetry_snapshot().last_prefill_tps > 0.0);
 
-        // Multi-turn continuation reusing prefix cache
+        // Multi-turn continuation reusing prefix cache (full Turn 1 output tests final-step draft sync;
+        // the very last emitted token has not been fed through the KV cache yet, so cached == len - 1).
         std::vector<uint32_t> turn2_prompt = prompt_toks;
-        turn2_prompt.insert(turn2_prompt.end(), baseline_toks.begin(), baseline_toks.begin() + 4);
+        turn2_prompt.insert(turn2_prompt.end(), res_greedy.token_ids.begin(), res_greedy.token_ids.end());
         turn2_prompt.push_back(7);
         auto res_turn2 = eng.generate(turn2_prompt, sp);
         CHECK(res_turn2.token_ids.size() == 14);
+        CHECK(res_turn2.stats.cached_prompt_tokens == prompt_toks.size() + res_greedy.token_ids.size() - 1);
         CHECK(res_turn2.stats.drafted_tokens > 0);
+        CHECK(res_turn2.stats.prefill_ms > 0.0);
+        CHECK(res_turn2.stats.decode_ms > 0.0);
+        CHECK(eng.telemetry_snapshot().last_prefill_tps > 0.0);
+
+        // Negative check: 4-layer/264-vocab synthetic muse-glimmer must not match Muse-Glimmer-1.5-30B target
+        CHECK(!phollama::is_muse_glimmer_30b_target(tgt_dir));
 
         // Stochastic rejection sampling
         phollama::SamplingParams sp_stoch;
@@ -10911,14 +10936,25 @@ void test_dflash_and_dflash2_e2e_safetensors(const std::string& tmp_dir) {
         auto res_greedy = eng.generate(prompt_toks, sp);
         CHECK(res_greedy.token_ids == baseline_toks);
         CHECK(res_greedy.stats.drafted_tokens > 0);
+        CHECK(res_greedy.stats.prefill_ms > 0.0);
+        CHECK(res_greedy.stats.decode_ms > 0.0);
+        CHECK(eng.telemetry_snapshot().last_prefill_tps > 0.0);
 
-        // Multi-turn continuation reusing prefix cache
+        // Multi-turn continuation reusing prefix cache (full Turn 1 output tests final-step draft sync;
+        // the very last emitted token has not been fed through the KV cache yet, so cached == len - 1).
         std::vector<uint32_t> turn2_prompt = prompt_toks;
-        turn2_prompt.insert(turn2_prompt.end(), baseline_toks.begin(), baseline_toks.begin() + 4);
+        turn2_prompt.insert(turn2_prompt.end(), res_greedy.token_ids.begin(), res_greedy.token_ids.end());
         turn2_prompt.push_back(7);
         auto res_turn2 = eng.generate(turn2_prompt, sp);
         CHECK(res_turn2.token_ids.size() == 14);
+        CHECK(res_turn2.stats.cached_prompt_tokens == prompt_toks.size() + res_greedy.token_ids.size() - 1);
         CHECK(res_turn2.stats.drafted_tokens > 0);
+        CHECK(res_turn2.stats.prefill_ms > 0.0);
+        CHECK(res_turn2.stats.decode_ms > 0.0);
+        CHECK(eng.telemetry_snapshot().last_prefill_tps > 0.0);
+
+        // Negative check: 4-layer/264-vocab synthetic muse-glimmer must not match Muse-Glimmer-1.5-30B target
+        CHECK(!phollama::is_muse_glimmer_30b_target(tgt_dir));
 
         // Stochastic rejection sampling with DFlash2 selector lattice q_probs
         phollama::SamplingParams sp_stoch;
@@ -11190,6 +11226,116 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
             CHECK(r_tight.capped);
             CHECK(r_tight.gpu_block_count == 2);
             CHECK(r_tight.gpu_layers == 3); // 2 blocks + dev_output
+
+            // external_reserve_bytes reduces gpu_budget_bytes by the exact draft reserve amount
+            phollama::UmaDenseBudgetRequest ext_req = tight_req;
+            ext_req.external_reserve_bytes = 1ULL * kMiB;
+            auto r_ext = phollama::compute_uma_dense_gpu_layers_for_gguf_file(dense_gguf, ext_req);
+            CHECK(r_ext.capped);
+            CHECK(r_ext.gpu_budget_bytes + 1ULL * kMiB == r_tight.gpu_budget_bytes);
+            CHECK(r_ext.gpu_block_count == 1);
+            CHECK(r_ext.gpu_layers == 2);
+        }
+
+        // hyper_fast smart defaults + Muse-Glimmer-1.5-30B companion draft resolver (offline)
+        {
+            phollama::EngineLoadOptions hf_opts;
+            hf_opts.hyper_fast = true;
+            phollama::ExplicitEngineOptions hf_exp;
+            hf_exp.hyper_fast = true;
+            auto tuned = phollama::apply_smart_load_defaults(
+                hf_opts, hf_exp, phollama::ModelFormat::SafeTensors, true, 16ULL * kGiB, 32ULL * kGiB, "muse-glimmer");
+            CHECK(tuned.applied);
+            CHECK(hf_opts.dense_quant == "q4_0");
+            CHECK(hf_opts.cache_type_k == "q8_0");
+            CHECK(hf_opts.cache_type_v == "q8_0");
+            CHECK(hf_opts.n_parallel == 1);
+            CHECK(hf_opts.context_size == 4096);
+
+            // Explicit overrides are respected even under --hyper-fast
+            phollama::EngineLoadOptions hf_ovr;
+            hf_ovr.hyper_fast = true;
+            hf_ovr.dense_quant = "q8_0";
+            hf_ovr.cache_type_k = "f16";
+            hf_ovr.cache_type_v = "f16";
+            hf_ovr.n_parallel = 2;
+            hf_ovr.context_size = 8192;
+            phollama::ExplicitEngineOptions ovr_exp;
+            ovr_exp.hyper_fast = true;
+            ovr_exp.dense_quant = true;
+            ovr_exp.cache_type_k = true;
+            ovr_exp.cache_type_v = true;
+            ovr_exp.n_parallel = true;
+            ovr_exp.context_size = true;
+            (void)phollama::apply_smart_load_defaults(
+                hf_ovr, ovr_exp, phollama::ModelFormat::SafeTensors, true, 16ULL * kGiB, 32ULL * kGiB, "muse-glimmer");
+            CHECK(hf_ovr.dense_quant == "q8_0");
+            CHECK(hf_ovr.cache_type_k == "f16");
+            CHECK(hf_ovr.cache_type_v == "f16");
+            CHECK(hf_ovr.n_parallel == 2);
+            CHECK(hf_ovr.context_size == 8192);
+
+            const std::string fake_glimmer_gguf = tmp_dir + "/fake_glimmer_30b.gguf";
+            {
+                struct gguf_context* gctx = gguf_init_empty();
+                CHECK(gctx != nullptr);
+                gguf_set_val_str(gctx, "general.architecture", "muse-glimmer");
+                gguf_set_val_u32(gctx, "muse-glimmer.block_count", 52);
+                gguf_set_val_u32(gctx, "muse-glimmer.embedding_length", 6656);
+                gguf_set_val_u32(gctx, "muse-glimmer.vocab_size", 202048);
+                gguf_write_to_file(gctx, fake_glimmer_gguf.c_str(), /*only_meta=*/true);
+                gguf_free(gctx);
+            }
+            CHECK(phollama::is_muse_glimmer_30b_target(fake_glimmer_gguf));
+
+            const std::string draft_dir = tmp_dir + "/drafts_offline";
+            std::filesystem::create_directories(draft_dir);
+            const std::string fake_draft = draft_dir + "/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+            {
+                std::ofstream ofs(fake_draft, std::ios::binary);
+                ofs.write("GGUF", 4);
+                std::vector<char> pad(8192, 0);
+                ofs.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            const char* prev_dd = std::getenv("PHOLLAMA_DRAFT_DIR");
+            std::string saved_dd = prev_dd ? prev_dd : "";
+            bool had_dd = (prev_dd != nullptr);
+            ::setenv("PHOLLAMA_DRAFT_DIR", draft_dir.c_str(), 1);
+            const std::string resolved = phollama::resolve_hyper_fast_companion_draft(
+                fake_glimmer_gguf, /*allow_pull=*/false, /*verbose=*/false);
+            CHECK(resolved == fake_draft);
+
+            // SafeTensors target should prefer Muse-Glimmer-1.5-30B-assistant when both exist,
+            // and fall back to the GGUF drafter when only the GGUF drafter exists.
+            const std::string st_parent = tmp_dir + "/st_glimmer_parent";
+            const std::string fake_st_target = st_parent + "/Muse-Glimmer-1.5-30B";
+            const std::string fake_assistant = st_parent + "/Muse-Glimmer-1.5-30B-assistant";
+            std::filesystem::create_directories(fake_st_target);
+            {
+                std::ofstream ofs(fake_st_target + "/config.json");
+                ofs << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","text_config":{"num_hidden_layers":52,"hidden_size":6656,"vocab_size":202048}})";
+                std::ofstream sf(fake_st_target + "/model.safetensors", std::ios::binary);
+                sf << "stub";
+            }
+            CHECK(phollama::is_muse_glimmer_30b_target(fake_st_target));
+
+            const std::string resolved_st_fallback = phollama::resolve_hyper_fast_companion_draft(
+                fake_st_target, /*allow_pull=*/false, /*verbose=*/false);
+            CHECK(resolved_st_fallback == fake_draft);
+
+            std::filesystem::create_directories(fake_assistant);
+            {
+                std::ofstream ofs(fake_assistant + "/config.json");
+                ofs << R"({"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dflash_config":{"block_size":16,"target_layer_ids":[1,13,25,37,49]}})";
+                std::ofstream sf(fake_assistant + "/model.safetensors", std::ios::binary);
+                sf << "stub";
+            }
+            const std::string resolved_st_pref = phollama::resolve_hyper_fast_companion_draft(
+                fake_st_target, /*allow_pull=*/false, /*verbose=*/false);
+            CHECK(resolved_st_pref == fake_assistant);
+
+            if (had_dd) ::setenv("PHOLLAMA_DRAFT_DIR", saved_dd.c_str(), 1);
+            else ::unsetenv("PHOLLAMA_DRAFT_DIR");
         }
 
         // MoE GGUF -> strictly uncapped even on tight working set

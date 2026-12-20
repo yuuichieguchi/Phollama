@@ -61,6 +61,14 @@ Phollama serve --port 11435
 Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
 ```
 
+### 在 32 GB Mac 上以 `--hyper-fast` 运行 `Muse-Glimmer-1.5-30B`
+
+`--hyper-fast` 会对稠密权重应用 `q4_0` 量化与 `q8_0` KV 缓存，并自动配对官方 DFlash-2 草稿模型进行无损投机解码（优先复用同级目录或 `~/.phollama/drafts/` 下的 `Muse-Glimmer-1.5-30B-assistant` SafeTensors 目录，未找到时自动下载 INT4 DFlash-2 草稿 GGUF 至 `~/.phollama/drafts/`；在 32 GB Apple M1 Pro + 外置 USB SSD + 本地 NVMe 缓存的冷启动 3 轮英文对话实测中，3 轮平均解码达 `13.69 tok/s`，代码轮峰值 `17.41 tok/s`，对比 `--fast` 的 `10.58 tok/s`，Process Mem `17.65 GiB`，零交换）。
+
+```sh
+Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
+```
+
 ## 开始对话
 
 保持服务器运行，在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)。也可以在另一个终端中执行 `Phollama chat`。要停止服务器，请在启动它的终端中按 Ctrl+C。

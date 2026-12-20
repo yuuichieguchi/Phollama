@@ -116,6 +116,9 @@ struct ExplicitEngineOptions {
     bool cache_type_v = false;
     bool moe_quant = false;
     bool dense_quant = false;
+    bool hyper_fast = false;
+    bool draft_model_path = false;
+    bool spec_draft_max = false;
     bool lazy_mode = false;
     bool cpu_moe = false;
     bool n_cpu_moe = false;
@@ -190,6 +193,7 @@ struct UmaDenseBudgetInput {
     std::vector<uint64_t> layer_bytes;   // exact per-block bytes for blk.0 .. blk.(n_layers-1)
     uint64_t kv_cache_bytes = 0;
     uint64_t compute_buffer_bytes = 0;
+    uint64_t external_reserve_bytes = 0; // extra GPU/UMA bytes reserved for companion draft model
 };
 
 struct UmaDenseBudgetResult {
@@ -216,7 +220,13 @@ struct UmaDenseBudgetRequest {
     uint32_t n_batch = 512;
     uint32_t type_k = 1;
     uint32_t type_v = 1;
+    uint64_t external_reserve_bytes = 0; // extra GPU/UMA bytes reserved for companion draft model
 };
+
+bool is_muse_glimmer_30b_target(const std::string& path_or_manifest);
+std::string resolve_hyper_fast_companion_draft(const std::string& target_model_path,
+                                               bool allow_pull = true,
+                                               bool verbose = false);
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 UmaDenseBudgetResult compute_uma_dense_gpu_layers_for_gguf_file(

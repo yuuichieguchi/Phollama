@@ -49,6 +49,10 @@ function parseArgs(argv) {
     mp4: '',
     gif: '',
     updateReadmeGif: '',
+    compareServeArgs: '',
+    compareLeftLabel: '',
+    compareRightLabel: '',
+    disableTools: false,
     renderOnly: false,
     noSummary: false,
   };
@@ -64,6 +68,12 @@ function parseArgs(argv) {
       args.modelLabel = argv[++i];
     } else if (a === '--serve-args' && i + 1 < argv.length) {
       args.serveArgs = argv[++i];
+    } else if (a === '--compare-serve-args' && i + 1 < argv.length) {
+      args.compareServeArgs = argv[++i];
+    } else if (a === '--compare-left-label' && i + 1 < argv.length) {
+      args.compareLeftLabel = argv[++i];
+    } else if (a === '--compare-right-label' && i + 1 < argv.length) {
+      args.compareRightLabel = argv[++i];
     } else if (a === '--port' && i + 1 < argv.length) {
       args.port = Number(argv[++i]);
     } else if (a === '--url' && i + 1 < argv.length) {
@@ -87,11 +97,13 @@ function parseArgs(argv) {
       if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
         args.out = argv[++i];
       }
+    } else if (a === '--disable-tools') {
+      args.disableTools = true;
     } else if (a === '--no-summary') {
       args.noSummary = true;
     } else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node webui.mjs [--config <config.json>] [--bin <path>] [--model <path>] [--model-label <str>] [--serve-args "<args>"] [--port <int>] [--url <http://127.0.0.1:PORT>] [--turn-timeout <ms>] [--version <ver>] [--out <recording.json>] [--frames-dir <dir>] [--mp4 <out.mp4>] [--gif <out.gif>] [--update-readme-gif <assets/phollama-demo.gif>] [--render-only] [--no-summary]',
+        'Usage: node webui.mjs [--config <config.json>] [--bin <path>] [--model <path>] [--model-label <str>] [--serve-args "<args>"] [--port <int>] [--url <http://127.0.0.1:PORT>] [--turn-timeout <ms>] [--version <ver>] [--out <recording.json>] [--frames-dir <dir>] [--mp4 <out.mp4>] [--gif <out.gif>] [--update-readme-gif <assets/phollama-demo.gif>] [--disable-tools] [--render-only] [--no-summary]',
       );
       process.exit(0);
     } else {
@@ -131,12 +143,13 @@ function deriveShortModel(modelPath) {
 }
 
 function applyTemplate(template, vars) {
-  return String(template || '')
-    .replaceAll('{version}', vars.version)
-    .replaceAll('{modelLabel}', vars.modelLabel)
-    .replaceAll('{flags}', vars.flags)
-    .replaceAll('{recorded_tps}', vars.recorded_tps)
-    .replaceAll('{recorded_mem}', vars.recorded_mem);
+  let out = String(template || '');
+  for (const [k, v] of Object.entries(vars || {})) {
+    if (v !== undefined) {
+      out = out.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return out;
 }
 
 function resolveChromeBinary() {
@@ -359,7 +372,25 @@ async function stopProcess(proc, label) {
   await once(proc, 'close').catch(() => {});
 }
 
-async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveArgs, port, url, turnTimeout, version, outPath, framesDir }) {
+async function recordWebuiSession({
+  cfg,
+  binPath,
+  modelPath,
+  modelLabel,
+  serveArgs,
+  port,
+  url,
+  turnTimeout,
+  version,
+  outPath,
+  framesDir,
+  viewportCssW = VIEWPORT_CSS_W,
+  viewportCssH = VIEWPORT_CSS_H,
+  viewportScale = VIEWPORT_SCALE,
+  hideSidebar = false,
+  disableTools = false,
+  writeOutput = true,
+}) {
   const chromeBin = resolveChromeBinary();
   const externalUrl = url ? String(url).replace(/\/+$/, '') : '';
   if (!externalUrl && !fs.existsSync(binPath)) {
@@ -367,6 +398,7 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
   }
 
   const webuiCfg = cfg.webui || {};
+  const shouldDisableTools = Boolean(disableTools || webuiCfg.disableTools);
   const thinkBudget = String(webuiCfg.thinkBudget ?? '256');
   const prompts = Array.isArray(webuiCfg.prompts) && webuiCfg.prompts.length
     ? webuiCfg.prompts.map(String)
@@ -429,8 +461,8 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
       throw new Error(`Timed out waiting for Phollama serve readiness:\n${serverLogs.join('\n')}`);
     }
 
-    console.log(`[demo:webui] Launching headless Chrome (${VIEWPORT_CSS_W}x${VIEWPORT_CSS_H} @ ${VIEWPORT_SCALE}x)...`);
-    chromeSession = await launchChromePage(chromeBin, VIEWPORT_CSS_W, VIEWPORT_CSS_H, VIEWPORT_SCALE);
+    console.log(`[demo:webui] Launching headless Chrome (${viewportCssW}x${viewportCssH} @ ${viewportScale}x)...`);
+    chromeSession = await launchChromePage(chromeBin, viewportCssW, viewportCssH, viewportScale);
     const { cdp } = chromeSession;
 
     await cdp.call('Page.navigate', { url: `${baseUrl}/` });
@@ -456,6 +488,31 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
     }
     if (!uiReady) {
       throw new Error('Timed out waiting for Web UI online status & telemetry.');
+    }
+
+    if (hideSidebar) {
+      await evalJs(
+        cdp,
+        `(() => {
+          const btn = document.getElementById('toggleSidebarBtn');
+          const shell = document.getElementById('shell');
+          if (btn && shell && !shell.classList.contains('sidebar-hidden')) {
+            btn.click();
+          }
+        })()`,
+      );
+      await sleep(150);
+    }
+
+    if (shouldDisableTools) {
+      await evalJs(
+        cdp,
+        `(() => {
+          const btn = document.getElementById('presetDisableToolsBtn');
+          if (btn) btn.click();
+        })()`,
+      );
+      await sleep(150);
     }
 
     const telemetryState = {
@@ -727,7 +784,8 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
         serve_args: cleanServeArgs,
         flags: cleanServeArgs.join(' '),
         port,
-        viewport_css: { width: VIEWPORT_CSS_W, height: VIEWPORT_CSS_H, scale: VIEWPORT_SCALE },
+        viewport_css: { width: viewportCssW, height: viewportCssH, scale: viewportScale },
+        tools_disabled: shouldDisableTools,
         frames_dir: path.relative(path.dirname(outPath), framesDir) || '.',
         duration_ms: durationMs,
         recorded_at: new Date().toISOString(),
@@ -746,10 +804,12 @@ async function recordWebuiSession({ cfg, binPath, modelPath, modelLabel, serveAr
       frames,
     };
 
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(payload), 'utf8');
-    fs.renameSync(`${outPath}.tmp`, outPath);
-    console.log(`[demo:webui] Saved ${frames.length} frames (${(durationMs / 1000).toFixed(2)}s) to ${outPath}`);
+    if (writeOutput) {
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(payload), 'utf8');
+      fs.renameSync(`${outPath}.tmp`, outPath);
+      console.log(`[demo:webui] Saved ${frames.length} frames (${(durationMs / 1000).toFixed(2)}s) to ${outPath}`);
+    }
     return payload;
   } finally {
     captureActive = false;
@@ -1361,6 +1421,646 @@ window.__renderFrame = async (frameIndex) => {
 </html>`;
 }
 
+function buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noSummary }) {
+  const meta = recording.meta || {};
+  const left = recording.left || {};
+  const right = recording.right || {};
+  const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const modelLabel = String(meta.model_label || cfg.modelLabel || 'Muse-Glimmer-1.5-30B');
+  const leftLabel = String(meta.left_label || 'Baseline (--fast)');
+  const rightLabel = String(meta.right_label || 'Hyper-Fast (--hyper-fast · DFlash-2)');
+
+  const leftFramesDir = path.resolve(baseDir, left.meta?.frames_dir || '.');
+  const rightFramesDir = path.resolve(baseDir, right.meta?.frames_dir || '.');
+
+  const packFrames = (rec, dir) =>
+    (rec.frames || []).map((f) => ({
+      t_ms: Number(f.t_ms || 0),
+      url: pathToFileURL(path.resolve(dir, f.file)).href,
+      live_tps: Number(f.live_tps || 0),
+      phase: String(f.phase || 'idle'),
+    }));
+
+  const leftTurns = Array.isArray(left.turns) ? left.turns : [];
+  const rightTurns = Array.isArray(right.turns) ? right.turns : [];
+  const nTurns = Math.min(leftTurns.length, rightTurns.length);
+
+  // Build strict 1.0x real-time turn-synchronized timeline segments
+  const segments = [];
+  let cursorMs = 0;
+  segments.push({ kind: 'intro', v0: cursorMs, v1: cursorMs + 700, l0: 0, l1: 0, r0: 0, r1: 0, turnIdx: -1 });
+  cursorMs += 700;
+
+  for (let i = 0; i < nTurns; i += 1) {
+    const lt = leftTurns[i];
+    const rt = rightTurns[i];
+    const l0 = Math.max(0, Number(lt.type_start_ms || 0) - 80);
+    const r0 = Math.max(0, Number(rt.type_start_ms || 0) - 80);
+    const lEnd = Math.min(Number(left.meta?.duration_ms || lt.done_ms + 800), Number(lt.done_ms || 0) + 550);
+    const rEnd = Math.min(Number(right.meta?.duration_ms || rt.done_ms + 800), Number(rt.done_ms || 0) + 550);
+    const lSpan = Math.max(500, lEnd - l0);
+    const rSpan = Math.max(500, rEnd - r0);
+    const segDur = Math.max(lSpan, rSpan) + 750;
+    const lGenSec = Math.max(0.1, (Number(lt.done_ms || 0) - Number(lt.submit_ms || 0)) / 1000);
+    const rGenSec = Math.max(0.1, (Number(rt.done_ms || 0) - Number(rt.submit_ms || 0)) / 1000);
+    segments.push({
+      kind: 'turn',
+      turnIdx: i,
+      v0: cursorMs,
+      v1: cursorMs + segDur,
+      l0,
+      l1: lEnd,
+      r0,
+      r1: rEnd,
+      lDoneOff: Math.max(0, Number(lt.done_ms || 0) - l0),
+      rDoneOff: Math.max(0, Number(rt.done_ms || 0) - r0),
+      lGenSec,
+      rGenSec,
+      lTps: Number(lt.decode_tps || 0),
+      rTps: Number(rt.decode_tps || 0),
+      lSpec: Number(lt.spec_pct || 0),
+      rSpec: Number(rt.spec_pct || 0),
+    });
+    cursorMs += segDur;
+  }
+  const totalVideoMs = cursorMs + 450;
+
+  const lm = left.metrics || {};
+  const rm = right.metrics || {};
+  const lAvg = Number(lm.avg_decode_tps || 0);
+  const rAvg = Number(rm.avg_decode_tps || 0);
+  const ratio = lAvg > 0 && rAvg > 0 ? rAvg / lAvg : 0;
+
+  const fmtRange = (rec) => {
+    const vals = (rec.turns || []).map((t) => Number(t.decode_tps || 0)).filter((v) => v > 0);
+    if (!vals.length) return '0.0 tok/s';
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    return vals.length >= 2 && Math.abs(hi - lo) >= 0.05
+      ? `${lo.toFixed(1)} to ${hi.toFixed(1)} tok/s`
+      : `${hi.toFixed(2)} tok/s`;
+  };
+  const fmtMem = (m) =>
+    Number(m.swap_delta || 0) === 0
+      ? `${Number(m.process_mem_gib || 0).toFixed(2)} GiB · Swap 0`
+      : `${Number(m.process_mem_gib || 0).toFixed(2)} GiB · Swap ${m.swap_delta}`;
+
+  const sumCfg = (cfg.webui && cfg.webui.summary) || cfg.summary || {};
+  const tplVars = {
+    version: ver,
+    modelLabel,
+    left_range: fmtRange(left),
+    right_range: fmtRange(right),
+    left_avg: `${lAvg.toFixed(2)} tok/s`,
+    right_avg: `${rAvg.toFixed(2)} tok/s`,
+    left_mem: fmtMem(lm),
+    right_mem: fmtMem(rm),
+    right_spec: `${Number(rm.overall_spec_pct || 0).toFixed(1)}% Spec`,
+    speedup: ratio > 0 ? `${ratio.toFixed(2)}x FASTER` : 'HYPER-FAST',
+  };
+  const summaryTitle = applyTemplate(
+    sumCfg.title || 'Phollama v{version} · {modelLabel}: --fast vs --hyper-fast',
+    tplVars,
+  );
+  const summarySubtitle = applyTemplate(
+    sumCfg.subtitle || 'Apple M1 Pro (32 GiB Unified Memory) · External USB SSD + Local NVMe Cache',
+    tplVars,
+  );
+  const summaryInstall = applyTemplate(
+    sumCfg.installCommand || 'curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh',
+    tplVars,
+  );
+  const rawRows = Array.isArray(sumCfg.rows) && sumCfg.rows.length
+    ? sumCfg.rows
+    : [
+        { label: leftLabel, speed: '{left_avg}', detail: '{left_mem}', highlight: false },
+        { label: `${rightLabel} (Web UI)`, speed: '{right_avg}', detail: '{right_mem} · {right_spec}', highlight: true },
+      ];
+  const summaryRowsHtml = rawRows
+    .map((r) => {
+      const lbl = escapeHtml(applyTemplate(r.label, tplVars));
+      const spd = escapeHtml(applyTemplate(r.speed, tplVars));
+      const dtl = escapeHtml(applyTemplate(r.detail, tplVars));
+      return `<div class="sum-row sum-item${r.highlight ? ' highlight' : ''}">
+        <span>${lbl}</span>
+        <span class="sum-num">${spd}</span>
+        <span class="sum-detail">${dtl}</span>
+      </div>`;
+    })
+    .join('\n');
+
+  const toolsOff = Boolean(meta.tools_disabled || (cfg.webui && cfg.webui.disableTools));
+  const customFooterNote = cfg.webui && cfg.webui.compare && cfg.webui.compare.footerNote
+    ? String(cfg.webui.compare.footerNote)
+    : (toolsOff
+        ? 'Identical prompts · Tools OFF · 1.0x unedited real-time playback · Swap 0'
+        : 'Identical prompts · 1.0x unedited real-time playback · Swap 0');
+
+  const payload = {
+    version: ver,
+    fps: VIDEO_FPS,
+    totalVideoMs,
+    summarySec: noSummary ? 0 : SUMMARY_CARD_SEC,
+    xfadeSec: XFADE_SEC,
+    segments,
+    nTurns,
+    leftFrames: packFrames(left, leftFramesDir),
+    rightFrames: packFrames(right, rightFramesDir),
+    summaryBadge: tplVars.speedup,
+  };
+  const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${fontFaceCss()}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    overflow: hidden;
+    background: #050811;
+    color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage {
+    position: relative;
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    background: radial-gradient(circle at 75% 18%, rgba(16, 185, 129, 0.14), transparent 44%),
+                radial-gradient(circle at 20% 82%, rgba(56, 189, 248, 0.10), transparent 42%),
+                #050811;
+    display: flex;
+    flex-direction: column;
+  }
+  .top-banner {
+    height: 70px;
+    flex-shrink: 0;
+    padding: 0 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid #1e293b;
+    background: rgba(9, 13, 24, 0.85);
+  }
+  .tb-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .tb-brand {
+    font-size: 24px;
+    font-weight: 700;
+    color: #f8fafc;
+    letter-spacing: -0.02em;
+  }
+  .tb-sep { color: #475569; font-size: 20px; }
+  .tb-model {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 19px;
+    font-weight: 600;
+    color: #38bdf8;
+  }
+  .tb-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .pill {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 14px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: #111827;
+    border: 1px solid #334155;
+    border-radius: 999px;
+    padding: 6px 14px;
+    white-space: nowrap;
+  }
+  .pill-clock { color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); }
+  .pill-turn { color: #e2e8f0; }
+  .pill-tps { color: #94a3b8; font-size: 13.5px; padding: 4px 11px; }
+  .pill-tps.active-left {
+    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  .pill-tps.active-right {
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.45);
+  }
+  .panes {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    padding: 16px 36px 0;
+  }
+  .win {
+    width: 912px;
+    height: 912px;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #0b1120;
+    border: 1.5px solid #273449;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .win.win-right {
+    border-color: rgba(52, 211, 153, 0.55);
+    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25), 0 18px 40px rgba(0, 0, 0, 0.45);
+  }
+  .win.win-left {
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+  }
+  .win-head {
+    height: 50px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: #0f172a;
+    border-bottom: 1px solid #273449;
+  }
+  .win-head-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .dots { display: flex; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .dot.r { background: #e06c75; }
+  .dot.y { background: #e5c07b; }
+  .dot.g { background: #98c379; }
+  .win-label {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 14px;
+    font-weight: 700;
+    color: #e2e8f0;
+  }
+  .win-right .win-label { color: #34d399; }
+  .win-viewport {
+    position: relative;
+    width: 912px;
+    height: 862px;
+    background: #0b1120;
+    overflow: hidden;
+  }
+  .win-viewport img {
+    display: block;
+    width: 912px;
+    height: 862px;
+    object-fit: contain;
+    background: #0b1120;
+  }
+  .done-badge {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    padding: 10px 18px;
+    border-radius: 12px;
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 16px;
+    font-weight: 700;
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.15s ease;
+    pointer-events: none;
+  }
+  .done-badge.left {
+    color: #e0f2fe;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1.5px solid #38bdf8;
+  }
+  .done-badge.right {
+    color: #ecfdf5;
+    background: rgba(6, 78, 59, 0.94);
+    border: 1.5px solid #34d399;
+    box-shadow: 0 0 24px rgba(16, 185, 129, 0.35);
+  }
+  .footer-bar {
+    height: 82px;
+    flex-shrink: 0;
+    padding: 0 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 15px;
+    color: #94a3b8;
+  }
+  .footer-hw {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 14px;
+    color: #94a3b8;
+  }
+  .footer-note {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 14px;
+    color: #34d399;
+    font-weight: 600;
+  }
+  .summary-layer {
+    position: absolute;
+    inset: 0;
+    background: #0b1120;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 30;
+  }
+  .sum-badge {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 20px;
+    font-weight: 700;
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1.5px solid #34d399;
+    border-radius: 999px;
+    padding: 8px 22px;
+    margin-bottom: 18px;
+  }
+  .sum-title {
+    font-size: 44px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #f8fafc;
+    margin-bottom: 10px;
+    text-align: center;
+  }
+  .sum-sub {
+    font-size: 21px;
+    color: #94a3b8;
+    margin-bottom: 32px;
+    text-align: center;
+  }
+  .sum-row {
+    display: grid;
+    grid-template-columns: 740px 280px 440px;
+    align-items: center;
+    width: 1520px;
+    height: 70px;
+    margin-bottom: 12px;
+    padding: 0 28px;
+    border-radius: 12px;
+    background: #111827;
+    border: 2px solid #273449;
+    font-size: 22px;
+    color: #e2e8f0;
+  }
+  .sum-row.head {
+    height: 44px;
+    background: transparent;
+    border-color: transparent;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #64748b;
+    margin-bottom: 6px;
+  }
+  .sum-row.highlight {
+    background: rgba(52, 211, 153, 0.12);
+    border-color: #34d399;
+  }
+  .sum-num {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-weight: 700;
+    font-size: 26px;
+  }
+  .sum-row.highlight .sum-num { color: #34d399; }
+  .sum-detail {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 19px;
+    color: #94a3b8;
+  }
+  .sum-install {
+    margin-top: 24px;
+    padding: 16px 28px;
+    border-radius: 12px;
+    background: #111827;
+    border: 1px solid #273449;
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 20px;
+    color: #38bdf8;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="top-banner">
+      <div class="tb-left">
+        <div class="tb-brand">Phollama v${escapeHtml(ver)}</div>
+        <div class="tb-sep">|</div>
+        <div class="tb-model">${escapeHtml(modelLabel)} · Side-by-Side</div>
+      </div>
+      <div class="tb-right">
+        <div class="pill pill-turn" id="pill-turn">READY</div>
+        <div class="pill pill-clock" id="pill-clock">1.0x REAL-TIME · 00.0s</div>
+      </div>
+    </div>
+
+    <div class="panes">
+      <div class="win win-left">
+        <div class="win-head">
+          <div class="win-head-left">
+            <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
+            <div class="win-label">${escapeHtml(leftLabel)}</div>
+          </div>
+          <div class="pill pill-tps" id="tps-left">READY</div>
+        </div>
+        <div class="win-viewport">
+          <img id="img-left" alt="Baseline" />
+          <div class="done-badge left" id="done-left"></div>
+        </div>
+      </div>
+
+      <div class="win win-right">
+        <div class="win-head">
+          <div class="win-head-left">
+            <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
+            <div class="win-label">${escapeHtml(rightLabel)}</div>
+          </div>
+          <div class="pill pill-tps" id="tps-right">READY</div>
+        </div>
+        <div class="win-viewport">
+          <img id="img-right" alt="Hyper-Fast" />
+          <div class="done-badge right" id="done-right"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer-bar">
+      <div class="footer-hw">Apple M1 Pro (32 GiB Unified Memory) · External USB SSD + Local NVMe Cache</div>
+      <div class="footer-note">${escapeHtml(customFooterNote)}</div>
+    </div>
+
+    <div class="summary-layer" id="summary-layer">
+      <div class="sum-badge sum-item">${escapeHtml(tplVars.speedup)}</div>
+      <div class="sum-title sum-item">${escapeHtml(summaryTitle)}</div>
+      <div class="sum-sub sum-item">${escapeHtml(summarySubtitle)}</div>
+      <div class="sum-row head sum-item">
+        <span>Configuration</span>
+        <span>Decode Speed</span>
+        <span>Footprint / Spec</span>
+      </div>
+      ${summaryRowsHtml}
+      <div class="sum-install sum-item">${escapeHtml(summaryInstall)}</div>
+    </div>
+  </div>
+<script>
+const DATA = ${payloadJson};
+const imgLeft = document.getElementById('img-left');
+const imgRight = document.getElementById('img-right');
+const tpsLeft = document.getElementById('tps-left');
+const tpsRight = document.getElementById('tps-right');
+const doneLeft = document.getElementById('done-left');
+const doneRight = document.getElementById('done-right');
+const pillTurn = document.getElementById('pill-turn');
+const pillClock = document.getElementById('pill-clock');
+const summaryLayer = document.getElementById('summary-layer');
+const summaryItems = Array.from(document.querySelectorAll('.sum-item'));
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const easeOutCubic = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+
+const frameAt = (arr, tMs) => {
+  if (!arr.length) return null;
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (arr[mid].t_ms <= tMs) lo = mid;
+    else hi = mid - 1;
+  }
+  return arr[lo];
+};
+
+const segmentAt = (vMs) => {
+  for (let i = 0; i < DATA.segments.length; i += 1) {
+    const s = DATA.segments[i];
+    if (vMs >= s.v0 && vMs <= s.v1) return s;
+  }
+  return DATA.segments[DATA.segments.length - 1];
+};
+
+const applySummaryReveal = (sec) => {
+  for (let i = 0; i < summaryItems.length; i += 1) {
+    const local = easeOutCubic((sec - i * 0.06) / 0.28);
+    const el = summaryItems[i];
+    el.style.opacity = String(local);
+    el.style.transform = 'translateY(' + ((1 - local) * 10).toFixed(2) + 'px)';
+  }
+};
+
+const mainFrames = Math.ceil((DATA.totalVideoMs / 1000) * DATA.fps);
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
+window.__totalFrames = mainFrames + summaryFrames;
+
+let loadedLeft = '';
+let loadedRight = '';
+
+const setTpsPill = (el, fr, activeCls) => {
+  const tps = fr ? Number(fr.live_tps || 0) : 0;
+  const phase = fr ? String(fr.phase || 'idle') : 'idle';
+  if (tps > 0.1) {
+    el.textContent = tps.toFixed(1) + ' tok/s';
+    el.className = 'pill pill-tps ' + activeCls;
+  } else if (phase === 'prefill') {
+    el.textContent = 'PREFILL...';
+    el.className = 'pill pill-tps';
+  } else {
+    el.textContent = 'READY';
+    el.className = 'pill pill-tps';
+  }
+};
+
+window.__renderFrame = async (frameIndex) => {
+  if (frameIndex < mainFrames) {
+    const vMs = Math.min(DATA.totalVideoMs, Math.round((frameIndex / DATA.fps) * 1000));
+    const seg = segmentAt(vMs);
+    const local = Math.max(0, vMs - seg.v0);
+    const lt = Math.min(seg.l1, seg.l0 + local);
+    const rt = Math.min(seg.r1, seg.r0 + local);
+
+    const fl = frameAt(DATA.leftFrames, lt);
+    const fr = frameAt(DATA.rightFrames, rt);
+    if (fl && fl.url && fl.url !== loadedLeft) {
+      imgLeft.src = fl.url;
+      loadedLeft = fl.url;
+      try { await imgLeft.decode(); } catch (_) {}
+    }
+    if (fr && fr.url && fr.url !== loadedRight) {
+      imgRight.src = fr.url;
+      loadedRight = fr.url;
+      try { await imgRight.decode(); } catch (_) {}
+    }
+
+    pillClock.textContent = '1.0x REAL-TIME · ' + (vMs / 1000).toFixed(1).padStart(4, '0') + 's';
+    if (seg.kind === 'turn') {
+      pillTurn.textContent = 'TURN ' + (seg.turnIdx + 1) + ' / ' + DATA.nTurns;
+      setTpsPill(tpsLeft, fl, 'active-left');
+      setTpsPill(tpsRight, fr, 'active-right');
+
+      const lDone = local >= seg.lDoneOff;
+      const rDone = local >= seg.rDoneOff;
+      if (lDone) {
+        doneLeft.textContent = 'DONE ' + seg.lGenSec.toFixed(1) + 's · ' + seg.lTps.toFixed(1) + ' tok/s';
+        doneLeft.style.opacity = '1';
+        doneLeft.style.transform = 'translateY(0)';
+      } else {
+        doneLeft.style.opacity = '0';
+      }
+      if (rDone) {
+        const sp = seg.lGenSec / Math.max(0.1, seg.rGenSec);
+        const fasterTag = sp >= 1.05 ? ' · ' + sp.toFixed(2) + 'x FASTER' : '';
+        doneRight.textContent = 'DONE ' + seg.rGenSec.toFixed(1) + 's · ' + seg.rTps.toFixed(1) + ' tok/s' + fasterTag;
+        doneRight.style.opacity = '1';
+        doneRight.style.transform = 'translateY(0)';
+      } else {
+        doneRight.style.opacity = '0';
+      }
+    } else {
+      pillTurn.textContent = 'READY';
+      doneLeft.style.opacity = '0';
+      doneRight.style.opacity = '0';
+      tpsLeft.textContent = 'READY';
+      tpsLeft.className = 'pill pill-tps';
+      tpsRight.textContent = 'READY';
+      tpsRight.className = 'pill pill-tps';
+    }
+
+    if (xfadeFrames > 0 && frameIndex >= mainFrames - xfadeFrames) {
+      const alpha = easeOutCubic((frameIndex - (mainFrames - xfadeFrames)) / xfadeFrames);
+      summaryLayer.style.opacity = String(alpha);
+      applySummaryReveal(alpha * 0.25);
+    } else {
+      summaryLayer.style.opacity = '0';
+    }
+    return;
+  }
+
+  summaryLayer.style.opacity = '1';
+  const sumSec = (frameIndex - mainFrames) / DATA.fps;
+  applySummaryReveal(0.25 + sumSec);
+  pillClock.textContent = '1.0x VERIFIED';
+  pillTurn.textContent = DATA.summaryBadge;
+};
+</script>
+</body>
+</html>`;
+}
+
 async function encodeGifPass(ffmpeg, mp4Path, gifPath, width, height, fps, maxColors) {
   await execFileAsync(
     ffmpeg,
@@ -1379,7 +2079,7 @@ async function encodeGifPass(ffmpeg, mp4Path, gifPath, width, height, fps, maxCo
   return fs.statSync(gifPath).size;
 }
 
-async function renderWebuiVideo({ recording, cfg, version, framesDir, mp4Path, gifPath, updateReadmeGif, noSummary }) {
+async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, mp4Path, gifPath, updateReadmeGif, noSummary }) {
   const chromeBin = resolveChromeBinary();
   const ffmpeg = resolveFfmpegBinary();
 
@@ -1387,7 +2087,11 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, mp4Path, g
   const htmlPath = path.join(workRoot, 'compositor.html');
   const tmpMp4 = path.join(workRoot, 'output.mp4');
   const tmpGif = path.join(workRoot, 'output.gif');
-  fs.writeFileSync(htmlPath, buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary }), 'utf8');
+  const isCompare = recording?.meta?.mode === 'webui-compare';
+  const html = isCompare
+    ? buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
+    : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
+  fs.writeFileSync(htmlPath, html, 'utf8');
 
   let chromeSession;
   let ffmpegChild;
@@ -1510,9 +2214,95 @@ async function main() {
   const mp4Path = path.resolve(args.mp4 || `dist/demo/phollama-v${ver}-webui.mp4`);
   const gifPath = path.resolve(args.gif || `dist/demo/phollama-v${ver}-webui.gif`);
 
+  const cmpCfg = cfg.webui && cfg.webui.compare ? cfg.webui.compare : null;
+  const hasCompare = Boolean(args.compareServeArgs || (cmpCfg && cmpCfg.leftServeArgs));
+
   let recording;
   if (args.renderOnly) {
     recording = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+  } else if (hasCompare) {
+    const modelPath = args.model || String(cfg.model || '/Volumes/SP_SSD_1TB/models/Muse-Glimmer-1.5-30B');
+    const modelLabel = args.modelLabel || String(cfg.modelLabel || deriveShortModel(modelPath));
+    const leftServeArgs = args.compareServeArgs
+      ? splitShellArgs(args.compareServeArgs)
+      : (Array.isArray(cmpCfg?.leftServeArgs) ? cmpCfg.leftServeArgs.map(String) : splitShellArgs(String(cmpCfg?.leftServeArgs || '--fast')));
+    let rightServeArgs;
+    if (args.serveArgs) {
+      rightServeArgs = splitShellArgs(args.serveArgs);
+    } else if (cmpCfg && cmpCfg.rightServeArgs) {
+      rightServeArgs = Array.isArray(cmpCfg.rightServeArgs) ? cmpCfg.rightServeArgs.map(String) : splitShellArgs(String(cmpCfg.rightServeArgs));
+    } else if (Array.isArray(cfg.serveArgs)) {
+      rightServeArgs = cfg.serveArgs.map(String);
+    } else if (typeof cfg.serveArgs === 'string') {
+      rightServeArgs = splitShellArgs(cfg.serveArgs);
+    } else {
+      rightServeArgs = ['--hyper-fast'];
+    }
+    const leftLabel = args.compareLeftLabel || String(cmpCfg?.leftLabel || 'Baseline (--fast)');
+    const rightLabel = args.compareRightLabel || String(cmpCfg?.rightLabel || 'Hyper-Fast (--hyper-fast · DFlash-2)');
+
+    const leftFramesDir = `${framesDir}-left`;
+    const rightFramesDir = `${framesDir}-right`;
+    console.log(`[demo:webui] Compare 1/2 LEFT (${leftLabel}): ${leftServeArgs.join(' ')}`);
+    const leftRec = await recordWebuiSession({
+      cfg,
+      binPath: path.resolve(args.bin),
+      modelPath,
+      modelLabel,
+      serveArgs: leftServeArgs,
+      port: args.port,
+      url: '',
+      turnTimeout: args.turnTimeout,
+      version: ver,
+      outPath,
+      framesDir: leftFramesDir,
+      viewportCssW: 1100,
+      viewportCssH: 1040,
+      viewportScale: 1.0,
+      hideSidebar: true,
+      disableTools: args.disableTools,
+      writeOutput: false,
+    });
+    await sleep(2000);
+    console.log(`[demo:webui] Compare 2/2 RIGHT (${rightLabel}): ${rightServeArgs.join(' ')}`);
+    const rightRec = await recordWebuiSession({
+      cfg,
+      binPath: path.resolve(args.bin),
+      modelPath,
+      modelLabel,
+      serveArgs: rightServeArgs,
+      port: args.port,
+      url: '',
+      turnTimeout: args.turnTimeout,
+      version: ver,
+      outPath,
+      framesDir: rightFramesDir,
+      viewportCssW: 1100,
+      viewportCssH: 1040,
+      viewportScale: 1.0,
+      hideSidebar: true,
+      disableTools: args.disableTools,
+      writeOutput: false,
+    });
+
+    recording = {
+      meta: {
+        mode: 'webui-compare',
+        version: rightRec.meta.version || leftRec.meta.version || ver,
+        model: modelPath,
+        model_label: modelLabel,
+        left_label: leftLabel,
+        right_label: rightLabel,
+        tools_disabled: Boolean(args.disableTools || cfg.webui?.disableTools),
+        recorded_at: new Date().toISOString(),
+      },
+      left: leftRec,
+      right: rightRec,
+    };
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(recording), 'utf8');
+    fs.renameSync(`${outPath}.tmp`, outPath);
+    console.log(`[demo:webui] Saved compare recording to ${outPath}`);
   } else {
     const modelPath = args.model || String(cfg.model || '/Volumes/AI/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b');
     const modelLabel = args.modelLabel || String(cfg.modelLabel || deriveShortModel(modelPath));
@@ -1539,6 +2329,7 @@ async function main() {
       version: ver,
       outPath,
       framesDir,
+      disableTools: args.disableTools,
     });
   }
 
@@ -1551,6 +2342,7 @@ async function main() {
     cfg,
     version: ver,
     framesDir: resolvedFramesDir,
+    baseDir: path.dirname(outPath),
     mp4Path,
     gifPath,
     updateReadmeGif: args.updateReadmeGif,

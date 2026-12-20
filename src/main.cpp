@@ -328,6 +328,8 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--spec-draft-max" && i + 1 < argc) {
         lopts.spec_draft_max = static_cast<uint32_t>(std::stoul(argv[++i]));
+        lopts.spec_draft_max_explicit = true;
+        if (explicit_opts) explicit_opts->spec_draft_max = true;
         return true;
     }
     if (arg == "--spec-ngram-min" && i + 1 < argc) {
@@ -340,6 +342,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--draft-model" && i + 1 < argc) {
         lopts.draft_model_path = argv[++i];
+        if (explicit_opts) explicit_opts->draft_model_path = true;
         return true;
     }
     if (arg == "--draft-gpu-layers" && i + 1 < argc) {
@@ -387,6 +390,19 @@ bool try_parse_engine_opt(int& i,
         return true;
     }
     if (arg == "--fast") {
+        if (!explicit_opts || !explicit_opts->dense_quant) {
+            lopts.dense_quant = "q4_0";
+        }
+        if (explicit_opts) explicit_opts->dense_quant = true;
+        if ((!explicit_opts || !explicit_opts->moe_quant) &&
+            (lopts.moe_quant.empty() || lopts.moe_quant == "none")) {
+            lopts.moe_quant = "auto";
+        }
+        return true;
+    }
+    if (arg == "--hyper-fast") {
+        lopts.hyper_fast = true;
+        if (explicit_opts) explicit_opts->hyper_fast = true;
         if (!explicit_opts || !explicit_opts->dense_quant) {
             lopts.dense_quant = "q4_0";
         }
@@ -547,7 +563,7 @@ Usage:
                  [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>] [--spec-draft-max <n>]
                  [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-cpu-share <0..1>]
                  [--moe-quant <none|auto|mixed|q4_0|iq3_xxs|q2_k|q3_k|iq2_s|iq2_xs|iq2_xxs|q2_0>]
-                 [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
+                 [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
@@ -570,18 +586,18 @@ Usage:
                [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
-               [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
+               [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]
                [--ctx-size <n>] [--gpu-layers <n>]
   Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
-  Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>]
+  Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>] [--fast] [--hyper-fast]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--cache-type-k <dtype>]
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>] [--cpu-moe] [--moe-quant <mode>]
-                 [--moe-cache-mib <mib>] [--moe-cache-aware] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast]
+                 [--moe-cache-mib <mib>] [--moe-cache-aware] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
   Phollama update [--check] [--version <tag>] [--force] [--target <path>]

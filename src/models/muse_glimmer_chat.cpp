@@ -11,6 +11,7 @@ public:
     bool wraps_tool_response_as_user() const override { return false; }
 
     std::string_view close_think_tag() const override { return "<|eom|>"; }
+    std::string_view post_think_close_suffix() const override { return "<|start|>assistant to=user<|message|>"; }
 
     std::string format_fallback_chat(const std::vector<OwnedChatMessage>& owned,
                                      std::string_view chat_template,

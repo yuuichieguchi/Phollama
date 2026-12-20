@@ -901,6 +901,17 @@ bool LlamaEngine::prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, v
 
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
+    if (opts_.hyper_fast && opts_.draft_model_path.empty()) {
+        std::string auto_draft = resolve_hyper_fast_companion_draft(model_path, /*allow_pull=*/true, opts_.verbose);
+        if (!auto_draft.empty()) {
+            opts_.draft_model_path = std::move(auto_draft);
+            if (!is_quiet_log()) {
+                std::fprintf(stderr, "[phollama] --hyper-fast: paired companion DFlash2 draft '%s'\n",
+                             opts_.draft_model_path.c_str());
+                std::fflush(stderr);
+            }
+        }
+    }
     if (!opts_.draft_model_path.empty()) {
         PhollamaStat st {};
         if (phollama_stat(opts_.draft_model_path.c_str(), &st) != 0) {
@@ -908,6 +919,43 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
     }
     ensure_llama_backend(opts_.verbose);
+
+    auto is_dflash_draft_model_path = [](const std::string& draft_path) -> bool {
+        if (draft_path.empty()) return false;
+        try {
+            const ModelFormat dfmt = detect_model_format(draft_path);
+            std::string gguf_path;
+            if (dfmt == ModelFormat::SafeTensors) {
+                return safetensors_is_dflash_draft(draft_path);
+            }
+            if (dfmt == ModelFormat::OllamaManifest) {
+                OllamaManifestInfo dmi;
+                if (!parse_ollama_manifest(draft_path, dmi, nullptr)) {
+                    return false;
+                }
+                if (!dmi.is_gguf) {
+                    return safetensors_is_dflash_draft(draft_path);
+                }
+                gguf_path = dmi.gguf_blob_path;
+            } else if (dfmt == ModelFormat::Gguf) {
+                gguf_path = draft_path;
+            }
+            if (!gguf_path.empty()) {
+                struct gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+                struct gguf_context* gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+                if (!gctx) return false;
+                const int64_t aid = gguf_find_key(gctx, "general.architecture");
+                const bool is_df = (aid >= 0 && gguf_get_kv_type(gctx, aid) == GGUF_TYPE_STRING &&
+                                    std::string(gguf_get_val_str(gctx, aid)) == "dflash");
+                gguf_free(gctx);
+                return is_df;
+            }
+        } catch (...) {
+        }
+        return false;
+    };
+    const bool want_dflash_external =
+        !opts_.draft_model_path.empty() && is_dflash_draft_model_path(opts_.draft_model_path);
 
     std::string resolved_moe_quant = "none";
     if (!normalize_moe_quant_mode(opts_.moe_quant, resolved_moe_quant)) {
@@ -1053,6 +1101,21 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             uma_budget.n_batch = (opts_.n_batch > 0) ? opts_.n_batch : 512u;
             uma_budget.type_k = static_cast<uint32_t>(req_type_k);
             uma_budget.type_v = static_cast<uint32_t>(req_type_v);
+            if (!opts_.draft_model_path.empty()) {
+                uint64_t est_draft_bytes = 0;
+                const ModelFormat dfmt = detect_model_format(opts_.draft_model_path);
+                if (dfmt == ModelFormat::Gguf) {
+                    est_draft_bytes = get_file_size_bytes(opts_.draft_model_path);
+                } else {
+                    try {
+                        est_draft_bytes = probe_model_metadata(opts_.draft_model_path).weight_bytes / 2ULL;
+                    } catch (...) {
+                    }
+                }
+                if (est_draft_bytes > 0) {
+                    uma_budget.external_reserve_bytes = est_draft_bytes + (384ULL << 20);
+                }
+            }
         }
     }
 #endif
@@ -1214,11 +1277,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     };
 
     uint32_t req_rs_seq = compute_req_rs_seq(model_);
-    // When unmasked NextN or DSpark device layer-inp embeddings are active, keep n_batch bounded
-    // to target_batch so every forward pass stays <= 1 ubatch and preserves device buffer alignment.
-    uint32_t logical_batch = (req_rs_seq > 0 && (llama_model_n_layer_nextn(model_) > 0 || want_dspark_native))
-                                 ? target_batch
-                                 : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
+    // When unmasked NextN, DSpark, or external DFlash/DFlash2 device layer-inp embeddings are active,
+    // keep n_batch bounded to target_batch so every forward pass stays <= 1 ubatch and saves unused logits memory.
+    uint32_t logical_batch =
+        (want_dflash_external || want_dspark_native ||
+         (req_rs_seq > 0 && llama_model_n_layer_nextn(model_) > 0))
+            ? target_batch
+            : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
 
     uint32_t optimal_thr = detect_optimal_cpu_threads();
     uint32_t n_thr = (opts_.n_threads > 0) ? opts_.n_threads : optimal_thr;
@@ -1819,6 +1884,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                         int bs = std::atoi(meta_buf);
                         if (bs >= 2) dspark_block_size_ = static_cast<uint32_t>(bs);
                     }
+                    if (!draft_is_dspark_ && !opts_.spec_draft_max_explicit) {
+                        if (draft_is_dflash2_) {
+                            opts_.spec_draft_max = std::min<uint32_t>(7u, std::max<uint32_t>(1u, dspark_block_size_ - 1u));
+                        } else if (dspark_block_size_ > 13u) {
+                            opts_.spec_draft_max = dspark_block_size_ - 1u;
+                        }
+                    }
                     dspark_sample_from_anchor_ = draft_is_dspark_;
                     if (draft_is_dspark_ &&
                         llama_model_meta_val_str(draft_model_, "dflash.sample_from_anchor", meta_buf, sizeof(meta_buf)) >= 0) {
@@ -1872,7 +1944,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             dspark_p_min_ = std::clamp(std::strtof(env_pm, nullptr), 0.0f, 0.99f);
                         } else {
                             dspark_p_min_explicit_ = false;
-                            dspark_p_min_ = 0.0f;
+                            dspark_p_min_ = (opts_.hyper_fast && draft_is_dflash2_ && dflash2_selector_top_k_ >= 8)
+                                ? 0.45f
+                                : 0.0f;
                         }
                     }
 
@@ -2095,6 +2169,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["spec_ngram"] = opts_.spec_ngram;
     extra["spec_draft_model"] = opts_.draft_model_path;
     extra["spec_draft_max"] = static_cast<int64_t>(opts_.spec_draft_max);
+    extra["hyper_fast"] = opts_.hyper_fast;
     extra["mtp_enabled"] = (mtp_ctx_ != nullptr) || draft_is_dflash_family_;
     if (draft_is_dflash_family_) {
         extra["dflash_variant"] = draft_is_dspark_ ? "dspark" : (draft_is_dflash2_ ? "dflash2" : "dflash");
@@ -4121,7 +4196,9 @@ void LlamaEngine::scheduler_loop() const {
             if (env_max != nullptr && *env_max != '\0') {
                 const int v = std::atoi(env_max);
                 if (v >= 0) {
-                    wanted = std::min<uint32_t>(wanted, static_cast<uint32_t>(v));
+                    wanted = (r.params.spec_n_draft < 0)
+                                 ? std::min<uint32_t>(static_cast<uint32_t>(v), ds_cap)
+                                 : std::min<uint32_t>(wanted, static_cast<uint32_t>(v));
                 }
             }
         }
@@ -4765,11 +4842,26 @@ void LlamaEngine::scheduler_loop() const {
                 int best_hybrid_radix_idx = -1;
                 size_t best_prefix = 0;
 
+                const bool require_live_dflash_donor =
+                    draft_is_dflash_family_ && draft_mem != nullptr && dspark_swa_win_ == 0;
                 if (opts_.enable_prefix_cache && supports_partial_seq_rm_) {
                     // 1. Search all slots (BOTH idle AND currently active/generating slots!)
                     for (size_t i = 0; i < slots_.size(); ++i) {
                         if (slots_[i].cached_tokens.empty()) continue;
+                        if (require_live_dflash_donor &&
+                            (!slots_[i].dspark_synced || slots_[i].draft_cached_tokens.empty())) {
+                            continue;
+                        }
                         size_t lcp = longest_common_prefix(slots_[i].cached_tokens, next_req->prompt);
+                        if (require_live_dflash_donor) {
+                            lcp = std::min(lcp, slots_[i].draft_cached_tokens.size());
+                            if (lcp > 0 &&
+                                !std::equal(next_req->prompt.begin(),
+                                            next_req->prompt.begin() + static_cast<ptrdiff_t>(lcp),
+                                            slots_[i].draft_cached_tokens.begin())) {
+                                continue;
+                            }
+                        }
                         if (lcp == next_req->prompt.size() && lcp > 0) --lcp;
                         if (lcp > best_prefix || (lcp == best_prefix && lcp > 0 && !slots_[i].req && best_same_free_slot < 0)) {
                             best_prefix = lcp;
@@ -4779,16 +4871,18 @@ void LlamaEngine::scheduler_loop() const {
                             best_radix_idx = -1;
                         }
                     }
-                    // 2. Search virtual Radix Prefix Cache snapshots
-                    for (size_t r = 0; r < radix_entries_.size(); ++r) {
-                        size_t lcp = longest_common_prefix(radix_entries_[r].tokens, next_req->prompt);
-                        if (lcp == next_req->prompt.size() && lcp > 0) --lcp;
-                        if (lcp > best_prefix) {
-                            best_prefix = lcp;
-                            best_src_seq_id = radix_entries_[r].seq_id;
-                            best_same_free_slot = -1;
-                            best_src_slot_idx = -1;
-                            best_radix_idx = static_cast<int>(r);
+                    // 2. Search virtual Radix Prefix Cache snapshots (skip for full-context DFlash without draft KV snapshot)
+                    if (!require_live_dflash_donor) {
+                        for (size_t r = 0; r < radix_entries_.size(); ++r) {
+                            size_t lcp = longest_common_prefix(radix_entries_[r].tokens, next_req->prompt);
+                            if (lcp == next_req->prompt.size() && lcp > 0) --lcp;
+                            if (lcp > best_prefix) {
+                                best_prefix = lcp;
+                                best_src_seq_id = radix_entries_[r].seq_id;
+                                best_same_free_slot = -1;
+                                best_src_slot_idx = -1;
+                                best_radix_idx = static_cast<int>(r);
+                            }
                         }
                     }
 
@@ -4843,7 +4937,7 @@ void LlamaEngine::scheduler_loop() const {
                 DiskKvEntryMeta disk_entry;
                 size_t disk_lcp = 0;
                 bool use_disk_cache = false;
-                if (opts_.enable_prefix_cache && kv_disk_cache_) {
+                if (opts_.enable_prefix_cache && kv_disk_cache_ && !require_live_dflash_donor) {
                     if (kv_disk_cache_->find_best_match(
                             next_req->prompt, supports_partial_seq_rm_, 64, disk_entry, disk_lcp)) {
                         if (supports_partial_seq_rm_ && disk_lcp >= next_req->prompt.size() && disk_lcp > 0) {
@@ -4991,6 +5085,26 @@ void LlamaEngine::scheduler_loop() const {
                         if (best_radix_idx >= 0 && static_cast<size_t>(best_radix_idx) < radix_entries_.size()) {
                             radix_entries_[static_cast<size_t>(best_radix_idx)].last_used_tick = ++radix_tick_;
                         }
+                        if (draft_is_dflash_family_ && draft_mem) {
+                            llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+                            if (best_src_slot_idx >= 0 &&
+                                static_cast<size_t>(best_src_slot_idx) < slots_.size() &&
+                                slots_[static_cast<size_t>(best_src_slot_idx)].dspark_synced &&
+                                slots_[static_cast<size_t>(best_src_slot_idx)].draft_cached_tokens.size() >= common &&
+                                std::equal(req->prompt.begin(),
+                                           req->prompt.begin() + static_cast<ptrdiff_t>(common),
+                                           slots_[static_cast<size_t>(best_src_slot_idx)].draft_cached_tokens.begin())) {
+                                llama_memory_seq_cp(draft_mem, best_src_seq_id, sl.seq_id, 0, static_cast<llama_pos>(common));
+                                sl.draft_cached_tokens.assign(req->prompt.begin(),
+                                                              req->prompt.begin() + static_cast<ptrdiff_t>(common));
+                                sl.dspark_kv_min_pos = slots_[static_cast<size_t>(best_src_slot_idx)].dspark_kv_min_pos;
+                                sl.dspark_synced = true;
+                            } else {
+                                sl.draft_cached_tokens.clear();
+                                sl.dspark_kv_min_pos = 0;
+                                sl.dspark_synced = false;
+                            }
+                        }
                         if (mtp_mem) {
                             llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
                             if (best_src_slot_idx >= 0 &&
@@ -5068,23 +5182,27 @@ void LlamaEngine::scheduler_loop() const {
                 sl.prompt_cursor = common;
                 sl.n_pos = common;
                 if (draft_is_dflash_family_ && draft_mem) {
-                    const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
-                    const bool swa_cov_ok = (dspark_swa_win_ == 0) || (sl.dspark_kv_min_pos == 0) ||
-                                            (common >= sl.dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
-                    if (common > 0 && common <= sl.draft_cached_tokens.size() && swa_cov_ok &&
-                        std::equal(req->prompt.begin(), req->prompt.begin() + static_cast<ptrdiff_t>(common),
-                                   sl.draft_cached_tokens.begin())) {
-                        llama_memory_seq_rm(draft_mem, sl.seq_id, static_cast<llama_pos>(common), -1);
-                        sl.draft_cached_tokens.resize(common);
-                        sl.dspark_synced = true;
+                    if (forked_across_seq) {
+                        // Cross-slot fork already synchronized draft_mem and draft_cached_tokens above.
                     } else {
-                        llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
-                        sl.draft_cached_tokens.clear();
-                        sl.dspark_kv_min_pos = 0;
-                        // Full-context DFlash requires positions [0..common) to be present; SWA-bounded
-                        // DSpark can rebuild a full window from the remaining suffix if long enough.
-                        sl.dspark_synced = (common == 0) ||
-                                           (swa_keep > 0 && req->prompt.size() >= common + swa_keep);
+                        const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+                        const bool swa_cov_ok = (dspark_swa_win_ == 0) || (sl.dspark_kv_min_pos == 0) ||
+                                                (common >= sl.dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
+                        if (common > 0 && common <= sl.draft_cached_tokens.size() && swa_cov_ok &&
+                            std::equal(req->prompt.begin(), req->prompt.begin() + static_cast<ptrdiff_t>(common),
+                                       sl.draft_cached_tokens.begin())) {
+                            llama_memory_seq_rm(draft_mem, sl.seq_id, static_cast<llama_pos>(common), -1);
+                            sl.draft_cached_tokens.resize(common);
+                            sl.dspark_synced = true;
+                        } else {
+                            llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+                            sl.draft_cached_tokens.clear();
+                            sl.dspark_kv_min_pos = 0;
+                            // Full-context DFlash requires positions [0..common) to be present; SWA-bounded
+                            // DSpark can rebuild a full window from the remaining suffix if long enough.
+                            sl.dspark_synced = (common == 0) ||
+                                               (swa_keep > 0 && req->prompt.size() >= common + swa_keep);
+                        }
                     }
                 }
                 sl.prefill_done = false;
@@ -5114,26 +5232,27 @@ void LlamaEngine::scheduler_loop() const {
                 if (req->params.reasoning_budget_tokens >= 0 ||
                     req->params.enable_answer_room ||
                     req->params.answer_room_tokens > 0) {
-                    const std::string close_think_tag(
-                        get_model_chat_profile(metadata_.architecture).close_think_tag());
+                    const auto& chat_prof = get_model_chat_profile(metadata_.architecture);
+                    const std::string close_think_tag(chat_prof.close_think_tag());
+                    const std::string close_think_suffix(chat_prof.post_think_close_suffix());
                     if (!req->params.reasoning_budget_message.empty()) {
                         sl.wrapup_tokens_pretokenized = tokenize(
-                            "\n" + req->params.reasoning_budget_message + "\n" + close_think_tag + "\n\n",
+                            "\n" + req->params.reasoning_budget_message + "\n" + close_think_tag + close_think_suffix,
                             /*add_bos=*/false);
                     } else if (req->params.reasoning_budget_tokens == 0) {
-                        sl.wrapup_tokens_pretokenized = tokenize("\n" + close_think_tag + "\n\n", /*add_bos=*/false);
+                        sl.wrapup_tokens_pretokenized = tokenize("\n" + close_think_tag + close_think_suffix, /*add_bos=*/false);
                     } else {
                         const size_t rem_ctx = (n_ctx_per_slot_ > req->prompt.size() + 2)
                                                    ? (n_ctx_per_slot_ - req->prompt.size() - 2)
                                                    : 0;
                         const size_t eff_budget = std::min<size_t>(req->params.max_tokens, rem_ctx);
                         std::vector<uint32_t> cand = tokenize(
-                            "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n" + close_think_tag + "\n\n",
+                            "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n" + close_think_tag + close_think_suffix,
                             /*add_bos=*/false);
                         if (cand.size() * 4 <= eff_budget) {
                             sl.wrapup_tokens_pretokenized = std::move(cand);
                         } else {
-                            sl.wrapup_tokens_pretokenized = tokenize("\n" + close_think_tag + "\n\n", /*add_bos=*/false);
+                            sl.wrapup_tokens_pretokenized = tokenize("\n" + close_think_tag + close_think_suffix, /*add_bos=*/false);
                         }
                     }
 
@@ -5743,6 +5862,7 @@ void LlamaEngine::scheduler_loop() const {
         };
 
         // 3. Advance KV tracking, verify speculative drafts, inject forced wrap-ups, and sample outputs!
+        bool ctx_synced_for_prefill = prof_decode;
         for (const auto& plan : plans) {
             Slot& sl = slots_[plan.slot_idx];
             if (!sl.req) continue;
@@ -5860,12 +5980,33 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dspark_synced = false;
                     }
                 }
+                if (!ctx_synced_for_prefill) {
+                    llama_synchronize(ctx_);
+                    ctx_synced_for_prefill = true;
+                }
+                if (draft_is_dflash_family_ && draft_ctx_) {
+                    llama_synchronize(draft_ctx_);
+                }
+                if (mtp_ctx_ && sl.mtp_kv_synced) {
+                    llama_synchronize(mtp_ctx_);
+                }
                 {
                     std::lock_guard<std::mutex> tl(telemetry_mutex_);
                     size_t sidx = static_cast<size_t>(sl.seq_id);
                     if (sidx < live_telemetry_.slots.size()) {
                         live_telemetry_.slots[sidx].prefill_done_tokens = sl.prompt_cursor;
                         live_telemetry_.slots[sidx].n_pos = sl.n_pos;
+                    }
+                    if (sl.t_start != std::chrono::steady_clock::time_point{}) {
+                        const double pf_ms_now =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t_start).count();
+                        const size_t done_new =
+                            (sl.prompt_cursor > req->result.stats.cached_prompt_tokens)
+                                ? (sl.prompt_cursor - req->result.stats.cached_prompt_tokens)
+                                : 0;
+                        if (pf_ms_now > 1.0 && done_new > 0) {
+                            live_telemetry_.last_prefill_tps = static_cast<double>(done_new) * 1000.0 / pf_ms_now;
+                        }
                     }
                 }
                 if (plan.snapshot_hybrid_at_chunk_end) {
@@ -6053,7 +6194,10 @@ void LlamaEngine::scheduler_loop() const {
                         if (!alive) break;
                     }
                 }
-                if (alive && draft_is_dflash_family_ && draft_ctx_ && draft_batch && sl.dspark_synced) {
+                const bool keep_draft_prefix_wrapup =
+                    alive || (opts_.enable_prefix_cache && req && req->error_msg.empty());
+                if (keep_draft_prefix_wrapup && draft_is_dflash_family_ && draft_ctx_ && draft_batch &&
+                    sl.dspark_synced && !plan.submitted_tokens.empty()) {
                     if (dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
                                            plan.step_start_pos, plan.submitted_tokens.size())) {
                         if (sl.draft_cached_tokens.size() > plan.step_start_pos) {
@@ -6326,8 +6470,10 @@ void LlamaEngine::scheduler_loop() const {
             if (sl.req && sl.has_next_token && !sl.stop_triggered && sl.forced_tokens.empty()) {
                 prefetch_ple_for_slot_next_token(sl);
             }
-            if (sl.req && draft_is_dflash_family_ && draft_ctx_ && draft_batch && sl.dspark_synced &&
-                committed_count > 0) {
+            const bool keep_draft_prefix_verify =
+                (sl.req != nullptr) || (opts_.enable_prefix_cache && req && req->error_msg.empty());
+            if (keep_draft_prefix_verify && draft_is_dflash_family_ && draft_ctx_ && draft_batch &&
+                sl.dspark_synced && committed_count > 0) {
                 const auto td0 = prof_decode ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
                                        plan.step_start_pos, committed_count)) {
