@@ -13289,6 +13289,8 @@ int main(int argc, char** argv) {
             CHECK(send_pos != std::string::npos && vlang_pos != std::string::npos && vlang_pos > send_pos);
             CHECK(html.find("SpeechRecognition") != std::string::npos);
             CHECK(html.find("voice-banner") != std::string::npos);
+            CHECK(html.find("top:62px") != std::string::npos);
+            CHECK(html.find("bottom:84px") == std::string::npos);
             CHECK(html.find("undoRewindBar") != std::string::npos);
             CHECK(html.find("Branch of ") != std::string::npos);
             CHECK(html.find("compactBtn") != std::string::npos);

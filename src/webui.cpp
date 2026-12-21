@@ -462,6 +462,7 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 
 /* Floating Glass Composer */
 .attach-bar{display:flex;flex-wrap:wrap;gap:6px;padding:0 28px 6px;max-width:836px;width:100%;margin:0 auto}
+.attach-bar:empty{display:none}
 .attach-chip{
   display:inline-flex;align-items:center;gap:6px;font-size:12px;
   padding:3px 10px;border-radius:999px;
@@ -526,13 +527,14 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
   animation:phPulse 1.1s ease-in-out infinite;
 }
 .undo-bar{
-  display:none;max-width:780px;width:calc(100% - 48px);margin:0 auto 8px;
+  display:none;max-width:780px;width:100%;margin:0 auto 8px;
   padding:7px 12px;border-radius:11px;
   background:var(--panel2);border:1px solid var(--border);
   box-shadow:var(--inset-hi),var(--shadow-sm);
   align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-soft);
 }
 .undo-bar.show{display:flex}
+.undo-bar.ok{border-color:rgba(48,209,88,.35);background:var(--ok-soft);color:var(--text)}
 .undo-bar-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .attach-thumb{width:24px;height:24px;object-fit:cover;border-radius:5px;flex-shrink:0}
 .msg-images{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
@@ -557,6 +559,7 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 .sys-sum-body{
   margin-top:10px;padding-top:10px;border-top:1px solid var(--border);
   font-size:12.5px;line-height:1.58;color:var(--text-soft);
+  overflow-wrap:anywhere;word-break:break-word;overflow-x:auto;
 }
 .compact-progress-card{
   max-width:780px;width:100%;margin:0 auto;
@@ -579,11 +582,10 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
   max-height:140px;overflow-y:auto;
 }
 .toast{
-  position:fixed;left:50%;bottom:84px;transform:translate(-50%,12px);
-  padding:8px 15px;border-radius:999px;
-  background:var(--surface-elev);border:1px solid var(--border-strong);
-  backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);
-  box-shadow:var(--shadow-md),var(--inset-hi);
+  position:fixed;left:50%;top:62px;transform:translate(-50%,-10px);
+  padding:8px 16px;border-radius:999px;
+  background:var(--panel-solid);border:1px solid var(--border-strong);
+  box-shadow:var(--shadow-lg),var(--inset-hi);
   color:var(--text);font-size:12.5px;font-weight:500;
   opacity:0;pointer-events:none;z-index:80;max-width:min(540px,90vw);
   text-align:center;transition:opacity .18s ease,transform .18s ease;
@@ -593,10 +595,10 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 .toast.warn{border-color:rgba(255,214,10,.4);color:var(--warn)}
 .toast.error{border-color:rgba(255,69,58,.45);color:var(--danger)}
 .hud-toggle-row{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;
-  font-size:11.5px;color:var(--muted);padding-top:2px;
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  font-size:11.5px;color:var(--muted);padding-top:2px;flex-wrap:nowrap;
 }
-.hud-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text-soft);font-size:11.5px}
+.hud-check{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text-soft);font-size:11.5px;white-space:nowrap;flex-shrink:0}
 .workspace-pane{
   display:none;flex-direction:column;border-left:1px solid var(--border);
   background:var(--sidebar-bg);backdrop-filter:blur(28px) saturate(180%);
@@ -846,14 +848,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       </div>
       <div class="messages" id="messages"></div>
       <div class="attach-bar" id="attachBar"></div>
-      <div id="undoRewindBar" class="undo-bar">
-        <span id="undoBarText">Conversation rewound.</span>
-        <div class="undo-bar-actions">
-          <button id="undoRewindBtn" class="sm primary">Undo</button>
-          <button id="dismissUndoBtn" class="sm">Dismiss</button>
-        </div>
-      </div>
       <div class="composer">
+        <div id="undoRewindBar" class="undo-bar">
+          <span id="undoBarText">Conversation rewound.</span>
+          <div class="undo-bar-actions">
+            <button id="undoRewindBtn" class="sm primary">Undo</button>
+            <button id="dismissUndoBtn" class="sm">Dismiss</button>
+          </div>
+        </div>
         <div class="voice-banner" id="voiceBanner">
           <div class="voice-banner-left">
             <span class="voice-dot"></span>
@@ -874,7 +876,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
     <aside id="workspaceSidebar" class="workspace-pane">
       <div class="workspace-head">
-        <span>Workspace &amp; Deliverables</span>
+        <span title="Workspace &amp; Deliverables" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Workspace</span>
         <div class="workspace-head-btns">
           <button id="refreshWorkspaceBtn" class="sm" title="Refresh workspace files">Refresh</button>
           <button id="closeWorkspaceBtn" class="sm" title="Close Workspace sidebar">×</button>
@@ -965,7 +967,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           </label>
           <div class="hud-toggle-row">
             <label class="hud-check" title="Automatically compact older messages when approaching context limit"><input type="checkbox" id="autoCompactChk"> Auto-compact</label>
-            <select id="compactEffortSel" title="Compaction reasoning effort" style="font-size:11.5px;padding:3px 22px 3px 8px">
+            <select id="compactEffortSel" title="Compaction reasoning effort" style="font-size:11px;padding:3px 20px 3px 7px;min-width:0;max-width:118px">
               <option value="off">Effort: Off</option>
               <option value="low">Effort: Low</option>
               <option value="medium">Effort: Medium</option>
@@ -1571,16 +1573,16 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     _toastTimer = setTimeout(() => { el.className = 'toast'; }, 3600);
   }
 
-  function showUndoBar(label, snapshot) {
+  function showUndoBar(label, snapshot, kind) {
     window._rewindSnapshot = snapshot;
     const bar = $('undoRewindBar');
     const txt = $('undoBarText');
     if (txt) txt.textContent = label || 'Change applied.';
     if (bar) {
-      bar.classList.add('show');
+      bar.className = 'undo-bar show' + (kind ? (' ' + kind) : '');
       if (window._rewindTimer) clearTimeout(window._rewindTimer);
       window._rewindTimer = setTimeout(() => {
-        bar.classList.remove('show');
+        bar.className = 'undo-bar';
         window._rewindSnapshot = null;
       }, 15000);
     }
@@ -1588,7 +1590,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   function hideUndoBar() {
     const bar = $('undoRewindBar');
-    if (bar) bar.classList.remove('show');
+    if (bar) bar.className = 'undo-bar';
     if (window._rewindTimer) { clearTimeout(window._rewindTimer); window._rewindTimer = null; }
     window._rewindSnapshot = null;
   }
@@ -3396,8 +3398,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
               return item;
             });
             saveThreads();
-            showUndoBar('Conversation compacted (' + metaLine + ').', preCompactSnap);
-            showToast('Compacted ' + metaLine, 'ok');
+            showUndoBar('Compacted: ' + metaLine, preCompactSnap, 'ok');
           }
         } else {
           throw new Error('Compaction stream ended unexpectedly.');
