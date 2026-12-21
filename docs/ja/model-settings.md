@@ -16,6 +16,9 @@
 | `Muse-Glimmer-1.5-30B` を付属の DFlash-2 で高速化する | `--hyper-fast` は Dense 重みの Q4_0 量子化、Q8_0 KV キャッシュ、シングルスロットの UMA 既定値を適用し、公式 DFlash-2 ドラフトモデルを自動で組み合わせます（ローカルの `Muse-Glimmer-1.5-30B-assistant` ディレクトリを使うか、INT4 ドラフト GGUF を `~/.phollama/drafts/` にダウンロードします）。 |
 | 投機デコーディングを試す | 繰り返しの多いテキストには `--spec-ngram`、互換性のあるドラフトモデルがある場合は `--draft-model ./draft.gguf` を使います。効果はワークロードと検証コストによって変わります。 |
 | ファイル編集引数の実体拘束と Read-Only ツールの先行実行 | `--tools-root <dir>`（別名 `--tools-workdir <dir>`）でローカルファイルツールの対象ディレクトリを指定すると、編集ツールのパスと置換対象文字列（`old_text` / `old_string`）を実在ファイルの部分文字列へ Suffix Automaton でロジット拘束します。あわせて副作用のない Read-Only ツール（`read_file`、`list_dir`、`search_files`、`web_fetch`、`web_search`、`readOnlyHint` 付き MCP ツール）を生成中に並列先行実行し、次ターン用 KV もバックグラウンドで先行プリフィルします。個別無効化は `--no-entity-grounding` または `--no-spec-tools` を使います。 |
+| アイドル KVzip 圧縮とワークスペース先行 KV 準備 (F5) | GPU アイドル中に自動実行されます（`--idle-grace-ms <ms>`、既定 `400`）。保持率は `--kvzip-ratio <0.1..1.0>`（既定 `0.28`）、最小トークン数は `--kvzip-min-tokens <n>`（既定 `256`）で調整できます。無効化は `--no-idle-daemon`。 |
+| 同一ターン内コンパイラ/LSP 検証巻き戻し (F6) | `--verify-code` で生成コードの構文/型エラーを検出し、KV キャッシュを同一ターン内で巻き戻して再生成します（`--code-verifier-cmd <cmd>`、`--lsp-cmd <cmd>`、`--max-code-rewinds <n>`）。 |
+| Soft Thinking 連続概念空間推論 (F9) | `--soft-thinking` で `<think>` 中に上位確率の埋め込み混合ベクトルを次ステップ入力へ戻します（`--soft-thinking-topk <1..64>`、`--soft-thinking-entropy <f>`）。 |
 
 たとえば、モデルを置いたディレクトリを永続的な KV キャッシュ付きで提供するには、次のように実行します。
 

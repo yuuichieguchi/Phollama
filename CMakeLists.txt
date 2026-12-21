@@ -49,6 +49,7 @@ add_library(phollama_core STATIC
     src/engine.cpp
     src/fusion.cpp
     src/kv_disk_cache.cpp
+    src/code_verifier.cpp
     src/models/chat_profile.cpp
     src/models/deepseek_chat.cpp
     src/models/qwen_chat.cpp
@@ -96,7 +97,7 @@ endif()
 
 if(APPLE)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
-    target_link_libraries(phollama_core PUBLIC "-framework Accelerate" "-framework CoreFoundation")
+    target_link_libraries(phollama_core PUBLIC "-framework Accelerate" "-framework CoreFoundation" "-framework CoreServices")
 elseif(UNIX)
     if(NOT PHOLLAMA_PORTABLE_BUILD)
         find_package(ICU COMPONENTS uc QUIET)

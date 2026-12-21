@@ -46,6 +46,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Ollama 客户端 | `/api/chat` 与 `/api/tags`（需要 `serve --ollama-compat`） |
 | 模型管理 | `GET /v1/models`、`GET /v1/catalog`、`POST /v1/models/pull`、`POST /v1/models/fusion`、`POST /v1/models/fusion/delete` |
 | 工具与 MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers` |
+| 实时控制与 KV API | `GET /v1/requests/active`、`POST /v1/interject`、`POST /v1/cancel`、`GET /v1/kv/daemon`、`POST /v1/kv/compress`、`/v1/kv/branches*` |
 | 监控 | `GET /ready`、`GET /metrics`、`GET /v1/telemetry` |
 
 ## 网络访问与安全

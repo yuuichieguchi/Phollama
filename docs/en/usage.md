@@ -46,6 +46,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Ollama clients | `/api/chat` and `/api/tags` with `serve --ollama-compat` |
 | Model management | `GET /v1/models`, `GET /v1/catalog`, `POST /v1/models/pull`, `POST /v1/models/fusion`, `POST /v1/models/fusion/delete` |
 | Tools & MCP | `GET /v1/tools`, `POST /v1/tools/execute`, `GET /v1/mcp/servers`, `POST /v1/mcp/servers` |
+| Live control & KV API | `GET /v1/requests/active`, `POST /v1/interject`, `POST /v1/cancel`, `GET /v1/kv/daemon`, `POST /v1/kv/compress`, `/v1/kv/branches*` |
 | Monitoring | `GET /ready`, `GET /metrics`, `GET /v1/telemetry` |
 
 ## Network access and security

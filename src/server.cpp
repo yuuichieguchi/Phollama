@@ -1,5 +1,6 @@
 #include "phollama/server.hpp"
 #include "phollama/catalog.hpp"
+#include "phollama/code_verifier.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
@@ -521,6 +522,7 @@ void send_raw_response(Socket fd, int status, std::string_view status_text,
     if (!cors_origin.empty()) {
         oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
             << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+            << "Access-Control-Expose-Headers: X-Request-Id\r\n"
             << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
             << "Vary: Origin\r\n";
     }
@@ -670,6 +672,19 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     m["modular_kv_chunks_matched"] = static_cast<int64_t>(st.modular_kv_chunks_matched);
     m["modular_kv_reused_tokens"] = static_cast<int64_t>(st.modular_kv_reused_tokens);
     m["modular_kv_recomputed_tokens"] = static_cast<int64_t>(st.modular_kv_recomputed_tokens);
+    m["interjections_applied"] = static_cast<int64_t>(st.interjections_applied);
+    m["interjected_tokens"] = static_cast<int64_t>(st.interjected_tokens);
+    m["kvzip_compressed_hit"] = st.kvzip_compressed_hit;
+    m["kvzip_physical_cells"] = static_cast<int64_t>(st.kvzip_physical_cells);
+    m["code_rewinds"] = static_cast<int64_t>(st.code_rewinds);
+    m["code_rewind_tokens_discarded"] = static_cast<int64_t>(st.code_rewind_tokens_discarded);
+    m["code_checks_run"] = static_cast<int64_t>(st.code_checks_run);
+    m["code_verified"] = st.code_verified;
+    m["kv_branch_hit"] = st.kv_branch_hit;
+    if (!st.kv_branch_id.empty()) m["kv_branch_id"] = st.kv_branch_id;
+    m["soft_thinking_steps"] = static_cast<int64_t>(st.soft_thinking_steps);
+    m["soft_thinking_mean_entropy"] = st.soft_thinking_mean_entropy;
+    m["soft_thinking_converged"] = st.soft_thinking_converged;
     return m;
 }
 
@@ -895,6 +910,51 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
         if (spec_val.contains("n_draft")) {
             sp.spec_n_draft = static_cast<int32_t>(spec_val.at_or_null("n_draft").as_int(-1));
         }
+    }
+
+    // F9: Soft Thinking continuous concept space controls
+    sp.enable_soft_thinking = cfg.default_soft_thinking;
+    sp.soft_thinking_max_topk = cfg.soft_thinking_max_topk;
+    sp.soft_thinking_entropy_threshold = cfg.soft_thinking_entropy_threshold;
+    const JsonValue& st_val = body_json.contains("soft_thinking")
+                                  ? body_json.at_or_null("soft_thinking")
+                                  : body_json.at_or_null("x_soft_thinking");
+    if (st_val.is_bool()) {
+        sp.enable_soft_thinking = st_val.as_bool(false);
+    } else if (st_val.is_object()) {
+        if (st_val.contains("enabled")) sp.enable_soft_thinking = st_val.at_or_null("enabled").as_bool(true);
+        else sp.enable_soft_thinking = true;
+        if (st_val.contains("max_topk")) {
+            sp.soft_thinking_max_topk = static_cast<uint32_t>(
+                std::clamp<int64_t>(st_val.at_or_null("max_topk").as_int(8), 1, 64));
+        }
+        if (st_val.contains("top_p")) {
+            sp.soft_thinking_top_p = static_cast<float>(std::clamp(st_val.at_or_null("top_p").as_double(0.95), 0.05, 1.0));
+        }
+        if (st_val.contains("min_p")) {
+            sp.soft_thinking_min_p = static_cast<float>(std::clamp(st_val.at_or_null("min_p").as_double(0.005), 0.0, 1.0));
+        }
+        if (st_val.contains("temperature")) {
+            sp.soft_thinking_temperature = static_cast<float>(std::max(0.05, st_val.at_or_null("temperature").as_double(0.6)));
+        }
+        if (st_val.contains("entropy_threshold")) {
+            sp.soft_thinking_entropy_threshold = static_cast<float>(
+                std::max(0.0, st_val.at_or_null("entropy_threshold").as_double(0.05)));
+        }
+        if (st_val.contains("cold_stop_patience")) {
+            sp.soft_thinking_cold_stop_patience = static_cast<uint32_t>(
+                std::clamp<int64_t>(st_val.at_or_null("cold_stop_patience").as_int(3), 0, 64));
+        }
+        if (st_val.contains("cold_stop_close")) {
+            sp.soft_thinking_cold_stop_close = st_val.at_or_null("cold_stop_close").as_bool(false);
+        }
+    }
+
+    // F7: optional Git-style KV branch binding
+    if (body_json.at_or_null("kv_branch").is_string()) {
+        sp.kv_branch_id = body_json.at_or_null("kv_branch").as_string();
+    } else if (body_json.at_or_null("x_kv_branch").is_string()) {
+        sp.kv_branch_id = body_json.at_or_null("x_kv_branch").as_string();
     }
 
     auto add_stops_from = [&](const JsonValue& sval) {
@@ -1683,6 +1743,84 @@ ServerConfig normalize_server_config(ServerConfig cfg) {
     return cfg;
 }
 
+std::vector<std::string> split_cmdline_simple(const std::string& cmd) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_sq = false, in_dq = false, esc = false;
+    for (char c : cmd) {
+        if (esc) { cur.push_back(c); esc = false; continue; }
+        if (c == '\\' && !in_sq) { esc = true; continue; }
+        if (c == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+        if (c == '"' && !in_sq) { in_dq = !in_dq; continue; }
+        if (std::isspace(static_cast<unsigned char>(c)) && !in_sq && !in_dq) {
+            if (!cur.empty()) { out.push_back(std::move(cur)); cur.clear(); }
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!cur.empty()) out.push_back(std::move(cur));
+    return out;
+}
+
+CodeVerifierOptions parse_code_verifier_options(const JsonValue& body_json, const ServerConfig& cfg) {
+    CodeVerifierOptions opts;
+    opts.enabled = cfg.enable_code_verifier;
+    opts.workdir = cfg.tools_workdir;
+    opts.max_rewinds = cfg.max_code_rewinds;
+    opts.timeout_ms = std::clamp<uint32_t>(cfg.tool_timeout_ms, 500u, 15000u);
+    if (!cfg.code_verifier_cmd.empty()) opts.custom_verifier_argv = split_cmdline_simple(cfg.code_verifier_cmd);
+    if (!cfg.lsp_cmd.empty()) opts.lsp_argv = split_cmdline_simple(cfg.lsp_cmd);
+
+    const JsonValue& vc = body_json.contains("verify_code")
+                              ? body_json.at_or_null("verify_code")
+                              : body_json.at_or_null("x_verify_code");
+    if (vc.is_bool()) {
+        opts.enabled = vc.as_bool(opts.enabled);
+    } else if (vc.is_object()) {
+        if (vc.contains("enabled")) opts.enabled = vc.at_or_null("enabled").as_bool(true);
+        else opts.enabled = true;
+        if (vc.at_or_null("language").is_string()) opts.language = vc.at_or_null("language").as_string();
+        if (vc.at_or_null("workdir").is_string()) opts.workdir = vc.at_or_null("workdir").as_string();
+        if (vc.contains("max_rewinds")) {
+            opts.max_rewinds = static_cast<uint32_t>(std::clamp<int64_t>(vc.at_or_null("max_rewinds").as_int(3), 0, 10));
+        }
+        if (vc.contains("timeout_ms")) {
+            opts.timeout_ms = static_cast<uint32_t>(std::clamp<int64_t>(vc.at_or_null("timeout_ms").as_int(4000), 200, 15000));
+        }
+        if (vc.at_or_null("verifier_cmd").is_string()) {
+            opts.custom_verifier_argv = split_cmdline_simple(vc.at_or_null("verifier_cmd").as_string());
+        } else if (vc.at_or_null("verifier_cmd").is_array()) {
+            opts.custom_verifier_argv.clear();
+            for (const auto& a : vc.at_or_null("verifier_cmd").as_array()) {
+                if (a.is_string()) opts.custom_verifier_argv.push_back(a.as_string());
+            }
+        }
+        if (vc.at_or_null("lsp_cmd").is_string()) {
+            opts.lsp_argv = split_cmdline_simple(vc.at_or_null("lsp_cmd").as_string());
+        } else if (vc.at_or_null("lsp_cmd").is_array()) {
+            opts.lsp_argv.clear();
+            for (const auto& a : vc.at_or_null("lsp_cmd").as_array()) {
+                if (a.is_string()) opts.lsp_argv.push_back(a.as_string());
+            }
+        }
+        if (vc.contains("verify_in_think")) opts.verify_in_think = vc.at_or_null("verify_in_think").as_bool(false);
+    }
+    return opts;
+}
+
+thread_local CodeVerifierOptions* t_code_verifier_opts = nullptr;
+
+struct ScopedCodeVerifier {
+    CodeVerifierOptions* prev = nullptr;
+    CodeVerifierOptions opts;
+    explicit ScopedCodeVerifier(CodeVerifierOptions o) : prev(t_code_verifier_opts), opts(std::move(o)) {
+        if (opts.enabled) t_code_verifier_opts = &opts;
+    }
+    ~ScopedCodeVerifier() { t_code_verifier_opts = prev; }
+    ScopedCodeVerifier(const ScopedCodeVerifier&) = delete;
+    ScopedCodeVerifier& operator=(const ScopedCodeVerifier&) = delete;
+};
+
 GenerationResult run_engine_watched(
     const InferenceEngine& engine,
     const std::vector<uint32_t>& prompt_ids,
@@ -1697,20 +1835,35 @@ GenerationResult run_engine_watched(
     if (!sp.cancel_flag) {
         sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     }
+    std::unique_ptr<IncrementalCodeStreamVerifier> cv_ptr;
+    if (t_code_verifier_opts && t_code_verifier_opts->enabled) {
+        if (!sp.rewind_control) {
+            sp.rewind_control = std::make_shared<InTurnRewindController>();
+            sp.rewind_control->max_rewinds = t_code_verifier_opts->max_rewinds;
+        }
+        cv_ptr = std::make_unique<IncrementalCodeStreamVerifier>(
+            *t_code_verifier_opts, sp.rewind_control, downstream_cb);
+    }
     SpeculativeToolTap* tap = t_spec_tap;
     std::function<bool(uint32_t, std::string_view)> tapped_cb;
-    if (tap) {
-        tap->begin(sp.prompt_opens_think);
-        tapped_cb = [tap, &downstream_cb](uint32_t id, std::string_view piece) {
-            tap->feed(piece);
+    if (tap || cv_ptr) {
+        if (tap) tap->begin(sp.prompt_opens_think);
+        tapped_cb = [tap, cv = cv_ptr.get(), &downstream_cb](uint32_t id, std::string_view piece) {
+            if (tap) tap->feed(piece);
+            if (cv) return cv->on_token(id, piece);
             return downstream_cb ? downstream_cb(id, piece) : true;
         };
     }
-    const std::function<bool(uint32_t, std::string_view)>& eff_cb = tap ? tapped_cb : downstream_cb;
+    const std::function<bool(uint32_t, std::string_view)>& eff_cb = (tap || cv_ptr) ? tapped_cb : downstream_cb;
     ClientDisconnectWatcher watcher(in_fd, out_fd, sp.cancel_flag, out_mtx, first_token_seen, sse_keepalive);
     try {
         GenerationResult gen = run_engine_with_budget_guard(engine, prompt_ids, sp, eff_cb);
         watcher.stop();
+        if (cv_ptr) {
+            (void)cv_ptr->finish();
+            gen.stats.code_checks_run = cv_ptr->checks_run();
+            gen.stats.code_verified = cv_ptr->all_verified();
+        }
         if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
             *cancelled_out = true;
         } else if (tap) {
@@ -2225,6 +2378,7 @@ HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     init_wake_pipe();
+    start_idle_daemon();
 }
 
 HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
@@ -2241,6 +2395,155 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
         const_cast<PhotonEngine*>(&engine),
         [](InferenceEngine*) {});
     registry_.register_external_engine(std::move(non_owning));
+    start_idle_daemon();
+}
+
+void HttpServer::register_active_stream(const std::string& req_id,
+                                        const std::string& model,
+                                        const std::shared_ptr<std::atomic<bool>>& cancel_flag,
+                                        const std::shared_ptr<LiveRequestControl>& live_control) const {
+    if (req_id.empty()) return;
+    std::lock_guard<std::mutex> lk(active_streams_mutex_);
+    active_streams_[req_id] = ActiveStreamEntry{req_id, model, cancel_flag, live_control};
+}
+
+void HttpServer::unregister_active_stream(const std::string& req_id) const {
+    if (req_id.empty()) return;
+    std::lock_guard<std::mutex> lk(active_streams_mutex_);
+    active_streams_.erase(req_id);
+}
+
+void HttpServer::start_idle_daemon() const {
+    if (!cfg_.enable_idle_daemon) return;
+    {
+        std::lock_guard<std::mutex> lk(idle_mutex_);
+        idle_stop_ = false;
+        if (!idle_daemon_thread_.joinable()) {
+            idle_daemon_thread_ = std::thread([this]() { idle_daemon_loop(); });
+        }
+    }
+    if (!cfg_.tools_workdir.empty()) {
+        file_watcher_ = std::make_unique<WorkspaceFileWatcher>(
+            cfg_.tools_workdir,
+            [this](const std::string& rel_path) {
+                watcher_events_.fetch_add(1u, std::memory_order_relaxed);
+                EntityGroundingCache::instance().clear();
+                {
+                    std::lock_guard<std::mutex> lk(idle_mutex_);
+                    if (dirty_workspace_files_.size() < 64) {
+                        if (std::find(dirty_workspace_files_.begin(), dirty_workspace_files_.end(), rel_path) ==
+                            dirty_workspace_files_.end()) {
+                            dirty_workspace_files_.push_back(rel_path);
+                        }
+                    }
+                }
+                idle_cv_.notify_all();
+            });
+        (void)file_watcher_->start();
+    }
+}
+
+void HttpServer::stop_idle_daemon() const {
+    if (file_watcher_) {
+        file_watcher_->stop();
+        file_watcher_.reset();
+    }
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(idle_mutex_);
+        idle_stop_ = true;
+        dirty_workspace_files_.clear();
+        if (active_idle_cancel_) active_idle_cancel_->store(true, std::memory_order_release);
+        t = std::move(idle_daemon_thread_);
+    }
+    idle_cv_.notify_all();
+    if (t.joinable()) t.join();
+}
+
+void HttpServer::trigger_idle_daemon_notify() const {
+    idle_cv_.notify_all();
+}
+
+void HttpServer::idle_daemon_loop() const {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(idle_mutex_);
+            idle_cv_.wait(lk, [this]() {
+                return idle_stop_ ||
+                       (active_foreground_generations_.load(std::memory_order_acquire) == 0 &&
+                        !dirty_workspace_files_.empty());
+            });
+            if (idle_stop_) return;
+        }
+        // Grace period so bursts of foreground requests do not thrash idle work.
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(cfg_.idle_grace_ms, 5000u)));
+        if (active_foreground_generations_.load(std::memory_order_acquire) > 0) continue;
+
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        std::vector<std::string> files;
+        {
+            std::lock_guard<std::mutex> lk(idle_mutex_);
+            if (idle_stop_) return;
+            if (active_foreground_generations_.load(std::memory_order_acquire) > 0) continue;
+            active_idle_cancel_ = cancel;
+            while (!dirty_workspace_files_.empty()) {
+                files.push_back(std::move(dirty_workspace_files_.front()));
+                dirty_workspace_files_.pop_front();
+            }
+        }
+
+        auto engines = registry_.loaded_engines();
+        if (!engines.empty()) {
+            // 1. Prewarm edited workspace files into modular KV chunks.
+            for (const auto& rel : files) {
+                if (cancel->load(std::memory_order_acquire) ||
+                    active_foreground_generations_.load(std::memory_order_acquire) > 0) {
+                    idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
+                    break;
+                }
+                std::string content, err;
+                if (!read_workspace_text_file_exact(cfg_.tools_workdir, rel, content, nullptr, err) || content.empty()) {
+                    continue;
+                }
+                for (const auto& eng : engines) {
+                    if (!eng || eng->metadata().is_photon) continue;
+                    if (cancel->load(std::memory_order_acquire)) break;
+                    auto toks = eng->tokenize(content, false);
+                    if (toks.size() >= 48) {
+                        const size_t warmed = eng->prewarm_workspace_tokens(toks, cancel);
+                        if (warmed > 0) {
+                            idle_prewarm_files_.fetch_add(1u, std::memory_order_relaxed);
+                            idle_prewarm_chunks_.fetch_add(warmed, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+            // 2. Run autonomous KVzip compression on idle resident sequences.
+            if (!cancel->load(std::memory_order_acquire) &&
+                active_foreground_generations_.load(std::memory_order_acquire) == 0) {
+                for (const auto& eng : engines) {
+                    if (!eng || eng->metadata().is_photon) continue;
+                    const IdleKvCompressResult cr = eng->compress_idle_kv(
+                        cfg_.kvzip_retain_ratio, cfg_.kvzip_min_tokens, cancel);
+                    if (cr.preempted) {
+                        idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    if (cr.sequences_compressed > 0) {
+                        idle_compress_runs_.fetch_add(cr.sequences_compressed, std::memory_order_relaxed);
+                        if (cr.cells_before > cr.cells_after) {
+                            idle_cells_saved_.fetch_add(cr.cells_before - cr.cells_after, std::memory_order_relaxed);
+                        }
+                        idle_bytes_saved_.fetch_add(cr.bytes_saved, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(idle_mutex_);
+            if (active_idle_cancel_ == cancel) active_idle_cancel_.reset();
+        }
+    }
 }
 
 std::string HttpServer::endpoint_description() const {
@@ -2667,6 +2970,7 @@ void HttpServer::stop_pre_prefill_worker() const {
 HttpServer::~HttpServer() {
     stop();
     join_all_workers();
+    stop_idle_daemon();
     stop_pre_prefill_worker();
     std::thread pending_upd;
     {
@@ -3098,21 +3402,33 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
         }
         const std::string allowed_cors = sanitize_cors_origin(req_origin, cfg_.cors_origin);
 
-        // F3: a foreground generation preempts any background next-turn KV pre-prefill.
+        // F3/F5: a foreground generation immediately preempts background pre-prefill and idle KVzip/prewarm work.
         struct ScopedFgGen {
             const HttpServer* s;
             explicit ScopedFgGen(const HttpServer* h) : s(h) {
                 s->active_foreground_generations_.fetch_add(1, std::memory_order_acq_rel);
-                std::lock_guard<std::mutex> lk(s->pre_prefill_mutex_);
-                if (s->active_pre_prefill_cancel_) {
-                    s->active_pre_prefill_cancel_->store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(s->pre_prefill_mutex_);
+                    if (s->active_pre_prefill_cancel_) {
+                        s->active_pre_prefill_cancel_->store(true, std::memory_order_release);
+                    }
+                    s->pending_pre_prefill_.reset();
                 }
-                s->pending_pre_prefill_.reset();
+                {
+                    std::lock_guard<std::mutex> ilk(s->idle_mutex_);
+                    if (s->active_idle_cancel_) {
+                        s->active_idle_cancel_->store(true, std::memory_order_release);
+                        s->idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
             }
             ~ScopedFgGen() {
                 s->active_foreground_generations_.fetch_sub(1, std::memory_order_acq_rel);
-                std::lock_guard<std::mutex> lk(s->pre_prefill_mutex_);
-                s->pre_prefill_cv_.notify_all();
+                {
+                    std::lock_guard<std::mutex> lk(s->pre_prefill_mutex_);
+                    s->pre_prefill_cv_.notify_all();
+                }
+                s->idle_cv_.notify_all();
             }
             ScopedFgGen(const ScopedFgGen&) = delete;
             ScopedFgGen& operator=(const ScopedFgGen&) = delete;
@@ -3143,6 +3459,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!allowed_cors.empty()) {
                 oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
                     << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                    << "Access-Control-Expose-Headers: X-Request-Id\r\n"
                     << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
                     << "Vary: Origin\r\n";
             }
@@ -3262,10 +3579,472 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
         }
 
         if (req.method == "POST" && req.path == "/v1/cancel") {
+            std::string target_id;
+            if (!req.body.empty()) {
+                try {
+                    JsonValue bj = JsonValue::parse(req.body);
+                    if (bj.is_object()) {
+                        target_id = bj.at_or_null("request_id").as_string();
+                        if (target_id.empty()) target_id = bj.at_or_null("id").as_string();
+                    }
+                } catch (...) {
+                }
+            }
+            if (!target_id.empty()) {
+                bool found = false;
+                {
+                    std::lock_guard<std::mutex> lk(active_streams_mutex_);
+                    auto it = active_streams_.find(target_id);
+                    if (it != active_streams_.end() && it->second.cancel_flag) {
+                        it->second.cancel_flag->store(true, std::memory_order_release);
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    send_openai_error(out_fd, 404, "Not Found",
+                                      "Active request not found: " + target_id,
+                                      "invalid_request_error", "request_not_found", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                JsonObject resp;
+                resp["status"] = "ok";
+                resp["request_id"] = target_id;
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
             cancel_active_inference();
             JsonObject resp;
             resp["status"] = "ok";
-            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // F4: list active streaming requests for live <think> interjection.
+        if (req.method == "GET" && req.path == "/v1/requests/active") {
+            JsonArray arr;
+            {
+                std::lock_guard<std::mutex> lk(active_streams_mutex_);
+                for (const auto& [rid, entry] : active_streams_) {
+                    if (!entry.live_control || !entry.live_control->active.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    JsonObject obj;
+                    obj["request_id"] = rid;
+                    obj["model"] = entry.model;
+                    obj["in_think"] = entry.live_control->in_think.load(std::memory_order_acquire);
+                    obj["think_closed"] = entry.live_control->think_closed.load(std::memory_order_acquire);
+                    obj["queued_interjections"] = static_cast<int64_t>(entry.live_control->queued_count.load(std::memory_order_acquire));
+                    obj["applied_interjections"] = static_cast<int64_t>(entry.live_control->applied_count.load(std::memory_order_acquire));
+                    obj["spliced_tokens"] = static_cast<int64_t>(entry.live_control->spliced_tokens.load(std::memory_order_acquire));
+                    arr.emplace_back(std::move(obj));
+                }
+            }
+            JsonObject resp;
+            resp["requests"] = std::move(arr);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // F4: live <think> interjection (KV cache hot-splice without cancelling the SSE stream).
+        if (req.method == "POST" && req.path == "/v1/interject") {
+            JsonValue bj;
+            try {
+                bj = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!bj.is_object()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Request body must be a JSON object",
+                                  "invalid_request_error", "invalid_request", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::string text = bj.at_or_null("text").as_string();
+            if (text.empty()) text = bj.at_or_null("message").as_string();
+            if (text.empty()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Missing non-empty 'text' field",
+                                  "invalid_request_error", "missing_text", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::string target_id = bj.at_or_null("request_id").as_string();
+            if (target_id.empty()) target_id = bj.at_or_null("id").as_string();
+            const bool raw = bj.at_or_null("raw").as_bool(false);
+            const bool close_think = bj.at_or_null("close_think").as_bool(false);
+            const bool allow_outside = bj.at_or_null("allow_outside_think").as_bool(false);
+
+            std::shared_ptr<LiveRequestControl> target_lc;
+            std::string resolved_id;
+            int err_code = 0;
+            std::string err_msg;
+            {
+                std::lock_guard<std::mutex> lk(active_streams_mutex_);
+                if (!target_id.empty()) {
+                    auto it = active_streams_.find(target_id);
+                    if (it == active_streams_.end() || !it->second.live_control) {
+                        err_code = 404;
+                        err_msg = "Active request not found: " + target_id;
+                    } else {
+                        target_lc = it->second.live_control;
+                        resolved_id = it->first;
+                    }
+                } else {
+                    std::vector<std::pair<std::string, std::shared_ptr<LiveRequestControl>>> cands;
+                    std::vector<std::pair<std::string, std::shared_ptr<LiveRequestControl>>> think_cands;
+                    for (const auto& [rid, entry] : active_streams_) {
+                        if (!entry.live_control || !entry.live_control->active.load(std::memory_order_acquire)) continue;
+                        cands.emplace_back(rid, entry.live_control);
+                        if (entry.live_control->in_think.load(std::memory_order_acquire)) {
+                            think_cands.emplace_back(rid, entry.live_control);
+                        }
+                    }
+                    if (think_cands.size() == 1) {
+                        resolved_id = think_cands[0].first;
+                        target_lc = think_cands[0].second;
+                    } else if (cands.size() == 1) {
+                        resolved_id = cands[0].first;
+                        target_lc = cands[0].second;
+                    } else if (cands.empty()) {
+                        err_code = 404;
+                        err_msg = "No active streaming request to interject";
+                    } else {
+                        err_code = 409;
+                        err_msg = "Multiple active requests; specify 'request_id'";
+                    }
+                }
+            }
+            if (err_code != 0 || !target_lc) {
+                send_openai_error(out_fd, err_code ? err_code : 404,
+                                  (err_code == 409) ? "Conflict" : "Not Found", err_msg,
+                                  "invalid_request_error",
+                                  (err_code == 409) ? "ambiguous_request" : "request_not_found",
+                                  stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (target_lc->think_closed.load(std::memory_order_acquire) && !allow_outside) {
+                send_openai_error(out_fd, 409, "Conflict",
+                                  "Thinking block is already closed for request " + resolved_id +
+                                      "; set allow_outside_think=true to interject outside <think>",
+                                  "invalid_request_error", "think_already_closed", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            target_lc->enqueue(InterjectionItem{text, raw, close_think, allow_outside});
+            JsonObject resp;
+            resp["status"] = "queued";
+            resp["request_id"] = resolved_id;
+            resp["queued_interjections"] = static_cast<int64_t>(target_lc->queued_count.load(std::memory_order_acquire));
+            resp["in_think"] = target_lc->in_think.load(std::memory_order_acquire);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // F5: idle KVzip compression & workspace prewarm daemon status.
+        if (req.method == "GET" && req.path == "/v1/kv/daemon") {
+            JsonObject resp;
+            resp["enabled"] = cfg_.enable_idle_daemon;
+            resp["watcher_active"] = (file_watcher_ && file_watcher_->is_running());
+            resp["watcher_backend"] = file_watcher_ ? std::string(file_watcher_->backend_name()) : std::string("none");
+            resp["workdir"] = cfg_.tools_workdir;
+            resp["retain_ratio"] = static_cast<double>(cfg_.kvzip_retain_ratio);
+            resp["min_tokens"] = static_cast<int64_t>(cfg_.kvzip_min_tokens);
+            resp["idle_grace_ms"] = static_cast<int64_t>(cfg_.idle_grace_ms);
+            resp["compress_runs"] = static_cast<int64_t>(idle_compress_runs_.load(std::memory_order_relaxed));
+            resp["cells_saved"] = static_cast<int64_t>(idle_cells_saved_.load(std::memory_order_relaxed));
+            resp["bytes_saved"] = static_cast<int64_t>(idle_bytes_saved_.load(std::memory_order_relaxed));
+            resp["prewarm_files"] = static_cast<int64_t>(idle_prewarm_files_.load(std::memory_order_relaxed));
+            resp["prewarm_chunks"] = static_cast<int64_t>(idle_prewarm_chunks_.load(std::memory_order_relaxed));
+            resp["preemptions"] = static_cast<int64_t>(idle_preemptions_.load(std::memory_order_relaxed));
+            resp["watcher_events"] = static_cast<int64_t>(watcher_events_.load(std::memory_order_relaxed));
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // F5: on-demand KVzip compression trigger (preemptible if foreground work arrives).
+        if (req.method == "POST" && req.path == "/v1/kv/compress") {
+            float ratio = cfg_.kvzip_retain_ratio;
+            size_t min_toks = cfg_.kvzip_min_tokens;
+            std::string req_model;
+            if (!req.body.empty()) {
+                try {
+                    JsonValue bj = JsonValue::parse(req.body);
+                    if (bj.is_object()) {
+                        if (bj.contains("retain_ratio")) {
+                            ratio = static_cast<float>(std::clamp(bj.at_or_null("retain_ratio").as_double(ratio), 0.10, 1.0));
+                        }
+                        if (bj.contains("min_tokens")) {
+                            min_toks = static_cast<size_t>(std::max<int64_t>(32, bj.at_or_null("min_tokens").as_int(static_cast<int64_t>(min_toks))));
+                        }
+                        req_model = bj.at_or_null("model").as_string();
+                    }
+                } catch (...) {
+                }
+            }
+            size_t seqs = 0, before = 0, after = 0, saved = 0;
+            bool preempted = false;
+            auto cancel = std::make_shared<std::atomic<bool>>(false);
+            std::vector<std::shared_ptr<InferenceEngine>> targets;
+            if (!req_model.empty()) {
+                try { targets.push_back(registry_.acquire(req_model)); } catch (...) {}
+            } else {
+                targets = registry_.loaded_engines();
+            }
+            for (const auto& eng : targets) {
+                if (!eng) continue;
+                const IdleKvCompressResult cr = eng->compress_idle_kv(ratio, min_toks, cancel);
+                seqs += cr.sequences_compressed;
+                before += cr.cells_before;
+                after += cr.cells_after;
+                saved += cr.bytes_saved;
+                preempted = preempted || cr.preempted;
+            }
+            if (seqs > 0) {
+                idle_compress_runs_.fetch_add(seqs, std::memory_order_relaxed);
+                if (before > after) idle_cells_saved_.fetch_add(before - after, std::memory_order_relaxed);
+                idle_bytes_saved_.fetch_add(saved, std::memory_order_relaxed);
+            }
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["sequences_compressed"] = static_cast<int64_t>(seqs);
+            resp["cells_before"] = static_cast<int64_t>(before);
+            resp["cells_after"] = static_cast<int64_t>(after);
+            resp["bytes_saved"] = static_cast<int64_t>(saved);
+            resp["preempted"] = preempted;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // F7: Git-style KV context branching API.
+        auto branch_info_to_json = [](const KvBranchSnapshotInfo& info) {
+            JsonObject o;
+            o["branch_id"] = info.branch_id;
+            o["parent_branch"] = info.parent_branch;
+            o["model"] = info.model_id;
+            o["fork_cursor"] = static_cast<int64_t>(info.fork_cursor);
+            o["token_count"] = static_cast<int64_t>(info.token_count);
+            o["physical_kv_cells"] = static_cast<int64_t>(info.physical_kv_cells);
+            o["resident_in_vram"] = info.resident_in_vram;
+            o["seq_id"] = static_cast<int64_t>(info.seq_id);
+            return o;
+        };
+
+        if (req.method == "GET" && req.path == "/v1/kv/branches") {
+            JsonArray arr;
+            for (const auto& eng : registry_.loaded_engines()) {
+                if (!eng) continue;
+                for (const auto& info : eng->kv_branch_list()) {
+                    arr.emplace_back(branch_info_to_json(info));
+                }
+            }
+            JsonObject resp;
+            resp["branches"] = std::move(arr);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/kv/branches") {
+            JsonValue bj;
+            try { bj = JsonValue::parse(req.body); }
+            catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::string branch_id = bj.at_or_null("branch_id").as_string();
+            if (branch_id.empty()) branch_id = "branch_" + std::to_string(stream_seq_.fetch_add(1));
+            std::shared_ptr<InferenceEngine> eng;
+            try { eng = registry_.acquire(bj.at_or_null("model").as_string()); }
+            catch (const std::exception& e) { send_model_acquire_error(out_fd, e, stay_alive); if (!stay_alive) break; continue; }
+
+            std::vector<uint32_t> toks;
+            if (bj.at_or_null("tokens").is_array()) {
+                for (const auto& tv : bj.at_or_null("tokens").as_array()) {
+                    toks.push_back(static_cast<uint32_t>(tv.as_int(0)));
+                }
+            } else if (bj.at_or_null("messages").is_array()) {
+                std::vector<ChatMessage> msgs;
+                for (const auto& item : bj.at_or_null("messages").as_array()) {
+                    if (!item.is_object()) continue;
+                    msgs.push_back({item.at_or_null("role").as_string_or("user"),
+                                    extract_message_text(item.at_or_null("content")),
+                                    item.at_or_null("tool_call_id").as_string(), {}});
+                }
+                const JsonArray tools = normalize_tools_array(bj.at_or_null("tools"));
+                const std::string fmt = eng->format_chat(msgs, tools, bj.at_or_null("add_generation_prompt").as_bool(true));
+                toks = eng->tokenize(fmt, true);
+            } else if (bj.at_or_null("prompt").is_string()) {
+                toks = eng->tokenize(bj.at_or_null("prompt").as_string(), true);
+            }
+            std::string berr;
+            if (!eng->kv_branch_create(branch_id, toks, &berr)) {
+                send_openai_error(out_fd, 400, "Bad Request", berr, "invalid_request_error", "kv_branch_error", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            KvBranchSnapshotInfo info;
+            eng->kv_branch_get(branch_id, info);
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["branch"] = branch_info_to_json(info);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/kv/branches/fork") {
+            JsonValue bj;
+            try { bj = JsonValue::parse(req.body); }
+            catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string parent_id = bj.at_or_null("parent_branch").as_string();
+            std::string child_id = bj.at_or_null("branch_id").as_string();
+            if (child_id.empty()) child_id = parent_id + "_fork_" + std::to_string(stream_seq_.fetch_add(1));
+            const int64_t at_tok = bj.contains("at_token") ? bj.at_or_null("at_token").as_int(-1) : -1;
+            std::shared_ptr<InferenceEngine> eng;
+            try { eng = registry_.acquire(bj.at_or_null("model").as_string()); }
+            catch (const std::exception& e) { send_model_acquire_error(out_fd, e, stay_alive); if (!stay_alive) break; continue; }
+
+            KvBranchSnapshotInfo p_before, child_info;
+            const bool have_parent = eng->kv_branch_get(parent_id, p_before);
+            std::string berr;
+            if (!eng->kv_branch_fork(parent_id, child_id, at_tok, &child_info, &berr)) {
+                send_openai_error(out_fd, 404, "Not Found", berr, "invalid_request_error", "kv_branch_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["zero_copy"] = (have_parent && p_before.resident_in_vram && child_info.resident_in_vram);
+            resp["branch"] = branch_info_to_json(child_info);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/kv/branches/rewind") {
+            JsonValue bj;
+            try { bj = JsonValue::parse(req.body); }
+            catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string branch_id = bj.at_or_null("branch_id").as_string();
+            std::shared_ptr<InferenceEngine> eng;
+            try { eng = registry_.acquire(bj.at_or_null("model").as_string()); }
+            catch (const std::exception& e) { send_model_acquire_error(out_fd, e, stay_alive); if (!stay_alive) break; continue; }
+
+            KvBranchSnapshotInfo cur_info;
+            if (!eng->kv_branch_get(branch_id, cur_info)) {
+                send_openai_error(out_fd, 404, "Not Found", "KV branch not found: " + branch_id,
+                                  "invalid_request_error", "kv_branch_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            size_t to_token = cur_info.token_count;
+            if (bj.contains("to_token")) {
+                to_token = static_cast<size_t>(std::max<int64_t>(0, bj.at_or_null("to_token").as_int(0)));
+            } else if (bj.contains("drop_tokens")) {
+                const size_t drop = static_cast<size_t>(std::max<int64_t>(0, bj.at_or_null("drop_tokens").as_int(0)));
+                to_token = (cur_info.token_count > drop) ? (cur_info.token_count - drop) : 0;
+            } else if (bj.at_or_null("to_fork").as_bool(false)) {
+                to_token = cur_info.fork_cursor;
+            }
+            size_t new_toks = 0;
+            std::string berr;
+            if (!eng->kv_branch_rewind(branch_id, to_token, &new_toks, &berr)) {
+                send_openai_error(out_fd, 400, "Bad Request", berr, "invalid_request_error", "kv_branch_error", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            eng->kv_branch_get(branch_id, cur_info);
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["token_count"] = static_cast<int64_t>(new_toks);
+            resp["branch"] = branch_info_to_json(cur_info);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/kv/branches/squash-merge") {
+            JsonValue bj;
+            try { bj = JsonValue::parse(req.body); }
+            catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string src_id = bj.at_or_null("source_branch").as_string();
+            const std::string tgt_id = bj.at_or_null("target_branch").as_string();
+            const bool del_src = bj.at_or_null("delete_source").as_bool(true);
+            const bool prefill_now = bj.at_or_null("prefill_now").as_bool(true);
+            std::shared_ptr<InferenceEngine> eng;
+            try { eng = registry_.acquire(bj.at_or_null("model").as_string()); }
+            catch (const std::exception& e) { send_model_acquire_error(out_fd, e, stay_alive); if (!stay_alive) break; continue; }
+
+            std::vector<uint32_t> summary_toks;
+            if (bj.at_or_null("summary_tokens").is_array()) {
+                for (const auto& tv : bj.at_or_null("summary_tokens").as_array()) {
+                    summary_toks.push_back(static_cast<uint32_t>(tv.as_int(0)));
+                }
+            } else {
+                const std::string summary = bj.at_or_null("summary").as_string();
+                summary_toks = eng->tokenize(summary, false);
+            }
+            const KvSquashMergeResult mr = eng->kv_branch_squash_merge(
+                src_id, tgt_id, summary_toks, del_src, prefill_now);
+            if (!mr.ok) {
+                send_openai_error(out_fd, 404, "Not Found", mr.error, "invalid_request_error", "kv_branch_merge_error", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["source_branch"] = src_id;
+            resp["target_branch"] = tgt_id;
+            resp["target_cursor_before"] = static_cast<int64_t>(mr.target_cursor_before);
+            resp["target_cursor_after"] = static_cast<int64_t>(mr.target_cursor_after);
+            resp["spliced_summary_tokens"] = static_cast<int64_t>(mr.spliced_summary_tokens);
+            resp["discarded_intermediate_tokens"] = static_cast<int64_t>(mr.discarded_intermediate_tokens);
+            resp["recomputed_parent_tokens"] = static_cast<int64_t>(mr.recomputed_parent_tokens);
+            resp["source_deleted"] = mr.source_deleted;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "DELETE" && req.path.rfind("/v1/kv/branches/", 0) == 0) {
+            const std::string bid = req.path.substr(16);
+            bool deleted = false;
+            for (const auto& eng : registry_.loaded_engines()) {
+                if (eng && eng->kv_branch_delete(bid)) deleted = true;
+            }
+            if (!deleted) {
+                send_openai_error(out_fd, 404, "Not Found", "KV branch not found: " + bid,
+                                  "invalid_request_error", "kv_branch_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["deleted"] = bid;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
         }
@@ -3840,6 +4619,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
+            if (sp.kv_branch_id.empty()) {
+                if (auto bit = req.headers.find("x-phollama-kv-branch"); bit != req.headers.end() && !bit->second.empty()) {
+                    sp.kv_branch_id = bit->second;
+                }
+            }
+            ScopedCodeVerifier code_ver_scope(parse_code_verifier_options(body_json, cfg_));
             try {
                 apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format, &cfg_);
             } catch (const std::exception& e) {
@@ -3880,7 +4665,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::system_clock::now().time_since_epoch())
                               .count();
-            std::string msg_id = "msg_phollama_" + std::to_string(now_ms);
+            std::string msg_id = "msg_phollama_" + std::to_string(now_ms) + "-" +
+                                 std::to_string(stream_seq_.fetch_add(1, std::memory_order_relaxed));
+            if (body_json.at_or_null("request_id").is_string() && !body_json.at_or_null("request_id").as_string().empty()) {
+                msg_id = body_json.at_or_null("request_id").as_string();
+            } else if (auto xit = req.headers.find("x-request-id"); xit != req.headers.end() && !xit->second.empty()) {
+                msg_id = xit->second;
+            }
 
             if (!stream) {
                 GenerationResult gen;
@@ -3981,10 +4772,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::ostringstream hdr_oss;
             hdr_oss << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n";
+                    << "Cache-Control: no-cache\r\n"
+                    << "X-Request-Id: " << msg_id << "\r\n";
             if (!allowed_cors.empty()) {
                 hdr_oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
-                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                        << "Access-Control-Expose-Headers: X-Request-Id\r\n";
             }
             hdr_oss << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, hdr_oss.str())) break;
@@ -3992,6 +4785,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!sp.cancel_flag) {
                 sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
             }
+            if (!sp.live_control) {
+                sp.live_control = std::make_shared<LiveRequestControl>();
+            }
+            sp.live_control->in_think.store(sp.prompt_opens_think, std::memory_order_release);
+            struct ScopedStreamReg {
+                const HttpServer* srv;
+                std::string rid;
+                ~ScopedStreamReg() { srv->unregister_active_stream(rid); }
+            } stream_reg{this, msg_id};
+            register_active_stream(msg_id, mmeta.model_name, sp.cancel_flag, sp.live_control);
             std::mutex sse_write_mtx;
             std::atomic<bool> first_token_seen{false};
 
@@ -4220,13 +5023,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 ev["usage"] = std::move(udelta);
                 send_anth_sse("message_delta", std::move(ev));
             }
+            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                     gen.stats, elapsed_ms(), stop_reason);
             {
                 JsonObject ev;
                 ev["type"] = "message_stop";
                 send_anth_sse("message_stop", std::move(ev));
             }
-            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
-                                     gen.stats, elapsed_ms(), stop_reason);
             break;
         }
 
@@ -4297,6 +5100,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
+            if (sp.kv_branch_id.empty()) {
+                if (auto bit = req.headers.find("x-phollama-kv-branch"); bit != req.headers.end() && !bit->second.empty()) {
+                    sp.kv_branch_id = bit->second;
+                }
+            }
+            ScopedCodeVerifier code_ver_scope(parse_code_verifier_options(body_json, cfg_));
             try {
                 apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format, &cfg_);
             } catch (const std::exception& e) {
@@ -4339,7 +5148,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::system_clock::now().time_since_epoch())
                               .count();
-            std::string resp_id = "resp_phollama_" + std::to_string(now_ms);
+            std::string resp_id = "resp_phollama_" + std::to_string(now_ms) + "-" +
+                                  std::to_string(stream_seq_.fetch_add(1, std::memory_order_relaxed));
+            if (body_json.at_or_null("request_id").is_string() && !body_json.at_or_null("request_id").as_string().empty()) {
+                resp_id = body_json.at_or_null("request_id").as_string();
+            } else if (auto xit = req.headers.find("x-request-id"); xit != req.headers.end() && !xit->second.empty()) {
+                resp_id = xit->second;
+            }
             std::string msg_item_id = "msg_phollama_" + std::to_string(now_ms);
             std::string rs_item_id = "rs_phollama_" + std::to_string(now_ms);
 
@@ -4455,10 +5270,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::ostringstream hdr_oss;
             hdr_oss << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n";
+                    << "Cache-Control: no-cache\r\n"
+                    << "X-Request-Id: " << resp_id << "\r\n";
             if (!allowed_cors.empty()) {
                 hdr_oss << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
-                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                        << "Access-Control-Expose-Headers: X-Request-Id\r\n";
             }
             hdr_oss << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, hdr_oss.str())) break;
@@ -4466,6 +5283,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!sp.cancel_flag) {
                 sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
             }
+            if (!sp.live_control) {
+                sp.live_control = std::make_shared<LiveRequestControl>();
+            }
+            sp.live_control->in_think.store(sp.prompt_opens_think, std::memory_order_release);
+            struct ScopedStreamReg {
+                const HttpServer* srv;
+                std::string rid;
+                ~ScopedStreamReg() { srv->unregister_active_stream(rid); }
+            } stream_reg{this, resp_id};
+            register_active_stream(resp_id, mmeta.model_name, sp.cancel_flag, sp.live_control);
             std::mutex sse_write_mtx;
             std::atomic<bool> first_token_seen{false};
 
@@ -4731,13 +5558,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             std::string parse_input = sp.prompt_opens_think ? ("<think>" + gen.text) : gen.text;
             ParsedAssistantReply final_parsed = engine->parse_assistant_output(parse_input);
+            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
+                                     gen.stats, elapsed_ms(),
+                                     final_parsed.tool_calls.empty() ? gen.finish_reason : "tool_calls");
             JsonObject final_resp = build_response_object(gen, final_parsed, "completed");
             JsonObject comp_ev;
             comp_ev["response"] = std::move(final_resp);
             send_resp_sse("response.completed", std::move(comp_ev));
-            record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
-                                     gen.stats, elapsed_ms(),
-                                     final_parsed.tool_calls.empty() ? gen.finish_reason : "tool_calls");
             break;
         }
 
@@ -4798,6 +5625,11 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::string prompt = body_json.at_or_null("prompt").as_string();
             const JsonValue& opts = is_ollama_gen ? body_json.at_or_null("options") : body_json;
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
+            if (sp.kv_branch_id.empty()) {
+                if (auto bit = req.headers.find("x-phollama-kv-branch"); bit != req.headers.end() && !bit->second.empty()) {
+                    sp.kv_branch_id = bit->second;
+                }
+            }
             prepare_prompt_for_thinking(prompt, sp, engine.get());
             bool stream = body_json.at_or_null("stream").as_bool(is_ollama_gen);
 
@@ -4913,10 +5745,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::ostringstream sse_hdr;
             sse_hdr << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n";
+                    << "Cache-Control: no-cache\r\n"
+                    << "X-Request-Id: " << completion_id << "\r\n";
             if (!allowed_cors.empty()) {
                 sse_hdr << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
-                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                        << "Access-Control-Expose-Headers: X-Request-Id\r\n";
             }
             sse_hdr << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, sse_hdr.str())) break;
@@ -4924,6 +5758,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!sp.cancel_flag) {
                 sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
             }
+            if (!sp.live_control) {
+                sp.live_control = std::make_shared<LiveRequestControl>();
+            }
+            sp.live_control->in_think.store(sp.prompt_opens_think, std::memory_order_release);
+            struct ScopedStreamReg {
+                const HttpServer* srv;
+                std::string rid;
+                ~ScopedStreamReg() { srv->unregister_active_stream(rid); }
+            } stream_reg{this, completion_id};
+            register_active_stream(completion_id, mmeta.model_name, sp.cancel_flag, sp.live_control);
             std::mutex sse_write_mtx;
             std::atomic<bool> first_token_seen{false};
 
@@ -4963,9 +5807,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             });
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) break;
             send_cmpl_chunk("", JsonValue(gen.finish_reason), JsonValue(make_usage_json(gen.stats)));
-            write_all(out_fd, "data: [DONE]\n\n");
             record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
                                      gen.stats, elapsed_ms(), gen.finish_reason);
+            write_all(out_fd, "data: [DONE]\n\n");
             break;
         }
 
@@ -5098,7 +5942,19 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
-            std::string completion_id = "chatcmpl-photon-" + std::to_string(created_ts);
+            std::string completion_id = "chatcmpl-photon-" + std::to_string(created_ts) + "-" +
+                                          std::to_string(stream_seq_.fetch_add(1, std::memory_order_relaxed));
+            if (body_json.at_or_null("request_id").is_string() && !body_json.at_or_null("request_id").as_string().empty()) {
+                completion_id = body_json.at_or_null("request_id").as_string();
+            } else if (auto xit = req.headers.find("x-request-id"); xit != req.headers.end() && !xit->second.empty()) {
+                completion_id = xit->second;
+            }
+            if (sp.kv_branch_id.empty()) {
+                if (auto bit = req.headers.find("x-phollama-kv-branch"); bit != req.headers.end() && !bit->second.empty()) {
+                    sp.kv_branch_id = bit->second;
+                }
+            }
+            ScopedCodeVerifier code_ver_scope(parse_code_verifier_options(body_json, cfg_));
 
             if (is_ollama_chat) {
                 auto build_ollama_tool_entry = [](const std::string& tname, const std::string& args_json) {
@@ -5338,10 +6194,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::ostringstream sse_hdr;
             sse_hdr << "HTTP/1.1 200 OK\r\n"
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    << "Cache-Control: no-cache\r\n";
+                    << "Cache-Control: no-cache\r\n"
+                    << "X-Request-Id: " << completion_id << "\r\n";
             if (!allowed_cors.empty()) {
                 sse_hdr << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
-                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n"
+                        << "Access-Control-Expose-Headers: X-Request-Id\r\n";
             }
             sse_hdr << "Connection: close\r\n\r\n";
             if (!write_all(out_fd, sse_hdr.str())) break;
@@ -5349,6 +6207,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!sp.cancel_flag) {
                 sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
             }
+            if (!sp.live_control) {
+                sp.live_control = std::make_shared<LiveRequestControl>();
+            }
+            sp.live_control->in_think.store(sp.prompt_opens_think, std::memory_order_release);
+            struct ScopedStreamReg {
+                const HttpServer* srv;
+                std::string rid;
+                ~ScopedStreamReg() { srv->unregister_active_stream(rid); }
+            } stream_reg{this, completion_id};
+            register_active_stream(completion_id, mmeta.model_name, sp.cancel_flag, sp.live_control);
             std::mutex sse_write_mtx;
             std::atomic<bool> first_token_seen{false};
             AsyncSseWriter sse_writer(out_fd, sse_write_mtx, sp.cancel_flag);
@@ -5499,10 +6367,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                JsonValue(make_phollama_metrics_json(gen.stats)));
             }
 
-            sse_writer.enqueue("data: [DONE]\n\n");
-            sse_writer.finish();
             record_request_telemetry(req.method, req.path, mmeta.model_name, 200,
                                      gen.stats, elapsed_ms(), gen.finish_reason);
+            sse_writer.enqueue("data: [DONE]\n\n");
+            sse_writer.finish();
             break;
         }
 

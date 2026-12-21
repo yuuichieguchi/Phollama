@@ -1,5 +1,6 @@
 #include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
+#include "phollama/code_verifier.hpp"
 #include "phollama/connect.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
@@ -11455,6 +11456,7 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 #endif
 
 #include "test_f2_f3_f8.inc"
+#include "test_f4_f5_f6_f7_f9.inc"
 
 } // namespace
 
@@ -13011,6 +13013,7 @@ int main(int argc, char** argv) {
     }
 
     test_decode_tps_excludes_prefill_first_token(tmp_dir);
+    run_all_f4_f5_f6_f7_f9_tests(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

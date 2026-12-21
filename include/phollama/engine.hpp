@@ -8,10 +8,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace phollama {
@@ -19,6 +22,185 @@ namespace phollama {
 enum class InferenceMode {
     RecGen,  // Section 2.3.3: Retains ONLY top-level KV^{(L)} after full multi-resolution prefill
     HierGen, // Section 2.3.2: Retains all encoder KV^{(1..L)} and re-encodes generated chunks bottom-up
+};
+
+// F4: live <think> interjection (KV hot-splice) control state shared between HTTP control
+// endpoints and the active generation loop.
+struct InterjectionItem {
+    std::string text;
+    bool raw = false;
+    bool close_think = false;
+    bool allow_outside_think = false;
+};
+
+struct LiveRequestControl {
+    std::atomic<bool> active{true};
+    std::atomic<bool> in_think{false};
+    std::atomic<bool> think_closed{false};
+    std::atomic<uint32_t> queued_count{0};
+    std::atomic<uint32_t> applied_count{0};
+    std::atomic<size_t> spliced_tokens{0};
+    std::mutex mtx;
+    std::deque<InterjectionItem> queue;
+
+    void enqueue(InterjectionItem item) {
+        std::lock_guard<std::mutex> lk(mtx);
+        queue.push_back(std::move(item));
+        queued_count.fetch_add(1u, std::memory_order_release);
+    }
+
+    size_t drain(std::vector<InterjectionItem>& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (queue.empty()) return 0;
+        const size_t n = queue.size();
+        out.reserve(out.size() + n);
+        while (!queue.empty()) {
+            out.push_back(std::move(queue.front()));
+            queue.pop_front();
+        }
+        return n;
+    }
+
+    bool has_pending() {
+        std::lock_guard<std::mutex> lk(mtx);
+        return !queue.empty();
+    }
+};
+
+// F6: compiler / LSP in-turn KV checkpoint and rewind controller.
+struct InTurnRewindCommand {
+    size_t target_kv_pos = 0;
+    size_t target_gen_idx = 0;
+    std::string diagnostic_hint;
+    int32_t banned_first_token = -1;
+};
+
+struct InTurnTokenRecord {
+    size_t gen_idx = 0;
+    size_t kv_pos = 0;
+    uint32_t token_id = 0;
+    size_t end_raw_bytes = 0;
+};
+
+struct InTurnRewindController {
+    std::atomic<bool> has_pending_rewind{false};
+    std::atomic<uint32_t> rewind_count{0};
+    uint32_t max_rewinds = 3;
+
+    std::mutex mtx;
+    std::vector<InTurnTokenRecord> records;
+    InTurnRewindCommand pending_cmd;
+    bool cmd_ready = false;
+
+    void record_step(size_t gen_idx, size_t kv_pos, uint32_t token_id, size_t end_raw_bytes = 0) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!records.empty() && gen_idx < records.back().gen_idx) {
+            records.resize(std::min(records.size(), gen_idx));
+        }
+        records.push_back({gen_idx, kv_pos, token_id, end_raw_bytes});
+    }
+
+    bool lookup_kv_pos(size_t gen_idx, size_t& out_kv_pos, int32_t* out_token_at = nullptr) const {
+        std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mtx));
+        for (size_t i = records.size(); i-- > 0;) {
+            if (records[i].gen_idx == gen_idx) {
+                out_kv_pos = records[i].kv_pos;
+                if (out_token_at) *out_token_at = static_cast<int32_t>(records[i].token_id);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool lookup_by_raw_byte(size_t raw_byte_offset,
+                            size_t& out_gen_idx,
+                            size_t& out_kv_pos,
+                            int32_t& out_first_tok,
+                            size_t& out_aligned_raw_bytes) const {
+        std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(mtx));
+        if (records.empty()) return false;
+        if (raw_byte_offset == 0 || records.front().end_raw_bytes > raw_byte_offset) {
+            out_gen_idx = records.front().gen_idx;
+            out_kv_pos = records.front().kv_pos;
+            out_first_tok = static_cast<int32_t>(records.front().token_id);
+            out_aligned_raw_bytes = 0;
+            return true;
+        }
+        for (size_t i = records.size(); i-- > 0;) {
+            if (records[i].end_raw_bytes <= raw_byte_offset) {
+                out_gen_idx = records[i].gen_idx + 1;
+                out_kv_pos = records[i].kv_pos + 1;
+                out_aligned_raw_bytes = records[i].end_raw_bytes;
+                out_first_tok = (i + 1 < records.size())
+                                    ? static_cast<int32_t>(records[i + 1].token_id)
+                                    : -1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool request_rewind(InTurnRewindCommand cmd) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (rewind_count.load(std::memory_order_acquire) >= max_rewinds) {
+            return false;
+        }
+        pending_cmd = std::move(cmd);
+        cmd_ready = true;
+        has_pending_rewind.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool poll_rewind(InTurnRewindCommand& out) {
+        if (!has_pending_rewind.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!cmd_ready) {
+            has_pending_rewind.store(false, std::memory_order_release);
+            return false;
+        }
+        out = std::move(pending_cmd);
+        cmd_ready = false;
+        has_pending_rewind.store(false, std::memory_order_release);
+        rewind_count.fetch_add(1u, std::memory_order_release);
+        while (!records.empty() && records.back().gen_idx >= out.target_gen_idx) {
+            records.pop_back();
+        }
+        return true;
+    }
+};
+
+// F7: Git-style KV branch metadata and squash-merge outcome.
+struct KvBranchSnapshotInfo {
+    std::string branch_id;
+    std::string parent_branch;
+    std::string model_id;
+    size_t fork_cursor = 0;
+    size_t token_count = 0;
+    size_t physical_kv_cells = 0;
+    bool resident_in_vram = false;
+    int32_t seq_id = -1;
+};
+
+struct KvSquashMergeResult {
+    bool ok = false;
+    std::string error;
+    size_t target_cursor_before = 0;
+    size_t target_cursor_after = 0;
+    size_t spliced_summary_tokens = 0;
+    size_t discarded_intermediate_tokens = 0;
+    size_t recomputed_parent_tokens = 0;
+    bool source_deleted = false;
+};
+
+// F5: idle KVzip autonomous compression telemetry.
+struct IdleKvCompressResult {
+    size_t sequences_compressed = 0;
+    size_t cells_before = 0;
+    size_t cells_after = 0;
+    size_t bytes_saved = 0;
+    bool preempted = false;
 };
 
 struct SamplingParams {
@@ -58,6 +240,25 @@ struct SamplingParams {
     std::string tools_root;
     std::string forced_tool_name;
     std::vector<std::string> grounded_edit_tools; // extra tool names that behave like edit_file
+
+    // F4: live <think> interjection controller (KV hot-splice).
+    std::shared_ptr<LiveRequestControl> live_control;
+
+    // F6: compiler / LSP in-turn KV checkpoint and rewind controller.
+    std::shared_ptr<InTurnRewindController> rewind_control;
+
+    // F7: optional Git-style KV branch binding for this generation.
+    std::string kv_branch_id;
+
+    // F9: training-free continuous concept space reasoning (Soft Thinking).
+    bool enable_soft_thinking = false;
+    uint32_t soft_thinking_max_topk = 8;
+    float soft_thinking_top_p = 0.95f;
+    float soft_thinking_min_p = 0.005f;
+    float soft_thinking_temperature = 0.6f;
+    float soft_thinking_entropy_threshold = 0.05f;
+    uint32_t soft_thinking_cold_stop_patience = 3;
+    bool soft_thinking_cold_stop_close = false;
 };
 
 struct GenerationStats {
@@ -94,6 +295,29 @@ struct GenerationStats {
     size_t modular_kv_chunks_matched = 0;
     size_t modular_kv_reused_tokens = 0;
     size_t modular_kv_recomputed_tokens = 0;
+
+    // F4: live <think> interjection telemetry
+    size_t interjections_applied = 0;
+    size_t interjected_tokens = 0;
+
+    // F5: KVzip compression hit telemetry
+    bool kvzip_compressed_hit = false;
+    size_t kvzip_physical_cells = 0;
+
+    // F6: compiler / LSP in-turn rewind telemetry
+    size_t code_rewinds = 0;
+    size_t code_rewind_tokens_discarded = 0;
+    size_t code_checks_run = 0;
+    bool code_verified = false;
+
+    // F7: Git-style KV branch hit telemetry
+    bool kv_branch_hit = false;
+    std::string kv_branch_id;
+
+    // F9: Soft Thinking continuous concept space telemetry
+    size_t soft_thinking_steps = 0;
+    double soft_thinking_mean_entropy = 0.0;
+    bool soft_thinking_converged = false;
 
     size_t effective_decode_tokens() const {
         return has_decode_tokens ? decode_tokens : completion_tokens;
@@ -172,6 +396,9 @@ struct EngineLoadOptions {
     size_t kv_cache_max_mib = 4096;   // Disk KV cache LRU capacity in MiB (0 = disable disk writes)
     bool enable_modular_kv = true;    // F8: non-prefix modular KV chunk store + CacheBlend composition
     float kv_blend_recompute_ratio = 0.125f; // F8: fraction of each reused chunk recomputed (CacheBlend 10-15%)
+    bool enable_kvzip_daemon = true;  // F5: idle KVzip autonomous compression and workspace prewarm
+    float kvzip_retain_ratio = 0.28f; // F5: fraction of context cells retained by KVzip (0.25-0.33 = 3-4x smaller)
+    size_t kvzip_min_tokens = 256;    // F5: minimum sequence length before KVzip compression triggers
     bool warmup = false;              // Run 1-token warmup pass on load
 
     // On-the-fly load-time weight merging (Pattern 1)
@@ -272,6 +499,45 @@ public:
 
     // Signals any in-flight generation to abort promptly and stop accepting new work.
     virtual void request_shutdown() {}
+
+    // F5: idle KVzip autonomous compression & proactive workspace token prewarming hooks.
+    virtual IdleKvCompressResult compress_idle_kv(float retain_ratio,
+                                                  size_t min_tokens,
+                                                  const std::shared_ptr<std::atomic<bool>>& cancel_flag) const;
+    virtual size_t prewarm_workspace_tokens(const std::vector<uint32_t>& file_tokens,
+                                            const std::shared_ptr<std::atomic<bool>>& cancel_flag) const;
+
+    // F7: Git-style KV context branch / fork / rewind / squash-merge operations.
+    virtual bool kv_branch_create(const std::string& branch_id,
+                                  const std::vector<uint32_t>& tokens,
+                                  std::string* err_out = nullptr) const;
+    virtual bool kv_branch_fork(const std::string& parent_id,
+                                const std::string& child_id,
+                                int64_t at_token,
+                                KvBranchSnapshotInfo* out_info = nullptr,
+                                std::string* err_out = nullptr) const;
+    virtual bool kv_branch_rewind(const std::string& branch_id,
+                                  size_t to_token,
+                                  size_t* out_new_tokens = nullptr,
+                                  std::string* err_out = nullptr) const;
+    virtual KvSquashMergeResult kv_branch_squash_merge(const std::string& source_id,
+                                                       const std::string& target_id,
+                                                       const std::vector<uint32_t>& summary_tokens,
+                                                       bool delete_source,
+                                                       bool prefill_now) const;
+    virtual bool kv_branch_delete(const std::string& branch_id) const;
+    virtual bool kv_branch_get(const std::string& branch_id,
+                               KvBranchSnapshotInfo& out_info,
+                               std::vector<uint32_t>* out_tokens = nullptr) const;
+    virtual std::vector<KvBranchSnapshotInfo> kv_branch_list() const;
+
+protected:
+    struct FallbackBranchRecord {
+        KvBranchSnapshotInfo info;
+        std::vector<uint32_t> tokens;
+    };
+    mutable std::mutex fallback_branch_mtx_;
+    mutable std::unordered_map<std::string, FallbackBranchRecord> fallback_branches_;
 };
 
 ModelFormat detect_model_format(const std::string& path);

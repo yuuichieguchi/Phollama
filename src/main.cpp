@@ -450,6 +450,18 @@ bool try_parse_engine_opt(int& i,
         lopts.kv_blend_recompute_ratio = std::clamp(std::stof(argv[++i]), 0.0f, 0.5f);
         return true;
     }
+    if (arg == "--no-idle-daemon") {
+        lopts.enable_kvzip_daemon = false;
+        return true;
+    }
+    if (arg == "--kvzip-ratio" && i + 1 < argc) {
+        lopts.kvzip_retain_ratio = std::clamp(std::stof(argv[++i]), 0.1f, 1.0f);
+        return true;
+    }
+    if (arg == "--kvzip-min-tokens" && i + 1 < argc) {
+        lopts.kvzip_min_tokens = static_cast<size_t>(std::max<unsigned long long>(32ull, std::stoull(argv[++i])));
+        return true;
+    }
     if (arg == "--kv-cache-max-mib" && i + 1 < argc) {
         lopts.kv_cache_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
         return true;
@@ -641,6 +653,9 @@ Usage:
                  [--no-web-tools] [--web-search-url <url>]
                  [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--tools-root <dir>] [--no-shell-tool]
                  [--no-entity-grounding] [--no-spec-tools] [--no-modular-kv] [--kv-blend-ratio <0..0.5>]
+                 [--no-idle-daemon] [--kvzip-ratio <0.1..1.0>] [--kvzip-min-tokens <n>] [--idle-grace-ms <ms>]
+                 [--verify-code] [--max-code-rewinds <n>] [--code-verifier-cmd <cmd>] [--lsp-cmd <cmd>]
+                 [--soft-thinking] [--soft-thinking-topk <1..64>] [--soft-thinking-entropy <f>]
                  [--enable-mcp-stdio] [--no-mcp] [--mcp-config <path>] [--tool-timeout-ms <ms>]
   Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
@@ -1171,6 +1186,28 @@ int main(int argc, char** argv) {
                 }
                 else if (arg == "--no-entity-grounding") scfg.enable_entity_grounding = false;
                 else if (arg == "--no-spec-tools") scfg.enable_speculative_tools = false;
+                else if (arg == "--idle-grace-ms" && i + 1 < argc) {
+                    scfg.idle_grace_ms = static_cast<uint32_t>(std::max<unsigned long>(50ul, std::stoul(argv[++i])));
+                }
+                else if (arg == "--verify-code") scfg.enable_code_verifier = true;
+                else if (arg == "--max-code-rewinds" && i + 1 < argc) {
+                    scfg.max_code_rewinds = static_cast<uint32_t>(std::stoul(argv[++i]));
+                }
+                else if (arg == "--code-verifier-cmd" && i + 1 < argc) {
+                    scfg.code_verifier_cmd = argv[++i];
+                    scfg.enable_code_verifier = true;
+                }
+                else if (arg == "--lsp-cmd" && i + 1 < argc) {
+                    scfg.lsp_cmd = argv[++i];
+                    scfg.enable_code_verifier = true;
+                }
+                else if (arg == "--soft-thinking") scfg.default_soft_thinking = true;
+                else if (arg == "--soft-thinking-topk" && i + 1 < argc) {
+                    scfg.soft_thinking_max_topk = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 1, 64));
+                }
+                else if (arg == "--soft-thinking-entropy" && i + 1 < argc) {
+                    scfg.soft_thinking_entropy_threshold = std::max(0.0f, std::stof(argv[++i]));
+                }
                 else if (arg == "--no-shell-tool") disable_shell_tool = true;
                 else if (arg == "--enable-mcp-stdio") scfg.enable_mcp_stdio = true;
                 else if (arg == "--no-mcp") scfg.enable_mcp = false;
@@ -1211,6 +1248,10 @@ int main(int argc, char** argv) {
             if (scfg.enable_local_tools && scfg.tools_workdir.empty()) {
                 scfg.tools_workdir = std::filesystem::current_path().string();
             }
+            // Propagate engine-level F5 KVzip flags parsed by try_parse_engine_opt into ServerConfig.
+            scfg.enable_idle_daemon = lopts.enable_kvzip_daemon;
+            scfg.kvzip_retain_ratio = lopts.kvzip_retain_ratio;
+            scfg.kvzip_min_tokens = lopts.kvzip_min_tokens;
             if (model_paths.empty() && models_dir.empty()) {
                 models_dir = phollama::default_models_dir();
                 scfg.models_dir = models_dir;
@@ -1375,6 +1416,12 @@ int main(int argc, char** argv) {
                     copts.sampling.tools_root = argv[++i];
                 } else if (arg == "--no-entity-grounding") {
                     copts.sampling.enable_entity_grounding = false;
+                } else if (arg == "--soft-thinking") {
+                    copts.sampling.enable_soft_thinking = true;
+                } else if (arg == "--soft-thinking-topk" && i + 1 < argc) {
+                    copts.sampling.soft_thinking_max_topk = static_cast<uint32_t>(std::clamp(std::stoi(argv[++i]), 1, 64));
+                } else if (arg == "--soft-thinking-entropy" && i + 1 < argc) {
+                    copts.sampling.soft_thinking_entropy_threshold = std::max(0.0f, std::stof(argv[++i]));
                 }
                 else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for run: " + arg);

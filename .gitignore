@@ -9,3 +9,4 @@ build_photon_only/
 .DS_Store
 compile_commands.json
 dist/
+.worktrees/

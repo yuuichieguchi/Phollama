@@ -1060,7 +1060,40 @@ GenerationResult LogitFusionEngine::generate(
         }
     } bg_warm_guard{&bg_warm_futs};
 
-    for (uint32_t step = 0; step < params.max_tokens; ++step) {
+    size_t extra_token_allowance = 0;
+    if (params.live_control) {
+        params.live_control->active.store(true, std::memory_order_release);
+        params.live_control->in_think.store(in_think, std::memory_order_release);
+        params.live_control->think_closed.store(think_closed, std::memory_order_release);
+    }
+
+    for (uint32_t step = 0; step < params.max_tokens + extra_token_allowance; ++step) {
+        if (params.live_control && params.live_control->has_pending()) {
+            std::vector<InterjectionItem> items;
+            params.live_control->drain(items);
+            for (const auto& it : items) {
+                if (think_closed && !it.allow_outside_think) continue;
+                std::string f = it.raw ? it.text : ("\n[User note: " + it.text + "]\n");
+                if (it.close_think) f += "\n</think>\n\n";
+                auto toks = engines_[0]->tokenize(f, false);
+                if (forced_cursor >= forced_tokens.size()) {
+                    forced_tokens.clear();
+                    forced_cursor = 0;
+                }
+                forced_tokens.insert(forced_tokens.end(), toks.begin(), toks.end());
+                extra_token_allowance += toks.size();
+                params.live_control->applied_count.fetch_add(1u, std::memory_order_release);
+                params.live_control->spliced_tokens.fetch_add(toks.size(), std::memory_order_release);
+                result.stats.interjections_applied += 1;
+                result.stats.interjected_tokens += toks.size();
+                if (it.close_think) {
+                    in_think = false;
+                    think_closed = true;
+                    params.live_control->in_think.store(false, std::memory_order_release);
+                    params.live_control->think_closed.store(true, std::memory_order_release);
+                }
+            }
+        }
         if (abort_requested_.load(std::memory_order_acquire) ||
             (params.cancel_flag && params.cancel_flag->load(std::memory_order_relaxed))) {
             result.finish_reason = "cancelled";
@@ -1334,6 +1367,9 @@ GenerationResult LogitFusionEngine::generate(
     result.stats.decode_tokens = decode_toks;
     result.stats.has_decode_tokens = true;
     result.text = std::move(emitted_text);
+    if (params.live_control) {
+        params.live_control->active.store(false, std::memory_order_release);
+    }
     return result;
 }
 
@@ -1666,6 +1702,19 @@ GenerationResult OrchestratedFusionEngine::run_moa(
 
         std::string p_prompt = prop->format_chat(messages, {}, true);
         SamplingParams p_sp = params;
+        const std::string moa_branch_id = "moa_prop_" + std::to_string(i);
+        bool created_moa_branch = false;
+        if (prop->metadata().supports_prefix_cache && !prop->metadata().is_photon) {
+            const auto base_ids = prop->tokenize(p_prompt, true);
+            if (!base_ids.empty() && base_ids.size() + 32 < prop->metadata().max_context_tokens) {
+                std::string berr;
+                if (prop->kv_branch_create("moa_root", base_ids, &berr) &&
+                    prop->kv_branch_fork("moa_root", moa_branch_id, -1, nullptr, &berr)) {
+                    p_sp.kv_branch_id = moa_branch_id;
+                    created_moa_branch = true;
+                }
+            }
+        }
         p_sp.max_tokens = prop_max_toks;
         p_sp.grammar.clear();
         p_sp.grammar_trigger_patterns.clear();
@@ -1716,6 +1765,10 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         combined.stats.thinking_tokens += p_gen.stats.completion_tokens;
         combined.token_ids.insert(combined.token_ids.end(), p_gen.token_ids.begin(), p_gen.token_ids.end());
         combined.stats.completion_tokens = combined.token_ids.size();
+
+        if (created_moa_branch) {
+            prop->kv_branch_delete(moa_branch_id);
+        }
 
         const std::string parse_in = p_sp.prompt_opens_think ? ("<think>" + p_gen.text) : p_gen.text;
         const ParsedAssistantReply parsed = prop->parse_assistant_output(parse_in);

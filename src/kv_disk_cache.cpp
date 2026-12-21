@@ -27,6 +27,7 @@ namespace {
 constexpr char kMagic[8] = {'P', 'H', 'K', 'V', '0', '0', '0', '1'};
 constexpr uint32_t kFlagHybridRecurrent = 1u << 0;
 constexpr uint32_t kFlagModularChunk = 1u << 1;
+constexpr uint32_t kFlagKvzipCompressed = 1u << 2;
 
 #pragma pack(push, 1)
 struct RawHeader {
@@ -160,6 +161,7 @@ void KvDiskCache::scan_directory() {
             meta.last_used_ns = mtime_ns;
             meta.is_hybrid_recurrent = (hdr.flags & kFlagHybridRecurrent) != 0;
             meta.is_modular_chunk = (hdr.flags & kFlagModularChunk) != 0;
+            meta.is_kvzip_compressed = (hdr.flags & kFlagKvzipCompressed) != 0;
             meta.tokens.resize(hdr.n_tokens);
             if (std::fread(meta.tokens.data(), sizeof(uint32_t), hdr.n_tokens, fp) == hdr.n_tokens) {
                 if (meta.is_modular_chunk) modular_names_.insert(fname);
@@ -380,6 +382,33 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
     return save_with_flags(tokens, payload, is_hybrid_recurrent ? kFlagHybridRecurrent : 0u, oss.str());
 }
 
+bool KvDiskCache::save_kvzip_entry(const std::vector<uint32_t>& logical_tokens,
+                                   const std::vector<uint8_t>& compressed_blob,
+                                   uint32_t physical_cells) {
+    if (logical_tokens.empty() || compressed_blob.empty() || max_bytes_ == 0) {
+        return false;
+    }
+    const uint64_t tok_hash = compute_tokens_hash(logical_tokens);
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0')
+        << std::setw(16) << model_fingerprint_ << "_kvz_"
+        << std::setw(16) << tok_hash << "_"
+        << std::dec << logical_tokens.size() << ".kvcache";
+    const std::vector<uint8_t> wrapped =
+        encode_kvzip_footer(compressed_blob, static_cast<uint32_t>(logical_tokens.size()), physical_cells);
+    return save_with_flags(logical_tokens, wrapped, kFlagKvzipCompressed, oss.str());
+}
+
+bool KvDiskCache::is_kvzip_compressed(const std::string& filename) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& e : entries_) {
+        if (e.filename == filename) {
+            return e.is_kvzip_compressed;
+        }
+    }
+    return false;
+}
+
 bool KvDiskCache::save_with_flags(const std::vector<uint32_t>& tokens,
                                   const std::vector<uint8_t>& payload,
                                   uint32_t flags,
@@ -389,6 +418,7 @@ bool KvDiskCache::save_with_flags(const std::vector<uint32_t>& tokens,
     }
     const bool is_hybrid_recurrent = (flags & kFlagHybridRecurrent) != 0;
     const bool is_modular = (flags & kFlagModularChunk) != 0;
+    const bool is_kvzip = (flags & kFlagKvzipCompressed) != 0;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -506,6 +536,7 @@ bool KvDiskCache::save_with_flags(const std::vector<uint32_t>& tokens,
         meta.last_used_ns = now_ns;
         meta.is_hybrid_recurrent = is_hybrid_recurrent;
         meta.is_modular_chunk = is_modular;
+        meta.is_kvzip_compressed = is_kvzip;
         entries_.push_back(std::move(meta));
     }
     if (is_modular) modular_names_.insert(fname);
@@ -1234,6 +1265,385 @@ size_t ModularKvStore::ram_entry_count() const {
 size_t ModularKvStore::ram_bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
     return ram_bytes_;
+}
+
+// ---------------------------------------------------------------------------
+// F5: KVzip query-agnostic reconstruction KV cache compression
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kPhkzFooterMagic = 0x5A4B4850u; // 'PHKZ' little-endian
+constexpr size_t kPhkzFooterBytes = sizeof(uint32_t) * 3;
+
+void decode_kv_row_to_f32(int32_t type, const uint8_t* p, size_t nbytes, std::vector<float>& out) {
+    out.clear();
+    if (!p || nbytes == 0) return;
+    if (type == 0) {
+        const size_t n = nbytes / 4;
+        out.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, p + i * 4, 4);
+            out[i] = std::isfinite(v) ? v : 0.0f;
+        }
+    } else if (type == 1) {
+        const size_t n = nbytes / 2;
+        out.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h = 0;
+            std::memcpy(&h, p + i * 2, 2);
+            const float v = fp16_to_fp32(h);
+            out[i] = std::isfinite(v) ? v : 0.0f;
+        }
+    } else if (type == 30) {
+        const size_t n = nbytes / 2;
+        out.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h = 0;
+            std::memcpy(&h, p + i * 2, 2);
+            const uint32_t bits = static_cast<uint32_t>(h) << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &bits, 4);
+            out[i] = std::isfinite(v) ? v : 0.0f;
+        }
+    } else if (type == 8) {
+        const size_t nb = nbytes / 34;
+        out.reserve(nb * 32);
+        for (size_t b = 0; b < nb; ++b) {
+            uint16_t dh = 0;
+            std::memcpy(&dh, p + b * 34, 2);
+            const float d = fp16_to_fp32(dh);
+            const float scale = std::isfinite(d) ? d : 0.0f;
+            for (size_t j = 0; j < 32; ++j) {
+                out.push_back(static_cast<float>(static_cast<int8_t>(p[b * 34 + 2 + j])) * scale);
+            }
+        }
+    } else {
+        out.resize(nbytes);
+        for (size_t i = 0; i < nbytes; ++i) {
+            out[i] = static_cast<float>(static_cast<int>(p[i]) - 128) / 128.0f;
+        }
+    }
+}
+
+double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    if (n == 0) return 0.0;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    const double denom = std::sqrt(na) * std::sqrt(nb);
+    return (denom > 1e-12) ? (dot / denom) : 0.0;
+}
+
+} // namespace
+
+std::vector<uint8_t> encode_kvzip_footer(const std::vector<uint8_t>& compressed_blob,
+                                         uint32_t logical_tokens,
+                                         uint32_t physical_cells) {
+    std::vector<uint8_t> out;
+    out.reserve(compressed_blob.size() + kPhkzFooterBytes);
+    out.insert(out.end(), compressed_blob.begin(), compressed_blob.end());
+    put_raw<uint32_t>(out, logical_tokens);
+    put_raw<uint32_t>(out, physical_cells);
+    put_raw<uint32_t>(out, kPhkzFooterMagic);
+    return out;
+}
+
+bool decode_kvzip_footer(const std::vector<uint8_t>& payload,
+                         std::vector<uint8_t>& out_compressed_blob,
+                         uint32_t& out_logical_tokens,
+                         uint32_t& out_physical_cells,
+                         bool& out_is_kvzip) {
+    out_is_kvzip = false;
+    out_logical_tokens = 0;
+    out_physical_cells = 0;
+    if (payload.size() <= kPhkzFooterBytes) {
+        out_compressed_blob = payload;
+        return !payload.empty();
+    }
+    const uint8_t* tail = payload.data() + payload.size() - kPhkzFooterBytes;
+    uint32_t log_t = 0, phys_c = 0, magic = 0;
+    std::memcpy(&log_t, tail, 4);
+    std::memcpy(&phys_c, tail + 4, 4);
+    std::memcpy(&magic, tail + 8, 4);
+    if (magic != kPhkzFooterMagic) {
+        out_compressed_blob = payload;
+        return true;
+    }
+    if (phys_c == 0 || log_t == 0 || phys_c > log_t) {
+        return false;
+    }
+    out_compressed_blob.assign(payload.begin(), payload.end() - static_cast<ptrdiff_t>(kPhkzFooterBytes));
+    out_logical_tokens = log_t;
+    out_physical_cells = phys_c;
+    out_is_kvzip = true;
+    return true;
+}
+
+bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
+                                    uint32_t context_len,
+                                    float retain_ratio,
+                                    const std::vector<uint32_t>& protected_positions,
+                                    std::vector<uint8_t>& out_compressed_blob,
+                                    KvzipBlobStats* out_stats,
+                                    uint32_t sink_tokens,
+                                    uint32_t min_recent_tokens) {
+    if (context_len == 0 || full_seq_blob.size() < 16) return false;
+    SeqLayout L;
+    if (!try_parse_seq_layout(full_seq_blob, false, L) && !try_parse_seq_layout(full_seq_blob, true, L)) {
+        return false;
+    }
+
+    // Partition into context cells [0, context_len) and optional reconstruction-probe cells [context_len, inf).
+    std::vector<uint32_t> ctx_cells;
+    std::vector<uint32_t> probe_cells;
+    ctx_cells.reserve(L.cell_count);
+    for (uint32_t c = 0; c < L.cell_count; ++c) {
+        const int32_t pos = L.meta[c].pos;
+        if (pos < 0) continue;
+        if (static_cast<uint32_t>(pos) < context_len) {
+            ctx_cells.push_back(c);
+        } else {
+            probe_cells.push_back(c);
+        }
+    }
+    if (ctx_cells.empty()) return false;
+
+    std::sort(ctx_cells.begin(), ctx_cells.end(),
+              [&](uint32_t a, uint32_t b) { return L.meta[a].pos < L.meta[b].pos; });
+    // Reject duplicates or missing endpoints (pos == 0 and pos == context_len - 1 must exist).
+    for (size_t i = 1; i < ctx_cells.size(); ++i) {
+        if (L.meta[ctx_cells[i]].pos == L.meta[ctx_cells[i - 1]].pos) return false;
+    }
+    if (L.meta[ctx_cells.front()].pos != 0 ||
+        static_cast<uint32_t>(L.meta[ctx_cells.back()].pos) != context_len - 1) {
+        return false;
+    }
+
+    const size_t N = ctx_cells.size();
+    const float clamped_ratio = std::clamp(retain_ratio, 0.05f, 1.0f);
+
+    // Mandatory protection sets: attention sinks + recent tail + caller-specified anchors.
+    std::vector<uint8_t> mandatory(N, 0);
+    size_t mandatory_count = 0;
+    auto mark_mandatory = [&](size_t idx) {
+        if (idx < N && !mandatory[idx]) {
+            mandatory[idx] = 1;
+            ++mandatory_count;
+        }
+    };
+
+    // Always protect prefix sink tokens.
+    const uint32_t eff_sinks = std::min(sink_tokens, context_len);
+    for (size_t i = 0; i < N; ++i) {
+        if (static_cast<uint32_t>(L.meta[ctx_cells[i]].pos) < eff_sinks) {
+            mark_mandatory(i);
+        }
+    }
+    // Always protect recent tail window (strictly guarantees pos == context_len - 1 is kept).
+    const uint32_t recent_win = std::clamp<uint32_t>(
+        std::max<uint32_t>(min_recent_tokens, context_len / 12u), 1u, context_len);
+    const uint32_t recent_start = context_len - recent_win;
+    for (size_t i = 0; i < N; ++i) {
+        if (static_cast<uint32_t>(L.meta[ctx_cells[i]].pos) >= recent_start) {
+            mark_mandatory(i);
+        }
+    }
+
+    const size_t raw_target = static_cast<size_t>(std::ceil(static_cast<double>(context_len) * clamped_ratio));
+    const size_t budget_with_extra = std::max(raw_target, mandatory_count);
+
+    // Caller-protected positions (turn/tool boundaries), added only while within target budget.
+    if (!protected_positions.empty()) {
+        std::unordered_set<uint32_t> prot_set(protected_positions.begin(), protected_positions.end());
+        for (size_t i = 0; i < N && mandatory_count < budget_with_extra; ++i) {
+            if (prot_set.count(static_cast<uint32_t>(L.meta[ctx_cells[i]].pos)) != 0) {
+                mark_mandatory(i);
+            }
+        }
+    }
+
+    const size_t K = std::clamp(std::max(raw_target, mandatory_count), mandatory_count, N);
+
+    // Representative layers for query-agnostic KVzip scoring.
+    std::vector<size_t> rep_layers;
+    if (L.n_layer > 0) {
+        rep_layers.push_back(0);
+        if (L.n_layer >= 3) rep_layers.push_back(L.n_layer / 2);
+        if (L.n_layer >= 2) rep_layers.push_back(L.n_layer - 1);
+    }
+
+    std::vector<double> scores(N, 0.0);
+    if (K < N && !rep_layers.empty()) {
+        std::vector<std::vector<float>> k_vecs(N);
+        std::vector<float> tmp_v;
+        std::vector<std::vector<float>> probe_k(probe_cells.size());
+
+        for (size_t l : rep_layers) {
+            const bool has_k = (l < L.k.size());
+            const bool has_v = (l < L.v.size());
+            double max_v_norm = 0.0;
+            std::vector<double> v_norms(N, 0.0);
+
+            if (has_k) {
+                const SeqKBlock& kb = L.k[l];
+                for (size_t i = 0; i < N; ++i) {
+                    decode_kv_row_to_f32(
+                        kb.type,
+                        kb.data + static_cast<size_t>(ctx_cells[i]) * kb.size_row,
+                        static_cast<size_t>(kb.size_row),
+                        k_vecs[i]);
+                }
+                for (size_t r = 0; r < probe_cells.size(); ++r) {
+                    decode_kv_row_to_f32(
+                        kb.type,
+                        kb.data + static_cast<size_t>(probe_cells[r]) * kb.size_row,
+                        static_cast<size_t>(kb.size_row),
+                        probe_k[r]);
+                }
+            }
+
+            if (has_v) {
+                const SeqVBlock& vb = L.v[l];
+                if (!vb.trans) {
+                    for (size_t i = 0; i < N; ++i) {
+                        v_norms[i] = std::sqrt(row_energy(
+                            vb.type,
+                            vb.data + static_cast<size_t>(ctx_cells[i]) * vb.size_row,
+                            static_cast<size_t>(vb.size_row)));
+                        if (v_norms[i] > max_v_norm) max_v_norm = v_norms[i];
+                    }
+                } else if (vb.type == 0 || vb.type == 1 || vb.type == 30) {
+                    for (size_t i = 0; i < N; ++i) {
+                        double e = 0.0;
+                        for (uint32_t j = 0; j < vb.n_embd_v; ++j) {
+                            const size_t off = (static_cast<size_t>(j) * L.cell_count + ctx_cells[i]) * vb.size_el;
+                            e += row_energy(vb.type, vb.data + off, vb.size_el);
+                        }
+                        v_norms[i] = std::sqrt(e);
+                        if (v_norms[i] > max_v_norm) max_v_norm = v_norms[i];
+                    }
+                }
+            }
+            const double inv_max_v = (max_v_norm > 1e-12) ? (1.0 / max_v_norm) : 0.0;
+
+            for (size_t i = 0; i < N; ++i) {
+                if (mandatory[i]) continue;
+                const double norm_v = v_norms[i] * inv_max_v;
+                double recon_align = 0.0;
+                if (has_k && !probe_k.empty()) {
+                    for (size_t r = 0; r < probe_k.size(); ++r) {
+                        const double cs = std::max(0.0, cosine_sim(k_vecs[i], probe_k[r]));
+                        if (cs > recon_align) recon_align = cs;
+                    }
+                }
+                double max_nbr_sim = 0.0;
+                if (has_k) {
+                    const size_t lo = (i > 4) ? (i - 4) : 0;
+                    const size_t hi = std::min(N, i + 5);
+                    for (size_t j = lo; j < hi; ++j) {
+                        if (j == i) continue;
+                        const double cs = std::max(0.0, cosine_sim(k_vecs[i], k_vecs[j]));
+                        if (cs > max_nbr_sim) max_nbr_sim = cs;
+                    }
+                }
+                const double uniqueness = 1.0 - max_nbr_sim;
+                if (!probe_k.empty()) {
+                    scores[i] += 0.45 * norm_v + 0.40 * recon_align + 0.15 * uniqueness;
+                } else {
+                    scores[i] += 0.60 * norm_v + 0.40 * uniqueness;
+                }
+            }
+        }
+    }
+
+    // Select mandatory cells + top-(K - mandatory_count) scored interior cells, then sort by ascending pos.
+    std::vector<uint32_t> keep;
+    keep.reserve(K);
+    std::vector<size_t> candidates;
+    candidates.reserve(N - mandatory_count);
+    for (size_t i = 0; i < N; ++i) {
+        if (mandatory[i]) {
+            keep.push_back(ctx_cells[i]);
+        } else {
+            candidates.push_back(i);
+        }
+    }
+    const size_t extra = (K > keep.size()) ? (K - keep.size()) : 0;
+    if (extra > 0 && extra < candidates.size()) {
+        std::nth_element(candidates.begin(),
+                         candidates.begin() + static_cast<ptrdiff_t>(extra),
+                         candidates.end(),
+                         [&](size_t a, size_t b) {
+                             if (scores[a] != scores[b]) return scores[a] > scores[b];
+                             return a < b;
+                         });
+        candidates.resize(extra);
+    }
+    for (size_t i = 0; i < std::min(extra, candidates.size()); ++i) {
+        keep.push_back(ctx_cells[candidates[i]]);
+    }
+    std::sort(keep.begin(), keep.end(),
+              [&](uint32_t a, uint32_t b) { return L.meta[a].pos < L.meta[b].pos; });
+
+    const size_t kept_len = keep.size();
+    if (kept_len == 0) return false;
+
+    std::vector<uint8_t> out;
+    put_raw<uint32_t>(out, kSeqStateMagic);
+    put_raw<int32_t>(out, L.outer_seq_id);
+    put_raw<uint32_t>(out, 1u);
+    put_raw<uint32_t>(out, static_cast<uint32_t>(kept_len));
+    for (size_t k = 0; k < kept_len; ++k) {
+        const SeqCellMeta& m = L.meta[keep[k]];
+        put_raw<int32_t>(out, m.pos);
+        put_raw<uint32_t>(out, 1u);
+        if (L.with_ext) put_bytes(out, m.ext, 12);
+        put_raw<int32_t>(out, m.seq_id);
+    }
+    put_raw<uint32_t>(out, L.v_trans);
+    put_raw<uint32_t>(out, L.n_layer);
+    put_raw<uint32_t>(out, L.n_rot_k);
+    put_raw<uint32_t>(out, L.n_rot_v);
+    for (const SeqKBlock& kb : L.k) {
+        put_raw<int32_t>(out, kb.type);
+        put_raw<uint64_t>(out, kb.size_row);
+        for (size_t k = 0; k < kept_len; ++k) {
+            put_bytes(out, kb.data + static_cast<size_t>(keep[k]) * kb.size_row, static_cast<size_t>(kb.size_row));
+        }
+    }
+    for (const SeqVBlock& vb : L.v) {
+        put_raw<int32_t>(out, vb.type);
+        if (!vb.trans) {
+            put_raw<uint64_t>(out, vb.size_row);
+            for (size_t k = 0; k < kept_len; ++k) {
+                put_bytes(out, vb.data + static_cast<size_t>(keep[k]) * vb.size_row, static_cast<size_t>(vb.size_row));
+            }
+        } else {
+            put_raw<uint32_t>(out, vb.size_el);
+            put_raw<uint32_t>(out, vb.n_embd_v);
+            for (uint32_t j = 0; j < vb.n_embd_v; ++j) {
+                const uint8_t* col = vb.data + static_cast<size_t>(j) * L.cell_count * vb.size_el;
+                for (size_t k = 0; k < kept_len; ++k) {
+                    put_bytes(out, col + static_cast<size_t>(keep[k]) * vb.size_el, vb.size_el);
+                }
+            }
+        }
+    }
+
+    if (out_stats) {
+        out_stats->original_cells = static_cast<uint32_t>(N);
+        out_stats->kept_cells = static_cast<uint32_t>(kept_len);
+        out_stats->bytes_before = full_seq_blob.size();
+        out_stats->bytes_after = out.size();
+    }
+    out_compressed_blob = std::move(out);
+    return true;
 }
 
 } // namespace phollama

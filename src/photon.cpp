@@ -745,6 +745,20 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     //  (a) Exact causal conditioning U_{g-1}^{(l)} = U^{(l)}(prev_latents[l]) (Section 2.1.2 Eq. 5-6)
     //  (b) Local RoPE reset 0..(R_l + C_l - 1) per chunk (bounded attention span)
     //  (c) Exact encoder state injection for any sub-chunks already completed in the prompt tail!
+    std::vector<float> soft_emb;
+    bool have_soft_emb = false;
+    uint32_t soft_low_entropy_streak = 0;
+    bool soft_converged = false;
+    size_t soft_steps = 0;
+    double soft_entropy_accum = 0.0;
+    size_t extra_token_allowance = 0;
+
+    if (params.live_control) {
+        params.live_control->active.store(true, std::memory_order_release);
+        params.live_control->in_think.store(in_think, std::memory_order_release);
+        params.live_control->think_closed.store(think_closed, std::memory_order_release);
+    }
+
     std::function<void(size_t, float*)> decode_level_chunk;
     decode_level_chunk = [&](size_t level_idx, float* recon_out) {
         const auto& lv = cfg_.levels[level_idx];
@@ -800,9 +814,32 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                 if (is_teacher_forced) {
                     chosen_token = prompt[full_metas * B + meta_token_cursor];
                     ++meta_token_cursor;
-                } else if (!stop_triggered && generated_count < params.max_tokens) {
+                } else if (!stop_triggered && generated_count < params.max_tokens + extra_token_allowance) {
                     ++meta_token_cursor;
+                    if (params.live_control && params.live_control->has_pending()) {
+                        std::vector<InterjectionItem> items;
+                        params.live_control->drain(items);
+                        for (const auto& it : items) {
+                            if (think_closed && !it.allow_outside_think) continue;
+                            std::string f = it.raw ? it.text : ("\n[User note: " + it.text + "]\n");
+                            if (it.close_think) f += "\n</think>\n\n";
+                            auto toks = tokenize(f, false);
+                            for (uint32_t t : toks) forced_wrapup_tokens.push_back(t);
+                            extra_token_allowance += toks.size();
+                            params.live_control->applied_count.fetch_add(1u, std::memory_order_release);
+                            params.live_control->spliced_tokens.fetch_add(toks.size(), std::memory_order_release);
+                            result.stats.interjections_applied += 1;
+                            result.stats.interjected_tokens += toks.size();
+                            if (it.close_think) {
+                                in_think = false;
+                                think_closed = true;
+                                params.live_control->in_think.store(false, std::memory_order_release);
+                                params.live_control->think_closed.store(true, std::memory_order_release);
+                            }
+                        }
+                    }
                     bool is_forced_wrapup = false;
+                    have_soft_emb = false;
                     if (!forced_wrapup_tokens.empty()) {
                         chosen_token = forced_wrapup_tokens.front();
                         forced_wrapup_tokens.pop_front();
@@ -860,6 +897,55 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                             }
                         }
                         chosen_token = sample_logits(logits.data(), cfg_.vocab_size, params, rng);
+                        if (params.enable_soft_thinking && in_think && !think_closed && !soft_converged &&
+                            forced_wrapup_tokens.empty() &&
+                            chosen_token != tokenizer().eos_id() && chosen_token != tokenizer().im_end_id()) {
+                            const uint32_t k_take = std::min<uint32_t>(
+                                std::clamp<uint32_t>(params.soft_thinking_max_topk, 1u, 32u), cfg_.vocab_size);
+                            std::vector<std::pair<float, uint32_t>> topk;
+                            topk.reserve(cfg_.vocab_size);
+                            for (uint32_t v = 0; v < cfg_.vocab_size; ++v) {
+                                if (std::isfinite(logits[v]) && logits[v] > -1e8f) topk.emplace_back(logits[v], v);
+                            }
+                            if (!topk.empty()) {
+                                const size_t ek = std::min<size_t>(k_take, topk.size());
+                                std::partial_sort(topk.begin(), topk.begin() + static_cast<ptrdiff_t>(ek), topk.end(),
+                                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                                const float temp = std::max(0.05f, params.temperature > 0.0f ? params.temperature : params.soft_thinking_temperature);
+                                const float ml = topk[0].first;
+                                std::vector<double> ws(ek, 0.0);
+                                double wsum = 0.0;
+                                for (size_t i = 0; i < ek; ++i) {
+                                    ws[i] = std::exp(static_cast<double>((topk[i].first - ml) / temp));
+                                    wsum += ws[i];
+                                }
+                                if (wsum > 0.0) {
+                                    double H = 0.0;
+                                    soft_emb.assign(d_target, 0.0f);
+                                    std::vector<float> row(d_target);
+                                    for (size_t i = 0; i < ek; ++i) {
+                                        const double pi = ws[i] / wsum;
+                                        if (pi > 1e-12) H -= pi * std::log(pi);
+                                        decode_weight_row(dw.token_embed, topk[i].second, row.data());
+                                        for (uint32_t d = 0; d < d_target; ++d) {
+                                            soft_emb[d] += static_cast<float>(pi) * row[d];
+                                        }
+                                    }
+                                    soft_entropy_accum += H;
+                                    ++soft_steps;
+                                    if (soft_steps >= 4 && H <= static_cast<double>(params.soft_thinking_entropy_threshold)) {
+                                        if (++soft_low_entropy_streak >= params.soft_thinking_cold_stop_patience &&
+                                            params.soft_thinking_cold_stop_patience > 0) {
+                                            soft_converged = true;
+                                            result.stats.soft_thinking_converged = true;
+                                        }
+                                    } else {
+                                        soft_low_entropy_streak = 0;
+                                    }
+                                    if (!soft_converged) have_soft_emb = true;
+                                }
+                            }
+                        }
                     }
 
                     ++decoded_count;
@@ -880,6 +966,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                     saw_think_open = true;
                                     in_think = true;
                                     think_open_end_offset = open_pos + 7;
+                                    if (params.live_control) params.live_control->in_think.store(true, std::memory_order_release);
                                 }
                             }
                             if (in_think) {
@@ -887,6 +974,10 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                 if (close_pos != std::string::npos) {
                                     in_think = false;
                                     think_closed = true;
+                                    if (params.live_control) {
+                                        params.live_control->in_think.store(false, std::memory_order_release);
+                                        params.live_control->think_closed.store(true, std::memory_order_release);
+                                    }
                                 } else if (result.text.size() > think_open_end_offset || params.prompt_opens_think) {
                                     ++thinking_tokens;
                                     ++result.stats.thinking_tokens;
@@ -940,7 +1031,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                             }
                         }
 
-                        if (generated_count >= params.max_tokens && !stop_triggered) {
+                        if (generated_count >= params.max_tokens + extra_token_allowance && !stop_triggered) {
                             stop_triggered = true;
                             result.finish_reason = "length";
                         }
@@ -956,8 +1047,12 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                 }
 
                 if (j + 1 < lv.chunk_size && (!stop_triggered || (in_initial_partial_meta && meta_token_cursor < rem_tokens))) {
-                    uint32_t safe_id = chosen_token < cfg_.vocab_size ? chosen_token : 0;
-                    decode_weight_row(dw.token_embed, safe_id, tok_emb.data());
+                    if (have_soft_emb && !is_teacher_forced) {
+                        std::memcpy(tok_emb.data(), soft_emb.data(), d_target * sizeof(float));
+                    } else {
+                        uint32_t safe_id = chosen_token < cfg_.vocab_size ? chosen_token : 0;
+                        decode_weight_row(dw.token_embed, safe_id, tok_emb.data());
+                    }
                     run_transformer_stack(tok_emb.data(),
                                           1,
                                           d_target,
@@ -1074,13 +1169,13 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     const uint32_t bottleneck_d = (L >= 2) ? cfg_.levels[L - 2].d_model : cfg_.levels[0].d_model;
     std::vector<float> bottleneck_recon(static_cast<size_t>(cfg_.levels[L - 1].chunk_size) * bottleneck_d);
 
-    while (!stop_triggered && generated_count < params.max_tokens) {
+    while (!stop_triggered && generated_count < params.max_tokens + extra_token_allowance) {
         current_meta_tokens.clear();
         meta_token_cursor = 0;
         decode_level_chunk(L - 1, bottleneck_recon.data());
         in_initial_partial_meta = false;
 
-        if (stop_triggered || generated_count >= params.max_tokens) {
+        if (stop_triggered || generated_count >= params.max_tokens + extra_token_allowance) {
             break;
         }
 
@@ -1149,6 +1244,13 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
             ? (static_cast<double>(est.vanilla_transformer_kv_bytes) / static_cast<double>(active_photon_kv))
             : 1.0;
 
+    if (params.live_control) {
+        params.live_control->active.store(false, std::memory_order_release);
+    }
+    if (soft_steps > 0) {
+        result.stats.soft_thinking_steps = soft_steps;
+        result.stats.soft_thinking_mean_entropy = soft_entropy_accum / static_cast<double>(soft_steps);
+    }
     return result;
 }
 

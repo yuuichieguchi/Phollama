@@ -588,6 +588,170 @@ EngineTelemetry InferenceEngine::telemetry_snapshot() const {
     return t;
 }
 
+IdleKvCompressResult InferenceEngine::compress_idle_kv(
+    float retain_ratio,
+    size_t min_tokens,
+    const std::shared_ptr<std::atomic<bool>>& cancel_flag) const {
+    (void)retain_ratio;
+    (void)min_tokens;
+    IdleKvCompressResult r;
+    r.preempted = (cancel_flag && cancel_flag->load(std::memory_order_acquire));
+    return r;
+}
+
+size_t InferenceEngine::prewarm_workspace_tokens(
+    const std::vector<uint32_t>& file_tokens,
+    const std::shared_ptr<std::atomic<bool>>& cancel_flag) const {
+    (void)file_tokens;
+    (void)cancel_flag;
+    return 0;
+}
+
+bool InferenceEngine::kv_branch_create(const std::string& branch_id,
+                                       const std::vector<uint32_t>& tokens,
+                                       std::string* err_out) const {
+    if (branch_id.empty()) {
+        if (err_out) *err_out = "branch_id must not be empty";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    FallbackBranchRecord rec;
+    rec.info.branch_id = branch_id;
+    rec.info.model_id = metadata().model_name;
+    rec.info.token_count = tokens.size();
+    rec.info.physical_kv_cells = tokens.size();
+    rec.info.fork_cursor = 0;
+    rec.info.resident_in_vram = false;
+    rec.info.seq_id = -1;
+    rec.tokens = tokens;
+    fallback_branches_[branch_id] = std::move(rec);
+    return true;
+}
+
+bool InferenceEngine::kv_branch_fork(const std::string& parent_id,
+                                     const std::string& child_id,
+                                     int64_t at_token,
+                                     KvBranchSnapshotInfo* out_info,
+                                     std::string* err_out) const {
+    if (parent_id.empty() || child_id.empty()) {
+        if (err_out) *err_out = "parent_branch and branch_id must not be empty";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    auto pit = fallback_branches_.find(parent_id);
+    if (pit == fallback_branches_.end()) {
+        if (err_out) *err_out = "Parent KV branch not found: " + parent_id;
+        return false;
+    }
+    const auto& ptokens = pit->second.tokens;
+    const size_t fork_pos = (at_token < 0)
+                                ? ptokens.size()
+                                : std::min<size_t>(static_cast<size_t>(at_token), ptokens.size());
+    FallbackBranchRecord rec;
+    rec.info.branch_id = child_id;
+    rec.info.parent_branch = parent_id;
+    rec.info.model_id = metadata().model_name;
+    rec.info.fork_cursor = fork_pos;
+    rec.info.token_count = fork_pos;
+    rec.info.physical_kv_cells = fork_pos;
+    rec.info.resident_in_vram = false;
+    rec.info.seq_id = -1;
+    rec.tokens.assign(ptokens.begin(), ptokens.begin() + static_cast<ptrdiff_t>(fork_pos));
+    if (out_info) *out_info = rec.info;
+    fallback_branches_[child_id] = std::move(rec);
+    return true;
+}
+
+bool InferenceEngine::kv_branch_rewind(const std::string& branch_id,
+                                       size_t to_token,
+                                       size_t* out_new_tokens,
+                                       std::string* err_out) const {
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    auto it = fallback_branches_.find(branch_id);
+    if (it == fallback_branches_.end()) {
+        if (err_out) *err_out = "KV branch not found: " + branch_id;
+        return false;
+    }
+    const size_t target = std::min(to_token, it->second.tokens.size());
+    it->second.tokens.resize(target);
+    it->second.info.token_count = target;
+    it->second.info.physical_kv_cells = target;
+    if (it->second.info.fork_cursor > target) {
+        it->second.info.fork_cursor = target;
+    }
+    if (out_new_tokens) *out_new_tokens = target;
+    return true;
+}
+
+KvSquashMergeResult InferenceEngine::kv_branch_squash_merge(
+    const std::string& source_id,
+    const std::string& target_id,
+    const std::vector<uint32_t>& summary_tokens,
+    bool delete_source,
+    bool prefill_now) const {
+    (void)prefill_now;
+    KvSquashMergeResult res;
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    auto sit = fallback_branches_.find(source_id);
+    if (sit == fallback_branches_.end()) {
+        res.error = "Source KV branch not found: " + source_id;
+        return res;
+    }
+    auto tit = fallback_branches_.find(target_id);
+    if (tit == fallback_branches_.end()) {
+        res.error = "Target KV branch not found: " + target_id;
+        return res;
+    }
+    if (source_id == target_id) {
+        res.error = "source_branch and target_branch must differ";
+        return res;
+    }
+    const size_t fork_cur = sit->second.info.fork_cursor;
+    const size_t src_len = sit->second.tokens.size();
+    res.target_cursor_before = tit->second.tokens.size();
+    res.discarded_intermediate_tokens = (src_len > fork_cur) ? (src_len - fork_cur) : 0;
+    res.spliced_summary_tokens = summary_tokens.size();
+    res.recomputed_parent_tokens = 0;
+
+    tit->second.tokens.insert(tit->second.tokens.end(), summary_tokens.begin(), summary_tokens.end());
+    tit->second.info.token_count = tit->second.tokens.size();
+    tit->second.info.physical_kv_cells = tit->second.tokens.size();
+    res.target_cursor_after = tit->second.tokens.size();
+
+    if (delete_source) {
+        fallback_branches_.erase(sit);
+        res.source_deleted = true;
+    }
+    res.ok = true;
+    return res;
+}
+
+bool InferenceEngine::kv_branch_delete(const std::string& branch_id) const {
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    return fallback_branches_.erase(branch_id) > 0;
+}
+
+bool InferenceEngine::kv_branch_get(const std::string& branch_id,
+                                    KvBranchSnapshotInfo& out_info,
+                                    std::vector<uint32_t>* out_tokens) const {
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    auto it = fallback_branches_.find(branch_id);
+    if (it == fallback_branches_.end()) return false;
+    out_info = it->second.info;
+    if (out_tokens) *out_tokens = it->second.tokens;
+    return true;
+}
+
+std::vector<KvBranchSnapshotInfo> InferenceEngine::kv_branch_list() const {
+    std::lock_guard<std::mutex> lk(fallback_branch_mtx_);
+    std::vector<KvBranchSnapshotInfo> out;
+    out.reserve(fallback_branches_.size());
+    for (const auto& [_, rec] : fallback_branches_) {
+        out.push_back(rec.info);
+    }
+    return out;
+}
+
 std::string format_bytes_human(size_t bytes) {
     char buf[64];
     if (bytes >= 1024ULL * 1024 * 1024) {

@@ -12,13 +12,16 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace phollama {
 
 class ToolRuntime;
+class WorkspaceFileWatcher;
 
 #ifdef _WIN32
 using StreamHandle = std::intptr_t;
@@ -60,6 +63,17 @@ struct ServerConfig {
     bool enable_update_check = true;       // Background version check for /v1/update and Web UI
     bool enable_entity_grounding = true;   // F2: suffix-automaton grounded edit-tool arguments (needs local tools)
     bool enable_speculative_tools = true;  // F3: PASTE/SWAN read-only tool speculation + next-turn KV pre-prefill
+    bool enable_idle_daemon = true;        // F5: idle KVzip autonomous compression & FSEvents/inotify workspace prewarm
+    float kvzip_retain_ratio = 0.28f;      // F5: fraction of context cells retained by KVzip (3-4x compression)
+    size_t kvzip_min_tokens = 256;         // F5: min sequence length before idle KVzip compresses
+    uint32_t idle_grace_ms = 400;          // F5: idle delay before background compression/prewarm starts
+    bool enable_code_verifier = false;     // F6: compiler / LSP in-turn KV checkpoint rewind verification
+    uint32_t max_code_rewinds = 3;         // F6: max rewinds per turn
+    std::string code_verifier_cmd;         // F6: optional custom verifier command
+    std::string lsp_cmd;                   // F6: optional persistent stdio LSP command
+    bool default_soft_thinking = false;    // F9: continuous concept space reasoning inside <think>
+    uint32_t soft_thinking_max_topk = 8;   // F9: max candidate embeddings mixed per soft step
+    float soft_thinking_entropy_threshold = 0.05f; // F9: Cold-Stop entropy convergence threshold
     std::string update_check_url;          // Optional override URL for update check (empty = GitHub Releases)
 };
 
@@ -116,6 +130,42 @@ private:
     mutable std::unique_ptr<PrePrefillJob> pending_pre_prefill_;
     mutable bool pre_prefill_stop_ = false;
     mutable std::thread pre_prefill_thread_;
+
+    // F4: active streaming request registry for POST /v1/interject and targeted POST /v1/cancel.
+    struct ActiveStreamEntry {
+        std::string request_id;
+        std::string model;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::shared_ptr<LiveRequestControl> live_control;
+    };
+    void register_active_stream(const std::string& req_id,
+                                const std::string& model,
+                                const std::shared_ptr<std::atomic<bool>>& cancel_flag,
+                                const std::shared_ptr<LiveRequestControl>& live_control) const;
+    void unregister_active_stream(const std::string& req_id) const;
+    mutable std::mutex active_streams_mutex_;
+    mutable std::unordered_map<std::string, ActiveStreamEntry> active_streams_;
+    mutable std::atomic<uint64_t> stream_seq_{1};
+
+    // F5: idle GPU sleep-time KVzip compression + OS file-watcher workspace prewarm daemon.
+    void start_idle_daemon() const;
+    void stop_idle_daemon() const;
+    void idle_daemon_loop() const;
+    void trigger_idle_daemon_notify() const;
+    mutable std::unique_ptr<WorkspaceFileWatcher> file_watcher_;
+    mutable std::mutex idle_mutex_;
+    mutable std::condition_variable idle_cv_;
+    mutable bool idle_stop_ = false;
+    mutable std::deque<std::string> dirty_workspace_files_;
+    mutable std::shared_ptr<std::atomic<bool>> active_idle_cancel_;
+    mutable std::atomic<uint64_t> idle_compress_runs_{0};
+    mutable std::atomic<uint64_t> idle_cells_saved_{0};
+    mutable std::atomic<uint64_t> idle_bytes_saved_{0};
+    mutable std::atomic<uint64_t> idle_prewarm_files_{0};
+    mutable std::atomic<uint64_t> idle_prewarm_chunks_{0};
+    mutable std::atomic<uint64_t> idle_preemptions_{0};
+    mutable std::atomic<uint64_t> watcher_events_{0};
+    mutable std::thread idle_daemon_thread_;
 
     struct WorkerEntry {
         StreamHandle client_fd = -1;

@@ -416,6 +416,10 @@ details.think{
 details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none}
 details.think summary:hover{color:var(--text)}
 details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-height:1.55;color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
+.think-interject-bar{display:flex;gap:6px;align-items:center;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)}
+.think-interject-bar input{flex:1;min-width:0;padding:5px 8px;font-size:12px;border-radius:7px;border:1px solid var(--border);background:var(--panel);color:var(--text)}
+.think-interject-bar button{padding:5px 10px;font-size:11.5px;border-radius:7px}
+.think-interject-status{font-size:11px;color:var(--muted);white-space:nowrap}
 
 /* Progress / Typing */
 .typing-indicator{display:inline-flex;align-items:center;gap:8px;padding:6px 2px;color:var(--muted);font-size:12.5px}
@@ -756,6 +760,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             <label style="font-size:11px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7" style="width:100%;margin-top:4px;padding:5px 7px"></label>
             <label style="font-size:11px;color:var(--muted)">Rep Pen <input id="repPenInput" type="number" min="1" max="2" step="0.05" value="1.0" title="Repetition penalty (1.0 = model default / off, e.g. 1.05-1.15 to discourage loops)" style="width:100%;margin-top:4px;padding:5px 7px"></label>
             <label style="font-size:11px;color:var(--muted)">Max Tok <input id="maxTokInput" type="number" min="16" max="32768" step="64" value="4096" style="width:100%;margin-top:4px;padding:5px 7px"></label>
+          </div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted)">
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Continuous concept space reasoning inside &lt;think&gt;"><input id="softThinkChk" type="checkbox"> Soft Thinking (F9)</label>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Compiler/LSP in-turn KV rewind verification for generated code"><input id="verifyCodeChk" type="checkbox"> Verify Code (F6)</label>
           </div>
           <div id="ctxHint" style="font-size:11px;color:var(--muted);line-height:1.4"></div>
           <label style="font-size:11.5px;color:var(--muted)">System Prompt
@@ -1474,12 +1482,65 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         });
         const sum = document.createElement('summary');
         const pre = document.createElement('pre');
+        pre.className = 'think-pre';
+        const bar = document.createElement('div');
+        bar.className = 'think-interject-bar';
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.placeholder = 'Send a note into live thinking...';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sm';
+        btn.textContent = 'Interject';
+        const st = document.createElement('span');
+        st.className = 'think-interject-status';
+        const sendInterject = async () => {
+          const text = inp.value.trim();
+          if (!text) return;
+          btn.disabled = true;
+          st.textContent = 'Sending...';
+          try {
+            const r = await fetch('/v1/interject', {
+              method: 'POST',
+              headers: apiHeaders(),
+              body: JSON.stringify({request_id: (stateObj && stateObj.requestId) ? stateObj.requestId : '', text})
+            });
+            if (r.ok) {
+              inp.value = '';
+              st.textContent = 'Sent';
+            } else {
+              st.textContent = 'HTTP ' + r.status;
+            }
+          } catch (_) {
+            st.textContent = 'Failed';
+          } finally {
+            btn.disabled = false;
+          }
+        };
+        btn.addEventListener('click', sendInterject);
+        inp.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.shiftKey) {
+            ev.preventDefault();
+            sendInterject();
+          }
+        });
+        bar.appendChild(inp);
+        bar.appendChild(btn);
+        bar.appendChild(st);
         det.appendChild(sum);
         det.appendChild(pre);
+        det.appendChild(bar);
         container.insertBefore(det, container.firstChild);
       }
-      det.firstChild.textContent = 'Thinking (' + thinkText.length + ' chars)';
-      det.lastChild.textContent = thinkText;
+      const sumEl = det.querySelector('summary');
+      const preEl = det.querySelector('pre.think-pre');
+      const barEl = det.querySelector('.think-interject-bar');
+      if (sumEl) sumEl.textContent = 'Thinking (' + thinkText.length + ' chars)';
+      if (preEl) preEl.textContent = thinkText;
+      if (barEl) {
+        const showBar = Boolean(isStreaming && stateObj && !stateObj.thinkClosed);
+        barEl.style.display = showBar ? 'flex' : 'none';
+      }
     } else if (det) {
       det.remove();
     }
@@ -1954,10 +2015,15 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     if (activeLiveFusion) {
       payload.fusion = activeLiveFusion;
     }
+    const softThinkEl = $('softThinkChk');
+    if (softThinkEl && softThinkEl.checked) payload.soft_thinking = true;
+    const verifyCodeEl = $('verifyCodeChk');
+    if (verifyCodeEl && verifyCodeEl.checked) payload.verify_code = true;
 
     const t0 = performance.now();
     let firstTokenAt = 0;
     let accText = '', accReason = '', chunkCount = 0, finishReason = '', hitContextLimit = false;
+    let requestId = '';
     let finalMetrics = null;
     const toolMap = new Map();
     const getToolList = () => Array.from(toolMap.entries()).sort((a, b) => a[0] - b[0]).map(e => e[1]);
@@ -1966,6 +2032,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       method: 'POST', headers: apiHeaders(), body: JSON.stringify(payload), signal: aborter.signal
     });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + await res.text());
+    requestId = res.headers.get('x-request-id') || '';
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
@@ -1987,6 +2054,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           throw new Error(em);
         }
         try {
+          if (!requestId && j.id) requestId = j.id;
           if (j.x_phollama_metrics) {
             finalMetrics = j.x_phollama_metrics;
             if (j.x_phollama_metrics.hit_context_limit) hitContextLimit = true;
@@ -2017,7 +2085,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
               });
             }
             const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
-            onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList());
+            const liveMeta = {requestId, thinkClosed: Boolean(accText.length > 0 || toolMap.size > 0)};
+            onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList(), liveMeta);
           }
         } catch (_) {}
       }
@@ -2197,10 +2266,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const a1 = new AbortController(), a2 = new AbortController();
         aborters.push(a1, a2);
         await Promise.all([
-          streamSingle(mA, apiMsgs, (c, r, meta, tcs) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (activeThreadId === th.id) renderMessages(true); }, a1, null)
+          streamSingle(mA, apiMsgs, (c, r, meta, tcs, lm) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (lm) { entry.a.requestId = lm.requestId; entry.a.thinkClosed = lm.thinkClosed; } if (activeThreadId === th.id) renderMessages(true); }, a1, null)
             .then(res => Object.assign(entry.a, res))
             .catch(e => { if (e.name === 'AbortError') entry.a.meta = 'Stopped'; else entry.a.content = 'Error: ' + e.message; }),
-          streamSingle(mB, apiMsgs, (c, r, meta, tcs) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (activeThreadId === th.id) renderMessages(true); }, a2, null)
+          streamSingle(mB, apiMsgs, (c, r, meta, tcs, lm) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (lm) { entry.b.requestId = lm.requestId; entry.b.thinkClosed = lm.thinkClosed; } if (activeThreadId === th.id) renderMessages(true); }, a2, null)
             .then(res => Object.assign(entry.b, res))
             .catch(e => { if (e.name === 'AbortError') entry.b.meta = 'Stopped'; else entry.b.content = 'Error: ' + e.message; })
         ]);
@@ -2223,9 +2292,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           aborters = [ac];
           startWaitPolling('Loading ' + model + '…');
           if (activeThreadId === th.id) renderMessages();
-          const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs) => {
+          const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs, lm) => {
             if (c || r || (tcs && tcs.length)) stopWaitPolling();
             entry.content = c; entry.reasoning = r; entry.meta = meta; entry.tool_calls = tcs;
+            if (lm) { entry.requestId = lm.requestId; entry.thinkClosed = lm.thinkClosed; }
             if (activeThreadId === th.id) renderMessages(true);
           }, ac, toolsPayload);
           Object.assign(entry, res);

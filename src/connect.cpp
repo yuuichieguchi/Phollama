@@ -252,6 +252,14 @@ std::string format_connect_output(const std::string& tool_filter, const ConnectO
     oss << "{\n";
     oss << "  \"base_url\": \"" << json_escape(trim_trailing_slash(opts.base_url)) << "\",\n";
     oss << "  \"model\": \"" << json_escape(opts.model) << "\",\n";
+    oss << "  \"capabilities\": {\n";
+    oss << "    \"interject_endpoint\": \"/v1/interject\",\n";
+    oss << "    \"active_requests_endpoint\": \"/v1/requests/active\",\n";
+    oss << "    \"kv_branches_endpoint\": \"/v1/kv/branches\",\n";
+    oss << "    \"kv_daemon_endpoint\": \"/v1/kv/daemon\",\n";
+    oss << "    \"soft_thinking\": true,\n";
+    oss << "    \"verify_code\": true\n";
+    oss << "  },\n";
     oss << "  \"tools\": [\n";
     for (size_t i = 0; i < selected.size(); ++i) {
       const auto& t = selected[i];

@@ -13,6 +13,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -81,6 +82,39 @@ public:
     // Returns number of resident virtual Radix KV cache snapshots
     size_t radix_cache_entry_count() const;
 
+    // F5: idle KVzip autonomous compression & proactive workspace token prewarming
+    IdleKvCompressResult compress_idle_kv(
+        float retain_ratio,
+        size_t min_tokens,
+        const std::shared_ptr<std::atomic<bool>>& cancel_flag) const override;
+    size_t prewarm_workspace_tokens(
+        const std::vector<uint32_t>& file_tokens,
+        const std::shared_ptr<std::atomic<bool>>& cancel_flag) const override;
+
+    // F7: Git-style KV context branch / fork / rewind / squash-merge
+    bool kv_branch_create(const std::string& branch_id,
+                          const std::vector<uint32_t>& tokens,
+                          std::string* err_out = nullptr) const override;
+    bool kv_branch_fork(const std::string& parent_id,
+                        const std::string& child_id,
+                        int64_t at_token,
+                        KvBranchSnapshotInfo* out_info = nullptr,
+                        std::string* err_out = nullptr) const override;
+    bool kv_branch_rewind(const std::string& branch_id,
+                          size_t to_token,
+                          size_t* out_new_tokens = nullptr,
+                          std::string* err_out = nullptr) const override;
+    KvSquashMergeResult kv_branch_squash_merge(const std::string& source_id,
+                                               const std::string& target_id,
+                                               const std::vector<uint32_t>& summary_tokens,
+                                               bool delete_source,
+                                               bool prefill_now) const override;
+    bool kv_branch_delete(const std::string& branch_id) const override;
+    bool kv_branch_get(const std::string& branch_id,
+                       KvBranchSnapshotInfo& out_info,
+                       std::vector<uint32_t>* out_tokens = nullptr) const override;
+    std::vector<KvBranchSnapshotInfo> kv_branch_list() const override;
+
 private:
     EngineLoadOptions opts_;
     ModelMetadata metadata_;
@@ -99,7 +133,18 @@ private:
         int32_t seq_id = -1;
         std::vector<uint32_t> tokens;
         uint64_t last_used_tick = 0;
+        size_t physical_cells = 0;       // 0 means uncompressed (tokens.size())
+        bool is_kvzip_compressed = false;
     };
+
+    struct BranchRecord {
+        KvBranchSnapshotInfo info;
+        std::vector<uint32_t> tokens;
+        std::vector<uint8_t> ctx_blob;   // optional spilled snapshot when branch seq_ids are exhausted
+        uint64_t last_used_tick = 0;
+    };
+
+    struct SchedulerTask;
 
     struct HybridRadixEntry {
         std::vector<uint32_t> tokens;
@@ -173,7 +218,30 @@ private:
         size_t think_open_end_offset = 0;
         size_t thinking_tokens = 0;
         std::deque<int32_t> forced_tokens;
+        std::deque<uint8_t> forced_is_silent;       // F6: silent diagnostic hint tokens (not emitted to user/sampler)
+        std::deque<uint8_t> forced_is_interjection; // F4: live user interjection tokens
+        bool next_token_is_silent = false;
+        size_t extra_token_allowance = 0;           // F4/F6: spliced tokens excluded from max_tokens
+        int32_t one_shot_banned_token = -1;         // F6: masked after rewind hint completes
         std::vector<uint32_t> wrapup_tokens_pretokenized;
+
+        // F5: active KVzip prefix tracking
+        bool using_kvzip_prefix = false;
+        size_t kvzip_prefix_physical_cells = 0;
+        size_t kvzip_prefix_logical_len = 0;
+
+        // F7: active KV branch binding
+        std::string bound_branch_id;
+        bool kv_branch_hit = false;
+
+        // F9: Soft Thinking continuous concept space state
+        bool has_next_soft_embd = false;
+        std::vector<float> next_soft_embd;
+        uint32_t soft_low_entropy_streak = 0;
+        bool soft_thinking_converged = false;
+        size_t soft_diverged_pos = SIZE_MAX;
+        double soft_entropy_accum = 0.0;
+        size_t soft_steps = 0;
 
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_after_prefill;
@@ -249,6 +317,8 @@ private:
     uint32_t n_batch_ = 512;
     int32_t n_layer_ = 0;
     int32_t n_embd_ = 0;
+    int32_t n_embd_inp_ = 0;
+    float soft_embd_scale_ = 1.0f;
     int32_t n_head_ = 0;
     int32_t n_head_kv_ = 0;
     uint32_t n_ctx_train_ = 0;
@@ -275,6 +345,9 @@ private:
     mutable std::deque<std::shared_ptr<ActiveRequest>> pending_queue_;
     mutable std::vector<Slot> slots_;
     mutable std::vector<int32_t> free_radix_seq_ids_;
+    mutable std::vector<int32_t> branch_free_seq_ids_;
+    mutable std::unordered_map<std::string, BranchRecord> kv_branches_;
+    mutable std::deque<std::shared_ptr<SchedulerTask>> sched_tasks_;
     mutable std::vector<RadixEntry> radix_entries_;
     mutable std::vector<HybridRadixEntry> hybrid_radix_entries_;
     mutable uint64_t radix_tick_ = 0;

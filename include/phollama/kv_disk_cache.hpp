@@ -20,7 +20,38 @@ struct DiskKvEntryMeta {
     int64_t last_used_ns = 0;
     bool is_hybrid_recurrent = false;
     bool is_modular_chunk = false;
+    bool is_kvzip_compressed = false;
 };
+
+// ---------------------------------------------------------------------------
+// F5: KVzip query-agnostic reconstruction KV cache compression
+// ---------------------------------------------------------------------------
+
+struct KvzipBlobStats {
+    uint32_t original_cells = 0;
+    uint32_t kept_cells = 0;
+    size_t bytes_before = 0;
+    size_t bytes_after = 0;
+};
+
+bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
+                                    uint32_t context_len,
+                                    float retain_ratio,
+                                    const std::vector<uint32_t>& protected_positions,
+                                    std::vector<uint8_t>& out_compressed_blob,
+                                    KvzipBlobStats* out_stats = nullptr,
+                                    uint32_t sink_tokens = 8,
+                                    uint32_t min_recent_tokens = 16);
+
+// Footer helpers ('PHKZ') appended to KVzip-compressed disk KV blobs.
+std::vector<uint8_t> encode_kvzip_footer(const std::vector<uint8_t>& compressed_blob,
+                                         uint32_t logical_tokens,
+                                         uint32_t physical_cells);
+bool decode_kvzip_footer(const std::vector<uint8_t>& payload,
+                         std::vector<uint8_t>& out_compressed_blob,
+                         uint32_t& out_logical_tokens,
+                         uint32_t& out_physical_cells,
+                         bool& out_is_kvzip);
 
 // ---------------------------------------------------------------------------
 // F8: modular (non-prefix) KV chunks.
@@ -91,6 +122,12 @@ public:
     bool save_entry(const std::vector<uint32_t>& tokens,
                     const std::vector<uint8_t>& payload,
                     bool is_hybrid_recurrent);
+
+    // F5: KVzip-compressed persistent KV entry (retains logical token list, stores compressed cells).
+    bool save_kvzip_entry(const std::vector<uint32_t>& logical_tokens,
+                          const std::vector<uint8_t>& compressed_blob,
+                          uint32_t physical_cells);
+    bool is_kvzip_compressed(const std::string& filename) const;
 
     // F8: modular chunk persistence (keyed by the chunk's own token hash, independent of prefix).
     bool save_modular_chunk(const std::vector<uint32_t>& chunk_tokens,
