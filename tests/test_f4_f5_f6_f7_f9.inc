@@ -555,10 +555,12 @@ void test_formal_mc_streaming_f4_f6_f9() {
 void test_f4_live_interjection(const std::string& tmp_dir) {
     std::cout << "[F4] Testing live <think> interjection API, 409 after </think>, targeted cancel, and Web UI...\n";
 
-    // 1. Web UI HTML includes live interject bar, /v1/interject, softThinkChk, verifyCodeChk.
+    // 1. Web UI HTML uses single #prompt with Ctrl+Enter /v1/interject (no extra bar or button).
     {
         std::string html = phollama::webui_index_html();
-        CHECK(html.find("think-interject-bar") != std::string::npos);
+        CHECK(html.find("think-interject-bar") == std::string::npos);
+        CHECK(html.find("interjectBtn") == std::string::npos);
+        CHECK(html.find("Ctrl+Enter") != std::string::npos);
         CHECK(html.find("/v1/interject") != std::string::npos);
         CHECK(html.find("softThinkChk") != std::string::npos);
         CHECK(html.find("verifyCodeChk") != std::string::npos);

@@ -416,10 +416,6 @@ details.think{
 details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none}
 details.think summary:hover{color:var(--text)}
 details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-height:1.55;color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
-.think-interject-bar{display:flex;gap:6px;align-items:center;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)}
-.think-interject-bar input{flex:1;min-width:0;padding:5px 8px;font-size:12px;border-radius:7px;border:1px solid var(--border);background:var(--panel);color:var(--text)}
-.think-interject-bar button{padding:5px 10px;font-size:11.5px;border-radius:7px}
-.think-interject-status{font-size:11px;color:var(--muted);white-space:nowrap}
 
 /* Progress / Typing */
 .typing-indicator{display:inline-flex;align-items:center;gap:8px;padding:6px 2px;color:var(--muted);font-size:12.5px}
@@ -1487,64 +1483,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const sum = document.createElement('summary');
         const pre = document.createElement('pre');
         pre.className = 'think-pre';
-        const bar = document.createElement('div');
-        bar.className = 'think-interject-bar';
-        const inp = document.createElement('input');
-        inp.type = 'text';
-        inp.placeholder = 'Send a note into live thinking...';
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'sm';
-        btn.textContent = 'Interject';
-        const st = document.createElement('span');
-        st.className = 'think-interject-status';
-        const sendInterject = async () => {
-          const text = inp.value.trim();
-          if (!text) return;
-          btn.disabled = true;
-          st.textContent = 'Sending...';
-          try {
-            const r = await fetch('/v1/interject', {
-              method: 'POST',
-              headers: apiHeaders(),
-              body: JSON.stringify({request_id: (stateObj && stateObj.requestId) ? stateObj.requestId : '', text})
-            });
-            if (r.ok) {
-              inp.value = '';
-              st.textContent = 'Sent';
-            } else {
-              st.textContent = 'HTTP ' + r.status;
-            }
-          } catch (_) {
-            st.textContent = 'Failed';
-          } finally {
-            btn.disabled = false;
-          }
-        };
-        btn.addEventListener('click', sendInterject);
-        inp.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Enter' && !ev.shiftKey) {
-            ev.preventDefault();
-            sendInterject();
-          }
-        });
-        bar.appendChild(inp);
-        bar.appendChild(btn);
-        bar.appendChild(st);
         det.appendChild(sum);
         det.appendChild(pre);
-        det.appendChild(bar);
         container.insertBefore(det, container.firstChild);
       }
       const sumEl = det.querySelector('summary');
       const preEl = det.querySelector('pre.think-pre');
-      const barEl = det.querySelector('.think-interject-bar');
       if (sumEl) sumEl.textContent = 'Thinking (' + thinkText.length + ' chars)';
       if (preEl) preEl.textContent = thinkText;
-      if (barEl) {
-        const showBar = Boolean(isStreaming && stateObj && !stateObj.thinkClosed);
-        barEl.style.display = showBar ? 'flex' : 'none';
-      }
     } else if (det) {
       det.remove();
     }
@@ -2037,6 +1983,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + await res.text());
     requestId = res.headers.get('x-request-id') || '';
+    onUpdate(accText, accReason, 'Streaming…', getToolList(), {requestId, inThink: true, thinkClosed: false});
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
@@ -2089,7 +2036,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
               });
             }
             const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
-            const liveMeta = {requestId, thinkClosed: Boolean(accText.length > 0 || toolMap.size > 0)};
+            const parsedLive = accText ? splitThink(accText) : {think: '', body: ''};
+            const inlineThinkClosed = /<\/think>|\[\/THINK\]|<channel\|>/i.test(accText);
+            const thinkClosed = Boolean(toolMap.size > 0 || (accReason.length > 0 ? accText.length > 0 : (inlineThinkClosed || parsedLive.body.length > 0)));
+            const inThink = !thinkClosed;
+            const liveMeta = {requestId, inThink, thinkClosed};
             onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList(), liveMeta);
           }
         } catch (_) {}
@@ -2253,11 +2204,41 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+  let liveThinkTargets = [];
+  let interjectInFlight = false;
+  function syncPromptInterjectHint() {
+    const active = aborters.length > 0 && liveThinkTargets.some(t => t && t.inThink);
+    promptEl.placeholder = active ? 'Thinking… (Ctrl+Enter to interject)' : 'Message Phollama…';
+  }
+  async function interjectLiveThinking() {
+    const text = promptEl.value.trim();
+    const targets = liveThinkTargets.filter(t => t && t.inThink);
+    if (!text || !aborters.length || !targets.length || interjectInFlight) return;
+    interjectInFlight = true;
+    try {
+      const results = await Promise.all(targets.map(t =>
+        fetch('/v1/interject', {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify({request_id: t.requestId || '', text})
+        }).then(r => r.ok).catch(() => false)
+      ));
+      if (results.some(Boolean)) {
+        promptEl.value = '';
+        autoResizePrompt();
+      }
+    } finally {
+      interjectInFlight = false;
+    }
+  }
+
   async function runCompletion() {
     const th = activeThread();
     sendBtn.style.display = 'none';
     stopBtn.style.display = '';
     aborters = [];
+    liveThinkTargets = [];
+    syncPromptInterjectHint();
 
     try {
       if (arenaMode) {
@@ -2269,13 +2250,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         renderMessages();
         const a1 = new AbortController(), a2 = new AbortController();
         aborters.push(a1, a2);
+        liveThinkTargets = [null, null];
         await Promise.all([
-          streamSingle(mA, apiMsgs, (c, r, meta, tcs, lm) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (lm) { entry.a.requestId = lm.requestId; entry.a.thinkClosed = lm.thinkClosed; } if (activeThreadId === th.id) renderMessages(true); }, a1, null)
-            .then(res => Object.assign(entry.a, res))
-            .catch(e => { if (e.name === 'AbortError') entry.a.meta = 'Stopped'; else entry.a.content = 'Error: ' + e.message; }),
-          streamSingle(mB, apiMsgs, (c, r, meta, tcs, lm) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (lm) { entry.b.requestId = lm.requestId; entry.b.thinkClosed = lm.thinkClosed; } if (activeThreadId === th.id) renderMessages(true); }, a2, null)
-            .then(res => Object.assign(entry.b, res))
-            .catch(e => { if (e.name === 'AbortError') entry.b.meta = 'Stopped'; else entry.b.content = 'Error: ' + e.message; })
+          streamSingle(mA, apiMsgs, (c, r, meta, tcs, lm) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (lm) { entry.a.requestId = lm.requestId; entry.a.thinkClosed = lm.thinkClosed; liveThinkTargets[0] = lm; syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a1, null)
+            .then(res => { liveThinkTargets[0] = null; syncPromptInterjectHint(); Object.assign(entry.a, res); })
+            .catch(e => { liveThinkTargets[0] = null; syncPromptInterjectHint(); if (e.name === 'AbortError') entry.a.meta = 'Stopped'; else entry.a.content = 'Error: ' + e.message; }),
+          streamSingle(mB, apiMsgs, (c, r, meta, tcs, lm) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (lm) { entry.b.requestId = lm.requestId; entry.b.thinkClosed = lm.thinkClosed; liveThinkTargets[1] = lm; syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a2, null)
+            .then(res => { liveThinkTargets[1] = null; syncPromptInterjectHint(); Object.assign(entry.b, res); })
+            .catch(e => { liveThinkTargets[1] = null; syncPromptInterjectHint(); if (e.name === 'AbortError') entry.b.meta = 'Stopped'; else entry.b.content = 'Error: ' + e.message; })
         ]);
       } else {
         if (serverToolsReady) { try { await serverToolsReady; } catch (_) {} }
@@ -2294,14 +2276,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           th.messages.push(entry);
           const ac = new AbortController();
           aborters = [ac];
+          liveThinkTargets = [];
+          syncPromptInterjectHint();
           startWaitPolling('Loading ' + model + '…');
           if (activeThreadId === th.id) renderMessages();
           const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs, lm) => {
             if (c || r || (tcs && tcs.length)) stopWaitPolling();
             entry.content = c; entry.reasoning = r; entry.meta = meta; entry.tool_calls = tcs;
-            if (lm) { entry.requestId = lm.requestId; entry.thinkClosed = lm.thinkClosed; }
+            if (lm) { entry.requestId = lm.requestId; entry.thinkClosed = lm.thinkClosed; liveThinkTargets = [lm]; syncPromptInterjectHint(); }
             if (activeThreadId === th.id) renderMessages(true);
           }, ac, toolsPayload);
+          liveThinkTargets = [];
+          syncPromptInterjectHint();
           Object.assign(entry, res);
           saveThreads();
           if (activeThreadId === th.id) renderMessages();
@@ -2335,6 +2321,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       stopWaitPolling();
       rejectPendingToolPrompts();
       aborters = [];
+      liveThinkTargets = [];
+      syncPromptInterjectHint();
       sendBtn.style.display = '';
       stopBtn.style.display = 'none';
       if (activeThreadId === th.id) renderMessages();
@@ -2420,6 +2408,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       e.preventDefault();
       return;
     }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      pendingPostCompEnter = false;
+      e.preventDefault();
+      interjectLiveThinking();
+      return;
+    }
+    if (e.metaKey || e.altKey) return;
     pendingPostCompEnter = false;
     e.preventDefault();
     send();
