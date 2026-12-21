@@ -347,7 +347,6 @@ select:focus,input:focus,textarea:focus{
   align-self:flex-end;margin:0 auto;max-width:780px;
   display:flex;flex-direction:column;align-items:flex-end;
 }
-.msg.user .msg-role{justify-content:flex-end;padding-right:4px}
 .msg.user .msg-body{
   background:var(--user-bubble);
   border:1px solid var(--user-bubble-border);
@@ -366,12 +365,23 @@ select:focus,input:focus,textarea:focus{
   width:100%;
 }
 .msg-role > span:first-child{font-weight:600;color:var(--muted)}
-.msg-actions{display:flex;align-items:center;gap:4px;opacity:.75;transition:opacity .15s}
-.msg:hover .msg-actions{opacity:1}
-.msg-actions button.sm{
-  background:transparent;border-color:transparent;color:var(--muted);padding:2px 7px;font-size:11px;
+.msg-actions{
+  display:flex;align-items:center;gap:2px;margin-top:4px;
+  opacity:0;pointer-events:none;transition:opacity .15s ease;
 }
-.msg-actions button.sm:hover{background:var(--panel2);color:var(--text);border-color:var(--border)}
+.msg.user .msg-actions{justify-content:flex-end;padding-right:2px}
+.msg.assistant .msg-actions{justify-content:flex-start}
+.msg:hover .msg-actions,.msg:focus-within .msg-actions{opacity:1;pointer-events:auto}
+.msg.streaming .msg-actions{display:none}
+.msg-act-btn{
+  width:26px;height:26px;padding:0;border-radius:7px;
+  display:inline-flex;align-items:center;justify-content:center;
+  background:transparent;border:1px solid transparent;color:var(--muted);
+  transition:background .14s ease,color .14s ease,border-color .14s ease;
+}
+.msg-act-btn svg{width:14px;height:14px;display:block;pointer-events:none}
+.msg-act-btn:hover{background:var(--panel2-hover);color:var(--text);border-color:var(--border)}
+.msg-act-btn.copied{color:var(--ok)}
 .msg-meta{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;font-size:10.5px;color:var(--muted)}
 .msg-body{white-space:pre-wrap;word-break:break-word}
 
@@ -1977,6 +1987,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+  const ACT_COPY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const ACT_CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  const ACT_REWIND_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>';
+  const ACT_BRANCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 9v12"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
+  const ACT_REGEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+
   function renderMessages(isStreamingUpdate) {
     const th = activeThread();
     const nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
@@ -1987,6 +2003,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const lastEl = messagesEl.lastElementChild;
       if (lastEl && lastEl.dataset.msgIdx === String(lastIdx) && lastEl.dataset.msgRole === m.role) {
         if (m.role === 'assistant') {
+          lastEl.classList.add('streaming');
           const metaEl = lastEl.querySelector('.msg-meta');
           if (metaEl) metaEl.textContent = m.meta || '';
           const bodyEl = lastEl.querySelector(':scope > .msg-body');
@@ -2173,14 +2190,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           left.appendChild(mp);
         }
         const cpBtn = document.createElement('button');
-        cpBtn.className = 'sm';
-        cpBtn.textContent = 'Copy';
+        cpBtn.type = 'button';
+        cpBtn.className = 'msg-act-btn';
+        cpBtn.title = 'Copy summary';
+        cpBtn.setAttribute('aria-label', 'Copy summary');
+        cpBtn.innerHTML = ACT_COPY_SVG;
         cpBtn.onclick = ev => {
           ev.preventDefault();
           ev.stopPropagation();
           navigator.clipboard.writeText(m.content || '');
-          cpBtn.textContent = 'Copied!';
-          setTimeout(() => { cpBtn.textContent = 'Copy'; }, 1200);
+          cpBtn.innerHTML = ACT_CHECK_SVG;
+          cpBtn.classList.add('copied');
+          setTimeout(() => { cpBtn.innerHTML = ACT_COPY_SVG; cpBtn.classList.remove('copied'); }, 1400);
         };
         sum.appendChild(left);
         sum.appendChild(cpBtn);
@@ -2198,33 +2219,60 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       el.className = 'msg ' + m.role;
       el.dataset.msgIdx = String(idx);
       el.dataset.msgRole = m.role;
-      const head = document.createElement('div');
-      head.className = 'msg-role';
-      const label = document.createElement('span');
-      label.textContent = m.role === 'user' ? 'You' : (m.model || 'Phollama');
-      const right = document.createElement('div');
-      right.className = 'msg-actions';
-      if (m.role === 'assistant' || m.meta) {
+      const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
+      if (streamingMsg && m.role === 'assistant') el.classList.add('streaming');
+      if (m.role !== 'user') {
+        const head = document.createElement('div');
+        head.className = 'msg-role';
+        const label = document.createElement('span');
+        label.textContent = m.model || 'Phollama';
         const meta = document.createElement('span');
         meta.className = 'msg-meta';
-        meta.style.marginRight = '6px';
         meta.textContent = m.meta || '';
-        right.appendChild(meta);
+        head.appendChild(label);
+        head.appendChild(meta);
+        el.appendChild(head);
       }
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      if (m.role === 'user') {
+        body.textContent = m.content || '';
+        if (Array.isArray(m.images) && m.images.length) {
+          const ig = document.createElement('div');
+          ig.className = 'msg-images';
+          m.images.forEach(imgUrl => {
+            const im = document.createElement('img');
+            im.src = imgUrl;
+            im.className = 'msg-image-thumb';
+            ig.appendChild(im);
+          });
+          body.appendChild(ig);
+        }
+      }
+      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
+      el.appendChild(body);
+      const actions = document.createElement('div');
+      actions.className = 'msg-actions';
       const copyB = document.createElement('button');
-      copyB.className = 'sm';
-      copyB.textContent = 'Copy';
+      copyB.type = 'button';
+      copyB.className = 'msg-act-btn';
+      copyB.title = 'Copy';
+      copyB.setAttribute('aria-label', 'Copy');
+      copyB.innerHTML = ACT_COPY_SVG;
       copyB.onclick = () => {
         navigator.clipboard.writeText(m.content || '');
-        copyB.textContent = 'Copied!';
-        setTimeout(() => { copyB.textContent = 'Copy'; }, 1200);
+        copyB.innerHTML = ACT_CHECK_SVG;
+        copyB.classList.add('copied');
+        setTimeout(() => { copyB.innerHTML = ACT_COPY_SVG; copyB.classList.remove('copied'); }, 1400);
       };
-      right.appendChild(copyB);
+      actions.appendChild(copyB);
       if (m.role === 'user') {
         const editB = document.createElement('button');
-        editB.className = 'sm';
-        editB.textContent = 'Rewind';
-        editB.title = 'Rewind conversation to this message';
+        editB.type = 'button';
+        editB.className = 'msg-act-btn';
+        editB.title = 'Rewind to this message';
+        editB.setAttribute('aria-label', 'Rewind to this message');
+        editB.innerHTML = ACT_REWIND_SVG;
         editB.onclick = () => {
           if (aborters.length || compactAborter) return;
           const snap = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
@@ -2240,12 +2288,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           showUndoBar('Conversation rewound.', snap);
           promptEl.focus();
         };
-        right.appendChild(editB);
+        actions.appendChild(editB);
       }
       const branchB = document.createElement('button');
-      branchB.className = 'sm';
-      branchB.textContent = 'Branch';
-      branchB.title = 'Branch into a new conversation from this message';
+      branchB.type = 'button';
+      branchB.className = 'msg-act-btn';
+      branchB.title = 'Branch conversation from here';
+      branchB.setAttribute('aria-label', 'Branch conversation from here');
+      branchB.innerHTML = ACT_BRANCH_SVG;
       branchB.onclick = async () => {
         if (aborters.length || compactAborter) return;
         const safeId = safeSessionId(th.id);
@@ -2264,11 +2314,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         renderMessages();
         showToast('Branched conversation.', 'ok');
       };
-      right.appendChild(branchB);
+      actions.appendChild(branchB);
       if (m.role !== 'user' && idx === th.messages.length - 1) {
         const regenB = document.createElement('button');
-        regenB.className = 'sm';
-        regenB.textContent = 'Regenerate';
+        regenB.type = 'button';
+        regenB.className = 'msg-act-btn';
+        regenB.title = 'Regenerate response';
+        regenB.setAttribute('aria-label', 'Regenerate response');
+        regenB.innerHTML = ACT_REGEN_SVG;
         regenB.onclick = () => {
           if (aborters.length || compactAborter) return;
           while (th.messages.length && th.messages[th.messages.length - 1].role !== 'user') {
@@ -2278,30 +2331,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           renderMessages();
           runCompletion();
         };
-        right.appendChild(regenB);
+        actions.appendChild(regenB);
       }
-      head.appendChild(label);
-      head.appendChild(right);
-      const body = document.createElement('div');
-      body.className = 'msg-body';
-      const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
-      if (m.role === 'user') {
-        body.textContent = m.content || '';
-        if (Array.isArray(m.images) && m.images.length) {
-          const ig = document.createElement('div');
-          ig.className = 'msg-images';
-          m.images.forEach(imgUrl => {
-            const im = document.createElement('img');
-            im.src = imgUrl;
-            im.className = 'msg-image-thumb';
-            ig.appendChild(im);
-          });
-          body.appendChild(ig);
-        }
-      }
-      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
-      el.appendChild(head);
-      el.appendChild(body);
+      el.appendChild(actions);
       messagesEl.appendChild(el);
     });
     if (activeCompactCardEl && activeCompactThreadId === th.id) {

@@ -13291,6 +13291,10 @@ int main(int argc, char** argv) {
             CHECK(html.find("voice-banner") != std::string::npos);
             CHECK(html.find("top:62px") != std::string::npos);
             CHECK(html.find("bottom:84px") == std::string::npos);
+            CHECK(html.find(".msg-act-btn") != std::string::npos);
+            CHECK(html.find(".msg.streaming .msg-actions{display:none}") != std::string::npos);
+            CHECK(html.find("ACT_REWIND_SVG") != std::string::npos);
+            CHECK(html.find("ACT_BRANCH_SVG") != std::string::npos);
             CHECK(html.find("undoRewindBar") != std::string::npos);
             CHECK(html.find("Branch of ") != std::string::npos);
             CHECK(html.find("compactBtn") != std::string::npos);
