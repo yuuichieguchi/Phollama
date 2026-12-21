@@ -548,13 +548,46 @@ for asset in "${LOCAL_ASSETS[@]}"; do
         --jq '.id' >/dev/null
 done
 
+watch_workflow_run() {
+    local run_id="$1"
+    local label="$2"
+    local failures=0
+    local max_failures=10
+    local info=""
+    local status=""
+    local conclusion=""
+    echo "==> Watching GitHub Actions run ${run_id} (${label})..."
+    while true; do
+        if info="$(gh run view "${run_id}" --json status,conclusion 2>&1)"; then
+            failures=0
+            status="$(printf '%s\n' "${info}" | jq -r '.status // ""')"
+            conclusion="$(printf '%s\n' "${info}" | jq -r '.conclusion // ""')"
+            if [ "${status}" = "completed" ]; then
+                if [ "${conclusion}" = "success" ]; then
+                    echo "==> GitHub Actions run ${run_id} (${label}) completed successfully."
+                    return 0
+                fi
+                echo "ERROR: GitHub Actions run ${run_id} (${label}) finished with conclusion='${conclusion}'." >&2
+                return 1
+            fi
+            echo "    [${label}] run ${run_id} status=${status}..."
+        else
+            failures=$((failures + 1))
+            echo "WARNING: Transient error polling ${label} run ${run_id} (${failures}/${max_failures}): ${info}" >&2
+            if [ "${failures}" -ge "${max_failures}" ]; then
+                echo "ERROR: Giving up polling ${label} run ${run_id} after ${max_failures} consecutive errors." >&2
+                return 1
+            fi
+        fi
+        sleep 30
+    done
+}
+
 if [ -n "${LINUX_RUN_ID}" ]; then
-    echo "==> Watching GitHub Actions run ${LINUX_RUN_ID} (linux-cuda.yml)..."
-    gh run watch "${LINUX_RUN_ID}" -i 30 --exit-status
+    watch_workflow_run "${LINUX_RUN_ID}" "linux-cuda.yml"
 fi
 if [ -n "${WIN_CUDA_RUN_ID}" ]; then
-    echo "==> Watching GitHub Actions run ${WIN_CUDA_RUN_ID} (windows-cuda.yml)..."
-    gh run watch "${WIN_CUDA_RUN_ID}" -i 30 --exit-status
+    watch_workflow_run "${WIN_CUDA_RUN_ID}" "windows-cuda.yml"
 fi
 
 echo "==> Verifying all ${#EXPECTED_ASSETS[@]} uploaded draft release assets..."
