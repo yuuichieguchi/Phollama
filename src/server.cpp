@@ -736,11 +736,15 @@ bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
                         std::vector<ChatMessage>& out_compacted,
                         std::string& out_summary,
                         size_t& out_orig_tokens,
-                        size_t& out_comp_tokens) {
+                        size_t& out_comp_tokens,
+                        bool* out_did_compact = nullptr,
+                        const std::shared_ptr<std::atomic<bool>>& cancel_flag = nullptr,
+                        const std::function<bool(std::string_view, size_t)>& on_token = nullptr) {
     out_compacted.clear();
     out_summary.clear();
     out_orig_tokens = 0;
     out_comp_tokens = 0;
+    if (out_did_compact) *out_did_compact = false;
     if (!engine || messages.empty()) return false;
 
     const std::string orig_fmt = engine->format_chat(messages, {}, false);
@@ -754,6 +758,7 @@ bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
     if (tail_start <= sys_end) {
         out_compacted = messages;
         out_comp_tokens = out_orig_tokens;
+        if (out_did_compact) *out_did_compact = false;
         return true;
     }
 
@@ -772,13 +777,31 @@ bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
     csp.temperature = 0.0f;
     csp.max_tokens = std::max<uint32_t>(64u, max_summary_tokens);
     csp.reasoning_budget_tokens = compaction_effort_to_budget(effort);
+    csp.cancel_flag = cancel_flag;
+
+    size_t gen_tokens = 0;
+    std::function<bool(uint32_t, std::string_view)> tok_cb;
+    if (on_token || cancel_flag) {
+        tok_cb = [&](uint32_t, std::string_view piece) -> bool {
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) return false;
+            ++gen_tokens;
+            if (on_token && !on_token(piece, gen_tokens)) return false;
+            return true;
+        };
+    }
 
     GenerationResult gres;
     try {
-        gres = engine->generate_chat(sum_msgs, {}, csp);
+        gres = engine->generate_chat(sum_msgs, {}, csp, tok_cb);
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            return false;
+        }
         ParsedAssistantReply parsed = engine->parse_assistant_output(gres.text);
         out_summary = parsed.content.empty() ? gres.text : parsed.content;
     } catch (...) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            return false;
+        }
         // Fallback deterministic truncation summary if generation fails
         out_summary = "Summary of " + std::to_string(tail_start - sys_end) + " earlier messages: " +
                       hist_str.substr(0, std::min<size_t>(512, hist_str.size()));
@@ -793,6 +816,7 @@ bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
 
     const std::string comp_fmt = engine->format_chat(out_compacted, {}, false);
     out_comp_tokens = engine->tokenize(comp_fmt, false).size();
+    if (out_did_compact) *out_did_compact = true;
     return true;
 }
 
@@ -3717,27 +3741,187 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             size_t keep_recent = static_cast<size_t>(std::clamp<int64_t>(bj.at_or_null("keep_recent").as_int(4), 0, 64));
             std::string effort = bj.at_or_null("reasoning_effort").as_string_or(cfg_.compaction_reasoning_effort);
             uint32_t max_sum_toks = static_cast<uint32_t>(std::clamp<int64_t>(bj.at_or_null("max_summary_tokens").as_int(512), 64, 4096));
+            const bool stream_compact = bj.at_or_null("stream").as_bool(false);
+
+            size_t sys_end = 0;
+            while (sys_end < in_msgs.size() && in_msgs[sys_end].role == "system") ++sys_end;
+            const size_t summarizing_messages = (in_msgs.size() > sys_end + keep_recent)
+                                                    ? (in_msgs.size() - keep_recent - sys_end)
+                                                    : 0;
+            const auto compact_t0 = std::chrono::steady_clock::now();
+
+            auto sanitize_utf8_stream = [](std::string& pending, std::string_view chunk, bool flush) -> std::string {
+                pending.append(chunk);
+                std::string out;
+                out.reserve(pending.size());
+                size_t i = 0;
+                const size_t n = pending.size();
+                while (i < n) {
+                    const unsigned char c = static_cast<unsigned char>(pending[i]);
+                    if (c < 0x80) {
+                        out.push_back(static_cast<char>(c));
+                        ++i;
+                        continue;
+                    }
+                    size_t seq_len = 0;
+                    if ((c & 0xE0) == 0xC0 && c >= 0xC2) seq_len = 2;
+                    else if ((c & 0xF0) == 0xE0) seq_len = 3;
+                    else if ((c & 0xF8) == 0xF0 && c <= 0xF4) seq_len = 4;
+                    else {
+                        out.append("\xEF\xBF\xBD", 3);
+                        ++i;
+                        continue;
+                    }
+                    if (i + seq_len > n) {
+                        if (!flush) break;
+                        out.append("\xEF\xBF\xBD", 3);
+                        ++i;
+                        continue;
+                    }
+                    bool valid = true;
+                    for (size_t k = 1; k < seq_len; ++k) {
+                        if ((static_cast<unsigned char>(pending[i + k]) & 0xC0) != 0x80) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (valid && seq_len == 3) {
+                        const unsigned char c1 = static_cast<unsigned char>(pending[i + 1]);
+                        if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) valid = false;
+                    } else if (valid && seq_len == 4) {
+                        const unsigned char c1 = static_cast<unsigned char>(pending[i + 1]);
+                        if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) valid = false;
+                    }
+                    if (valid) {
+                        out.append(pending, i, seq_len);
+                        i += seq_len;
+                    } else {
+                        out.append("\xEF\xBF\xBD", 3);
+                        ++i;
+                    }
+                }
+                pending.erase(0, i);
+                return out;
+            };
+            auto sanitize_utf8_full = [&](std::string_view sv) -> std::string {
+                std::string p;
+                return sanitize_utf8_stream(p, sv, true);
+            };
+
+            auto build_compact_done_obj = [&](const std::vector<ChatMessage>& out_msgs,
+                                              const std::string& summary,
+                                              size_t orig_toks,
+                                              size_t comp_toks,
+                                              bool did_compact) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - compact_t0).count();
+                JsonArray out_arr;
+                for (const auto& m : out_msgs) {
+                    JsonObject mo;
+                    mo["role"] = m.role;
+                    mo["content"] = sanitize_utf8_full(m.content);
+                    out_arr.emplace_back(std::move(mo));
+                }
+                JsonObject resp;
+                resp["messages"] = std::move(out_arr);
+                resp["summary"] = sanitize_utf8_full(summary);
+                resp["did_compact"] = did_compact;
+                resp["reasoning_effort"] = effort;
+                resp["original_messages"] = static_cast<int64_t>(in_msgs.size());
+                resp["compacted_messages"] = static_cast<int64_t>(out_msgs.size());
+                resp["original_tokens"] = static_cast<int64_t>(orig_toks);
+                resp["compacted_tokens"] = static_cast<int64_t>(comp_toks);
+                resp["elapsed_ms"] = elapsed_ms;
+                return resp;
+            };
+
+            if (stream_compact) {
+                std::ostringstream sse_hdr;
+                sse_hdr << "HTTP/1.1 200 OK\r\n"
+                        << "Content-Type: text/event-stream; charset=utf-8\r\n"
+                        << "Cache-Control: no-cache\r\n";
+                if (!allowed_cors.empty()) {
+                    sse_hdr << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                            << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+                }
+                sse_hdr << "Connection: close\r\n\r\n";
+                if (!write_all(out_fd, sse_hdr.str())) break;
+
+                auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                std::mutex sse_mtx;
+                std::atomic<bool> first_tok{false};
+                std::string utf8_pending;
+                auto send_compact_sse = [&](JsonObject obj) -> bool {
+                    std::string wire = "data: " + JsonValue(std::move(obj)).dump() + "\n\n";
+                    std::lock_guard<std::mutex> lk(sse_mtx);
+                    if (!write_all(out_fd, wire)) {
+                        cancel_flag->store(true, std::memory_order_release);
+                        return false;
+                    }
+                    return true;
+                };
+
+                {
+                    JsonObject prog;
+                    prog["type"] = "progress";
+                    prog["stage"] = "summarizing";
+                    prog["original_messages"] = static_cast<int64_t>(in_msgs.size());
+                    prog["summarizing_messages"] = static_cast<int64_t>(summarizing_messages);
+                    prog["keep_recent"] = static_cast<int64_t>(keep_recent);
+                    prog["reasoning_effort"] = effort;
+                    if (!send_compact_sse(std::move(prog))) break;
+                }
+
+                ClientDisconnectWatcher watcher(in_fd, out_fd, cancel_flag, &sse_mtx, &first_tok, true);
+                std::vector<ChatMessage> out_msgs;
+                std::string summary;
+                size_t orig_toks = 0, comp_toks = 0;
+                bool did_compact = false;
+                bool ok = execute_compaction(
+                    engine, in_msgs, keep_recent, effort, max_sum_toks,
+                    out_msgs, summary, orig_toks, comp_toks, &did_compact, cancel_flag,
+                    [&](std::string_view piece, size_t gen_count) -> bool {
+                        first_tok.store(true, std::memory_order_release);
+                        std::string clean_piece = sanitize_utf8_stream(utf8_pending, piece, false);
+                        JsonObject delta;
+                        delta["type"] = "delta";
+                        delta["delta"] = std::move(clean_piece);
+                        delta["generated_tokens"] = static_cast<int64_t>(gen_count);
+                        return send_compact_sse(std::move(delta));
+                    });
+                watcher.stop();
+
+                const bool cancelled = cancel_flag->load(std::memory_order_acquire);
+                if (!ok || cancelled) {
+                    JsonObject err_ev;
+                    err_ev["type"] = "error";
+                    err_ev["error"] = cancelled ? "Compaction cancelled" : "Compaction failed";
+                    err_ev["cancelled"] = cancelled;
+                    send_compact_sse(std::move(err_ev));
+                } else {
+                    if (!utf8_pending.empty()) {
+                        std::string tail = sanitize_utf8_stream(utf8_pending, "", true);
+                        if (!tail.empty()) {
+                            JsonObject delta;
+                            delta["type"] = "delta";
+                            delta["delta"] = std::move(tail);
+                            send_compact_sse(std::move(delta));
+                        }
+                    }
+                    JsonObject done_ev = build_compact_done_obj(out_msgs, summary, orig_toks, comp_toks, did_compact);
+                    done_ev["type"] = "done";
+                    send_compact_sse(std::move(done_ev));
+                }
+                break;
+            }
 
             std::vector<ChatMessage> out_msgs;
             std::string summary;
             size_t orig_toks = 0, comp_toks = 0;
+            bool did_compact = false;
             execute_compaction(engine, in_msgs, keep_recent, effort, max_sum_toks,
-                               out_msgs, summary, orig_toks, comp_toks);
-            JsonArray out_arr;
-            for (const auto& m : out_msgs) {
-                JsonObject mo;
-                mo["role"] = m.role;
-                mo["content"] = m.content;
-                out_arr.emplace_back(std::move(mo));
-            }
-            JsonObject resp;
-            resp["messages"] = std::move(out_arr);
-            resp["summary"] = std::move(summary);
-            resp["reasoning_effort"] = effort;
-            resp["original_messages"] = static_cast<int64_t>(in_msgs.size());
-            resp["compacted_messages"] = static_cast<int64_t>(out_msgs.size());
-            resp["original_tokens"] = static_cast<int64_t>(orig_toks);
-            resp["compacted_tokens"] = static_cast<int64_t>(comp_toks);
+                               out_msgs, summary, orig_toks, comp_toks, &did_compact);
+            JsonObject resp = build_compact_done_obj(out_msgs, summary, orig_toks, comp_toks, did_compact);
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
@@ -5628,6 +5812,8 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             const bool is_orch = engine->uses_chat_orchestration();
             const bool req_auto_compact = body_json.at_or_null("x_auto_compact").as_bool(cfg_.auto_compact);
+            const std::string req_compact_effort =
+                body_json.at_or_null("x_compaction_reasoning_effort").as_string_or(cfg_.compaction_reasoning_effort);
             bool did_auto_compact = false;
             std::string prompt_str;
             std::vector<uint32_t> prompt_ids;
@@ -5642,8 +5828,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     std::vector<ChatMessage> comp_msgs;
                     std::string comp_sum;
                     size_t ot = 0, ct = 0;
-                    if (execute_compaction(engine, messages, 4, cfg_.compaction_reasoning_effort, 512,
-                                           comp_msgs, comp_sum, ot, ct) && !comp_msgs.empty()) {
+                    bool comp_did = false;
+                    if (execute_compaction(engine, messages, 4, req_compact_effort, 512,
+                                           comp_msgs, comp_sum, ot, ct, &comp_did) &&
+                        comp_did && !comp_msgs.empty()) {
                         messages = std::move(comp_msgs);
                         prompt_str = engine->format_chat(messages, tools, true);
                         prepare_prompt_for_thinking(prompt_str, sp, engine.get());
@@ -5664,7 +5852,6 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             } else {
                 sp.prompt_opens_think = false;
             }
-            (void)did_auto_compact;
 
             int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             std::string completion_id = "chatcmpl-photon-" + std::to_string(created_ts);
@@ -5845,11 +6032,17 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = has_media
-                              ? engine->generate_multimodal(prompt_str, collected_media, sp)
-                              : (is_orch
-                                     ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
-                                     : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled));
+                    if (has_media) {
+                        if (!sp.cancel_flag) sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                        ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, nullptr, nullptr, false);
+                        gen = engine->generate_multimodal(prompt_str, collected_media, sp);
+                        mm_watcher.stop();
+                        if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
+                    } else if (is_orch) {
+                        gen = run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled);
+                    } else {
+                        gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    }
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -5894,7 +6087,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 root["model"] = mmeta.model_name;
                 root["choices"] = std::move(choices);
                 root["usage"] = make_usage_json(gen.stats);
-                root["x_phollama_metrics"] = make_phollama_metrics_json(gen.stats);
+                JsonObject phollama_metrics = make_phollama_metrics_json(gen.stats);
+                if (did_auto_compact) phollama_metrics["auto_compacted"] = true;
+                root["x_phollama_metrics"] = std::move(phollama_metrics);
                 if (mmeta.is_photon) {
                     root["x_photon_metrics"] = make_photon_metrics_json(gen.stats);
                 }
@@ -6019,17 +6214,22 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             };
             GenerationResult gen;
             try {
-                gen = has_media
-                          ? engine->generate_multimodal(prompt_str, collected_media, sp, openai_stream_cb)
-                          : (is_orch
-                                 ? run_chat_engine_watched(
-                                       *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
-                                       &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                       openai_stream_cb)
-                                 : run_engine_watched(
-                                       *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                                       &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                       openai_stream_cb));
+                if (has_media) {
+                    ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, &sse_write_mtx, &first_token_seen, true);
+                    gen = engine->generate_multimodal(prompt_str, collected_media, sp, openai_stream_cb);
+                    mm_watcher.stop();
+                    if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
+                } else if (is_orch) {
+                    gen = run_chat_engine_watched(
+                        *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                        &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                        openai_stream_cb);
+                } else {
+                    gen = run_engine_watched(
+                        *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                        &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                        openai_stream_cb);
+                }
             } catch (const std::exception& e) {
                 JsonObject err_inner;
                 err_inner["message"] = std::string(e.what());
@@ -6066,10 +6266,12 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (include_usage_chunk) {
                 JsonValue photon_m = mmeta.is_photon ? JsonValue(make_photon_metrics_json(gen.stats))
                                                      : JsonValue(nullptr);
+                JsonObject phollama_metrics = make_phollama_metrics_json(gen.stats);
+                if (did_auto_compact) phollama_metrics["auto_compacted"] = true;
                 send_sse_chunk(JsonObject{}, JsonValue(nullptr),
                                JsonValue(make_usage_json(gen.stats)),
                                photon_m,
-                               JsonValue(make_phollama_metrics_json(gen.stats)));
+                               JsonValue(std::move(phollama_metrics)));
             }
 
             sse_writer.enqueue("data: [DONE]\n\n");

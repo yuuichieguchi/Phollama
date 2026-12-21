@@ -2590,7 +2590,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (opts_.vision_mode != "off") {
             std::string cand_mmproj = opts_.mmproj_path;
             if (cand_mmproj.empty() &&
-                (opts_.vision_mode == "on" || opts_.vision_mode == "gpu" || opts_.vision_mode == "cpu")) {
+                (opts_.vision_mode == "auto" || opts_.vision_mode == "on" || opts_.vision_mode == "gpu" || opts_.vision_mode == "cpu")) {
                 std::error_code ec;
                 std::filesystem::path parent = std::filesystem::path(actual_gguf_path).parent_path();
                 if (std::filesystem::exists(parent, ec) && std::filesystem::is_directory(parent, ec)) {
@@ -7736,6 +7736,7 @@ GenerationResult LlamaEngine::generate_multimodal(
         const LlamaEngine* self;
         ~PauseGuard() {
             std::lock_guard<std::mutex> lock(self->sched_mutex_);
+            if (!self->slots_.empty()) self->slots_[0].cached_tokens.clear();
             self->pause_scheduler_requested_ = false;
             self->sched_cv_.notify_all();
         }
@@ -7874,6 +7875,7 @@ GenerationResult LlamaEngine::generate_multimodal(
     result.stats.has_decode_tokens = true;
     result.stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_after_prefill).count();
     llama_memory_seq_rm(mem, 0, -1, -1);
+    if (!slots_.empty()) slots_[0].cached_tokens.clear();
     return result;
 #endif
 }

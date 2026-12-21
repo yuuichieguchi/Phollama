@@ -13277,15 +13277,28 @@ int main(int argc, char** argv) {
             std::filesystem::remove(spath);
         }
 
-        // 12. Web UI markup contains all new controls (voice, rewind, branch, compact, workspace, skills)
+        // 12. Web UI markup contains all new controls (SVG mic, HUD voiceLang/autoCompact, rewind, branch, streaming compact, workspace, skills)
         {
             const std::string& html = phollama::webui_index_html();
-            CHECK(html.find("micBtn") != std::string::npos);
+            size_t mic_pos = html.find("id=\"micBtn\"");
+            CHECK(mic_pos != std::string::npos);
+            CHECK(html.find("<svg", mic_pos) < html.find("</button>", mic_pos));
+            CHECK(html.find(">Mic</button>") == std::string::npos);
+            size_t send_pos = html.find("id=\"sendBtn\"");
+            size_t vlang_pos = html.find("id=\"voiceLang\"");
+            CHECK(send_pos != std::string::npos && vlang_pos != std::string::npos && vlang_pos > send_pos);
             CHECK(html.find("SpeechRecognition") != std::string::npos);
+            CHECK(html.find("voice-banner") != std::string::npos);
             CHECK(html.find("undoRewindBar") != std::string::npos);
             CHECK(html.find("Branch of ") != std::string::npos);
             CHECK(html.find("compactBtn") != std::string::npos);
+            CHECK(html.find("compact-progress-card") != std::string::npos);
+            CHECK(html.find("system-summary") != std::string::npos);
+            CHECK(html.find("stream: true") != std::string::npos);
+            CHECK(html.find("x_auto_compact") != std::string::npos);
+            CHECK(html.find("x_compaction_reasoning_effort") != std::string::npos);
             CHECK(html.find("workspaceSidebar") != std::string::npos);
+            CHECK(html.find("has-workspace") != std::string::npos);
             CHECK(html.find("/v1/sessions") != std::string::npos);
             CHECK(html.find("/v1/skills") != std::string::npos);
         }
@@ -13353,7 +13366,17 @@ int main(int argc, char** argv) {
 
             std::string r_comp = fs_http(port, "POST", "/v1/compact",
                                           R"({"messages":[{"role":"user","content":"old 1"},{"role":"assistant","content":"old 2"},{"role":"user","content":"recent"}],"keep_recent":1,"reasoning_effort":"off"})");
-            CHECK(r_comp.find("200 OK") != std::string::npos && r_comp.find("summary") != std::string::npos);
+            CHECK(r_comp.find("200 OK") != std::string::npos && r_comp.find("summary") != std::string::npos &&
+                  r_comp.find("\"did_compact\":true") != std::string::npos &&
+                  r_comp.find("elapsed_ms") != std::string::npos);
+
+            std::string r_comp_sse = fs_http(port, "POST", "/v1/compact",
+                                              R"({"messages":[{"role":"user","content":"old 1"},{"role":"assistant","content":"old 2"},{"role":"user","content":"recent"}],"keep_recent":1,"reasoning_effort":"off","stream":true})");
+            CHECK(r_comp_sse.find("200 OK") != std::string::npos &&
+                  r_comp_sse.find("text/event-stream") != std::string::npos &&
+                  r_comp_sse.find("\"type\":\"progress\"") != std::string::npos &&
+                  r_comp_sse.find("\"type\":\"done\"") != std::string::npos &&
+                  r_comp_sse.find("\"did_compact\":true") != std::string::npos);
 
             std::string r_img = fs_http(port, "POST", "/v1/images/generations", R"({"prompt":"test"})");
             CHECK(r_img.find("501") != std::string::npos); // unconfigured returns clean 501

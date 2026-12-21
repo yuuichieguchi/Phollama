@@ -145,7 +145,8 @@ header{
 .badge.online{background:var(--ok-soft);color:var(--ok);border-color:rgba(48,209,88,.24)}
 .badge.offline{background:var(--danger-soft);color:var(--danger);border-color:rgba(255,69,58,.24)}
 
-.controls{display:flex;align-items:center;gap:5px;flex-wrap:nowrap;min-width:0}
+.controls{display:flex;align-items:center;gap:5px;flex-wrap:nowrap;min-width:0;overflow-x:auto;scrollbar-width:none}
+.controls::-webkit-scrollbar{display:none}
 
 /* Controls */
 button,select,input,textarea{
@@ -192,7 +193,7 @@ header .controls button.active-tab{background:var(--accent-soft);color:var(--acc
   border-radius:9px;
   padding:4px 26px 4px 10px;
   font-size:12.5px;font-weight:500;
-  max-width:240px;
+  max-width:210px;min-width:120px;flex-shrink:1;
   text-overflow:ellipsis;
   box-shadow:var(--shadow-sm);
 }
@@ -214,8 +215,12 @@ select:focus,input:focus,textarea:focus{
 /* Main 3-column Shell */
 .shell{display:grid;grid-template-columns:252px 1fr 286px;min-height:0;overflow:hidden}
 .shell.has-preview{grid-template-columns:228px 1fr 1fr 272px}
+.shell.has-workspace{grid-template-columns:228px 1fr 276px 272px}
+.shell.has-preview.has-workspace{grid-template-columns:200px 1fr 1fr 260px 256px}
 .shell.sidebar-hidden{grid-template-columns:1fr 286px}
 .shell.sidebar-hidden.has-preview{grid-template-columns:1fr 1fr 272px}
+.shell.sidebar-hidden.has-workspace{grid-template-columns:1fr 276px 272px}
+.shell.sidebar-hidden.has-preview.has-workspace{grid-template-columns:1fr 1fr 260px 256px}
 
 /* macOS Translucent Sidebar */
 .sidebar{
@@ -495,7 +500,149 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
   border-radius:50%;flex-shrink:0;font-size:19px;line-height:1;
   background:transparent;border-color:transparent;color:var(--muted);
 }
+.icon-btn svg{width:16px;height:16px;display:block;pointer-events:none}
 .icon-btn:hover{background:var(--panel2-hover);border-color:transparent;color:var(--text)}
+.icon-btn:disabled{opacity:.38;cursor:not-allowed;background:transparent}
+.icon-btn.recording{
+  color:var(--danger);background:var(--danger-soft);border-color:rgba(255,69,58,.4);
+  animation:phMicPulse 1.3s ease-in-out infinite;
+}
+.icon-btn.recording:hover{color:var(--danger);background:var(--danger-soft)}
+@keyframes phMicPulse{
+  0%,100%{box-shadow:0 0 0 0 rgba(255,69,58,.32)}
+  50%{box-shadow:0 0 0 5px rgba(255,69,58,0)}
+}
+.voice-banner{
+  display:none;max-width:780px;width:100%;margin:0 auto 8px;
+  padding:6px 12px;border-radius:999px;
+  background:var(--danger-soft);border:1px solid rgba(255,69,58,.32);
+  align-items:center;justify-content:space-between;gap:10px;
+  font-size:12px;color:var(--text);
+}
+.voice-banner.show{display:flex}
+.voice-banner-left{display:flex;align-items:center;gap:8px;min-width:0}
+.voice-dot{
+  width:8px;height:8px;border-radius:50%;background:var(--danger);flex-shrink:0;
+  animation:phPulse 1.1s ease-in-out infinite;
+}
+.undo-bar{
+  display:none;max-width:780px;width:calc(100% - 48px);margin:0 auto 8px;
+  padding:7px 12px;border-radius:11px;
+  background:var(--panel2);border:1px solid var(--border);
+  box-shadow:var(--inset-hi),var(--shadow-sm);
+  align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-soft);
+}
+.undo-bar.show{display:flex}
+.undo-bar-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.attach-thumb{width:24px;height:24px;object-fit:cover;border-radius:5px;flex-shrink:0}
+.msg-images{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.msg-image-thumb{max-width:220px;max-height:180px;border-radius:8px;border:1px solid var(--border);object-fit:cover}
+.msg.system-summary{
+  max-width:780px;width:100%;margin:0 auto;
+  padding:10px 14px;border-radius:13px;
+  background:var(--panel2);border:1px solid var(--border);
+  box-shadow:var(--inset-hi);
+}
+.msg.system-summary details.sys-sum-det summary{
+  cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;
+  gap:8px;font-size:12px;font-weight:500;color:var(--text-soft);user-select:none;
+}
+.msg.system-summary details.sys-sum-det summary::-webkit-details-marker{display:none}
+.sys-sum-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.sys-sum-badge{
+  font-size:10.5px;font-weight:600;padding:2px 8px;border-radius:999px;
+  color:var(--accent);background:var(--accent-soft);border:1px solid rgba(10,132,255,.28);
+  white-space:nowrap;
+}
+.sys-sum-body{
+  margin-top:10px;padding-top:10px;border-top:1px solid var(--border);
+  font-size:12.5px;line-height:1.58;color:var(--text-soft);
+}
+.compact-progress-card{
+  max-width:780px;width:100%;margin:0 auto;
+  padding:13px 15px;border-radius:14px;
+  background:var(--panel2);border:1px solid rgba(10,132,255,.34);
+  box-shadow:var(--inset-hi),var(--shadow-sm);
+  display:flex;flex-direction:column;gap:8px;
+}
+.compact-progress-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.compact-progress-title{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;min-width:0}
+.compact-progress-meta{
+  font-size:11.5px;color:var(--muted);
+  font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+}
+.compact-preview{
+  padding:9px 11px;border-radius:9px;background:var(--code);border:1px solid var(--border);
+  font:12px/1.5 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+  color:var(--text-soft);white-space:pre-wrap;word-break:break-word;
+  max-height:140px;overflow-y:auto;
+}
+.toast{
+  position:fixed;left:50%;bottom:84px;transform:translate(-50%,12px);
+  padding:8px 15px;border-radius:999px;
+  background:var(--surface-elev);border:1px solid var(--border-strong);
+  backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);
+  box-shadow:var(--shadow-md),var(--inset-hi);
+  color:var(--text);font-size:12.5px;font-weight:500;
+  opacity:0;pointer-events:none;z-index:80;max-width:min(540px,90vw);
+  text-align:center;transition:opacity .18s ease,transform .18s ease;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.ok{border-color:rgba(48,209,88,.4);color:var(--ok)}
+.toast.warn{border-color:rgba(255,214,10,.4);color:var(--warn)}
+.toast.error{border-color:rgba(255,69,58,.45);color:var(--danger)}
+.hud-toggle-row{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:11.5px;color:var(--muted);padding-top:2px;
+}
+.hud-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text-soft);font-size:11.5px}
+.workspace-pane{
+  display:none;flex-direction:column;border-left:1px solid var(--border);
+  background:var(--sidebar-bg);backdrop-filter:blur(28px) saturate(180%);
+  -webkit-backdrop-filter:blur(28px) saturate(180%);
+  min-height:0;min-width:0;overflow:hidden;
+}
+.shell.has-workspace .workspace-pane{display:flex}
+.workspace-head{
+  display:flex;justify-content:space-between;align-items:center;gap:6px;
+  padding:9px 12px;border-bottom:1px solid var(--border);font-size:12px;font-weight:600;
+}
+.workspace-head-btns{display:flex;align-items:center;gap:4px}
+.workspace-toolbar{padding:8px 10px 6px;border-bottom:1px solid var(--border)}
+.workspace-toolbar input{width:100%;font-size:11.5px;padding:5px 9px}
+.workspace-list{
+  flex:1;overflow-y:auto;padding:8px 8px;display:flex;flex-direction:column;gap:2px;min-height:90px;
+}
+.ws-file-btn{
+  width:100%;text-align:left;padding:6px 9px;border-radius:8px;border:1px solid transparent;
+  background:transparent;color:var(--text-soft);font-size:11.5px;font-weight:500;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:6px;
+}
+.ws-file-btn:hover{background:var(--panel2-hover);color:var(--text);border-color:transparent}
+.ws-file-btn.active{background:var(--accent-soft);color:var(--accent);border-color:rgba(10,132,255,.28)}
+.ws-kind-tag{
+  font-size:9.5px;font-weight:600;padding:1px 5px;border-radius:5px;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);flex-shrink:0;text-transform:uppercase;
+}
+.ws-empty{font-size:11.5px;color:var(--muted);line-height:1.5;padding:10px 8px}
+.workspace-preview-wrap{
+  display:none;flex-direction:column;border-top:1px solid var(--border);
+  max-height:46%;min-height:120px;background:var(--code);
+}
+.workspace-preview-wrap.show{display:flex}
+.ws-preview-head{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:6px 10px;border-bottom:1px solid var(--border);background:var(--panel2);
+  font-size:11px;color:var(--muted);
+}
+.ws-preview-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,"SF Mono",Menlo,monospace}
+.ws-preview{
+  flex:1;overflow:auto;padding:9px 10px;margin:0;
+  white-space:pre-wrap;word-break:break-word;
+  font:11px/1.5 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;color:var(--text-soft);
+}
+.ws-preview img{max-width:100%;border-radius:8px;border:1px solid var(--border);display:block}
 .send-btn{
   height:34px;padding:0 15px;border-radius:999px;flex-shrink:0;
   display:inline-flex;align-items:center;justify-content:center;font-size:12.5px;
@@ -633,8 +780,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 .form-grid{display:grid;gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);margin-bottom:12px}
 
 @media(max-width:1080px){
-  .shell,.shell.has-preview{grid-template-columns:1fr}
-  .sidebar,.hud,.preview-pane{display:none}
+  .shell,.shell.has-preview,.shell.has-workspace,.shell.has-preview.has-workspace{grid-template-columns:1fr}
+  .sidebar,.hud,.preview-pane,.workspace-pane{display:none}
   .messages{padding:18px 16px}
   .composer{padding:8px 14px 14px}
 }
@@ -682,7 +829,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     </aside>
 
     <section class="chat-pane" id="chatPane">
-      <div class="drop-overlay" id="dropOverlay">Drop code, text, JSON, or Markdown files to attach</div>
+      <div class="drop-overlay" id="dropOverlay">Drop images, code, text, JSON, or Markdown files to attach</div>
       <div class="arena-bar" id="arenaBar">
         <b>Arena</b>
         <span style="color:var(--muted)">Model A</span>
@@ -699,35 +846,54 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       </div>
       <div class="messages" id="messages"></div>
       <div class="attach-bar" id="attachBar"></div>
-      <div id="undoRewindBar" style="display:none;align-items:center;gap:10px;padding:6px 14px;background:var(--panel2);border-top:1px solid var(--border);font-size:12px">
-        <span>Conversation rewound.</span>
-        <button id="undoRewindBtn" class="sm">Undo Rewind</button>
+      <div id="undoRewindBar" class="undo-bar">
+        <span id="undoBarText">Conversation rewound.</span>
+        <div class="undo-bar-actions">
+          <button id="undoRewindBtn" class="sm primary">Undo</button>
+          <button id="dismissUndoBtn" class="sm">Dismiss</button>
+        </div>
       </div>
       <div class="composer">
+        <div class="voice-banner" id="voiceBanner">
+          <div class="voice-banner-left">
+            <span class="voice-dot"></span>
+            <span id="voiceBannerText">Listening…</span>
+          </div>
+          <button id="voiceStopBtn" class="sm danger">Stop</button>
+        </div>
         <div class="composer-box">
           <input type="file" id="fileInput" multiple style="display:none">
-          <button id="attachBtn" class="icon-btn" title="Attach code/text/image files (or drag & drop)">+</button>
-          <select id="voiceLang" title="Voice dictation language" style="font-size:11px;max-width:74px;padding:2px 4px">
-            <option value="">auto</option>
-            <option value="en-US">en-US</option>
-            <option value="ja-JP">ja-JP</option>
-            <option value="zh-CN">zh-CN</option>
-          </select>
-          <button id="micBtn" class="icon-btn" title="Voice dictation (Web Speech API)">Mic</button>
+          <button id="attachBtn" class="icon-btn" title="Attach images, code, or text files (or drag &amp; drop / paste)" aria-label="Attach files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
           <textarea id="prompt" rows="1" placeholder="Message Phollama…"></textarea>
+          <button id="micBtn" class="icon-btn" title="Voice dictation" aria-label="Voice dictation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg></button>
           <button id="sendBtn" class="primary send-btn">Send</button>
           <button id="stopBtn" class="danger send-btn" style="display:none">Stop</button>
         </div>
       </div>
     </section>
 
-    <aside id="workspaceSidebar" style="display:none;width:260px;min-width:220px;border-left:1px solid var(--border);background:var(--panel);padding:10px;overflow-y:auto;font-size:12px">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-        <b>Workspace &amp; Deliverables</b>
-        <button id="refreshWorkspaceBtn" class="sm">Refresh</button>
+    <aside id="workspaceSidebar" class="workspace-pane">
+      <div class="workspace-head">
+        <span>Workspace &amp; Deliverables</span>
+        <div class="workspace-head-btns">
+          <button id="refreshWorkspaceBtn" class="sm" title="Refresh workspace files">Refresh</button>
+          <button id="closeWorkspaceBtn" class="sm" title="Close Workspace sidebar">×</button>
+        </div>
       </div>
-      <div id="workspaceFilesList" style="display:grid;gap:4px"></div>
-      <div id="workspacePreview" style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;max-height:320px;overflow:auto"></div>
+      <div class="workspace-toolbar">
+        <input id="workspaceFilter" placeholder="Filter files…">
+      </div>
+      <div id="workspaceFilesList" class="workspace-list"></div>
+      <div id="workspacePreviewWrap" class="workspace-preview-wrap">
+        <div class="ws-preview-head">
+          <span id="workspacePreviewName" class="ws-preview-name"></span>
+          <div style="display:flex;gap:4px;flex-shrink:0">
+            <button id="wsCopyBtn" class="sm" style="display:none">Copy</button>
+            <button id="wsAttachBtn" class="sm" style="display:none">Attach</button>
+          </div>
+        </div>
+        <div id="workspacePreview" class="ws-preview"></div>
+      </div>
     </aside>
 
     <section class="preview-pane" id="previewPane">
@@ -789,6 +955,23 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             </select>
             <textarea id="sysPrompt" rows="2" placeholder="Optional custom system prompt…" style="width:100%;margin-top:6px;font-size:12px"></textarea>
           </label>
+          <label style="font-size:11.5px;color:var(--muted)">Voice Language
+            <select id="voiceLang" style="width:100%;margin-top:4px">
+              <option value="">Auto (Browser Default)</option>
+              <option value="en-US">English (en-US)</option>
+              <option value="ja-JP">日本語 (ja-JP)</option>
+              <option value="zh-CN">中文 (zh-CN)</option>
+            </select>
+          </label>
+          <div class="hud-toggle-row">
+            <label class="hud-check" title="Automatically compact older messages when approaching context limit"><input type="checkbox" id="autoCompactChk"> Auto-compact</label>
+            <select id="compactEffortSel" title="Compaction reasoning effort" style="font-size:11.5px;padding:3px 22px 3px 8px">
+              <option value="off">Effort: Off</option>
+              <option value="low">Effort: Low</option>
+              <option value="medium">Effort: Medium</option>
+              <option value="high">Effort: High</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -865,17 +1048,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <div id="serverToolsList"></div>
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Local Skills (SKILL.md)</div>
       <div id="localSkillsList" style="font-size:12px;color:var(--muted)">Loading…</div>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;font-size:12px">
-        <label><input type="checkbox" id="autoCompactChk"> Auto-compact</label>
-        <label>Compaction effort:
-          <select id="compactEffortSel">
-            <option value="off">off</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-          </select>
-        </label>
-      </div>
     </div>
 
     <div class="tab-panel" id="tabPanel-mcp">
@@ -1050,6 +1222,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 </div>
 
 <iframe id="calcSandbox" sandbox="allow-scripts" style="display:none"></iframe>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 )HTML";
@@ -1383,6 +1556,104 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     return h;
   }
 
+  const UI_PREFS_KEY = 'phollama_ui_prefs_v1';
+  let compactAborter = null;
+  let activeCompactThreadId = null;
+  let activeCompactCardEl = null;
+  let _toastTimer = null;
+
+  function showToast(msg, kind) {
+    const el = $('toast');
+    if (!el) return;
+    el.textContent = String(msg || '');
+    el.className = 'toast show' + (kind ? (' ' + kind) : '');
+    if (_toastTimer) clearTimeout(_toastTimer);
+    _toastTimer = setTimeout(() => { el.className = 'toast'; }, 3600);
+  }
+
+  function showUndoBar(label, snapshot) {
+    window._rewindSnapshot = snapshot;
+    const bar = $('undoRewindBar');
+    const txt = $('undoBarText');
+    if (txt) txt.textContent = label || 'Change applied.';
+    if (bar) {
+      bar.classList.add('show');
+      if (window._rewindTimer) clearTimeout(window._rewindTimer);
+      window._rewindTimer = setTimeout(() => {
+        bar.classList.remove('show');
+        window._rewindSnapshot = null;
+      }, 15000);
+    }
+  }
+
+  function hideUndoBar() {
+    const bar = $('undoRewindBar');
+    if (bar) bar.classList.remove('show');
+    if (window._rewindTimer) { clearTimeout(window._rewindTimer); window._rewindTimer = null; }
+    window._rewindSnapshot = null;
+  }
+
+  function loadUiPrefs() {
+    try {
+      const p = JSON.parse(localStorage.getItem(UI_PREFS_KEY) || '{}');
+      if (p && typeof p === 'object') {
+        if ($('voiceLang') && typeof p.voiceLang === 'string') $('voiceLang').value = p.voiceLang;
+        if ($('autoCompactChk') && typeof p.autoCompact === 'boolean') $('autoCompactChk').checked = p.autoCompact;
+        if ($('compactEffortSel') && typeof p.compactEffort === 'string') $('compactEffortSel').value = p.compactEffort;
+      }
+    } catch (_) {}
+  }
+
+  function saveUiPrefs() {
+    try {
+      localStorage.setItem(UI_PREFS_KEY, JSON.stringify({
+        voiceLang: $('voiceLang') ? $('voiceLang').value : '',
+        autoCompact: $('autoCompactChk') ? !!$('autoCompactChk').checked : false,
+        compactEffort: $('compactEffortSel') ? $('compactEffortSel').value : 'off'
+      }));
+    } catch (_) {}
+  }
+
+  function safeSessionId(id) {
+    return String(id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  }
+
+  async function ensureThreadLoaded(t) {
+    if (!t || !t._lazy) return;
+    try {
+      const r = await fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(t.id)), {headers: apiHeaders()});
+      if (!r.ok) return;
+      const rec = await r.json();
+      if (rec && Array.isArray(rec.messages)) {
+        t.messages = rec.messages;
+        if (rec.title) t.title = rec.title;
+        delete t._lazy;
+        if (activeThreadId === t.id) renderMessages();
+      }
+    } catch (_) {}
+  }
+
+  async function hydrateServerSessions() {
+    try {
+      const r = await fetch('/v1/sessions', {headers: apiHeaders()});
+      if (!r.ok) return;
+      const j = await r.json();
+      const list = Array.isArray(j.sessions) ? j.sessions : [];
+      if (!list.length) return;
+      const known = new Set(threads.map(t => safeSessionId(t.id)));
+      let added = false;
+      list.forEach(s => {
+        if (!s || !s.id) return;
+        const sid = safeSessionId(s.id);
+        if (known.has(sid)) return;
+        threads.push({id: sid, title: s.title || 'Saved Chat', messages: [], _lazy: true, _msgCount: s.message_count || 0});
+        known.add(sid);
+        added = true;
+      });
+      if (added) renderThreads();
+    } catch (_) {}
+  }
+
   function loadThreads() {
     try { threads = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (_) { threads = []; }
     if (!Array.isArray(threads)) threads = [];
@@ -1402,19 +1673,41 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       renderThreads();
       renderMessages();
     }
+    hydrateServerSessions();
   }
   function saveThreads() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(threads)); } catch (_) {}
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(threads));
+    } catch (_) {
+      try {
+        const slim = threads.map(t => ({
+          id: t.id, title: t.title, attachedFiles: t.attachedFiles,
+          messages: (t.messages || []).map(m => {
+            if (t.id === activeThreadId) return m;
+            if (!m || !Array.isArray(m.images)) return m;
+            const cp = Object.assign({}, m);
+            delete cp.images;
+            return cp;
+          })
+        }));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+      } catch (__) {}
+    }
     const cur = activeThread();
-    if (cur && cur.id) {
+    if (cur && cur.id && !cur._lazy) {
       fetch('/v1/sessions', {
         method: 'POST',
         headers: apiHeaders(),
         body: JSON.stringify({
-          id: String(cur.id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96),
+          id: safeSessionId(cur.id),
           title: cur.title || 'Chat',
           model: $('modelSelect') ? $('modelSelect').value : '',
-          messages: (cur.messages || []).map(m => ({role: m.role, content: m.content || ''}))
+          messages: (cur.messages || []).map(m => {
+            const out = {role: m.role, content: m.content || ''};
+            if (m.reasoning) out.reasoning = m.reasoning;
+            if (m.meta) out.meta = m.meta;
+            return out;
+          })
         })
       }).catch(() => {});
     }
@@ -1453,7 +1746,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const title = document.createElement('span');
       title.className = 'thread-title';
       title.textContent = t.title;
-      title.onclick = () => { activeThreadId = t.id; renderThreads(); renderMessages(); };
+      title.onclick = () => {
+        activeThreadId = t.id;
+        renderThreads();
+        renderMessages();
+        if (t._lazy) ensureThreadLoaded(t);
+      };
       const del = document.createElement('button');
       del.className = 'thread-del';
       del.textContent = '×';
@@ -1465,6 +1763,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           aborters.forEach(a => a.abort());
           fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
         }
+        fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(t.id)), {
+          method: 'DELETE', headers: apiHeaders()
+        }).catch(() => {});
         threads = threads.filter(x => x.id !== t.id);
         if (!threads.length) createThread(true);
         else { if (activeThreadId === t.id) activeThreadId = threads[0].id; saveThreads(); renderThreads(); renderMessages(); }
@@ -1844,6 +2145,53 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         messagesEl.appendChild(el);
         return;
       }
+      if (m.role === 'system') {
+        const el = document.createElement('div');
+        el.className = 'msg system-summary';
+        el.dataset.msgIdx = String(idx);
+        el.dataset.msgRole = 'system';
+        const det = document.createElement('details');
+        det.className = 'sys-sum-det';
+        const sum = document.createElement('summary');
+        const left = document.createElement('span');
+        left.className = 'sys-sum-left';
+        const badge = document.createElement('span');
+        badge.className = 'sys-sum-badge';
+        badge.textContent = 'Compacted Context';
+        left.appendChild(badge);
+        if (m.meta) {
+          const mp = document.createElement('span');
+          mp.className = 'msg-meta';
+          mp.textContent = m.meta;
+          left.appendChild(mp);
+        } else {
+          const mp = document.createElement('span');
+          mp.className = 'msg-meta';
+          mp.textContent = (m.content || '').length + ' chars';
+          left.appendChild(mp);
+        }
+        const cpBtn = document.createElement('button');
+        cpBtn.className = 'sm';
+        cpBtn.textContent = 'Copy';
+        cpBtn.onclick = ev => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          navigator.clipboard.writeText(m.content || '');
+          cpBtn.textContent = 'Copied!';
+          setTimeout(() => { cpBtn.textContent = 'Copy'; }, 1200);
+        };
+        sum.appendChild(left);
+        sum.appendChild(cpBtn);
+        const bodyDiv = document.createElement('div');
+        bodyDiv.className = 'sys-sum-body md';
+        const cleanSum = String(m.content || '').replace(/^\[Compacted conversation summary\]\s*/i, '');
+        bodyDiv.innerHTML = renderMarkdown(cleanSum);
+        det.appendChild(sum);
+        det.appendChild(bodyDiv);
+        el.appendChild(det);
+        messagesEl.appendChild(el);
+        return;
+      }
       const el = document.createElement('div');
       el.className = 'msg ' + m.role;
       el.dataset.msgIdx = String(idx);
@@ -1876,19 +2224,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         editB.textContent = 'Rewind';
         editB.title = 'Rewind conversation to this message';
         editB.onclick = () => {
-          if (aborters.length) return;
-          window._rewindSnapshot = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
+          if (aborters.length || compactAborter) return;
+          const snap = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
           promptEl.value = m.content || '';
+          if (Array.isArray(m.images) && m.images.length) {
+            m.images.forEach((u, ii) => attachments.push({name: 'image-' + (ii + 1) + '.png', isImage: true, dataUrl: u, content: ''}));
+            renderAttachments();
+          }
           autoResizePrompt();
           th.messages = th.messages.slice(0, idx);
           saveThreads();
           renderMessages();
-          const bar = $('undoRewindBar');
-          if (bar) {
-            bar.style.display = 'flex';
-            clearTimeout(window._rewindTimer);
-            window._rewindTimer = setTimeout(() => { bar.style.display = 'none'; window._rewindSnapshot = null; }, 12000);
-          }
+          showUndoBar('Conversation rewound.', snap);
           promptEl.focus();
         };
         right.appendChild(editB);
@@ -1898,8 +2245,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       branchB.textContent = 'Branch';
       branchB.title = 'Branch into a new conversation from this message';
       branchB.onclick = async () => {
-        if (aborters.length) return;
-        const safeId = String(th.id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+        if (aborters.length || compactAborter) return;
+        const safeId = safeSessionId(th.id);
         const branchedMsgs = JSON.parse(JSON.stringify(th.messages.slice(0, idx + 1)));
         const newTitle = 'Branch of ' + (th.title || 'Chat');
         let newId = 'branch_' + Date.now();
@@ -1913,6 +2260,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         saveThreads();
         renderThreads();
         renderMessages();
+        showToast('Branched conversation.', 'ok');
       };
       right.appendChild(branchB);
       if (m.role !== 'user' && idx === th.messages.length - 1) {
@@ -1920,7 +2268,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         regenB.className = 'sm';
         regenB.textContent = 'Regenerate';
         regenB.onclick = () => {
-          if (aborters.length) return;
+          if (aborters.length || compactAborter) return;
           while (th.messages.length && th.messages[th.messages.length - 1].role !== 'user') {
             th.messages.pop();
           }
@@ -1939,11 +2287,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         body.textContent = m.content || '';
         if (Array.isArray(m.images) && m.images.length) {
           const ig = document.createElement('div');
-          ig.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:6px';
+          ig.className = 'msg-images';
           m.images.forEach(imgUrl => {
             const im = document.createElement('img');
             im.src = imgUrl;
-            im.style.cssText = 'max-width:220px;max-height:180px;border-radius:6px;border:1px solid var(--border)';
+            im.className = 'msg-image-thumb';
             ig.appendChild(im);
           });
           body.appendChild(ig);
@@ -1954,6 +2302,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       el.appendChild(body);
       messagesEl.appendChild(el);
     });
+    if (activeCompactCardEl && activeCompactThreadId === th.id) {
+      messagesEl.appendChild(activeCompactCardEl);
+    }
     if (openDetails.size) {
       messagesEl.querySelectorAll('.msg, .arena-col').forEach((node, i) => {
         node.querySelectorAll('details').forEach((d, j) => {
@@ -1974,7 +2325,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (a.isImage && a.dataUrl) {
         const img = document.createElement('img');
         img.src = a.dataUrl;
-        img.style.cssText = 'width:24px;height:24px;object-fit:cover;border-radius:4px;margin-right:6px;vertical-align:middle';
+        img.className = 'attach-thumb';
         chip.appendChild(img);
         const sp = document.createElement('span');
         sp.textContent = a.name;
@@ -1997,7 +2348,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     Array.from(fileList || []).forEach(f => {
       const isImg = /^image\//i.test(f.type || '') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
       const limit = isImg ? (8 * 1024 * 1024) : (512 * 1024);
-      if (f.size > limit) { alert(f.name + ' exceeds size limit'); return; }
+      if (f.size > limit) { showToast(f.name + ' exceeds size limit (' + (isImg ? '8 MB' : '512 KB') + ').', 'warn'); return; }
       const reader = new FileReader();
       reader.onload = () => {
         if (isImg) {
@@ -2040,6 +2391,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           name: m.name || 'tool',
           content: m.content || ''
         });
+      } else if (m.role === 'system' && m.content) {
+        msgs.push({role: 'system', content: m.content});
       } else if (m.role === 'arena' && m.a && m.a.content) {
         msgs.push({role: 'assistant', content: m.a.content});
       }
@@ -2069,6 +2422,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     if (activeLiveFusion) {
       payload.fusion = activeLiveFusion;
+    }
+    if ($('autoCompactChk') && $('autoCompactChk').checked) {
+      payload.x_auto_compact = true;
+      payload.x_compaction_reasoning_effort = $('compactEffortSel') ? $('compactEffortSel').value : 'off';
     }
 
     const t0 = performance.now();
@@ -2143,6 +2500,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       ? (((Number(finalMetrics.decode_ms) || 0) / 1000).toFixed(2) + 's · ' + Number(finalMetrics.tokens_per_sec).toFixed(1) + ' tok/s')
       : (sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s');
     if (finishReason === 'length') meta += hitContextLimit ? ' · ctx_limit' : ' · max_tokens';
+    if (finalMetrics && finalMetrics.auto_compacted) {
+      showToast('Context was automatically compacted for this turn.', 'ok');
+    }
     return {content: accText, reasoning: accReason, tool_calls: getToolList(), meta, finishReason, hitContextLimit};
   }
 
@@ -2387,7 +2747,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     let text = promptEl.value.trim();
     if ((!text && !attachments.length) || aborters.length) return;
     if (!loadedModels.length) {
-      alert('No models are loaded. Click Models to pull one, or start Phollama with --models-dir <path>.');
+      showToast('No models loaded. Click Models to pull one, or start with --models-dir <path>.', 'warn');
       return;
     }
     const th = activeThread();
@@ -2796,21 +3156,65 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('attachBtn').onclick = () => $('fileInput').click();
   $('fileInput').onchange = e => { handleFiles(e.target.files); e.target.value = ''; };
 
-  // Undo Rewind handler
+  // Undo banner handlers (shared by Rewind and Compact)
   if ($('undoRewindBtn')) {
     $('undoRewindBtn').onclick = () => {
       const snap = window._rewindSnapshot;
       if (snap) {
         const th = threads.find(t => t.id === snap.threadId);
-        if (th) { th.messages = snap.messages; saveThreads(); renderMessages(); }
-        window._rewindSnapshot = null;
+        if (th) { th.messages = snap.messages; saveThreads(); renderMessages(); showToast('Restored previous messages.', 'ok'); }
       }
-      if ($('undoRewindBar')) $('undoRewindBar').style.display = 'none';
+      hideUndoBar();
     };
   }
+  if ($('dismissUndoBtn')) {
+    $('dismissUndoBtn').onclick = hideUndoBar;
+  }
+
+  // Persist HUD controls
+  if ($('voiceLang')) $('voiceLang').addEventListener('change', saveUiPrefs);
+  if ($('autoCompactChk')) $('autoCompactChk').addEventListener('change', saveUiPrefs);
+  if ($('compactEffortSel')) $('compactEffortSel').addEventListener('change', saveUiPrefs);
+
+  // Paste images directly from clipboard
+  promptEl.addEventListener('paste', e => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const files = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === 'file' && /^image\//i.test(items[i].type || '')) {
+        const f = items[i].getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      handleFiles(files);
+      showToast('Attached ' + files.length + ' image(s) from clipboard.', 'ok');
+    }
+  });
 
   // Voice dictation (Web Speech API)
+  const MIC_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>';
+  const STOP_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>';
   let _speechRec = null;
+  function setVoiceUi(active, langLabel) {
+    const mb = $('micBtn');
+    const vb = $('voiceBanner');
+    const vt = $('voiceBannerText');
+    if (mb) {
+      mb.classList.toggle('recording', !!active);
+      mb.innerHTML = active ? STOP_SVG : MIC_SVG;
+      mb.title = active ? 'Stop dictation' : 'Voice dictation';
+    }
+    if (vb) vb.classList.toggle('show', !!active);
+    if (vt) vt.textContent = langLabel ? ('Listening (' + langLabel + ')…') : 'Listening…';
+  }
+  if ($('voiceStopBtn')) {
+    $('voiceStopBtn').onclick = () => {
+      if (_speechRec) { try { _speechRec.stop(); } catch (_) {} _speechRec = null; }
+      setVoiceUi(false, '');
+    };
+  }
   if ($('micBtn')) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
@@ -2818,109 +3222,349 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       $('micBtn').title = 'Voice dictation unavailable in this browser';
     } else {
       $('micBtn').onclick = () => {
-        if (_speechRec) { try { _speechRec.stop(); } catch (_) {} _speechRec = null; $('micBtn').textContent = 'Mic'; return; }
+        if (_speechRec) {
+          try { _speechRec.stop(); } catch (_) {}
+          _speechRec = null;
+          setVoiceUi(false, '');
+          return;
+        }
         _speechRec = new SR();
         _speechRec.interimResults = true;
         _speechRec.continuous = false;
         const lang = $('voiceLang') ? $('voiceLang').value : '';
         if (lang) _speechRec.lang = lang;
         const base = promptEl.value;
-        $('micBtn').textContent = 'Rec';
+        setVoiceUi(true, lang);
         _speechRec.onresult = ev => {
           let transcript = '';
           for (let i = 0; i < ev.results.length; i++) transcript += ev.results[i][0].transcript;
           promptEl.value = (base ? (base + ' ') : '') + transcript;
           autoResizePrompt();
+          const vt = $('voiceBannerText');
+          if (vt && transcript.trim()) vt.textContent = (lang ? ('[' + lang + '] ') : '') + transcript.trim().slice(-64);
         };
-        _speechRec.onend = () => { _speechRec = null; $('micBtn').textContent = 'Mic'; };
-        _speechRec.onerror = () => { _speechRec = null; $('micBtn').textContent = 'Mic'; };
-        try { _speechRec.start(); } catch (_) { _speechRec = null; $('micBtn').textContent = 'Mic'; }
+        _speechRec.onend = () => { _speechRec = null; setVoiceUi(false, ''); };
+        _speechRec.onerror = ev => {
+          _speechRec = null;
+          setVoiceUi(false, '');
+          const code = (ev && ev.error) ? String(ev.error) : 'unknown';
+          if (code !== 'aborted' && code !== 'no-speech') {
+            showToast('Voice dictation error: ' + code, 'error');
+          }
+        };
+        try { _speechRec.start(); } catch (e) {
+          _speechRec = null;
+          setVoiceUi(false, '');
+          showToast('Could not start voice dictation.', 'error');
+        }
       };
     }
   }
 
-  // Compact button
+  // Streaming Compact button with live inline progress card
   if ($('compactBtn')) {
     $('compactBtn').onclick = async () => {
+      if (aborters.length || compactAborter) return;
       const th = activeThread();
-      if (!th || !th.messages || th.messages.length < 3) { alert('Conversation is too short to compact.'); return; }
+      if (!th || !Array.isArray(th.messages)) return;
+      const nonSysCount = th.messages.filter(m => m.role !== 'system').length;
+      if (nonSysCount < 3) {
+        showToast('Need at least 3 messages to compact.', 'warn');
+        return;
+      }
       const effort = $('compactEffortSel') ? $('compactEffortSel').value : 'off';
-      $('compactBtn').textContent = 'Compacting…';
+      const keepRecent = Math.min(4, Math.max(1, nonSysCount - 2));
+      const estSummarize = Math.max(1, nonSysCount - keepRecent);
+      const preCompactSnap = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
+      const btn = $('compactBtn');
+      const ac = new AbortController();
+      compactAborter = ac;
+      activeCompactThreadId = th.id;
+      btn.disabled = true;
+      btn.classList.add('active-tab');
+      btn.textContent = 'Compacting…';
+
+      const card = document.createElement('div');
+      card.className = 'compact-progress-card';
+      card.innerHTML =
+        '<div class="compact-progress-head">' +
+          '<div class="compact-progress-title">' +
+            '<span class="typing-dots"><span></span><span></span><span></span></span>' +
+            '<span class="fusion-shimmer" data-ctitle>Compacting conversation…</span>' +
+          '</div>' +
+          '<button class="sm danger" type="button" data-ccancel>Cancel</button>' +
+        '</div>' +
+        '<div class="compact-progress-meta">' +
+          '<span data-cstage>Summarizing ' + estSummarize + ' earlier messages · effort: ' + esc(effort) + '</span>' +
+          '<span data-ctime>0.0s</span>' +
+          '<span data-ctoks></span>' +
+        '</div>' +
+        '<div class="wait-bar"><div class="wait-bar-fill indet"></div></div>' +
+        '<div class="compact-preview" style="display:none" data-cprev></div>';
+      const ctitle = card.querySelector('[data-ctitle]');
+      const cstage = card.querySelector('[data-cstage]');
+      const ctime = card.querySelector('[data-ctime]');
+      const ctoks = card.querySelector('[data-ctoks]');
+      const cprev = card.querySelector('[data-cprev]');
+      const ccancel = card.querySelector('[data-ccancel]');
+      ccancel.onclick = () => {
+        ac.abort();
+        fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
+      };
+      activeCompactCardEl = card;
+      messagesEl.appendChild(card);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+
+      const t0 = performance.now();
+      const timer = setInterval(() => {
+        if (ctime) ctime.textContent = ((performance.now() - t0) / 1000).toFixed(1) + 's';
+      }, 100);
+
+      let accRaw = '';
+      let doneEvent = null;
       try {
         const r = await fetch('/v1/compact', {
           method: 'POST',
           headers: apiHeaders(),
+          signal: ac.signal,
           body: JSON.stringify({
             model: $('modelSelect').value,
             messages: th.messages.map(m => ({role: m.role, content: m.content || ''})),
-            keep_recent: 4,
-            reasoning_effort: effort
+            keep_recent: keepRecent,
+            reasoning_effort: effort,
+            stream: true
           })
         });
-        if (r.ok) {
-          const j = await r.json();
-          if (Array.isArray(j.messages)) { th.messages = j.messages; saveThreads(); renderMessages(); }
+        if (!r.ok) {
+          throw new Error('HTTP ' + r.status + ' ' + await r.text());
         }
-      } catch (_) {}
-      $('compactBtn').textContent = 'Compact';
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, {stream: true});
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            const s = line.trim();
+            if (!s.startsWith('data:')) continue;
+            const d = s.slice(5).trim();
+            if (!d || d === '[DONE]') continue;
+            let j = null;
+            try { j = JSON.parse(d); } catch (_) { continue; }
+            if (j.type === 'progress') {
+              const cnt = Number(j.summarizing_messages || estSummarize);
+              if (cstage) cstage.textContent = 'Summarizing ' + cnt + ' earlier messages · effort: ' + (j.reasoning_effort || effort);
+            } else if (j.type === 'delta') {
+              accRaw += String(j.delta || '');
+              const parsed = splitThink(accRaw);
+              const previewTxt = (parsed.body || parsed.think || '').trim();
+              if (previewTxt && cprev) {
+                cprev.style.display = 'block';
+                cprev.textContent = previewTxt;
+                cprev.scrollTop = cprev.scrollHeight;
+              }
+              if (ctoks && Number(j.generated_tokens) > 0) {
+                ctoks.textContent = Number(j.generated_tokens) + ' tok';
+              }
+              if (ctitle && previewTxt) ctitle.textContent = 'Writing summary…';
+              const nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 120;
+              if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+            } else if (j.type === 'done') {
+              doneEvent = j;
+            } else if (j.type === 'error') {
+              const err = new Error(j.error || 'Compaction failed');
+              if (j.cancelled) err.name = 'AbortError';
+              throw err;
+            }
+          }
+        }
+        if (doneEvent && Array.isArray(doneEvent.messages)) {
+          const sec = ((Number(doneEvent.elapsed_ms) || (performance.now() - t0)) / 1000).toFixed(1);
+          if (doneEvent.did_compact === false) {
+            showToast('Conversation is already compact.', 'warn');
+          } else {
+            const metaLine = doneEvent.original_messages + ' -> ' + doneEvent.compacted_messages +
+              ' msgs · ' + doneEvent.original_tokens + ' -> ' + doneEvent.compacted_tokens + ' tok · ' + sec + 's';
+            th.messages = doneEvent.messages.map(m => {
+              const item = {role: m.role, content: m.content || ''};
+              if (m.role === 'system' && /^\[Compacted conversation summary\]/i.test(item.content)) {
+                item.meta = metaLine;
+              }
+              return item;
+            });
+            saveThreads();
+            showUndoBar('Conversation compacted (' + metaLine + ').', preCompactSnap);
+            showToast('Compacted ' + metaLine, 'ok');
+          }
+        } else {
+          throw new Error('Compaction stream ended unexpectedly.');
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') {
+          showToast('Compaction cancelled.', 'warn');
+        } else {
+          showToast('Compact failed: ' + (e && e.message ? e.message : String(e)), 'error');
+        }
+      } finally {
+        clearInterval(timer);
+        if (card.parentNode) card.parentNode.removeChild(card);
+        activeCompactCardEl = null;
+        activeCompactThreadId = null;
+        compactAborter = null;
+        btn.disabled = false;
+        btn.classList.remove('active-tab');
+        btn.textContent = 'Compact';
+        renderMessages();
+      }
     };
   }
 
   // Workspace & Deliverables sidebar
+  let _wsFilesCache = [];
+  let _wsActivePath = '';
+  let _wsPreviewText = '';
+  let _wsWorkdir = '';
+
+  function renderWorkspaceList() {
+    const list = $('workspaceFilesList');
+    if (!list) return;
+    const q = ($('workspaceFilter') ? $('workspaceFilter').value : '').trim().toLowerCase();
+    const filtered = _wsFilesCache.filter(f => !q || String(f.path || '').toLowerCase().includes(q));
+    list.innerHTML = '';
+    if (!filtered.length) {
+      const msg = _wsFilesCache.length
+        ? 'No files match "' + q + '".'
+        : (_wsWorkdir
+            ? 'No workspace files or deliverables found.'
+            : 'Workspace root is not configured. Restart with --enable-local-tools --tools-root <dir> to browse project files.');
+      list.innerHTML = '<div class="ws-empty">' + esc(msg) + '</div>';
+      return;
+    }
+    filtered.forEach(f => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ws-file-btn' + (f.path === _wsActivePath ? ' active' : '');
+      const tag = document.createElement('span');
+      tag.className = 'ws-kind-tag';
+      tag.textContent = f.kind === 'image' ? 'IMG' : (f.source === 'artifact' ? 'ART' : 'FILE');
+      const name = document.createElement('span');
+      name.style.cssText = 'overflow:hidden;text-overflow:ellipsis';
+      name.textContent = f.path;
+      btn.appendChild(tag);
+      btn.appendChild(name);
+      btn.onclick = async () => {
+        _wsActivePath = f.path;
+        renderWorkspaceList();
+        const wrap = $('workspacePreviewWrap');
+        const prev = $('workspacePreview');
+        const pname = $('workspacePreviewName');
+        const cbtn = $('wsCopyBtn');
+        const abtn = $('wsAttachBtn');
+        if (wrap) wrap.classList.add('show');
+        if (pname) pname.textContent = f.path;
+        if (cbtn) cbtn.style.display = 'none';
+        if (abtn) abtn.style.display = 'none';
+        _wsPreviewText = '';
+        if (f.kind === 'image' && f.url) {
+          prev.innerHTML = '<img src="' + esc(f.url) + '" alt="' + esc(f.path) + '">';
+        } else {
+          prev.textContent = 'Loading…';
+          try {
+            const fr = await fetch('/v1/workspace/file?path=' + encodeURIComponent(f.path), {headers: apiHeaders()});
+            if (fr.ok) {
+              _wsPreviewText = await fr.text();
+              prev.textContent = _wsPreviewText.slice(0, 12000);
+              if (cbtn) cbtn.style.display = '';
+              if (abtn) abtn.style.display = '';
+            } else {
+              prev.textContent = 'Failed to load file (HTTP ' + fr.status + ').';
+            }
+          } catch (_) {
+            prev.textContent = 'Failed to load file.';
+          }
+        }
+      };
+      list.appendChild(btn);
+    });
+  }
+
   async function refreshWorkspaceSidebar() {
     const list = $('workspaceFilesList');
-    const prev = $('workspacePreview');
     if (!list) return;
-    list.innerHTML = '<span style="color:var(--muted)">Loading…</span>';
+    list.innerHTML = '<div class="ws-empty">Loading…</div>';
     try {
       const r = await fetch('/v1/workspace/files', {headers: apiHeaders()});
       const j = await r.json();
-      const files = Array.isArray(j.files) ? j.files : [];
-      list.innerHTML = '';
-      if (!files.length) { list.innerHTML = '<span style="color:var(--muted)">No files or artifacts.</span>'; return; }
-      files.forEach(f => {
-        const btn = document.createElement('button');
-        btn.className = 'sm';
-        btn.style.textAlign = 'left';
-        btn.textContent = (f.kind === 'image' ? '[img] ' : '') + f.path;
-        btn.onclick = async () => {
-          if (f.kind === 'image' && f.url) {
-            prev.innerHTML = `<img src="${esc(f.url)}" style="max-width:100%;border-radius:6px">`;
-          } else {
-            const fr = await fetch('/v1/workspace/file?path=' + encodeURIComponent(f.path), {headers: apiHeaders()});
-            prev.textContent = fr.ok ? (await fr.text()).slice(0, 8000) : 'Failed to load file';
-          }
-        };
-        list.appendChild(btn);
-      });
-    } catch (_) { list.innerHTML = '<span style="color:var(--muted)">Unavailable</span>'; }
+      _wsFilesCache = Array.isArray(j.files) ? j.files : [];
+      _wsWorkdir = j.workdir || '';
+      renderWorkspaceList();
+    } catch (_) {
+      list.innerHTML = '<div class="ws-empty">Workspace endpoint unavailable.</div>';
+    }
+  }
+  function setWorkspaceOpen(open) {
+    shell.classList.toggle('has-workspace', !!open);
+    if ($('workspaceBtn')) $('workspaceBtn').classList.toggle('active-tab', !!open);
+    if (open) refreshWorkspaceSidebar();
   }
   if ($('workspaceBtn')) {
-    $('workspaceBtn').onclick = () => {
-      const sb = $('workspaceSidebar');
-      const show = sb.style.display === 'none';
-      sb.style.display = show ? 'block' : 'none';
-      if (show) refreshWorkspaceSidebar();
+    $('workspaceBtn').onclick = () => setWorkspaceOpen(!shell.classList.contains('has-workspace'));
+  }
+  if ($('closeWorkspaceBtn')) $('closeWorkspaceBtn').onclick = () => setWorkspaceOpen(false);
+  if ($('refreshWorkspaceBtn')) $('refreshWorkspaceBtn').onclick = refreshWorkspaceSidebar;
+  if ($('workspaceFilter')) $('workspaceFilter').oninput = renderWorkspaceList;
+  if ($('wsCopyBtn')) {
+    $('wsCopyBtn').onclick = () => {
+      if (!_wsPreviewText) return;
+      navigator.clipboard.writeText(_wsPreviewText);
+      showToast('Copied ' + _wsActivePath, 'ok');
     };
   }
-  if ($('refreshWorkspaceBtn')) $('refreshWorkspaceBtn').onclick = refreshWorkspaceSidebar;
+  if ($('wsAttachBtn')) {
+    $('wsAttachBtn').onclick = () => {
+      if (!_wsPreviewText || !_wsActivePath) return;
+      attachments.push({name: _wsActivePath, isImage: false, content: _wsPreviewText.slice(0, 512 * 1024)});
+      renderAttachments();
+      showToast('Attached ' + _wsActivePath, 'ok');
+    };
+  }
 
   // Load local skills list in Tools modal
   async function refreshSkillsList() {
     const el = $('localSkillsList');
     if (!el) return;
+    el.innerHTML = '<div style="font-size:12px;color:var(--muted)">Loading…</div>';
     try {
       const r = await fetch('/v1/skills', {headers: apiHeaders()});
       const j = await r.json();
       const skills = Array.isArray(j.skills) ? j.skills : [];
-      el.innerHTML = skills.length
-        ? skills.map(sk => `<div><b>${esc(sk.name)}</b>: ${esc(sk.description || '')}</div>`).join('')
-        : 'No SKILL.md files loaded.';
-    } catch (_) { el.textContent = 'Skills endpoint unavailable.'; }
-  }
-  if ($('toolsBtn')) {
-    const origToolsClick = $('toolsBtn').onclick;
-    $('toolsBtn').onclick = ev => { if (origToolsClick) origToolsClick(ev); refreshSkillsList(); };
+      if (!skills.length) {
+        el.innerHTML = '<div style="font-size:12px;color:var(--muted)">No SKILL.md files loaded. Place SKILL.md in .phollama/skills/ or pass --skills-dir.</div>';
+        return;
+      }
+      el.innerHTML = '';
+      skills.forEach(sk => {
+        const row = document.createElement('div');
+        row.className = 'tool-row';
+        const main = document.createElement('div');
+        main.className = 'tool-row-main';
+        const title = document.createElement('div');
+        title.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap';
+        title.innerHTML = '<b>' + esc(sk.name || sk.id || 'skill') + '</b><span class="pill-badge">skill</span>';
+        const desc = document.createElement('div');
+        desc.className = 'tool-meta-line';
+        desc.textContent = sk.description || '';
+        main.appendChild(title);
+        if (sk.description) main.appendChild(desc);
+        row.appendChild(main);
+        el.appendChild(row);
+      });
+    } catch (_) {
+      el.innerHTML = '<div style="font-size:12px;color:var(--muted)">Skills endpoint unavailable.</div>';
+    }
   }
   const chatPane = $('chatPane');
   chatPane.addEventListener('dragover', e => { e.preventDefault(); $('dropOverlay').classList.add('show'); });
@@ -3274,6 +3918,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     renderToolsModalLists();
     $('toolsModal').classList.add('open');
     refreshServerTools();
+    refreshSkillsList();
   }
 
   $('toolsBtn').onclick = openToolsModal;
@@ -3281,7 +3926,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('toolsModal').onclick = e => { if (e.target === $('toolsModal')) $('toolsModal').classList.remove('open'); };
   $('refreshToolsBtn').onclick = refreshServerTools;
   $('defaultApprovalSelect').onchange = e => { toolPrefs.defaultApproval = e.target.value === 'auto' ? 'auto' : 'ask'; saveToolState(); renderToolsModalLists(); };
-  $('clearSessionApprovalsBtn').onclick = () => { sessionApprovals = {}; alert('Cleared per-chat tool approvals.'); };
+  $('clearSessionApprovalsBtn').onclick = () => { sessionApprovals = {}; showToast('Cleared per-chat tool approvals.', 'ok'); };
   $('resetToolsCfgBtn').onclick = () => {
     toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
     saveToolState();
@@ -3539,6 +4184,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+  loadUiPrefs();
   loadToolState();
   initCalcSandbox();
   loadThreads();

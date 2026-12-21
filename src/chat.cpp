@@ -1883,43 +1883,99 @@ int run_chat_repl(ChatBackend& backend,
                     if (got_eof) break;
                     continue;
                 }
-                if (history.size() <= 4) {
-                    out << "Conversation is short (" << history.size() << " messages); nothing to compact.\n";
+                size_t sys_end = 0;
+                while (sys_end < history.size() && history[sys_end].role == "system") ++sys_end;
+                const size_t non_sys = history.size() - sys_end;
+                if (non_sys < 3) {
+                    out << "Conversation is short (" << non_sys << " non-system messages); nothing to compact.\n";
                     if (got_eof) break;
                     continue;
                 }
-                std::string summary;
-                const size_t keep = 4;
-                const size_t old_cnt = history.size() - keep;
+                const size_t keep = std::min<size_t>(4, std::max<size_t>(1, non_sys - 2));
+                const size_t old_cnt = non_sys - keep;
+                const size_t tail_start = history.size() - keep;
                 std::ostringstream old_hist;
-                for (size_t i = 0; i < old_cnt; ++i) {
+                for (size_t i = sys_end; i < tail_start; ++i) {
                     old_hist << history[i].role << ": " << history[i].content << "\n";
                 }
                 std::vector<ChatMessage> sum_msgs;
-                sum_msgs.push_back({"system", "Summarize the earlier conversation concisely, preserving key facts, decisions, and open tasks.", "", {}, {}});
+                sum_msgs.push_back({"system", "Summarize the earlier conversation concisely, preserving key facts, decisions, file paths, and open tasks.", "", {}, {}});
                 sum_msgs.push_back({"user", old_hist.str(), "", {}, {}});
                 SamplingParams csp;
                 csp.temperature = 0.0f;
                 csp.max_tokens = 384;
                 csp.reasoning_budget_tokens = (effort == "off") ? 0 : (effort == "low") ? 256 : (effort == "medium") ? 1024 : 4096;
+                auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                csp.cancel_flag = cancel_flag;
+
+                const auto c_t0 = std::chrono::steady_clock::now();
+                const bool is_tty = opts.interactive_tty;
+                size_t prog_toks = 0;
+                auto last_prog_print = c_t0;
+                out << "Compacting " << old_cnt << " earlier messages (effort=" << effort << ")...";
+                if (is_tty) out << "\n";
+                out.flush();
+
+                auto update_prog = [&](std::string_view) {
+                    ++prog_toks;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_prog_print).count() >= 150) {
+                        last_prog_print = now;
+                        const double sec = std::chrono::duration<double>(now - c_t0).count();
+                        if (is_tty) {
+                            std::ostringstream line;
+                            line << "\rCompacting... " << prog_toks << " tok (" << std::fixed << std::setprecision(1) << sec << "s)";
+                            out << line.str();
+                        } else {
+                            out << ".";
+                        }
+                        out.flush();
+                    }
+                };
+
+                std::string summary;
+                bool cancelled = false;
                 try {
-                    ChatStreamCallbacks noop_cb;
-                    auto cres = backend.generate_turn(sum_msgs, csp, noop_cb, nullptr);
+                    ActiveCancelPublishGuard cancel_guard(cancel_flag.get());
+                    ChatStreamCallbacks prog_cb;
+                    prog_cb.on_content = update_prog;
+                    prog_cb.on_reasoning = update_prog;
+                    auto cres = backend.generate_turn(sum_msgs, csp, prog_cb, nullptr);
+                    cancelled = cancel_flag->load(std::memory_order_acquire);
                     summary = cres.content;
                 } catch (...) {
-                    summary = "Compacted " + std::to_string(old_cnt) + " earlier messages.";
+                    cancelled = cancel_flag->load(std::memory_order_acquire);
+                    if (!cancelled) {
+                        summary = "Compacted " + std::to_string(old_cnt) + " earlier messages.";
+                    }
                 }
+                if (is_tty && prog_toks > 0) {
+                    out << "\r\x1b[2K";
+                } else if (!is_tty) {
+                    out << "\n";
+                }
+                if (cancelled) {
+                    out << "Compaction cancelled.\n";
+                    if (got_eof) break;
+                    continue;
+                }
+
+                const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - c_t0).count();
                 std::vector<ChatMessage> next_hist;
+                for (size_t i = 0; i < sys_end; ++i) {
+                    next_hist.push_back(std::move(history[i]));
+                }
                 ChatMessage sm;
                 sm.role = "system";
                 sm.content = "[Compacted conversation summary]\n" + summary;
                 next_hist.push_back(std::move(sm));
-                for (size_t i = old_cnt; i < history.size(); ++i) {
+                for (size_t i = tail_start; i < history.size(); ++i) {
                     next_hist.push_back(std::move(history[i]));
                 }
                 history = std::move(next_hist);
-                out << "Compacted " << old_cnt << " earlier messages (effort=" << effort
-                    << ", history now " << history.size() << " messages).\n";
+                out << "Compacted " << old_cnt << " earlier messages in "
+                    << std::fixed << std::setprecision(1) << elapsed_s
+                    << "s (effort=" << effort << ", history now " << history.size() << " messages).\n";
                 if (got_eof) break;
                 continue;
             }
