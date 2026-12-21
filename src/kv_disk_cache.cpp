@@ -1385,6 +1385,133 @@ bool decode_kvzip_footer(const std::vector<uint8_t>& payload,
     return true;
 }
 
+bool score_kvzip_reconstruction_attention(
+    const std::vector<uint8_t>& probe_seq_blob,
+    uint32_t context_len,
+    uint32_t instr_len,
+    uint32_t recon_len,
+    uint32_t n_head_q,
+    uint32_t n_head_kv,
+    const std::vector<std::pair<uint32_t, std::vector<float>>>& captured_q_layers,
+    std::vector<double>& io_context_scores,
+    uint32_t chunk_start) {
+    if (context_len == 0 || recon_len == 0 || n_head_q == 0 || n_head_kv == 0 ||
+        (n_head_q % n_head_kv) != 0 || captured_q_layers.empty()) {
+        return false;
+    }
+    SeqLayout L;
+    if (!try_parse_seq_layout(probe_seq_blob, false, L) &&
+        !try_parse_seq_layout(probe_seq_blob, true, L)) {
+        return false;
+    }
+
+    const uint32_t total_needed = context_len + instr_len + recon_len;
+    std::vector<int32_t> pos_to_cell(total_needed, -1);
+    for (uint32_t c = 0; c < L.cell_count; ++c) {
+        const int32_t p = L.meta[c].pos;
+        if (p >= 0 && static_cast<uint32_t>(p) < total_needed) {
+            pos_to_cell[static_cast<size_t>(p)] = static_cast<int32_t>(c);
+        }
+    }
+    for (uint32_t i = 0; i < context_len; ++i) {
+        if (pos_to_cell[i] < 0) return false;
+    }
+
+    if (io_context_scores.size() != context_len) {
+        io_context_scores.assign(context_len, 0.0);
+    }
+
+    const uint32_t n_probe = instr_len + recon_len;
+    const uint32_t gqa = n_head_q / n_head_kv;
+    bool scored_any = false;
+    std::vector<float> k_decoded;
+    std::vector<float> logits;
+
+    for (const auto& kv : captured_q_layers) {
+        const uint32_t layer_id = kv.first;
+        const std::vector<float>& q_buf = kv.second;
+        if (layer_id >= L.k.size()) continue;
+        if (q_buf.empty() || (q_buf.size() % (static_cast<size_t>(n_probe) * n_head_q)) != 0) {
+            continue;
+        }
+        const size_t head_dim = q_buf.size() / (static_cast<size_t>(n_probe) * n_head_q);
+        if (head_dim == 0) continue;
+        const SeqKBlock& kb = L.k[layer_id];
+        const size_t expected_k_elems = head_dim * n_head_kv;
+
+        // Decode K rows for all valid positions [0, total_needed) once per layer.
+        std::vector<float> k_all(static_cast<size_t>(total_needed) * expected_k_elems, 0.0f);
+        std::vector<uint8_t> k_valid(total_needed, 0);
+        bool k_ok = true;
+        for (uint32_t p = 0; p < total_needed; ++p) {
+            const int32_t c = pos_to_cell[p];
+            if (c < 0) continue;
+            decode_kv_row_to_f32(
+                kb.type,
+                kb.data + static_cast<size_t>(c) * kb.size_row,
+                static_cast<size_t>(kb.size_row),
+                k_decoded);
+            if (k_decoded.size() < expected_k_elems) {
+                k_ok = false;
+                break;
+            }
+            std::memcpy(k_all.data() + static_cast<size_t>(p) * expected_k_elems,
+                        k_decoded.data(),
+                        expected_k_elems * sizeof(float));
+            k_valid[p] = 1;
+        }
+        if (!k_ok) continue;
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        std::vector<double> layer_max(context_len, 0.0);
+        logits.resize(total_needed);
+
+        for (uint32_t m = instr_len; m < n_probe; ++m) {
+            const uint32_t q_pos = context_len + m;
+            if (q_pos >= total_needed) break;
+            for (uint32_t hq = 0; hq < n_head_q; ++hq) {
+                const uint32_t hkv = hq / gqa;
+                const float* q_vec = q_buf.data() + (static_cast<size_t>(m) * n_head_q + hq) * head_dim;
+                float z_max = -1e30f;
+                for (uint32_t p = 0; p <= q_pos; ++p) {
+                    if (!k_valid[p]) {
+                        logits[p] = -1e30f;
+                        continue;
+                    }
+                    const float* k_vec = k_all.data() +
+                                         static_cast<size_t>(p) * expected_k_elems +
+                                         static_cast<size_t>(hkv) * head_dim;
+                    float dot = 0.0f;
+                    for (size_t d = 0; d < head_dim; ++d) {
+                        dot += q_vec[d] * k_vec[d];
+                    }
+                    const float z = dot * scale;
+                    logits[p] = z;
+                    if (z > z_max) z_max = z;
+                }
+                double denom = 0.0;
+                for (uint32_t p = 0; p <= q_pos; ++p) {
+                    if (!k_valid[p]) continue;
+                    denom += std::exp(static_cast<double>(logits[p] - z_max));
+                }
+                if (denom <= 1e-30) continue;
+                const double inv_denom = 1.0 / denom;
+                const uint32_t target_idx = chunk_start + (m - instr_len) + 1u;
+                const uint32_t causal_limit = std::min<uint32_t>(context_len, target_idx + 2u);
+                for (uint32_t i = 0; i < causal_limit; ++i) {
+                    const double a_i = std::exp(static_cast<double>(logits[i] - z_max)) * inv_denom;
+                    if (a_i > layer_max[i]) layer_max[i] = a_i;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < context_len; ++i) {
+            io_context_scores[i] += layer_max[i];
+        }
+        scored_any = true;
+    }
+    return scored_any;
+}
+
 bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
                                     uint32_t context_len,
                                     float retain_ratio,
@@ -1392,7 +1519,8 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
                                     std::vector<uint8_t>& out_compressed_blob,
                                     KvzipBlobStats* out_stats,
                                     uint32_t sink_tokens,
-                                    uint32_t min_recent_tokens) {
+                                    uint32_t min_recent_tokens,
+                                    const std::vector<double>* external_token_scores) {
     if (context_len == 0 || full_seq_blob.size() < 16) return false;
     SeqLayout L;
     if (!try_parse_seq_layout(full_seq_blob, false, L) && !try_parse_seq_layout(full_seq_blob, true, L)) {
@@ -1494,7 +1622,10 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
     }
 
     std::vector<double> scores(N, 0.0);
-    if (K < N && !rep_layers.empty()) {
+    const bool use_ext_scores = (external_token_scores != nullptr && external_token_scores->size() == N);
+    if (use_ext_scores) {
+        scores = *external_token_scores;
+    } else if (K < N && !rep_layers.empty()) {
         auto decode_v_cell = [&](const SeqVBlock& vb, uint32_t cell_idx, std::vector<float>& dst) -> bool {
             if (!vb.trans) {
                 decode_kv_row_to_f32(
@@ -1643,96 +1774,124 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
         }
     }
 
-    // 2-token bilateral subword-span cohesion smoothing so multi-subword entities/numbers stay intact.
-    std::vector<double> smoothed(N, 0.0);
-    for (size_t i = 0; i < N; ++i) {
-        if (mandatory[i]) {
-            smoothed[i] = scores[i];
-            continue;
+    std::vector<uint32_t> keep;
+    if (use_ext_scores) {
+        // Atomic entity span scores preserve exact span rank across every sub-token.
+        const std::vector<double>& attn_sm = scores;
+        keep.reserve(K);
+        std::vector<size_t> cands;
+        cands.reserve(N - mandatory_count);
+        for (size_t i = 0; i < N; ++i) {
+            if (mandatory[i]) {
+                keep.push_back(ctx_cells[i]);
+            } else {
+                cands.push_back(i);
+            }
         }
-        double nb1 = 0.0, nb2 = 0.0;
-        if (i > 0) nb1 = std::max(nb1, scores[i - 1]);
-        if (i + 1 < N) nb1 = std::max(nb1, scores[i + 1]);
-        if (i > 1) nb2 = std::max(nb2, scores[i - 2]);
-        if (i + 2 < N) nb2 = std::max(nb2, scores[i + 2]);
-        smoothed[i] = 0.65 * scores[i] + 0.25 * nb1 + 0.10 * nb2;
-    }
-
-    // Select mandatory cells + highest-scoring sliding contiguous spans up to K total cells,
-    // with up to 3 tokens of adaptive rightward continuation when salience remains high.
-    double doc_sum_smoothed = 0.0;
-    size_t doc_cnt_smoothed = 0;
-    for (size_t i = 0; i < N; ++i) {
-        if (!mandatory[i]) {
-            doc_sum_smoothed += smoothed[i];
-            ++doc_cnt_smoothed;
+        const size_t extra = (K > keep.size()) ? (K - keep.size()) : 0;
+        if (extra > 0 && extra < cands.size()) {
+            std::nth_element(
+                cands.begin(),
+                cands.begin() + static_cast<ptrdiff_t>(extra),
+                cands.end(),
+                [&](size_t a, size_t b) {
+                    if (attn_sm[a] != attn_sm[b]) return attn_sm[a] > attn_sm[b];
+                    return a < b;
+                });
+            cands.resize(extra);
         }
-    }
-    const double doc_mean_smoothed =
-        (doc_cnt_smoothed > 0) ? (doc_sum_smoothed / static_cast<double>(doc_cnt_smoothed)) : 0.0;
-
-    std::vector<uint8_t> kept = mandatory;
-    size_t kept_count = mandatory_count;
-    const size_t span_w = (N >= 160) ? 6u : ((N >= 64) ? 4u : 2u);
-    while (kept_count < K) {
-        size_t best_s = N;
-        size_t best_w = 0;
-        size_t best_run_hi = N;
-        double best_mean = 0.0;
-        double best_score = -1e300;
-        size_t i = 0;
-        while (i < N) {
-            if (kept[i]) {
-                ++i;
+        for (size_t i = 0; i < std::min(extra, cands.size()); ++i) {
+            keep.push_back(ctx_cells[cands[i]]);
+        }
+    } else {
+        // Fallback salience scoring (for synthetic blobs without live Qcur reconstruction probe).
+        std::vector<double> smoothed(N, 0.0);
+        for (size_t i = 0; i < N; ++i) {
+            if (mandatory[i]) {
+                smoothed[i] = scores[i];
                 continue;
             }
-            const size_t run_lo = i;
-            while (i < N && !kept[i]) {
-                ++i;
-            }
-            const size_t run_hi = i;
-            const size_t w = std::min({span_w, run_hi - run_lo, K - kept_count});
-            if (w == 0) continue;
-            for (size_t s = run_lo; s + w <= run_hi; ++s) {
-                double sum_s = 0.0;
-                double max_s = -1e300;
-                for (size_t j = s; j < s + w; ++j) {
-                    const double v = smoothed[j];
-                    sum_s += v;
-                    if (v > max_s) max_s = v;
-                }
-                const double mean_s = sum_s / static_cast<double>(w);
-                const double sc = 0.35 * max_s + 0.65 * mean_s;
-                if (sc > best_score) {
-                    best_score = sc;
-                    best_s = s;
-                    best_w = w;
-                    best_run_hi = run_hi;
-                    best_mean = mean_s;
-                }
+            double nb1 = 0.0, nb2 = 0.0;
+            if (i > 0) nb1 = std::max(nb1, scores[i - 1]);
+            if (i + 1 < N) nb1 = std::max(nb1, scores[i + 1]);
+            if (i > 1) nb2 = std::max(nb2, scores[i - 2]);
+            if (i + 2 < N) nb2 = std::max(nb2, scores[i + 2]);
+            smoothed[i] = 0.65 * scores[i] + 0.25 * nb1 + 0.10 * nb2;
+        }
+
+        double doc_sum_smoothed = 0.0;
+        size_t doc_cnt_smoothed = 0;
+        for (size_t i = 0; i < N; ++i) {
+            if (!mandatory[i]) {
+                doc_sum_smoothed += smoothed[i];
+                ++doc_cnt_smoothed;
             }
         }
-        if (best_s >= N || best_w == 0) break;
-        for (size_t j = best_s; j < best_s + best_w; ++j) {
-            kept[j] = 1;
-            ++kept_count;
+        const double doc_mean_smoothed =
+            (doc_cnt_smoothed > 0) ? (doc_sum_smoothed / static_cast<double>(doc_cnt_smoothed)) : 0.0;
+
+        std::vector<uint8_t> kept = mandatory;
+        size_t kept_count = mandatory_count;
+        const size_t span_w = (N >= 160) ? 6u : ((N >= 64) ? 4u : 2u);
+        while (kept_count < K) {
+            size_t best_s = N;
+            size_t best_w = 0;
+            size_t best_run_hi = N;
+            double best_mean = 0.0;
+            double best_score = -1e300;
+            size_t i = 0;
+            while (i < N) {
+                if (kept[i]) {
+                    ++i;
+                    continue;
+                }
+                const size_t run_lo = i;
+                while (i < N && !kept[i]) {
+                    ++i;
+                }
+                const size_t run_hi = i;
+                const size_t w = std::min({span_w, run_hi - run_lo, K - kept_count});
+                if (w == 0) continue;
+                for (size_t s = run_lo; s + w <= run_hi; ++s) {
+                    double sum_s = 0.0;
+                    double max_s = -1e300;
+                    for (size_t j = s; j < s + w; ++j) {
+                        const double v = smoothed[j];
+                        sum_s += v;
+                        if (v > max_s) max_s = v;
+                    }
+                    const double mean_s = sum_s / static_cast<double>(w);
+                    const double sc = 0.35 * max_s + 0.65 * mean_s;
+                    if (sc > best_score) {
+                        best_score = sc;
+                        best_s = s;
+                        best_w = w;
+                        best_run_hi = run_hi;
+                        best_mean = mean_s;
+                    }
+                }
+            }
+            if (best_s >= N || best_w == 0) break;
+            for (size_t j = best_s; j < best_s + best_w; ++j) {
+                kept[j] = 1;
+                ++kept_count;
+            }
+            const double cont_thresh = std::max(doc_mean_smoothed, 0.60 * best_mean);
+            size_t cur_end = best_s + best_w;
+            size_t ext = 0;
+            while (ext < 3u && cur_end < best_run_hi && kept_count < K && !kept[cur_end] &&
+                   smoothed[cur_end] >= cont_thresh) {
+                kept[cur_end] = 1;
+                ++kept_count;
+                ++cur_end;
+                ++ext;
+            }
         }
-        const double cont_thresh = std::max(doc_mean_smoothed, 0.60 * best_mean);
-        size_t cur_end = best_s + best_w;
-        size_t ext = 0;
-        while (ext < 3u && cur_end < best_run_hi && kept_count < K && !kept[cur_end] &&
-               smoothed[cur_end] >= cont_thresh) {
-            kept[cur_end] = 1;
-            ++kept_count;
-            ++cur_end;
-            ++ext;
-        }
-    }
-    std::vector<uint32_t> keep;
-    keep.reserve(kept_count);
-    for (size_t i = 0; i < N; ++i) {
-        if (kept[i] != 0) {
-            keep.push_back(ctx_cells[i]);
+        keep.reserve(kept_count);
+        for (size_t i = 0; i < N; ++i) {
+            if (kept[i] != 0) {
+                keep.push_back(ctx_cells[i]);
+            }
         }
     }
     std::sort(keep.begin(), keep.end(),

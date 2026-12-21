@@ -238,6 +238,7 @@ private:
         bool has_next_soft_embd = false;
         std::vector<float> next_soft_embd;
         uint32_t soft_low_entropy_streak = 0;
+        bool soft_saw_branching = false;
         bool soft_thinking_converged = false;
         size_t soft_diverged_pos = SIZE_MAX;
         double soft_entropy_accum = 0.0;

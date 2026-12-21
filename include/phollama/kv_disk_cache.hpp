@@ -34,6 +34,19 @@ struct KvzipBlobStats {
     size_t bytes_after = 0;
 };
 
+// Score context cells [0, context_len) by true KVzip reconstruction attention:
+// max_{query in recon, head} softmax(Qcur · K^T / sqrt(d_head)) summed over sampled layers.
+bool score_kvzip_reconstruction_attention(
+    const std::vector<uint8_t>& probe_seq_blob,
+    uint32_t context_len,
+    uint32_t instr_len,
+    uint32_t recon_len,
+    uint32_t n_head_q,
+    uint32_t n_head_kv,
+    const std::vector<std::pair<uint32_t, std::vector<float>>>& captured_q_layers,
+    std::vector<double>& io_context_scores,
+    uint32_t chunk_start = 0);
+
 bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
                                     uint32_t context_len,
                                     float retain_ratio,
@@ -41,7 +54,8 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
                                     std::vector<uint8_t>& out_compressed_blob,
                                     KvzipBlobStats* out_stats = nullptr,
                                     uint32_t sink_tokens = 8,
-                                    uint32_t min_recent_tokens = 16);
+                                    uint32_t min_recent_tokens = 16,
+                                    const std::vector<double>* external_token_scores = nullptr);
 
 // Footer helpers ('PHKZ') appended to KVzip-compressed disk KV blobs.
 std::vector<uint8_t> encode_kvzip_footer(const std::vector<uint8_t>& compressed_blob,

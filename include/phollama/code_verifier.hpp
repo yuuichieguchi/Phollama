@@ -192,7 +192,8 @@ private:
 
     bool trigger_rewind(const CodeDiagnostic& diag, const std::vector<CodeCheckpoint>& ckpts,
                         size_t fallback_gen_idx, size_t fallback_kv_pos,
-                        size_t fallback_raw_offset, int32_t fallback_tok);
+                        size_t fallback_raw_offset, int32_t fallback_tok,
+                        bool is_tool_call = false);
     bool verify_tool_call_span(const std::string& span, size_t start_gen_idx,
                                size_t start_kv_pos, size_t start_raw_offset);
     void flush_region_prefix(size_t up_to_code_offset);

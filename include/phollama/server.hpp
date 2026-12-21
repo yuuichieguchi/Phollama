@@ -73,7 +73,7 @@ struct ServerConfig {
     std::string lsp_cmd;                   // F6: optional persistent stdio LSP command
     bool default_soft_thinking = false;    // F9: continuous concept space reasoning inside <think>
     uint32_t soft_thinking_max_topk = 8;   // F9: max candidate embeddings mixed per soft step
-    float soft_thinking_entropy_threshold = 0.05f; // F9: Cold-Stop entropy convergence threshold
+    float soft_thinking_entropy_threshold = 0.06f; // F9: Cold-Stop entropy convergence threshold
     std::string update_check_url;          // Optional override URL for update check (empty = GitHub Releases)
 };
 
@@ -158,6 +158,7 @@ private:
     mutable bool idle_stop_ = false;
     mutable std::deque<std::string> dirty_workspace_files_;
     mutable std::shared_ptr<std::atomic<bool>> active_idle_cancel_;
+    mutable std::shared_ptr<std::atomic<bool>> active_compress_cancel_;
     mutable std::atomic<uint64_t> idle_compress_runs_{0};
     mutable std::atomic<uint64_t> idle_cells_saved_{0};
     mutable std::atomic<uint64_t> idle_bytes_saved_{0};

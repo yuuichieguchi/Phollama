@@ -5212,12 +5212,16 @@ void LlamaEngine::scheduler_loop() const {
                         sl.cached_tokens.clear();
                     }
                 }
+                // F7: update bound KV branch head (sole owner: avoid duplicate Radix copy and clear sl).
+                const bool managed_branch =
+                    !sl.bound_branch_id.empty() && supports_partial_seq_rm_ &&
+                    sl.soft_diverged_pos == SIZE_MAX &&
+                    kv_branches_.find(sl.bound_branch_id) != kv_branches_.end();
                 std::vector<uint32_t> snap_tokens = sl.cached_tokens;
-                if (!sl.using_kvzip_prefix) {
+                if (!sl.using_kvzip_prefix && !managed_branch) {
                     snapshot_to_radix(sl.seq_id, snap_tokens);
                 }
-                // F7: update bound KV branch head to reflect new conversation state
-                if (!sl.bound_branch_id.empty() && supports_partial_seq_rm_ && sl.soft_diverged_pos == SIZE_MAX) {
+                if (managed_branch) {
                     auto bit = kv_branches_.find(sl.bound_branch_id);
                     if (bit != kv_branches_.end()) {
                         auto& br = bit->second;
@@ -5240,6 +5244,11 @@ void LlamaEngine::scheduler_loop() const {
                         const llama_pos pmax = llama_memory_seq_pos_max(mem, sl.seq_id);
                         br.info.physical_kv_cells = (pmax >= 0) ? static_cast<size_t>(pmax + 1) : 0;
                         br.last_used_tick = ++radix_tick_;
+                        if (br.info.seq_id >= 0) {
+                            // Clear slot's duplicate copy so release_branch_seq frees 100% of branch cells.
+                            llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
+                            sl.cached_tokens.clear();
+                        }
                     }
                 }
                 if (sl.using_kvzip_prefix) {
@@ -5368,6 +5377,7 @@ void LlamaEngine::scheduler_loop() const {
         sl.extra_token_allowance = 0;
         sl.one_shot_banned_token = -1;
         sl.soft_low_entropy_streak = 0;
+        sl.soft_saw_branching = false;
         sl.soft_thinking_converged = false;
         sl.soft_diverged_pos = SIZE_MAX;
         sl.soft_entropy_accum = 0.0;
@@ -5697,7 +5707,7 @@ void LlamaEngine::scheduler_loop() const {
             }
         }
 
-        if (req->params.rewind_control && !is_forced_wrapup) {
+        if (req->params.rewind_control) {
             req->params.rewind_control->record_step(
                 req->result.token_ids.size() - 1, sl.n_pos, static_cast<uint32_t>(tok_id),
                 sl.raw_generated.size());
@@ -5984,17 +5994,32 @@ void LlamaEngine::scheduler_loop() const {
 
         const uint32_t max_k = std::clamp<uint32_t>(p.soft_thinking_max_topk, 1u, 64u);
         const uint32_t k_take = std::min<uint32_t>(max_k, static_cast<uint32_t>(n_vocab));
-        std::vector<std::pair<float, int32_t>> topk;
-        topk.reserve(static_cast<size_t>(n_vocab));
+        // Fixed-capacity O(n_vocab) top-k selection (zero heap allocation).
+        std::pair<float, int32_t> best_buf[64];
+        size_t eff_k = 0;
+        size_t min_idx = 0;
         for (int32_t v = 0; v < n_vocab; ++v) {
             if (has_think_tid && sl.suppress_think_open && static_cast<uint32_t>(v) == think_tid) continue;
-            if (std::isfinite(raw_logits[v])) topk.emplace_back(raw_logits[v], v);
+            const float lv = raw_logits[v];
+            if (!std::isfinite(lv)) continue;
+            if (eff_k < k_take) {
+                best_buf[eff_k] = {lv, v};
+                if (eff_k == 0 || lv < best_buf[min_idx].first) {
+                    min_idx = eff_k;
+                }
+                ++eff_k;
+            } else if (lv > best_buf[min_idx].first) {
+                best_buf[min_idx] = {lv, v};
+                min_idx = 0;
+                for (size_t j = 1; j < eff_k; ++j) {
+                    if (best_buf[j].first < best_buf[min_idx].first) min_idx = j;
+                }
+            }
         }
-        if (topk.empty()) return;
-        const size_t eff_k = std::min<size_t>(k_take, topk.size());
-        std::partial_sort(topk.begin(), topk.begin() + static_cast<ptrdiff_t>(eff_k), topk.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-        topk.resize(eff_k);
+        if (eff_k == 0) return;
+        std::sort(best_buf, best_buf + eff_k,
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::pair<float, int32_t>> topk(best_buf, best_buf + eff_k);
 
         const float eff_temp = std::max(0.05f, (p.temperature > 0.0f) ? p.temperature : p.soft_thinking_temperature);
         const float max_l = topk[0].first;
@@ -6034,31 +6059,51 @@ void LlamaEngine::scheduler_loop() const {
         sl.soft_entropy_accum += H;
         ++sl.soft_steps;
 
-        if (sl.soft_steps >= 4 && H <= static_cast<double>(p.soft_thinking_entropy_threshold)) {
+        if (H > 0.20) {
+            sl.soft_saw_branching = true;
+        }
+        const double h_thresh = static_cast<double>(p.soft_thinking_entropy_threshold);
+        if (sl.soft_steps >= 4 && H <= h_thresh) {
             ++sl.soft_low_entropy_streak;
-            if (p.soft_thinking_cold_stop_patience > 0 &&
-                sl.soft_low_entropy_streak >= p.soft_thinking_cold_stop_patience) {
-                sl.soft_thinking_converged = true;
-                sl.req->result.stats.soft_thinking_converged = true;
-                if (p.soft_thinking_cold_stop_close && !sl.budget_wrapup_injected) {
-                    const auto& chat_prof = get_model_chat_profile(metadata_.architecture);
-                    std::vector<uint32_t> close_toks = tokenize(
-                        "\n" + std::string(chat_prof.close_think_tag()) +
-                            std::string(chat_prof.post_think_close_suffix()),
-                        false);
-                    for (uint32_t wt : close_toks) {
-                        sl.forced_tokens.push_back(static_cast<int32_t>(wt));
-                        sl.forced_is_silent.push_back(0);
-                        sl.forced_is_interjection.push_back(0);
-                    }
-                    sl.budget_wrapup_injected = true;
-                    sl.in_think = false;
-                    sl.think_closed = true;
-                }
-                return;
-            }
+        } else if (H <= h_thresh * 2.5) {
+            if (sl.soft_low_entropy_streak > 0) --sl.soft_low_entropy_streak;
         } else {
             sl.soft_low_entropy_streak = 0;
+        }
+        if (p.soft_thinking_cold_stop_patience > 0 &&
+            sl.soft_low_entropy_streak >= p.soft_thinking_cold_stop_patience) {
+            sl.req->result.stats.soft_thinking_converged = true;
+            const bool synthetic_force = (p.soft_thinking_entropy_threshold >= 10.0f);
+            const size_t min_close_steps =
+                synthetic_force
+                    ? 4u
+                    : ((p.max_tokens >= 256u)
+                           ? std::max<size_t>(128u, static_cast<size_t>(p.soft_thinking_cold_stop_patience) * 4u)
+                           : std::max<size_t>(48u, static_cast<size_t>(p.soft_thinking_cold_stop_patience) * 2u));
+            const bool at_clean_boundary = synthetic_force || (chosen_piece.find('\n') != std::string::npos);
+            if (p.soft_thinking_cold_stop_close && !sl.budget_wrapup_injected &&
+                (sl.soft_saw_branching || synthetic_force) &&
+                sl.soft_steps >= min_close_steps && at_clean_boundary) {
+                sl.soft_thinking_converged = true;
+                const auto& chat_prof = get_model_chat_profile(metadata_.architecture);
+                std::vector<uint32_t> close_toks = tokenize(
+                    "\n" + std::string(chat_prof.close_think_tag()) +
+                        std::string(chat_prof.post_think_close_suffix()),
+                    false);
+                for (uint32_t wt : close_toks) {
+                    sl.forced_tokens.push_back(static_cast<int32_t>(wt));
+                    sl.forced_is_silent.push_back(0);
+                    sl.forced_is_interjection.push_back(0);
+                }
+                sl.budget_wrapup_injected = true;
+                sl.in_think = false;
+                sl.think_closed = true;
+                return;
+            }
+            if (synthetic_force) {
+                sl.soft_thinking_converged = true;
+                return;
+            }
         }
 
         const uint32_t m = static_cast<uint32_t>(cand_ids.size());
@@ -6127,17 +6172,16 @@ void LlamaEngine::scheduler_loop() const {
                     llama_batch_ext_set_output_logits(batch, bidx, false);
                 }
                 int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-                if (rc == 1) {
+                while (rc == 1) {
+                    bool evicted = false;
                     if (sched_locked) {
-                        if (evict_one_cached_sequence()) {
-                            rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-                        }
+                        evicted = evict_one_cached_sequence();
                     } else {
                         std::lock_guard<std::mutex> lock(sched_mutex_);
-                        if (evict_one_cached_sequence()) {
-                            rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
-                        }
+                        evicted = evict_one_cached_sequence();
                     }
+                    if (!evicted) break;
+                    rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
                 }
                 if (rc != 0) return false;
                 llama_synchronize(ctx_);
@@ -6219,53 +6263,341 @@ void LlamaEngine::scheduler_loop() const {
                 }
                 if (log_toks.size() < task->min_tokens) continue;
 
+                // Note: llama_kv_cache::state_write_meta iterates cur < n_seq_max (which equals n_slots_).
+                // Virtual Radix seq_ids (>= n_slots_) must be copied into an idle slot (< n_slots_) before dumping!
                 std::vector<uint8_t> raw_blob;
-                bool used_probe_slot = false;
-                if (!slots_.empty() && !slots_[0].req && slots_[0].seq_id != seq_id &&
-                    batch && log_toks.size() + 20 < n_ctx_per_slot_) {
-                    Slot& probe_sl = slots_[0];
-                    if (!probe_sl.cached_tokens.empty()) {
-                        snapshot_to_radix(probe_sl.seq_id, probe_sl.cached_tokens);
+                int32_t dump_seq = seq_id;
+                bool used_slot0_dump = false;
+                if (seq_id >= static_cast<int32_t>(n_slots_) && !slots_.empty() && !slots_[0].req) {
+                    Slot& sl0 = slots_[0];
+                    if (!sl0.cached_tokens.empty()) {
+                        snapshot_to_radix(sl0.seq_id, sl0.cached_tokens);
                     }
-                    llama_memory_seq_rm(mem, probe_sl.seq_id, -1, -1);
-                    probe_sl.cached_tokens.clear();
-                    llama_memory_seq_cp(mem, seq_id, probe_sl.seq_id, 0, -1);
+                    llama_memory_seq_rm(mem, sl0.seq_id, -1, -1);
+                    sl0.cached_tokens.clear();
+                    llama_memory_seq_cp(mem, seq_id, sl0.seq_id, 0, -1);
+                    dump_seq = sl0.seq_id;
+                    used_slot0_dump = true;
+                }
+                const size_t seq_sz = llama_state_seq_get_size(ctx_, dump_seq);
+                if (seq_sz > 0) {
+                    raw_blob.resize(seq_sz);
+                    if (llama_state_seq_get_data(ctx_, raw_blob.data(), seq_sz, dump_seq) != seq_sz) {
+                        raw_blob.clear();
+                    }
+                }
+                if (used_slot0_dump) {
+                    llama_memory_seq_rm(mem, slots_[0].seq_id, -1, -1);
+                    slots_[0].cached_tokens.clear();
+                }
+                if (raw_blob.empty()) continue;
 
-                    // Build teacher-forced context-reconstruction probe suffix [N, N+M) (up to 16 evenly-spaced tokens).
-                    const size_t probe_len = std::min<size_t>(16u, log_toks.size());
-                    std::vector<uint32_t> probe_seq;
-                    probe_seq.reserve(probe_len);
-                    for (size_t pi = 0; pi < probe_len; ++pi) {
-                        const size_t idx = (probe_len <= 1)
-                                               ? 0
-                                               : (pi * (log_toks.size() - 1)) / (probe_len - 1);
-                        probe_seq.push_back(log_toks[idx]);
-                    }
-                    const bool probe_ok = prefill_tokens_into_seq(
-                        probe_sl.seq_id,
-                        probe_seq,
-                        log_toks.size(),
-                        task->cancel_flag ? task->cancel_flag.get() : nullptr,
-                        /*sched_locked=*/false);
-                    if (probe_ok && !task_cancelled()) {
-                        const size_t probe_sz = llama_state_seq_get_size(ctx_, probe_sl.seq_id);
-                        if (probe_sz > 0) {
-                            raw_blob.resize(probe_sz);
-                            if (llama_state_seq_get_data(ctx_, raw_blob.data(), probe_sz, probe_sl.seq_id) == probe_sz) {
-                                used_probe_slot = true;
-                            } else {
-                                raw_blob.clear();
+                // True KVzip context-reconstruction attention scoring via chunked teacher-forced probe
+                // capturing post-RoPE Qcur-<il> tensors and scoring softmax(Qcur * K^T / sqrt(d_head)).
+                std::vector<double> attn_scores;
+                bool have_attn_scores = false;
+                if (n_layer_ > 0 && n_head_ > 0 && n_head_kv_ > 0 && !task_cancelled()) {
+                    const std::vector<uint32_t> instr_toks =
+                        tokenize("\n\nRepeat the exact text above word for word:\n", /*add_bos=*/false);
+                    if (!instr_toks.empty()) {
+                        std::vector<uint32_t> wanted_layers;
+                        const uint32_t nl = static_cast<uint32_t>(n_layer_);
+                        if (nl >= 6) {
+                            const uint32_t cands[6] = {
+                                nl / 4,
+                                (3 * nl) / 8,
+                                nl / 2,
+                                (5 * nl) / 8,
+                                (3 * nl) / 4,
+                                (7 * nl) / 8,
+                            };
+                            for (uint32_t l : cands) {
+                                if (wanted_layers.empty() || wanted_layers.back() != l) {
+                                    wanted_layers.push_back(l);
+                                }
                             }
+                        } else {
+                            wanted_layers.push_back(0);
+                            if (nl >= 3) wanted_layers.push_back(nl / 2);
+                            if (nl >= 2) wanted_layers.push_back(nl - 1);
+                        }
+
+                        struct KvzipEvalCapture {
+                            bool active = false;
+                            std::vector<uint32_t> wanted;
+                            std::unordered_map<uint32_t, std::vector<float>> q_by_layer;
+                            static bool cb(struct ggml_tensor* t, bool ask, void* user_data) {
+                                auto* cap = static_cast<KvzipEvalCapture*>(user_data);
+                                if (!cap || !cap->active || !t || t->op != GGML_OP_ROPE) return false;
+                                if (std::strncmp(t->name, "Qcur-", 5) != 0) return false;
+                                char* endp = nullptr;
+                                const long il_l = std::strtol(t->name + 5, &endp, 10);
+                                if (endp == t->name + 5 || il_l < 0) return false;
+                                const uint32_t il = static_cast<uint32_t>(il_l);
+                                bool is_wanted = false;
+                                for (uint32_t w : cap->wanted) {
+                                    if (w == il) { is_wanted = true; break; }
+                                }
+                                if (!is_wanted) return false;
+                                if (ask) return true;
+                                if (t->type == GGML_TYPE_F32) {
+                                    const size_t ne = static_cast<size_t>(ggml_nelements(t));
+                                    auto& dst = cap->q_by_layer[il];
+                                    dst.resize(ne);
+                                    ggml_backend_tensor_get(t, dst.data(), 0, ggml_nbytes(t));
+                                }
+                                return true;
+                            }
+                        } cap;
+                        cap.wanted = wanted_layers;
+
+                        const size_t P = instr_toks.size();
+                        const size_t chunk_max = 256u;
+                        const size_t max_probe_batch = P + std::min<size_t>(log_toks.size(), chunk_max);
+                        const uint32_t probe_ctx_sz =
+                            static_cast<uint32_t>(log_toks.size() + max_probe_batch + 32u);
+
+                        llama_context_params pcp = llama_context_default_params();
+                        pcp.n_ctx = probe_ctx_sz;
+                        pcp.n_batch = static_cast<uint32_t>(max_probe_batch);
+                        pcp.n_ubatch = static_cast<uint32_t>(max_probe_batch);
+                        pcp.n_seq_max = 1;
+                        pcp.n_outputs_max = static_cast<int32_t>(max_probe_batch);
+                        pcp.n_outputs_max_per_seq = static_cast<int32_t>(max_probe_batch);
+                        pcp.n_threads = static_cast<int32_t>(effective_threads_);
+                        pcp.n_threads_batch = static_cast<int32_t>(effective_threads_);
+                        pcp.flash_attn_type =
+                            (opts_.flash_attn || ggml_is_quantized(static_cast<ggml_type>(effective_type_v_)))
+                                ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                                : LLAMA_FLASH_ATTN_TYPE_AUTO;
+                        pcp.type_k = static_cast<ggml_type>(effective_type_k_);
+                        pcp.type_v = static_cast<ggml_type>(effective_type_v_);
+                        pcp.no_perf = true;
+                        pcp.offload_kqv = (effective_gpu_layers_ > 0);
+                        pcp.op_offload = (effective_gpu_layers_ > 0);
+                        pcp.kv_unified = true;
+                        pcp.cb_eval = &KvzipEvalCapture::cb;
+                        pcp.cb_eval_user_data = &cap;
+
+                        llama_context* probe_ctx = llama_init_from_model(model_, pcp);
+                        if (probe_ctx) {
+                            llama_batch_ext* pbatch = llama_batch_ext_init(probe_ctx);
+                            if (pbatch) {
+                                llama_memory_t pmem = llama_get_memory(probe_ctx);
+                                const size_t N_tok = log_toks.size();
+                                const int32_t n_vocab_p = llama_vocab_n_tokens(vocab_);
+                                std::vector<double> token_surprisal(N_tok, 0.0);
+                                bool pass1_ok = (n_vocab_p > 0);
+                                // Pass 1: compute per-token autoregressive surprisal while populating seq 0 KV cache.
+                                if (pass1_ok) {
+                                    token_surprisal[0] = 6.0;
+                                    cap.active = false;
+                                    llama_memory_seq_rm(pmem, 0, -1, -1);
+                                    for (size_t cs = 0; cs < N_tok && !task_cancelled(); cs += chunk_max) {
+                                        const size_t ce = std::min(N_tok, cs + chunk_max);
+                                        const size_t M = ce - cs;
+                                        llama_batch_ext_clear(pbatch);
+                                        bool b_ok = true;
+                                        for (size_t j = 0; j < M; ++j) {
+                                            const int32_t bi = llama_batch_ext_add_token(
+                                                pbatch, 0, static_cast<llama_token>(log_toks[cs + j]));
+                                            if (bi < 0) { b_ok = false; break; }
+                                            const llama_pos pv = static_cast<llama_pos>(cs + j);
+                                            llama_pos pa[4] = {pv, pv, pv, 0};
+                                            llama_batch_ext_set_pos(pbatch, bi, pa);
+                                            llama_batch_ext_set_output_logits(pbatch, bi, true);
+                                        }
+                                        if (!b_ok || llama_process(probe_ctx, LLAMA_PROCESS_TYPE_DECODE, pbatch) != 0) {
+                                            pass1_ok = false;
+                                            break;
+                                        }
+                                        for (size_t j = 0; j < M && cs + j + 1 < N_tok; ++j) {
+                                            const int32_t next_tid = static_cast<int32_t>(log_toks[cs + j + 1]);
+                                            const float* lrow = llama_get_logits_ith(probe_ctx, static_cast<int32_t>(j));
+                                            if (!lrow || next_tid < 0 || next_tid >= n_vocab_p) {
+                                                pass1_ok = false;
+                                                break;
+                                            }
+                                            float max_l = -1e30f;
+                                            for (int32_t v = 0; v < n_vocab_p; ++v) {
+                                                const float lv = lrow[v];
+                                                if (lv > max_l) max_l = lv;
+                                            }
+                                            double lse = 0.0;
+                                            for (int32_t v = 0; v < n_vocab_p; ++v) {
+                                                lse += std::exp(static_cast<double>(lrow[v] - max_l));
+                                            }
+                                            const double nll =
+                                                std::log(std::max(lse, 1e-30)) - static_cast<double>(lrow[next_tid] - max_l);
+                                            token_surprisal[cs + j + 1] = std::clamp(nll, 0.0, 14.0);
+                                        }
+                                        if (!pass1_ok) break;
+                                    }
+                                }
+                                if (!pass1_ok) {
+                                    // Fall back to restoring raw_blob if Pass 1 did not succeed.
+                                    llama_memory_seq_rm(pmem, 0, -1, -1);
+                                    if (llama_state_seq_set_data(probe_ctx, raw_blob.data(), raw_blob.size(), 0) == 0) {
+                                        pass1_ok = false;
+                                    }
+                                }
+
+                                // Pass 2: causal teacher-forced reconstruction attention capture.
+                                cap.active = true;
+                                attn_scores.assign(N_tok, 0.0);
+                                bool all_ok = true;
+                                for (size_t cs = 0; cs < N_tok && !task_cancelled(); cs += chunk_max) {
+                                    const size_t ce = std::min(N_tok, cs + chunk_max);
+                                    const size_t M = ce - cs;
+                                    llama_memory_seq_rm(pmem, 0, static_cast<llama_pos>(N_tok), -1);
+                                    llama_batch_ext_clear(pbatch);
+                                    bool b_ok = true;
+                                    for (size_t j = 0; j < P; ++j) {
+                                        const int32_t bi = llama_batch_ext_add_token(
+                                            pbatch, 0, static_cast<llama_token>(instr_toks[j]));
+                                        if (bi < 0) { b_ok = false; break; }
+                                        const llama_pos pv = static_cast<llama_pos>(N_tok + j);
+                                        llama_pos pa[4] = {pv, pv, pv, 0};
+                                        llama_batch_ext_set_pos(pbatch, bi, pa);
+                                        llama_batch_ext_set_output_logits(pbatch, bi, false);
+                                    }
+                                    for (size_t j = 0; b_ok && j < M; ++j) {
+                                        const int32_t bi = llama_batch_ext_add_token(
+                                            pbatch, 0, static_cast<llama_token>(log_toks[cs + j]));
+                                        if (bi < 0) { b_ok = false; break; }
+                                        const llama_pos pv = static_cast<llama_pos>(N_tok + P + j);
+                                        llama_pos pa[4] = {pv, pv, pv, 0};
+                                        llama_batch_ext_set_pos(pbatch, bi, pa);
+                                        llama_batch_ext_set_output_logits(pbatch, bi, (j + 1 == M));
+                                    }
+                                    if (!b_ok) { all_ok = false; break; }
+                                    cap.q_by_layer.clear();
+                                    if (llama_process(probe_ctx, LLAMA_PROCESS_TYPE_DECODE, pbatch) != 0) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    llama_synchronize(probe_ctx);
+                                    if (task_cancelled()) { all_ok = false; break; }
+                                    const size_t psz = llama_state_seq_get_size(probe_ctx, 0);
+                                    if (psz == 0) { all_ok = false; break; }
+                                    std::vector<uint8_t> pblob(psz);
+                                    if (llama_state_seq_get_data(probe_ctx, pblob.data(), psz, 0) != psz) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    std::vector<std::pair<uint32_t, std::vector<float>>> cap_vec;
+                                    cap_vec.reserve(cap.q_by_layer.size());
+                                    for (auto& kv_pair : cap.q_by_layer) {
+                                        cap_vec.emplace_back(kv_pair.first, std::move(kv_pair.second));
+                                    }
+                                    if (!score_kvzip_reconstruction_attention(
+                                            pblob,
+                                            static_cast<uint32_t>(N_tok),
+                                            static_cast<uint32_t>(P),
+                                            static_cast<uint32_t>(M),
+                                            n_head_,
+                                            n_head_kv_,
+                                            cap_vec,
+                                            attn_scores,
+                                            static_cast<uint32_t>(cs))) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                have_attn_scores = all_ok && !task_cancelled();
+
+                                if (pass1_ok && !task_cancelled()) {
+                                    std::vector<double> norm_a(N_tok, 0.0);
+                                    if (have_attn_scores && attn_scores.size() == N_tok) {
+                                        double max_a = 0.0;
+                                        for (size_t i = std::min<size_t>(4, N_tok); i < N_tok; ++i) {
+                                            if (attn_scores[i] > max_a) max_a = attn_scores[i];
+                                        }
+                                        if (max_a > 1e-9) {
+                                            for (size_t i = 0; i < N_tok; ++i) {
+                                                norm_a[i] = std::clamp(attn_scores[i] / max_a, 0.0, 1.0);
+                                            }
+                                        }
+                                    }
+                                    std::vector<std::string> pieces(N_tok);
+                                    for (size_t i = 0; i < N_tok; ++i) {
+                                        pieces[i] = token_to_piece_str(vocab_, static_cast<llama_token>(log_toks[i]));
+                                    }
+                                    auto is_all_hspace = [](const std::string& s) -> bool {
+                                        if (s.empty()) return false;
+                                        for (char c : s) {
+                                            if (c != ' ' && c != '\t') return false;
+                                        }
+                                        return true;
+                                    };
+                                    auto has_newline = [](const std::string& s) -> bool {
+                                        return s.find('\n') != std::string::npos || s.find('\r') != std::string::npos;
+                                    };
+                                    struct EntitySpan {
+                                        size_t begin = 0;
+                                        size_t end = 0;
+                                        bool line_break_before = false;
+                                        double base_score = 0.0;
+                                        double final_score = 0.0;
+                                    };
+                                    std::vector<EntitySpan> spans;
+                                    spans.reserve(N_tok);
+                                    for (size_t i = 0; i < N_tok; ++i) {
+                                        const std::string& pc = pieces[i];
+                                        const bool starts_ws = !pc.empty() && (pc[0] == ' ' || pc[0] == '\t' || pc[0] == '\n' || pc[0] == '\r');
+                                        const bool prev_nl = (i > 0) && has_newline(pieces[i - 1]);
+                                        const bool prev_hspace = (i > 0) && is_all_hspace(pieces[i - 1]);
+                                        const bool is_kv_sep = (pc == ":" || pc == ": " || pc == "=");
+                                        const bool prev_kv_sep = (i > 0) && (pieces[i - 1] == ":" || pieces[i - 1] == ": " || pieces[i - 1] == "=");
+                                        if (i == 0 || starts_ws || prev_nl || prev_hspace || is_kv_sep || prev_kv_sep) {
+                                            EntitySpan sp;
+                                            sp.begin = i;
+                                            sp.end = i + 1;
+                                            sp.line_break_before = (i == 0) || prev_nl || (!pc.empty() && (pc[0] == '\n' || pc[0] == '\r'));
+                                            spans.push_back(sp);
+                                        } else {
+                                            spans.back().end = i + 1;
+                                        }
+                                    }
+                                    for (auto& sp : spans) {
+                                        double joint_nll = 0.0;
+                                        double max_span_a = 0.0;
+                                        for (size_t t = sp.begin; t < sp.end; ++t) {
+                                            joint_nll += std::min(token_surprisal[t], 11.0);
+                                            if (norm_a[t] > max_span_a) max_span_a = norm_a[t];
+                                        }
+                                        const size_t len = sp.end - sp.begin;
+                                        const double damped_info = std::min(28.0, joint_nll) /
+                                                                   (1.0 + 0.04 * static_cast<double>(len > 1 ? (len - 1) : 0));
+                                        sp.base_score = damped_info * (0.60 + 0.60 * max_span_a) + 2.0 * max_span_a;
+                                        sp.final_score = sp.base_score;
+                                    }
+                                    // Propagate key-value binding credit up to 4 spans backward on the SAME line (never across '\n').
+                                    const double kBackDecay[4] = {0.86, 0.78, 0.70, 0.62};
+                                    for (size_t s = 0; s < spans.size(); ++s) {
+                                        if (spans[s].line_break_before) continue;
+                                        for (size_t dist = 1; dist <= 4 && dist <= s; ++dist) {
+                                            const size_t p_idx = s - dist;
+                                            const double cand = spans[s].base_score * kBackDecay[dist - 1];
+                                            if (cand > spans[p_idx].final_score) {
+                                                spans[p_idx].final_score = cand;
+                                            }
+                                            if (spans[p_idx].line_break_before) break;
+                                        }
+                                    }
+                                    attn_scores.assign(N_tok, 0.0);
+                                    for (const auto& sp : spans) {
+                                        for (size_t t = sp.begin; t < sp.end; ++t) {
+                                            attn_scores[t] = sp.final_score + 1e-4 * norm_a[t];
+                                        }
+                                    }
+                                    have_attn_scores = true;
+                                }
+                            }
+                            if (pbatch) llama_batch_ext_free(pbatch);
+                            llama_free(probe_ctx);
                         }
                     }
-                    llama_memory_seq_rm(mem, probe_sl.seq_id, -1, -1);
-                    probe_sl.cached_tokens.clear();
-                }
-                if (!used_probe_slot) {
-                    const size_t seq_sz = llama_state_seq_get_size(ctx_, seq_id);
-                    if (seq_sz == 0) continue;
-                    raw_blob.resize(seq_sz);
-                    if (llama_state_seq_get_data(ctx_, raw_blob.data(), seq_sz, seq_id) != seq_sz) continue;
                 }
 
                 if (task_cancelled()) {
@@ -6292,7 +6624,8 @@ void LlamaEngine::scheduler_loop() const {
                                                     comp_blob,
                                                     &st,
                                                     /*sink_tokens=*/4u,
-                                                    /*min_recent_tokens=*/16u)) {
+                                                    /*min_recent_tokens=*/16u,
+                                                    have_attn_scores ? &attn_scores : nullptr)) {
                     continue;
                 }
                 if (task_cancelled()) {
@@ -6556,6 +6889,14 @@ void LlamaEngine::scheduler_loop() const {
                 br.ctx_blob.clear();
                 br.info.physical_kv_cells = target;
             }
+            for (auto& sl_i : slots_) {
+                if (!sl_i.req && sl_i.cached_tokens.size() > target &&
+                    std::equal(br.tokens.begin(), br.tokens.begin() + static_cast<ptrdiff_t>(target),
+                               sl_i.cached_tokens.begin())) {
+                    llama_memory_seq_rm(mem, sl_i.seq_id, static_cast<llama_pos>(target), -1);
+                    sl_i.cached_tokens.resize(target);
+                }
+            }
             br.tokens.resize(target);
             br.info.token_count = target;
             if (br.info.fork_cursor > target) br.info.fork_cursor = target;
@@ -6595,7 +6936,16 @@ void LlamaEngine::scheduler_loop() const {
 
             // Free intermediate sub-branch KV cells first to reclaim UMA memory.
             if (task->delete_source) {
+                const auto src_tokens = src.tokens;
                 release_branch_seq(src);
+                for (auto& sl_i : slots_) {
+                    if (!sl_i.req && sl_i.cached_tokens.size() > fork_cur &&
+                        sl_i.cached_tokens.size() <= src_tokens.size() &&
+                        std::equal(sl_i.cached_tokens.begin(), sl_i.cached_tokens.end(), src_tokens.begin())) {
+                        llama_memory_seq_rm(mem, sl_i.seq_id, static_cast<llama_pos>(fork_cur), -1);
+                        sl_i.cached_tokens.resize(fork_cur);
+                    }
+                }
                 kv_branches_.erase(sit);
                 task->merge_result.source_deleted = true;
             }
@@ -6632,7 +6982,17 @@ void LlamaEngine::scheduler_loop() const {
                 finish_task();
                 return;
             }
+            const auto del_tokens = it->second.tokens;
+            const size_t del_fork = it->second.info.fork_cursor;
             release_branch_seq(it->second);
+            for (auto& sl_i : slots_) {
+                if (!sl_i.req && sl_i.cached_tokens.size() > del_fork &&
+                    sl_i.cached_tokens.size() <= del_tokens.size() &&
+                    std::equal(sl_i.cached_tokens.begin(), sl_i.cached_tokens.end(), del_tokens.begin())) {
+                    llama_memory_seq_rm(mem, sl_i.seq_id, static_cast<llama_pos>(del_fork), -1);
+                    sl_i.cached_tokens.resize(del_fork);
+                }
+            }
             kv_branches_.erase(it);
             task->ok = true;
             finish_task();
@@ -7214,6 +7574,7 @@ void LlamaEngine::scheduler_loop() const {
                 sl.has_next_soft_embd = false;
                 sl.next_soft_embd.clear();
                 sl.soft_low_entropy_streak = 0;
+                sl.soft_saw_branching = false;
                 sl.soft_thinking_converged = false;
                 sl.soft_diverged_pos = SIZE_MAX;
                 sl.soft_entropy_accum = 0.0;
@@ -8397,22 +8758,25 @@ void LlamaEngine::scheduler_loop() const {
                 bool alive = true;
                 {
                     std::lock_guard<std::mutex> lock(sched_mutex_);
-                    sl.n_pos += plan.submitted_tokens.size();
-                    if (opts_.enable_prefix_cache) {
-                        sl.cached_tokens.insert(sl.cached_tokens.end(),
-                                                plan.submitted_tokens.begin(),
-                                                plan.submitted_tokens.end());
+                    sl.n_pos = plan.step_start_pos + 1;
+                    if (opts_.enable_prefix_cache && !plan.submitted_tokens.empty()) {
+                        sl.cached_tokens.push_back(plan.submitted_tokens[0]);
                     }
                     for (size_t k = 1; k < plan.submitted_tokens.size(); ++k) {
                         const bool is_sil = (k < plan.submitted_is_silent.size() && plan.submitted_is_silent[k] != 0);
                         llama_token ftok = static_cast<llama_token>(plan.submitted_tokens[k]);
+                        if (opts_.enable_prefix_cache) {
+                            sl.cached_tokens.push_back(plan.submitted_tokens[k]);
+                        }
                         if (is_sil) {
                             // F6: silent diagnostic hint enters KV only; do not emit or advance sampler.
+                            ++sl.n_pos;
                             continue;
                         }
                         llama_sampler_accept(sl.sampler, ftok);
                         if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, ftok);
                         alive = emit_and_track_token(sl, ftok, /*is_forced_wrapup=*/true);
+                        ++sl.n_pos;
                         if (!alive) break;
                     }
                 }

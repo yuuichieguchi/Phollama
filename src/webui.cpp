@@ -1476,7 +1476,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (!det) {
         det = document.createElement('details');
         det.className = 'think';
-        if (stateObj && thinkOpenState.get(stateObj)) det.open = true;
+        if (stateObj && thinkOpenState.has(stateObj)) {
+          det.open = thinkOpenState.get(stateObj);
+        } else if (isStreaming && !(stateObj && stateObj.thinkClosed)) {
+          det.open = true;
+        }
         det.addEventListener('toggle', () => {
           if (stateObj) thinkOpenState.set(stateObj, det.open);
         });

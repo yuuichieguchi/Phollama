@@ -161,6 +161,17 @@ void parse_line_col_from_output(const std::string& raw, int& out_line, int& out_
                 out_line = l;
                 out_col = c;
                 out_summary = trim_copy(t.substr(err_pos + 2));
+                // Join wrapped compiler continuation lines (e.g. clang++ "did you\n  mean 'X'?").
+                while (out_summary.size() < 220 && std::getline(iss, line)) {
+                    if (line.empty() || (!std::isspace(static_cast<unsigned char>(line[0])))) break;
+                    const std::string cont = trim_copy(line);
+                    if (cont.empty() || cont.find('|') != std::string::npos ||
+                        cont[0] == '^' || cont[0] == '~') {
+                        break;
+                    }
+                    out_summary += " ";
+                    out_summary += cont;
+                }
                 if (out_summary.size() > 220) out_summary.resize(220);
                 return;
             }
@@ -345,6 +356,25 @@ int count_newlines_up_to(const std::string& s, size_t n) {
         if (s[i] == '\n') ++lines;
     }
     return lines;
+}
+
+std::string format_actionable_diagnostic(std::string s) {
+    s = trim_copy(s);
+    const std::string lo0 = to_lower_ascii(s);
+    if (lo0.rfind("error:", 0) == 0) {
+        s = trim_copy(s.substr(6));
+    }
+    const std::string lo = to_lower_ascii(s);
+    const size_t dym = lo.find("; did you mean ");
+    if (dym != std::string::npos) {
+        std::string sugg = trim_copy(s.substr(dym + 15));
+        if (!sugg.empty() && sugg.back() == '?') sugg.pop_back();
+        sugg = trim_copy(sugg);
+        if (!sugg.empty()) {
+            s = s.substr(0, dym) + "; use " + sugg + " instead";
+        }
+    }
+    return s;
 }
 
 bool extract_json_string_value(const JsonObject& obj,
@@ -950,8 +980,9 @@ CodeDiagnostic CodeVerifier::verify(const std::string& lang_or_path,
 
     // 1. Prefer persistent stdio LSP server if configured and running.
     if (lsp_ && lsp_->is_running()) {
-        const std::string vpath = "/tmp/phollama_lsp_" + std::to_string(g_tmp_counter.fetch_add(1)) +
-                                  temp_ext_for_lang(norm);
+        const fs::path base_dir = opts_.workdir.empty() ? fs::temp_directory_path() : fs::path(opts_.workdir);
+        const std::string vpath = (base_dir / ("phollama_lsp_" + std::to_string(g_tmp_counter.fetch_add(1)) +
+                                               temp_ext_for_lang(norm))).string();
         diag = lsp_->check_document(norm, vpath, code, opts_.timeout_ms);
         if (!diag.ok && is_incomplete_eof_error(diag.summary, diag.error_line, synthetic_suffix_start_line)) {
             diag.ok = true;
@@ -1122,7 +1153,8 @@ std::string IncrementalCodeStreamVerifier::build_prefix_check_source(
     }
     // Check if the trimmed line ending is a statement/block boundary (';' or '}').
     size_t back = code.size() - 1;
-    while (back > 0 && (code[back - 1] == ' ' || code[back - 1] == '\t' || code[back - 1] == '\r')) {
+    while (back > 0 && (code[back - 1] == ' ' || code[back - 1] == '\t' ||
+                        code[back - 1] == '\r' || code[back - 1] == '\n')) {
         --back;
     }
     const char prev = (back > 0) ? code[back - 1] : '\0';
@@ -1187,7 +1219,8 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
                                                    size_t fallback_gen_idx,
                                                    size_t fallback_kv_pos,
                                                    size_t fallback_raw_offset,
-                                                   int32_t fallback_tok) {
+                                                   int32_t fallback_tok,
+                                                   bool is_tool_call) {
     last_check_failed_ = true;
     if (!rewind_ctrl_ || rewinds_requested_ >= opts_.max_rewinds) {
         return false;
@@ -1198,7 +1231,6 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
     size_t target_kv = fallback_kv_pos;
     size_t chosen_raw_offset = fallback_raw_offset;
     size_t chosen_code_offset = fence_committed_offset_;
-    const bool rewound_inside_fence = in_fence_;
     int32_t banned = fallback_tok;
     for (size_t i = ckpts.size(); i-- > 0;) {
         if (ckpts[i].code_byte_offset < fence_committed_offset_) break;
@@ -1211,6 +1243,13 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
             break;
         }
     }
+    const bool pre_fence_rewind = in_fence_ && chosen_code_offset == 0 && !fence_header_emitted_;
+    const bool stay_in_fence = in_fence_ && !pre_fence_rewind;
+    if (pre_fence_rewind) {
+        chosen_raw_offset = (fence_start_raw_offset_ >= fence_open_header_.size())
+                                ? (fence_start_raw_offset_ - fence_open_header_.size())
+                                : 0;
+    }
     size_t aligned_raw_bytes = chosen_raw_offset;
     int32_t mapped_tok = banned;
     if (rewind_ctrl_->lookup_by_raw_byte(chosen_raw_offset, target_gen, target_kv, mapped_tok, aligned_raw_bytes)) {
@@ -1220,41 +1259,47 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
     }
 
     std::ostringstream hint;
-    if (rewound_inside_fence) {
+    if (stay_in_fence) {
         const std::string norm_l = CodeVerifier::normalize_language(fence_lang_);
         const char* cmt = (norm_l == "python") ? "# " : "// ";
-        hint << cmt << "[Compiler error";
-        if (diag.error_line > 0) hint << " at line " << diag.error_line;
-        if (chosen_code_offset == 0) {
-            hint << ": " << diag.summary
-                 << " -> Apply this compiler fix (replace the invalid symbol, type, or syntax even if earlier text used a different name) and write ONLY the corrected "
-                 << fence_lang_ << " code body below without repeating ```" << fence_lang_ << ":]\n";
-        } else {
-            hint << ": " << diag.summary
-                 << " -> Apply this compiler fix (replace the invalid symbol, type, or syntax) and continue valid "
-                 << fence_lang_ << " code from here without repeating earlier lines or ```" << fence_lang_ << ":]\n";
-        }
+        hint << cmt << "Fix compiler error: " << format_actionable_diagnostic(diag.summary) << ":\n";
+    } else if (pre_fence_rewind) {
+        hint << "[Compiler verification error against workspace header: " << diag.summary
+             << " -> Apply this exact fix and output ONLY the corrected fenced code block:]\n";
+    } else if (is_tool_call) {
+        hint << "[Compiler error in workspace header check: "
+             << format_actionable_diagnostic(diag.summary)
+             << ". Replace the invalid identifier in `content` and emit ONLY `<tool_call>...</tool_call>`:]\n";
     } else {
-        hint << "\n[Compiler error";
-        if (diag.error_line > 0) hint << " at line " << diag.error_line;
-        hint << ": " << diag.summary << " -> Apply this compiler fix and rewrite valid code from here:]\n";
+        hint << "\n[Fix compiler error: " << format_actionable_diagnostic(diag.summary) << "]\n";
     }
 
+    std::string hint_str = hint.str();
+    if (stay_in_fence && !hint_str.empty() && chosen_raw_offset > aligned_raw_bytes) {
+        const size_t delta = chosen_raw_offset - aligned_raw_bytes;
+        const std::string committed_full =
+            fence_open_header_ + fence_code_.substr(0, std::min(chosen_code_offset, fence_code_.size()));
+        if (delta <= committed_full.size()) {
+            hint_str = committed_full.substr(committed_full.size() - delta) + hint_str;
+        }
+    }
+
+    const bool has_hint = !hint_str.empty();
     InTurnRewindCommand cmd;
     cmd.target_gen_idx = target_gen;
     cmd.target_kv_pos = target_kv;
-    cmd.diagnostic_hint = hint.str();
-    cmd.banned_first_token = cmd.diagnostic_hint.empty() ? banned : -1;
+    cmd.diagnostic_hint = std::move(hint_str);
+    cmd.banned_first_token = has_hint ? -1 : banned;
 
     if (!rewind_ctrl_->request_rewind(std::move(cmd))) {
         return false;
     }
     raw_byte_cursor_ = aligned_raw_bytes;
-    skip_reemitted_bytes_ = (chosen_raw_offset > aligned_raw_bytes)
+    skip_reemitted_bytes_ = (!has_hint && chosen_raw_offset > aligned_raw_bytes)
                                 ? (chosen_raw_offset - aligned_raw_bytes)
                                 : 0;
     ++rewinds_requested_;
-    if (rewound_inside_fence) {
+    if (stay_in_fence) {
         // Stay inside the already-open fence so real LLMs continue emitting code lines cleanly.
         if (chosen_code_offset < fence_committed_offset_) {
             chosen_code_offset = fence_committed_offset_;
@@ -1278,8 +1323,18 @@ bool IncrementalCodeStreamVerifier::verify_tool_call_span(const std::string& spa
                                                           size_t start_gen_idx,
                                                           size_t start_kv_pos,
                                                           size_t start_raw_offset) {
+    std::string_view payload(span);
+    constexpr std::string_view kOpenTc = "<tool_call>";
+    constexpr std::string_view kCloseTc = "</tool_call>";
+    if (payload.compare(0, kOpenTc.size(), kOpenTc) == 0) {
+        payload.remove_prefix(kOpenTc.size());
+        const size_t close_pos = payload.rfind(kCloseTc);
+        if (close_pos != std::string_view::npos) {
+            payload = payload.substr(0, close_pos);
+        }
+    }
     std::vector<ParsedToolCallItem> items;
-    if (!parse_tool_calls_payload(span, items) || items.empty()) {
+    if (!parse_tool_calls_payload(payload, items) || items.empty()) {
         return true;
     }
     for (const auto& item : items) {
@@ -1318,7 +1373,7 @@ bool IncrementalCodeStreamVerifier::verify_tool_call_span(const std::string& spa
         saw_code_region_ = true;
         CodeDiagnostic diag = verifier_.verify(lang.empty() ? fpath : lang, candidate, 0);
         if (!diag.ok) {
-            if (trigger_rewind(diag, {}, start_gen_idx, start_kv_pos, start_raw_offset, tool_first_tok_)) {
+            if (trigger_rewind(diag, {}, start_gen_idx, start_kv_pos, start_raw_offset, tool_first_tok_, /*is_tool_call=*/true)) {
                 return false; // rewind requested; discard broken tool call bytes
             }
         } else {
@@ -1393,22 +1448,71 @@ bool IncrementalCodeStreamVerifier::on_token(uint32_t tok_id, std::string_view p
             }
         }
 
-        // Check for closing fence ```
-        const size_t close_pos = fence_code_.find("\n```");
-        const bool starts_close = (fence_code_.rfind("```", 0) == 0);
-        if (close_pos != std::string::npos || starts_close) {
-            const size_t body_end = starts_close ? 0 : (close_pos + 1);
-            const std::string body = fence_code_.substr(0, body_end);
-            const std::string tail = fence_code_.substr(body_end);
-            CodeDiagnostic diag = verifier_.verify(fence_lang_, body, 0);
+        // Scan every newly completed line in forward order (up to any closing fence) so multi-line chunks
+        // flushed from stop-sequence holdback buffers record every valid function/statement checkpoint
+        // before hitting a later broken line.
+        size_t close_pos = fence_code_.find("\n```");
+        bool starts_close = (fence_code_.rfind("```", 0) == 0);
+        const size_t scan_limit =
+            starts_close ? 0 : ((close_pos != std::string::npos) ? (close_pos + 1) : fence_code_.size());
+
+        size_t search_from = fence_committed_offset_;
+        while (search_from < scan_limit) {
+            const size_t nl_pos = fence_code_.find('\n', search_from);
+            if (nl_pos == std::string::npos || nl_pos >= scan_limit) break;
+            size_t line_end = nl_pos + 1;
+            while (line_end < scan_limit && fence_code_[line_end] == '\n') {
+                ++line_end;
+            }
+            search_from = line_end;
+
+            int synth_line = 0;
+            bool safe_boundary = false;
+            const std::string prefix_nl = fence_code_.substr(0, line_end);
+            const std::string check_src =
+                build_prefix_check_source(fence_lang_, prefix_nl, synth_line, safe_boundary);
+            if (!safe_boundary) continue;
+
+            CodeDiagnostic diag = verifier_.verify(fence_lang_, check_src, synth_line);
             if (!diag.ok) {
                 if (trigger_rewind(diag, fence_ckpts_, fence_start_gen_idx_, fence_start_kv_pos_,
                                    fence_start_raw_offset_,
                                    fence_ckpts_.empty() ? -1 : fence_ckpts_.front().first_token_after_ckpt)) {
-                    return true; // rewind triggered; do not send broken code to SSE
+                    return true;
                 }
             } else {
                 last_check_failed_ = false;
+                const size_t tail_bytes = fence_code_.size() - line_end;
+                flush_region_prefix(line_end);
+                CodeCheckpoint ck;
+                ck.gen_idx = cur_gen + 1;
+                ck.kv_pos = cur_kv + 1;
+                ck.code_byte_offset = line_end;
+                ck.raw_byte_offset = (piece_end_raw >= tail_bytes) ? (piece_end_raw - tail_bytes) : 0;
+                ck.line_number = count_newlines_up_to(fence_code_, line_end);
+                fence_ckpts_.push_back(ck);
+                awaiting_ckpt_first_tok_ = true;
+            }
+        }
+
+        // Check for closing fence ```
+        close_pos = fence_code_.find("\n```");
+        starts_close = (fence_code_.rfind("```", 0) == 0);
+        if (close_pos != std::string::npos || starts_close) {
+            const size_t body_end = starts_close ? 0 : (close_pos + 1);
+            const std::string body = fence_code_.substr(0, body_end);
+            const std::string tail = fence_code_.substr(body_end);
+            if (body_end > fence_committed_offset_ || checks_run() == 0 || last_check_failed_) {
+                CodeDiagnostic diag = verifier_.verify(fence_lang_, body, 0);
+                if (!diag.ok) {
+                    if (trigger_rewind(diag, fence_ckpts_, fence_start_gen_idx_, fence_start_kv_pos_,
+                                       fence_start_raw_offset_,
+                                       fence_ckpts_.empty() ? -1 : fence_ckpts_.front().first_token_after_ckpt)) {
+                        return true; // rewind triggered; do not send broken code to SSE
+                    }
+                } else {
+                    last_check_failed_ = false;
+                }
             }
             flush_region_prefix(body_end);
             if (downstream_ && !tail.empty()) {
@@ -1423,36 +1527,6 @@ bool IncrementalCodeStreamVerifier::on_token(uint32_t tok_id, std::string_view p
             fence_ckpts_.clear();
             scan_buf_.clear();
             return true;
-        }
-
-        // Incremental block-boundary check on newline.
-        if (piece.find('\n') != std::string_view::npos) {
-            int synth_line = 0;
-            bool safe_boundary = false;
-            const std::string check_src = build_prefix_check_source(
-                fence_lang_, fence_code_, synth_line, safe_boundary);
-            if (safe_boundary) {
-                CodeDiagnostic diag = verifier_.verify(fence_lang_, check_src, synth_line);
-                if (!diag.ok) {
-                    if (trigger_rewind(diag, fence_ckpts_, fence_start_gen_idx_, fence_start_kv_pos_,
-                                       fence_start_raw_offset_,
-                                       fence_ckpts_.empty() ? -1 : fence_ckpts_.front().first_token_after_ckpt)) {
-                        return true;
-                    }
-                } else {
-                    last_check_failed_ = false;
-                    // Checkpoint passed: flush verified code immediately and record new checkpoint!
-                    flush_region_prefix(fence_code_.size());
-                    CodeCheckpoint ck;
-                    ck.gen_idx = cur_gen + 1;
-                    ck.kv_pos = cur_kv + 1;
-                    ck.code_byte_offset = fence_code_.size();
-                    ck.raw_byte_offset = piece_end_raw;
-                    ck.line_number = count_newlines_up_to(fence_code_, fence_code_.size());
-                    fence_ckpts_.push_back(ck);
-                    awaiting_ckpt_first_tok_ = true;
-                }
-            }
         }
         return true;
     }

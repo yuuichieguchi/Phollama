@@ -254,11 +254,11 @@ struct SamplingParams {
     bool enable_soft_thinking = false;
     uint32_t soft_thinking_max_topk = 8;
     float soft_thinking_top_p = 0.95f;
-    float soft_thinking_min_p = 0.005f;
+    float soft_thinking_min_p = 0.02f;
     float soft_thinking_temperature = 0.6f;
-    float soft_thinking_entropy_threshold = 0.05f;
-    uint32_t soft_thinking_cold_stop_patience = 3;
-    bool soft_thinking_cold_stop_close = false;
+    float soft_thinking_entropy_threshold = 0.06f;
+    uint32_t soft_thinking_cold_stop_patience = 10;
+    bool soft_thinking_cold_stop_close = true;
 };
 
 struct GenerationStats {

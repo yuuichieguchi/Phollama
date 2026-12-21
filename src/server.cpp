@@ -949,6 +949,34 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
             sp.soft_thinking_cold_stop_close = st_val.at_or_null("cold_stop_close").as_bool(false);
         }
     }
+    // Also honor flat top-level soft_thinking_* overrides.
+    if (body_json.contains("soft_thinking_max_topk")) {
+        sp.soft_thinking_max_topk = static_cast<uint32_t>(
+            std::clamp<int64_t>(body_json.at_or_null("soft_thinking_max_topk").as_int(sp.soft_thinking_max_topk), 1, 64));
+    }
+    if (body_json.contains("soft_thinking_top_p")) {
+        sp.soft_thinking_top_p = static_cast<float>(
+            std::clamp(body_json.at_or_null("soft_thinking_top_p").as_double(sp.soft_thinking_top_p), 0.05, 1.0));
+    }
+    if (body_json.contains("soft_thinking_min_p")) {
+        sp.soft_thinking_min_p = static_cast<float>(
+            std::clamp(body_json.at_or_null("soft_thinking_min_p").as_double(sp.soft_thinking_min_p), 0.0, 1.0));
+    }
+    if (body_json.contains("soft_thinking_temperature")) {
+        sp.soft_thinking_temperature = static_cast<float>(
+            std::max(0.05, body_json.at_or_null("soft_thinking_temperature").as_double(sp.soft_thinking_temperature)));
+    }
+    if (body_json.contains("soft_thinking_entropy_threshold")) {
+        sp.soft_thinking_entropy_threshold = static_cast<float>(
+            std::max(0.0, body_json.at_or_null("soft_thinking_entropy_threshold").as_double(sp.soft_thinking_entropy_threshold)));
+    }
+    if (body_json.contains("soft_thinking_cold_stop_patience")) {
+        sp.soft_thinking_cold_stop_patience = static_cast<uint32_t>(
+            std::clamp<int64_t>(body_json.at_or_null("soft_thinking_cold_stop_patience").as_int(sp.soft_thinking_cold_stop_patience), 0, 64));
+    }
+    if (body_json.contains("soft_thinking_cold_stop_close")) {
+        sp.soft_thinking_cold_stop_close = body_json.at_or_null("soft_thinking_cold_stop_close").as_bool(sp.soft_thinking_cold_stop_close);
+    }
 
     // F7: optional Git-style KV branch binding
     if (body_json.at_or_null("kv_branch").is_string()) {
@@ -1903,20 +1931,43 @@ GenerationResult run_chat_engine_watched(
     if (!sp.cancel_flag) {
         sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     }
+    std::unique_ptr<IncrementalCodeStreamVerifier> cv_ptr;
+    std::string verified_out;
+    if (t_code_verifier_opts && t_code_verifier_opts->enabled) {
+        if (!sp.rewind_control) {
+            sp.rewind_control = std::make_shared<InTurnRewindController>();
+            sp.rewind_control->max_rewinds = t_code_verifier_opts->max_rewinds;
+        }
+        auto cv_downstream = [&verified_out, &downstream_cb](uint32_t id, std::string_view piece) -> bool {
+            verified_out.append(piece);
+            return downstream_cb ? downstream_cb(id, piece) : true;
+        };
+        cv_ptr = std::make_unique<IncrementalCodeStreamVerifier>(
+            *t_code_verifier_opts, sp.rewind_control, cv_downstream);
+    }
     SpeculativeToolTap* tap = t_spec_tap;
     std::function<bool(uint32_t, std::string_view)> tapped_cb;
-    if (tap) {
-        tap->begin(sp.prompt_opens_think);
-        tapped_cb = [tap, &downstream_cb](uint32_t id, std::string_view piece) {
-            tap->feed(piece);
+    if (tap || cv_ptr) {
+        if (tap) tap->begin(sp.prompt_opens_think);
+        tapped_cb = [tap, cv = cv_ptr.get(), &downstream_cb](uint32_t id, std::string_view piece) {
+            if (tap) tap->feed(piece);
+            if (cv) return cv->on_token(id, piece);
             return downstream_cb ? downstream_cb(id, piece) : true;
         };
     }
-    const std::function<bool(uint32_t, std::string_view)>& eff_cb = tap ? tapped_cb : downstream_cb;
+    const std::function<bool(uint32_t, std::string_view)>& eff_cb = (tap || cv_ptr) ? tapped_cb : downstream_cb;
     ClientDisconnectWatcher watcher(in_fd, out_fd, sp.cancel_flag, out_mtx, first_token_seen, sse_keepalive);
     try {
         GenerationResult gen = engine.generate_chat(messages, tools, sp, eff_cb);
         watcher.stop();
+        if (cv_ptr) {
+            (void)cv_ptr->finish();
+            gen.stats.code_checks_run = cv_ptr->checks_run();
+            gen.stats.code_verified = cv_ptr->all_verified();
+            if (cv_ptr->rewinds_requested() > 0 || cv_ptr->saw_code_region()) {
+                gen.text = std::move(verified_out);
+            }
+        }
         if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
             *cancelled_out = true;
         } else if (tap) {
@@ -2444,6 +2495,10 @@ void HttpServer::start_idle_daemon() const {
                             dirty_workspace_files_.push_back(rel_path);
                         }
                     }
+                    // Yield any active background KVzip compression so workspace prewarm runs first.
+                    if (active_compress_cancel_) {
+                        active_compress_cancel_->store(true, std::memory_order_release);
+                    }
                 }
                 idle_cv_.notify_all();
             });
@@ -2462,6 +2517,7 @@ void HttpServer::stop_idle_daemon() const {
         idle_stop_ = true;
         dirty_workspace_files_.clear();
         if (active_idle_cancel_) active_idle_cancel_->store(true, std::memory_order_release);
+        if (active_compress_cancel_) active_compress_cancel_->store(true, std::memory_order_release);
         t = std::move(idle_daemon_thread_);
     }
     idle_cv_.notify_all();
@@ -2503,46 +2559,96 @@ void HttpServer::idle_daemon_loop() const {
         auto engines = registry_.loaded_engines();
         if (!engines.empty()) {
             // 1. Prewarm edited workspace files into modular KV chunks.
-            for (const auto& rel : files) {
+            for (size_t fi = 0; fi < files.size(); ++fi) {
                 if (cancel->load(std::memory_order_acquire) ||
                     active_foreground_generations_.load(std::memory_order_acquire) > 0) {
+                    std::lock_guard<std::mutex> lk(idle_mutex_);
+                    for (size_t rj = files.size(); rj-- > fi;) {
+                        if (std::find(dirty_workspace_files_.begin(), dirty_workspace_files_.end(), files[rj]) ==
+                            dirty_workspace_files_.end()) {
+                            dirty_workspace_files_.push_front(files[rj]);
+                        }
+                    }
                     idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
                     break;
                 }
+                const auto& rel = files[fi];
                 std::string content, err;
                 if (!read_workspace_text_file_exact(cfg_.tools_workdir, rel, content, nullptr, err) || content.empty()) {
                     continue;
                 }
+                bool file_preempted = false;
                 for (const auto& eng : engines) {
                     if (!eng || eng->metadata().is_photon) continue;
-                    if (cancel->load(std::memory_order_acquire)) break;
+                    if (cancel->load(std::memory_order_acquire) ||
+                        active_foreground_generations_.load(std::memory_order_acquire) > 0) {
+                        file_preempted = true;
+                        break;
+                    }
                     auto toks = eng->tokenize(content, false);
                     if (toks.size() >= 48) {
                         const size_t warmed = eng->prewarm_workspace_tokens(toks, cancel);
+                        if (cancel->load(std::memory_order_acquire) ||
+                            active_foreground_generations_.load(std::memory_order_acquire) > 0) {
+                            file_preempted = true;
+                            break;
+                        }
                         if (warmed > 0) {
                             idle_prewarm_files_.fetch_add(1u, std::memory_order_relaxed);
                             idle_prewarm_chunks_.fetch_add(warmed, std::memory_order_relaxed);
                         }
                     }
                 }
+                if (file_preempted) {
+                    std::lock_guard<std::mutex> lk(idle_mutex_);
+                    for (size_t rj = files.size(); rj-- > fi;) {
+                        if (std::find(dirty_workspace_files_.begin(), dirty_workspace_files_.end(), files[rj]) ==
+                            dirty_workspace_files_.end()) {
+                            dirty_workspace_files_.push_front(files[rj]);
+                        }
+                    }
+                    break;
+                }
             }
             // 2. Run autonomous KVzip compression on idle resident sequences.
             if (!cancel->load(std::memory_order_acquire) &&
                 active_foreground_generations_.load(std::memory_order_acquire) == 0) {
-                for (const auto& eng : engines) {
-                    if (!eng || eng->metadata().is_photon) continue;
-                    const IdleKvCompressResult cr = eng->compress_idle_kv(
-                        cfg_.kvzip_retain_ratio, cfg_.kvzip_min_tokens, cancel);
-                    if (cr.preempted) {
-                        idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
+                auto compress_cancel = std::make_shared<std::atomic<bool>>(false);
+                {
+                    std::lock_guard<std::mutex> lk(idle_mutex_);
+                    if (!dirty_workspace_files_.empty() || idle_stop_) {
+                        compress_cancel->store(true, std::memory_order_release);
+                    } else {
+                        active_compress_cancel_ = compress_cancel;
                     }
-                    if (cr.sequences_compressed > 0) {
-                        idle_compress_runs_.fetch_add(cr.sequences_compressed, std::memory_order_relaxed);
-                        if (cr.cells_before > cr.cells_after) {
-                            idle_cells_saved_.fetch_add(cr.cells_before - cr.cells_after, std::memory_order_relaxed);
+                }
+                if (!compress_cancel->load(std::memory_order_acquire)) {
+                    for (const auto& eng : engines) {
+                        if (!eng || eng->metadata().is_photon) continue;
+                        if (active_foreground_generations_.load(std::memory_order_acquire) > 0 ||
+                            cancel->load(std::memory_order_acquire)) {
+                            compress_cancel->store(true, std::memory_order_release);
                         }
-                        idle_bytes_saved_.fetch_add(cr.bytes_saved, std::memory_order_relaxed);
+                        const IdleKvCompressResult cr = eng->compress_idle_kv(
+                            cfg_.kvzip_retain_ratio, cfg_.kvzip_min_tokens, compress_cancel);
+                        if (cr.preempted &&
+                            (cancel->load(std::memory_order_acquire) ||
+                             active_foreground_generations_.load(std::memory_order_acquire) > 0)) {
+                            idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        if (cr.sequences_compressed > 0) {
+                            idle_compress_runs_.fetch_add(cr.sequences_compressed, std::memory_order_relaxed);
+                            if (cr.cells_before > cr.cells_after) {
+                                idle_cells_saved_.fetch_add(cr.cells_before - cr.cells_after, std::memory_order_relaxed);
+                            }
+                            idle_bytes_saved_.fetch_add(cr.bytes_saved, std::memory_order_relaxed);
+                        }
+                        if (compress_cancel->load(std::memory_order_acquire)) break;
                     }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(idle_mutex_);
+                    if (active_compress_cancel_ == compress_cancel) active_compress_cancel_.reset();
                 }
             }
         }
@@ -3424,8 +3530,14 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 }
                 {
                     std::lock_guard<std::mutex> ilk(s->idle_mutex_);
-                    if (s->active_idle_cancel_) {
-                        s->active_idle_cancel_->store(true, std::memory_order_release);
+                    bool any_cancelled = false;
+                    if (s->active_idle_cancel_ && !s->active_idle_cancel_->exchange(true, std::memory_order_acq_rel)) {
+                        any_cancelled = true;
+                    }
+                    if (s->active_compress_cancel_ && !s->active_compress_cancel_->exchange(true, std::memory_order_acq_rel)) {
+                        any_cancelled = true;
+                    }
+                    if (any_cancelled) {
                         s->idle_preemptions_.fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
@@ -4657,7 +4769,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 prepare_prompt_for_thinking(prompt_str, sp, engine.get());
                 prompt_ids = engine->tokenize(prompt_str, true);
 
-                if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                const size_t max_logical_ctx =
+                    cfg_.enable_idle_daemon ? (static_cast<size_t>(mmeta.max_context_tokens) * 4u)
+                                            : static_cast<size_t>(mmeta.max_context_tokens);
+                if (prompt_ids.size() >= max_logical_ctx) {
                     send_anthropic_error(out_fd, 400, "Bad Request",
                                          "Prompt length (" + std::to_string(prompt_ids.size()) +
                                              ") exceeds context window (" +
@@ -5139,7 +5254,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 prepare_prompt_for_thinking(prompt_str, sp, engine.get());
                 prompt_ids = engine->tokenize(prompt_str, true);
 
-                if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                const size_t max_logical_ctx =
+                    cfg_.enable_idle_daemon ? (static_cast<size_t>(mmeta.max_context_tokens) * 4u)
+                                            : static_cast<size_t>(mmeta.max_context_tokens);
+                if (prompt_ids.size() >= max_logical_ctx) {
                     send_openai_error(out_fd, 400, "Bad Request",
                                       "Prompt length (" + std::to_string(prompt_ids.size()) +
                                           ") exceeds context window (" +
@@ -5642,7 +5760,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             bool stream = body_json.at_or_null("stream").as_bool(is_ollama_gen);
 
             std::vector<uint32_t> prompt_ids = engine->tokenize(prompt, true);
-            if (prompt_ids.size() >= mmeta.max_context_tokens) {
+            const size_t max_logical_ctx =
+                cfg_.enable_idle_daemon ? (static_cast<size_t>(mmeta.max_context_tokens) * 4u)
+                                        : static_cast<size_t>(mmeta.max_context_tokens);
+            if (prompt_ids.size() >= max_logical_ctx) {
                 send_openai_error(out_fd, 400, "Bad Request",
                                   "Prompt length (" + std::to_string(prompt_ids.size()) +
                                       ") exceeds context window (" +
