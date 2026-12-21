@@ -14,6 +14,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 - **面向内存受限的 MoE 与长提示词场景**：支持流式 MoE/Dense 量化、Direct-I/O 权重缓存，以及跨重启保留的持久化磁盘 Radix KV 缓存。
 - **面向编程代理的实体约束解码与非前缀模块化 KV 复用**：通过后缀自动机（Suffix Automaton）在 Logit 阶段将编辑工具的目标字符串约束在真实工作区文件内（`--tools-root`），在生成过程中并行预执行只读工具与下一轮 KV 预填充，并在标准（非混合）Transformer 模型上通过 CacheBlend 模块化 KV 合成在文档重排或局部修改后复用块级 KV 缓存（[编程工具配置](docs/CODING_AGENTS.md)、[模型与内存设置](docs/zh-CN/model-settings.md)）。
+- **多模态、多 GPU、会话管理与运维工作流**：支持可选的 `libmtmd` 视觉输入（`--mmproj`、`--vision`）、OpenAI 兼容图像生成（`POST /v1/images/generations`）、浏览器 Web Speech 语音听写、多 GPU 层/行切分（`--gpus`、`--layer-split`、`--split-mode`）、AMD ROCm/HIP、Intel Arc SYCL 与 Linux aarch64 CUDA 构建脚本及 CI 工作流、支持 Rewind/Undo、Branch 与 `/compact` 的磁盘持久化会话、Workspace & Deliverables 侧边栏、内置 `Phollama mcp-server`、`SKILL.md` 技能目录、可插拔 `--safety-gate`、活跃 KV 溢出（`--kv-spill-dir`）、MoE 共激活跟踪（`.phca`）、低比特 MoE 防重复默认采样，以及 `plan`、`setup`、`status`、`stop`、`--daemon`、`--profile`、`--tier` 和 `bench compare`。
 - **实测基准（32 GB M1 Pro + 外置 USB SSD，`Qwen4-35B-A3B` 冷启动 3 轮对话）**：相比 Strata `v0.2.34`（`Compact`），解码速度 **1.34×**（`37.22` vs `27.77 tok/s`）、总预填充 **2.13×**（`1,080.9` vs `2,298.3 ms`）、冷启动 **1.69×**（`37.94` vs `64 s`），无额外交换（[基准测试详情](docs/BENCHMARKS.md)）。
 - **实测基准（32 GB M1 Pro + 外置 USB SSD，12 工具代理提示词）**：无损 NVFP4 相比 Strata `v0.1.77-metal` 实现了 **2.63×** 冷预填充加速、**10.5×** 重启后 KV 恢复加速和 **>56×** VM 交换减少（[基准测试详情](docs/BENCHMARKS.md)）。
 

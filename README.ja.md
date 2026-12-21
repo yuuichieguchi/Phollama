@@ -16,6 +16,7 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 - **メモリ制約下の MoE と長文プロンプトに最適化**: ストリーミング MoE/Dense 量子化、Direct-I/O 重みキャッシュ、再起動後も維持される永続ディスク Radix KV キャッシュを搭載。
 - **コーディングエージェント向けの引数実体拘束とモジュール型 KV 再利用**: Suffix Automaton によるロジット拘束でファイル編集引数の不一致を防ぎ（`--tools-root`）、Read-Only ツールの先行実行と次ターン KV の先行プリフィルを生成と並列化します。さらに非ハイブリッド Transformer モデルでは、参照文書の順序入れ替えや一部編集時もチャンク単位で KV キャッシュを再利用します（[コーディングツールの設定](docs/CODING_AGENTS.md)、[モデルとメモリの設定](docs/ja/model-settings.md)）。
+- **マルチモーダル・マルチ GPU・セッション管理・運用ワークフロー**: 任意の `libmtmd` 視覚入力（`--mmproj`、`--vision`）、OpenAI 互換の画像生成（`POST /v1/images/generations`）、ブラウザの Web Speech 音声入力、マルチ GPU レイヤー/行分割（`--gpus`、`--layer-split`、`--split-mode`）、AMD ROCm/HIP・Intel Arc SYCL・Linux aarch64 CUDA のビルドスクリプトと CI ワークフロー、Rewind/Undo・Branch・`/compact` 対応のディスク永続セッション、Workspace & Deliverables サイドバー、組み込み `Phollama mcp-server`、`SKILL.md` カタログ、プラガブルな `--safety-gate`、アクティブ KV スピル（`--kv-spill-dir`）、MoE 共起追跡（`.phca`）、低ビット MoE の繰り返し防止サンプリング既定値、さらに `plan`・`setup`・`status`・`stop`・`--daemon`・`--profile`・`--tier`・`bench compare` を備えています。
 - **実測ベンチマーク（32 GB M1 Pro + 外付け USB SSD・`Qwen4-35B-A3B` コールド 3 ターン対話）**: Strata `v0.2.34`（`Compact`）比でデコード **1.34×**（`37.22` vs `27.77 tok/s`）・合計プリフィル **2.13×**（`1,080.9` vs `2,298.3 ms`）・コールド起動 **1.69×**（`37.94` vs `64 s`）、追加スワップ **0**（[ベンチマーク詳細](docs/BENCHMARKS.md)）。
 - **実測ベンチマーク（32 GB M1 Pro + 外付け USB SSD・12 ツールエージェント評価）**: ロスレス NVFP4 が Strata `v0.1.77-metal` 比でコールドプリフィル **2.63×**・再起動後 KV 復元 **10.5×**・VM スワップアウト **56× 以上削減**（[ベンチマーク詳細](docs/BENCHMARKS.md)）。
 

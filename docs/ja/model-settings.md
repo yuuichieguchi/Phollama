@@ -7,6 +7,7 @@
 | 目的 | オプション |
 | --- | --- |
 | 対応する MoE モデルのメモリ使用量を減らす | `--moe-quant auto` はメモリ容量に応じてエキスパートの量子化方式を選びます。`--fast` は Dense 重みも量子化します。量子化は出力品質に影響する場合があります。 |
+| 低ビット MoE の繰り返し防止サンプリング既定値 | `--moe-quant` が `q2_k`、`q2_0`、`iq2_s`、`iq2_xs`、`iq2_xxs`、`iq1_s` で、かつモデル側デフォルトで各種ペナルティと `min_p` が無効な場合、自動的に `repeat_penalty=1.05`、`presence_penalty=0.6`、`min_p=0.05` を適用します。CLI フラグや API パラメータで明示指定した値は常に優先されます。 |
 | エキスパートを CPU に置き、GPU にキャッシュする | `--cpu-moe --moe-cache-mib 4096` |
 | キャッシュを考慮した MoE ルーティング（実験的） | `--moe-cache-aware` は、大規模 MoE モデルで L1/L2 キャッシュを考慮したエキスパートルーティングを保護付きで有効にします。端の層では厳密なルーティングを維持します（既定ではオフ）。 |
 | KV キャッシュのサイズを減らす | `--cache-type-k q8_0 --cache-type-v q4_0` |
@@ -16,6 +17,13 @@
 | `Muse-Glimmer-1.5-30B` を付属の DFlash-2 で高速化する | `--hyper-fast` は Dense 重みの Q4_0 量子化、Q8_0 KV キャッシュ、シングルスロットの UMA 既定値を適用し、公式 DFlash-2 ドラフトモデルを自動で組み合わせます（ローカルの `Muse-Glimmer-1.5-30B-assistant` ディレクトリを使うか、INT4 ドラフト GGUF を `~/.phollama/drafts/` にダウンロードします）。 |
 | 投機デコーディングを試す | 繰り返しの多いテキストには `--spec-ngram`、互換性のあるドラフトモデルがある場合は `--draft-model ./draft.gguf` を使います。効果はワークロードと検証コストによって変わります。 |
 | ファイル編集引数の実体拘束と Read-Only ツールの先行実行 | `--tools-root <dir>`（別名 `--tools-workdir <dir>`）でローカルファイルツールの対象ディレクトリを指定すると、編集ツールのパスと置換対象文字列（`old_text` / `old_string`）を実在ファイルの部分文字列へ Suffix Automaton でロジット拘束します。あわせて副作用のない Read-Only ツール（`read_file`、`list_dir`、`search_files`、`web_fetch`、`web_search`、`readOnlyHint` 付き MCP ツール）を生成中に並列先行実行し、次ターン用 KV もバックグラウンドで先行プリフィルします。個別無効化は `--no-entity-grounding` または `--no-spec-tools` を使います。 |
+| マルチモーダル視覚入力（`libmtmd`） | `--mmproj /path/to/mmproj.gguf --vision gpu`（モード: `auto`、`on`、`off`、`gpu`、`cpu`、トークン上限: `--image-min-tokens <n>`、`--image-max-tokens <n>`）。 |
+| OpenAI 互換の画像生成 | `--image-gen-bin /path/to/sd-cli --image-gen-model /path/to/model.gguf --image-gen-dir <dir> --image-gen-steps 8 --image-gen-cfg 1.0`。 |
+| マルチ GPU のレイヤー/行分割 | `--gpus 0,1 --layer-split auto`（または `--layer-split 11,24,36` のような分割点指定）、`--split-mode layer|row|none`、`--main-gpu <id>`、`--tensor-split <f1,f2,...>`、`--peer-device`、`--pipeline-windows <n>`、`--prefill-gpu <id>`、`--decode-gpu <id>`。 |
+| ティアプリセットとプロバイダー選択 | `--tier compact|balanced|ultra` と `--provider auto|unsloth|official|bartowski|mlx`。明示フラグはティア既定値を上書きします。 |
+| アクティブ KV スピルと MoE 共起追跡 | `--kv-spill-dir <dir> --kv-spill-max-mib 4096`、`--moe-adapt-mid`、`--moe-arena-pin-gib <gib>`、`--moe-coactivation-path <file.phca>`、`--no-moe-coactivation`、`--prefill-skip-tail-layers <n>`。 |
+| プロファイル・デーモン・ドライラン計画 | `--profile <name|path>`、`--save-profile <name>`、繰り返し指定可能な `--set KEY=VALUE`、`--plan`（`--json`）、`--daemon`、`--log-file <path>`。 |
+| セッション・圧縮・スキル・安全ゲート | `--sessions-dir <dir>`、`--auto-compact`、`--compact-threshold 0.85`、`--compact-reasoning-effort off|low|medium|high`、`--skills-dir <dir>`、`--auto-skills`、`--no-skills`、`--safety-gate <script_or_bin>`、`--safety-gate-timeout-ms <ms>`。 |
 
 たとえば、モデルを置いたディレクトリを永続的な KV キャッシュ付きで提供するには、次のように実行します。
 
@@ -23,6 +31,21 @@
 Phollama serve --models-dir ~/.phollama/models --parallel 2 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 --tui
+```
+
+その他の実行例:
+
+```sh
+# マルチ GPU 分割・ティア指定・ドライラン計画
+Phollama serve /path/to/model.gguf --gpus 0,1 --layer-split auto --tier compact --plan --json
+
+# マルチモーダル視覚入力
+Phollama serve /path/to/model.gguf --mmproj /path/to/mmproj.gguf --vision gpu --image-max-tokens 1024
+
+# 自動圧縮・SKILL.md・fail-closed 安全ゲート付きのエージェントサーバー
+Phollama serve /path/to/model.gguf --tools-root /path/to/workspace \
+  --auto-compact --compact-threshold 0.85 --compact-reasoning-effort low \
+  --auto-skills --safety-gate scripts/phollama-safety-gate.mjs
 ```
 
 ## PHOTON 変換

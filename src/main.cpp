@@ -769,6 +769,17 @@ Usage:
                  [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--tools-root <dir>] [--no-shell-tool]
                  [--no-entity-grounding] [--no-spec-tools] [--no-modular-kv] [--kv-blend-ratio <0..0.5>]
                  [--enable-mcp-stdio] [--no-mcp] [--mcp-config <path>] [--tool-timeout-ms <ms>]
+                 [--mmproj <path>] [--vision <auto|on|off|gpu|cpu>] [--image-min-tokens <n>] [--image-max-tokens <n>]
+                 [--image-gen-bin <path>] [--image-gen-model <path>] [--image-gen-dir <dir>] [--image-gen-steps <n>] [--image-gen-cfg <f>]
+                 [--gpus <ids>] [--split-mode <layer|row|none>] [--main-gpu <id>] [--layer-split <auto|cuts>]
+                 [--tensor-split <f1,f2,...>] [--peer-device] [--pipeline-windows <n>] [--prefill-gpu <id>] [--decode-gpu <id>]
+                 [--tier <compact|balanced|ultra>] [--provider <auto|unsloth|official|bartowski|mlx>]
+                 [--kv-spill-dir <dir>] [--kv-spill-max-mib <mib>]
+                 [--moe-adapt-mid] [--moe-arena-pin-gib <gib>] [--moe-coactivation-path <file.phca>] [--no-moe-coactivation]
+                 [--prefill-skip-tail-layers <n>]
+                 [--sessions-dir <dir>] [--auto-compact] [--compact-threshold <0.5..0.98>] [--compact-reasoning-effort <off|low|medium|high>]
+                 [--skills-dir <dir>] [--auto-skills] [--no-skills] [--safety-gate <path>] [--safety-gate-timeout-ms <ms>]
+                 [--profile <name|path>] [--save-profile <name>] [--set <KEY=VALUE>] [--plan] [--json] [--daemon] [--log-file <path>]
   Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
   Phollama chat [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
@@ -820,6 +831,15 @@ Endpoints served by `Phollama serve`:
   POST /v1/tokenize                Token count & token IDs
   GET  /v1/tools                   List Web, Local Workspace, and MCP tool definitions + capabilities
   POST /v1/tools/execute           Execute a server-side Web, Local Workspace, Shell, or MCP tool
+  GET  /v1/skills                  List discovered local SKILL.md catalogs
+  POST /v1/skills/match            Rank matching skills for a prompt
+  GET/POST /v1/sessions            List or create disk-backed chat sessions (also GET/DELETE /v1/sessions/<id>)
+  POST /v1/sessions/<id>/branch    Fork a new session branch from an existing session
+  POST /v1/compact                 Summarize earlier turns to free context (alias /v1/sessions/compact)
+  GET  /v1/workspace/files         List workspace files and deliverables
+  GET  /v1/workspace/file          Read a workspace file preview
+  POST /v1/images/generations      Generate an image via configured image-gen backend
+  GET  /v1/artifacts/<name>        Serve generated image/artifact files
   GET/POST /v1/mcp/servers         List or connect MCP servers (Streamable HTTP/SSE & stdio)
   POST /v1/mcp/servers/<id>/refresh  Refresh tools from a connected MCP server
   DELETE /v1/mcp/servers/<id>      Disconnect and remove an MCP server

@@ -6,10 +6,10 @@ This is the documentation hub for Phollama. The [README](../../README.md) covers
 
 ## Guides
 
-- [Usage](usage.md): Web UI, terminal chat, monitoring, client connections, HTTP API and network access.
+- [Usage](usage.md): Web UI, sessions, compaction, voice dictation, image generation, terminal chat, CLI workflows, monitoring, client connections and HTTP API.
 - [Model Fusion](model-fusion.md): `weight_merge`, `logit_ensemble`, `proxy_tuning`, `think_relay` and `moa`.
-- [Model and memory settings](model-settings.md): MoE quantization, caches, KV cache, speculative decoding and PHOTON conversion.
-- [Updating and other platforms](platforms.md): updates, Windows, source builds and Docker.
+- [Model and memory settings](model-settings.md): MoE quantization, anti-loop defaults, caches, vision, multi-GPU, tiers, profiles, KV spill, speculative decoding and PHOTON conversion.
+- [Updating and other platforms](platforms.md): updates, Windows, CUDA/HIP/SYCL/Vulkan source builds and Docker.
 
 ## Technical and project documents
 

@@ -94,7 +94,9 @@ Exposed tools: `phollama_status`, `phollama_list_models`, `phollama_doctor`, `ph
 
 Place `SKILL.md` files (YAML frontmatter `name`, `description`, `triggers`, `tools`) in `~/.phollama/skills`, `<tools_root>/.phollama/skills`, or pass `--skills-dir <dir>`. Query them via `GET /v1/skills` and `POST /v1/skills/match`, or inject top matches automatically with `--auto-skills` (or `"x_enable_skills": true`).
 
-To apply a custom policy before tool execution, pass `--safety-gate scripts/phollama-safety-gate.mjs` (or set `PHOLLAMA_SAFETY_GATE`). The gate receives JSON on stdin and returns `{ "decision": "allow"|"readonly"|"require_approval"|"deny", "reason": "..." }`. Any crash, timeout, or invalid JSON fails closed with HTTP 403.
+To apply a custom policy before tool execution, pass `--safety-gate scripts/phollama-safety-gate.mjs` (or set `PHOLLAMA_SAFETY_GATE`), optionally tuning timeout with `--safety-gate-timeout-ms <ms>`. The gate receives JSON on stdin and returns `{ "decision": "allow"|"readonly"|"require_approval"|"deny", "reason": "..." }`. Any crash, timeout, or invalid JSON fails closed with HTTP 403.
+
+For long coding agent sessions, call `POST /v1/compact` (alias `/v1/sessions/compact`) explicitly or start the server with `--auto-compact --compact-threshold 0.85 --compact-reasoning-effort off|low|medium|high` (or pass `"x_auto_compact": true` per request) to summarize earlier turns while preserving recent context.
 
 ## Agentic Acceleration (Entity Grounding, Speculative Read-Only Tools & Modular KV)
 

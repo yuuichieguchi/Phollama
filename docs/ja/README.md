@@ -6,10 +6,10 @@ Phollama のドキュメントの入口です。インストールとクイッ�
 
 ## ガイド
 
-- [使い方](usage.md): Web UI、ターミナルでの会話、監視、クライアントとの接続、HTTP API、ネットワーク公開。
+- [使い方](usage.md): Web UI、セッション、コンテキスト圧縮、音声入力、画像生成、ターミナルでの会話、CLI ワークフロー、監視、クライアントとの接続、HTTP API。
 - [モデルの合体（Model Fusion）](model-fusion.md): `weight_merge`、`logit_ensemble`、`proxy_tuning`、`think_relay`、`moa`。
-- [モデルとメモリの設定](model-settings.md): MoE 量子化、キャッシュ、KV キャッシュ、投機デコーディング、PHOTON 変換。
-- [その他の環境と更新](platforms.md): 更新、Windows、ソースビルド、Docker。
+- [モデルとメモリの設定](model-settings.md): MoE 量子化、繰り返し防止既定値、キャッシュ、視覚入力、マルチ GPU、ティア、プロファイル、KV スピル、投機デコーディング、PHOTON 変換。
+- [その他の環境と更新](platforms.md): 更新、Windows、CUDA/HIP/SYCL/Vulkan ソースビルド、Docker。
 
 ## 技術資料とプロジェクト文書
 

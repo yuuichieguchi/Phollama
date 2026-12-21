@@ -6,16 +6,16 @@
 
 Start a server as described in the [Quick Start](../../README.md#quick-start), then open [http://127.0.0.1:11435/](http://127.0.0.1:11435/). Press Ctrl+C in the server terminal to stop it.
 
-- **Chat** streams responses, syncs threads to disk via `/v1/sessions` (with browser `localStorage` fallback), supports text and image attachments, browser Web Speech voice dictation, per-message **Rewind** (with Undo banner) and **Branch**, and manual/auto context **Compact** (with separate compaction reasoning effort `off`/`low`/`medium`/`high`). Expand the reasoning panel, preview HTML, SVG and JavaScript in a sandboxed frame, or inspect workspace files and generated artifacts in the collapsible **Workspace & Deliverables** sidebar.
+- **Chat** streams responses, syncs threads to disk via `/v1/sessions` (with browser `localStorage` fallback), supports text and multimodal image attachments, browser Web Speech voice dictation (with Voice Language selector in HUD Controls), hover-only per-message icon actions (**Copy**, **Rewind** with Undo banner, **Branch**, **Regenerate**), and streaming manual/auto context **Compact** (live progress card, single consolidated summary card, Auto-compact toggle, and separate compaction reasoning effort `off`/`low`/`medium`/`high`). Expand the reasoning panel, preview HTML, SVG and JavaScript in a sandboxed frame, or inspect workspace files, generated artifacts, and loaded `SKILL.md` skills in the collapsible **Workspace & Deliverables** sidebar and Tools panel.
 - **Models** shows the local hardware profile, estimated memory fit and download progress. Downloads require network access and a build with libcurl.
 - **Arena** compares two models side by side. Register both with `Phollama serve --model ./a.gguf --model ./b.gguf` and select them in Arena.
 - **Fusion** opens Model Fusion Studio to combine multiple models via on-the-fly weight merging (`linear` / `slerp`), token-level logit fusion / Proxy Tuning, Think Relay, or Mixture-of-Agents. See [Model Fusion](model-fusion.md).
-- **Thinking Budget** controls reasoning. Answer Room reserves tokens for the final response. The telemetry panel shows memory use, active slots, cache hits and draft acceptance.
+- **Controls & Telemetry** provides Thinking Budget, Answer Room, a 2x2 sampling grid (`Temp`, `Max Tok`, `Rep Pen`, `Pres Pen`), Voice Language, Auto-compact, and Compaction Effort. The telemetry panel shows memory use, active slots, cache hits and draft acceptance.
 - **Connect Agents** provides client configuration examples. Use `--no-ui` to disable the Web UI.
 
 ## Terminal chat and monitoring
 
-For a terminal session, run `Phollama run /path/to/model.gguf`. Add `-p "Explain this algorithm."` for a single request. To reuse a running server, open a second terminal and run `Phollama chat`. Use `/clear` to reset the conversation and `/exit` to quit.
+For a terminal session, run `Phollama run /path/to/model.gguf`. Add `-p "Explain this algorithm."` for a single request. To reuse a running server, open a second terminal and run `Phollama chat`. In `Phollama chat`, use `/compact [off|low|medium|high]` to summarize earlier turns, `/clear` to reset the conversation, and `/exit` to quit.
 
 ```sh
 # Terminal 1
@@ -46,7 +46,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Ollama clients | `/api/chat` and `/api/tags` with `serve --ollama-compat` |
 | Model management | `GET /v1/models`, `GET /v1/catalog`, `POST /v1/models/pull`, `POST /v1/models/fusion`, `POST /v1/models/fusion/delete` |
 | Tools & MCP | `GET /v1/tools`, `POST /v1/tools/execute`, `GET /v1/mcp/servers`, `POST /v1/mcp/servers`, `GET /v1/skills`, `POST /v1/skills/match` |
-| Sessions, Workspace & Media | `GET/POST /v1/sessions`, `GET/DELETE /v1/sessions/<id>`, `POST /v1/sessions/<id>/branch`, `POST /v1/compact`, `GET /v1/workspace/files`, `GET /v1/workspace/file`, `POST /v1/images/generations`, `GET /v1/artifacts/<name>` |
+| Sessions, Workspace & Media | `GET/POST /v1/sessions`, `GET/DELETE /v1/sessions/<id>`, `POST /v1/sessions/<id>/branch`, `POST /v1/compact` (alias `/v1/sessions/compact`), `GET /v1/workspace/files`, `GET /v1/workspace/file`, `POST /v1/images/generations`, `GET /v1/artifacts/<name>` |
 | Monitoring | `GET /ready`, `GET /metrics`, `GET /v1/telemetry` |
 
 ## CLI Workflow Commands
