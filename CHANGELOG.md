@@ -2,6 +2,19 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.14.0] - 2026-12-21
+
+- **Multi-Model Fusion Studio (5 Fusion Modes across CLI, HTTP API, and Embedded Web UI)**:
+  - **`weight_merge` (`linear` / `slerp`)**: Added load-time streaming weight interpolation across GGUF, HuggingFace SafeTensors directories, and Ollama manifests (`load_merged_model_native` with 8-thread parallel row dequantization, SLERP/Linear interpolation, and target quantization) with zero intermediate disk files, running at single-model speed and memory footprint.
+  - **`logit_ensemble` & `proxy_tuning`**: Added token-level log-softmax and raw-logit probability fusion across same-tokenizer models (`LogitFusionEngine`), supporting weighted ensembles and 3-model Proxy Tuning (`Base + alpha * (Expert - SmallBase)`) with optional GBNF grammar constraints, Thinking Budget enforcement, and stop-sequence holdback flushing on EOG.
+  - **`think_relay` & `moa` (Mixture-of-Agents)**: Added cross-architecture multi-stage orchestration (`OrchestratedFusionEngine`) where each stage uses its own native tokenizer and chat template, relaying Stage 1 `<think>...</think>` reasoning into a Stage 2 Writer (`think_relay`, adapting automatically to both thinking and non-thinking Writers) or synthesizing independent Proposer drafts through an Aggregator (`moa`) with stateful stream-level `<think>` tag filtering.
+  - **CLI, HTTP API & Embedded Web UI**: Added `--fusion`, `--fusion-model`, `--fusion-weights`, `--merge-method`, `--slerp-t`, `--proxy-alpha`, `--fusion-raw-logits`, `--aggregator-model`, `--moa-proposer-tokens`, and `--fusion-alias` across `serve`, `run`, `inspect`, and `bench`; added `POST /v1/models/fusion`, `POST /v1/models/fusion/delete`, `DELETE /v1/models/<id>`, and inline `"fusion"` request support on `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, and `/api/chat`; and added the **Model Fusion Studio** modal in the embedded Web UI with live merge progress telemetry (`1%` to `99%`), transient fusion HUD decode throughput tracking, and 5-mode Web UI demo tour recording (`--fusion-tour`).
+  - **Multi-Model Default KV Sizing & SSE Error Propagation**: Defaulted multi-model `Phollama serve` / `ModelRegistry` launches (when `--parallel` and `--ctx-size` are unset) to single-slot `4096`-token KV cache per model to prevent UMA exhaustion during 3-model fusion, added `try/catch` SSE error emission across `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, and `/api/chat`, surfaced SSE errors in Web UI with final state re-rendering, used live server `telemetryCtx` for the context-window hint, and passed live `cancel_flag` pointers into `LlamaEngine::eval_next_logits`.
+- **`Phollama pull` Single-Line Progress Bar & HTTP 302 Redirect Fix**:
+  - Replaced multi-line TTY download progress logs with an in-place `\r\x1b[2K` progress bar fitted to terminal width while keeping 10%-step milestone lines for non-TTY output.
+  - Suppressed `libcurl` progress callbacks while `HTTP_CODE` is `3xx` (`src/pull.cpp`) so HuggingFace HTTP 302 redirect bodies (`~1.10 KiB`) no longer emit a false `100%` line before the real model download begins.
+  - Matched CLI `Phollama run --chat --reasoning-budget 0` with `HttpServer` by closing ChatML `<think>\n\n</think>\n\n` prefill blocks cleanly, and eliminated single-line per-keystroke `<textarea>` resize reflows in the embedded Web UI (`autoResizePrompt`).
+
 ## [0.13.0] - 2026-12-20
 
 - **`--hyper-fast` Lossless DFlash-2 Speculative Decoding (`Muse-Glimmer-1.5-30B`)**:
