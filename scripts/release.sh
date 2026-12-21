@@ -247,8 +247,8 @@ if [ "${MODE}" = "--publish" ]; then
 fi
 
 echo "==> Packaging dist/${MAC_PKG}..."
-cp build/Phollama README.md LICENSE CHANGELOG.md dist/stage/
-tar -C dist/stage -czf "dist/${MAC_PKG}" Phollama README.md LICENSE CHANGELOG.md
+cp build/Phollama LICENSE CHANGELOG.md dist/stage/
+tar -C dist/stage -czf "dist/${MAC_PKG}" Phollama LICENSE CHANGELOG.md
 rm -rf dist/stage
 (cd dist && shasum -a 256 "${MAC_PKG}" > "${MAC_SUMS}")
 (cd dist && shasum -a 256 -c "${MAC_SUMS}")
@@ -280,7 +280,7 @@ if ! grep -qE '^[0-9a-f]{64}  phollama-windows-x86_64\.zip$' "dist/${WIN_SUMS}";
 fi
 
 WIN_ZIP_LIST="$(unzip -Z1 "dist/${WIN_PKG}")"
-for expected_entry in Phollama.exe README.md LICENSE LICENSE-llama.cpp LICENSE-curl LICENSE-LLVM; do
+for expected_entry in Phollama.exe LICENSE LICENSE-llama.cpp LICENSE-curl LICENSE-LLVM; do
     if ! printf '%s\n' "${WIN_ZIP_LIST}" | grep -Fxq "${expected_entry}"; then
         echo "ERROR: Missing '${expected_entry}' in dist/${WIN_PKG}" >&2
         exit 1
@@ -335,7 +335,6 @@ verify_linux_cuda_artifact() {
         lib/libcudart.so.12 \
         lib/libcublas.so.12 \
         lib/libcublasLt.so.12 \
-        README.md \
         LICENSE \
         CHANGELOG.md \
         LICENSE-llama.cpp; do
@@ -388,7 +387,6 @@ verify_windows_cuda_artifact() {
         cudart64_12.dll \
         cublas64_12.dll \
         cublasLt64_12.dll \
-        README.md \
         LICENSE \
         CHANGELOG.md \
         LICENSE-llama.cpp \

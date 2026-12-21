@@ -207,7 +207,6 @@ jobs:
             cudart64_12.dll \
             cublas64_12.dll \
             cublasLt64_12.dll \
-            README.md \
             LICENSE \
             CHANGELOG.md \
             LICENSE-llama.cpp \

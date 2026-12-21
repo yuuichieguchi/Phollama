@@ -1,0 +1,41 @@
+[English](platforms.md) · [日本語](../ja/platforms.md) · [简体中文](../zh-CN/platforms.md) | [← README](../../README.md) · [Docs Index](README.md)
+
+# Updating and other platforms
+
+## Apple Silicon macOS & Linux x86-64
+
+Use the [Installation](../../README.md#installation) command. If it prints an instruction to update `PATH`, run that command before starting Phollama. Set `PHOLLAMA_VERSION` or `PHOLLAMA_INSTALL_DIR` to override the release or installation directory.
+
+Run `Phollama update --check` to check for a new version and `Phollama update` to install it (supported on Apple Silicon macOS and prebuilt Linux x86_64 CUDA). Restart running servers to use the new executable.
+
+On Linux x86_64, the prebuilt CUDA 12 archive bundles `libcudart.so.12`, `libcublas.so.12`, and `libcublasLt.so.12`, so only a CUDA 12 compatible NVIDIA driver is required (no CUDA Toolkit). `install.sh` places the binary in `${INSTALL_DIR}` and the runtime libraries in the sibling `lib/phollama/` directory (or `${INSTALL_DIR}/lib/` for non-`bin` directories).
+
+## Windows x86-64
+
+Use the [Installation](../../README.md#installation) PowerShell command. When an NVIDIA GPU driver is detected and the release includes the CUDA 12 package (`phollama-windows-x86_64-cuda.zip`, driver-only, no CUDA Toolkit required), `install.ps1` selects it automatically; otherwise it installs the CPU package. Set `$env:PHOLLAMA_BACKEND = 'cuda'` or `'cpu'` to override, and close Phollama before rerunning the installer to update.
+
+See [Windows build and testing](../WINDOWS.md) to build CPU or CUDA executables from source.
+
+## Linux and macOS source builds
+
+Install Git, Make, CMake 3.20 or newer, a C++20 compiler and the libcurl development files. Clone with submodules to include llama.cpp.
+
+```sh
+git clone --recursive https://github.com/yuuichieguchi/Phollama.git
+cd Phollama
+make -j
+make test
+./build/Phollama --version
+```
+
+For NVIDIA CUDA builds on Linux (requires CUDA Toolkit), pass `CUDA=1`:
+
+```sh
+make CUDA=1 -j
+```
+
+For a PHOTON-only build, use `make photon-only` and `make test-photon-only`.
+
+## Docker
+
+From a recursive checkout, put models in `~/.phollama/models` (or set `PHOLLAMA_MODELS`) and run `docker compose up --build -d`. The [Compose configuration](../../docker-compose.yml) mounts that directory at `/models` and publishes port 11435 on the host loopback interface.

@@ -15,7 +15,6 @@ $requiredFiles = @(
     @{ Src = (Join-Path $appDir 'cudart64_12.dll'); Dst = 'cudart64_12.dll' },
     @{ Src = (Join-Path $appDir 'cublas64_12.dll'); Dst = 'cublas64_12.dll' },
     @{ Src = (Join-Path $appDir 'cublasLt64_12.dll'); Dst = 'cublasLt64_12.dll' },
-    @{ Src = (Join-Path $repoRoot 'README.md'); Dst = 'README.md' },
     @{ Src = (Join-Path $repoRoot 'LICENSE'); Dst = 'LICENSE' },
     @{ Src = (Join-Path $repoRoot 'CHANGELOG.md'); Dst = 'CHANGELOG.md' },
     @{ Src = (Join-Path $repoRoot 'third_party/llama.cpp/LICENSE'); Dst = 'LICENSE-llama.cpp' },

@@ -186,7 +186,6 @@ jobs:
             lib/libcudart.so.12 \
             lib/libcublas.so.12 \
             lib/libcublasLt.so.12 \
-            README.md \
             LICENSE \
             CHANGELOG.md \
             LICENSE-llama.cpp; do

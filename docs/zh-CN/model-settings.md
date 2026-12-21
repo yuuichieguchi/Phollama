@@ -1,0 +1,36 @@
+[English](../en/model-settings.md) · [日本語](../ja/model-settings.md) · [简体中文](model-settings.md) | [← README](../../README.zh-CN.md) · [文档索引](README.md)
+
+# 模型与内存设置
+
+运行 `Phollama --help` 可查看完整的选项列表。下列设置的效果取决于模型和后端。
+
+| 目标 | 选项 |
+| --- | --- |
+| 降低受支持 MoE 模型的内存占用 | `--moe-quant auto` 会根据内存选择专家量化方式。`--fast` 还会量化稠密权重。量化可能影响输出质量。 |
+| 将专家保留在 CPU 并使用 GPU 缓存 | `--cpu-moe --moe-cache-mib 4096` |
+| 缓存感知的 MoE 路由（实验性） | `--moe-cache-aware` 在大型 MoE 模型上启用带保护的 L1/L2 缓存感知专家路由，同时在边缘层保持精确路由（默认关闭）。 |
+| 减小 KV 缓存大小 | `--cache-type-k q8_0 --cache-type-v q4_0` |
+| 跨重启复用提示词前缀 | `--kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096` |
+| 同时处理多个请求 | `--parallel 4 --ctx-size 32768` 会增加上下文所需的内存（`serve` 默认使用 `--parallel 4`；在 4 到 8 GiB 显存的 GPU 上，可指定 `--parallel 1` 以最小化 KV 缓存显存）。 |
+| 用配套的 DFlash-2 加速 `Muse-Glimmer-1.5-30B` | `--hyper-fast` 会应用 Q4_0 稠密量化、Q8_0 KV 缓存和单槽位 UMA 默认值，并自动配对官方 DFlash-2 草稿模型（使用本地的 `Muse-Glimmer-1.5-30B-assistant` 目录，或将 INT4 草稿 GGUF 下载到 `~/.phollama/drafts/`）。 |
+| 尝试投机解码 | 对重复文本使用 `--spec-ngram`，对兼容的草稿模型使用 `--draft-model ./draft.gguf`。收益取决于工作负载和验证开销。 |
+
+例如，要在使用持久化 KV 缓存的同时提供一个模型目录，请运行：
+
+```sh
+Phollama serve --models-dir ~/.phollama/models --parallel 2 \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 --tui
+```
+
+## PHOTON 转换
+
+可选的 PyTorch 导出步骤需要 Python 以及[导出脚本](../../scripts/export_pytorch_to_safetensors.py)中列出的依赖。
+
+```sh
+python3 scripts/export_pytorch_to_safetensors.py \
+  --checkpoint path/to/photon_weights.pt --config path/to/config.json \
+  --tokenizer path/to/tokenizer.json --out-dir ./photon_hf_dir
+Phollama convert --in ./photon_hf_dir --out ./photon-model-q8.phuf --quant q8_0
+Phollama run ./photon-model-q8.phuf --mode hiergen -p "Explain hierarchical context compression."
+```

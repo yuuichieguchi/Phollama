@@ -68,7 +68,6 @@ for req_file in \
     "${LIB_DIR}/libcudart.so.12" \
     "${LIB_DIR}/libcublas.so.12" \
     "${LIB_DIR}/libcublasLt.so.12" \
-    README.md \
     LICENSE \
     CHANGELOG.md \
     third_party/llama.cpp/LICENSE; do
@@ -111,7 +110,7 @@ cp "${LIB_DIR}/libcudart.so.12" "${STAGE_DIR}/lib/libcudart.so.12"
 cp "${LIB_DIR}/libcublas.so.12" "${STAGE_DIR}/lib/libcublas.so.12"
 cp "${LIB_DIR}/libcublasLt.so.12" "${STAGE_DIR}/lib/libcublasLt.so.12"
 chmod 644 "${STAGE_DIR}/lib/"*.so*
-cp README.md LICENSE CHANGELOG.md "${STAGE_DIR}/"
+cp LICENSE CHANGELOG.md "${STAGE_DIR}/"
 cp third_party/llama.cpp/LICENSE "${STAGE_DIR}/LICENSE-llama.cpp"
 
 echo "==> Creating dist/${PKG}..."
@@ -120,7 +119,6 @@ tar -C "${STAGE_DIR}" -czf "dist/${PKG}" \
     lib/libcudart.so.12 \
     lib/libcublas.so.12 \
     lib/libcublasLt.so.12 \
-    README.md \
     LICENSE \
     CHANGELOG.md \
     LICENSE-llama.cpp

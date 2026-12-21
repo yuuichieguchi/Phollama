@@ -1,0 +1,41 @@
+[English](../en/platforms.md) · [日本語](platforms.md) · [简体中文](../zh-CN/platforms.md) | [← README](../../README.ja.md) · [ドキュメント一覧](README.md)
+
+# その他の環境と更新
+
+## Apple Silicon macOS・Linux x86-64
+
+[インストール](../../README.ja.md#インストール)のコマンドを使います。`PATH` の更新を促すメッセージが表示された場合は、Phollama を起動する前にそのコマンドを実行してください。`PHOLLAMA_VERSION` または `PHOLLAMA_INSTALL_DIR` を設定すると、取得するリリースやインストール先を変更できます。
+
+新しいバージョンがあるかどうかは `Phollama update --check` で確認し、`Phollama update` で更新します（Apple Silicon macOS とビルド済みの Linux x86_64 CUDA で利用できます）。更新後は、起動中のサーバーを再起動して新しい実行ファイルを使ってください。
+
+Linux x86_64 のビルド済み CUDA 12 パッケージには `libcudart.so.12`、`libcublas.so.12`、`libcublasLt.so.12` が同梱されているため、必要なのは CUDA 12 対応の NVIDIA ドライバのみです（CUDA Toolkit は不要です）。`install.sh` は実行ファイルを `${INSTALL_DIR}` に、ランタイムライブラリを同階層の `lib/phollama/` ディレクトリに配置します（`bin` 以外のディレクトリでは `${INSTALL_DIR}/lib/` に配置します）。
+
+## Windows x86-64
+
+[インストール](../../README.ja.md#インストール)の PowerShell コマンドを使います。NVIDIA GPU ドライバが検出され、リリースに CUDA 12 パッケージ（`phollama-windows-x86_64-cuda.zip`、ドライバのみで CUDA Toolkit 不要）が含まれている場合は、[install.ps1](../../install.ps1) が自動的にそれを選択し、そうでなければ CPU 版をインストールします。`$env:PHOLLAMA_BACKEND = 'cuda'` または `'cpu'` を設定すると明示的に指定できます。更新するときは、Phollama を終了してからインストーラーを再実行してください。
+
+CPU 版や CUDA 版の実行ファイルをソースからビルドするには、[Windows 版のビルドとテスト](../WINDOWS.md)を参照してください。
+
+## Linux・macOS でのソースビルド
+
+Git、Make、CMake 3.20 以降、C++20 対応コンパイラ、libcurl の開発用ファイルを用意します。llama.cpp を含めるため、サブモジュールごとクローンします。
+
+```sh
+git clone --recursive https://github.com/yuuichieguchi/Phollama.git
+cd Phollama
+make -j
+make test
+./build/Phollama --version
+```
+
+Linux で NVIDIA CUDA 向けにビルドする場合（CUDA Toolkit が必要）は、`CUDA=1` を指定します。
+
+```sh
+make CUDA=1 -j
+```
+
+PHOTON のみのビルドには `make photon-only` と `make test-photon-only` を使います。
+
+## Docker
+
+サブモジュールを含めて取得したリポジトリで、モデルを `~/.phollama/models`（または `PHOLLAMA_MODELS`）に置き、`docker compose up --build -d` を実行します。[Compose 設定](../../docker-compose.yml)はそのディレクトリを `/models` にマウントし、ホストのループバックインターフェースでポート 11435 を公開します。
