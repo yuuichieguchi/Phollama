@@ -117,6 +117,7 @@ private:
     mutable SlotPhase phase_ = SlotPhase::Idle;
     mutable size_t cur_prompt_tokens_ = 0;
     mutable size_t cur_gen_tokens_ = 0;
+    mutable size_t cur_decode_tokens_ = 0;
     mutable std::chrono::steady_clock::time_point t_req_start_{};
     mutable std::chrono::steady_clock::time_point t_decode_start_{};
     mutable uint64_t total_requests_ = 0;

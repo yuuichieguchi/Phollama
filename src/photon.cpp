@@ -697,6 +697,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
 
     std::mt19937_64 rng(params.seed);
     size_t generated_count = 0;
+    size_t decoded_count = 0;
     bool stop_triggered = false;
     size_t peak_local_kv_bytes = 0;
 
@@ -861,6 +862,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         chosen_token = sample_logits(logits.data(), cfg_.vocab_size, params, rng);
                     }
 
+                    ++decoded_count;
                     if (!is_forced_wrapup && (chosen_token == tokenizer().eos_id() || chosen_token == tokenizer().im_end_id())) {
                         stop_triggered = true;
                         result.finish_reason = "stop";
@@ -1126,8 +1128,12 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
 
     auto t_end = std::chrono::steady_clock::now();
     result.stats.decode_ms =
-        std::chrono::duration<double, std::milli>(t_end - t_after_prefill).count();
+        (decoded_count > 0)
+            ? std::chrono::duration<double, std::milli>(t_end - t_after_prefill).count()
+            : 0.0;
     result.stats.completion_tokens = result.token_ids.size();
+    result.stats.decode_tokens = decoded_count;
+    result.stats.has_decode_tokens = true;
 
     size_t global_kv = 0;
     for (const auto& ec : enc_caches) global_kv += ec.memory_bytes();

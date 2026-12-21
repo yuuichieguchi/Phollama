@@ -2683,8 +2683,8 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
                 if (i < slot_t_after_prefill_.size() && slot_t_after_prefill_[i] != std::chrono::steady_clock::time_point{}) {
                     double ms = std::chrono::duration<double, std::milli>(now - slot_t_after_prefill_[i]).count();
                     s.decode_ms = ms;
-                    if (ms > 1.0 && s.generated_tokens > 0) {
-                        s.current_tok_per_sec = static_cast<double>(s.generated_tokens) * 1000.0 / ms;
+                    if (ms > 1.0 && s.decoded_tokens > 0) {
+                        s.current_tok_per_sec = static_cast<double>(s.decoded_tokens) * 1000.0 / ms;
                     }
                 }
             }
@@ -4810,10 +4810,17 @@ void LlamaEngine::scheduler_loop() const {
             }
             req->result.text = std::move(sl.emitted_text);
             auto t_end = std::chrono::steady_clock::now();
-            auto prefill_tp = sl.prefill_done ? sl.t_after_prefill : t_end;
+            const bool has_decode_phase =
+                sl.prefill_done &&
+                sl.decoded_count > 0 &&
+                sl.t_after_prefill != std::chrono::steady_clock::time_point{};
             req->result.stats.decode_ms =
-                std::chrono::duration<double, std::milli>(t_end - prefill_tp).count();
+                has_decode_phase
+                    ? std::chrono::duration<double, std::milli>(t_end - sl.t_after_prefill).count()
+                    : 0.0;
             req->result.stats.completion_tokens = req->result.token_ids.size();
+            req->result.stats.decode_tokens = sl.decoded_count;
+            req->result.stats.has_decode_tokens = true;
 
             if (!sl.mtp_deferred_toks.empty()) {
                 sl.mtp_deferred_toks.clear();
@@ -4900,7 +4907,7 @@ void LlamaEngine::scheduler_loop() const {
         if (!is_quiet_log() && !req->capture_logits_only && req->prompt.size() >= 64) {
             const double dec_s = req->result.stats.decode_ms / 1000.0;
             const size_t gen_toks = req->result.token_ids.size();
-            const double dec_tps = (dec_s > 0.0 && gen_toks > 0) ? (static_cast<double>(gen_toks) / dec_s) : 0.0;
+            const double dec_tps = req->result.stats.tokens_per_sec();
             const std::string& reason = !err_msg.empty()
                                             ? err_msg
                                             : (req->result.finish_reason.empty() ? std::string("stop") : req->result.finish_reason);
@@ -4927,9 +4934,9 @@ void LlamaEngine::scheduler_loop() const {
                 live_telemetry_.total_completion_tokens += req->result.token_ids.size();
                 live_telemetry_.total_drafted_tokens += req->result.stats.drafted_tokens;
                 live_telemetry_.total_accepted_draft_tokens += req->result.stats.accepted_draft_tokens;
-                if (req->result.stats.decode_ms > 0.0 && !req->result.token_ids.empty()) {
-                    live_telemetry_.last_decode_tps =
-                        static_cast<double>(req->result.token_ids.size()) * 1000.0 / req->result.stats.decode_ms;
+                const double dec_tps = req->result.stats.tokens_per_sec();
+                if (dec_tps > 0.0) {
+                    live_telemetry_.last_decode_tps = dec_tps;
                 }
             }
             size_t sidx = static_cast<size_t>(sl.seq_id);
@@ -5184,7 +5191,7 @@ void LlamaEngine::scheduler_loop() const {
 
     // Unified token emission + stop sequence + thinking budget tracker.
     // Returns true if the slot remains active, or false if the slot finished.
-    auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup) -> bool {
+    auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup, bool from_prefill = false) -> bool {
         auto req = sl.req;
         if (!req) return false;
         if (abort_requested_.load(std::memory_order_acquire)) {
@@ -5194,6 +5201,9 @@ void LlamaEngine::scheduler_loop() const {
         if (is_req_cancelled(req)) {
             finish_slot(sl, "Client disconnected");
             return false;
+        }
+        if (!from_prefill) {
+            ++sl.decoded_count;
         }
 
         if (!is_forced_wrapup && llama_vocab_is_eog(vocab_, tok_id)) {
@@ -5808,6 +5818,8 @@ void LlamaEngine::scheduler_loop() const {
                 sl.has_next_token = false;
                 sl.next_token = 0;
                 sl.generated_count = 0;
+                sl.decoded_count = 0;
+                sl.t_after_prefill = std::chrono::steady_clock::time_point{};
                 sl.last_emitted_tok = 0;
                 sl.stop_triggered = false;
                 uint32_t req_wanted_draft = effective_wanted_draft(*req);
@@ -5933,6 +5945,7 @@ void LlamaEngine::scheduler_loop() const {
                         st.n_pos = sl.n_pos;
                         st.n_ctx_slot = n_ctx_per_slot_;
                         st.generated_tokens = 0;
+                        st.decoded_tokens = 0;
                         st.max_tokens = req->params.max_tokens;
                         st.thinking_tokens = 0;
                         st.disk_kv_hit = used_disk_cache;
@@ -6631,7 +6644,7 @@ void LlamaEngine::scheduler_loop() const {
                 req->result.stats.prefill_ms =
                     std::chrono::duration<double, std::milli>(t_pf_end - sl.t_start).count();
                 snapshot_prefill_caches(sl, req->prompt, req->result.stats.cached_prompt_tokens);
-                sl.t_after_prefill = std::chrono::steady_clock::now();
+                sl.t_after_prefill = std::chrono::steady_clock::time_point{};
                 {
                     std::lock_guard<std::mutex> tl(telemetry_mutex_);
                     size_t sidx = static_cast<size_t>(sl.seq_id);
@@ -6646,9 +6659,10 @@ void LlamaEngine::scheduler_loop() const {
                         st.phase = SlotPhase::Decode;
                         st.prefill_done_tokens = req->prompt.size();
                         st.prefill_ms = req->result.stats.prefill_ms;
+                        st.decoded_tokens = 0;
                         st.current_tok_per_sec = 0.0;
                     }
-                    if (sidx < slot_t_after_prefill_.size()) slot_t_after_prefill_[sidx] = sl.t_after_prefill;
+                    if (sidx < slot_t_after_prefill_.size()) slot_t_after_prefill_[sidx] = std::chrono::steady_clock::time_point{};
                 }
                 if (prof_decode && sl.prof_steps > 0) {
             if (sl.prof_in_verify_step) {
@@ -6725,9 +6739,20 @@ void LlamaEngine::scheduler_loop() const {
                     bool alive = false;
                     {
                         std::lock_guard<std::mutex> lock(sched_mutex_);
-                        alive = emit_and_track_token(sl, first_forced, /*is_forced_wrapup=*/true);
+                        alive = emit_and_track_token(sl, first_forced, /*is_forced_wrapup=*/true, /*from_prefill=*/true);
                     }
                     if (alive) {
+                        sl.t_after_prefill = std::chrono::steady_clock::now();
+                        {
+                            std::lock_guard<std::mutex> tl(telemetry_mutex_);
+                            size_t sidx = static_cast<size_t>(sl.seq_id);
+                            if (sidx < live_telemetry_.slots.size()) {
+                                auto& st = live_telemetry_.slots[sidx];
+                                st.generated_tokens = sl.generated_count;
+                                st.decoded_tokens = sl.decoded_count;
+                            }
+                            if (sidx < slot_t_after_prefill_.size()) slot_t_after_prefill_[sidx] = sl.t_after_prefill;
+                        }
                         sl.has_next_token = true;
                         sl.next_token = first_forced;
                     }
@@ -6768,9 +6793,20 @@ void LlamaEngine::scheduler_loop() const {
                 bool alive = false;
                 {
                     std::lock_guard<std::mutex> lock(sched_mutex_);
-                    alive = emit_and_track_token(sl, next_id, /*is_forced_wrapup=*/false);
+                    alive = emit_and_track_token(sl, next_id, /*is_forced_wrapup=*/false, /*from_prefill=*/true);
                 }
                 if (alive) {
+                    sl.t_after_prefill = std::chrono::steady_clock::now();
+                    {
+                        std::lock_guard<std::mutex> tl(telemetry_mutex_);
+                        size_t sidx = static_cast<size_t>(sl.seq_id);
+                        if (sidx < live_telemetry_.slots.size()) {
+                            auto& st = live_telemetry_.slots[sidx];
+                            st.generated_tokens = sl.generated_count;
+                            st.decoded_tokens = sl.decoded_count;
+                        }
+                        if (sidx < slot_t_after_prefill_.size()) slot_t_after_prefill_[sidx] = sl.t_after_prefill;
+                    }
                     sl.has_next_token = true;
                     sl.next_token = next_id;
                     prefetch_ple_for_slot_next_token(sl);
@@ -6867,6 +6903,27 @@ void LlamaEngine::scheduler_loop() const {
                         sl.has_next_token = true;
                         sl.next_token = next_forced;
                         prefetch_ple_for_slot_next_token(sl);
+                    }
+                }
+                if (sl.req) {
+                    std::lock_guard<std::mutex> tl(telemetry_mutex_);
+                    size_t sidx = static_cast<size_t>(sl.seq_id);
+                    if (sidx < live_telemetry_.slots.size()) {
+                        auto& st = live_telemetry_.slots[sidx];
+                        st.n_pos = sl.n_pos;
+                        st.generated_tokens = sl.generated_count;
+                        st.decoded_tokens = sl.decoded_count;
+                        st.thinking_tokens = sl.thinking_tokens;
+                        if (sl.t_after_prefill != std::chrono::steady_clock::time_point{}) {
+                            double dms = std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - sl.t_after_prefill)
+                                             .count();
+                            st.decode_ms = dms;
+                            if (dms > 1.0 && sl.decoded_count > 0) {
+                                st.current_tok_per_sec = static_cast<double>(sl.decoded_count) * 1000.0 / dms;
+                                live_telemetry_.last_decode_tps = st.current_tok_per_sec;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -7317,16 +7374,19 @@ void LlamaEngine::scheduler_loop() const {
                     auto& st = live_telemetry_.slots[sidx];
                     st.n_pos = sl.n_pos;
                     st.generated_tokens = sl.generated_count;
+                    st.decoded_tokens = sl.decoded_count;
                     st.thinking_tokens = sl.thinking_tokens;
                     st.drafted_tokens = sl.req->result.stats.drafted_tokens;
                     st.accepted_draft_tokens = sl.req->result.stats.accepted_draft_tokens;
-                    double dms = std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now() - sl.t_after_prefill)
-                                     .count();
-                    st.decode_ms = dms;
-                    if (dms > 1.0 && sl.generated_count > 0) {
-                        st.current_tok_per_sec = static_cast<double>(sl.generated_count) * 1000.0 / dms;
-                        live_telemetry_.last_decode_tps = st.current_tok_per_sec;
+                    if (sl.t_after_prefill != std::chrono::steady_clock::time_point{}) {
+                        double dms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - sl.t_after_prefill)
+                                         .count();
+                        st.decode_ms = dms;
+                        if (dms > 1.0 && sl.decoded_count > 0) {
+                            st.current_tok_per_sec = static_cast<double>(sl.decoded_count) * 1000.0 / dms;
+                            live_telemetry_.last_decode_tps = st.current_tok_per_sec;
+                        }
                     }
                 }
             }

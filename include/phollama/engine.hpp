@@ -65,6 +65,8 @@ struct GenerationStats {
     size_t prompt_tokens = 0;
     size_t cached_prompt_tokens = 0;
     size_t completion_tokens = 0;
+    size_t decode_tokens = 0;
+    bool has_decode_tokens = false;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     size_t global_kv_bytes = 0;
@@ -92,8 +94,14 @@ struct GenerationStats {
     size_t modular_kv_chunks_matched = 0;
     size_t modular_kv_reused_tokens = 0;
     size_t modular_kv_recomputed_tokens = 0;
+
+    size_t effective_decode_tokens() const {
+        return has_decode_tokens ? decode_tokens : completion_tokens;
+    }
+
     double tokens_per_sec() const {
-        return (decode_ms > 0.0) ? (static_cast<double>(completion_tokens) * 1000.0 / decode_ms) : 0.0;
+        const size_t n_dec = effective_decode_tokens();
+        return (decode_ms > 0.0 && n_dec > 0) ? (static_cast<double>(n_dec) * 1000.0 / decode_ms) : 0.0;
     }
 
     double draft_acceptance_rate() const {

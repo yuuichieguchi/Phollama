@@ -114,6 +114,7 @@ JsonObject slot_to_json(const SlotTelemetry& s) {
     o["n_pos"] = s.n_pos;
     o["n_ctx_slot"] = static_cast<uint64_t>(s.n_ctx_slot);
     o["generated_tokens"] = static_cast<uint64_t>(s.generated_tokens);
+    o["decoded_tokens"] = static_cast<uint64_t>(s.decoded_tokens);
     o["max_tokens"] = static_cast<uint64_t>(s.max_tokens);
     o["thinking_tokens"] = s.thinking_tokens;
     o["disk_kv_hit"] = s.disk_kv_hit;
@@ -136,6 +137,7 @@ SlotTelemetry slot_from_json(const JsonValue& v) {
     s.n_pos = static_cast<size_t>(std::max<int64_t>(0, v.at_or_null("n_pos").as_int(0)));
     s.n_ctx_slot = static_cast<uint32_t>(std::max<int64_t>(0, v.at_or_null("n_ctx_slot").as_int(0)));
     s.generated_tokens = static_cast<uint32_t>(std::max<int64_t>(0, v.at_or_null("generated_tokens").as_int(0)));
+    s.decoded_tokens = static_cast<uint32_t>(std::max<int64_t>(0, v.at_or_null("decoded_tokens").as_int(0)));
     s.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, v.at_or_null("max_tokens").as_int(0)));
     s.thinking_tokens = static_cast<size_t>(std::max<int64_t>(0, v.at_or_null("thinking_tokens").as_int(0)));
     s.disk_kv_hit = v.at_or_null("disk_kv_hit").as_bool(false);
@@ -267,6 +269,7 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
         ro["prompt_tokens"] = r.prompt_tokens;
         ro["cached_prompt_tokens"] = r.cached_prompt_tokens;
         ro["completion_tokens"] = r.completion_tokens;
+        ro["decode_tokens"] = r.decode_tokens;
         ro["thinking_tokens"] = r.thinking_tokens;
         ro["disk_kv_hit"] = r.disk_kv_hit;
         ro["radix_hit"] = r.radix_hit;
@@ -410,6 +413,7 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         r.prompt_tokens = static_cast<size_t>(std::max<int64_t>(0, rv.at_or_null("prompt_tokens").as_int(0)));
         r.cached_prompt_tokens = static_cast<size_t>(std::max<int64_t>(0, rv.at_or_null("cached_prompt_tokens").as_int(0)));
         r.completion_tokens = static_cast<size_t>(std::max<int64_t>(0, rv.at_or_null("completion_tokens").as_int(0)));
+        r.decode_tokens = static_cast<size_t>(std::max<int64_t>(0, rv.at_or_null("decode_tokens").as_int(0)));
         r.thinking_tokens = static_cast<size_t>(std::max<int64_t>(0, rv.at_or_null("thinking_tokens").as_int(0)));
         r.disk_kv_hit = rv.at_or_null("disk_kv_hit").as_bool(false);
         r.radix_hit = rv.at_or_null("radix_hit").as_bool(false);

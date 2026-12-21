@@ -127,6 +127,7 @@ private:
         std::string emitted_text;
         std::string raw_generated;
         uint32_t generated_count = 0;
+        uint32_t decoded_count = 0;
         int32_t last_emitted_tok = 0;
         bool stop_triggered = false;
         uint32_t adaptive_draft_cap = 0;

@@ -880,12 +880,13 @@ EngineTelemetry LogitFusionEngine::telemetry_snapshot() const {
             sl.phase = phase_;
             sl.prompt_tokens = cur_prompt_tokens_;
             sl.generated_tokens = cur_gen_tokens_;
+            sl.decoded_tokens = static_cast<uint32_t>(cur_decode_tokens_);
             if (phase_ == SlotPhase::Prefill && t_req_start_ != std::chrono::steady_clock::time_point{}) {
                 sl.prefill_ms = std::chrono::duration<double, std::milli>(now - t_req_start_).count();
             } else if (phase_ == SlotPhase::Decode && t_decode_start_ != std::chrono::steady_clock::time_point{}) {
                 sl.decode_ms = std::chrono::duration<double, std::milli>(now - t_decode_start_).count();
-                if (sl.decode_ms > 1.0 && cur_gen_tokens_ > 0) {
-                    sl.current_tok_per_sec = static_cast<double>(cur_gen_tokens_) * 1000.0 / sl.decode_ms;
+                if (sl.decode_ms > 1.0 && cur_decode_tokens_ > 0) {
+                    sl.current_tok_per_sec = static_cast<double>(cur_decode_tokens_) * 1000.0 / sl.decode_ms;
                     t.last_decode_tps = sl.current_tok_per_sec;
                 }
             }
@@ -1010,6 +1011,8 @@ GenerationResult LogitFusionEngine::generate(
 
     const auto t_start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point t_after_prefill = t_start;
+    bool prefill_recorded = false;
+    size_t decode_toks = 0;
 
     {
         std::lock_guard<std::mutex> lk(telem_mtx_);
@@ -1017,6 +1020,7 @@ GenerationResult LogitFusionEngine::generate(
         phase_ = SlotPhase::Prefill;
         cur_prompt_tokens_ = ctx.size();
         cur_gen_tokens_ = 0;
+        cur_decode_tokens_ = 0;
         t_req_start_ = t_start;
         t_decode_start_ = std::chrono::steady_clock::time_point{};
     }
@@ -1029,6 +1033,7 @@ GenerationResult LogitFusionEngine::generate(
             self->phase_ = SlotPhase::Idle;
             self->cur_prompt_tokens_ = 0;
             self->cur_gen_tokens_ = 0;
+            self->cur_decode_tokens_ = 0;
             self->t_req_start_ = std::chrono::steady_clock::time_point{};
             self->t_decode_start_ = std::chrono::steady_clock::time_point{};
             ++self->total_requests_;
@@ -1191,6 +1196,7 @@ GenerationResult LogitFusionEngine::generate(
         }
 
         if (step == 0) {
+            prefill_recorded = true;
             t_after_prefill = std::chrono::steady_clock::now();
             result.stats.prefill_ms =
                 std::chrono::duration<double, std::milli>(t_after_prefill - t_start).count();
@@ -1204,6 +1210,10 @@ GenerationResult LogitFusionEngine::generate(
             if (result.stats.prefill_ms > 0.0 && new_prompt_toks > 0) {
                 last_prefill_tps_ = static_cast<double>(new_prompt_toks) * 1000.0 / result.stats.prefill_ms;
             }
+        } else {
+            ++decode_toks;
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            cur_decode_tokens_ = decode_toks;
         }
 
         if (!is_forced && engines_[0]->is_eog_token(next_tok)) {
@@ -1312,13 +1322,17 @@ GenerationResult LogitFusionEngine::generate(
         result.finish_reason = "length";
     }
     const auto t_end = std::chrono::steady_clock::now();
-    if (result.token_ids.empty()) {
+    if (!prefill_recorded) {
         result.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        result.stats.decode_ms = 0.0;
+    } else if (decode_toks == 0) {
         result.stats.decode_ms = 0.0;
     } else {
         result.stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_after_prefill).count();
     }
     result.stats.completion_tokens = result.token_ids.size();
+    result.stats.decode_tokens = decode_toks;
+    result.stats.has_decode_tokens = true;
     result.text = std::move(emitted_text);
     return result;
 }
@@ -1433,6 +1447,7 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     combined.stats.is_photon = false;
     combined.stats.backend = "fusion:think_relay";
     combined.stats.architecture = "orchestrated";
+    combined.stats.has_decode_tokens = true;
 
     auto emit = [&](uint32_t tid, std::string_view sv) -> bool {
         if (sv.empty()) return true;
@@ -1508,8 +1523,10 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
         combined.stats.prompt_tokens += r_gen.stats.prompt_tokens;
         combined.stats.prefill_ms += r_gen.stats.prefill_ms;
         combined.stats.decode_ms += r_gen.stats.decode_ms;
+        combined.stats.decode_tokens += r_gen.stats.effective_decode_tokens();
         combined.stats.thinking_tokens += r_gen.stats.completion_tokens;
         combined.token_ids.insert(combined.token_ids.end(), r_gen.token_ids.begin(), r_gen.token_ids.end());
+        combined.stats.completion_tokens = combined.token_ids.size();
 
         if (aborted || cancelled()) {
             combined.finish_reason = "cancelled";
@@ -1585,6 +1602,7 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     combined.stats.prompt_tokens += w_gen.stats.prompt_tokens;
     combined.stats.prefill_ms += w_gen.stats.prefill_ms;
     combined.stats.decode_ms += w_gen.stats.decode_ms;
+    combined.stats.decode_tokens += w_gen.stats.effective_decode_tokens();
     combined.token_ids.insert(combined.token_ids.end(), w_gen.token_ids.begin(), w_gen.token_ids.end());
     combined.stats.completion_tokens = combined.token_ids.size();
     combined.finish_reason = (aborted || cancelled()) ? "cancelled" : w_gen.finish_reason;
@@ -1601,6 +1619,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     combined.stats.is_photon = false;
     combined.stats.backend = "fusion:moa";
     combined.stats.architecture = "orchestrated";
+    combined.stats.has_decode_tokens = true;
 
     auto emit = [&](uint32_t tid, std::string_view sv) -> bool {
         if (sv.empty()) return true;
@@ -1693,8 +1712,10 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         combined.stats.prompt_tokens += p_gen.stats.prompt_tokens;
         combined.stats.prefill_ms += p_gen.stats.prefill_ms;
         combined.stats.decode_ms += p_gen.stats.decode_ms;
+        combined.stats.decode_tokens += p_gen.stats.effective_decode_tokens();
         combined.stats.thinking_tokens += p_gen.stats.completion_tokens;
         combined.token_ids.insert(combined.token_ids.end(), p_gen.token_ids.begin(), p_gen.token_ids.end());
+        combined.stats.completion_tokens = combined.token_ids.size();
 
         const std::string parse_in = p_sp.prompt_opens_think ? ("<think>" + p_gen.text) : p_gen.text;
         const ParsedAssistantReply parsed = prop->parse_assistant_output(parse_in);
@@ -1781,6 +1802,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     combined.stats.prompt_tokens += agg_gen.stats.prompt_tokens;
     combined.stats.prefill_ms += agg_gen.stats.prefill_ms;
     combined.stats.decode_ms += agg_gen.stats.decode_ms;
+    combined.stats.decode_tokens += agg_gen.stats.effective_decode_tokens();
     combined.token_ids.insert(combined.token_ids.end(), agg_gen.token_ids.begin(), agg_gen.token_ids.end());
     combined.stats.completion_tokens = combined.token_ids.size();
     combined.finish_reason = (aborted || cancelled()) ? "cancelled" : agg_gen.finish_reason;

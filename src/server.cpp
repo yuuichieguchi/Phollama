@@ -633,6 +633,7 @@ JsonObject make_photon_metrics_json(const GenerationStats& st) {
     m["mode"] = (st.mode == InferenceMode::RecGen) ? "recgen" : "hiergen";
     m["prefill_ms"] = st.prefill_ms;
     m["decode_ms"] = st.decode_ms;
+    m["decode_tokens"] = static_cast<int64_t>(st.effective_decode_tokens());
     m["tokens_per_sec"] = st.tokens_per_sec();
     m["global_kv_bytes"] = static_cast<int64_t>(st.global_kv_bytes);
     m["local_kv_bytes"] = static_cast<int64_t>(st.local_kv_bytes);
@@ -648,6 +649,7 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     m["mode"] = st.is_photon ? ((st.mode == InferenceMode::RecGen) ? "recgen" : "hiergen") : "standard";
     m["prefill_ms"] = st.prefill_ms;
     m["decode_ms"] = st.decode_ms;
+    m["decode_tokens"] = static_cast<int64_t>(st.effective_decode_tokens());
     m["tokens_per_sec"] = st.tokens_per_sec();
     m["cached_prompt_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
     m["radix_cache_hit"] = st.radix_cache_hit;
@@ -1284,6 +1286,7 @@ GenerationResult run_engine_with_budget_guard(
 
     size_t used = kept_toks.size() + wrap_toks.size();
     GenerationResult combined = std::move(gen1);
+    size_t combined_decode_toks = combined.stats.effective_decode_tokens();
     combined.text = prefix_text;
     combined.token_ids = std::move(kept_toks);
     combined.token_ids.insert(combined.token_ids.end(), wrap_toks.begin(), wrap_toks.end());
@@ -1304,6 +1307,7 @@ GenerationResult run_engine_with_budget_guard(
         combined.token_ids.insert(combined.token_ids.end(), gen2.token_ids.begin(), gen2.token_ids.end());
         combined.finish_reason = gen2.finish_reason;
         combined.stats.decode_ms += gen2.stats.decode_ms;
+        combined_decode_toks += gen2.stats.effective_decode_tokens();
         if (gen2.stats.hit_context_limit || (gen2.finish_reason == "length" && eff_max_tokens < sp.max_tokens)) {
             combined.stats.hit_context_limit = true;
         }
@@ -1314,6 +1318,8 @@ GenerationResult run_engine_with_budget_guard(
         }
     }
     combined.stats.completion_tokens = combined.token_ids.size();
+    combined.stats.decode_tokens = combined_decode_toks;
+    combined.stats.has_decode_tokens = true;
     return combined;
 }
 
@@ -2278,6 +2284,7 @@ void HttpServer::record_request_telemetry(std::string method,
     entry.prompt_tokens = stats.prompt_tokens;
     entry.cached_prompt_tokens = stats.cached_prompt_tokens;
     entry.completion_tokens = stats.completion_tokens;
+    entry.decode_tokens = stats.effective_decode_tokens();
     entry.thinking_tokens = stats.thinking_tokens;
     entry.disk_kv_hit = stats.disk_kv_cache_hit;
     entry.radix_hit = stats.radix_cache_hit;
@@ -2464,9 +2471,9 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
             const auto& last_req = recent_requests_.front();
             if (last_req.decode_tok_per_sec > 0.0) {
                 snap.engine.last_decode_tps = last_req.decode_tok_per_sec;
-            } else if (last_req.decode_ms > 0.0 && last_req.completion_tokens > 0) {
+            } else if (last_req.decode_ms > 0.0 && last_req.decode_tokens > 0) {
                 snap.engine.last_decode_tps =
-                    static_cast<double>(last_req.completion_tokens) * 1000.0 / last_req.decode_ms;
+                    static_cast<double>(last_req.decode_tokens) * 1000.0 / last_req.decode_ms;
             }
             if (last_req.prefill_ms > 0.0 && last_req.prompt_tokens > last_req.cached_prompt_tokens) {
                 snap.engine.last_prefill_tps =

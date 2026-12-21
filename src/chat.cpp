@@ -662,6 +662,7 @@ public:
         SseLineParser sse;
         ChunkedBodyDecoder chunk_dec;
         bool stream_done = false;
+        bool got_server_metrics = false;
 
         auto handle_sse_event = [&](std::string_view data) {
             if (data == "[DONE]") {
@@ -723,6 +724,7 @@ public:
 
                 const JsonValue& pm = ev.at_or_null("x_phollama_metrics");
                 if (pm.is_object()) {
+                    got_server_metrics = true;
                     if (pm.at_or_null("backend").is_string()) {
                         out.stats.backend = pm.at_or_null("backend").as_string();
                     }
@@ -871,17 +873,21 @@ public:
         }
 
         const auto t_end = std::chrono::steady_clock::now();
-        if (out.stats.prefill_ms <= 0.0 && first_token_seen) {
-            out.stats.prefill_ms =
-                std::chrono::duration<double, std::milli>(t_first - t_start).count();
-        }
-        if (out.stats.decode_ms <= 0.0 && first_token_seen) {
-            out.stats.decode_ms =
-                std::chrono::duration<double, std::milli>(t_end - t_first).count();
-        }
-        if (out.stats.tokens_per_sec <= 0.0 && out.stats.decode_ms > 0.0 && out.stats.completion_tokens > 0) {
-            out.stats.tokens_per_sec =
-                static_cast<double>(out.stats.completion_tokens) * 1000.0 / out.stats.decode_ms;
+        if (!got_server_metrics) {
+            if (out.stats.prefill_ms <= 0.0 && first_token_seen) {
+                out.stats.prefill_ms =
+                    std::chrono::duration<double, std::milli>(t_first - t_start).count();
+            }
+            if (first_token_seen && out.stats.completion_tokens > 1) {
+                if (out.stats.decode_ms <= 0.0) {
+                    out.stats.decode_ms =
+                        std::chrono::duration<double, std::milli>(t_end - t_first).count();
+                }
+                if (out.stats.tokens_per_sec <= 0.0 && out.stats.decode_ms > 0.0) {
+                    out.stats.tokens_per_sec =
+                        static_cast<double>(out.stats.completion_tokens - 1) * 1000.0 / out.stats.decode_ms;
+                }
+            }
         }
 
         return out;

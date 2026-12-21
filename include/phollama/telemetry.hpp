@@ -60,6 +60,7 @@ struct SlotTelemetry {
     double current_tok_per_sec = 0.0;
     size_t drafted_tokens = 0;
     size_t accepted_draft_tokens = 0;
+    uint32_t decoded_tokens = 0;
 };
 
 struct EngineTelemetry {
@@ -135,6 +136,7 @@ struct RequestLogEntry {
     size_t accepted_draft_tokens = 0;
     std::string finish_reason;
     std::string error_summary;
+    size_t decode_tokens = 0;
 };
 
 struct ModelSummary {

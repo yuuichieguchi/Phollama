@@ -11732,6 +11732,417 @@ void test_disk_cache_guard_and_alerts(const std::string& bin_path, const std::st
     }
 }
 
+void test_decode_tps_excludes_prefill_first_token(const std::string& tmp_dir) {
+    std::cout << "[DecodeTPS] Testing decode tok/s excludes prefill-sampled first token...\n";
+
+    // 1. Telemetry JSON round-trip for decoded_tokens / decode_tokens
+    {
+        phollama::ServerTelemetrySnapshot snap;
+        phollama::SlotTelemetry st;
+        st.seq_id = 0;
+        st.phase = phollama::SlotPhase::Decode;
+        st.generated_tokens = 16;
+        st.decoded_tokens = 15;
+        st.decode_ms = 1000.0;
+        st.current_tok_per_sec = 15.0;
+        snap.engine.slots.push_back(st);
+
+        phollama::RequestLogEntry req;
+        req.id = 1;
+        req.completion_tokens = 16;
+        req.decode_tokens = 15;
+        req.decode_ms = 1000.0;
+        req.decode_tok_per_sec = 15.0;
+        snap.recent_requests.push_back(req);
+
+        auto roundtrip = phollama::telemetry_from_json(phollama::telemetry_to_json(snap));
+        CHECK(roundtrip.engine.slots.size() == 1);
+        CHECK(roundtrip.engine.slots[0].generated_tokens == 16);
+        CHECK(roundtrip.engine.slots[0].decoded_tokens == 15);
+        CHECK(roundtrip.recent_requests.size() == 1);
+        CHECK(roundtrip.recent_requests[0].completion_tokens == 16);
+        CHECK(roundtrip.recent_requests[0].decode_tokens == 15);
+    }
+
+    // 2. GenerationStats fallback compatibility vs explicit decode_tokens
+    {
+        phollama::GenerationStats s_legacy;
+        s_legacy.completion_tokens = 10;
+        s_legacy.decode_ms = 500.0;
+        CHECK(s_legacy.effective_decode_tokens() == 10);
+        CHECK(std::abs(s_legacy.tokens_per_sec() - 20.0) < 1e-6);
+
+        phollama::GenerationStats s_zero;
+        s_zero.completion_tokens = 1;
+        s_zero.decode_tokens = 0;
+        s_zero.has_decode_tokens = true;
+        s_zero.decode_ms = 0.0;
+        CHECK(s_zero.effective_decode_tokens() == 0);
+        CHECK(s_zero.tokens_per_sec() == 0.0);
+
+        phollama::GenerationStats s_expl;
+        s_expl.completion_tokens = 16;
+        s_expl.decode_tokens = 15;
+        s_expl.has_decode_tokens = true;
+        s_expl.decode_ms = 1000.0;
+        CHECK(s_expl.effective_decode_tokens() == 15);
+        CHECK(std::abs(s_expl.tokens_per_sec() - 15.0) < 1e-6);
+    }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    std::string gguf_path = tmp_dir + "/toy-decode-tps.gguf";
+    create_toy_gguf_llama_model(gguf_path, 4242);
+
+    if (const char* dump_path = std::getenv("PHOLLAMA_WRITE_TEST_GGUF")) {
+        if (*dump_path != '\0') {
+            std::ifstream src(gguf_path, std::ios::binary);
+            std::ofstream dst(dump_path, std::ios::binary | std::ios::trunc);
+            CHECK(src.good() && dst.good());
+            dst << src.rdbuf();
+        }
+    }
+
+    // 3. LlamaEngine length-capped, EOG, stop-sequence, and speculative cases
+    for (bool use_ngram : {false, true}) {
+        phollama::EngineLoadOptions opts;
+        opts.context_size = 256;
+        opts.enable_prefix_cache = false;
+        opts.spec_ngram = use_ngram;
+        opts.spec_draft_max = use_ngram ? 3u : 0u;
+        auto eng = phollama::load_engine(gguf_path, opts);
+        auto prompt = eng->tokenize("Hello decode timing verification", true);
+
+        if (!use_ngram) {
+            // max_tokens = 1 -> 0 decode steps
+            phollama::SamplingParams sp1;
+            sp1.temperature = 0.0f;
+            sp1.max_tokens = 1;
+            auto r1 = eng->generate(prompt, sp1);
+            CHECK(r1.finish_reason == "length");
+            CHECK(r1.token_ids.size() == 1);
+            CHECK(r1.stats.completion_tokens == 1);
+            CHECK(r1.stats.has_decode_tokens);
+            CHECK(r1.stats.decode_tokens == 0);
+            CHECK(r1.stats.decode_ms == 0.0);
+            CHECK(r1.stats.tokens_per_sec() == 0.0);
+            CHECK(eng->telemetry_snapshot().last_decode_tps == 0.0);
+
+            // max_tokens = 2 -> 1 decode step
+            phollama::SamplingParams sp2;
+            sp2.temperature = 0.0f;
+            sp2.max_tokens = 2;
+            auto r2 = eng->generate(prompt, sp2);
+            CHECK(r2.finish_reason == "length");
+            CHECK(r2.stats.completion_tokens == 2);
+            CHECK(r2.stats.has_decode_tokens);
+            CHECK(r2.stats.decode_tokens == 1);
+            CHECK(r2.stats.decode_ms > 0.0);
+            CHECK(std::abs(r2.stats.tokens_per_sec() - (1000.0 / r2.stats.decode_ms)) < 1e-5);
+        }
+
+        // max_tokens = 16 -> 15 decode steps (both non-spec and n-gram spec)
+        phollama::SamplingParams sp16;
+        sp16.temperature = 0.0f;
+        sp16.max_tokens = 16;
+        sp16.enable_speculative = use_ngram;
+        auto r16 = eng->generate(prompt, sp16);
+        CHECK(r16.finish_reason == "length");
+        CHECK(r16.stats.completion_tokens == 16);
+        CHECK(r16.stats.has_decode_tokens);
+        CHECK(r16.stats.decode_tokens == 15);
+        CHECK(r16.stats.decode_ms > 0.0);
+        CHECK(std::abs(r16.stats.tokens_per_sec() - (15000.0 / r16.stats.decode_ms)) < 1e-5);
+
+        if (!use_ngram) {
+            // Immediate EOG on prefill token
+            phollama::SamplingParams sp_eog0;
+            sp_eog0.temperature = 0.0f;
+            sp_eog0.max_tokens = 8;
+            sp_eog0.grammar = "root ::= \"\"";
+            auto re0 = eng->generate(prompt, sp_eog0);
+            CHECK(re0.finish_reason == "stop");
+            CHECK(re0.stats.completion_tokens == 0);
+            CHECK(re0.stats.has_decode_tokens);
+            CHECK(re0.stats.decode_tokens == 0);
+            CHECK(re0.stats.decode_ms == 0.0);
+            CHECK(re0.stats.tokens_per_sec() == 0.0);
+
+            // "A" from prefill, EOG on decode step 1
+            phollama::SamplingParams sp_eog1;
+            sp_eog1.temperature = 0.0f;
+            sp_eog1.max_tokens = 8;
+            sp_eog1.grammar = "root ::= \"A\"";
+            auto re1 = eng->generate(prompt, sp_eog1);
+            CHECK(re1.finish_reason == "stop");
+            CHECK(re1.stats.completion_tokens == 1);
+            CHECK(re1.stats.has_decode_tokens);
+            CHECK(re1.stats.decode_tokens == 1);
+            CHECK(re1.stats.decode_ms > 0.0);
+            CHECK(std::abs(re1.stats.tokens_per_sec() - (1000.0 / re1.stats.decode_ms)) < 1e-5);
+
+            // "AB" stopped via EOG on decode step 2 vs length cap on decode step 1
+            phollama::SamplingParams sp_ab_eog;
+            sp_ab_eog.temperature = 0.0f;
+            sp_ab_eog.max_tokens = 8;
+            sp_ab_eog.grammar = "root ::= \"AB\"";
+            auto rab_eog = eng->generate(prompt, sp_ab_eog);
+            CHECK(rab_eog.finish_reason == "stop");
+            CHECK(rab_eog.stats.completion_tokens == 2);
+            CHECK(rab_eog.stats.decode_tokens == 2);
+            CHECK(rab_eog.stats.decode_ms > 0.0);
+            CHECK(std::abs(rab_eog.stats.tokens_per_sec() - (2000.0 / rab_eog.stats.decode_ms)) < 1e-5);
+
+            phollama::SamplingParams sp_ab_len = sp_ab_eog;
+            sp_ab_len.max_tokens = 2;
+            auto rab_len = eng->generate(prompt, sp_ab_len);
+            CHECK(rab_len.finish_reason == "length");
+            CHECK(rab_len.stats.completion_tokens == 2);
+            CHECK(rab_len.stats.decode_tokens == 1);
+            CHECK(rab_len.stats.decode_ms > 0.0);
+            CHECK(std::abs(rab_len.stats.tokens_per_sec() - (1000.0 / rab_len.stats.decode_ms)) < 1e-5);
+
+            // Stop sequence matched on 1st prefill token
+            phollama::SamplingParams sp_stop0;
+            sp_stop0.temperature = 0.0f;
+            sp_stop0.max_tokens = 8;
+            sp_stop0.grammar = "root ::= \"AB\"";
+            sp_stop0.stop_sequences = {"A"};
+            auto rs0 = eng->generate(prompt, sp_stop0);
+            CHECK(rs0.finish_reason == "stop");
+            CHECK(rs0.stats.has_decode_tokens);
+            CHECK(rs0.stats.decode_tokens == 0);
+            CHECK(rs0.stats.decode_ms == 0.0);
+            CHECK(rs0.stats.tokens_per_sec() == 0.0);
+
+            // Stop sequence matched on 2nd token (decode step 1)
+            phollama::SamplingParams sp_stop1;
+            sp_stop1.temperature = 0.0f;
+            sp_stop1.max_tokens = 8;
+            sp_stop1.grammar = "root ::= \"ABC\"";
+            sp_stop1.stop_sequences = {"B"};
+            auto rs1 = eng->generate(prompt, sp_stop1);
+            CHECK(rs1.finish_reason == "stop");
+            CHECK(rs1.stats.has_decode_tokens);
+            CHECK(rs1.stats.decode_tokens == 1);
+            CHECK(rs1.stats.decode_ms > 0.0);
+            CHECK(std::abs(rs1.stats.tokens_per_sec() - (1000.0 / rs1.stats.decode_ms)) < 1e-5);
+        }
+    }
+
+    // 4. LogitFusionEngine excludes prefill step 0 token from decode_tokens
+    {
+        class MockFusionSeqEngine final : public phollama::InferenceEngine {
+        public:
+            phollama::ModelMetadata meta_;
+            MockFusionSeqEngine() {
+                meta_.model_name = "mock-fusion-tps";
+                meta_.architecture = "llama";
+                meta_.format = "gguf";
+                meta_.is_photon = false;
+                meta_.vocab_size = 8;
+                meta_.max_context_tokens = 128;
+            }
+            const phollama::ModelMetadata& metadata() const override { return meta_; }
+            std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {0u}; }
+            std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+                return std::string(ids.size(), 'x');
+            }
+            std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                return "p";
+            }
+            phollama::ParsedAssistantReply parse_assistant_output(std::string_view t) const override {
+                phollama::ParsedAssistantReply r;
+                r.content = std::string(t);
+                return r;
+            }
+            std::vector<std::string> default_stop_sequences() const override { return {}; }
+            bool is_eog_token(uint32_t) const override { return false; }
+            bool eval_next_logits(const std::vector<uint32_t>&,
+                                  std::vector<float>& out_logits,
+                                  double*, size_t* cached_tokens,
+                                  const std::atomic<bool>*) const override {
+                if (cached_tokens) *cached_tokens = 0;
+                out_logits.assign(8, -10.0f);
+                out_logits[1] = 10.0f;
+                return true;
+            }
+            phollama::GenerationResult generate(
+                const std::vector<uint32_t>&,
+                const phollama::SamplingParams&,
+                const std::function<bool(uint32_t, std::string_view)>&) const override {
+                return {};
+            }
+            std::string inspect_report() const override { return "mock"; }
+            phollama::EngineTelemetry telemetry_snapshot() const override {
+                phollama::EngineTelemetry t;
+                t.model_name = meta_.model_name;
+                t.n_slots = 1;
+                t.n_ctx_per_slot = 128;
+                return t;
+            }
+        };
+        auto m1 = std::make_shared<MockFusionSeqEngine>();
+        auto m2 = std::make_shared<MockFusionSeqEngine>();
+        phollama::FusionConfig fcfg;
+        fcfg.mode = phollama::FusionMode::LogitEnsemble;
+        fcfg.models = {"m1", "m2"};
+        fcfg.weights = {0.5f, 0.5f};
+        phollama::LogitFusionEngine fe(fcfg, {m1, m2});
+
+        phollama::SamplingParams sp1;
+        sp1.temperature = 0.0f;
+        sp1.max_tokens = 1;
+        auto f1 = fe.generate({0u}, sp1);
+        CHECK(f1.stats.completion_tokens == 1);
+        CHECK(f1.stats.has_decode_tokens);
+        CHECK(f1.stats.decode_tokens == 0);
+        CHECK(f1.stats.decode_ms == 0.0);
+        CHECK(f1.stats.tokens_per_sec() == 0.0);
+
+        phollama::SamplingParams sp6;
+        sp6.temperature = 0.0f;
+        sp6.max_tokens = 6;
+        auto f6 = fe.generate({0u}, sp6);
+        CHECK(f6.stats.completion_tokens == 6);
+        CHECK(f6.stats.has_decode_tokens);
+        CHECK(f6.stats.decode_tokens == 5);
+        CHECK(f6.stats.decode_ms > 0.0);
+        CHECK(std::abs(f6.stats.tokens_per_sec() - (5000.0 / f6.stats.decode_ms)) < 1e-5);
+    }
+
+    // 5. HttpServer + RemoteChatBackend streaming SSE (with x_phollama_metrics)
+    if (can_loopback_tcp()) {
+        phollama::EngineLoadOptions lopts;
+        lopts.context_size = 256;
+        lopts.enable_prefix_cache = false;
+        auto reg = std::make_shared<phollama::ModelRegistry>(lopts, 1);
+        reg->register_model(gguf_path, "decode-tps-gguf", true);
+
+        phollama::ServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        phollama::HttpServer srv(*reg, cfg);
+        srv.bind_listener();
+        uint16_t port = srv.bound_port();
+        CHECK(port > 0);
+        std::thread srv_thread([&]() { srv.run(); });
+
+        try {
+            phollama::RemoteChatConfig rcfg;
+            rcfg.host = "127.0.0.1";
+            rcfg.port = port;
+            rcfg.model = "decode-tps-gguf";
+            auto backend = phollama::make_remote_chat_backend(rcfg);
+
+            std::vector<phollama::ChatMessage> hist = {{"user", "Hello", "", {}}};
+            phollama::SamplingParams sp1;
+            sp1.temperature = 0.0f;
+            sp1.max_tokens = 1;
+            auto turn1 = backend->generate_turn(hist, sp1, {}, nullptr);
+            CHECK(turn1.error.empty());
+            CHECK(turn1.stats.completion_tokens == 1);
+            CHECK(turn1.stats.decode_ms == 0.0);
+            CHECK(turn1.stats.tokens_per_sec == 0.0);
+            auto snap1 = srv.telemetry_snapshot();
+            CHECK(!snap1.recent_requests.empty());
+            CHECK(snap1.recent_requests.front().decode_tokens == 0);
+            CHECK(snap1.engine.last_decode_tps == 0.0);
+
+            phollama::SamplingParams sp8;
+            sp8.temperature = 0.0f;
+            sp8.max_tokens = 8;
+            auto turn8 = backend->generate_turn(hist, sp8, {}, nullptr);
+            CHECK(turn8.error.empty());
+            CHECK(turn8.stats.completion_tokens == 8);
+            CHECK(turn8.stats.decode_ms > 0.0);
+            CHECK(std::abs(turn8.stats.tokens_per_sec - (7000.0 / turn8.stats.decode_ms)) < 1e-3);
+            auto snap8 = srv.telemetry_snapshot();
+            CHECK(!snap8.recent_requests.empty());
+            CHECK(snap8.recent_requests.front().decode_tokens == 7);
+        } catch (...) {
+            srv.stop();
+            srv_thread.join();
+            throw;
+        }
+        srv.stop();
+        srv_thread.join();
+    }
+
+    // 6. RemoteChatBackend fallback against external OpenAI SSE server WITHOUT x_phollama_metrics
+    if (can_loopback_tcp()) {
+        auto run_raw_sse_case = [](size_t n_toks) -> phollama::ChatTurnResult {
+            int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(lfd >= 0);
+            int opt = 1;
+            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            CHECK(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(::listen(lfd, 1) == 0);
+            socklen_t alen = sizeof(addr);
+            CHECK(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+            uint16_t port = ntohs(addr.sin_port);
+
+            std::thread server_thr([lfd, n_toks]() {
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    char reqbuf[4096];
+                    (void)::recv(cfd, reqbuf, sizeof(reqbuf), 0);
+                    const std::string hdr =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Connection: close\r\n\r\n";
+                    (void)::send(cfd, hdr.data(), hdr.size(), 0);
+                    for (size_t i = 0; i < n_toks; ++i) {
+                        if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        const std::string ev =
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n";
+                        (void)::send(cfd, ev.data(), ev.size(), 0);
+                    }
+                    const std::string final_ev =
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],"
+                        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":" +
+                        std::to_string(n_toks) + "}}\n\n"
+                        "data: [DONE]\n\n";
+                    (void)::send(cfd, final_ev.data(), final_ev.size(), 0);
+                    ::close(cfd);
+                }
+                ::close(lfd);
+            });
+
+            phollama::RemoteChatConfig rcfg;
+            rcfg.host = "127.0.0.1";
+            rcfg.port = port;
+            rcfg.model = "external-mock";
+            auto backend = phollama::make_remote_chat_backend(rcfg);
+            std::vector<phollama::ChatMessage> hist = {{"user", "Hello", "", {}}};
+            phollama::SamplingParams sp;
+            sp.max_tokens = static_cast<uint32_t>(n_toks);
+            auto res = backend->generate_turn(hist, sp, {}, nullptr);
+            server_thr.join();
+            return res;
+        };
+
+        auto ext1 = run_raw_sse_case(1);
+        CHECK(ext1.error.empty());
+        CHECK(ext1.stats.completion_tokens == 1);
+        CHECK(ext1.stats.decode_ms == 0.0);
+        CHECK(ext1.stats.tokens_per_sec == 0.0);
+
+        auto ext5 = run_raw_sse_case(5);
+        CHECK(ext5.error.empty());
+        CHECK(ext5.stats.completion_tokens == 5);
+        CHECK(ext5.stats.decode_ms > 0.0);
+        CHECK(std::abs(ext5.stats.tokens_per_sec - (4000.0 / ext5.stats.decode_ms)) < 1e-4);
+    }
+#else
+    (void)tmp_dir;
+#endif
+    std::cout << "  [DecodeTPS] PASS\n";
+}
+
 int main(int argc, char** argv) {
     char tmpl[] = "/tmp/phollama_test_XXXXXX";
     char* dir_ptr = ::mkdtemp(tmpl);
@@ -12598,6 +13009,8 @@ int main(int argc, char** argv) {
 #endif
         std::cout << "  [Fusion] PASS\n";
     }
+
+    test_decode_tps_excludes_prefill_first_token(tmp_dir);
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
