@@ -612,7 +612,8 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 }
 .hud-check{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text-soft);font-size:11.5px;white-space:nowrap;flex-shrink:0}
 .workspace-pane{
-  display:none;flex-direction:column;border-left:1px solid var(--border);
+)HTML";
+    s += R"HTML(  display:none;flex-direction:column;border-left:1px solid var(--border);
   background:var(--sidebar-bg);backdrop-filter:blur(28px) saturate(180%);
   -webkit-backdrop-filter:blur(28px) saturate(180%);
   min-height:0;min-width:0;overflow:hidden;
@@ -974,7 +975,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             <select id="voiceLang" style="width:100%;margin-top:4px">
               <option value="">Auto (Browser Default)</option>
               <option value="en-US">English (en-US)</option>
-              <option value="ja-JP">日本語 (ja-JP)</option>
+)HTML";
+    s += R"HTML(              <option value="ja-JP">日本語 (ja-JP)</option>
               <option value="zh-CN">中文 (zh-CN)</option>
             </select>
           </label>
@@ -1915,7 +1917,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (finishReason === 'length' && hitContextLimit) {
         const ctx = getActiveCtx();
         const ctxLabel = ctx > 0 ? ' (' + ctx + ' tok)' : '';
-        note.textContent = 'Context window' + ctxLabel + ' reached during thinking: start a new chat, set Thinking Budget (e.g. 256 / 1024), or restart server with a larger --ctx-size.';
+)HTML";
+    s += R"HTML(        note.textContent = 'Context window' + ctxLabel + ' reached during thinking: start a new chat, set Thinking Budget (e.g. 256 / 1024), or restart server with a larger --ctx-size.';
       } else if (finishReason === 'length') {
         note.textContent = 'Max Tok reached during thinking: increase Max Tok or set Thinking Budget (e.g. 256 / 1024).';
       } else {
@@ -2278,7 +2281,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         navigator.clipboard.writeText(m.content || '');
         copyB.innerHTML = ACT_CHECK_SVG;
         copyB.classList.add('copied');
-        setTimeout(() => { copyB.innerHTML = ACT_COPY_SVG; copyB.classList.remove('copied'); }, 1400);
+)HTML";
+    s += R"HTML(        setTimeout(() => { copyB.innerHTML = ACT_COPY_SVG; copyB.classList.remove('copied'); }, 1400);
       };
       actions.appendChild(copyB);
       if (m.role === 'user') {
@@ -3539,7 +3543,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         if (abtn) abtn.style.display = 'none';
         _wsPreviewText = '';
         if (f.kind === 'image' && f.url) {
-          prev.innerHTML = '<img src="' + esc(f.url) + '" alt="' + esc(f.path) + '">';
+)HTML";
+    s += R"HTML(          prev.innerHTML = '<img src="' + esc(f.url) + '" alt="' + esc(f.path) + '">';
         } else {
           prev.textContent = 'Loading…';
           try {
@@ -3865,7 +3870,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     ctrl.appendChild(sel);
     ctrl.appendChild(chk);
     if (opts.extraBtn) ctrl.appendChild(opts.extraBtn);
-    row.appendChild(main);
+)HTML";
+    s += R"HTML(    row.appendChild(main);
     row.appendChild(ctrl);
     return row;
   }

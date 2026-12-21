@@ -1375,6 +1375,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
     }
 
+    auto set_env_default = [](const char* key, const char* val) {
+        if (std::getenv(key) == nullptr) {
+#ifdef _WIN32
+            _putenv_s(key, val);
+#else
+            ::setenv(key, val, 0);
+#endif
+        }
+    };
     mparams.n_gpu_layers = req_gpu_layers;
     if (req_gpu_layers == 0 && cpu_dev != nullptr) {
         mparams.devices = no_gpu_devs;
@@ -1432,24 +1441,24 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             }
         }
         if (opts_.enable_peer_device) {
-            ::setenv("PHOLLAMA_PEER_DEVICE", "1", 0);
+            set_env_default("PHOLLAMA_PEER_DEVICE", "1");
         }
         if (opts_.pipeline_windows > 1) {
             std::string pw = std::to_string(opts_.pipeline_windows);
-            ::setenv("PHOLLAMA_PIPELINE_WINDOWS", pw.c_str(), 0);
+            set_env_default("PHOLLAMA_PIPELINE_WINDOWS", pw.c_str());
         }
     }
     if (opts_.moe_adapt_mid) {
-        ::setenv("PHOLLAMA_MOE_ADAPT_MID", "1", 0);
+        set_env_default("PHOLLAMA_MOE_ADAPT_MID", "1");
     }
     if (opts_.moe_arena_pin_gib > 0.0f) {
         char pbuf[32];
         std::snprintf(pbuf, sizeof(pbuf), "%.2f", opts_.moe_arena_pin_gib);
-        ::setenv("PHOLLAMA_MOE_ARENA_PIN_GIB", pbuf, 0);
+        set_env_default("PHOLLAMA_MOE_ARENA_PIN_GIB", pbuf);
     }
     if (opts_.prefill_skip_tail_layers > 0) {
         std::string st = std::to_string(opts_.prefill_skip_tail_layers);
-        ::setenv("PHOLLAMA_PREFILL_SKIP_TAIL_LAYERS", st.c_str(), 0);
+        set_env_default("PHOLLAMA_PREFILL_SKIP_TAIL_LAYERS", st.c_str());
     }
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
