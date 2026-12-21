@@ -1,5 +1,6 @@
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/disk_cache_guard.hpp"
+#include "phollama/fusion.hpp"
 #include "phollama/json.hpp"
 #include "phollama/model_convert_profile.hpp"
 #include "phollama/pull.hpp"
@@ -9713,5 +9714,742 @@ std::string resolve_hyper_fast_companion_draft(const std::string& target_model_p
         return "";
     }
 }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+namespace {
+
+std::vector<std::string> expand_gguf_split_paths(const std::string& path) {
+    const std::string ext = ".gguf";
+    if (path.size() > 19 && path.compare(path.size() - ext.size(), ext.size(), ext) == 0) {
+        const std::string stem = path.substr(0, path.size() - ext.size());
+        if (stem.size() > 15 && stem.compare(stem.size() - 9, 4, "-of-") == 0) {
+            const std::string total_str = stem.substr(stem.size() - 5);
+            const std::string shard_str = stem.substr(stem.size() - 14, 5);
+            auto is_5_digits = [](const std::string& s) {
+                if (s.size() != 5) return false;
+                for (char c : s) {
+                    if (c < '0' || c > '9') return false;
+                }
+                return true;
+            };
+            if (stem[stem.size() - 15] == '-' && is_5_digits(total_str) && is_5_digits(shard_str)) {
+                const uint32_t total_shards = static_cast<uint32_t>(std::stoul(total_str));
+                if (total_shards > 1 && total_shards <= 512) {
+                    const std::string prefix = stem.substr(0, stem.size() - 14);
+                    std::vector<std::string> out;
+                    out.reserve(total_shards);
+                    for (uint32_t s = 1; s <= total_shards; ++s) {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "%05u-of-%05u.gguf", s, total_shards);
+                        std::string sp = prefix + buf;
+                        if (!is_regular_file(sp)) {
+                            throw std::runtime_error("Missing GGUF split shard: " + sp);
+                        }
+                        out.push_back(std::move(sp));
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    return {path};
+}
+
+std::string get_gguf_str_or_empty(const gguf_context* gctx, const char* key) {
+    if (!gctx || !key) return "";
+    const int64_t kid = gguf_find_key(gctx, key);
+    if (kid < 0 || gguf_get_kv_type(gctx, kid) != GGUF_TYPE_STRING) return "";
+    const char* s = gguf_get_val_str(gctx, kid);
+    return s ? std::string(s) : std::string();
+}
+
+enum ggml_type moe_quant_str_to_ggml_type(const std::string& norm_mode) {
+    if (norm_mode == "q4_0") return GGML_TYPE_Q4_0;
+    if (norm_mode == "q2_k") return GGML_TYPE_Q2_K;
+    if (norm_mode == "q3_k") return GGML_TYPE_Q3_K;
+    if (norm_mode == "q2_0") return GGML_TYPE_Q2_0;
+    if (norm_mode == "iq2_s") return GGML_TYPE_IQ2_S;
+    if (norm_mode == "iq2_xs") return GGML_TYPE_IQ2_XS;
+    if (norm_mode == "iq2_xxs") return GGML_TYPE_IQ2_XXS;
+    if (norm_mode == "iq3_xxs") return GGML_TYPE_IQ3_XXS;
+    if (norm_mode == "iq1_s") return GGML_TYPE_IQ1_S;
+    return GGML_TYPE_Q4_0;
+}
+
+enum ggml_type dense_quant_str_to_ggml_type(const std::string& norm_mode) {
+    if (norm_mode == "q4_0") return GGML_TYPE_Q4_0;
+    if (norm_mode == "q4_k") return GGML_TYPE_Q4_K;
+    if (norm_mode == "q8_0") return GGML_TYPE_Q8_0;
+    return GGML_TYPE_F16;
+}
+
+void dequant_rows_to_f32(enum ggml_type type,
+                         const uint8_t* src,
+                         float* dst,
+                         size_t n_rows,
+                         size_t n_cols) {
+    if (n_rows == 0 || n_cols == 0) return;
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, n_rows * n_cols * sizeof(float));
+        return;
+    }
+    if (type == GGML_TYPE_F16) {
+        const auto* h = reinterpret_cast<const ggml_fp16_t*>(src);
+        ggml_fp16_to_fp32_row(h, dst, static_cast<int64_t>(n_rows * n_cols));
+        return;
+    }
+    if (type == GGML_TYPE_BF16) {
+        const auto* b = reinterpret_cast<const ggml_bf16_t*>(src);
+        ggml_bf16_to_fp32_row(b, dst, static_cast<int64_t>(n_rows * n_cols));
+        return;
+    }
+    const struct ggml_type_traits* traits = ggml_get_type_traits(type);
+    if (!traits || !traits->to_float) {
+        throw std::runtime_error(std::string("Cannot dequantize tensor type '") +
+                                 (ggml_type_name(type) ? ggml_type_name(type) : "unknown") +
+                                 "' for on-the-fly weight merge");
+    }
+    const size_t src_row_bytes = ggml_row_size(type, static_cast<int64_t>(n_cols));
+    for (size_t r = 0; r < n_rows; ++r) {
+        traits->to_float(src + r * src_row_bytes, dst + r * n_cols, static_cast<int64_t>(n_cols));
+    }
+}
+
+void encode_rows_from_f32(enum ggml_type type,
+                          const float* src,
+                          uint8_t* dst,
+                          size_t n_rows,
+                          size_t n_cols) {
+    if (n_rows == 0 || n_cols == 0) return;
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, n_rows * n_cols * sizeof(float));
+        return;
+    }
+    if (type == GGML_TYPE_F16) {
+        auto* h = reinterpret_cast<ggml_fp16_t*>(dst);
+        ggml_fp32_to_fp16_row(src, h, static_cast<int64_t>(n_rows * n_cols));
+        return;
+    }
+    if (type == GGML_TYPE_BF16) {
+        auto* b = reinterpret_cast<ggml_bf16_t*>(dst);
+        ggml_fp32_to_bf16_row(src, b, static_cast<int64_t>(n_rows * n_cols));
+        return;
+    }
+    const size_t dst_row_bytes = ggml_row_size(type, static_cast<int64_t>(n_cols));
+    const size_t expected = n_rows * dst_row_bytes;
+    const size_t written = ggml_quantize_chunk(
+        type, src, dst, 0, static_cast<int64_t>(n_rows), static_cast<int64_t>(n_cols), nullptr);
+    if (written != expected) {
+        throw std::runtime_error(std::string("ggml_quantize_chunk size mismatch for type '") +
+                                 (ggml_type_name(type) ? ggml_type_name(type) : "unknown") + "'");
+    }
+}
+
+bool is_float_or_quant_type(enum ggml_type t) {
+    return t != GGML_TYPE_I8 && t != GGML_TYPE_I16 && t != GGML_TYPE_I32 && t != GGML_TYPE_I64;
+}
+
+bool can_preserve_merge_type(enum ggml_type t, int64_t ne0) {
+    if (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) return true;
+    if (static_cast<uint32_t>(t) == kGgmlTypeMlxNvfp4 || static_cast<uint32_t>(t) == kGgmlTypeMlxMxfp8) {
+        return false;
+    }
+    if (!is_float_or_quant_type(t)) return false;
+    if (ggml_quantize_requires_imatrix(t)) return false;
+    const int64_t bs = ggml_blck_size(t);
+    if (bs <= 0 || (ne0 % bs) != 0) return false;
+    const struct ggml_type_traits* traits = ggml_get_type_traits(t);
+    return traits != nullptr && traits->to_float != nullptr;
+}
+
+struct MergeSourceTensorEntry {
+    std::string name;
+    enum ggml_type type = GGML_TYPE_F32;
+    int32_t n_dims = 1;
+    int64_t ne[4] = {1, 1, 1, 1};
+    uint64_t byte_size = 0;
+    bool is_virtual = false;
+    std::string file_path;
+    uint64_t abs_offset = 0;
+};
+
+struct MergeSourceReader {
+    std::string original_path;
+    std::vector<gguf_context*> gctxs;
+    std::vector<ggml_context*> meta_ctxs;
+    gguf_context* primary_gctx = nullptr;
+    std::shared_ptr<VirtualGgufStreamState> virtual_state;
+    std::string arch;
+    std::string display_name;
+    std::string chat_template_override;
+    ModelSamplingDefaults default_sampling;
+    uint64_t total_weight_bytes = 0;
+    std::vector<std::string> ordered_names;
+    std::unordered_map<std::string, MergeSourceTensorEntry> tensors;
+    mutable std::mutex io_mtx;
+
+    ~MergeSourceReader() {
+        for (ggml_context* mc : meta_ctxs) {
+            if (mc) ggml_free(mc);
+        }
+        for (gguf_context* g : gctxs) {
+            if (g) gguf_free(g);
+        }
+    }
+
+    void open(const std::string& path_or_manifest) {
+        original_path = path_or_manifest;
+        const ModelFormat fmt = detect_model_format(path_or_manifest);
+        bool use_virtual = false;
+        std::string gguf_entry_path;
+
+        if (fmt == ModelFormat::OllamaManifest) {
+            OllamaManifestInfo mi;
+            std::string merr;
+            if (!parse_ollama_manifest(path_or_manifest, mi, &merr)) {
+                throw std::runtime_error("Invalid Ollama manifest '" + path_or_manifest + "': " + merr);
+            }
+            display_name = mi.model_id;
+            if (mi.is_gguf) {
+                gguf_entry_path = mi.gguf_blob_path;
+                if (!mi.template_blob_path.empty() && is_regular_file(mi.template_blob_path)) {
+                    chat_template_override = read_text_file(mi.template_blob_path, 1024 * 1024);
+                }
+                if (!mi.params_blob_path.empty() && is_regular_file(mi.params_blob_path)) {
+                    try {
+                        apply_sampling_defaults_from_json(
+                            JsonValue::parse(read_text_file(mi.params_blob_path, 256 * 1024)),
+                            default_sampling);
+                    } catch (...) {
+                    }
+                }
+            } else {
+                use_virtual = true;
+            }
+        } else if (fmt == ModelFormat::SafeTensors) {
+            use_virtual = true;
+        } else if (fmt == ModelFormat::Gguf) {
+            gguf_entry_path = path_or_manifest;
+        } else {
+            throw std::runtime_error("Unsupported model format for weight merge: " + path_or_manifest);
+        }
+
+        if (use_virtual) {
+            BuiltVirtualGguf built = build_virtual_gguf(path_or_manifest);
+            virtual_state = std::move(built.state);
+            arch = std::move(built.resolved_arch);
+            if (display_name.empty()) display_name = std::move(built.resolved_name);
+            if (chat_template_override.empty()) chat_template_override = std::move(built.chat_template_override);
+            total_weight_bytes = built.total_weight_bytes;
+
+            ggml_context* mctx = nullptr;
+            struct gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &mctx };
+            gguf_context* gctx = gguf_init_from_buffer(
+                virtual_state->header_bytes.data(), virtual_state->header_bytes.size(), gp);
+            if (!gctx) {
+                if (mctx) ggml_free(mctx);
+                throw std::runtime_error("Failed to parse virtual GGUF header for: " + path_or_manifest);
+            }
+            if (mctx) meta_ctxs.push_back(mctx);
+            gctxs.push_back(gctx);
+            primary_gctx = gctx;
+
+            const int64_t n_t = gguf_get_n_tensors(gctx);
+            ordered_names.reserve(static_cast<size_t>(std::max<int64_t>(0, n_t)));
+            for (int64_t i = 0; i < n_t; ++i) {
+                MergeSourceTensorEntry e;
+                e.name = gguf_get_tensor_name(gctx, i);
+                e.type = gguf_get_tensor_type(gctx, i);
+                const int64_t* ne = gguf_get_tensor_ne(gctx, i);
+                e.n_dims = 1;
+                for (int d = 0; d < 4; ++d) {
+                    e.ne[d] = (ne && ne[d] > 0) ? ne[d] : 1;
+                    if (e.ne[d] > 1) e.n_dims = d + 1;
+                }
+                ggml_tensor* cur = mctx ? ggml_get_tensor(mctx, e.name.c_str()) : nullptr;
+                if (cur) {
+                    e.n_dims = ggml_n_dims(cur);
+                }
+                e.byte_size = static_cast<uint64_t>(gguf_get_tensor_size(gctx, i));
+                e.is_virtual = true;
+                e.abs_offset = static_cast<uint64_t>(gguf_get_tensor_offset(gctx, i));
+                ordered_names.push_back(e.name);
+                tensors.emplace(e.name, std::move(e));
+            }
+            return;
+        }
+
+        const std::vector<std::string> shards = expand_gguf_split_paths(gguf_entry_path);
+        for (size_t si = 0; si < shards.size(); ++si) {
+            ggml_context* mctx = nullptr;
+            struct gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &mctx };
+            gguf_context* gctx = gguf_init_from_file(shards[si].c_str(), gp);
+            if (!gctx) {
+                if (mctx) ggml_free(mctx);
+                throw std::runtime_error("Failed to open GGUF file for weight merge: " + shards[si]);
+            }
+            if (mctx) meta_ctxs.push_back(mctx);
+            gctxs.push_back(gctx);
+            if (si == 0) {
+                primary_gctx = gctx;
+                arch = get_gguf_str_or_empty(gctx, "general.architecture");
+                if (arch.empty()) arch = "llama";
+                if (display_name.empty()) {
+                    display_name = get_gguf_str_or_empty(gctx, "general.name");
+                    if (display_name.empty()) display_name = base_name(path_or_manifest);
+                }
+            }
+            const uint64_t data_off = static_cast<uint64_t>(gguf_get_data_offset(gctx));
+            const int64_t n_t = gguf_get_n_tensors(gctx);
+            for (int64_t i = 0; i < n_t; ++i) {
+                MergeSourceTensorEntry e;
+                e.name = gguf_get_tensor_name(gctx, i);
+                e.type = gguf_get_tensor_type(gctx, i);
+                const int64_t* ne = gguf_get_tensor_ne(gctx, i);
+                e.n_dims = 1;
+                for (int d = 0; d < 4; ++d) {
+                    e.ne[d] = (ne && ne[d] > 0) ? ne[d] : 1;
+                    if (e.ne[d] > 1) e.n_dims = d + 1;
+                }
+                ggml_tensor* cur = mctx ? ggml_get_tensor(mctx, e.name.c_str()) : nullptr;
+                if (cur) {
+                    e.n_dims = ggml_n_dims(cur);
+                }
+                e.byte_size = static_cast<uint64_t>(gguf_get_tensor_size(gctx, i));
+                e.is_virtual = false;
+                e.file_path = shards[si];
+                e.abs_offset = data_off + static_cast<uint64_t>(gguf_get_tensor_offset(gctx, i));
+                total_weight_bytes += e.byte_size;
+                if (tensors.find(e.name) == tensors.end()) {
+                    ordered_names.push_back(e.name);
+                    tensors.emplace(e.name, std::move(e));
+                }
+            }
+        }
+    }
+
+    void read_bytes(const MergeSourceTensorEntry& entry,
+                    uint64_t byte_offset,
+                    uint8_t* dst,
+                    size_t n_bytes) const {
+        if (n_bytes == 0) return;
+        if (entry.is_virtual) {
+            std::lock_guard<std::mutex> lk(io_mtx);
+            virtual_state->pos = virtual_state->data_start_offset + entry.abs_offset + byte_offset;
+            size_t done = 0;
+            while (done < n_bytes) {
+                const int chunk = static_cast<int>(std::min<size_t>(n_bytes - done, 64ULL * 1024ULL * 1024ULL));
+                const int got = virtual_state->read(reinterpret_cast<char*>(dst + done), chunk);
+                if (got <= 0) {
+                    throw std::runtime_error("Short read from virtual SafeTensors tensor '" + entry.name + "'");
+                }
+                done += static_cast<size_t>(got);
+            }
+            return;
+        }
+        read_file_slice(entry.file_path, entry.abs_offset + byte_offset, dst, n_bytes);
+    }
+};
+
+} // namespace
+
+NativeSafeTensorsLoadResult load_merged_model_native(
+    const std::vector<std::string>& source_paths,
+    const std::vector<float>& weights,
+    const std::string& merge_method,
+    float slerp_t,
+    bool slerp_t_explicit,
+    const llama_model_params& mparams,
+    bool verbose,
+    const std::string& moe_quant,
+    const std::string& dense_quant,
+    const UmaDenseBudgetRequest* uma_budget) {
+    if (source_paths.size() < 2) {
+        throw std::runtime_error("On-the-fly weight merge requires at least 2 source models");
+    }
+
+    std::string method = merge_method;
+    for (char& c : method) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (method.empty()) method = "linear";
+    if (method != "linear" && method != "slerp") {
+        throw std::runtime_error("Unsupported weight merge method '" + merge_method + "' (expected linear or slerp)");
+    }
+    if (method == "slerp" && source_paths.size() != 2) {
+        throw std::runtime_error("SLERP weight merge requires exactly 2 models");
+    }
+
+    std::string norm_moe_quant = "none";
+    if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
+        throw std::runtime_error("Unsupported --moe-quant mode '" + moe_quant + "'");
+    }
+    std::string norm_dense_quant = "none";
+    if (!normalize_dense_quant_mode(dense_quant, norm_dense_quant)) {
+        throw std::runtime_error("Unsupported --dense-quant mode '" + dense_quant + "'");
+    }
+
+    std::vector<float> eff_weights;
+    float eff_slerp_t = 0.5f;
+    if (method == "slerp") {
+        if (slerp_t_explicit) {
+            if (!std::isfinite(slerp_t)) {
+                throw std::runtime_error("SLERP t must be finite");
+            }
+            eff_slerp_t = std::clamp(slerp_t, 0.0f, 1.0f);
+        } else if (weights.size() == 2 && (weights[0] + weights[1]) > 1e-9f) {
+            eff_slerp_t = std::clamp(weights[1] / (weights[0] + weights[1]), 0.0f, 1.0f);
+        }
+        eff_weights = {1.0f - eff_slerp_t, eff_slerp_t};
+    } else {
+        if (weights.empty()) {
+            eff_weights.assign(source_paths.size(), 1.0f / static_cast<float>(source_paths.size()));
+        } else {
+            if (weights.size() != source_paths.size()) {
+                throw std::runtime_error("Weight merge weights count (" + std::to_string(weights.size()) +
+                                         ") must match source model count (" + std::to_string(source_paths.size()) + ")");
+            }
+            for (float w : weights) {
+                if (!std::isfinite(w)) {
+                    throw std::runtime_error("Weight merge weights must be finite numbers");
+                }
+            }
+            eff_weights = weights;
+        }
+    }
+
+    LoadPhaseProgress pre_prog("weight-merge");
+    pre_prog.update(0.0, "inspecting merge sources", true);
+
+    std::vector<std::unique_ptr<MergeSourceReader>> readers;
+    readers.reserve(source_paths.size());
+    for (size_t i = 0; i < source_paths.size(); ++i) {
+        auto r = std::make_unique<MergeSourceReader>();
+        r->open(source_paths[i]);
+        readers.push_back(std::move(r));
+    }
+
+    const MergeSourceReader& src0 = *readers[0];
+    for (size_t i = 1; i < readers.size(); ++i) {
+        if (readers[i]->arch != src0.arch) {
+            throw std::runtime_error(
+                "Architecture mismatch for on-the-fly weight merge: '" + src0.arch +
+                "' vs '" + readers[i]->arch + "' (" + source_paths[i] + ")");
+        }
+    }
+
+    // Clone KV metadata into a fresh KV-only gguf_context (no tensor entries)
+    gguf_context* meta_gctx = gguf_init_empty();
+    if (!meta_gctx) {
+        throw std::runtime_error("Failed to allocate empty gguf_context for weight merge");
+    }
+    struct GgufGuard {
+        gguf_context* c = nullptr;
+        ~GgufGuard() { if (c) gguf_free(c); }
+    } meta_guard{meta_gctx};
+    gguf_set_kv(meta_gctx, src0.primary_gctx);
+
+    llama_model_params mp_eff = mparams;
+    bool skip_mtp = !mparams.load_mtp;
+    if (!skip_mtp) {
+        for (const std::string& tname : src0.ordered_names) {
+            if (!starts_with(tname, "mtp.")) continue;
+            for (size_t i = 1; i < readers.size(); ++i) {
+                if (readers[i]->tensors.find(tname) == readers[i]->tensors.end()) {
+                    skip_mtp = true;
+                    break;
+                }
+            }
+            if (skip_mtp) break;
+        }
+    }
+    if (skip_mtp) mp_eff.load_mtp = false;
+
+    struct MergedTensorPlan {
+        std::string name;
+        enum ggml_type out_type = GGML_TYPE_F32;
+        int32_t n_dims = 1;
+        int64_t ne[4] = {1, 1, 1, 1};
+        uint64_t out_bytes = 0;
+        bool copy_source0_only = false;
+        std::vector<const MergeSourceTensorEntry*> src_entries;
+    };
+
+    std::vector<MergedTensorPlan> plans;
+    plans.reserve(src0.ordered_names.size());
+    std::unordered_map<std::string, const MergedTensorPlan*> plan_by_name;
+    plan_by_name.reserve(src0.ordered_names.size());
+    uint64_t total_out_bytes = 0;
+    uint64_t trunk_n_elements = 0;
+    uint64_t trunk_n_bytes = 0;
+
+    for (const std::string& tname : src0.ordered_names) {
+        if (skip_mtp && starts_with(tname, "mtp.")) continue;
+        const auto& e0 = src0.tensors.at(tname);
+        MergedTensorPlan mp;
+        mp.name = tname;
+        mp.n_dims = e0.n_dims;
+        for (int d = 0; d < 4; ++d) mp.ne[d] = e0.ne[d];
+        mp.src_entries.reserve(readers.size());
+        mp.src_entries.push_back(&e0);
+
+        for (size_t i = 1; i < readers.size(); ++i) {
+            auto it = readers[i]->tensors.find(tname);
+            if (it == readers[i]->tensors.end()) {
+                throw std::runtime_error(
+                    "Tensor '" + tname + "' present in model 0 is missing in model " +
+                    std::to_string(i) + " (" + source_paths[i] + ")");
+            }
+            const auto& ei = it->second;
+            for (int d = 0; d < 4; ++d) {
+                if (ei.ne[d] != e0.ne[d]) {
+                    throw std::runtime_error(
+                        "Tensor shape mismatch for '" + tname + "' between model 0 [" +
+                        std::to_string(e0.ne[0]) + "," + std::to_string(e0.ne[1]) + "," +
+                        std::to_string(e0.ne[2]) + "," + std::to_string(e0.ne[3]) + "] and model " +
+                        std::to_string(i) + " [" +
+                        std::to_string(ei.ne[0]) + "," + std::to_string(ei.ne[1]) + "," +
+                        std::to_string(ei.ne[2]) + "," + std::to_string(ei.ne[3]) + "]");
+                }
+            }
+            mp.src_entries.push_back(&ei);
+        }
+
+        if (!is_float_or_quant_type(e0.type)) {
+            mp.out_type = e0.type;
+            mp.copy_source0_only = true;
+        } else {
+            const bool is_1d = (e0.n_dims == 1);
+            const bool is_norm_or_bias =
+                (tname.find("_norm.weight") != std::string::npos || ends_with(tname, ".bias"));
+            const bool is_moe_exp = (tname.find("_exps") != std::string::npos);
+            const bool is_embd = (tname == "token_embd.weight");
+
+            enum ggml_type chosen = GGML_TYPE_F16;
+            if (is_1d || is_norm_or_bias) {
+                chosen = (e0.type == GGML_TYPE_F32 || e0.type == GGML_TYPE_F16 || e0.type == GGML_TYPE_BF16)
+                             ? e0.type
+                             : GGML_TYPE_F32;
+            } else if (is_moe_exp && norm_moe_quant != "none" && norm_moe_quant != "auto" && norm_moe_quant != "mixed") {
+                const enum ggml_type q = moe_quant_str_to_ggml_type(norm_moe_quant);
+                const int64_t bs = ggml_blck_size(q);
+                chosen = (bs > 0 && (e0.ne[0] % bs) == 0) ? q : GGML_TYPE_Q8_0;
+            } else if (!is_moe_exp && norm_dense_quant != "none" &&
+                       !is_precision_sensitive_dense_tensor(tname, is_embd)) {
+                const enum ggml_type q = dense_quant_str_to_ggml_type(norm_dense_quant);
+                const int64_t bs = ggml_blck_size(q);
+                chosen = (bs > 0 && (e0.ne[0] % bs) == 0) ? q : GGML_TYPE_Q8_0;
+            } else if (can_preserve_merge_type(e0.type, e0.ne[0])) {
+                chosen = e0.type;
+            } else if ((e0.ne[0] % 256) == 0) {
+                chosen = GGML_TYPE_Q4_K;
+            } else if ((e0.ne[0] % 32) == 0) {
+                chosen = GGML_TYPE_Q8_0;
+            } else {
+                chosen = GGML_TYPE_F16;
+            }
+            mp.out_type = chosen;
+        }
+
+        const size_t row_bytes = ggml_row_size(mp.out_type, mp.ne[0]);
+        uint64_t n_rows = 1;
+        for (int d = 1; d < 4; ++d) n_rows *= static_cast<uint64_t>(mp.ne[d]);
+        mp.out_bytes = row_bytes * n_rows;
+        total_out_bytes += mp.out_bytes;
+        if (!starts_with(tname, "mtp.")) {
+            trunk_n_elements += static_cast<uint64_t>(mp.ne[0]) * n_rows;
+            trunk_n_bytes += mp.out_bytes;
+        }
+        plans.push_back(std::move(mp));
+    }
+
+    for (const auto& p : plans) {
+        plan_by_name.emplace(p.name, &p);
+    }
+
+    int32_t resolved_gpu_layers = mparams.n_gpu_layers;
+    if (uma_budget && uma_budget->enabled && mp_eff.n_gpu_layers > 0) {
+        std::vector<std::pair<std::string, uint64_t>> tensor_sizes;
+        tensor_sizes.reserve(plans.size());
+        for (const auto& p : plans) {
+            tensor_sizes.emplace_back(p.name, p.out_bytes);
+        }
+        const UmaDenseBudgetResult bres =
+            compute_uma_dense_gpu_layers_from_gguf_and_tensors(meta_gctx, tensor_sizes, *uma_budget);
+        if (bres.capped) {
+            mp_eff.n_gpu_layers = bres.gpu_layers;
+            resolved_gpu_layers = bres.gpu_layers;
+        }
+    }
+
+    std::vector<llama_external_tensor_source> sources;
+    sources.reserve(plans.size());
+    for (const auto& p : plans) {
+        llama_external_tensor_source es{};
+        es.name = p.name.c_str();
+        es.type = p.out_type;
+        es.n_dims = p.n_dims;
+        for (int d = 0; d < 4; ++d) es.ne[d] = p.ne[d];
+        sources.push_back(es);
+    }
+
+    struct MergeCallbackCtx {
+        const std::vector<std::unique_ptr<MergeSourceReader>>& readers;
+        const std::unordered_map<std::string, const MergedTensorPlan*>& plan_by_name;
+        const std::vector<float>& eff_weights;
+        std::string method;
+        float slerp_t;
+        uint64_t total_out_bytes;
+        std::atomic<uint64_t> done_out_bytes{0};
+        std::mutex progress_mtx;
+    } cb_ctx{readers, plan_by_name, eff_weights, method, eff_slerp_t, total_out_bytes, 0, {}};
+
+    auto set_tensor_cb = [](struct ggml_tensor* t, void* userdata) {
+        auto* ctx = static_cast<MergeCallbackCtx*>(userdata);
+        const std::string tname = ggml_get_name(t);
+        auto it = ctx->plan_by_name.find(tname);
+        if (it == ctx->plan_by_name.end()) {
+            throw std::runtime_error("Unexpected tensor requested during weight merge: " + tname);
+        }
+        const MergedTensorPlan& p = *it->second;
+        const size_t n_cols = static_cast<size_t>(p.ne[0]);
+        size_t n_rows = 1;
+        for (int d = 1; d < 4; ++d) n_rows *= static_cast<size_t>(p.ne[d]);
+        const size_t dst_row_bytes = ggml_row_size(p.out_type, p.ne[0]);
+
+        constexpr size_t kChunkRows = 512;
+        const size_t k = ctx->readers.size();
+
+        if (p.copy_source0_only) {
+            std::vector<uint8_t> raw_buf(std::min(n_rows, kChunkRows) * dst_row_bytes);
+            for (size_t row0 = 0; row0 < n_rows; row0 += kChunkRows) {
+                const size_t cur_rows = std::min(kChunkRows, n_rows - row0);
+                const size_t n_bytes = cur_rows * dst_row_bytes;
+                ctx->readers[0]->read_bytes(*p.src_entries[0], row0 * dst_row_bytes, raw_buf.data(), n_bytes);
+                ggml_backend_tensor_set(t, raw_buf.data(), row0 * dst_row_bytes, n_bytes);
+            }
+            const uint64_t done = ctx->done_out_bytes.fetch_add(p.out_bytes, std::memory_order_relaxed) + p.out_bytes;
+            if (ctx->total_out_bytes > 0) {
+                report_load_progress("merging weights", std::clamp(static_cast<double>(done) / static_cast<double>(ctx->total_out_bytes), 0.0, 0.99));
+            }
+            return;
+        }
+
+        const size_t max_chunk = std::min(kChunkRows, n_rows);
+        std::vector<std::vector<uint8_t>> raw_chunks(k);
+        std::vector<std::vector<float>> f32_chunks(k);
+        std::vector<size_t> src_row_bytes(k, 0);
+        for (size_t i = 0; i < k; ++i) {
+            src_row_bytes[i] = ggml_row_size(p.src_entries[i]->type, p.ne[0]);
+            raw_chunks[i].resize(max_chunk * src_row_bytes[i]);
+            f32_chunks[i].resize(max_chunk * n_cols);
+        }
+        std::vector<float> merged_f32(max_chunk * n_cols);
+        std::vector<uint8_t> out_buf(max_chunk * dst_row_bytes);
+
+        const size_t hw_threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t max_workers = std::min<size_t>(8, hw_threads);
+
+        for (size_t row0 = 0; row0 < n_rows; row0 += kChunkRows) {
+            const size_t cur_rows = std::min(kChunkRows, n_rows - row0);
+            for (size_t i = 0; i < k; ++i) {
+                const size_t rbytes = src_row_bytes[i];
+                ctx->readers[i]->read_bytes(
+                    *p.src_entries[i], row0 * rbytes, raw_chunks[i].data(), cur_rows * rbytes);
+            }
+
+            auto compute_slice = [&](size_t r_begin, size_t r_end) {
+                const size_t slice_rows = r_end - r_begin;
+                if (slice_rows == 0) return;
+                std::vector<const float*> local_src_ptrs(k, nullptr);
+                for (size_t i = 0; i < k; ++i) {
+                    const size_t rbytes = src_row_bytes[i];
+                    float* dst_f32 = f32_chunks[i].data() + r_begin * n_cols;
+                    dequant_rows_to_f32(
+                        p.src_entries[i]->type,
+                        raw_chunks[i].data() + r_begin * rbytes,
+                        dst_f32,
+                        slice_rows,
+                        n_cols);
+                    local_src_ptrs[i] = dst_f32;
+                }
+                float* merged_slice = merged_f32.data() + r_begin * n_cols;
+                const size_t n_el = slice_rows * n_cols;
+                if (ctx->method == "slerp") {
+                    slerp_rows_f32(local_src_ptrs[0], local_src_ptrs[1],
+                                   ctx->slerp_t, slice_rows, n_cols, merged_slice);
+                } else {
+                    linear_merge_rows_f32(local_src_ptrs.data(), ctx->eff_weights.data(),
+                                          k, n_el, merged_slice);
+                }
+                encode_rows_from_f32(
+                    p.out_type,
+                    merged_slice,
+                    out_buf.data() + r_begin * dst_row_bytes,
+                    slice_rows,
+                    n_cols);
+            };
+
+            const size_t n_workers = (cur_rows * n_cols >= 65536)
+                                         ? std::min(max_workers, cur_rows)
+                                         : 1;
+            if (n_workers <= 1) {
+                compute_slice(0, cur_rows);
+            } else {
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers);
+                std::mutex err_mtx;
+                std::exception_ptr first_err;
+                const size_t rows_per_worker = (cur_rows + n_workers - 1) / n_workers;
+                for (size_t wi = 0; wi < n_workers; ++wi) {
+                    const size_t r_begin = wi * rows_per_worker;
+                    const size_t r_end = std::min(cur_rows, r_begin + rows_per_worker);
+                    if (r_begin >= r_end) break;
+                    workers.emplace_back([&, r_begin, r_end]() {
+                        try {
+                            compute_slice(r_begin, r_end);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!first_err) first_err = std::current_exception();
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                if (first_err) std::rethrow_exception(first_err);
+            }
+
+            ggml_backend_tensor_set(t, out_buf.data(), row0 * dst_row_bytes, cur_rows * dst_row_bytes);
+        }
+
+        const uint64_t done = ctx->done_out_bytes.fetch_add(p.out_bytes, std::memory_order_relaxed) + p.out_bytes;
+        if (ctx->total_out_bytes > 0) {
+            std::lock_guard<std::mutex> lk(ctx->progress_mtx);
+            report_load_progress("merging weights", std::clamp(static_cast<double>(done) / static_cast<double>(ctx->total_out_bytes), 0.0, 0.99));
+        }
+    };
+
+    if (verbose) {
+        std::fprintf(stderr, "[phollama] Merging %zu model(s) on the fly (method=%s, dense_quant=%s, moe_quant=%s)\n",
+                     source_paths.size(), method.c_str(), norm_dense_quant.c_str(), norm_moe_quant.c_str());
+        std::fflush(stderr);
+    }
+
+    llama_model* model = llama_model_load_from_external(
+        meta_gctx, sources.data(), sources.size(), set_tensor_cb, &cb_ctx, mp_eff);
+    pre_prog.clear();
+
+    NativeSafeTensorsLoadResult res;
+    res.model = model;
+    res.total_weight_bytes = total_out_bytes;
+    res.trunk_n_elements = trunk_n_elements;
+    res.trunk_n_bytes = trunk_n_bytes;
+    res.resolved_arch = src0.arch;
+    res.resolved_name = src0.display_name;
+    res.chat_template_override = src0.chat_template_override;
+    res.default_sampling = src0.default_sampling;
+    res.resolved_moe_quant = norm_moe_quant;
+    res.resolved_dense_quant = norm_dense_quant;
+    res.resolved_gpu_layers = resolved_gpu_layers;
+    return res;
+}
+#endif
 
 } // namespace phollama

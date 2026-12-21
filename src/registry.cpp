@@ -36,7 +36,8 @@ std::string path_basename(const std::string& path) {
 std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& path,
                                                           const ModelMetadata& meta,
                                                           const EngineLoadOptions& base_opts,
-                                                          const std::string& alias_id) {
+                                                          const std::string& alias_id,
+                                                          size_t registered_count = 1) {
     EngineLoadOptions opts = base_opts;
     opts.model_alias = alias_id;
     const EngineLoadOptions def;
@@ -65,6 +66,10 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     uint64_t avail_ram = 0, total_ram = 0;
     query_system_ram_bytes(avail_ram, total_ram);
     (void)avail_ram;
+    if (registered_count >= 2) {
+        if (!eo.n_parallel) opts.n_parallel = 1u;
+        if (!eo.context_size) opts.context_size = 4096u;
+    }
     auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram, meta.architecture);
     if (tr.applied && opts.verbose) {
         std::cerr << tr.summary << "\n";
@@ -205,7 +210,7 @@ void ModelRegistry::evict_if_needed_locked(int protected_idx) {
     auto count_loaded = [&]() {
         size_t c = 0;
         for (const auto& e : entries_) {
-            if (e.engine) ++c;
+            if (e.engine && e.evictable) ++c;
         }
         return c;
     };
@@ -249,7 +254,7 @@ std::string ModelRegistry::register_model(const std::string& path,
     if (preload) {
         evict_if_needed_locked(-1);
         std::shared_ptr<InferenceEngine> eng(
-            load_with_smart_defaults(path, entry.meta, default_opts_, entry.id).release());
+            load_with_smart_defaults(path, entry.meta, default_opts_, entry.id, entries_.size() + 1).release());
         entry.meta = eng->metadata();
         entry.engine = std::move(eng);
         entry.last_used_tick = ++tick_;
@@ -260,7 +265,8 @@ std::string ModelRegistry::register_model(const std::string& path,
 }
 
 std::string ModelRegistry::register_external_engine(std::shared_ptr<InferenceEngine> engine,
-                                                    const std::string& alias) {
+                                                    const std::string& alias,
+                                                    bool make_default) {
     if (!engine) throw std::runtime_error("Cannot register null InferenceEngine");
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -276,8 +282,28 @@ std::string ModelRegistry::register_external_engine(std::shared_ptr<InferenceEng
     entry.engine = std::move(engine);
     entry.evictable = false;
     entry.last_used_tick = ++tick_;
+    if (make_default) {
+        entries_.insert(entries_.begin(), std::move(entry));
+        return entries_.front().id;
+    }
     entries_.push_back(std::move(entry));
     return entries_.back().id;
+}
+
+bool ModelRegistry::unregister_model(const std::string& requested_model) {
+    if (requested_model.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    int idx = resolve_index_locked(requested_model);
+    if (idx < 0) return false;
+    entries_.erase(entries_.begin() + idx);
+    return true;
+}
+
+void ModelRegistry::ensure_min_loaded_capacity(size_t min_loaded) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (min_loaded > max_loaded_models_) {
+        max_loaded_models_ = min_loaded;
+    }
 }
 
 size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive) {
@@ -345,6 +371,7 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
     const ModelMetadata load_meta = entries_[static_cast<size_t>(idx)].meta;
     const std::string load_id = entries_[static_cast<size_t>(idx)].id;
     const EngineLoadOptions load_opts = default_opts_;
+    const size_t reg_count = entries_.size();
     load_progress_ = ModelLoadProgress{true, load_id, "preparing", 0.0};
     lock.unlock();
 
@@ -368,7 +395,7 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
         });
 
         loaded.reset(
-            load_with_smart_defaults(load_path, load_meta, load_opts, load_id).release());
+            load_with_smart_defaults(load_path, load_meta, load_opts, load_id, reg_count).release());
     }
 
     lock.lock();
@@ -445,6 +472,30 @@ std::vector<std::shared_ptr<InferenceEngine>> ModelRegistry::loaded_engines() co
 ModelLoadProgress ModelRegistry::load_progress() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return load_progress_;
+}
+
+void ModelRegistry::run_with_load_progress(const std::string& label, const std::function<void()>& fn) {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        load_progress_ = ModelLoadProgress{true, label, "preparing merge", 0.0};
+    }
+    struct ResetGuard {
+        std::mutex& mtx;
+        ModelLoadProgress& lp;
+        ~ResetGuard() {
+            std::lock_guard<std::mutex> lk(mtx);
+            lp = ModelLoadProgress{};
+        }
+    } reset_guard{mutex_, load_progress_};
+
+    ScopedLoadProgressSink lp_sink([&](std::string_view stage, double progress) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (load_progress_.active) {
+            load_progress_.stage = std::string(stage);
+            load_progress_.progress = std::clamp(progress, 0.0, 1.0);
+        }
+    });
+    fn();
 }
 
 std::string ModelRegistry::default_model_id() const {

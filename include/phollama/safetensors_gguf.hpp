@@ -273,6 +273,18 @@ NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
     bool verbose = false,
     const std::string& moe_quant = "none",
     const std::string& dense_quant = "none");
+
+NativeSafeTensorsLoadResult load_merged_model_native(
+    const std::vector<std::string>& source_paths,
+    const std::vector<float>& weights,
+    const std::string& merge_method,
+    float slerp_t,
+    bool slerp_t_explicit,
+    const llama_model_params& mparams,
+    bool verbose = false,
+    const std::string& moe_quant = "none",
+    const std::string& dense_quant = "none",
+    const UmaDenseBudgetRequest* uma_budget = nullptr);
 #endif
 
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)

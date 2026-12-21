@@ -1211,4 +1211,163 @@ std::vector<std::vector<float>> PhotonEngine::trace_top_level_states(const std::
     return traced;
 }
 
+bool PhotonEngine::eval_next_logits(const std::vector<uint32_t>& context_tokens,
+                                    std::vector<float>& logits_out,
+                                    double* step_ms_out,
+                                    size_t* cached_tokens_out,
+                                    const std::atomic<bool>* cancel_flag) const {
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<uint32_t> prompt = context_tokens;
+    if (prompt.empty()) {
+        prompt.push_back(tokenizer().bos_id());
+    }
+
+    const size_t L = cfg_.levels.size();
+    const size_t B = cfg_.meta_context_size();
+
+    std::vector<KVCache> enc_caches(L);
+    for (size_t idx = 0; idx < L; ++idx) {
+        const auto& lv = cfg_.levels[idx];
+        enc_caches[idx].init(lv.n_enc_layers, lv.n_kv_heads, lv.head_dim);
+    }
+
+    std::vector<KVCache> dec_caches(L);
+    for (size_t idx = 0; idx < L; ++idx) {
+        const auto& lv = cfg_.levels[idx];
+        uint32_t d_target = (idx == 0) ? lv.d_model : cfg_.levels[idx - 1].d_model;
+        uint32_t dec_head_dim = d_target / lv.n_heads;
+        dec_caches[idx].init(lv.n_dec_layers, lv.n_kv_heads, dec_head_dim, lv.converter_tokens + lv.chunk_size);
+    }
+
+    std::vector<std::vector<float>> prev_latents;
+    std::vector<std::vector<float>> tail_chunks;
+    prefill_multi_resolution(prompt, enc_caches, prev_latents, tail_chunks);
+
+    const size_t full_metas = prompt.size() / B;
+    const size_t rem_tokens = prompt.size() % B;
+    const bool in_initial_partial_meta = (rem_tokens > 0);
+    size_t meta_token_cursor = 0;
+    std::vector<size_t> tail_consumed(L, 0);
+    bool got_logits = false;
+    logits_out.assign(cfg_.vocab_size, 0.0f);
+
+    std::function<void(size_t)> descend;
+    descend = [&](size_t level_idx) {
+        if (got_logits) return;
+        const auto& lv = cfg_.levels[level_idx];
+        const auto& dw = decoders_[level_idx];
+        uint32_t d_target = (level_idx == 0) ? lv.d_model : cfg_.levels[level_idx - 1].d_model;
+        uint32_t dec_head_dim = d_target / lv.n_heads;
+
+        std::vector<float> u_prefix(static_cast<size_t>(lv.converter_tokens) * d_target);
+        linear_forward(prev_latents[level_idx].data(), 1, lv.d_model, dw.converter, dw.converter_bias, u_prefix.data());
+
+        if (level_idx == 0) {
+            if (in_initial_partial_meta && (meta_token_cursor + lv.chunk_size <= rem_tokens)) {
+                meta_token_cursor += lv.chunk_size;
+                return;
+            }
+            KVCache& local_kv = dec_caches[0];
+            local_kv.clear();
+            std::vector<float> prefix_out(u_prefix.size());
+            run_transformer_stack(u_prefix.data(), lv.converter_tokens, d_target, lv.d_ff,
+                                  lv.n_heads, lv.n_kv_heads, dec_head_dim,
+                                  effective_rope_theta(0), 1.0f, &dec_rope_tables_[0],
+                                  dw.layers, dw.norm, local_kv, prefix_out.data());
+            std::vector<float> last_hidden(
+                prefix_out.data() + static_cast<size_t>(lv.converter_tokens - 1) * d_target,
+                prefix_out.data() + static_cast<size_t>(lv.converter_tokens) * d_target);
+            std::vector<float> tok_emb(d_target);
+
+            for (uint32_t j = 0; j < lv.chunk_size; ++j) {
+                if (in_initial_partial_meta && meta_token_cursor < rem_tokens) {
+                    const uint32_t tok = prompt[full_metas * B + meta_token_cursor];
+                    ++meta_token_cursor;
+                    if (j + 1 < lv.chunk_size) {
+                        const uint32_t safe_id = tok < cfg_.vocab_size ? tok : 0;
+                        decode_weight_row(dw.token_embed, safe_id, tok_emb.data());
+                        run_transformer_stack(tok_emb.data(), 1, d_target, lv.d_ff,
+                                              lv.n_heads, lv.n_kv_heads, dec_head_dim,
+                                              effective_rope_theta(0), 1.0f, &dec_rope_tables_[0],
+                                              dw.layers, dw.norm, local_kv, last_hidden.data());
+                    }
+                } else {
+                    linear_forward(last_hidden.data(), 1, d_target, lm_head_, nullptr, logits_out.data());
+                    if (tokenizer().pad_id() < cfg_.vocab_size) {
+                        logits_out[tokenizer().pad_id()] = -1e9f;
+                    }
+                    got_logits = true;
+                    return;
+                }
+            }
+            return;
+        }
+
+        KVCache& local_kv = dec_caches[level_idx];
+        local_kv.clear();
+        std::vector<float> prefix_out(u_prefix.size());
+        run_transformer_stack(u_prefix.data(), lv.converter_tokens, d_target, lv.d_ff,
+                              lv.n_heads, lv.n_kv_heads, dec_head_dim,
+                              effective_rope_theta(level_idx), 1.0f, &dec_rope_tables_[level_idx],
+                              dw.layers, dw.norm, local_kv, prefix_out.data());
+
+        std::vector<float> step_query(d_target, 0.0f);
+        if (dw.step_seed != nullptr) {
+            std::memcpy(step_query.data(), dw.step_seed, d_target * sizeof(float));
+        } else {
+            std::memcpy(step_query.data(),
+                        prefix_out.data() + static_cast<size_t>(lv.converter_tokens - 1) * d_target,
+                        d_target * sizeof(float));
+        }
+
+        const size_t child_idx = level_idx - 1;
+        const size_t avail_true_child_chunks =
+            in_initial_partial_meta ? (tail_chunks[child_idx].size() / d_target) : 0;
+
+        std::vector<float> lower_latents(static_cast<size_t>(lv.chunk_size) * d_target);
+        for (uint32_t j = 0; j < lv.chunk_size; ++j) {
+            float* out_j = lower_latents.data() + static_cast<size_t>(j) * d_target;
+            bool has_true_encoder_latent =
+                in_initial_partial_meta && (tail_consumed[child_idx] < avail_true_child_chunks);
+            const float* q_in = (j == 0) ? step_query.data()
+                                         : (lower_latents.data() + static_cast<size_t>(j - 1) * d_target);
+            if (j == 0 && dw.step_seed == nullptr) {
+                std::memcpy(out_j, step_query.data(), d_target * sizeof(float));
+            } else {
+                run_transformer_stack(q_in, 1, d_target, lv.d_ff,
+                                      lv.n_heads, lv.n_kv_heads, dec_head_dim,
+                                      effective_rope_theta(level_idx), 1.0f, &dec_rope_tables_[level_idx],
+                                      dw.layers, dw.norm, local_kv, out_j);
+            }
+            if (has_true_encoder_latent) {
+                const float* true_vec = tail_chunks[child_idx].data() + tail_consumed[child_idx] * d_target;
+                std::memcpy(out_j, true_vec, d_target * sizeof(float));
+                ++tail_consumed[child_idx];
+            }
+        }
+
+        for (uint32_t j = 0; j < lv.chunk_size; ++j) {
+            if (got_logits) return;
+            descend(child_idx);
+            const float* finished = lower_latents.data() + static_cast<size_t>(j) * d_target;
+            prev_latents[child_idx].assign(finished, finished + d_target);
+        }
+    };
+
+    descend(L - 1);
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (step_ms_out) {
+        *step_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    if (cached_tokens_out) {
+        *cached_tokens_out = 0;
+    }
+    return got_logits;
+}
+
 } // namespace phollama

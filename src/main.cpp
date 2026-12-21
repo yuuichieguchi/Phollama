@@ -3,6 +3,7 @@
 #include "phollama/connect.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
+#include "phollama/fusion.hpp"
 #include "phollama/json.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -31,6 +33,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #endif
 #include <vector>
@@ -494,6 +497,60 @@ bool try_parse_engine_opt(int& i,
     return false;
 }
 
+struct FusionCliOptions {
+    phollama::FusionConfig cfg;
+    bool active = false;
+};
+
+bool try_parse_fusion_opt(int& i, int argc, char** argv, FusionCliOptions& fopts) {
+    std::string arg = argv[i];
+    if (arg == "--fusion" && i + 1 < argc) {
+        fopts.cfg.mode = phollama::parse_fusion_mode(argv[++i]);
+        fopts.active = (fopts.cfg.mode != phollama::FusionMode::None);
+        return true;
+    }
+    if (arg == "--merge-method" && i + 1 < argc) {
+        fopts.cfg.merge_method = argv[++i];
+        return true;
+    }
+    if (arg == "--slerp-t" && i + 1 < argc) {
+        fopts.cfg.slerp_t = std::stof(argv[++i]);
+        fopts.cfg.slerp_t_explicit = true;
+        return true;
+    }
+    if (arg == "--fusion-weights" && i + 1 < argc) {
+        std::string raw = argv[++i];
+        fopts.cfg.weights.clear();
+        std::stringstream ss(raw);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) fopts.cfg.weights.push_back(std::stof(tok));
+        }
+        return true;
+    }
+    if (arg == "--proxy-alpha" && i + 1 < argc) {
+        fopts.cfg.proxy_alpha = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--raw-logits") {
+        fopts.cfg.normalize_logprobs = false;
+        return true;
+    }
+    if (arg == "--moa-aggregator" && i + 1 < argc) {
+        fopts.cfg.aggregator_model = argv[++i];
+        return true;
+    }
+    if (arg == "--moa-proposer-tokens" && i + 1 < argc) {
+        fopts.cfg.moa_proposer_max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--fusion-alias" && i + 1 < argc) {
+        fopts.cfg.alias = argv[++i];
+        return true;
+    }
+    return false;
+}
+
 void apply_cli_smart_tuning(const std::string& model_path,
                             phollama::EngineLoadOptions& lopts,
                             const phollama::ExplicitEngineOptions& explicit_opts) {
@@ -565,6 +622,10 @@ Usage:
                  [--moe-quant <none|auto|mixed|q4_0|iq3_xxs|q2_k|q3_k|iq2_s|iq2_xs|iq2_xxs|q2_0>]
                  [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
+                 [--fusion <weight_merge|logit_ensemble|proxy_tuning|moa|think_relay>]
+                 [--merge-method <linear|slerp>] [--slerp-t <0..1>] [--fusion-weights <w1,w2,...>]
+                 [--proxy-alpha <f>] [--raw-logits] [--moa-aggregator <model>] [--moa-proposer-tokens <n>]
+                 [--fusion-alias <name>]
                  [--gguf-cache-dir <dir>] [--no-gguf-cache]
                  [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                  [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]
@@ -612,6 +673,8 @@ Endpoints served by `Phollama serve`:
   POST /v1/cancel                  Cancel active inference requests
   GET  /v1/models                  OpenAI-compatible model list (PHUF & GGUF)
   POST /v1/models/pull             Download & live-register a model into the running server
+  POST /v1/models/fusion           Create & register a fused model (weight_merge, logit_ensemble, proxy_tuning, moa, think_relay)
+  POST /v1/models/fusion/delete    Unregister a fused model by id (also DELETE /v1/models/<id>)
   POST /v1/chat/completions        OpenAI Chat Completions (SSE, reasoning_content, GBNF tools, Radix KV, Speculative)
   POST /v1/responses               OpenAI Responses API (Codex CLI compatible: instructions, function_call, SSE)
   POST /v1/messages                Anthropic Messages API (Claude Code compatible: thinking, tool_use, SSE)
@@ -811,23 +874,128 @@ int main(int argc, char** argv) {
                 spec = resolved_spec;
             }
 
-            uint64_t last_pct = 999;
-            auto res = phollama::pull_model(spec, popts, [&](const phollama::PullProgress& p) {
-                if (p.status == "resolving") {
-                    std::cerr << "Resolving " << p.filename << "...\n";
-                } else if (p.status == "downloading" && p.total_bytes > 0) {
-                    uint64_t pct = (p.completed_bytes * 100ULL) / p.total_bytes;
-                    if (pct != last_pct && (pct % 10 == 0 || pct == 100)) {
-                        last_pct = pct;
-                        std::cerr << "Downloading " << p.filename << ": " << pct << "% ("
-                                  << phollama::format_bytes_human(p.completed_bytes) << " / "
-                                  << phollama::format_bytes_human(p.total_bytes) << ")\n";
-                    }
-                } else if (p.status == "verifying") {
-                    std::cerr << "Verifying " << p.filename << "...\n";
+            const bool is_tty = (phollama::phollama_isatty(STDERR_FILENO) != 0);
+            auto get_stderr_cols = []() -> size_t {
+#ifndef _WIN32
+                struct winsize ws{};
+                if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) {
+                    return static_cast<size_t>(ws.ws_col);
                 }
-                return true;
-            });
+#endif
+                return 80;
+            };
+            auto truncate_label = [](const std::string& s, size_t max_len) -> std::string {
+                if (s.size() <= max_len) return s;
+                if (max_len <= 3) return s.substr(0, max_len);
+                const size_t head = (max_len - 3) / 2;
+                const size_t tail = (max_len - 3) - head;
+                return s.substr(0, head) + "..." + s.substr(s.size() - tail);
+            };
+
+            uint64_t last_pct = 999;
+            std::string active_file;
+            uint64_t start_bytes = 0;
+            auto t_file_start = std::chrono::steady_clock::now();
+            auto t_last_draw = std::chrono::steady_clock::time_point{};
+            bool tty_line_active = false;
+
+            phollama::PullResult res;
+            try {
+                res = phollama::pull_model(spec, popts, [&](const phollama::PullProgress& p) {
+                    if (!is_tty) {
+                        if (p.status == "resolving") {
+                            std::cerr << "Resolving " << p.filename << "...\n";
+                        } else if (p.status == "downloading" && p.total_bytes > 0) {
+                            uint64_t pct = (p.completed_bytes * 100ULL) / p.total_bytes;
+                            if (pct != last_pct && (pct % 10 == 0 || pct == 100)) {
+                                last_pct = pct;
+                                std::cerr << "Downloading " << p.filename << ": " << pct << "% ("
+                                          << phollama::format_bytes_human(p.completed_bytes) << " / "
+                                          << phollama::format_bytes_human(p.total_bytes) << ")\n";
+                            }
+                        } else if (p.status == "verifying") {
+                            std::cerr << "Verifying " << p.filename << "...\n";
+                        }
+                        return true;
+                    }
+
+                    const size_t max_cols = std::max<size_t>(20, get_stderr_cols() - 1);
+                    auto write_tty_line = [&](std::string line) {
+                        if (line.size() > max_cols) {
+                            line.resize(max_cols);
+                        }
+                        std::cerr << "\r\x1b[2K" << line << std::flush;
+                        tty_line_active = true;
+                    };
+
+                    if (p.status == "resolving") {
+                        write_tty_line("Resolving " + truncate_label(p.filename, max_cols > 16 ? max_cols - 16 : 8) + "...");
+                    } else if (p.status == "downloading" && p.total_bytes > 0) {
+                        const auto now = std::chrono::steady_clock::now();
+                        const bool file_changed = (p.filename != active_file);
+                        if (file_changed) {
+                            active_file = p.filename;
+                            start_bytes = p.completed_bytes;
+                            t_file_start = now;
+                        }
+                        const bool is_done = (p.completed_bytes >= p.total_bytes);
+                        if (!file_changed && !is_done && t_last_draw.time_since_epoch().count() != 0 &&
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - t_last_draw).count() < 80) {
+                            return true;
+                        }
+                        t_last_draw = now;
+
+                        const uint64_t clamped_done = std::min(p.completed_bytes, p.total_bytes);
+                        const double ratio = static_cast<double>(clamped_done) / static_cast<double>(p.total_bytes);
+                        const int pct = static_cast<int>(ratio * 100.0);
+                        constexpr int kBarW = 20;
+                        const int filled = std::clamp(static_cast<int>(ratio * kBarW), 0, kBarW);
+                        std::string bar;
+                        bar.reserve(kBarW + 2);
+                        bar.push_back('[');
+                        for (int b = 0; b < kBarW; ++b) {
+                            if (b < filled) bar.push_back('=');
+                            else if (b == filled && filled < kBarW) bar.push_back('>');
+                            else bar.push_back(' ');
+                        }
+                        bar.push_back(']');
+
+                        const double elapsed_s = std::chrono::duration<double>(now - t_file_start).count();
+                        std::ostringstream stats;
+                        stats << " " << std::setw(3) << pct << "% "
+                              << phollama::format_bytes_human(clamped_done) << " / "
+                              << phollama::format_bytes_human(p.total_bytes);
+                        if (elapsed_s >= 0.3 && clamped_done > start_bytes) {
+                            const double bps = static_cast<double>(clamped_done - start_bytes) / elapsed_s;
+                            const double mib_s = bps / (1024.0 * 1024.0);
+                            stats << " " << std::fixed << std::setprecision(1) << mib_s << " MiB/s";
+                            if (!is_done && bps > 1.0) {
+                                const uint64_t eta_s = static_cast<uint64_t>(
+                                    static_cast<double>(p.total_bytes - clamped_done) / bps);
+                                stats << " ETA " << eta_s << "s";
+                            }
+                        }
+                        const std::string suffix = " " + bar + stats.str();
+                        const size_t name_budget = (max_cols > suffix.size() + 4) ? (max_cols - suffix.size()) : 0;
+                        if (name_budget >= 8) {
+                            write_tty_line(truncate_label(p.filename, name_budget) + suffix);
+                        } else {
+                            write_tty_line(bar + stats.str());
+                        }
+                    } else if (p.status == "verifying") {
+                        write_tty_line("Verifying " + truncate_label(p.filename, max_cols > 16 ? max_cols - 16 : 8) + "...");
+                    }
+                    return true;
+                });
+            } catch (...) {
+                if (tty_line_active) {
+                    std::cerr << "\n" << std::flush;
+                }
+                throw;
+            }
+            if (tty_line_active) {
+                std::cerr << "\r\x1b[2K" << std::flush;
+            }
 
             std::cout << "Pulled " << res.filename << " (" << phollama::format_bytes_human(res.total_bytes)
                       << ") -> " << res.saved_path << "\n";
@@ -838,15 +1006,24 @@ int main(int argc, char** argv) {
             if (argc < 3) throw std::runtime_error("Usage: Phollama inspect <model>");
             phollama::EngineLoadOptions lopts;
             lopts.n_parallel = 1;
-            std::string model_path;
+            FusionCliOptions fopts;
+            std::vector<std::string> model_paths;
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_fusion_opt(i, argc, argv, fopts)) continue;
                 std::string arg = argv[i];
-                if (model_path.empty() && arg[0] != '-') model_path = arg;
+                if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
+                else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for inspect: " + arg);
             }
-            if (model_path.empty()) throw std::runtime_error("Usage: Phollama inspect <model>");
-            auto eng = phollama::load_engine(model_path, lopts);
+            if (model_paths.empty()) throw std::runtime_error("Usage: Phollama inspect <model>");
+            std::shared_ptr<phollama::InferenceEngine> eng;
+            if (fopts.active) {
+                fopts.cfg.models = model_paths;
+                eng = phollama::create_standalone_fusion_engine(fopts.cfg, lopts);
+            } else {
+                eng.reset(phollama::load_engine(model_paths.front(), lopts).release());
+            }
             std::cout << eng->inspect_report();
             return 0;
         }
@@ -918,6 +1095,7 @@ int main(int argc, char** argv) {
             phollama::ServerConfig scfg;
             phollama::EngineLoadOptions lopts;
             phollama::ExplicitEngineOptions explicit_opts;
+            FusionCliOptions fopts;
             size_t max_loaded = 2;
             bool enable_tui = false;
             bool host_explicit = false;
@@ -929,6 +1107,7 @@ int main(int argc, char** argv) {
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
+                if (try_parse_fusion_opt(i, argc, argv, fopts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
                 else if (arg == "--models-dir" && i + 1 < argc) {
@@ -1022,14 +1201,22 @@ int main(int argc, char** argv) {
                 scfg.models_dir = models_dir;
             }
 
-            if (model_paths.size() == 1 && models_dir.empty()) {
+            if (model_paths.size() == 1 && models_dir.empty() && !fopts.active) {
                 apply_cli_smart_tuning(model_paths[0], lopts, explicit_opts);
+            } else if (model_paths.size() >= 2 || !models_dir.empty() || fopts.active) {
+                if (!explicit_opts.n_parallel) {
+                    lopts.n_parallel = 1u;
+                }
+                if (!explicit_opts.context_size) {
+                    lopts.context_size = 4096u;
+                }
             }
 
             phollama::ModelRegistry registry(lopts, max_loaded);
+            std::vector<std::string> registered_ids;
             for (size_t i = 0; i < model_paths.size(); ++i) {
-                bool preload = (model_paths.size() == 1 && models_dir.empty());
-                registry.register_model(model_paths[i], "", preload);
+                bool preload = (!fopts.active && model_paths.size() == 1 && models_dir.empty());
+                registered_ids.push_back(registry.register_model(model_paths[i], "", preload));
             }
             if (!models_dir.empty()) {
                 std::error_code ec;
@@ -1040,6 +1227,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 registry.scan_directory(models_dir, true);
+            }
+            if (fopts.active) {
+                if (fopts.cfg.models.empty()) fopts.cfg.models = registered_ids;
+                auto fused_eng = phollama::create_registry_fusion_engine(registry, fopts.cfg, lopts);
+                std::string fid = registry.register_external_engine(fused_eng, fopts.cfg.alias, /*make_default=*/true);
+                std::cerr << "Registered fused model '" << fid << "' (mode="
+                          << phollama::fusion_mode_name(fopts.cfg.mode) << ")\n";
             }
             if (registry.model_count() == 0 && model_paths.empty()) {
                 const char* ollama_env = std::getenv("OLLAMA_MODELS");
@@ -1136,7 +1330,7 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "run") {
-            std::string model_path;
+            std::vector<std::string> model_paths;
             std::string prompt = "Hello Phollama!";
             bool has_prompt = false;
             bool chat_mode = false;
@@ -1147,24 +1341,34 @@ int main(int argc, char** argv) {
             ExplicitSamplingOptions explicit_sampling;
             phollama::EngineLoadOptions lopts;
             phollama::ExplicitEngineOptions explicit_opts;
+            FusionCliOptions fopts;
             lopts.n_parallel = 1;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
+                if (try_parse_fusion_opt(i, argc, argv, fopts)) continue;
                 if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit, &explicit_sampling)) continue;
                 std::string arg = argv[i];
                 if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
                     prompt = argv[++i];
                     has_prompt = true;
+                } else if (arg == "--model" && i + 1 < argc) {
+                    model_paths.push_back(argv[++i]);
                 } else if (arg == "--chat") chat_mode = true;
                 else if (arg == "--interactive") force_interactive = true;
-                else if (model_path.empty() && arg[0] != '-') model_path = arg;
+                else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for run: " + arg);
             }
-            if (model_path.empty()) throw std::runtime_error("Usage: Phollama run <model> [-p <prompt>]");
+            if (model_paths.empty()) throw std::runtime_error("Usage: Phollama run <model> [-p <prompt>]");
 
-            apply_cli_smart_tuning(model_path, lopts, explicit_opts);
-            auto eng = phollama::load_engine(model_path, lopts);
+            std::shared_ptr<phollama::InferenceEngine> eng;
+            if (fopts.active) {
+                fopts.cfg.models = model_paths;
+                eng = phollama::create_standalone_fusion_engine(fopts.cfg, lopts);
+            } else {
+                apply_cli_smart_tuning(model_paths.front(), lopts, explicit_opts);
+                eng.reset(phollama::load_engine(model_paths.front(), lopts).release());
+            }
             {
                 const auto& ds = eng->metadata().default_sampling;
                 if (!explicit_sampling.temperature && ds.has_temperature) copts.sampling.temperature = ds.temperature;
@@ -1201,31 +1405,59 @@ int main(int argc, char** argv) {
 
             phollama::SamplingParams sp = copts.sampling;
             const std::string& system_prompt = copts.system_prompt;
-            std::string formatted = prompt;
-            if (chat_mode || !system_prompt.empty()) {
+            phollama::GenerationResult res;
+            if (eng->uses_chat_orchestration() && (chat_mode || !system_prompt.empty())) {
                 std::vector<phollama::ChatMessage> msgs;
                 if (!system_prompt.empty()) msgs.push_back({"system", system_prompt, "", {}});
                 msgs.push_back({"user", prompt, "", {}});
-                formatted = eng->format_chat(msgs, {}, true);
-                for (const auto& ds : eng->default_stop_sequences()) {
-                    sp.stop_sequences.push_back(ds);
+                ActiveRunGuard run_guard(eng.get());
+                try {
+                    res = eng->generate_chat(msgs, {}, sp, [](uint32_t, std::string_view piece) {
+                        if (g_received_signal.load(std::memory_order_relaxed) != 0) {
+                            return false;
+                        }
+                        std::cout << piece << std::flush;
+                        return true;
+                    });
+                } catch (const std::exception&) {
+                    int sig = g_received_signal.load(std::memory_order_relaxed);
+                    if (sig != 0) {
+                        std::cout << "\n";
+                        return 128 + sig;
+                    }
+                    throw;
                 }
-            }
-
-            size_t last_open = formatted.rfind("<think>");
-            size_t last_close = formatted.rfind("</think>");
-            if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
-                if (sp.reasoning_budget_tokens == 0) {
-                    formatted += "</think>\n\n";
-                    sp.prompt_opens_think = false;
-                } else {
-                    sp.prompt_opens_think = true;
+            } else {
+                std::string formatted = prompt;
+                if (chat_mode || !system_prompt.empty()) {
+                    std::vector<phollama::ChatMessage> msgs;
+                    if (!system_prompt.empty()) msgs.push_back({"system", system_prompt, "", {}});
+                    msgs.push_back({"user", prompt, "", {}});
+                    formatted = eng->format_chat(msgs, {}, true);
+                    for (const auto& ds : eng->default_stop_sequences()) {
+                        sp.stop_sequences.push_back(ds);
+                    }
                 }
-            }
 
-            auto ids = eng->tokenize(formatted, true);
-            phollama::GenerationResult res;
-            {
+                size_t last_open = formatted.rfind("<think>");
+                size_t last_close = formatted.rfind("</think>");
+                if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
+                    if (sp.reasoning_budget_tokens == 0) {
+                        formatted += "</think>\n\n";
+                        sp.prompt_opens_think = false;
+                    } else {
+                        sp.prompt_opens_think = true;
+                    }
+                } else if (sp.reasoning_budget_tokens == 0) {
+                    constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
+                    if (formatted.size() >= kChatMlAss.size() &&
+                        formatted.compare(formatted.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0 &&
+                        eng->tokenize("<think></think>", false).size() == 2) {
+                        formatted += "<think>\n\n</think>\n\n";
+                    }
+                }
+
+                auto ids = eng->tokenize(formatted, true);
                 ActiveRunGuard run_guard(eng.get());
                 try {
                     res = eng->generate(ids, sp, [](uint32_t, std::string_view piece) {
@@ -1278,25 +1510,33 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "bench") {
-            std::string model_path;
+            std::vector<std::string> model_paths;
             size_t prompt_len = 64;
             uint32_t gen_len = 64;
             phollama::EngineLoadOptions lopts;
             phollama::ExplicitEngineOptions explicit_opts;
+            FusionCliOptions fopts;
             lopts.n_parallel = 1;
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
+                if (try_parse_fusion_opt(i, argc, argv, fopts)) continue;
                 std::string arg = argv[i];
-                if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+                if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
                 else if (arg == "--prompt-tokens" && i + 1 < argc) prompt_len = std::stoull(argv[++i]);
                 else if (arg == "--gen-tokens" && i + 1 < argc) gen_len = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (model_path.empty() && arg[0] != '-') model_path = arg;
+                else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for bench: " + arg);
             }
-            if (model_path.empty()) throw std::runtime_error("Usage: Phollama bench --model <model>");
+            if (model_paths.empty()) throw std::runtime_error("Usage: Phollama bench --model <model>");
 
-            apply_cli_smart_tuning(model_path, lopts, explicit_opts);
-            auto eng = phollama::load_engine(model_path, lopts);
+            std::shared_ptr<phollama::InferenceEngine> eng;
+            if (fopts.active) {
+                fopts.cfg.models = model_paths;
+                eng = phollama::create_standalone_fusion_engine(fopts.cfg, lopts);
+            } else {
+                apply_cli_smart_tuning(model_paths.front(), lopts, explicit_opts);
+                eng.reset(phollama::load_engine(model_paths.front(), lopts).release());
+            }
 
             if (eng->metadata().is_photon) {
                 std::vector<uint32_t> prompt(prompt_len);

@@ -130,6 +130,8 @@ private:
     mutable std::deque<RequestLogEntry> recent_requests_;
     mutable std::deque<double> decode_tps_history_;
     mutable std::atomic<uint64_t> next_request_id_{1};
+    mutable std::mutex transient_engines_mutex_;
+    mutable std::vector<std::weak_ptr<InferenceEngine>> transient_engines_;
     mutable SystemMetricsSampler sys_sampler_;
     std::unique_ptr<ToolRuntime> tool_runtime_;
 

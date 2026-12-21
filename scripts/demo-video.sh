@@ -14,6 +14,7 @@ VER="${DEFAULT_VER}"
 CONFIG_PATH="${ROOT_DIR}/scripts/demo/config.json"
 BIN_PATH="${PHOLLAMA_BIN:-${ROOT_DIR}/build/Phollama}"
 MODEL_PATH="${PHOLLAMA_MODEL:-}"
+EXTRA_MODELS=()
 MODEL_LABEL=""
 PORT="${PHOLLAMA_DEMO_PORT:-11437}"
 MODE="tui"
@@ -21,6 +22,7 @@ SERVE_ARGS=""
 COMPARE_SERVE_ARGS=""
 COMPARE_LEFT_LABEL=""
 COMPARE_RIGHT_LABEL=""
+FUSION_TOUR=0
 PROMPTS=()
 RENDER_ONLY=0
 CUSTOM_REC_JSON=""
@@ -42,9 +44,11 @@ Options:
   --config <path>            Config JSON (default: scripts/demo/config.json)
   --bin <path>               Phollama binary (default: ./build/Phollama or $PHOLLAMA_BIN)
   --model <path>             Model path/manifest override (or $PHOLLAMA_MODEL)
+  --extra-model <path>       Additional model path to register (repeatable, e.g. for --fusion-tour)
   --model-label <str>        Display model name in titlebar & summary card
   --port <port>              Server port (default: 11437 or $PHOLLAMA_DEMO_PORT)
   --serve-args "<args>"      Extra serve flags override (e.g. "--fast --moe-quant q2_k")
+  --fusion-tour              Record 5-mode Embedded Web UI Model Fusion Studio tour (1.0x real-time)
   --compare-serve-args "<s>" Record side-by-side Web UI comparison (left flags vs --serve-args right flags)
   --compare-left-label <s>   Left pane label for side-by-side Web UI comparison
   --compare-right-label <s>  Right pane label for side-by-side Web UI comparison
@@ -83,6 +87,10 @@ while [ $# -gt 0 ]; do
             MODEL_PATH="$2"
             shift 2
             ;;
+        --extra-model)
+            EXTRA_MODELS+=("$2")
+            shift 2
+            ;;
         --model-label)
             MODEL_LABEL="$2"
             shift 2
@@ -94,6 +102,11 @@ while [ $# -gt 0 ]; do
         --serve-args)
             SERVE_ARGS="$2"
             shift 2
+            ;;
+        --fusion-tour)
+            FUSION_TOUR=1
+            MODE="webui"
+            shift
             ;;
         --compare-serve-args)
             COMPARE_SERVE_ARGS="$2"
@@ -145,10 +158,17 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "${MODE}" = "webui" ]; then
-    REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}-webui.json}"
-    FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-webui"
-    MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-webui.mp4"
-    GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-webui.gif"
+    if [ "${FUSION_TOUR}" -eq 1 ]; then
+        REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}-fusion-webui.json}"
+        FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-fusion-webui"
+        MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-fusion-webui.mp4"
+        GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-fusion-webui.gif"
+    else
+        REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}-webui.json}"
+        FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-webui"
+        MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-webui.mp4"
+        GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-webui.gif"
+    fi
     README_GIF="${ROOT_DIR}/assets/phollama-demo.gif"
 
     mkdir -p "${ROOT_DIR}/dist/demo"
@@ -167,11 +187,19 @@ if [ "${MODE}" = "webui" ]; then
     if [ -n "${MODEL_PATH}" ]; then
         WEBUI_CMD+=(--model "${MODEL_PATH}")
     fi
+    if [ "${#EXTRA_MODELS[@]}" -gt 0 ]; then
+        for em in "${EXTRA_MODELS[@]}"; do
+            WEBUI_CMD+=(--extra-model "${em}")
+        done
+    fi
     if [ -n "${MODEL_LABEL}" ]; then
         WEBUI_CMD+=(--model-label "${MODEL_LABEL}")
     fi
     if [ -n "${SERVE_ARGS}" ]; then
         WEBUI_CMD+=(--serve-args "${SERVE_ARGS}")
+    fi
+    if [ "${FUSION_TOUR}" -eq 1 ]; then
+        WEBUI_CMD+=(--fusion-tour)
     fi
     if [ -n "${COMPARE_SERVE_ARGS}" ]; then
         WEBUI_CMD+=(--compare-serve-args "${COMPARE_SERVE_ARGS}")

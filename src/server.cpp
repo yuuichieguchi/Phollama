@@ -1,5 +1,6 @@
 #include "phollama/server.hpp"
 #include "phollama/catalog.hpp"
+#include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/mcp.hpp"
@@ -706,6 +707,10 @@ JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
     ds_obj["frequency_penalty"] = static_cast<double>(ds.frequency_penalty);
     model_entry["default_sampling"] = std::move(ds_obj);
     model_entry["loaded"] = info.loaded;
+    auto fit = info.meta.extra_details.find("fusion");
+    if (fit != info.meta.extra_details.end()) {
+        model_entry["fusion"] = fit->second;
+    }
     if (info.meta.is_photon) {
         model_entry["photon"] = info.meta.extra_details;
     } else {
@@ -1304,6 +1309,39 @@ GenerationResult run_engine_watched(
     }
 }
 
+GenerationResult run_chat_engine_watched(
+    const InferenceEngine& engine,
+    const std::vector<ChatMessage>& messages,
+    const JsonArray& tools,
+    SamplingParams& sp,
+    Socket in_fd,
+    Socket out_fd,
+    bool* cancelled_out = nullptr,
+    std::mutex* out_mtx = nullptr,
+    std::atomic<bool>* first_token_seen = nullptr,
+    bool sse_keepalive = false,
+    const std::function<bool(uint32_t, std::string_view)>& downstream_cb = nullptr) {
+    if (!sp.cancel_flag) {
+        sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    }
+    ClientDisconnectWatcher watcher(in_fd, out_fd, sp.cancel_flag, out_mtx, first_token_seen, sse_keepalive);
+    try {
+        GenerationResult gen = engine.generate_chat(messages, tools, sp, downstream_cb);
+        watcher.stop();
+        if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
+            *cancelled_out = true;
+        }
+        return gen;
+    } catch (const std::exception&) {
+        watcher.stop();
+        if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
+            *cancelled_out = true;
+            return GenerationResult{};
+        }
+        throw;
+    }
+}
+
 void parse_anthropic_request_payload(const JsonValue& body_json,
                                      std::vector<ChatMessage>& messages_out,
                                      JsonArray& tools_out) {
@@ -1858,8 +1896,116 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
     snap.loading = registry_.load_progress();
 
     auto loaded = registry_.loaded_engines();
-    if (!loaded.empty() && loaded.front()) {
-        snap.engine = loaded.front()->telemetry_snapshot();
+    {
+        std::lock_guard<std::mutex> lk(transient_engines_mutex_);
+        auto it = transient_engines_.begin();
+        while (it != transient_engines_.end()) {
+            if (auto sp = it->lock()) {
+                loaded.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = transient_engines_.erase(it);
+            }
+        }
+    }
+    bool found_active = false;
+    if (!loaded.empty()) {
+        std::vector<EngineTelemetry> snaps;
+        snaps.reserve(loaded.size());
+        for (const auto& eng : loaded) {
+            if (eng) snaps.push_back(eng->telemetry_snapshot());
+        }
+        if (!snaps.empty()) {
+            std::string latest_model;
+            {
+                std::lock_guard<std::mutex> lock(telemetry_mutex_);
+                if (!recent_requests_.empty()) latest_model = recent_requests_.front().model;
+            }
+            size_t primary_idx = 0;
+            for (size_t i = 0; i < snaps.size(); ++i) {
+                if (snaps[i].active_slots > 0 && snaps[i].backend.rfind("fusion:", 0) == 0) {
+                    primary_idx = i;
+                    found_active = true;
+                    break;
+                }
+            }
+            if (!found_active) {
+                for (size_t i = 0; i < snaps.size(); ++i) {
+                    if (snaps[i].active_slots > 0) {
+                        primary_idx = i;
+                        found_active = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_active && !latest_model.empty()) {
+                for (size_t i = 0; i < snaps.size(); ++i) {
+                    if (snaps[i].model_name == latest_model) {
+                        primary_idx = i;
+                        break;
+                    }
+                }
+            }
+            const bool primary_is_active_fusion =
+                (found_active && snaps[primary_idx].backend.rfind("fusion:", 0) == 0);
+            snap.engine = snaps[primary_idx];
+            if (snaps.size() > 1) {
+                uint32_t sum_active = 0;
+                size_t sum_pending = 0;
+                size_t sum_kv_bytes = 0;
+                size_t sum_radix = 0;
+                size_t sum_disk_entries = 0;
+                size_t sum_disk_bytes = 0;
+                uint64_t sum_reqs = 0;
+                uint64_t sum_prompt = 0;
+                uint64_t sum_cached = 0;
+                uint64_t sum_disk_hits = 0;
+                uint64_t sum_radix_hits = 0;
+                uint64_t sum_comp = 0;
+                uint64_t sum_drafted = 0;
+                uint64_t sum_accepted = 0;
+                std::vector<SlotTelemetry> active_slots_extra;
+                for (size_t i = 0; i < snaps.size(); ++i) {
+                    const auto& s = snaps[i];
+                    sum_active += s.active_slots;
+                    sum_pending += s.pending_requests;
+                    sum_kv_bytes += s.kv_bytes;
+                    sum_radix += s.radix_entries;
+                    sum_disk_entries += s.disk_kv_entries;
+                    sum_disk_bytes += s.disk_kv_bytes;
+                    sum_reqs += s.total_requests;
+                    sum_prompt += s.total_prompt_tokens;
+                    sum_cached += s.total_cached_tokens;
+                    sum_disk_hits += s.total_disk_kv_hits;
+                    sum_radix_hits += s.total_radix_hits;
+                    sum_comp += s.total_completion_tokens;
+                    sum_drafted += s.total_drafted_tokens;
+                    sum_accepted += s.total_accepted_draft_tokens;
+                    if (!primary_is_active_fusion && i != primary_idx && s.active_slots > 0) {
+                        for (const auto& sl : s.slots) {
+                            if (sl.phase != SlotPhase::Idle) active_slots_extra.push_back(sl);
+                        }
+                    }
+                }
+                snap.engine.active_slots = primary_is_active_fusion ? snaps[primary_idx].active_slots : sum_active;
+                snap.engine.pending_requests = sum_pending;
+                snap.engine.kv_bytes = sum_kv_bytes;
+                snap.engine.radix_entries = sum_radix;
+                snap.engine.disk_kv_entries = sum_disk_entries;
+                snap.engine.disk_kv_bytes = sum_disk_bytes;
+                snap.engine.total_requests = sum_reqs;
+                snap.engine.total_prompt_tokens = sum_prompt;
+                snap.engine.total_cached_tokens = sum_cached;
+                snap.engine.total_disk_kv_hits = sum_disk_hits;
+                snap.engine.total_radix_hits = sum_radix_hits;
+                snap.engine.total_completion_tokens = sum_comp;
+                snap.engine.total_drafted_tokens = sum_drafted;
+                snap.engine.total_accepted_draft_tokens = sum_accepted;
+                if (!active_slots_extra.empty()) {
+                    for (auto& sl : active_slots_extra) snap.engine.slots.push_back(std::move(sl));
+                }
+            }
+        }
     } else if (!snap.default_model.empty()) {
         RegisteredModelInfo def_info;
         if (registry_.get_model_info(snap.default_model, def_info)) {
@@ -1886,6 +2032,24 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
 
     {
         std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        const uint64_t next_id = next_request_id_.load(std::memory_order_relaxed);
+        if (next_id > 1) {
+            snap.engine.total_requests = std::max<uint64_t>(snap.engine.total_requests, next_id - 1);
+        }
+        if (!found_active && !recent_requests_.empty()) {
+            const auto& last_req = recent_requests_.front();
+            if (last_req.decode_tok_per_sec > 0.0) {
+                snap.engine.last_decode_tps = last_req.decode_tok_per_sec;
+            } else if (last_req.decode_ms > 0.0 && last_req.completion_tokens > 0) {
+                snap.engine.last_decode_tps =
+                    static_cast<double>(last_req.completion_tokens) * 1000.0 / last_req.decode_ms;
+            }
+            if (last_req.prefill_ms > 0.0 && last_req.prompt_tokens > last_req.cached_prompt_tokens) {
+                snap.engine.last_prefill_tps =
+                    static_cast<double>(last_req.prompt_tokens - last_req.cached_prompt_tokens) * 1000.0 /
+                    last_req.prefill_ms;
+            }
+        }
         double live_decode_tps = 0.0;
         for (const auto& sl : snap.engine.slots) {
             if (sl.phase == SlotPhase::Decode && sl.current_tok_per_sec > 0.0) {
@@ -2665,6 +2829,81 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             continue;
         }
 
+        if (req.method == "POST" && req.path == "/v1/models/fusion") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            try {
+                FusionConfig fcfg = parse_fusion_config_json(body_json);
+                EngineLoadOptions mopts = registry_.default_load_options();
+                if (!fcfg.dense_quant.empty()) mopts.dense_quant = fcfg.dense_quant;
+                if (!fcfg.moe_quant.empty()) mopts.moe_quant = fcfg.moe_quant;
+                auto eng = create_registry_fusion_engine(registry_, fcfg, mopts);
+                const std::string reg_id = registry_.register_external_engine(eng, fcfg.alias);
+                RegisteredModelInfo info;
+                registry_.get_model_info(reg_id, info);
+                JsonObject resp;
+                resp["status"] = "ok";
+                resp["id"] = reg_id;
+                resp["model"] = make_model_entry_json(info);
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "fusion_create_failed", stay_alive, allowed_cors);
+            }
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/models/fusion/delete") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string del_id = body_json.at_or_null("id").as_string();
+            if (del_id.empty() || !registry_.unregister_model(del_id)) {
+                send_openai_error(out_fd, 404, "Not Found",
+                                  "Model not found: " + del_id,
+                                  "invalid_request_error", "model_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["deleted"] = del_id;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "DELETE" && req.path.rfind("/v1/models/", 0) == 0) {
+            const std::string del_id = req.path.substr(11);
+            if (del_id.empty() || !registry_.unregister_model(del_id)) {
+                send_openai_error(out_fd, 404, "Not Found",
+                                  "The model '" + del_id + "' does not exist",
+                                  "invalid_request_error", "model_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonObject resp;
+            resp["status"] = "ok";
+            resp["deleted"] = del_id;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
         if (req.method == "GET" && req.path.rfind("/v1/models/", 0) == 0) {
             std::string req_id = req.path.substr(11);
             RegisteredModelInfo info;
@@ -2988,18 +3227,25 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
-            std::string prompt_str = engine->format_chat(messages, tools, true);
-            prepare_prompt_for_thinking(prompt_str, sp, engine.get());
-            std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
+            const bool is_orch = engine->uses_chat_orchestration();
+            std::string prompt_str;
+            std::vector<uint32_t> prompt_ids;
+            if (!is_orch) {
+                prompt_str = engine->format_chat(messages, tools, true);
+                prepare_prompt_for_thinking(prompt_str, sp, engine.get());
+                prompt_ids = engine->tokenize(prompt_str, true);
 
-            if (prompt_ids.size() >= mmeta.max_context_tokens) {
-                send_anthropic_error(out_fd, 400, "Bad Request",
-                                     "Prompt length (" + std::to_string(prompt_ids.size()) +
-                                         ") exceeds context window (" +
-                                         std::to_string(mmeta.max_context_tokens) + ").",
-                                     "invalid_request_error", stay_alive);
-                if (!stay_alive) break;
-                continue;
+                if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                    send_anthropic_error(out_fd, 400, "Bad Request",
+                                         "Prompt length (" + std::to_string(prompt_ids.size()) +
+                                             ") exceeds context window (" +
+                                             std::to_string(mmeta.max_context_tokens) + ").",
+                                         "invalid_request_error", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            } else {
+                sp.prompt_opens_think = false;
             }
 
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3011,7 +3257,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    gen = is_orch
+                              ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
+                              : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -3275,17 +3523,37 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             };
 
             bool req_cancelled = false;
-            GenerationResult gen = run_engine_watched(
-                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                [&](uint32_t, std::string_view piece) {
+            auto anth_stream_cb = [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
                 first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
                 return process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
                     emit_anth_text, emit_anth_thinking, close_open_block, emit_anth_tool);
-            });
+            };
+            GenerationResult gen;
+            try {
+                gen = is_orch
+                          ? run_chat_engine_watched(
+                                *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                anth_stream_cb)
+                          : run_engine_watched(
+                                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                anth_stream_cb);
+            } catch (const std::exception& e) {
+                JsonObject err_inner;
+                err_inner["type"] = "api_error";
+                err_inner["message"] = std::string(e.what());
+                JsonObject err_ev;
+                err_ev["type"] = "error";
+                err_ev["error"] = std::move(err_inner);
+                send_anth_sse("error", std::move(err_ev));
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 500,
+                                         GenerationStats{}, elapsed_ms(), "error", e.what());
+                break;
+            }
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
                 record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
@@ -3355,12 +3623,36 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             std::string req_model = body_json.at_or_null("model").as_string();
             std::shared_ptr<InferenceEngine> engine;
-            try {
-                engine = registry_.acquire(req_model);
-            } catch (const std::exception& e) {
-                send_model_acquire_error(out_fd, e, stay_alive);
-                if (!stay_alive) break;
-                continue;
+            if (body_json.contains("fusion") && body_json.at_or_null("fusion").is_object()) {
+                try {
+                    FusionConfig inline_cfg = parse_fusion_config_json(body_json.at_or_null("fusion"));
+                    if (inline_cfg.mode == FusionMode::WeightMerge) {
+                        send_openai_error(
+                            out_fd, 400, "Bad Request",
+                            "Inline per-request 'weight_merge' is not supported; create the merged model once via POST /v1/models/fusion and pass its returned 'id' as 'model'.",
+                            "invalid_request_error", "fusion_inline_unsupported", stay_alive);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                    engine = create_registry_fusion_engine(registry_, inline_cfg, registry_.default_load_options());
+                    {
+                        std::lock_guard<std::mutex> lk(transient_engines_mutex_);
+                        transient_engines_.push_back(engine);
+                    }
+                } catch (const std::exception& e) {
+                    send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                      "invalid_request_error", "fusion_error", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            } else {
+                try {
+                    engine = registry_.acquire(req_model);
+                } catch (const std::exception& e) {
+                    send_model_acquire_error(out_fd, e, stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
             }
             const ModelMetadata& mmeta = engine->metadata();
 
@@ -3386,18 +3678,25 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
-            std::string prompt_str = engine->format_chat(messages, tools, true);
-            prepare_prompt_for_thinking(prompt_str, sp, engine.get());
-            std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
+            const bool is_orch = engine->uses_chat_orchestration();
+            std::string prompt_str;
+            std::vector<uint32_t> prompt_ids;
+            if (!is_orch) {
+                prompt_str = engine->format_chat(messages, tools, true);
+                prepare_prompt_for_thinking(prompt_str, sp, engine.get());
+                prompt_ids = engine->tokenize(prompt_str, true);
 
-            if (prompt_ids.size() >= mmeta.max_context_tokens) {
-                send_openai_error(out_fd, 400, "Bad Request",
-                                  "Prompt length (" + std::to_string(prompt_ids.size()) +
-                                      ") exceeds context window (" +
-                                      std::to_string(mmeta.max_context_tokens) + ").",
-                                  "invalid_request_error", "context_length_exceeded", stay_alive);
-                if (!stay_alive) break;
-                continue;
+                if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "Prompt length (" + std::to_string(prompt_ids.size()) +
+                                          ") exceeds context window (" +
+                                          std::to_string(mmeta.max_context_tokens) + ").",
+                                      "invalid_request_error", "context_length_exceeded", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            } else {
+                sp.prompt_opens_think = false;
             }
 
             int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
@@ -3488,7 +3787,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    gen = is_orch
+                              ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
+                              : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -3693,17 +3994,34 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             auto noop_think_end = []() { return true; };
 
             bool req_cancelled = false;
-            GenerationResult gen = run_engine_watched(
-                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                [&](uint32_t, std::string_view piece) {
+            auto resp_stream_cb = [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
                 first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
                 return process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
                     emit_resp_text, emit_resp_reasoning, noop_think_end, emit_resp_tool);
-            });
+            };
+            GenerationResult gen;
+            try {
+                gen = is_orch
+                          ? run_chat_engine_watched(
+                                *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                resp_stream_cb)
+                          : run_engine_watched(
+                                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                resp_stream_cb);
+            } catch (const std::exception& e) {
+                JsonObject err_ev;
+                err_ev["code"] = "server_error";
+                err_ev["message"] = std::string(e.what());
+                send_resp_sse("error", std::move(err_ev));
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 500,
+                                         GenerationStats{}, elapsed_ms(), "error", e.what());
+                break;
+            }
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
                 record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
@@ -3808,12 +4126,36 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             std::string req_model = body_json.at_or_null("model").as_string();
             std::shared_ptr<InferenceEngine> engine;
-            try {
-                engine = registry_.acquire(req_model);
-            } catch (const std::exception& e) {
-                send_model_acquire_error(out_fd, e, stay_alive);
-                if (!stay_alive) break;
-                continue;
+            if (body_json.contains("fusion") && body_json.at_or_null("fusion").is_object()) {
+                try {
+                    FusionConfig inline_cfg = parse_fusion_config_json(body_json.at_or_null("fusion"));
+                    if (inline_cfg.mode == FusionMode::WeightMerge) {
+                        send_openai_error(
+                            out_fd, 400, "Bad Request",
+                            "Inline per-request 'weight_merge' is not supported; create the merged model once via POST /v1/models/fusion and pass its returned 'id' as 'model'.",
+                            "invalid_request_error", "fusion_inline_unsupported", stay_alive);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                    engine = create_registry_fusion_engine(registry_, inline_cfg, registry_.default_load_options());
+                    {
+                        std::lock_guard<std::mutex> lk(transient_engines_mutex_);
+                        transient_engines_.push_back(engine);
+                    }
+                } catch (const std::exception& e) {
+                    send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                      "invalid_request_error", "fusion_error", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            } else {
+                try {
+                    engine = registry_.acquire(req_model);
+                } catch (const std::exception& e) {
+                    send_model_acquire_error(out_fd, e, stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
             }
             const ModelMetadata& mmeta = engine->metadata();
 
@@ -4011,12 +4353,36 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             std::string req_model = body_json.at_or_null("model").as_string();
             std::shared_ptr<InferenceEngine> engine;
-            try {
-                engine = registry_.acquire(req_model);
-            } catch (const std::exception& e) {
-                send_model_acquire_error(out_fd, e, stay_alive);
-                if (!stay_alive) break;
-                continue;
+            if (body_json.contains("fusion") && body_json.at_or_null("fusion").is_object()) {
+                try {
+                    FusionConfig inline_cfg = parse_fusion_config_json(body_json.at_or_null("fusion"));
+                    if (inline_cfg.mode == FusionMode::WeightMerge) {
+                        send_openai_error(
+                            out_fd, 400, "Bad Request",
+                            "Inline per-request 'weight_merge' is not supported; create the merged model once via POST /v1/models/fusion and pass its returned 'id' as 'model'.",
+                            "invalid_request_error", "fusion_inline_unsupported", stay_alive);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                    engine = create_registry_fusion_engine(registry_, inline_cfg, registry_.default_load_options());
+                    {
+                        std::lock_guard<std::mutex> lk(transient_engines_mutex_);
+                        transient_engines_.push_back(engine);
+                    }
+                } catch (const std::exception& e) {
+                    send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                      "invalid_request_error", "fusion_error", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            } else {
+                try {
+                    engine = registry_.acquire(req_model);
+                } catch (const std::exception& e) {
+                    send_model_acquire_error(out_fd, e, stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
             }
             const ModelMetadata& mmeta = engine->metadata();
 
@@ -4067,18 +4433,25 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                            .at_or_null("include_usage")
                                            .as_bool(true);
 
-            std::string prompt_str = engine->format_chat(messages, tools, true);
-            prepare_prompt_for_thinking(prompt_str, sp, engine.get());
-            std::vector<uint32_t> prompt_ids = engine->tokenize(prompt_str, true);
+            const bool is_orch = engine->uses_chat_orchestration();
+            std::string prompt_str;
+            std::vector<uint32_t> prompt_ids;
+            if (!is_orch) {
+                prompt_str = engine->format_chat(messages, tools, true);
+                prepare_prompt_for_thinking(prompt_str, sp, engine.get());
+                prompt_ids = engine->tokenize(prompt_str, true);
 
-            if (prompt_ids.size() >= mmeta.max_context_tokens) {
-                send_openai_error(out_fd, 400, "Bad Request",
-                                  "This session's prompt length (" + std::to_string(prompt_ids.size()) +
-                                      ") exceeds the model's maximum context window (" +
-                                      std::to_string(mmeta.max_context_tokens) + ").",
-                                  "invalid_request_error", "context_length_exceeded", stay_alive);
-                if (!stay_alive) break;
-                continue;
+                if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "This session's prompt length (" + std::to_string(prompt_ids.size()) +
+                                          ") exceeds the model's maximum context window (" +
+                                          std::to_string(mmeta.max_context_tokens) + ").",
+                                      "invalid_request_error", "context_length_exceeded", stay_alive);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            } else {
+                sp.prompt_opens_think = false;
             }
 
             int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
@@ -4100,7 +4473,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
                 if (!stream) {
                     bool req_cancelled = false;
-                    GenerationResult gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    GenerationResult gen = is_orch
+                                               ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
+                                               : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                     if (req_cancelled) {
                         record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
                                                  gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
@@ -4199,16 +4574,31 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 auto noop_think_end = []() { return true; };
 
                 bool req_cancelled = false;
-                GenerationResult gen = run_engine_watched(
-                    *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                    nullptr, nullptr, false,
-                    [&](uint32_t, std::string_view piece) {
+                auto ollama_stream_cb = [&](uint32_t, std::string_view piece) {
                     if (piece.empty()) return true;
                     stream_buf += piece;
                     return process_stream_sections(
                         stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
                         emit_ollama_text, emit_ollama_think, noop_think_end, emit_ollama_tool);
-                });
+                };
+                GenerationResult gen;
+                try {
+                    gen = is_orch
+                              ? run_chat_engine_watched(
+                                    *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                                    nullptr, nullptr, false, ollama_stream_cb)
+                              : run_engine_watched(
+                                    *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                                    nullptr, nullptr, false, ollama_stream_cb);
+                } catch (const std::exception& e) {
+                    JsonObject err_obj;
+                    err_obj["error"] = std::string(e.what());
+                    err_obj["done"] = true;
+                    write_all(out_fd, JsonValue(std::move(err_obj)).dump() + "\n");
+                    record_request_telemetry(req.method, req.path, mmeta.model_name, 500,
+                                             GenerationStats{}, elapsed_ms(), "error", e.what());
+                    break;
+                }
                 if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 499,
                                              gen.stats, elapsed_ms(), "cancelled", "Client disconnected or cancelled");
@@ -4243,7 +4633,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    gen = is_orch
+                              ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
+                              : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -4403,17 +4795,38 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             auto noop_think_end = []() { return true; };
 
             bool req_cancelled = false;
-            GenerationResult gen = run_engine_watched(
-                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                [&](uint32_t, std::string_view piece) {
+            auto openai_stream_cb = [&](uint32_t, std::string_view piece) {
                 if (piece.empty()) return true;
                 first_token_seen.store(true, std::memory_order_release);
                 stream_buf += piece;
                 return process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
                     emit_text_delta, emit_reasoning_delta, noop_think_end, emit_openai_tool);
-            });
+            };
+            GenerationResult gen;
+            try {
+                gen = is_orch
+                          ? run_chat_engine_watched(
+                                *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                openai_stream_cb)
+                          : run_engine_watched(
+                                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                openai_stream_cb);
+            } catch (const std::exception& e) {
+                JsonObject err_inner;
+                err_inner["message"] = std::string(e.what());
+                err_inner["type"] = "server_error";
+                JsonObject err_ev;
+                err_ev["error"] = std::move(err_inner);
+                sse_writer.enqueue("data: " + JsonValue(std::move(err_ev)).dump() + "\n\n");
+                sse_writer.enqueue("data: [DONE]\n\n");
+                sse_writer.finish();
+                record_request_telemetry(req.method, req.path, mmeta.model_name, 500,
+                                         GenerationStats{}, elapsed_ms(), "error", e.what());
+                break;
+            }
 
             if (req_cancelled || sp.cancel_flag->load(std::memory_order_acquire)) {
                 sse_writer.finish();

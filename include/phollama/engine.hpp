@@ -151,6 +151,13 @@ struct EngineLoadOptions {
     std::string kv_cache_dir;         // Custom directory for persistent .kvcache files (empty = ~/.cache/phollama/kv)
     size_t kv_cache_max_mib = 4096;   // Disk KV cache LRU capacity in MiB (0 = disable disk writes)
     bool warmup = false;              // Run 1-token warmup pass on load
+
+    // On-the-fly load-time weight merging (Pattern 1)
+    std::vector<std::string> weight_merge_sources; // If size() >= 2, merge these models on the fly at load time
+    std::vector<float> weight_merge_weights;       // Per-source weights for linear merge (empty = uniform 1/N)
+    std::string weight_merge_method = "linear";    // "linear" or "slerp"
+    float weight_merge_slerp_t = 0.5f;             // SLERP interpolation factor t in [0, 1]
+    bool weight_merge_slerp_t_explicit = false;
 };
 
 struct ModelSamplingDefaults {
@@ -209,6 +216,28 @@ public:
         const std::vector<uint32_t>& prompt_tokens,
         const SamplingParams& params,
         const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const = 0;
+
+    virtual bool eval_next_logits(const std::vector<uint32_t>& context_tokens,
+                                  std::vector<float>& logits_out,
+                                  double* step_ms_out = nullptr,
+                                  size_t* cached_tokens_out = nullptr,
+                                  const std::atomic<bool>* cancel_flag = nullptr) const {
+        (void)context_tokens; (void)logits_out; (void)step_ms_out; (void)cached_tokens_out; (void)cancel_flag;
+        return false;
+    }
+
+    virtual bool is_eog_token(uint32_t token_id) const {
+        (void)token_id;
+        return false;
+    }
+
+    virtual bool uses_chat_orchestration() const { return false; }
+
+    virtual GenerationResult generate_chat(
+        const std::vector<ChatMessage>& messages,
+        const JsonArray& tools,
+        const SamplingParams& params,
+        const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const;
 
     virtual std::string inspect_report() const = 0;
 

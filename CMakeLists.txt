@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 set(PHOLLAMA_VERSION_STR "0.3.0")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" PHOLLAMA_VERSION_RAW LIMIT_COUNT 1)
     if(PHOLLAMA_VERSION_RAW)
         string(STRIP "${PHOLLAMA_VERSION_RAW}" PHOLLAMA_VERSION_STR)
@@ -46,6 +47,7 @@ add_library(phollama_core STATIC
     src/safetensors_gguf.cpp
     src/disk_cache_guard.cpp
     src/engine.cpp
+    src/fusion.cpp
     src/kv_disk_cache.cpp
     src/models/chat_profile.cpp
     src/models/deepseek_chat.cpp

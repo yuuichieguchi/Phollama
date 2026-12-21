@@ -111,6 +111,16 @@ public:
                               const SamplingParams& params,
                               const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const override;
 
+    bool eval_next_logits(const std::vector<uint32_t>& context_tokens,
+                          std::vector<float>& logits_out,
+                          double* step_ms_out = nullptr,
+                          size_t* cached_tokens_out = nullptr,
+                          const std::atomic<bool>* cancel_flag = nullptr) const override;
+
+    bool is_eog_token(uint32_t token_id) const override {
+        return token_id == tokenizer().eos_id() || token_id == tokenizer().im_end_id();
+    }
+
     std::string inspect_report() const override;
 
     std::vector<std::vector<float>> trace_top_level_states(const std::vector<uint32_t>& prompt_tokens,

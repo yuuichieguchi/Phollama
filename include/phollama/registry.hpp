@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -36,7 +37,11 @@ public:
                                bool preload = false);
 
     std::string register_external_engine(std::shared_ptr<InferenceEngine> engine,
-                                         const std::string& alias = "");
+                                         const std::string& alias = "",
+                                         bool make_default = false);
+
+    bool unregister_model(const std::string& requested_model);
+    void ensure_min_loaded_capacity(size_t min_loaded);
 
     size_t scan_directory(const std::string& dir_path, bool recursive = true);
 
@@ -47,6 +52,7 @@ public:
     std::vector<RegisteredModelInfo> list_loaded_models() const;
     std::vector<std::shared_ptr<InferenceEngine>> loaded_engines() const;
     ModelLoadProgress load_progress() const;
+    void run_with_load_progress(const std::string& label, const std::function<void()>& fn);
 
     std::string default_model_id() const;
     bool has_model(const std::string& requested_model) const;

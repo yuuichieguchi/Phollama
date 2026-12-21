@@ -280,7 +280,7 @@ select:focus,input:focus,textarea:focus{
 
 /* Chat Canvas */
 .chat-pane{
-  display:flex;flex-direction:column;min-height:0;position:relative;
+  display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden;position:relative;
   background:transparent;
 }
 .drop-overlay{
@@ -295,7 +295,9 @@ select:focus,input:focus,textarea:focus{
   display:none;align-items:center;gap:8px;padding:8px 18px;
   background:var(--topbar-bg);backdrop-filter:blur(20px);
   border-bottom:1px solid var(--border);font-size:12px;flex-wrap:wrap;
+  min-width:0;max-width:100%;overflow:hidden;
 }
+#fusionBar{flex-wrap:nowrap}
 .arena-bar.show{display:flex}
 
 .messages{
@@ -427,6 +429,18 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 .wait-bar-fill{height:100%;background:var(--accent);transition:width .25s ease;border-radius:999px}
 .wait-bar-fill.indet{width:35%;animation:phIndet 1.25s ease-in-out infinite}
 @keyframes phIndet{0%{transform:translateX(-110%)}100%{transform:translateX(310%)}}
+.fusion-status-live{display:flex;flex-direction:column;gap:6px;padding:4px 0}
+.fusion-status-row{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:500}
+.fusion-shimmer{
+  background:linear-gradient(90deg,var(--accent) 0%,#7dd3fc 45%,#e0f2fe 50%,#7dd3fc 55%,var(--accent) 100%);
+  background-size:220% 100%;
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+  animation:phTextShimmer 1.6s linear infinite;
+}
+@keyframes phTextShimmer{0%{background-position:200% 0}100%{background-position:-20% 0}}
+.fusion-pct{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:11.5px;color:var(--accent);margin-left:auto}
+.fusion-ok{color:var(--ok);font-weight:600}
+.fusion-err{color:var(--danger);font-weight:500}
 
 /* Code Block (Xcode / Terminal inspired) */
 .code-wrap{
@@ -639,6 +653,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <select id="modelSelect" title="Select active model"><option value="">Loading models…</option></select>
       <button id="toolsBtn" title="Tools &amp; MCP settings">Tools</button>
       <button id="arenaBtn" title="Compare 2 models side-by-side on the same prompt">Arena</button>
+      <button id="fusionBtn" title="Combine multiple models (Weight Merge, Logit/Proxy Tuning, Think Relay, MoA)">Fusion</button>
       <button id="modelsBtn" title="Browse curated models, check RAM fit, and pull directly">Models</button>
       <button id="connectBtn" title="Copy commands to connect Claude Code, Codex, Cursor, etc.">Connect Agents</button>
       <button id="keyBtn" title="Set Bearer API key" style="display:none">API Key</button>
@@ -673,6 +688,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         <span style="color:var(--muted)">vs</span>
         <span style="color:var(--muted)">Model B</span>
         <select id="arenaModelB"></select>
+      </div>
+      <div class="arena-bar" id="fusionBar">
+        <b>Fusion</b>
+        <span id="fusionBarText" style="color:var(--muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        <button id="fusionEditBtn" class="sm">Configure</button>
+        <button id="fusionOffBtn" class="sm">Disable</button>
       </div>
       <div class="messages" id="messages"></div>
       <div class="attach-bar" id="attachBar"></div>
@@ -871,6 +892,128 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   </div>
 </div>
 
+<div class="modal-bg" id="fusionModal">
+  <div class="modal" style="max-width:780px">
+    <div class="modal-head">
+      <h2 style="margin:0;font-size:16px">Model Fusion Studio</h2>
+      <button id="closeFusionBtn">Close</button>
+    </div>
+    <p class="modal-sub">Combine multiple models using on-the-fly weight merging, token-level logit fusion / Proxy Tuning, or cross-architecture multi-stage orchestration.</p>
+    <div class="tab-bar" id="fusionTabBar">
+      <button class="tab-btn active-tab" data-ftab="weight">Weight Merge</button>
+      <button class="tab-btn" data-ftab="logit">Logit / Proxy Tuning</button>
+      <button class="tab-btn" data-ftab="relay">Think Relay</button>
+      <button class="tab-btn" data-ftab="moa">Mixture-of-Agents</button>
+    </div>
+
+    <div class="tab-panel active" id="ftabPanel-weight">
+      <div class="form-grid">
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+          <label style="font-size:11.5px;color:var(--muted)">Method
+            <select id="wmMethod" style="width:100%;margin-top:4px">
+              <option value="linear">Linear / Task Arithmetic</option>
+              <option value="slerp">SLERP (2 models)</option>
+            </select>
+          </label>
+          <label style="font-size:11.5px;color:var(--muted)">Dense Quant
+            <select id="wmDenseQuant" style="width:100%;margin-top:4px">
+              <option value="none">Preserve / Default</option>
+              <option value="q4_0">Q4_0</option>
+              <option value="q4_k">Q4_K</option>
+              <option value="q8_0">Q8_0</option>
+            </select>
+          </label>
+          <label style="font-size:11.5px;color:var(--muted)">Alias (Optional)
+            <input id="wmAlias" placeholder="e.g. my-merged-model" style="width:100%;margin-top:4px">
+          </label>
+        </div>
+        <div id="wmModelsList" style="display:grid;gap:6px"></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button id="wmAddModelBtn" class="sm">+ Add Model</button>
+          <label id="wmSlerpWrap" style="display:none;font-size:11.5px;color:var(--muted);align-items:center;gap:6px">SLERP t
+            <input id="wmSlerpT" type="number" min="0" max="1" step="0.05" value="0.5" style="width:74px">
+          </label>
+          <label id="wmWeightsWrap" style="display:flex;font-size:11.5px;color:var(--muted);align-items:center;gap:6px">Weights
+            <input id="wmWeights" placeholder="0.5,0.5" style="width:130px">
+          </label>
+          <button id="wmBuildBtn" class="primary sm" style="margin-left:auto">Build &amp; Activate Merged Model</button>
+        </div>
+        <div id="wmStatus" style="font-size:12px;color:var(--muted)"></div>
+      </div>
+    </div>
+
+    <div class="tab-panel" id="ftabPanel-logit">
+      <div class="form-grid">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:end">
+          <label style="font-size:11.5px;color:var(--muted)">Mode
+            <select id="lgMode" style="width:100%;margin-top:4px">
+              <option value="logit_ensemble">Weighted Logit Ensemble (2+ models)</option>
+              <option value="proxy_tuning">Proxy Tuning: Base + &alpha;&middot;(Expert &minus; SmallBase)</option>
+            </select>
+          </label>
+          <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;padding-bottom:6px">
+            <input id="lgNormLogprobs" type="checkbox" checked> Normalize via Log-Softmax
+          </label>
+        </div>
+        <div id="lgEnsembleBox" style="display:grid;gap:6px">
+          <div id="lgModelsList" style="display:grid;gap:6px"></div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button id="lgAddModelBtn" class="sm">+ Add Model</button>
+            <label style="font-size:11.5px;color:var(--muted)">Weights <input id="lgWeights" placeholder="0.5,0.5" style="width:130px"></label>
+          </div>
+        </div>
+        <div id="lgProxyBox" style="display:none;gap:6px">
+          <label style="font-size:11.5px;color:var(--muted)">Base Model (Large Target)<select id="pxBase" style="width:100%;margin-top:4px"></select></label>
+          <label style="font-size:11.5px;color:var(--muted)">Expert Model (Small Tuned)<select id="pxExpert" style="width:100%;margin-top:4px"></select></label>
+          <label style="font-size:11.5px;color:var(--muted)">Anti-Expert Model (Small Base)<select id="pxAnti" style="width:100%;margin-top:4px"></select></label>
+          <label style="font-size:11.5px;color:var(--muted)">Alpha (&alpha;)<input id="pxAlpha" type="number" step="0.1" value="1.0" style="width:90px;margin-left:8px"></label>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input id="lgAlias" placeholder="Alias (optional)" style="width:170px">
+          <button id="lgUseLiveBtn" class="sm" style="margin-left:auto">Use Live in Chat</button>
+          <button id="lgSaveBtn" class="primary sm">Save Virtual Model</button>
+        </div>
+        <div id="lgStatus" style="font-size:12px;color:var(--muted)"></div>
+      </div>
+    </div>
+
+    <div class="tab-panel" id="ftabPanel-relay">
+      <div class="form-grid">
+        <label style="font-size:11.5px;color:var(--muted)">Stage 1: Reasoner (&lt;think&gt;)<select id="trReasoner" style="width:100%;margin-top:4px"></select></label>
+        <label style="font-size:11.5px;color:var(--muted)">Stage 2: Writer (Final Answer)<select id="trWriter" style="width:100%;margin-top:4px"></select></label>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input id="trAlias" placeholder="Alias (optional)" style="width:170px">
+          <button id="trUseLiveBtn" class="sm" style="margin-left:auto">Use Live in Chat</button>
+          <button id="trSaveBtn" class="primary sm">Save Virtual Model</button>
+        </div>
+        <div id="trStatus" style="font-size:12px;color:var(--muted)"></div>
+      </div>
+    </div>
+
+    <div class="tab-panel" id="ftabPanel-moa">
+      <div class="form-grid">
+        <div id="moaProposersList" style="display:grid;gap:6px"></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button id="moaAddProposerBtn" class="sm">+ Add Proposer</button>
+          <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px">Proposer Max Tok
+            <input id="moaPropTokens" type="number" min="32" max="4096" step="32" value="192" style="width:82px">
+          </label>
+        </div>
+        <label style="font-size:11.5px;color:var(--muted)">Aggregator Model<select id="moaAggregator" style="width:100%;margin-top:4px"></select></label>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input id="moaAlias" placeholder="Alias (optional)" style="width:170px">
+          <button id="moaUseLiveBtn" class="sm" style="margin-left:auto">Use Live in Chat</button>
+          <button id="moaSaveBtn" class="primary sm">Save Virtual Model</button>
+        </div>
+        <div id="moaStatus" style="font-size:12px;color:var(--muted)"></div>
+      </div>
+    </div>
+
+    <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Registered Fused Models</div>
+    <div id="registeredFusedList" style="display:grid;gap:6px"></div>
+  </div>
+</div>
+
 <iframe id="calcSandbox" sandbox="allow-scripts" style="display:none"></iframe>
 
 <script>
@@ -892,6 +1035,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   let loadedModels = [];
   let modelCtxMap = {};
   let modelSamplingMap = {};
+  let modelMetaMap = {};
+  let activeLiveFusion = null;
   let tempUserEdited = false;
   let repPenUserEdited = false;
   let telemetryCtx = 0;
@@ -1082,7 +1227,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
 
   function getActiveCtx() {
-    return Number((modelSelect.value && modelCtxMap[modelSelect.value]) || telemetryCtx || 0);
+    const mapCtx = Number((modelSelect.value && modelCtxMap[modelSelect.value]) || 0);
+    if (telemetryCtx > 0 && (!mapCtx || mapCtx > telemetryCtx)) {
+      return telemetryCtx;
+    }
+    return mapCtx || telemetryCtx || 0;
   }
   function updateCtxHint() {
     const el = $('ctxHint');
@@ -1802,6 +1951,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       payload.tools = toolsPayload.tools;
       payload.tool_choice = toolsPayload.tool_choice || 'auto';
     }
+    if (activeLiveFusion) {
+      payload.fusion = activeLiveFusion;
+    }
 
     const t0 = performance.now();
     let firstTokenAt = 0;
@@ -1828,8 +1980,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         if (!s.startsWith('data:')) continue;
         const d = s.slice(5).trim();
         if (d === '[DONE]') continue;
+        let j = null;
+        try { j = JSON.parse(d); } catch (_) { continue; }
+        if (j && j.error) {
+          const em = typeof j.error === 'string' ? j.error : (j.error.message || JSON.stringify(j.error));
+          throw new Error(em);
+        }
         try {
-          const j = JSON.parse(d);
           if (j.x_phollama_metrics) {
             finalMetrics = j.x_phollama_metrics;
             if (j.x_phollama_metrics.hit_context_limit) hitContextLimit = true;
@@ -2057,7 +2214,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           const toolsPayload = (toolPrefs.enabled && apiTools.length)
             ? {tools: apiTools, tool_choice: toolPrefs.toolChoice || 'auto'}
             : null;
-          const entry = {role: 'assistant', model, content: '', reasoning: '', tool_calls: [], meta: 'Streaming…'};
+          const displayModel = activeLiveFusion
+            ? (activeLiveFusion.alias || ('fusion:' + activeLiveFusion.mode))
+            : model;
+          const entry = {role: 'assistant', model: displayModel, content: '', reasoning: '', tool_calls: [], meta: 'Streaming…'};
           th.messages.push(entry);
           const ac = new AbortController();
           aborters = [ac];
@@ -2103,6 +2263,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       aborters = [];
       sendBtn.style.display = '';
       stopBtn.style.display = 'none';
+      if (activeThreadId === th.id) renderMessages();
     }
   }
 
@@ -2123,7 +2284,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       renderAttachments();
     }
     promptEl.value = '';
-    promptEl.style.height = 'auto';
+    promptEl.style.height = '34px';
     if (!th.messages.length) {
       th.title = text.replace(/\s+/g, ' ').slice(0, 36);
       renderThreads();
@@ -2135,8 +2296,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
 
   function autoResizePrompt() {
-    promptEl.style.height = 'auto';
-    promptEl.style.height = Math.min(180, Math.max(34, promptEl.scrollHeight)) + 'px';
+    if (!promptEl.value) {
+      if (promptEl.style.height && promptEl.style.height !== '34px') {
+        promptEl.style.height = '34px';
+      }
+      return;
+    }
+    const curH = promptEl.clientHeight || 34;
+    if (curH <= 34 && promptEl.scrollHeight <= 34) return;
+    promptEl.style.height = '34px';
+    const nextPx = Math.min(180, Math.max(34, promptEl.scrollHeight)) + 'px';
+    if (promptEl.style.height !== nextPx) promptEl.style.height = nextPx;
   }
   promptEl.addEventListener('input', autoResizePrompt);
 
@@ -2209,13 +2379,289 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('repPenInput').addEventListener('input', () => { repPenUserEdited = true; });
   $('repPenInput').addEventListener('change', () => { repPenUserEdited = true; });
   $('maxTokInput').addEventListener('input', updateCtxHint);
-  modelSelect.addEventListener('change', () => { updateCtxHint(); syncModelSamplingDefaults(); });
+  modelSelect.addEventListener('change', () => {
+    if (activeLiveFusion) {
+      activeLiveFusion = null;
+      updateFusionBar();
+    }
+    updateCtxHint();
+    syncModelSamplingDefaults();
+  });
   $('arenaBtn').onclick = () => {
     arenaMode = !arenaMode;
     $('arenaBtn').classList.toggle('active-tab', arenaMode);
     $('arenaBar').classList.toggle('show', arenaMode);
+    if (arenaMode && activeLiveFusion) {
+      activeLiveFusion = null;
+      updateFusionBar();
+    }
   };
 
+  const shortModelName = s => String(s || '').split(/[\\/]/).pop().replace(/\.gguf$/i, '');
+
+  function updateFusionBar() {
+    const bar = $('fusionBar');
+    const txt = $('fusionBarText');
+    const btn = $('fusionBtn');
+    const selMeta = modelMetaMap[modelSelect.value];
+    if (activeLiveFusion) {
+      btn.classList.add('active-tab');
+      bar.classList.add('show');
+      txt.textContent = 'Live: ' + activeLiveFusion.mode + ' (' + (activeLiveFusion.models || []).map(shortModelName).join(' + ') + ')';
+    } else if (selMeta && selMeta.fusion) {
+      btn.classList.add('active-tab');
+      bar.classList.add('show');
+      txt.textContent = 'Active: ' + selMeta.fusion.mode + ' (' + (selMeta.fusion.models || []).map(shortModelName).join(' + ') + ')';
+    } else {
+      btn.classList.remove('active-tab');
+      bar.classList.remove('show');
+      txt.textContent = '';
+    }
+  }
+
+  function buildFusionModelRow(containerId, defaultIdx) {
+    const cont = $(containerId);
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center';
+    const sel = document.createElement('select');
+    sel.style.flex = '1';
+    const baseModels = loadedModels.filter(id => !(modelMetaMap[id] && modelMetaMap[id].fusion));
+    const pool = baseModels.length ? baseModels : loadedModels;
+    sel.innerHTML = pool.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+    if (pool.length > defaultIdx) sel.selectedIndex = defaultIdx;
+    const rm = document.createElement('button');
+    rm.className = 'sm';
+    rm.textContent = 'x';
+    rm.onclick = () => { if (cont.children.length > 2) row.remove(); };
+    row.appendChild(sel);
+    row.appendChild(rm);
+    cont.appendChild(row);
+  }
+
+  function getSelectedFusionModels(containerId) {
+    return Array.from($(containerId).querySelectorAll('select')).map(s => s.value).filter(Boolean);
+  }
+
+  function parseCsvWeights(str) {
+    if (!str || !str.trim()) return [];
+    return str.split(',').map(x => parseFloat(x.trim())).filter(n => Number.isFinite(n));
+  }
+
+  function populateFusionSelects() {
+    const baseModels = loadedModels.filter(id => !(modelMetaMap[id] && modelMetaMap[id].fusion));
+    const pool = baseModels.length ? baseModels : loadedModels;
+    const opts = pool.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+    ['pxBase','pxExpert','pxAnti','trReasoner','trWriter','moaAggregator'].forEach(id => {
+      const el = $(id);
+      if (!el) return;
+      const prev = el.value;
+      el.innerHTML = opts;
+      if (pool.includes(prev)) el.value = prev;
+      else if (id === 'trWriter' && pool.length > 1) el.selectedIndex = 1;
+      else if (id === 'pxExpert' && pool.length > 1) el.selectedIndex = 1;
+      else if (id === 'pxAnti' && pool.length > 2) el.selectedIndex = 2;
+    });
+    if (!$('wmModelsList').children.length) {
+      buildFusionModelRow('wmModelsList', 0);
+      buildFusionModelRow('wmModelsList', pool.length > 1 ? 1 : 0);
+    }
+    if (!$('lgModelsList').children.length) {
+      buildFusionModelRow('lgModelsList', 0);
+      buildFusionModelRow('lgModelsList', pool.length > 1 ? 1 : 0);
+    }
+    if (!$('moaProposersList').children.length) {
+      buildFusionModelRow('moaProposersList', 0);
+      buildFusionModelRow('moaProposersList', pool.length > 1 ? 1 : 0);
+    }
+    renderRegisteredFusedModels();
+  }
+
+  function renderRegisteredFusedModels() {
+    const list = $('registeredFusedList');
+    if (!list) return;
+    const fused = loadedModels.filter(id => modelMetaMap[id] && modelMetaMap[id].fusion);
+    if (!fused.length) {
+      list.innerHTML = '<div style="font-size:12px;color:var(--muted)">No fused models registered yet.</div>';
+      return;
+    }
+    list.innerHTML = fused.map(id => {
+      const f = modelMetaMap[id].fusion;
+      return `<div class="tool-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px">` +
+        `<div style="min-width:0"><b style="font-size:12.5px">${esc(id)}</b>` +
+        `<div style="font-size:11px;color:var(--muted)">${esc(f.mode)} &middot; ${esc((f.models || []).map(shortModelName).join(' + '))}</div></div>` +
+        `<div style="display:flex;gap:6px">` +
+        `<button class="sm" data-fsel="${esc(id)}">Select</button>` +
+        `<button class="sm danger" data-fdel="${esc(id)}">Unload</button>` +
+        `</div></div>`;
+    }).join('');
+    list.querySelectorAll('[data-fsel]').forEach(b => {
+      b.onclick = () => {
+        activeLiveFusion = null;
+        modelSelect.value = b.dataset.fsel;
+        updateFusionBar();
+        $('fusionModal').classList.remove('open');
+      };
+    });
+    list.querySelectorAll('[data-fdel]').forEach(b => {
+      b.onclick = async () => {
+        await fetch('/v1/models/fusion/delete', {
+          method: 'POST', headers: apiHeaders(), body: JSON.stringify({id: b.dataset.fdel})
+        });
+        await refreshModels();
+        renderRegisteredFusedModels();
+      };
+    });
+  }
+
+  async function saveFusionModel(cfg, statusElId) {
+    const st = $(statusElId);
+    const buildBtn = (statusElId === 'wmStatus') ? $('wmBuildBtn') : null;
+    if (buildBtn) buildBtn.disabled = true;
+    st.innerHTML =
+      '<div class="fusion-status-live">' +
+        '<div class="fusion-status-row">' +
+          '<span class="typing-dots"><span></span><span></span><span></span></span>' +
+          '<span class="fusion-shimmer" data-fmsg>Building fused model…</span>' +
+          '<span class="fusion-pct" data-fpct></span>' +
+        '</div>' +
+        '<div class="wait-bar"><div class="wait-bar-fill indet" data-fbar></div></div>' +
+      '</div>';
+    const fmsg = st.querySelector('[data-fmsg]');
+    const fpct = st.querySelector('[data-fpct]');
+    const fbar = st.querySelector('[data-fbar]');
+    let pollInFlight = false;
+    const pollTimer = setInterval(async () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const pr = await fetch('/v1/telemetry', {headers: apiHeaders()});
+        if (!pr.ok) return;
+        const t = await pr.json();
+        const ld = t && t.loading;
+        if (ld && ld.active) {
+          const rawP = Number(ld.progress || 0);
+          const pct = Math.max(1, Math.min(99, Math.round(rawP * 100)));
+          const stage = ld.stage ? (' (' + ld.stage + ')') : '';
+          if (fmsg) fmsg.textContent = 'Building fused model' + stage + '…';
+          if (fpct) fpct.textContent = pct + '%';
+          if (fbar && rawP > 0.01) {
+            fbar.className = 'wait-bar-fill';
+            fbar.style.width = pct + '%';
+          }
+        }
+      } catch (_) {} finally {
+        pollInFlight = false;
+      }
+    }, 180);
+    try {
+      const r = await fetch('/v1/models/fusion', {
+        method: 'POST', headers: apiHeaders(), body: JSON.stringify(cfg)
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        st.innerHTML = '<span class="fusion-err">Error: ' + esc((j && j.error && j.error.message) ? j.error.message : ('HTTP ' + r.status)) + '</span>';
+        return;
+      }
+      st.innerHTML = '<span class="fusion-ok">Registered: ' + esc(j.id) + '</span>';
+      activeLiveFusion = null;
+      await refreshModels();
+      if (j.id) modelSelect.value = j.id;
+      updateFusionBar();
+      renderRegisteredFusedModels();
+    } catch (e) {
+      st.innerHTML = '<span class="fusion-err">Error: ' + esc(e.message || e) + '</span>';
+    } finally {
+      clearInterval(pollTimer);
+      if (buildBtn) buildBtn.disabled = false;
+    }
+  }
+
+  function applyLiveFusion(cfg, statusElId) {
+    activeLiveFusion = cfg;
+    if (arenaMode) {
+      arenaMode = false;
+      $('arenaBtn').classList.remove('active-tab');
+      $('arenaBar').classList.remove('show');
+    }
+    updateFusionBar();
+    $(statusElId).textContent = 'Active live in chat.';
+    $('fusionModal').classList.remove('open');
+  }
+
+  $('fusionBtn').onclick = () => { populateFusionSelects(); $('fusionModal').classList.add('open'); };
+  $('fusionEditBtn').onclick = () => { populateFusionSelects(); $('fusionModal').classList.add('open'); };
+  $('fusionOffBtn').onclick = () => { activeLiveFusion = null; updateFusionBar(); };
+  $('closeFusionBtn').onclick = () => $('fusionModal').classList.remove('open');
+  $('fusionTabBar').querySelectorAll('button').forEach(btn => {
+    btn.onclick = () => {
+      $('fusionTabBar').querySelectorAll('button').forEach(b => b.classList.remove('active-tab'));
+      btn.classList.add('active-tab');
+      const t = btn.dataset.ftab;
+      ['weight','logit','relay','moa'].forEach(k => {
+        $('ftabPanel-' + k).classList.toggle('active', k === t);
+      });
+    };
+  });
+  $('wmMethod').onchange = () => {
+    const isSlerp = $('wmMethod').value === 'slerp';
+    $('wmSlerpWrap').style.display = isSlerp ? 'flex' : 'none';
+    $('wmWeightsWrap').style.display = isSlerp ? 'none' : 'flex';
+  };
+  $('wmAddModelBtn').onclick = () => buildFusionModelRow('wmModelsList', 0);
+  $('wmBuildBtn').onclick = () => {
+    const method = $('wmMethod').value;
+    const cfg = {
+      mode: 'weight_merge',
+      merge_method: method,
+      models: getSelectedFusionModels('wmModelsList'),
+      dense_quant: $('wmDenseQuant').value,
+      alias: $('wmAlias').value.trim()
+    };
+    if (method === 'slerp') cfg.slerp_t = parseFloat($('wmSlerpT').value) || 0.5;
+    else {
+      const ws = parseCsvWeights($('wmWeights').value);
+      if (ws.length) cfg.weights = ws;
+    }
+    saveFusionModel(cfg, 'wmStatus');
+  };
+  $('lgMode').onchange = () => {
+    const isProxy = $('lgMode').value === 'proxy_tuning';
+    $('lgEnsembleBox').style.display = isProxy ? 'none' : 'grid';
+    $('lgProxyBox').style.display = isProxy ? 'grid' : 'none';
+  };
+  $('lgAddModelBtn').onclick = () => buildFusionModelRow('lgModelsList', 0);
+  function collectLogitCfg() {
+    const mode = $('lgMode').value;
+    const cfg = {mode, normalize_logprobs: $('lgNormLogprobs').checked, alias: $('lgAlias').value.trim()};
+    if (mode === 'proxy_tuning') {
+      cfg.models = [$('pxBase').value, $('pxExpert').value, $('pxAnti').value];
+      cfg.proxy_alpha = parseFloat($('pxAlpha').value);
+      if (!Number.isFinite(cfg.proxy_alpha)) cfg.proxy_alpha = 1.0;
+    } else {
+      cfg.models = getSelectedFusionModels('lgModelsList');
+      const ws = parseCsvWeights($('lgWeights').value);
+      if (ws.length) cfg.weights = ws;
+    }
+    return cfg;
+  }
+  $('lgUseLiveBtn').onclick = () => applyLiveFusion(collectLogitCfg(), 'lgStatus');
+  $('lgSaveBtn').onclick = () => saveFusionModel(collectLogitCfg(), 'lgStatus');
+  function collectRelayCfg() {
+    return {mode: 'think_relay', models: [$('trReasoner').value, $('trWriter').value], alias: $('trAlias').value.trim()};
+  }
+  $('trUseLiveBtn').onclick = () => applyLiveFusion(collectRelayCfg(), 'trStatus');
+  $('trSaveBtn').onclick = () => saveFusionModel(collectRelayCfg(), 'trStatus');
+  $('moaAddProposerBtn').onclick = () => buildFusionModelRow('moaProposersList', 0);
+  function collectMoaCfg() {
+    const cfg = {mode: 'moa', models: getSelectedFusionModels('moaProposersList'), aggregator_model: $('moaAggregator').value, alias: $('moaAlias').value.trim()};
+    const pt = parseInt($('moaPropTokens') ? $('moaPropTokens').value : '', 10);
+    if (Number.isFinite(pt) && pt > 0) cfg.moa_proposer_max_tokens = pt;
+    return cfg;
+  }
+  $('moaUseLiveBtn').onclick = () => applyLiveFusion(collectMoaCfg(), 'moaStatus');
+  $('moaSaveBtn').onclick = () => saveFusionModel(collectMoaCfg(), 'moaStatus');
+)HTML";
+    s += R"HTML(
   $('clearKvBtn').onclick = async () => {
     const b = $('clearKvBtn');
     try {
@@ -2704,10 +3150,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const prevB = $('arenaModelB').value;
       modelCtxMap = {};
       modelSamplingMap = {};
+      modelMetaMap = {};
       (j.data || []).forEach(m => {
         if (m && m.id) {
           modelCtxMap[m.id] = Number(m.context_window || m.context_length || m.max_context_length || 0);
           modelSamplingMap[m.id] = m.default_sampling || null;
+          modelMetaMap[m.id] = m;
         }
       });
       loadedModels = (j.data || []).map(m => m.id);
@@ -2723,6 +3171,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       } else {
         modelSelect.innerHTML = '<option value="">No models loaded</option>';
       }
+      updateFusionBar();
       updateCtxHint();
       syncModelSamplingDefaults();
       setStatus('online', 'Online');

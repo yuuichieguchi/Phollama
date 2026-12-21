@@ -381,6 +381,48 @@ public:
                                  std::shared_ptr<std::atomic<bool>> cancel_flag) override {
         ChatTurnResult out;
         try {
+            if (engine_.uses_chat_orchestration()) {
+                SamplingParams turn_sp = sp;
+                turn_sp.cancel_flag = cancel_flag;
+                turn_sp.prompt_opens_think = false;
+                ThinkStreamSplitter splitter(false);
+                ChatStreamCallbacks accum_cb;
+                accum_cb.on_reasoning = [&](std::string_view sv) {
+                    out.reasoning.append(sv);
+                    if (cb.on_reasoning) cb.on_reasoning(sv);
+                };
+                accum_cb.on_content = [&](std::string_view sv) {
+                    out.content.append(sv);
+                    if (cb.on_content) cb.on_content(sv);
+                };
+                GenerationResult gen = engine_.generate_chat(
+                    history, {}, turn_sp,
+                    [&](uint32_t, std::string_view piece) -> bool {
+                        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                            return false;
+                        }
+                        splitter.feed(piece, accum_cb);
+                        return true;
+                    });
+                bool was_cancelled = (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) ||
+                                     gen.finish_reason == "cancelled";
+                if (!was_cancelled) {
+                    splitter.finish(accum_cb);
+                }
+                out.cancelled = was_cancelled;
+                out.stats.backend = gen.stats.backend;
+                out.stats.architecture = gen.stats.architecture;
+                out.stats.is_photon = gen.stats.is_photon;
+                out.stats.prompt_tokens = gen.stats.prompt_tokens;
+                out.stats.completion_tokens = gen.stats.completion_tokens;
+                out.stats.prefill_ms = gen.stats.prefill_ms;
+                out.stats.decode_ms = gen.stats.decode_ms;
+                out.stats.tokens_per_sec = gen.stats.tokens_per_sec();
+                out.stats.thinking_tokens = gen.stats.thinking_tokens;
+                out.stats.finish_reason = gen.finish_reason;
+                out.stats.cancelled = was_cancelled;
+                return out;
+            }
             std::string formatted = engine_.format_chat(history, {}, true);
             SamplingParams turn_sp = sp;
             turn_sp.cancel_flag = cancel_flag;

@@ -81,6 +81,7 @@ Leave the server running and open [http://127.0.0.1:11435/](http://127.0.0.1:114
 - **Chat** streams responses, saves threads in the browser and supports file attachments up to 512 KB. Expand the reasoning panel or preview HTML, SVG and JavaScript in a sandboxed frame.
 - **Models** shows the local hardware profile, estimated memory fit and download progress. Downloads require network access and a build with libcurl.
 - **Arena** compares two models side by side. Register both with `Phollama serve --model ./a.gguf --model ./b.gguf` and select them in Arena.
+- **Fusion** opens Model Fusion Studio to combine multiple models via on-the-fly weight merging (`linear` / `slerp`), token-level logit fusion / Proxy Tuning, Think Relay, or Mixture-of-Agents.
 - **Thinking Budget** controls reasoning. Answer Room reserves tokens for the final response. The telemetry panel shows memory use, active slots, cache hits and draft acceptance.
 - **Connect Agents** provides client configuration examples. Use `--no-ui` to disable the Web UI.
 
@@ -113,10 +114,64 @@ Phollama connect codex --url http://127.0.0.1:11435
 | OpenAI-compatible clients | `/v1/chat/completions`, `/v1/responses` |
 | Anthropic-compatible clients | `/v1/messages`, `/v1/messages/count_tokens` |
 | Ollama clients | `/api/chat` and `/api/tags` with `serve --ollama-compat` |
-| Model management | `GET /v1/models`, `GET /v1/catalog`, `POST /v1/models/pull` |
+| Model management | `GET /v1/models`, `GET /v1/catalog`, `POST /v1/models/pull`, `POST /v1/models/fusion`, `POST /v1/models/fusion/delete` |
 | Monitoring | `GET /ready`, `GET /metrics`, `GET /v1/telemetry` |
 
 The server binds to `127.0.0.1` by default. For LAN access, add `--access lan`. Unless you supply `--api-key`, Phollama generates a key at startup. Clients send it in `Authorization: Bearer <key>` or `x-api-key`. Use `--cors-origin` to allow a specific browser origin. See [Security](SECURITY.md).
+
+## Model Fusion
+
+Combine multiple local models directly in the **Embedded Web UI** (**Fusion** button → **Model Fusion Studio**), via CLI flags (`serve`, `run`, `inspect`, `bench`), or through the HTTP API.
+
+**Choosing a fusion mode:**
+
+- **"Mix strengths of multiple models with zero extra inference latency or memory"** → **`weight_merge`** (`linear` / `slerp`): Interpolates weights on the fly at load time with zero intermediate disk files, running at single-model speed and VRAM.
+- **"Blend per-token probabilities across same-tokenizer models without modifying weights"** → **`logit_ensemble`**: Combines each model's log-softmax distribution with custom weights at every decoding step.
+- **"Inject behavior or specialization from small models into a large base model without retraining it"** → **`proxy_tuning`**: Steers a large base model at token level via `Base + α·(Expert − SmallBase)` using a small tuned/base pair.
+- **"Combine different architectures (e.g., a strong reasoning model + a natural-writing model)"** → **`think_relay`**: Stage 1 Reasoner generates `<think>...</think>`, and Stage 2 Writer generates the final response, each using its own native tokenizer and chat template.
+- **"Have multiple different architectures draft candidate answers and synthesize one best response"** → **`moa`** (Mixture-of-Agents): Multiple Proposers draft independently and an Aggregator refines and merges them into one final answer.
+
+| Mode (`--fusion`) | Best for | Key options |
+| --- | --- | --- |
+| `weight_merge` | Zero runtime overhead (single-model speed & memory) across GGUF, SafeTensors, and Ollama manifests | `--merge-method linear\|slerp`, `--slerp-t <0..1>`, `--fusion-weights <w1,w2,...>`, `--dense-quant`, `--moe-quant` |
+| `logit_ensemble` | Token-level probability fusion across same-tokenizer models | `--fusion-weights <w1,w2,...>`, `--raw-logits` (disable log-softmax normalization) |
+| `proxy_tuning` | Steering a large base model with small tuned/base pair (`Base + α·(Expert − SmallBase)`) | `--proxy-alpha <f>`, `--raw-logits` |
+| `think_relay` | Cross-architecture two-stage relay (Stage 1 Reasoner `<think>` → Stage 2 Writer final answer) | Each stage uses its own native tokenizer and chat template |
+| `moa` | Cross-architecture Mixture-of-Agents (multiple Proposers → Aggregator synthesis) | `--moa-aggregator <model>`, `--moa-proposer-tokens <n>` |
+
+```sh
+# 1. On-the-fly SLERP weight merge (runs as one model)
+Phollama serve --model ./Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --model ./Qwen3-4B-Thinking-2507-Q4_K_M.gguf \
+  --fusion weight_merge --merge-method slerp --slerp-t 0.5 \
+  --dense-quant q8_0 --fusion-alias qwen3-4b-slerp
+
+# 2. Token-level logit ensemble (same tokenizer)
+Phollama serve --model ./a.gguf --model ./b.gguf \
+  --fusion logit_ensemble --fusion-weights 0.6,0.4
+
+# 3. Proxy Tuning (Large Base + alpha * (Small Expert - Small Base))
+Phollama serve --model ./Qwen3-8B-Q4_K_M.gguf \
+  --model ./Qwen3-4B-Thinking-2507-Q4_K_M.gguf \
+  --model ./Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --fusion proxy_tuning --proxy-alpha 0.6
+
+# 4. Cross-architecture Think Relay (Reasoner -> Writer)
+Phollama serve --model ./reasoner.gguf --model ./writer.gguf \
+  --fusion think_relay --fusion-alias relay
+
+# 5. Mixture-of-Agents (Proposers -> Aggregator)
+Phollama serve --model ./proposer-a.gguf --model ./proposer-b.gguf \
+  --fusion moa --moa-aggregator ./proposer-a.gguf --moa-proposer-tokens 224
+```
+
+**HTTP API:** Register a persistent virtual/merged model with `POST /v1/models/fusion` (unload via `POST /v1/models/fusion/delete` or `DELETE /v1/models/<id>`), or pass an inline `"fusion"` object to `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions`, or `POST /api/chat` (inline fusion supports `logit_ensemble`, `proxy_tuning`, `think_relay`, and `moa`; create `weight_merge` models once via `POST /v1/models/fusion`).
+
+```sh
+curl -s http://127.0.0.1:11435/v1/models/fusion \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"think_relay","alias":"my-relay","models":["reasoner","writer"]}'
+```
 
 ## Model and memory settings
 

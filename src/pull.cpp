@@ -143,6 +143,9 @@ size_t curl_write_file_cb(void* ptr, size_t size, size_t nmemb, void* userdata) 
 }
 
 struct DownloadProgressCtx {
+    CURL* curl = nullptr;
+    bool is_http = false;
+    uint64_t expected_total = 0;
     std::string filename;
     uint64_t resume_offset = 0;
     const std::function<bool(const PullProgress&)>* on_progress = nullptr;
@@ -155,8 +158,21 @@ int curl_xfer_cb(void* clientp,
                  curl_off_t /*ulnow*/) {
     auto* pctx = static_cast<DownloadProgressCtx*>(clientp);
     if (!pctx || !pctx->on_progress || !(*pctx->on_progress)) return 0;
+    if (pctx->is_http && pctx->curl != nullptr) {
+        long http_code = 0;
+        curl_easy_getinfo(pctx->curl, CURLINFO_RESPONSE_CODE, &http_code);
+        // Ignore pre-header (0), HTTP 3xx redirect bodies (e.g. HF 1.10 KiB 302), and >=400 error responses.
+        if (http_code < 200 || http_code >= 300) {
+            return 0;
+        }
+    }
     uint64_t done = pctx->resume_offset + static_cast<uint64_t>(std::max<curl_off_t>(0, dlnow));
-    uint64_t total = (dltotal > 0) ? (pctx->resume_offset + static_cast<uint64_t>(dltotal)) : 0;
+    uint64_t total = (dltotal > 0)
+        ? (pctx->resume_offset + static_cast<uint64_t>(dltotal))
+        : pctx->expected_total;
+    if (total == 0 && done == 0) {
+        return 0;
+    }
     PullProgress prog{"downloading", pctx->filename, done, total};
     return (*pctx->on_progress)(prog) ? 0 : 1; // Non-zero aborts libcurl transfer
 }
@@ -430,6 +446,7 @@ void download_url_to_file(const std::string& url,
                           const std::string& filename,
                           const std::string& bearer_token,
                           bool allow_resume,
+                          uint64_t expected_size,
                           const std::function<bool(const PullProgress&)>& on_progress) {
     ensure_curl_init();
 
@@ -456,7 +473,7 @@ void download_url_to_file(const std::string& url,
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         }
 
-        DownloadProgressCtx pctx{filename, existing, &on_progress};
+        DownloadProgressCtx pctx{curl, is_http, expected_size, filename, existing, &on_progress};
 
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -592,7 +609,7 @@ PullResult pull_model(const std::string& spec,
             ? ("[" + std::to_string(fi + 1) + "/" + std::to_string(plan.files.size()) + "] " + ft.rel_path)
             : ft.rel_path;
         std::string part_path = ft.dest_path + ".part";
-        download_url_to_file(ft.url, part_path, label, token, opts.allow_resume, on_progress);
+        download_url_to_file(ft.url, part_path, label, token, opts.allow_resume, ft.size_bytes, on_progress);
 
         if (opts.verify_magic && !plan.is_safetensors_dir && fi == 0) {
             ModelFormat f0 = detect_model_format(part_path);

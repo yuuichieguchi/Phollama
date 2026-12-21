@@ -3,6 +3,7 @@
 #include "phollama/connect.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
+#include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/kv_disk_cache.hpp"
@@ -1590,6 +1591,80 @@ void test_native_pull_and_live_registration(const std::string& bin_path, const s
                            std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body;
     auto chat_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, chat_req)));
     CHECK(chat_j.at_or_null("usage").at_or_null("completion_tokens").as_int() == 4);
+
+    // 4. Regression test: HTTP 302 redirect (1.10 KiB body) must NOT emit false `downloading` progress
+    if (can_loopback_tcp()) {
+        int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t alen = sizeof(addr);
+        CHECK(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+        const uint16_t rport = ntohs(addr.sin_port);
+        CHECK(::listen(srv_fd, 4) == 0);
+
+        std::thread redir_srv([srv_fd, rport, orig_bytes]() {
+            const std::string redir_body(1126, 'R'); // 1.10 KiB dummy HF 302 body
+            for (int req_i = 0; req_i < 2; ++req_i) {
+                int cfd = ::accept(srv_fd, nullptr, nullptr);
+                if (cfd < 0) break;
+                char buf[2048];
+                (void)::read(cfd, buf, sizeof(buf));
+                if (req_i == 0) {
+                    std::string hdr =
+                        "HTTP/1.1 302 Found\r\n"
+                        "Location: http://127.0.0.1:" + std::to_string(rport) + "/real.phuf\r\n"
+                        "Content-Length: " + std::to_string(redir_body.size()) + "\r\n"
+                        "Connection: close\r\n\r\n";
+                    (void)::write(cfd, hdr.data(), hdr.size());
+                    (void)::write(cfd, redir_body.data(), redir_body.size());
+                } else {
+                    std::string hdr =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Length: " + std::to_string(orig_bytes.size()) + "\r\n"
+                        "Connection: close\r\n\r\n";
+                    (void)::write(cfd, hdr.data(), hdr.size());
+                    size_t off = 0;
+                    while (off < orig_bytes.size()) {
+                        ssize_t w = ::write(cfd, orig_bytes.data() + off, orig_bytes.size() - off);
+                        if (w <= 0) break;
+                        off += static_cast<size_t>(w);
+                    }
+                }
+                ::close(cfd);
+            }
+            ::close(srv_fd);
+        });
+
+        std::vector<phollama::PullProgress> events;
+        phollama::PullOptions redir_opts;
+        redir_opts.output_path = tmp_dir + "/redirected.phuf";
+        redir_opts.allow_resume = false;
+        auto redir_res = phollama::pull_model(
+            "http://127.0.0.1:" + std::to_string(rport) + "/redirect.phuf",
+            redir_opts,
+            [&](const phollama::PullProgress& p) {
+                events.push_back(p);
+                return true;
+            });
+        redir_srv.join();
+
+        CHECK(redir_res.total_bytes == orig_bytes.size());
+        CHECK(phollama::detect_model_format(redir_opts.output_path) == phollama::ModelFormat::Phuf);
+        bool saw_real_dl = false;
+        for (const auto& ev : events) {
+            if (ev.status == "downloading") {
+                CHECK(ev.total_bytes != 1126);
+                if (ev.total_bytes == orig_bytes.size()) {
+                    saw_real_dl = true;
+                }
+            }
+        }
+        CHECK(saw_real_dl);
+    }
 }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -11740,6 +11815,773 @@ int main(int argc, char** argv) {
     test_uma_dense_gpu_budget_exact(tmp_dir);
 #endif
     test_disk_cache_guard_and_alerts(argc >= 2 ? argv[1] : "", tmp_dir);
+
+    // Multi-Model Fusion Engine Suite (Weight Merge, Logit/Proxy Tuning, Think Relay, MoA)
+    {
+        std::cout << "[Fusion] Testing multi-model fusion (math kernels, weight merge, logit/proxy tuning, think relay, MoA, HTTP API, Web UI)...\n";
+
+        // 1. Linear & SLERP math kernels
+        {
+            const std::vector<float> a = {1.0f, 0.0f, 0.0f, 0.0f};
+            const std::vector<float> b = {0.0f, 1.0f, 0.0f, 0.0f};
+            const std::vector<float> c = {-1.0f, 2.0f, 3.0f, 4.0f};
+            std::vector<float> out(4, 0.0f);
+            const float* srcs3[3] = {a.data(), b.data(), c.data()};
+            const float w3[3] = {1.0f, 2.0f, -0.5f};
+            phollama::linear_merge_rows_f32(srcs3, w3, 3, 4, out.data());
+            CHECK(std::fabs(out[0] - 1.5f) < 1e-5f);
+            CHECK(std::fabs(out[1] - 1.0f) < 1e-5f);
+            CHECK(std::fabs(out[2] - (-1.5f)) < 1e-5f);
+            CHECK(std::fabs(out[3] - (-2.0f)) < 1e-5f);
+
+            // SLERP endpoints, orthogonal midpoint norm preservation, degenerate vectors
+            phollama::slerp_rows_f32(a.data(), b.data(), 0.0f, 1, 4, out.data());
+            CHECK(out == a);
+            phollama::slerp_rows_f32(a.data(), b.data(), 1.0f, 1, 4, out.data());
+            CHECK(out == b);
+            phollama::slerp_rows_f32(a.data(), b.data(), 0.5f, 1, 4, out.data());
+            const float mid_norm = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+            CHECK(std::fabs(mid_norm - 1.0f) < 1e-5f);
+            CHECK(std::fabs(out[0] - std::sqrt(0.5f)) < 1e-5f);
+            CHECK(std::fabs(out[1] - std::sqrt(0.5f)) < 1e-5f);
+
+            const std::vector<float> zero(4, 0.0f);
+            const std::vector<float> neg_a = {-1.0f, 0.0f, 0.0f, 0.0f};
+            phollama::slerp_rows_f32(zero.data(), b.data(), 0.5f, 1, 4, out.data());
+            for (float v : out) CHECK(std::isfinite(v));
+            phollama::slerp_rows_f32(a.data(), neg_a.data(), 0.5f, 1, 4, out.data());
+            for (float v : out) CHECK(std::isfinite(v));
+        }
+
+        // 2. Logit fusion / Proxy Tuning kernel invariants
+        {
+            const float inf = std::numeric_limits<float>::infinity();
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            const std::vector<float> base = {1.0f, nan, -inf, inf};
+            const std::vector<float> expm = {2.0f, -inf, -inf, inf};
+            const std::vector<float> anti = {0.5f, -inf, -inf, -inf};
+            std::vector<float> fused;
+            phollama::fuse_logits_step(
+                {base.data(), expm.data(), anti.data()},
+                {4, 4, 4},
+                {1.0f, 1.5f, -1.5f},
+                true, fused);
+            for (float v : fused) CHECK(std::isfinite(v));
+
+            // Additive shift invariance
+            const std::vector<float> m0 = {2.0f, -1.0f, 0.5f, 3.5f};
+            const std::vector<float> m1 = {-0.5f, 3.0f, 1.0f, -2.0f};
+            const std::vector<float> m0s = {52.0f, 49.0f, 50.5f, 53.5f};
+            std::vector<float> ref, shifted;
+            phollama::fuse_logits_step({m0.data(), m1.data()}, {4, 4}, {0.6f, 0.4f}, true, ref);
+            phollama::fuse_logits_step({m0s.data(), m1.data()}, {4, 4}, {0.6f, 0.4f}, true, shifted);
+            for (size_t i = 0; i < 4; ++i) CHECK(std::fabs(ref[i] - shifted[i]) < 1e-4f);
+
+            // Tail masking when vocab sizes differ
+            const std::vector<float> v_big = {1.0f, 2.0f, 99.0f, 100.0f};
+            const std::vector<float> v_sm = {0.5f, 1.5f};
+            std::vector<float> masked;
+            phollama::fuse_logits_step({v_big.data(), v_sm.data()}, {4, 2}, {0.5f, 0.5f}, true, masked);
+            CHECK(masked.size() == 4);
+            CHECK(masked[2] < -1e8f && masked[3] < -1e8f);
+        }
+
+        // 3. Cross-architecture OrchestratedFusionEngine (PHUF + GGUF, different tokenizers!)
+        const std::string phuf_path = tmp_dir + "/fusion_toy.phuf";
+        phollama::create_toy_phuf_model(phuf_path, phollama::DType::F32, 77);
+        const std::string phuf_path2 = tmp_dir + "/fusion_toy2.phuf";
+        phollama::create_toy_phuf_model(phuf_path2, phollama::DType::F32, 99);
+
+        // LogitFusionEngine on two PHUF models (identical tokenizer)
+        {
+            auto p1 = std::shared_ptr<phollama::InferenceEngine>(phollama::load_engine(phuf_path).release());
+            auto p2 = std::shared_ptr<phollama::InferenceEngine>(phollama::load_engine(phuf_path2).release());
+            phollama::FusionConfig cfg;
+            cfg.mode = phollama::FusionMode::LogitEnsemble;
+            cfg.models = {"phuf1", "phuf2"};
+            cfg.weights = {0.5f, 0.5f};
+            cfg.normalize_logprobs = true;
+            phollama::LogitFusionEngine lf(cfg, {p1, p2});
+            phollama::SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = 6;
+            auto ids = lf.tokenize("Hi", true);
+            auto res = lf.generate(ids, sp);
+            CHECK(res.stats.completion_tokens == 6);
+            CHECK(res.stats.backend == "fusion:logit_ensemble");
+        }
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        const std::string gguf_a = tmp_dir + "/fusion_a.gguf";
+        const std::string gguf_b = tmp_dir + "/fusion_b.gguf";
+        const std::string gguf_c = tmp_dir + "/fusion_c.gguf";
+        create_toy_gguf_llama_model(gguf_a, 101);
+        create_toy_gguf_llama_model(gguf_b, 202);
+        create_toy_gguf_llama_model(gguf_c, 303);
+
+        // 4. On-the-fly Weight Merge (GGUF + GGUF, Linear & SLERP)
+        {
+            phollama::EngineLoadOptions mopts;
+            mopts.n_gpu_layers = 0;
+            mopts.n_parallel = 1;
+            mopts.persist_kv_cache = false;
+            mopts.weight_merge_sources = {gguf_a, gguf_b};
+            mopts.weight_merge_method = "linear";
+            mopts.weight_merge_weights = {0.6f, 0.4f};
+            auto eng_lin = phollama::load_engine(gguf_a, mopts);
+            CHECK(eng_lin->metadata().format == "merged");
+            phollama::SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = 5;
+            auto r_lin = eng_lin->generate(eng_lin->tokenize("Hello", true), sp);
+            CHECK(r_lin.stats.completion_tokens == 5);
+
+            mopts.weight_merge_method = "slerp";
+            mopts.weight_merge_slerp_t = 0.5f;
+            mopts.weight_merge_slerp_t_explicit = true;
+            mopts.weight_merge_weights.clear();
+            auto eng_sl = phollama::load_engine(gguf_a, mopts);
+            CHECK(eng_sl->metadata().format == "merged");
+            auto r_sl = eng_sl->generate(eng_sl->tokenize("Hello", true), sp);
+            CHECK(r_sl.stats.completion_tokens == 5);
+        }
+
+        // 5. On-the-fly Weight Merge (SafeTensors + SafeTensors, Linear & SLERP, AND cross-format SafeTensors + GGUF)
+        {
+            auto make_st_dir = [&](const std::string& dir, uint32_t seed) {
+                ::mkdir(dir.c_str(), 0755);
+                const uint32_t n_embd = 64, n_ff = 128, n_kv = 2, head_dim = 32, n_vocab = 261;
+                phollama::JsonObject vocab_obj;
+                vocab_obj["<unk>"] = 0;
+                vocab_obj["<s>"] = 1;
+                vocab_obj["</s>"] = 2;
+                vocab_obj["<|im_end|>"] = 3;
+                vocab_obj[" "] = 4;
+                for (uint32_t b = 0; b < 256; ++b) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+                    vocab_obj[std::string(buf)] = static_cast<int64_t>(5 + b);
+                }
+                phollama::JsonArray added_toks;
+                {
+                    phollama::JsonObject a;
+                    a["id"] = 3;
+                    a["content"] = "<|im_end|>";
+                    a["special"] = true;
+                    added_toks.emplace_back(std::move(a));
+                }
+                phollama::JsonArray merges_arr;
+                merges_arr.emplace_back(phollama::JsonArray{"<0x48>", "<0x69>"});
+                phollama::JsonObject mod_obj;
+                mod_obj["type"] = "BPE";
+                mod_obj["vocab"] = std::move(vocab_obj);
+                mod_obj["merges"] = std::move(merges_arr);
+                phollama::JsonObject tok_root;
+                tok_root["version"] = "1.0";
+                tok_root["model"] = std::move(mod_obj);
+                tok_root["added_tokens"] = std::move(added_toks);
+                std::ofstream(dir + "/tokenizer.json") << phollama::JsonValue(std::move(tok_root)).dump();
+                std::ofstream(dir + "/config.json") << R"({
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "vocab_size": 261,
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "max_position_embeddings": 1024,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "bos_token_id": 1,
+                    "eos_token_id": 2
+                })";
+                std::ofstream(dir + "/tokenizer_config.json") << R"({"bos_token":"<s>","eos_token":"</s>"})";
+                std::mt19937 rng(seed);
+                std::normal_distribution<float> dist(0.0f, 0.04f);
+                auto make_f32 = [&](size_t n, bool ones) {
+                    std::vector<uint8_t> b(n * 4);
+                    std::vector<float> f(n, 1.0f);
+                    if (!ones) for (float& v : f) v = dist(rng);
+                    std::memcpy(b.data(), f.data(), b.size());
+                    return b;
+                };
+                std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+                ts.emplace_back("model.embed_tokens.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32(n_vocab * n_embd, false));
+                ts.emplace_back("model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, true));
+                ts.emplace_back("lm_head.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32(n_vocab * n_embd, false));
+                const uint32_t kv_dim = n_kv * 16;
+                for (int l = 0; l < 2; ++l) {
+                    const std::string p = "model.layers." + std::to_string(l) + ".";
+                    ts.emplace_back(p + "input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, true));
+                    ts.emplace_back(p + "self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_embd, n_embd}, make_f32(n_embd * n_embd, false));
+                    ts.emplace_back(p + "self_attn.k_proj.weight", "F32", std::vector<int64_t>{kv_dim, n_embd}, make_f32(kv_dim * n_embd, false));
+                    ts.emplace_back(p + "self_attn.v_proj.weight", "F32", std::vector<int64_t>{kv_dim, n_embd}, make_f32(kv_dim * n_embd, false));
+                    ts.emplace_back(p + "self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_embd}, make_f32(n_embd * n_embd, false));
+                    ts.emplace_back(p + "post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, true));
+                    ts.emplace_back(p + "mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, false));
+                    ts.emplace_back(p + "mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, false));
+                    ts.emplace_back(p + "mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32(n_embd * n_ff, false));
+                }
+                (void)head_dim;
+                write_safetensors_single(dir + "/model.safetensors", "", ts);
+            };
+            const std::string st_a = tmp_dir + "/fusion_st_a";
+            const std::string st_b = tmp_dir + "/fusion_st_b";
+            make_st_dir(st_a, 11);
+            make_st_dir(st_b, 22);
+
+            phollama::EngineLoadOptions mopts;
+            mopts.n_gpu_layers = 0;
+            mopts.n_parallel = 1;
+            mopts.persist_kv_cache = false;
+            mopts.weight_merge_sources = {st_a, st_b};
+            mopts.weight_merge_method = "slerp";
+            auto eng_st = phollama::load_engine(st_a, mopts);
+            CHECK(eng_st->metadata().format == "merged");
+
+            // Cross-format merge: SafeTensors + GGUF
+            mopts.weight_merge_sources = {st_a, gguf_a};
+            mopts.weight_merge_method = "linear";
+            mopts.weight_merge_weights = {0.5f, 0.5f};
+            auto eng_xf = phollama::load_engine(st_a, mopts);
+            CHECK(eng_xf->metadata().format == "merged");
+            phollama::SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = 4;
+            CHECK(eng_xf->generate(eng_xf->tokenize("Hi", true), sp).stats.completion_tokens == 4);
+
+            // Negative rejection test: incompatible PHUF cannot be weight-merged
+            bool threw = false;
+            try {
+                mopts.weight_merge_sources = {gguf_a, phuf_path};
+                (void)phollama::load_engine(gguf_a, mopts);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            CHECK(threw);
+        }
+
+        // 6. LogitFusionEngine (Proxy Tuning zero-alpha identity) + HTTP Server + Web UI
+        {
+            phollama::EngineLoadOptions lopts;
+            lopts.n_gpu_layers = 0;
+            lopts.n_parallel = 1;
+            lopts.persist_kv_cache = false;
+            phollama::ModelRegistry reg(lopts, 4);
+            reg.register_model(gguf_a, "ga", true);
+            reg.register_model(gguf_b, "gb", true);
+            reg.register_model(gguf_c, "gc", true);
+            reg.register_model(phuf_path, "ph1", true);
+
+            // Proxy tuning alpha=0 matches base greedy output token-for-token
+            {
+                auto ea = reg.acquire("ga");
+                auto eb = reg.acquire("gb");
+                auto ec = reg.acquire("gc");
+                phollama::FusionConfig pcfg;
+                pcfg.mode = phollama::FusionMode::ProxyTuning;
+                pcfg.models = {"ga", "gb", "gc"};
+                pcfg.proxy_alpha = 0.0f;
+                phollama::LogitFusionEngine pe(pcfg, {ea, eb, ec});
+                phollama::SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens = 6;
+                auto ids = ea->tokenize("Test prompt", true);
+                auto r_base = ea->generate(ids, sp);
+                auto r_proxy = pe.generate(ids, sp);
+                CHECK(r_base.token_ids == r_proxy.token_ids);
+            }
+
+            // Cross-architecture OrchestratedFusionEngine: Think Relay (PHUF -> GGUF) and MoA
+            {
+                phollama::FusionConfig rcfg;
+                rcfg.mode = phollama::FusionMode::ThinkRelay;
+                rcfg.models = {"ph1", "ga"};
+                auto relay = phollama::create_registry_fusion_engine(reg, rcfg, lopts);
+                CHECK(relay->uses_chat_orchestration());
+                phollama::SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens = 12;
+                std::vector<phollama::ChatMessage> msgs = {{"user", "Hello", "", {}}};
+                auto rr = relay->generate_chat(msgs, {}, sp);
+                CHECK(rr.text.find("<think>") != std::string::npos);
+                CHECK(rr.text.find("</think>") != std::string::npos);
+                CHECK(rr.text.find("<think>") < rr.text.find("</think>"));
+
+                // budget_zero suppresses all <think> tags
+                sp.reasoning_budget_tokens = 0;
+                auto rr0 = relay->generate_chat(msgs, {}, sp);
+                CHECK(rr0.text.find("<think>") == std::string::npos);
+                CHECK(rr0.text.find("</think>") == std::string::npos);
+
+                // MoA with PHUF + GGUF -> GGUF
+                phollama::FusionConfig mcfg;
+                mcfg.mode = phollama::FusionMode::MoA;
+                mcfg.models = {"ph1", "ga"};
+                mcfg.aggregator_model = "gb";
+                mcfg.moa_proposer_max_tokens = 4;
+                auto moa = phollama::create_registry_fusion_engine(reg, mcfg, lopts);
+                sp.reasoning_budget_tokens = -1;
+                sp.max_tokens = 6;
+                auto rm = moa->generate_chat(msgs, {}, sp);
+                CHECK(rm.text.find("<think>") != std::string::npos);
+                CHECK(rm.text.find("</think>") != std::string::npos);
+
+                // Regression: LogitFusionEngine must flush stop-sequence holdback on EOG
+                // (never drop trailing characters when stop_sequences has long entries).
+                {
+                    struct FakeLogitEogEngine final : public phollama::InferenceEngine {
+                        phollama::ModelMetadata meta;
+                        std::vector<std::string> pieces = {"He", "llo", " world", "!"};
+                        mutable size_t calls = 0;
+                        FakeLogitEogEngine() {
+                            meta.model_name = "fake_logit";
+                            meta.architecture = "fake";
+                            meta.format = "fake";
+                            meta.vocab_size = 16;
+                            meta.max_context_tokens = 128;
+                        }
+                        const phollama::ModelMetadata& metadata() const override { return meta; }
+                        std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1u, 2u}; }
+                        std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+                            std::string out;
+                            for (uint32_t id : ids) {
+                                if (id >= 1 && id <= pieces.size()) out += pieces[id - 1];
+                            }
+                            return out;
+                        }
+                        std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                            return "hi";
+                        }
+                        phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                            return {std::string(raw), "", {}};
+                        }
+                        std::vector<std::string> default_stop_sequences() const override { return {"<|endoftext|>"}; }
+                        phollama::GenerationResult generate(
+                            const std::vector<uint32_t>&, const phollama::SamplingParams&,
+                            const std::function<bool(uint32_t, std::string_view)>&) const override {
+                            return {};
+                        }
+                        bool eval_next_logits(const std::vector<uint32_t>& ctx, std::vector<float>& logits,
+                                              double*, size_t*, const std::atomic<bool>*) const override {
+                            ++calls;
+                            logits.assign(16, -10.0f);
+                            const size_t step = ctx.size() >= 2 ? (ctx.size() - 2) : 0;
+                            const uint32_t next = (step < pieces.size()) ? static_cast<uint32_t>(step + 1) : 15u;
+                            logits[next] = 10.0f;
+                            return true;
+                        }
+                        bool is_eog_token(uint32_t tid) const override { return tid == 15u; }
+                        std::string inspect_report() const override { return "fake"; }
+                    };
+                    auto f0 = std::make_shared<FakeLogitEogEngine>();
+                    auto f1 = std::make_shared<FakeLogitEogEngine>();
+                    phollama::FusionConfig lfcfg;
+                    lfcfg.mode = phollama::FusionMode::LogitEnsemble;
+                    lfcfg.models = {"f0", "f1"};
+                    phollama::LogitFusionEngine lf(lfcfg, {f0, f1});
+                    phollama::SamplingParams lsp;
+                    lsp.temperature = 0.0f;
+                    lsp.max_tokens = 16;
+                    lsp.stop_sequences = {"<|endoftext|>"}; // max_stop_len = 13 -> hold = 12 bytes
+                    std::string streamed;
+                    auto lres = lf.generate({1u, 2u}, lsp, [&](uint32_t, std::string_view sv) {
+                        streamed.append(sv.data(), sv.size());
+                        return true;
+                    });
+                    CHECK(lres.text == "Hello world!");
+                    CHECK(streamed == "Hello world!");
+                    CHECK(lres.finish_reason == "stop");
+                }
+
+                // Regression: MoA must strip <think>/</think> split across token pieces
+                // so proposer output can never close the outer MoA <think> block early.
+                {
+                    struct SplitThinkProposerEngine final : public phollama::InferenceEngine {
+                        phollama::ModelMetadata meta;
+                        std::vector<std::string> pieces;
+                        SplitThinkProposerEngine(std::string name, std::vector<std::string> p)
+                            : pieces(std::move(p)) {
+                            meta.model_name = std::move(name);
+                            meta.architecture = "fake";
+                            meta.format = "fake";
+                            meta.vocab_size = 16;
+                            meta.max_context_tokens = 128;
+                        }
+                        const phollama::ModelMetadata& metadata() const override { return meta; }
+                        std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1u}; }
+                        std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                        std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                            return "prompt";
+                        }
+                        phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                            return {std::string(raw), "", {}};
+                        }
+                        std::vector<std::string> default_stop_sequences() const override { return {}; }
+                        phollama::GenerationResult generate(
+                            const std::vector<uint32_t>&, const phollama::SamplingParams&,
+                            const std::function<bool(uint32_t, std::string_view)>& on_tok) const override {
+                            phollama::GenerationResult r;
+                            for (const auto& pc : pieces) {
+                                r.text += pc;
+                                if (on_tok) on_tok(1u, pc);
+                            }
+                            r.stats.completion_tokens = pieces.size();
+                            return r;
+                        }
+                        std::string inspect_report() const override { return "split"; }
+                    };
+                    auto p_split = std::make_shared<SplitThinkProposerEngine>(
+                        "prop_split", std::vector<std::string>{"<", "thi", "nk>Plan", "</", "thi", "nk>", "Draft answer"});
+                    auto p_agg = std::make_shared<SplitThinkProposerEngine>(
+                        "agg_clean", std::vector<std::string>{"Final ", "</", "think>", "response."});
+                    phollama::FusionConfig smcfg;
+                    smcfg.mode = phollama::FusionMode::MoA;
+                    smcfg.models = {"prop_split"};
+                    smcfg.aggregator_model = "agg_clean";
+                    smcfg.moa_proposer_max_tokens = 16;
+                    phollama::OrchestratedFusionEngine smoa(
+                        smcfg,
+                        [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                            return (id == "agg_clean") ? std::static_pointer_cast<phollama::InferenceEngine>(p_agg)
+                                                       : std::static_pointer_cast<phollama::InferenceEngine>(p_split);
+                        },
+                        p_split->metadata());
+                    phollama::SamplingParams smp;
+                    smp.reasoning_budget_tokens = 128;
+                    smp.max_tokens = 64;
+                    auto smr = smoa.generate_chat(msgs, {}, smp);
+                    auto count_substr = [](const std::string& hay, const std::string& needle) {
+                        size_t cnt = 0, pos = 0;
+                        while ((pos = hay.find(needle, pos)) != std::string::npos) {
+                            ++cnt;
+                            pos += needle.size();
+                        }
+                        return cnt;
+                    };
+                    CHECK(count_substr(smr.text, "<think>") == 1);
+                    CHECK(count_substr(smr.text, "</think>") == 1);
+                    const size_t close_pos = smr.text.find("</think>");
+                    CHECK(smr.text.find("Draft answer") < close_pos);
+                    CHECK(smr.text.substr(close_pos + 8).find("Final response.") != std::string::npos);
+                }
+            }
+
+            // HTTP Server endpoints: POST /v1/models/fusion, inline fusion, DELETE, Web UI markup
+            phollama::ServerConfig scfg;
+            scfg.enable_update_check = false;
+            phollama::HttpServer srv(reg, scfg);
+
+            auto post_json = [&](const std::string& path, const std::string& body) {
+                std::ostringstream rq;
+                rq << "POST " << path << " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                   << "Content-Type: application/json\r\nContent-Length: " << body.size()
+                   << "\r\nConnection: close\r\n\r\n" << body;
+                return http_request_socketpair(srv, rq.str());
+            };
+
+            // Create registered think_relay virtual model
+            std::string create_resp = post_json(
+                "/v1/models/fusion",
+                R"({"mode":"think_relay","alias":"my-relay","models":["ph1","ga"]})");
+            CHECK(create_resp.find("200 OK") != std::string::npos);
+            CHECK(create_resp.find("my-relay") != std::string::npos);
+
+            // List models includes fusion metadata
+            std::string list_resp = http_request_socketpair(
+                srv, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            CHECK(list_resp.find("\"fusion\"") != std::string::npos);
+            CHECK(list_resp.find("my-relay") != std::string::npos);
+
+            // Non-stream chat completion using registered relay model
+            std::string chat_resp = post_json(
+                "/v1/chat/completions",
+                R"({"model":"my-relay","messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"temperature":0})");
+            CHECK(chat_resp.find("200 OK") != std::string::npos);
+
+            // Inline SSE chat completion with proxy_tuning
+            std::string inline_resp = post_json(
+                "/v1/chat/completions",
+                R"({"model":"ga","fusion":{"mode":"proxy_tuning","models":["ga","gb","gc"],"proxy_alpha":0.5},"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"temperature":0,"stream":true})");
+            CHECK(inline_resp.find("200 OK") != std::string::npos);
+            CHECK(inline_resp.find("data: [DONE]") != std::string::npos);
+
+            // Inline weight_merge rejected with 400
+            std::string bad_inline = post_json(
+                "/v1/chat/completions",
+                R"({"model":"ga","fusion":{"mode":"weight_merge","models":["ga","gb"]},"messages":[{"role":"user","content":"Hi"}]})");
+            CHECK(bad_inline.find("400 Bad Request") != std::string::npos);
+
+            // Delete fused model
+            std::string del_resp = post_json("/v1/models/fusion/delete", R"({"id":"my-relay"})");
+            CHECK(del_resp.find("200 OK") != std::string::npos);
+
+            // Web UI contains Fusion Studio elements
+            std::string ui_resp = http_request_socketpair(
+                srv, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            CHECK(ui_resp.find("id=\"fusionBtn\"") != std::string::npos);
+            CHECK(ui_resp.find("id=\"fusionModal\"") != std::string::npos);
+            CHECK(ui_resp.find("id=\"fusionBar\"") != std::string::npos);
+            CHECK(ui_resp.find("Weight Merge") != std::string::npos);
+            CHECK(ui_resp.find("Mixture-of-Agents") != std::string::npos);
+
+            // Multi-model default registry uses single-slot 4096-token KV defaults
+            {
+                phollama::EngineLoadOptions def_opts;
+                def_opts.n_gpu_layers = 0;
+                def_opts.persist_kv_cache = false;
+                phollama::ModelRegistry def_reg(def_opts, 2);
+                def_reg.register_model(gguf_a, "def_a", false);
+                def_reg.register_model(gguf_b, "def_b", false);
+                auto da = def_reg.acquire("def_a");
+                const auto dt = da->telemetry_snapshot();
+                CHECK(dt.n_slots == 1);
+                CHECK(dt.n_ctx_per_slot <= 4096u);
+            }
+
+            // Streaming SSE mid-stream exception emits error chunk and [DONE]
+            {
+                struct ThrowingStreamEngine : phollama::InferenceEngine {
+                    phollama::ModelMetadata meta_;
+                    ThrowingStreamEngine() {
+                        meta_.model_name = "throw-mock";
+                        meta_.architecture = "mock";
+                        meta_.format = "mock";
+                        meta_.max_context_tokens = 256;
+                    }
+                    const phollama::ModelMetadata& metadata() const override { return meta_; }
+                    std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1, 2}; }
+                    std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override { return "hi"; }
+                    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                        phollama::ParsedAssistantReply r;
+                        r.content = std::string(raw);
+                        return r;
+                    }
+                    std::vector<std::string> default_stop_sequences() const override { return {}; }
+                    phollama::GenerationResult generate(
+                        const std::vector<uint32_t>&,
+                        const phollama::SamplingParams&,
+                        const std::function<bool(uint32_t, std::string_view)>&) const override {
+                        throw std::runtime_error("boom_mid_stream");
+                    }
+                    std::string inspect_report() const override { return "mock"; }
+                    phollama::EngineTelemetry telemetry_snapshot() const override {
+                        phollama::EngineTelemetry t;
+                        t.model_name = meta_.model_name;
+                        t.n_slots = 1;
+                        t.n_ctx_per_slot = 256;
+                        return t;
+                    }
+                };
+                phollama::ModelRegistry treg;
+                treg.register_external_engine(std::make_shared<ThrowingStreamEngine>(), "throw-mock", true);
+                phollama::ServerConfig tscfg;
+                tscfg.enable_update_check = false;
+                phollama::HttpServer tsrv(treg, tscfg);
+                const std::string tbody = R"({"model":"throw-mock","messages":[{"role":"user","content":"Hi"}],"stream":true})";
+                std::ostringstream trq;
+                trq << "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    << "Content-Type: application/json\r\nContent-Length: " << tbody.size()
+                    << "\r\nConnection: close\r\n\r\n" << tbody;
+                std::string tresp = http_request_socketpair(tsrv, trq.str());
+                CHECK(tresp.find("boom_mid_stream") != std::string::npos);
+                CHECK(tresp.find("\"error\"") != std::string::npos);
+                CHECK(tresp.find("data: [DONE]") != std::string::npos);
+            }
+
+            // Regression: Proxy Tuning mutes OOD non-thinking anti-expert while inside <think>,
+            // then restores full 3-model logit steering immediately after </think>.
+            {
+                struct MockThinkProxyEngine : phollama::InferenceEngine {
+                    phollama::ModelMetadata meta_;
+                    bool opens_think_ = false;
+                    int role_ = 0; // 0=base, 1=expert, 2=anti
+                    mutable std::atomic<size_t> eval_calls{0};
+                    // Tokens: 0="Hi", 1="</think>", 2="think_tok", 3="ans_a", 4="ans_b"
+                    MockThinkProxyEngine(std::string name, bool opens_think, int role)
+                        : opens_think_(opens_think), role_(role) {
+                        meta_.model_name = std::move(name);
+                        meta_.architecture = "mock";
+                        meta_.format = "mock";
+                        meta_.vocab_size = 8;
+                        meta_.max_context_tokens = 128;
+                    }
+                    const phollama::ModelMetadata& metadata() const override { return meta_; }
+                    std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {0u}; }
+                    std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+                        std::string out;
+                        for (uint32_t id : ids) {
+                            if (id == 0u) out += "Hi";
+                            else if (id == 1u) out += "</think>";
+                            else if (id == 2u) out += "think_tok";
+                            else if (id == 3u) out += "ans_a";
+                            else if (id == 4u) out += "ans_b";
+                            else out += "?";
+                        }
+                        return out;
+                    }
+                    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                        return opens_think_ ? "<think>\n" : "plain";
+                    }
+                    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                        phollama::ParsedAssistantReply r;
+                        r.content = std::string(raw);
+                        return r;
+                    }
+                    std::vector<std::string> default_stop_sequences() const override { return {}; }
+                    bool eval_next_logits(const std::vector<uint32_t>& ctx,
+                                          std::vector<float>& out_logits,
+                                          double*, size_t* cached_tokens,
+                                          const std::atomic<bool>*) const override {
+                        ++eval_calls;
+                        if (cached_tokens) *cached_tokens = 0;
+                        out_logits.assign(8, -10.0f);
+                        const bool after_close = (ctx.size() >= 2 && ctx.back() == 1u);
+                        if (!after_close) {
+                            if (role_ == 2) {
+                                // OOD non-thinking anti-expert strongly favors </think> (1) and hates think_tok (2)
+                                out_logits[1] = 50.0f;
+                                out_logits[2] = -50.0f;
+                            } else {
+                                // Both thinking models choose </think> (1) cleanly
+                                out_logits[1] = 5.0f;
+                                out_logits[2] = 0.0f;
+                            }
+                        } else {
+                            // Visible answer phase: base & expert slightly prefer ans_a (3),
+                            // while anti strongly prefers ans_a (3) so 1.0*base + 0.6*(expert-anti) picks ans_b (4)!
+                            if (role_ == 0 || role_ == 1) {
+                                out_logits[3] = 2.0f;
+                                out_logits[4] = 1.5f;
+                            } else {
+                                out_logits[3] = 10.0f;
+                                out_logits[4] = -5.0f;
+                            }
+                        }
+                        return true;
+                    }
+                    phollama::GenerationResult generate(
+                        const std::vector<uint32_t>&,
+                        const phollama::SamplingParams&,
+                        const std::function<bool(uint32_t, std::string_view)>&) const override {
+                        return {};
+                    }
+                    std::string inspect_report() const override { return "mock"; }
+                    phollama::EngineTelemetry telemetry_snapshot() const override {
+                        phollama::EngineTelemetry t;
+                        t.model_name = meta_.model_name;
+                        t.n_slots = 1;
+                        t.n_ctx_per_slot = 128;
+                        return t;
+                    }
+                };
+                auto m_base = std::make_shared<MockThinkProxyEngine>("mock_base", true, 0);
+                auto m_exp = std::make_shared<MockThinkProxyEngine>("mock_exp", true, 1);
+                auto m_anti = std::make_shared<MockThinkProxyEngine>("mock_anti", false, 2);
+                phollama::FusionConfig pcfg;
+                pcfg.mode = phollama::FusionMode::ProxyTuning;
+                pcfg.models = {"mock_base", "mock_exp", "mock_anti"};
+                pcfg.proxy_alpha = 0.6f;
+                pcfg.normalize_logprobs = true;
+                phollama::LogitFusionEngine pe(pcfg, {m_base, m_exp, m_anti});
+                phollama::SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens = 2;
+                sp.prompt_opens_think = true;
+                auto res = pe.generate({0u}, sp);
+                CHECK(res.token_ids.size() == 2);
+                CHECK(res.token_ids[0] == 1u); // </think> NOT vetoed by OOD anti-expert
+                CHECK(res.token_ids[1] == 4u); // anti-expert steered visible answer to ans_b
+                CHECK(m_base->eval_calls.load() == 2);
+                CHECK(m_exp->eval_calls.load() == 2);
+                CHECK(m_anti->eval_calls.load() >= 1); // warmed asynchronously in <think>, applied after </think>
+            }
+
+            // Regression: prefix-based stop-sequence holdback emits normal text immediately
+            // (0-byte lag) while still holding back and stripping split stop tokens.
+            {
+                struct MockSplitStopEngine final : phollama::InferenceEngine {
+                    phollama::ModelMetadata meta_;
+                    std::vector<std::string> pieces = {"Hello", " world", "<|im_", "end|>"};
+                    mutable size_t step_idx = 0;
+                    MockSplitStopEngine() {
+                        meta_.model_name = "mock_split_stop";
+                        meta_.architecture = "mock";
+                        meta_.format = "mock";
+                        meta_.vocab_size = 8;
+                        meta_.max_context_tokens = 128;
+                    }
+                    const phollama::ModelMetadata& metadata() const override { return meta_; }
+                    std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {0u}; }
+                    std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+                        std::string out;
+                        for (uint32_t id : ids) {
+                            if (id >= 1u && id <= pieces.size()) out += pieces[id - 1u];
+                        }
+                        return out;
+                    }
+                    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                        return "plain";
+                    }
+                    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                        phollama::ParsedAssistantReply r;
+                        r.content = std::string(raw);
+                        return r;
+                    }
+                    std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+                    bool eval_next_logits(const std::vector<uint32_t>& ctx,
+                                          std::vector<float>& out_logits,
+                                          double*, size_t* cached_tokens,
+                                          const std::atomic<bool>*) const override {
+                        if (cached_tokens) *cached_tokens = 0;
+                        out_logits.assign(8, -10.0f);
+                        const uint32_t next_id = static_cast<uint32_t>(std::min<size_t>(ctx.size(), pieces.size()));
+                        out_logits[next_id] = 10.0f;
+                        return true;
+                    }
+                    phollama::GenerationResult generate(
+                        const std::vector<uint32_t>&,
+                        const phollama::SamplingParams&,
+                        const std::function<bool(uint32_t, std::string_view)>&) const override {
+                        return {};
+                    }
+                    std::string inspect_report() const override { return "mock"; }
+                    phollama::EngineTelemetry telemetry_snapshot() const override {
+                        phollama::EngineTelemetry t;
+                        t.model_name = meta_.model_name;
+                        t.n_slots = 1;
+                        t.n_ctx_per_slot = 128;
+                        return t;
+                    }
+                };
+                auto ms1 = std::make_shared<MockSplitStopEngine>();
+                auto ms2 = std::make_shared<MockSplitStopEngine>();
+                phollama::FusionConfig scfg;
+                scfg.mode = phollama::FusionMode::LogitEnsemble;
+                scfg.models = {"ms1", "ms2"};
+                scfg.weights = {0.5f, 0.5f};
+                phollama::LogitFusionEngine se(scfg, {ms1, ms2});
+                phollama::SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens = 8;
+                sp.stop_sequences = {"<|im_end|>", "<|this_is_a_25_byte_stop|>"};
+                std::vector<std::string> chunks;
+                auto res = se.generate({0u}, sp, [&](uint32_t, std::string_view sv) {
+                    chunks.emplace_back(sv);
+                    return true;
+                });
+                CHECK(res.text == "Hello world");
+                CHECK(chunks.size() == 2);
+                CHECK(chunks[0] == "Hello");
+                CHECK(chunks[1] == " world");
+            }
+        }
+#endif
+        std::cout << "  [Fusion] PASS\n";
+    }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

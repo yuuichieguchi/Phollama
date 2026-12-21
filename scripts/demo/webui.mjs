@@ -38,6 +38,7 @@ function parseArgs(argv) {
     config: fs.existsSync(defaultConfig) ? defaultConfig : '',
     bin: './build/Phollama',
     model: '',
+    extraModels: [],
     modelLabel: '',
     serveArgs: '',
     port: 11437,
@@ -49,6 +50,7 @@ function parseArgs(argv) {
     mp4: '',
     gif: '',
     updateReadmeGif: '',
+    fusionTour: false,
     compareServeArgs: '',
     compareLeftLabel: '',
     compareRightLabel: '',
@@ -64,10 +66,14 @@ function parseArgs(argv) {
       args.bin = argv[++i];
     } else if (a === '--model' && i + 1 < argv.length) {
       args.model = argv[++i];
+    } else if (a === '--extra-model' && i + 1 < argv.length) {
+      args.extraModels.push(argv[++i]);
     } else if (a === '--model-label' && i + 1 < argv.length) {
       args.modelLabel = argv[++i];
     } else if (a === '--serve-args' && i + 1 < argv.length) {
       args.serveArgs = argv[++i];
+    } else if (a === '--fusion-tour') {
+      args.fusionTour = true;
     } else if (a === '--compare-serve-args' && i + 1 < argv.length) {
       args.compareServeArgs = argv[++i];
     } else if (a === '--compare-left-label' && i + 1 < argv.length) {
@@ -111,6 +117,850 @@ function parseArgs(argv) {
     }
   }
   return args;
+}
+
+async function httpPostJson(url, body, timeoutMs = 60_000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`POST ${url} failed (${res.status}): ${text}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function recordFusionTourSession({
+  binPath,
+  modelPaths,
+  modelLabel,
+  serveArgs,
+  port,
+  url,
+  turnTimeout,
+  version,
+  outPath,
+  framesDir,
+  viewportCssW = VIEWPORT_CSS_W,
+  viewportCssH = 740,
+  viewportScale = VIEWPORT_SCALE,
+  disableTools = true,
+}) {
+  const chromeBin = resolveChromeBinary();
+  const externalUrl = url ? String(url).replace(/\/+$/, '') : '';
+  if (!externalUrl && !fs.existsSync(binPath)) {
+    throw new Error(`Phollama binary not found: ${binPath}`);
+  }
+  if (!externalUrl && modelPaths.length < 2) {
+    throw new Error('Fusion tour requires --model and at least one --extra-model.');
+  }
+
+  const cleanServeArgs = serveArgs.filter((a) => a !== '--tui');
+  const serveCmd = [];
+  for (const mp of modelPaths) {
+    serveCmd.push('--model', mp);
+  }
+  if (!cleanServeArgs.includes('--max-loaded-models')) {
+    serveCmd.push('--max-loaded-models', '5');
+  }
+  if (!cleanServeArgs.includes('--parallel')) {
+    serveCmd.push('--parallel', '1');
+  }
+  if (!cleanServeArgs.includes('--ctx-size')) {
+    serveCmd.push('--ctx-size', '4096');
+  }
+  serveCmd.push(...cleanServeArgs);
+  if (!serveCmd.includes('--port')) {
+    serveCmd.push('--port', String(port));
+  }
+
+  const baseUrl = externalUrl || `http://127.0.0.1:${port}`;
+  const serverLogs = [];
+  const pushLog = (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      if (!line) continue;
+      serverLogs.push(line);
+      if (serverLogs.length > 100) serverLogs.shift();
+    }
+  };
+
+  let serverProc = null;
+  if (externalUrl) {
+    console.log(`[demo:fusion] Connecting to existing server at ${baseUrl}...`);
+  } else {
+    console.log(`[demo:fusion] Starting server on port ${port} with ${modelPaths.length} models...`);
+    serverProc = spawn(binPath, ['serve', ...serveCmd], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    serverProc.stdout.setEncoding('utf8').on('data', pushLog);
+    serverProc.stderr.setEncoding('utf8').on('data', pushLog);
+  }
+
+  let chromeSession;
+  let captureActive = false;
+  let telemetryActive = false;
+
+  try {
+    // 1. Wait for server health + expected models
+    const minModels = externalUrl ? 2 : Math.min(3, modelPaths.length);
+    const serverDeadline = Date.now() + 180_000;
+    let modelList = [];
+    while (Date.now() < serverDeadline) {
+      if (serverProc && serverProc.exitCode !== null) {
+        throw new Error(`Phollama serve exited prematurely (${serverProc.exitCode}):\n${serverLogs.join('\n')}`);
+      }
+      const health = await httpGetJson(`${baseUrl}/health`, 600);
+      if (health) {
+        const models = await httpGetJson(`${baseUrl}/v1/models`, 600);
+        if (models && Array.isArray(models.data) && models.data.length >= minModels) {
+          modelList = models.data.map((m) => String(m.id || ''));
+          break;
+        }
+      }
+      await sleep(300);
+    }
+    if (modelList.length < minModels) {
+      throw new Error(`Timed out waiting for >=${minModels} models on ${baseUrl}:\n${serverLogs.join('\n')}`);
+    }
+
+    const instructId = modelList.find((id) => /instruct/i.test(id)) || modelList[0];
+    const thinkingId = modelList.find((id) => /think/i.test(id) && id !== instructId) || modelList.find((id) => id !== instructId) || modelList[1];
+    const baseLargeId = modelList.find((id) => /8b/i.test(id) && id !== instructId && id !== thinkingId) ||
+      modelList.find((id) => id !== instructId && id !== thinkingId) || '';
+    console.log(`[demo:fusion] Models ready: instruct='${instructId}', thinking='${thinkingId}', baseLarge='${baseLargeId || '(none)'}'`);
+
+    // 2. Pre-warm all base models into Metal GPU memory before recording t0
+    const warmupIds = [instructId, thinkingId, baseLargeId].filter(Boolean);
+    console.log(`[demo:fusion] Pre-warming ${warmupIds.join(', ')} into Metal GPU memory...`);
+    for (const wid of warmupIds) {
+      await httpPostJson(`${baseUrl}/v1/completions`, { model: wid, prompt: 'Hi', max_tokens: 1, temperature: 0 }, 180_000);
+    }
+
+    // 3. Launch headless Chrome (1440x740 @ 1.25x = 1800x925 exact pixels)
+    console.log(`[demo:fusion] Launching headless Chrome (${viewportCssW}x${viewportCssH} @ ${viewportScale}x)...`);
+    chromeSession = await launchChromePage(chromeBin, viewportCssW, viewportCssH, viewportScale);
+    const { cdp } = chromeSession;
+    await cdp.call('Page.navigate', { url: `${baseUrl}/` });
+
+    const uiDeadline = Date.now() + 15_000;
+    let uiReady = false;
+    while (Date.now() < uiDeadline) {
+      const ok = await evalJs(
+        cdp,
+        `(() => {
+          const b = document.getElementById('statusBadge');
+          const m = document.getElementById('modelSelect');
+          const r = document.getElementById('mRss');
+          return Boolean(b && b.classList.contains('online') && m && m.options.length >= ${minModels} && r && r.textContent && r.textContent.trim() !== '0 MiB');
+        })()`,
+      );
+      if (ok) {
+        uiReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    if (!uiReady) {
+      throw new Error('Timed out waiting for Web UI online status & telemetry.');
+    }
+
+    await evalJs(
+      cdp,
+      `(() => {
+        if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
+          const st = document.createElement('style');
+          st.id = 'phollamaHeadlessNoTileDrop';
+          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+          document.head.appendChild(st);
+        }
+      })()`,
+    );
+
+    if (disableTools) {
+      await evalJs(cdp, `document.getElementById('presetDisableToolsBtn')?.click()`);
+      await sleep(120);
+    }
+    await evalJs(
+      cdp,
+      `(() => {
+        const mv = document.getElementById('maxTokInput');
+        if (mv) { mv.value = '640'; mv.dispatchEvent(new Event('change', { bubbles: true })); }
+        const tv = document.getElementById('tempInput');
+        if (tv) { tv.value = '0.3'; tv.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await sleep(200);
+
+    const telemetryState = {
+      live_tps: 0,
+      last_decode_tps: 0,
+      last_prefill_tps: 0,
+      phase: 'idle',
+      version: version || readRepoVersion(),
+      total_requests: 0,
+      active_slots: 0,
+      process_mem_gib: 0,
+      rss_gib: 0,
+      swap_delta: 0,
+    };
+
+    telemetryActive = true;
+    const telemetryLoop = (async () => {
+      while (telemetryActive) {
+        const data = await httpGetJson(`${baseUrl}/v1/telemetry`, 450);
+        if (data) {
+          const eng = data.engine || {};
+          const sysM = data.system || {};
+          const slots = Array.isArray(eng.slots) ? eng.slots : [];
+          const activeSlot = slots.find((s) => s && (s.phase === 'decode' || s.phase === 'prefill')) || slots[0] || {};
+          const phase = String(activeSlot.phase || 'idle');
+          const curTps = Number(activeSlot.current_tok_per_sec || 0);
+          const lastTps = Number(eng.last_decode_tps || 0);
+          const live = phase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
+          const physGib = Number(sysM.phys_footprint_bytes || 0) / (1024 ** 3);
+          const rssGib = Number(sysM.rss_bytes || 0) / (1024 ** 3);
+          telemetryState.live_tps = Number(live.toFixed(2));
+          telemetryState.last_decode_tps = Number(lastTps.toFixed(2));
+          telemetryState.last_prefill_tps = Number(Number(eng.last_prefill_tps || 0).toFixed(2));
+          telemetryState.phase = phase;
+          telemetryState.version = version || String(data.version || telemetryState.version);
+          telemetryState.total_requests = Number(eng.total_requests || 0);
+          telemetryState.active_slots = Number(eng.active_slots || 0);
+          if (physGib > 0) telemetryState.process_mem_gib = Number(physGib.toFixed(2));
+          if (rssGib > 0) telemetryState.rss_gib = Number(rssGib.toFixed(2));
+          telemetryState.swap_delta = Number(sysM.vm_swapouts_delta || 0);
+        }
+        await sleep(150);
+      }
+    })();
+
+    fs.rmSync(framesDir, { recursive: true, force: true });
+    fs.mkdirSync(framesDir, { recursive: true });
+
+    const WIN_LEFT = 60;
+    const WIN_TOP = 66; // 18px outer pad + 48px titlebar
+    const SCALE = viewportScale;
+
+    const frames = [];
+    const clickEvents = [];
+    const cameraKeyframes = [];
+    const telopSegments = [];
+    const modeSegments = [];
+    const turns = [];
+    const t0 = performance.now();
+    const nowMs = () => Math.max(0, Math.round(performance.now() - t0));
+
+    const camState = { zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 };
+    const emitCamKey = () => cameraKeyframes.push({ t: nowMs(), ...camState });
+
+    const setTelop = (badge, text) => {
+      telopSegments.push({ t_ms: nowMs(), badge, text });
+    };
+
+    const transitionTo = async (patch, moveMs = 240) => {
+      // Anchor the previous state right now so preceding typing/reading/streaming stays 100% still.
+      emitCamKey();
+      if (moveMs > 0) await sleep(moveMs);
+      Object.assign(camState, patch);
+      emitCamKey();
+    };
+
+    const getElemPoint = async (selector) => {
+      return await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          return {
+            x: Math.round(${WIN_LEFT} + (r.left + r.width * 0.5) * ${SCALE}),
+            y: Math.round(${WIN_TOP} + (r.top + r.height * 0.5) * ${SCALE}),
+            left: Math.round(${WIN_LEFT} + r.left * ${SCALE}),
+            right: Math.round(${WIN_LEFT} + r.right * ${SCALE}),
+            top: Math.round(${WIN_TOP} + r.top * ${SCALE}),
+            bottom: Math.round(${WIN_TOP} + r.bottom * ${SCALE}),
+          };
+        })()`,
+      );
+    };
+
+    const zoomClick = async (selector, { zoom = 1.48, fx, fy, moveMs = 240, postMs = 220 } = {}) => {
+      const pt = await getElemPoint(selector);
+      if (pt) {
+        await transitionTo({ zoom, fx: fx ?? pt.x, fy: fy ?? pt.y, cx: pt.x, cy: pt.y, op: 1 }, moveMs);
+        clickEvents.push({ t: nowMs(), x: pt.x, y: pt.y });
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) throw new Error('Element not found: ' + ${JSON.stringify(selector)});
+          el.click();
+        })()`,
+      );
+      if (postMs > 0) await sleep(postMs);
+      return pt;
+    };
+
+    const zoomType = async (selector, text, { zoom = 1.52, clickOffsetX = 36, fx, charDelayMs = 18, postHoldMs = 180 } = {}) => {
+      const pt = await getElemPoint(selector);
+      if (pt) {
+        const clickX = Math.min(pt.right - 16, pt.left + clickOffsetX);
+        const focusX = fx ?? Math.max(520, Math.min(1400, pt.x));
+        await transitionTo({ zoom, fx: focusX, fy: pt.y, cx: clickX, cy: pt.y, op: 1 }, 240);
+        clickEvents.push({ t: nowMs(), x: clickX, y: pt.y });
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) throw new Error('Input not found: ' + ${JSON.stringify(selector)});
+          el.focus();
+          el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`,
+      );
+      // Cursor and camera stay strictly stationary while typing every character.
+      const isNumInput = await evalJs(cdp, `document.querySelector(${JSON.stringify(selector)})?.type === 'number'`);
+      if (isNumInput) {
+        await sleep(Math.min(350, text.length * charDelayMs * 2));
+        await evalJs(
+          cdp,
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            el.value = ${JSON.stringify(text)};
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          })()`,
+        );
+      } else {
+        for (const ch of text) {
+          await evalJs(
+            cdp,
+            `(() => {
+              const el = document.querySelector(${JSON.stringify(selector)});
+              el.value += ${JSON.stringify(ch)};
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            })()`,
+          );
+          await sleep(charDelayMs);
+        }
+      }
+      if (postHoldMs > 0) await sleep(postHoldMs);
+    };
+
+    const runChatTurn = async ({ modeKey, modeTitle, promptText, expandThink = false, streamZoom = 1.26, streamFy = 390, holdAfterMs = 1050 }) => {
+      const typeStartMs = nowMs();
+      await zoomType('#prompt', promptText, { zoom: 1.52, clickOffsetX: 38, fx: 760, charDelayMs: 18, postHoldMs: 180 });
+      const prevReqs = telemetryState.total_requests;
+      const sendPt = await zoomClick('#sendBtn', { zoom: 1.52, fx: 1220, moveMs: 220, postMs: 80 });
+      const submitMs = nowMs();
+      // Hide cursor and smoothly frame the streaming assistant output area.
+      await transitionTo({ zoom: streamZoom, fx: 840, fy: streamFy, cx: sendPt ? sendPt.x : 1380, cy: sendPt ? sendPt.y : 940, op: 0 }, 280);
+
+      const turnDeadline = Date.now() + (turnTimeout || 180_000);
+      let decodeStartMs = null;
+      let thinkExpanded = false;
+      let turnCompleted = false;
+      const tpsSamples = [];
+
+      while (Date.now() < turnDeadline) {
+        const pollRes = await evalJs(
+          cdp,
+          `(() => {
+            const send = document.getElementById('sendBtn');
+            const stop = document.getElementById('stopBtn');
+            const msgs = document.querySelectorAll('#messages .msg.assistant');
+            const last = msgs[msgs.length - 1];
+            const body = last ? last.querySelector('.rich-body') : null;
+            const det = last ? last.querySelector('details.think') : null;
+            const sum = det ? det.querySelector('summary') : null;
+            const msgBox = document.getElementById('messages');
+            if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+            let sumPt = null;
+            if (sum) {
+              const r = sum.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                sumPt = {
+                  x: Math.round(${WIN_LEFT} + (r.left + Math.min(r.width * 0.32, 130)) * ${SCALE}),
+                  y: Math.round(${WIN_TOP} + (r.top + r.height * 0.5) * ${SCALE}),
+                };
+              }
+            }
+            const richLen = body ? body.innerText.trim().length : 0;
+            const thinkLen = det ? (det.querySelector('pre')?.innerText?.trim().length || 0) : 0;
+            return {
+              uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+              hasThinkSummary: Boolean(det && sum),
+              isThinkOpen: Boolean(det && det.open),
+              sumPt,
+              richLen,
+              thinkLen,
+            };
+          })()`,
+        );
+
+        if (expandThink && !thinkExpanded && pollRes.hasThinkSummary && !pollRes.isThinkOpen) {
+          thinkExpanded = true;
+          if (pollRes.sumPt) {
+            await transitionTo({ zoom: 1.42, fx: 800, fy: pollRes.sumPt.y, cx: pollRes.sumPt.x, cy: pollRes.sumPt.y, op: 1 }, 220);
+            clickEvents.push({ t: nowMs(), x: pollRes.sumPt.x, y: pollRes.sumPt.y });
+          }
+          await evalJs(
+            cdp,
+            `(() => {
+              const msgs = document.querySelectorAll('#messages .msg.assistant');
+              const last = msgs[msgs.length - 1];
+              const sum = last?.querySelector('details.think > summary');
+              if (sum) sum.click();
+              const msgBox = document.getElementById('messages');
+              if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+            })()`,
+          );
+          await sleep(160);
+          await transitionTo({ zoom: 1.22, fx: 840, fy: 470, cx: pollRes.sumPt ? pollRes.sumPt.x : 700, cy: pollRes.sumPt ? pollRes.sumPt.y : 420, op: 0 }, 240);
+        }
+
+        if (decodeStartMs === null && (telemetryState.phase === 'decode' || pollRes.richLen > 0 || pollRes.thinkLen > 0)) {
+          decodeStartMs = nowMs();
+        }
+        if (telemetryState.phase === 'decode' && telemetryState.live_tps > 0.1) {
+          tpsSamples.push(telemetryState.live_tps);
+        }
+        if (pollRes.uiDone && (pollRes.richLen > 0 || pollRes.thinkLen > 0) &&
+            telemetryState.active_slots === 0 &&
+            (telemetryState.total_requests >= prevReqs + 1 || (nowMs() - submitMs > 1200))) {
+          turnCompleted = true;
+          break;
+        }
+        await sleep(80);
+      }
+
+      if (!turnCompleted) {
+        throw new Error(`Timed out waiting for fusion turn '${modeKey}' completion.`);
+      }
+
+      const doneMs = nowMs();
+      await sleep(350);
+      // Pull back smoothly to 1.0x full UI so the viewer sees the completed answer & updated Telemetry HUD.
+      await transitionTo({ zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }, 360);
+
+      const turnInspect = await evalJs(
+        cdp,
+        `(() => {
+          const msgs = document.querySelectorAll('#messages .msg.assistant');
+          const last = msgs[msgs.length - 1];
+          if (!last) return { error: 'No assistant message found' };
+          const metaEl = last.querySelector('.msg-actions span');
+          const richEl = last.querySelector('.rich-body');
+          const thinkEl = last.querySelector('details.think > pre');
+          const msgBox = document.getElementById('messages');
+          if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+          return {
+            ui_meta: metaEl ? metaEl.textContent.trim() : '',
+            response_text: richEl ? richEl.innerText.trim() : '',
+            reasoning_text: thinkEl ? thinkEl.innerText.trim() : '',
+          };
+        })()`,
+      );
+
+      if (turnInspect.error || !turnInspect.response_text || turnInspect.response_text.startsWith('Error:')) {
+        throw new Error(`Fusion turn '${modeKey}' failed: ${JSON.stringify(turnInspect)}`);
+      }
+
+      const metaMatch = /([0-9]+(?:\.[0-9]+)?)\s*tok\/s/.exec(turnInspect.ui_meta || '');
+      const parsedUiTps = metaMatch ? Number(metaMatch[1]) : 0;
+      const sampleAvgTps = tpsSamples.length
+        ? Number((tpsSamples.reduce((a, b) => a + b, 0) / tpsSamples.length).toFixed(2))
+        : 0;
+      const decodeTps = parsedUiTps > 0 ? parsedUiTps : (telemetryState.last_decode_tps > 0 ? telemetryState.last_decode_tps : sampleAvgTps);
+
+      console.log(
+        `[demo:fusion] ${modeTitle}: ${decodeTps.toFixed(1)} tok/s | mem=${telemetryState.process_mem_gib.toFixed(2)} GiB | swap=${telemetryState.swap_delta} | ui='${turnInspect.ui_meta}'`,
+      );
+      console.log(`[demo:fusion]   answer: ${turnInspect.response_text.replace(/\s+/g, ' ').slice(0, 180)}`);
+
+      turns.push({
+        turn: turns.length + 1,
+        mode: modeKey,
+        title: modeTitle,
+        prompt: promptText,
+        type_start_ms: typeStartMs,
+        submit_ms: submitMs,
+        decode_start_ms: decodeStartMs ?? submitMs + 400,
+        done_ms: doneMs,
+        decode_tps: decodeTps,
+        ui_meta: turnInspect.ui_meta,
+        reasoning_chars: turnInspect.reasoning_text.length,
+        reasoning_text: turnInspect.reasoning_text,
+        response_text: turnInspect.response_text,
+        process_mem_gib: telemetryState.process_mem_gib,
+        swap_delta: telemetryState.swap_delta,
+      });
+
+      await sleep(holdAfterMs);
+      return { doneMs, decodeTps, process_mem_gib: telemetryState.process_mem_gib, swap_delta: telemetryState.swap_delta };
+    };
+
+    captureActive = true;
+    const captureLoop = (async () => {
+      let idx = 0;
+      while (captureActive) {
+        const startLoop = performance.now();
+        const tMs = Math.max(0, Math.round(startLoop - t0));
+        const liveTps = telemetryState.live_tps;
+        const phase = telemetryState.phase;
+        try {
+          const shot = await cdp.call('Page.captureScreenshot', { format: 'jpeg', quality: 94 });
+          const fileName = `frame_${String(idx).padStart(5, '0')}.jpg`;
+          fs.writeFileSync(path.join(framesDir, fileName), Buffer.from(shot.data, 'base64'));
+          frames.push({ t_ms: tMs, file: fileName, live_tps: liveTps, phase });
+          idx += 1;
+        } catch (err) {
+          if (captureActive) throw err;
+        }
+        const elapsed = performance.now() - startLoop;
+        const waitMs = CAPTURE_INTERVAL_MS - elapsed;
+        if (waitMs > 2) await sleep(waitMs);
+      }
+    })();
+
+    // Intro hold @ 1.0x
+    emitCamKey();
+    setTelop('MODEL FUSION STUDIO', 'Combine 3 local GGUF models (Qwen3-8B, 4B-Thinking, 4B-Instruct) across 5 fusion modes');
+    await sleep(900);
+
+    // ===== MODE 1: WEIGHT MERGE (SLERP t=0.5) =====
+    const m1Start = nowMs();
+    setTelop('1/5 · WEIGHT MERGE', 'Mode 1 (Weight Merge): Interpolate 4B-Instruct & 4B-Thinking weights via SLERP (t = 0.5)');
+    await evalJs(
+      cdp,
+      `(() => {
+        const tb = document.getElementById('thinkBudget');
+        if (tb) { tb.value = '0'; tb.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await zoomClick('#fusionBtn', { zoom: 1.50, postMs: 280 });
+    const wmPt = await getElemPoint('#wmMethod');
+    if (wmPt) await transitionTo({ zoom: 1.40, fx: 960, fy: wmPt.y + 70, cx: wmPt.x, cy: wmPt.y, op: 1 }, 240);
+    await evalJs(
+      cdp,
+      `(() => {
+        const m = document.getElementById('wmMethod');
+        m.value = 'slerp';
+        m.dispatchEvent(new Event('change', { bubbles: true }));
+        const dq = document.getElementById('wmDenseQuant');
+        dq.value = 'q8_0';
+        const sels = Array.from(document.querySelectorAll('#wmModelsList select'));
+        if (sels[0]) sels[0].value = ${JSON.stringify(instructId)};
+        if (sels[1]) sels[1].value = ${JSON.stringify(thinkingId)};
+      })()`,
+    );
+    await sleep(300);
+    await zoomType('#wmAlias', 'qwen3-4b-slerp', { zoom: 1.38, fx: 960, clickOffsetX: 28, charDelayMs: 22, postHoldMs: 220 });
+    await zoomClick('#wmBuildBtn', { zoom: 1.38, fx: 960, moveMs: 240, postMs: 120 });
+    await transitionTo({ zoom: 1.38, fx: 960, fy: wmPt ? wmPt.y + 95 : 500, cx: 960, cy: 500, op: 0 }, 200);
+    setTelop('1/5 · WEIGHT MERGE', 'Merging weights on the fly into Metal GPU memory, zero intermediate disk files');
+
+    const mergeDeadline = Date.now() + 120_000;
+    let mergeStatus = '';
+    while (Date.now() < mergeDeadline) {
+      mergeStatus = await evalJs(cdp, `document.getElementById('wmStatus')?.textContent?.trim() || ''`);
+      if (mergeStatus.startsWith('Registered:')) break;
+      if (mergeStatus.startsWith('Error:')) {
+        throw new Error(`Weight merge failed: ${mergeStatus}`);
+      }
+      await sleep(150);
+    }
+    if (!mergeStatus.startsWith('Registered:')) {
+      throw new Error(`Timed out waiting for weight merge (${mergeStatus})`);
+    }
+    console.log(`[demo:fusion] Weight merge done: ${mergeStatus}`);
+    await transitionTo({ zoom: 1.32, fx: 960, fy: 500, cx: 960, cy: 500, op: 0 }, 240);
+    await sleep(650);
+    await zoomClick('#closeFusionBtn', { zoom: 1.42, moveMs: 220, postMs: 240 });
+
+    setTelop('1/5 · WEIGHT MERGE', 'Runs as a single merged model with zero extra latency or VRAM overhead');
+    const m1Res = await runChatTurn({
+      modeKey: 'weight_merge',
+      modeTitle: 'Weight Merge (SLERP t=0.5)',
+      promptText: 'In one sentence, what is spherical linear interpolation (SLERP)?',
+      expandThink: false,
+      streamZoom: 1.26,
+      streamFy: 360,
+      holdAfterMs: 1050,
+    });
+    modeSegments.push({
+      key: 'weight_merge',
+      badge: '1/5 · WEIGHT MERGE (SLERP)',
+      title: 'Weight Merge (SLERP t=0.5)',
+      slug: '1-weight-merge',
+      start_ms: m1Start,
+      end_ms: nowMs(),
+      decode_tps: m1Res.decodeTps,
+      process_mem_gib: m1Res.process_mem_gib,
+      swap_delta: m1Res.swap_delta,
+    });
+
+    // ===== MODE 2: LOGIT ENSEMBLE (0.6 Instruct + 0.4 Thinking) =====
+    const m2Start = nowMs();
+    setTelop('2/5 · LOGIT ENSEMBLE', 'Mode 2 (Logit Ensemble): Fuse per-token log-probabilities (0.6 Instruct + 0.4 Thinking)');
+    await zoomClick('#newChatBtn', { zoom: 1.46, postMs: 200 });
+    await zoomClick('#fusionBtn', { zoom: 1.50, postMs: 220 });
+    await zoomClick('#fusionTabBar button[data-ftab="logit"]', { zoom: 1.44, postMs: 240 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const mode = document.getElementById('lgMode');
+        mode.value = 'logit_ensemble';
+        mode.dispatchEvent(new Event('change', { bubbles: true }));
+        const norm = document.getElementById('lgNormLogprobs');
+        norm.checked = true;
+        const sels = Array.from(document.querySelectorAll('#lgModelsList select'));
+        if (sels[0]) sels[0].value = ${JSON.stringify(instructId)};
+        if (sels[1]) sels[1].value = ${JSON.stringify(thinkingId)};
+      })()`,
+    );
+    await zoomType('#lgWeights', '0.6,0.4', { zoom: 1.38, fx: 960, clickOffsetX: 24, charDelayMs: 28, postHoldMs: 400 });
+    await zoomClick('#lgUseLiveBtn', { zoom: 1.38, fx: 960, postMs: 240 });
+
+    setTelop('2/5 · LOGIT ENSEMBLE', 'Both models evaluate every token in lockstep and sample from the combined distribution');
+    const m2Res = await runChatTurn({
+      modeKey: 'logit_ensemble',
+      modeTitle: 'Logit Ensemble (0.6 Instruct + 0.4 Thinking)',
+      promptText: 'Give two concise bullet points comparing logit ensembling with weight merging.',
+      expandThink: false,
+      streamZoom: 1.26,
+      streamFy: 360,
+      holdAfterMs: 1050,
+    });
+    modeSegments.push({
+      key: 'logit_ensemble',
+      badge: '2/5 · LOGIT ENSEMBLE',
+      title: 'Logit Ensemble (0.6 + 0.4)',
+      slug: '2-logit-ensemble',
+      start_ms: m2Start,
+      end_ms: nowMs(),
+      decode_tps: m2Res.decodeTps,
+      process_mem_gib: m2Res.process_mem_gib,
+      swap_delta: m2Res.swap_delta,
+    });
+
+    // ===== MODE 3: PROXY TUNING (Qwen3-8B + 0.6 * (4B-Thinking - 4B-Instruct)) =====
+    if (!baseLargeId) {
+      throw new Error('Proxy Tuning requires a 3rd model (e.g. Qwen3-8B-Q4_K_M.gguf).');
+    }
+    const m3Start = nowMs();
+    setTelop('3/5 · PROXY TUNING', 'Mode 3 (Proxy Tuning): Steer Qwen3-8B Base with α·(4B-Thinking Expert − 4B-Instruct Base)');
+    await zoomClick('#newChatBtn', { zoom: 1.46, postMs: 180 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const tb = document.getElementById('thinkBudget');
+        if (tb) { tb.value = '1024'; tb.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await zoomClick('#fusionBtn', { zoom: 1.50, postMs: 220 });
+    await zoomClick('#fusionTabBar button[data-ftab="logit"]', { zoom: 1.44, postMs: 240 });
+    const lgModePt = await getElemPoint('#lgMode');
+    if (lgModePt) await transitionTo({ zoom: 1.34, fx: 960, fy: lgModePt.y + 115, cx: lgModePt.x, cy: lgModePt.y, op: 1 }, 240);
+    await evalJs(
+      cdp,
+      `(() => {
+        const mode = document.getElementById('lgMode');
+        mode.value = 'proxy_tuning';
+        mode.dispatchEvent(new Event('change', { bubbles: true }));
+        const norm = document.getElementById('lgNormLogprobs');
+        norm.checked = true;
+        const b = document.getElementById('pxBase');
+        const ex = document.getElementById('pxExpert');
+        const an = document.getElementById('pxAnti');
+        if (b) b.value = ${JSON.stringify(baseLargeId)};
+        if (ex) ex.value = ${JSON.stringify(thinkingId)};
+        if (an) an.value = ${JSON.stringify(instructId)};
+      })()`,
+    );
+    await sleep(350);
+    await zoomType('#pxAlpha', '0.6', { zoom: 1.34, fx: 960, clickOffsetX: 22, charDelayMs: 32, postHoldMs: 650 });
+    await zoomClick('#lgUseLiveBtn', { zoom: 1.34, fx: 960, postMs: 240 });
+
+    setTelop('3/5 · PROXY TUNING', 'Injects 4B reasoning behavior into the 8B target model at token level, zero 8B fine-tuning');
+    const m3Res = await runChatTurn({
+      modeKey: 'proxy_tuning',
+      modeTitle: 'Proxy Tuning (8B + 0.6·(4B-Think − 4B-Inst))',
+      promptText: 'In one concise sentence, why does ice float on liquid water?',
+      expandThink: true,
+      streamZoom: 1.22,
+      streamFy: 450,
+      holdAfterMs: 1150,
+    });
+    modeSegments.push({
+      key: 'proxy_tuning',
+      badge: '3/5 · PROXY TUNING',
+      title: 'Proxy Tuning (8B + 0.6·Δ4B)',
+      slug: '3-proxy-tuning',
+      start_ms: m3Start,
+      end_ms: nowMs(),
+      decode_tps: m3Res.decodeTps,
+      process_mem_gib: m3Res.process_mem_gib,
+      swap_delta: m3Res.swap_delta,
+    });
+
+    // ===== MODE 4: THINK RELAY (Thinking-2507 -> Instruct-2507) =====
+    const m4Start = nowMs();
+    setTelop('4/5 · THINK RELAY', 'Mode 4 (Think Relay): Stage 1 Reasoner (4B-Thinking) relays <think> to Stage 2 Writer (4B-Instruct)');
+    await zoomClick('#newChatBtn', { zoom: 1.46, postMs: 180 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const tb = document.getElementById('thinkBudget');
+        if (tb) { tb.value = '1024'; tb.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await zoomClick('#fusionBtn', { zoom: 1.50, postMs: 220 });
+    await zoomClick('#fusionTabBar button[data-ftab="relay"]', { zoom: 1.44, postMs: 240 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const r = document.getElementById('trReasoner');
+        const w = document.getElementById('trWriter');
+        if (r) r.value = ${JSON.stringify(thinkingId)};
+        if (w) w.value = ${JSON.stringify(instructId)};
+      })()`,
+    );
+    await transitionTo({ zoom: 1.38, fx: 960, fy: 470, cx: 960, cy: 470, op: 0 }, 240);
+    await sleep(500);
+    await zoomClick('#trUseLiveBtn', { zoom: 1.45, postMs: 240 });
+
+    setTelop('4/5 · THINK RELAY', 'Stage 1 solves the math in <think>, then Stage 2 writes the final answer (works cross-architecture)');
+    const m4Res = await runChatTurn({
+      modeKey: 'think_relay',
+      modeTitle: 'Think Relay (Thinking → Instruct)',
+      promptText: 'A bat and a ball cost $1.10 total. The bat costs $1.00 more than the ball. How much is the ball? Answer briefly.',
+      expandThink: true,
+      streamZoom: 1.22,
+      streamFy: 450,
+      holdAfterMs: 1150,
+    });
+    modeSegments.push({
+      key: 'think_relay',
+      badge: '4/5 · THINK RELAY',
+      title: 'Think Relay (Thinking → Instruct)',
+      slug: '4-think-relay',
+      start_ms: m4Start,
+      end_ms: nowMs(),
+      decode_tps: m4Res.decodeTps,
+      process_mem_gib: m4Res.process_mem_gib,
+      swap_delta: m4Res.swap_delta,
+    });
+
+    // ===== MODE 5: MIXTURE-OF-AGENTS (Instruct + Thinking -> Instruct) =====
+    const m5Start = nowMs();
+    setTelop('5/5 · MIXTURE-OF-AGENTS', 'Mode 5 (Mixture-of-Agents): Multiple Proposers draft candidates, synthesized by an Aggregator');
+    await zoomClick('#newChatBtn', { zoom: 1.46, postMs: 180 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const tb = document.getElementById('thinkBudget');
+        if (tb) { tb.value = '1024'; tb.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await zoomClick('#fusionBtn', { zoom: 1.50, postMs: 220 });
+    await zoomClick('#fusionTabBar button[data-ftab="moa"]', { zoom: 1.44, postMs: 240 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const sels = Array.from(document.querySelectorAll('#moaProposersList select'));
+        if (sels[0]) sels[0].value = ${JSON.stringify(instructId)};
+        if (sels[1]) sels[1].value = ${JSON.stringify(thinkingId)};
+        const agg = document.getElementById('moaAggregator');
+        if (agg) agg.value = ${JSON.stringify(instructId)};
+      })()`,
+    );
+    await zoomType('#moaPropTokens', '768', { zoom: 1.38, fx: 960, clickOffsetX: 24, charDelayMs: 32, postHoldMs: 450 });
+    await zoomClick('#moaUseLiveBtn', { zoom: 1.38, fx: 960, postMs: 240 });
+
+    setTelop('5/5 · MIXTURE-OF-AGENTS', 'Proposers stream independent drafts in <think>, then the Aggregator synthesizes the final response');
+    const m5Res = await runChatTurn({
+      modeKey: 'moa',
+      modeTitle: 'Mixture-of-Agents (2 Proposers → Aggregator)',
+      promptText: 'In two short bullet points, why pair a reasoning model with an instruct model?',
+      expandThink: true,
+      streamZoom: 1.22,
+      streamFy: 450,
+      holdAfterMs: 1200,
+    });
+    modeSegments.push({
+      key: 'moa',
+      badge: '5/5 · MIXTURE-OF-AGENTS',
+      title: 'Mixture-of-Agents (2 → 1)',
+      slug: '5-moa',
+      start_ms: m5Start,
+      end_ms: nowMs(),
+      decode_tps: m5Res.decodeTps,
+      process_mem_gib: m5Res.process_mem_gib,
+      swap_delta: m5Res.swap_delta,
+    });
+
+    const durationMs = nowMs();
+    captureActive = false;
+    telemetryActive = false;
+    await captureLoop;
+    await telemetryLoop;
+
+    const payload = {
+      meta: {
+        mode: 'webui-fusion-tour',
+        version: telemetryState.version,
+        models: modelPaths,
+        instruct_id: instructId,
+        thinking_id: thinkingId,
+        base_large_id: baseLargeId,
+        model_label: modelLabel || 'Qwen3 Fusion (8B + 4B Thinking + 4B Instruct)',
+        serve_args: cleanServeArgs,
+        port,
+        viewport_css: { width: viewportCssW, height: viewportCssH, scale: viewportScale },
+        tools_disabled: disableTools,
+        frames_dir: path.relative(path.dirname(outPath), framesDir) || '.',
+        duration_ms: durationMs,
+        recorded_at: new Date().toISOString(),
+      },
+      mode_segments: modeSegments,
+      telop_segments: telopSegments,
+      turns,
+      events: {
+        click_events: clickEvents,
+        camera_keyframes: cameraKeyframes,
+      },
+      metrics: {
+        process_mem_gib: telemetryState.process_mem_gib,
+        rss_gib: telemetryState.rss_gib,
+        swap_delta: telemetryState.swap_delta,
+      },
+      frames,
+    };
+
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(payload), 'utf8');
+    fs.renameSync(`${outPath}.tmp`, outPath);
+    console.log(`[demo:fusion] Saved ${frames.length} frames (${(durationMs / 1000).toFixed(2)}s) to ${outPath}`);
+    return payload;
+  } finally {
+    captureActive = false;
+    telemetryActive = false;
+    if (chromeSession) chromeSession.cleanup();
+    await stopProcess(serverProc, 'Phollama serve');
+  }
 }
 
 function readRepoVersion() {
@@ -489,6 +1339,18 @@ async function recordWebuiSession({
     if (!uiReady) {
       throw new Error('Timed out waiting for Web UI online status & telemetry.');
     }
+
+    await evalJs(
+      cdp,
+      `(() => {
+        if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
+          const st = document.createElement('style');
+          st.id = 'phollamaHeadlessNoTileDrop';
+          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+          document.head.appendChild(st);
+        }
+      })()`,
+    );
 
     if (hideSidebar) {
       await evalJs(
@@ -2061,6 +2923,521 @@ window.__renderFrame = async (frameIndex) => {
 </html>`;
 }
 
+function buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary }) {
+  const meta = recording.meta || {};
+  const metrics = recording.metrics || {};
+  const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const modelLabel = String(meta.model_label || 'Qwen3 Fusion (8B + 4B Thinking + 4B Instruct)');
+  const port = Number(meta.port || 11437);
+  const modeSegments = Array.isArray(recording.mode_segments) ? recording.mode_segments : [];
+  const telopSegments = Array.isArray(recording.telop_segments) ? recording.telop_segments : [];
+  const ev = recording.events || {};
+
+  const framesWithUrls = (recording.frames || []).map((f) => ({
+    t_ms: Number(f.t_ms || 0),
+    url: pathToFileURL(path.resolve(framesDir, f.file)).href,
+    live_tps: Number(f.live_tps || 0),
+    phase: String(f.phase || 'idle'),
+  }));
+
+  const maxSwap = modeSegments.reduce((acc, s) => Math.max(acc, Number(s.swap_delta || 0)), Number(metrics.swap_delta || 0));
+  const summaryRows = modeSegments.map((s) => ({
+    label: String(s.title || s.key || ''),
+    speed: `${Number(s.decode_tps || 0).toFixed(1)} tok/s`,
+    detail: `${Number(s.process_mem_gib || metrics.process_mem_gib || 0).toFixed(2)} GiB · Swap ${Number(s.swap_delta || 0)}`,
+    highlight: true,
+  }));
+
+  const summaryRowsHtml = summaryRows
+    .map(
+      (r) => `<div class="sum-row sum-item highlight">
+        <span>${escapeHtml(r.label)}</span>
+        <span class="sum-num">${escapeHtml(r.speed)}</span>
+        <span class="sum-detail">${escapeHtml(r.detail)}</span>
+      </div>`,
+    )
+    .join('\n');
+
+  const nModes = modeSegments.length || 5;
+  const payload = {
+    version: ver,
+    durationMs: Math.max(1000, Number(meta.duration_ms || 15000)),
+    fps: VIDEO_FPS,
+    summarySec: noSummary ? 0 : SUMMARY_CARD_SEC,
+    xfadeSec: XFADE_SEC,
+    modeSegments,
+    telopSegments,
+    clickEvents: Array.isArray(ev.click_events) ? ev.click_events : [],
+    cameraKeyframes: Array.isArray(ev.camera_keyframes) ? ev.camera_keyframes : [],
+    frames: framesWithUrls,
+    summaryBadge: `${nModes} MODES · SWAP ${maxSwap}`,
+  };
+  const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${fontFaceCss()}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    overflow: hidden;
+    background: #06090f;
+    color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage {
+    position: relative;
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    background: #06090f;
+    transform-origin: 0 0;
+  }
+  .app-window {
+    position: absolute;
+    left: 60px;
+    top: 18px;
+    width: 1800px;
+    height: 973px;
+    border-radius: 16px;
+    background: #0b1120;
+    border: 1px solid #273449;
+    box-shadow: 0 0 0 1px #090f1d;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .titlebar {
+    position: relative;
+    height: 48px;
+    flex-shrink: 0;
+    border-bottom: 1px solid #273449;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    background: #0f172a;
+  }
+  .titlebar-left { display: flex; align-items: center; gap: 14px; z-index: 1; }
+  .traffic-group { display: flex; align-items: center; gap: 8px; }
+  .traffic { width: 13px; height: 13px; border-radius: 50%; }
+  .traffic.red { background: #e06c75; }
+  .traffic.yellow { background: #e5c07b; }
+  .traffic.green { background: #98c379; }
+  .addr-chip {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px;
+    color: #94a3b8;
+    background: #1e293b;
+    border: 1px solid #273449;
+    border-radius: 7px;
+    padding: 4px 10px;
+  }
+  .titlebar-center {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 14px;
+    font-weight: 500;
+    color: #cbd5e1;
+    white-space: nowrap;
+  }
+  .titlebar-right { display: flex; align-items: center; gap: 8px; z-index: 1; }
+  .pill {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #38bdf8;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+  .pill-mode {
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.12);
+    border-color: rgba(251, 191, 36, 0.35);
+  }
+  .pill-tps { color: #cbd5e1; }
+  .pill-tps.active {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.35);
+  }
+  .window-content {
+    position: relative;
+    width: 1800px;
+    height: 925px;
+    background: #0b1120;
+    overflow: hidden;
+  }
+  #viewport-img { display: block; width: 1800px; height: 925px; object-fit: cover; }
+  .summary-layer {
+    position: absolute;
+    inset: 0;
+    background: #0b1120;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .sum-title { font-size: 40px; font-weight: 700; letter-spacing: -0.02em; color: #f8fafc; margin-bottom: 8px; text-align: center; }
+  .sum-sub { font-size: 19px; color: #94a3b8; margin-bottom: 24px; text-align: center; }
+  .sum-row {
+    display: grid;
+    grid-template-columns: 760px 260px 420px;
+    align-items: center;
+    width: 1480px;
+    height: 58px;
+    margin-bottom: 10px;
+    padding: 0 28px;
+    border-radius: 12px;
+    background: #111827;
+    border: 2px solid #273449;
+    font-size: 21px;
+    color: #e2e8f0;
+  }
+  .sum-row.head {
+    height: 38px;
+    background: transparent;
+    border-color: transparent;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #64748b;
+    margin-bottom: 6px;
+  }
+  .sum-row.highlight { background: rgba(52, 211, 153, 0.12); border-color: #34d399; }
+  .sum-num { font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-weight: 700; font-size: 23px; color: #34d399; }
+  .sum-detail { font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-size: 18px; color: #94a3b8; }
+  .sum-install {
+    margin-top: 20px;
+    padding: 13px 26px;
+    border-radius: 12px;
+    background: #111827;
+    border: 1px solid #273449;
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 18px;
+    color: #38bdf8;
+  }
+  .demo-cursor {
+    position: absolute; left: 0; top: 0; width: 28px; height: 28px; pointer-events: none; z-index: 20;
+    filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.55)); opacity: 0;
+  }
+  .demo-ripple {
+    position: absolute; left: 0; top: 0; width: 46px; height: 46px; margin-left: -23px; margin-top: -23px;
+    border-radius: 50%; border: 2.5px solid #38bdf8; background: rgba(56, 189, 248, 0.22);
+    box-shadow: 0 0 14px rgba(56, 189, 248, 0.45); pointer-events: none; z-index: 19; opacity: 0; transform: scale(0.2);
+  }
+  #telop-overlay {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 14px;
+    height: 64px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    background: linear-gradient(to top, rgba(6, 9, 15, 0.96) 55%, rgba(6, 9, 15, 0));
+  }
+  .telop-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    max-width: 1760px;
+    padding: 10px 24px;
+    border-radius: 12px;
+    background: rgba(11, 17, 32, 0.94);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  }
+  .telop-badge {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.14);
+    border: 1px solid rgba(251, 191, 36, 0.42);
+    border-radius: 7px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+  .telop-text {
+    font-size: 19.5px;
+    font-weight: 600;
+    color: #f8fafc;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="app-window">
+      <div class="titlebar">
+        <div class="titlebar-left">
+          <div class="traffic-group">
+            <div class="traffic red"></div>
+            <div class="traffic yellow"></div>
+            <div class="traffic green"></div>
+          </div>
+          <div class="addr-chip">http://127.0.0.1:${port}/</div>
+        </div>
+        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · ${escapeHtml(modelLabel)}</div>
+        <div class="titlebar-right">
+          <div class="pill pill-mode" id="pill-mode">FUSION STUDIO</div>
+          <div class="pill" id="pill-time">1.0x · 00.0s</div>
+          <div class="pill pill-tps" id="pill-tps">READY</div>
+        </div>
+      </div>
+      <div class="window-content">
+        <img id="viewport-img" width="1800" height="925" alt="Phollama Web UI Fusion Studio" />
+        <div class="summary-layer" id="summary-layer">
+          <div class="sum-title sum-item">Phollama v${escapeHtml(ver)} · Multi-Model Fusion Studio</div>
+          <div class="sum-sub sum-item">Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Qwen3-8B + 4B Thinking + 4B Instruct (Q4_K_M)</div>
+          <div class="sum-row head sum-item">
+            <span>Fusion Mode</span>
+            <span>Recorded Decode</span>
+            <span>Memory / Swap</span>
+          </div>
+          ${summaryRowsHtml}
+          <div class="sum-install sum-item">curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh</div>
+        </div>
+      </div>
+    </div>
+    <div class="demo-ripple" id="demo-ripple"></div>
+    <svg class="demo-cursor" id="demo-cursor" viewBox="0 0 28 28" aria-hidden="true">
+      <path d="M4 2.5L22.5 14.5L13.8 16.4L18.2 24.4L15.1 26L10.7 17.9L4.5 22.8Z" fill="#0f172a" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>
+    </svg>
+  </div>
+  <div id="telop-overlay">
+    <div class="telop-card">
+      <span class="telop-badge" id="telop-badge">MODEL FUSION STUDIO</span>
+      <span class="telop-text" id="telop-text">Combine 3 local GGUF models across 5 fusion modes</span>
+    </div>
+  </div>
+<script>
+const DATA = ${payloadJson};
+const stage = document.getElementById('stage');
+const demoCursor = document.getElementById('demo-cursor');
+const demoRipple = document.getElementById('demo-ripple');
+const viewportImg = document.getElementById('viewport-img');
+const summaryLayer = document.getElementById('summary-layer');
+const summaryItems = Array.from(document.querySelectorAll('.sum-item'));
+const pillMode = document.getElementById('pill-mode');
+const pillTime = document.getElementById('pill-time');
+const pillTps = document.getElementById('pill-tps');
+const telopOverlay = document.getElementById('telop-overlay');
+const telopBadge = document.getElementById('telop-badge');
+const telopText = document.getElementById('telop-text');
+
+const VISIBLE_H = 991; // Keep zoomed app window strictly above the bottom English telop bar (y=991..1080)
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const easeInOutCubic = (t) => {
+  const x = clamp01(t);
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+};
+const easeOutCubic = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+
+const rawCam = Array.isArray(DATA.cameraKeyframes) && DATA.cameraKeyframes.length
+  ? DATA.cameraKeyframes
+  : [{ t: 0, zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }];
+const CAM_KEYS = [];
+for (const k of rawCam) {
+  const t = Math.max(CAM_KEYS.length ? CAM_KEYS[CAM_KEYS.length - 1].t + 1 : 0, Math.round(k.t || 0));
+  CAM_KEYS.push({
+    t,
+    zoom: Number(k.zoom ?? 1.0),
+    fx: Number(k.fx ?? 960),
+    fy: Number(k.fy ?? 495),
+    cx: Number(k.cx ?? 960),
+    cy: Number(k.cy ?? 495),
+    op: Number(k.op ?? 0),
+  });
+}
+const CLICKS = Array.isArray(DATA.clickEvents) ? DATA.clickEvents : [];
+const SEGS = Array.isArray(DATA.modeSegments) ? DATA.modeSegments : [];
+const TELOPS = Array.isArray(DATA.telopSegments) ? DATA.telopSegments : [];
+
+const sampleCamera = (tMs) => {
+  if (tMs <= CAM_KEYS[0].t) return CAM_KEYS[0];
+  const last = CAM_KEYS[CAM_KEYS.length - 1];
+  if (tMs >= last.t) return last;
+  for (let i = 0; i < CAM_KEYS.length - 1; i += 1) {
+    const a = CAM_KEYS[i];
+    const b = CAM_KEYS[i + 1];
+    if (tMs >= a.t && tMs <= b.t) {
+      const span = Math.max(1, b.t - a.t);
+      const u = easeInOutCubic((tMs - a.t) / span);
+      return {
+        zoom: a.zoom + (b.zoom - a.zoom) * u,
+        fx: a.fx + (b.fx - a.fx) * u,
+        fy: a.fy + (b.fy - a.fy) * u,
+        cx: a.cx + (b.cx - a.cx) * u,
+        cy: a.cy + (b.cy - a.cy) * u,
+        op: a.op + (b.op - a.op) * u,
+      };
+    }
+  }
+  return last;
+};
+
+const telopAt = (tMs) => {
+  let chosen = TELOPS.length ? TELOPS[0] : null;
+  for (const tp of TELOPS) {
+    if (tMs >= tp.t_ms) chosen = tp;
+    else break;
+  }
+  return chosen;
+};
+
+const modeAt = (tMs) => {
+  for (const s of SEGS) {
+    if (tMs >= s.start_ms && tMs <= s.end_ms) return s;
+  }
+  if (SEGS.length && tMs > SEGS[SEGS.length - 1].end_ms) return SEGS[SEGS.length - 1];
+  return null;
+};
+
+const frameAt = (tMs) => {
+  const arr = DATA.frames;
+  if (!arr.length) return null;
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (arr[mid].t_ms <= tMs) lo = mid;
+    else hi = mid - 1;
+  }
+  return arr[lo];
+};
+
+const applySummaryReveal = (sec) => {
+  for (let i = 0; i < summaryItems.length; i += 1) {
+    const local = easeOutCubic((sec - i * 0.06) / 0.28);
+    const el = summaryItems[i];
+    el.style.opacity = String(local);
+    el.style.transform = 'translateY(' + ((1 - local) * 10).toFixed(2) + 'px)';
+  }
+};
+
+const termFrames = Math.ceil((DATA.durationMs / 1000) * DATA.fps);
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
+window.__totalFrames = termFrames + summaryFrames;
+
+let loadedUrl = '';
+
+window.__renderFrame = async (frameIndex) => {
+  if (frameIndex < termFrames) {
+    const tMs = Math.min(DATA.durationMs, Math.round((frameIndex / DATA.fps) * 1000));
+    const fr = frameAt(tMs);
+    if (fr && fr.url && fr.url !== loadedUrl) {
+      viewportImg.src = fr.url;
+      loadedUrl = fr.url;
+      try { await viewportImg.decode(); } catch (_) {}
+    }
+
+    const cur = sampleCamera(tMs);
+    if (cur.zoom <= 1.001) {
+      stage.style.transform = 'none';
+    } else {
+      const rawTx = ${VIDEO_WIDTH} * 0.5 - cur.zoom * cur.fx;
+      const rawTy = VISIBLE_H * 0.5 - cur.zoom * cur.fy;
+      const minTx = ${VIDEO_WIDTH} * (1 - cur.zoom);
+      const minTy = VISIBLE_H * (1 - cur.zoom);
+      const tx = Math.max(minTx, Math.min(0, rawTx));
+      const ty = Math.max(minTy, Math.min(0, rawTy));
+      stage.style.transform = 'translate(' + tx.toFixed(2) + 'px, ' + ty.toFixed(2) + 'px) scale(' + cur.zoom.toFixed(4) + ')';
+    }
+
+    demoCursor.style.opacity = cur.op.toFixed(3);
+    demoCursor.style.transform = 'translate(' + (cur.cx - 4).toFixed(1) + 'px, ' + (cur.cy - 2).toFixed(1) + 'px)';
+
+    let activeRipple = null;
+    for (let i = 0; i < CLICKS.length; i += 1) {
+      const evC = CLICKS[i];
+      const dt = tMs - evC.t;
+      if (dt >= 0 && dt <= 360) {
+        activeRipple = { x: evC.x, y: evC.y, p: dt / 360 };
+        break;
+      }
+    }
+    if (activeRipple) {
+      const sc = 0.25 + 1.05 * easeOutCubic(activeRipple.p);
+      const op = Math.max(0, 1 - activeRipple.p);
+      demoRipple.style.opacity = op.toFixed(3);
+      demoRipple.style.transform =
+        'translate(' + activeRipple.x.toFixed(1) + 'px, ' + activeRipple.y.toFixed(1) + 'px) scale(' + sc.toFixed(3) + ')';
+    } else {
+      demoRipple.style.opacity = '0';
+    }
+
+    const seg = modeAt(tMs);
+    pillMode.textContent = seg ? seg.badge : 'FUSION STUDIO';
+    pillTime.textContent = '1.0x · ' + (tMs / 1000).toFixed(1).padStart(4, '0') + 's';
+
+    const tp = telopAt(tMs);
+    if (tp) {
+      telopBadge.textContent = tp.badge || '';
+      telopText.textContent = tp.text || '';
+    }
+
+    const tps = fr ? Number(fr.live_tps || 0) : 0;
+    const phase = fr ? String(fr.phase || 'idle') : 'idle';
+    if (tps > 0.1) {
+      pillTps.textContent = tps.toFixed(1) + ' tok/s';
+      pillTps.className = 'pill pill-tps active';
+    } else if (phase === 'prefill') {
+      pillTps.textContent = 'PREFILL...';
+      pillTps.className = 'pill pill-tps';
+    } else {
+      pillTps.textContent = 'READY';
+      pillTps.className = 'pill pill-tps';
+    }
+
+    if (xfadeFrames > 0 && frameIndex >= termFrames - xfadeFrames) {
+      const fadeStart = termFrames - xfadeFrames;
+      const alpha = easeOutCubic((frameIndex - fadeStart) / xfadeFrames);
+      summaryLayer.style.opacity = String(alpha);
+      telopOverlay.style.opacity = String(1 - alpha);
+      applySummaryReveal(alpha * 0.25);
+    } else {
+      summaryLayer.style.opacity = '0';
+      telopOverlay.style.opacity = '1';
+    }
+    return;
+  }
+
+  stage.style.transform = 'none';
+  demoCursor.style.opacity = '0';
+  demoRipple.style.opacity = '0';
+  telopOverlay.style.opacity = '0';
+  summaryLayer.style.opacity = '1';
+  const sumSec = (frameIndex - termFrames) / DATA.fps;
+  applySummaryReveal(0.25 + sumSec);
+  pillMode.textContent = 'SUMMARY';
+  pillTime.textContent = '1.0x REAL-TIME';
+  pillTps.textContent = DATA.summaryBadge || '5 MODES';
+  pillTps.className = 'pill pill-tps active';
+};
+</script>
+</body>
+</html>`;
+}
+
 async function encodeGifPass(ffmpeg, mp4Path, gifPath, width, height, fps, maxColors) {
   await execFileAsync(
     ffmpeg,
@@ -2088,9 +3465,12 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, m
   const tmpMp4 = path.join(workRoot, 'output.mp4');
   const tmpGif = path.join(workRoot, 'output.gif');
   const isCompare = recording?.meta?.mode === 'webui-compare';
+  const isFusionTour = recording?.meta?.mode === 'webui-fusion-tour';
   const html = isCompare
     ? buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
-    : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
+    : isFusionTour
+      ? buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary })
+      : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
   fs.writeFileSync(htmlPath, html, 'utf8');
 
   let chromeSession;
@@ -2166,13 +3546,14 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, m
     }
 
     let gifSize = await encodeGifPass(ffmpeg, tmpMp4, tmpGif, 1200, 675, 15, 192);
-    if (gifSize > 6 * 1024 * 1024) {
-      console.log(`[demo:webui] GIF ${(gifSize / 1048576).toFixed(2)} MiB > 6 MiB, retrying at 1080x608 @ 14fps...`);
-      gifSize = await encodeGifPass(ffmpeg, tmpMp4, tmpGif, 1080, 608, 14, 160);
+    if (gifSize > (isFusionTour ? 7.5 : 6) * 1024 * 1024) {
+      const gifFps = isFusionTour ? 12 : 14;
+      console.log(`[demo:webui] GIF ${(gifSize / 1048576).toFixed(2)} MiB, retrying at 1080x608 @ ${gifFps}fps...`);
+      gifSize = await encodeGifPass(ffmpeg, tmpMp4, tmpGif, 1080, 608, gifFps, 160);
     }
-    if (gifSize > 8 * 1024 * 1024) {
-      console.log(`[demo:webui] GIF ${(gifSize / 1048576).toFixed(2)} MiB > 8 MiB, retrying at 960x540 @ 12fps...`);
-      gifSize = await encodeGifPass(ffmpeg, tmpMp4, tmpGif, 960, 540, 12, 128);
+    if (gifSize > (isFusionTour ? 10 : 8) * 1024 * 1024) {
+      console.log(`[demo:webui] GIF ${(gifSize / 1048576).toFixed(2)} MiB, retrying at 864x486 @ 10fps...`);
+      gifSize = await encodeGifPass(ffmpeg, tmpMp4, tmpGif, 864, 486, 10, 128);
     }
 
     fs.mkdirSync(path.dirname(mp4Path), { recursive: true });
@@ -2192,6 +3573,47 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, m
     }
 
     console.log(`[demo:webui] Wrote ${mp4Path} and ${gifPath} (${(gifSize / 1048576).toFixed(2)} MiB)`);
+
+    if (isFusionTour && Array.isArray(recording.mode_segments)) {
+      const outDir = path.dirname(mp4Path);
+      const oldPrefix = `phollama-v${version}-fusion-`;
+      for (const f of fs.readdirSync(outDir)) {
+        if (f.startsWith(oldPrefix) && /^[0-9]/.test(f.slice(oldPrefix.length)) && f.endsWith('.mp4')) {
+          try { fs.unlinkSync(path.join(outDir, f)); } catch {}
+        }
+      }
+      for (const seg of recording.mode_segments) {
+        const slug = String(seg.slug || seg.key || 'mode');
+        const clipPath = path.join(outDir, `phollama-v${version}-fusion-${slug}.mp4`);
+        const startSec = Math.max(0, Number(seg.start_ms || 0) / 1000);
+        const durSec = Math.max(0.5, (Number(seg.end_ms || 0) - Number(seg.start_ms || 0)) / 1000);
+        await execFileAsync(
+          ffmpeg,
+          [
+            '-y',
+            '-ss',
+            startSec.toFixed(3),
+            '-i',
+            mp4Path,
+            '-t',
+            durSec.toFixed(3),
+            '-c:v',
+            'libx264',
+            '-pix_fmt',
+            'yuv420p',
+            '-crf',
+            '18',
+            '-preset',
+            'fast',
+            '-movflags',
+            '+faststart',
+            clipPath,
+          ],
+          { timeout: FFMPEG_TIMEOUT_MS },
+        );
+        console.log(`[demo:fusion] Sliced clip ${clipPath} (${durSec.toFixed(1)}s)`);
+      }
+    }
   } finally {
     if (chromeSession) chromeSession.cleanup();
     if (ffmpegChild && ffmpegChild.exitCode === null && ffmpegChild.signalCode === null) {
@@ -2220,6 +3642,30 @@ async function main() {
   let recording;
   if (args.renderOnly) {
     recording = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+  } else if (args.fusionTour) {
+    const modelPaths = [];
+    if (args.model) modelPaths.push(args.model);
+    for (const em of args.extraModels) {
+      if (em) modelPaths.push(em);
+    }
+    const modelLabel = args.modelLabel || 'Qwen3-4B Fusion (Thinking + Instruct)';
+    let serveArgs = [];
+    if (args.serveArgs) {
+      serveArgs = splitShellArgs(args.serveArgs);
+    }
+    recording = await recordFusionTourSession({
+      binPath: path.resolve(args.bin),
+      modelPaths,
+      modelLabel,
+      serveArgs,
+      port: args.port,
+      url: args.url,
+      turnTimeout: args.turnTimeout,
+      version: ver,
+      outPath,
+      framesDir,
+      disableTools: Boolean(args.disableTools || cfg.webui?.disableTools || true),
+    });
   } else if (hasCompare) {
     const modelPath = args.model || String(cfg.model || '/Volumes/SP_SSD_1TB/models/Muse-Glimmer-1.5-30B');
     const modelLabel = args.modelLabel || String(cfg.modelLabel || deriveShortModel(modelPath));

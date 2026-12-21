@@ -1,5 +1,6 @@
 #include "phollama/llama_engine.hpp"
 #include "phollama/disk_cache_guard.hpp"
+#include "phollama/fusion.hpp"
 #include "phollama/model_chat_profile.hpp"
 #include "phollama/safetensors_gguf.hpp"
 
@@ -850,6 +851,8 @@ struct LlamaEngine::ActiveRequest {
     std::function<bool(uint32_t, std::string_view)> on_token;
     GenerationResult result;
     std::string error_msg;
+    bool capture_logits_only = false;
+    std::vector<float> captured_logits;
     bool done = false;
     std::mutex mtx;
     std::condition_variable cv;
@@ -1011,10 +1014,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_dev_t no_gpu_devs[2] = {cpu_dev, nullptr};
 
-    const ModelFormat input_fmt = detect_model_format(model_path);
+    const bool is_weight_merge = (opts_.weight_merge_sources.size() >= 2);
+    const ModelFormat input_fmt = is_weight_merge ? ModelFormat::Unknown : detect_model_format(model_path);
     std::string actual_gguf_path = model_path;
     std::string resolved_ollama_id;
-    bool use_native_safetensors = false;
+    bool use_native_safetensors = is_weight_merge;
     bool is_safetensors_origin = false;
     uint64_t virtual_weight_bytes = 0;
     uint64_t virtual_trunk_n_elements = 0;
@@ -1121,6 +1125,32 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 #endif
 
     auto load_model_with_params = [&](const llama_model_params& mp) -> llama_model* {
+        if (is_weight_merge) {
+            const UmaDenseBudgetRequest* budget_ptr =
+                (uma_budget.enabled && mp.n_gpu_layers > 0) ? &uma_budget : nullptr;
+            NativeSafeTensorsLoadResult res = load_merged_model_native(
+                opts_.weight_merge_sources,
+                opts_.weight_merge_weights,
+                opts_.weight_merge_method,
+                opts_.weight_merge_slerp_t,
+                opts_.weight_merge_slerp_t_explicit,
+                mp,
+                opts_.verbose,
+                resolved_moe_quant,
+                resolved_dense_quant,
+                budget_ptr);
+            virtual_weight_bytes = res.total_weight_bytes;
+            virtual_trunk_n_elements = res.trunk_n_elements;
+            virtual_trunk_n_bytes = res.trunk_n_bytes;
+            if (!res.chat_template_override.empty()) {
+                chat_template_override = res.chat_template_override;
+            }
+            loaded_sampling_defaults = res.default_sampling;
+            if (!res.resolved_moe_quant.empty()) resolved_moe_quant = res.resolved_moe_quant;
+            if (!res.resolved_dense_quant.empty()) resolved_dense_quant = res.resolved_dense_quant;
+            if (res.resolved_gpu_layers >= 0) req_gpu_layers = res.resolved_gpu_layers;
+            return res.model;
+        }
         if (use_native_safetensors) {
             const UmaDenseBudgetRequest* budget_ptr =
                 (uma_budget.enabled && mp.n_gpu_layers > 0) ? &uma_budget : nullptr;
@@ -2087,7 +2117,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                       ? resolved_ollama_id
                                       : (!gname.empty() ? gname : filename_stem(model_path)));
     metadata_.architecture = arch;
-    metadata_.format = is_safetensors_origin ? "safetensors" : "gguf";
+    metadata_.format = is_weight_merge ? "merged" : (is_safetensors_origin ? "safetensors" : "gguf");
     metadata_.quantization = (ftype_str && ftype_str[0] != '\0') ? ftype_str : (is_safetensors_origin ? "SafeTensors" : "GGUF");
     metadata_.path = model_path;
     metadata_.vocab_size = static_cast<uint32_t>(std::max<int32_t>(0, llama_vocab_n_tokens(vocab_)));
@@ -2187,6 +2217,19 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         extra["mmap_cache_path"] = mmap_cache_path_;
         extra["mmap_cache_hit"] = mmap_cache_hit_;
     }
+    if (is_weight_merge) {
+        FusionConfig fcfg;
+        fcfg.mode = FusionMode::WeightMerge;
+        fcfg.alias = metadata_.model_name;
+        fcfg.models = opts_.weight_merge_sources;
+        fcfg.merge_method = opts_.weight_merge_method;
+        fcfg.slerp_t = opts_.weight_merge_slerp_t;
+        fcfg.slerp_t_explicit = opts_.weight_merge_slerp_t_explicit;
+        fcfg.weights = opts_.weight_merge_weights;
+        fcfg.dense_quant = resolved_dense_quant;
+        fcfg.moe_quant = resolved_moe_quant;
+        extra["fusion"] = fusion_config_to_json(fcfg);
+    }
     // Compute stable model fingerprint & initialize persistent disk KV cache
     // NOTE: Must remain invariant across MTP / n_rs_seq settings so existing
     // ~/.cache/phollama/kv/<fp>_*.kvcache files remain 100% compatible.
@@ -2216,6 +2259,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (resolved_dense_quant != "none") {
             const std::string dq_tag = "|dense_quant=" + resolved_dense_quant;
             fp = KvDiskCache::fnv1a64_append(fp, dq_tag.data(), dq_tag.size());
+        }
+        if (is_weight_merge) {
+            std::string mtag = "|merge=" + opts_.weight_merge_method + "|t=" + std::to_string(opts_.weight_merge_slerp_t);
+            for (const auto& sp : opts_.weight_merge_sources) mtag += "|" + sp;
+            for (float w : opts_.weight_merge_weights) mtag += "|" + std::to_string(w);
+            fp = KvDiskCache::fnv1a64_append(fp, mtag.data(), mtag.size());
         }
         model_fingerprint_ = fp;
 
@@ -2691,6 +2740,74 @@ GenerationResult LlamaEngine::generate(
         throw std::runtime_error(req->error_msg);
     }
     return std::move(req->result);
+}
+
+bool LlamaEngine::is_eog_token(uint32_t token_id) const {
+    return vocab_ != nullptr && llama_vocab_is_eog(vocab_, static_cast<llama_token>(token_id));
+}
+
+bool LlamaEngine::eval_next_logits(const std::vector<uint32_t>& context_tokens,
+                                   std::vector<float>& logits_out,
+                                   double* step_ms_out,
+                                   size_t* cached_tokens_out,
+                                   const std::atomic<bool>* cancel_flag) const {
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto req = std::make_shared<ActiveRequest>();
+    req->prompt = context_tokens;
+    if (req->prompt.empty()) {
+        llama_token bos = llama_vocab_bos(vocab_);
+        req->prompt.push_back((bos != LLAMA_TOKEN_NULL) ? static_cast<uint32_t>(bos) : 0u);
+    }
+    if (req->prompt.size() >= n_ctx_per_slot_) {
+        throw std::runtime_error("Prompt length (" + std::to_string(req->prompt.size()) +
+                                 ") must be smaller than per-slot context window (" +
+                                 std::to_string(n_ctx_per_slot_) + ")");
+    }
+    req->capture_logits_only = true;
+    req->params.max_tokens = 1;
+    req->params.enable_speculative = false;
+    if (cancel_flag) {
+        req->params.cancel_flag = std::shared_ptr<std::atomic<bool>>(
+            const_cast<std::atomic<bool>*>(cancel_flag), [](std::atomic<bool>*) {});
+    } else {
+        req->params.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    }
+    req->result.stats.mode = InferenceMode::RecGen;
+    req->result.stats.prompt_tokens = req->prompt.size();
+    req->result.stats.is_photon = false;
+    req->result.stats.backend = "llama.cpp";
+    req->result.stats.architecture = metadata_.architecture;
+
+    {
+        std::lock_guard<std::mutex> lock(sched_mutex_);
+        if (stop_scheduler_ || abort_requested_.load(std::memory_order_acquire)) {
+            throw std::runtime_error("LlamaEngine is shutting down");
+        }
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            return false;
+        }
+        pending_queue_.push_back(req);
+        pending_count_atomic_.store(pending_queue_.size(), std::memory_order_relaxed);
+    }
+    sched_cv_.notify_one();
+
+    std::unique_lock<std::mutex> rl(req->mtx);
+    req->cv.wait(rl, [&req]() { return req->done; });
+    if (!req->error_msg.empty()) {
+        throw std::runtime_error(req->error_msg);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    if (step_ms_out) {
+        *step_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    if (cached_tokens_out) {
+        *cached_tokens_out = req->result.stats.cached_prompt_tokens;
+    }
+    logits_out = std::move(req->captured_logits);
+    return !logits_out.empty();
 }
 
 namespace {
@@ -4460,7 +4577,9 @@ void LlamaEngine::scheduler_loop() const {
                     : 1.0;
 
             // Preserve finished prefix/conversation in the cross-slot Radix pool
-            snapshot_to_radix(sl.seq_id, sl.cached_tokens);
+            if (!req->capture_logits_only) {
+                snapshot_to_radix(sl.seq_id, sl.cached_tokens);
+            }
         } else {
             llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
             sl.cached_tokens.clear();
@@ -4512,7 +4631,7 @@ void LlamaEngine::scheduler_loop() const {
             std::cerr << poss.str() << std::flush;
         }
 
-        if (!is_quiet_log() && req->prompt.size() >= 64) {
+        if (!is_quiet_log() && !req->capture_logits_only && req->prompt.size() >= 64) {
             const double dec_s = req->result.stats.decode_ms / 1000.0;
             const size_t gen_toks = req->result.token_ids.size();
             const double dec_tps = (dec_s > 0.0 && gen_toks > 0) ? (static_cast<double>(gen_toks) / dec_s) : 0.0;
@@ -4533,17 +4652,19 @@ void LlamaEngine::scheduler_loop() const {
 
         {
             std::lock_guard<std::mutex> tl(telemetry_mutex_);
-            ++live_telemetry_.total_requests;
-            live_telemetry_.total_prompt_tokens += req->result.stats.prompt_tokens;
-            live_telemetry_.total_cached_tokens += req->result.stats.cached_prompt_tokens;
-            if (req->result.stats.disk_kv_cache_hit) ++live_telemetry_.total_disk_kv_hits;
-            if (req->result.stats.radix_cache_hit) ++live_telemetry_.total_radix_hits;
-            live_telemetry_.total_completion_tokens += req->result.token_ids.size();
-            live_telemetry_.total_drafted_tokens += req->result.stats.drafted_tokens;
-            live_telemetry_.total_accepted_draft_tokens += req->result.stats.accepted_draft_tokens;
-            if (req->result.stats.decode_ms > 0.0 && !req->result.token_ids.empty()) {
-                live_telemetry_.last_decode_tps =
-                    static_cast<double>(req->result.token_ids.size()) * 1000.0 / req->result.stats.decode_ms;
+            if (!req->capture_logits_only) {
+                ++live_telemetry_.total_requests;
+                live_telemetry_.total_prompt_tokens += req->result.stats.prompt_tokens;
+                live_telemetry_.total_cached_tokens += req->result.stats.cached_prompt_tokens;
+                if (req->result.stats.disk_kv_cache_hit) ++live_telemetry_.total_disk_kv_hits;
+                if (req->result.stats.radix_cache_hit) ++live_telemetry_.total_radix_hits;
+                live_telemetry_.total_completion_tokens += req->result.token_ids.size();
+                live_telemetry_.total_drafted_tokens += req->result.stats.drafted_tokens;
+                live_telemetry_.total_accepted_draft_tokens += req->result.stats.accepted_draft_tokens;
+                if (req->result.stats.decode_ms > 0.0 && !req->result.token_ids.empty()) {
+                    live_telemetry_.last_decode_tps =
+                        static_cast<double>(req->result.token_ids.size()) * 1000.0 / req->result.stats.decode_ms;
+                }
             }
             size_t sidx = static_cast<size_t>(sl.seq_id);
             if (sidx < live_telemetry_.slots.size()) {
@@ -4970,25 +5091,28 @@ void LlamaEngine::scheduler_loop() const {
                 pending_count_atomic_.store(pending_queue_.size(), std::memory_order_relaxed);
 
                 Slot& sl = slots_[static_cast<size_t>(target_slot_idx)];
-                std::string smpl_err;
-                const llama_token sup_think_tid =
-                    has_think_tid ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
-                llama_sampler* smpl = create_sampler_chain(
-                    vocab_, req->params, smpl_err, sup_think_tid, &sl.suppress_think_open);
-                if (!smpl) {
-                    req->error_msg = smpl_err;
-                    fail_immediately.push_back(std::move(req));
-                    continue;
-                }
+                llama_sampler* smpl = nullptr;
                 llama_sampler* filter_smpl = nullptr;
-                if (req->params.temperature > 0.0f) {
-                    filter_smpl = create_filter_only_chain(
+                if (!req->capture_logits_only) {
+                    std::string smpl_err;
+                    const llama_token sup_think_tid =
+                        has_think_tid ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
+                    smpl = create_sampler_chain(
                         vocab_, req->params, smpl_err, sup_think_tid, &sl.suppress_think_open);
-                    if (!filter_smpl) {
-                        llama_sampler_free(smpl);
+                    if (!smpl) {
                         req->error_msg = smpl_err;
                         fail_immediately.push_back(std::move(req));
                         continue;
+                    }
+                    if (req->params.temperature > 0.0f) {
+                        filter_smpl = create_filter_only_chain(
+                            vocab_, req->params, smpl_err, sup_think_tid, &sl.suppress_think_open);
+                        if (!filter_smpl) {
+                            llama_sampler_free(smpl);
+                            req->error_msg = smpl_err;
+                            fail_immediately.push_back(std::move(req));
+                            continue;
+                        }
                     }
                 }
 
@@ -5307,7 +5431,8 @@ void LlamaEngine::scheduler_loop() const {
                 req->result.stats.radix_cache_hit =
                     forked_across_seq || used_hybrid_radix || (common > 0 && best_radix_idx >= 0) || used_disk_cache;
 
-        if (!is_quiet_log() && req->prompt.size() >= 64) {
+        if (!is_quiet_log() && req->prompt.size() >= 64 &&
+            !(req->capture_logits_only && (req->prompt.size() - common) < 64)) {
                     const size_t to_prefill = (req->prompt.size() > common) ? (req->prompt.size() - common) : 0;
                     std::ostringstream oss;
                     oss << "[phollama] req: prompt=" << req->prompt.size()
@@ -5580,7 +5705,7 @@ void LlamaEngine::scheduler_loop() const {
             plan.slot_idx = i;
             plan.kind = StepKind::PrefillChunk;
             plan.step_start_pos = sl.prompt_cursor;
-            if (opts_.enable_prefix_cache && !supports_partial_seq_rm_ &&
+            if (!sl.req->capture_logits_only && opts_.enable_prefix_cache && !supports_partial_seq_rm_ &&
                 (hybrid_radix_capacity_ > 0 || kv_disk_cache_) && has_think_tid) {
                 const size_t min_idx = (sl.req->prompt.size() > 6) ? (sl.req->prompt.size() - 6) : 0;
                 for (size_t idx = sl.req->prompt.size(); idx-- > min_idx;) {
@@ -5667,7 +5792,7 @@ void LlamaEngine::scheduler_loop() const {
             plans.size() == 1 && plans[0].kind == StepKind::PrefillChunk &&
             !plans[0].snapshot_hybrid_at_chunk_end && plans[0].submitted_tokens.size() > 256) {
             Slot& csl = slots_[plans[0].slot_idx];
-            if (csl.req) {
+            if (csl.req && !csl.req->capture_logits_only) {
                 size_t chunk_start = csl.prompt_cursor;
                 size_t chunk_end = chunk_start + plans[0].submitted_tokens.size();
                 size_t ckpt_pos = 0;
@@ -6067,7 +6192,8 @@ void LlamaEngine::scheduler_loop() const {
             std::cerr << poss.str() << std::flush;
         }
 
-        if (!is_quiet_log() && req->prompt.size() >= 64) {
+        if (!is_quiet_log() && req->prompt.size() >= 64 &&
+            !(req->capture_logits_only && (req->prompt.size() - req->result.stats.cached_prompt_tokens) < 64)) {
                     const size_t new_toks = (req->prompt.size() > req->result.stats.cached_prompt_tokens)
                                                 ? (req->prompt.size() - req->result.stats.cached_prompt_tokens)
                                                 : 0;
@@ -6082,6 +6208,20 @@ void LlamaEngine::scheduler_loop() const {
                     } else {
                         std::cerr << oss.str() << std::flush;
                     }
+                }
+
+                if (req->capture_logits_only) {
+                    if (!plan.output_batch_indices.empty()) {
+                        const int32_t bidx = plan.output_batch_indices.front();
+                        const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                        if (raw_logits && n_vocab > 0) {
+                            req->captured_logits.assign(raw_logits, raw_logits + n_vocab);
+                        }
+                    }
+                    std::lock_guard<std::mutex> lock(sched_mutex_);
+                    req->result.finish_reason = "stop";
+                    finish_slot(sl, req->captured_logits.empty() ? "Failed to read logits" : "");
+                    continue;
                 }
 
                 if (req->params.max_tokens == 0) {
@@ -6807,6 +6947,8 @@ GenerationResult LlamaEngine::generate(
     const std::function<bool(uint32_t, std::string_view)>&) const {
     return {};
 }
+bool LlamaEngine::is_eog_token(uint32_t) const { return false; }
+bool LlamaEngine::eval_next_logits(const std::vector<uint32_t>&, std::vector<float>&, double*, size_t*, const std::atomic<bool>*) const { return false; }
 std::string LlamaEngine::inspect_report() const { return ""; }
 EngineTelemetry LlamaEngine::telemetry_snapshot() const { return {}; }
 void LlamaEngine::request_abort_async_safe() noexcept {}

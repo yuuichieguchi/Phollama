@@ -56,6 +56,18 @@ public:
         const SamplingParams& params,
         const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const override;
 
+    bool eval_next_logits(const std::vector<uint32_t>& context_tokens,
+                          std::vector<float>& logits_out,
+                          double* step_ms_out = nullptr,
+                          size_t* cached_tokens_out = nullptr,
+                          const std::atomic<bool>* cancel_flag = nullptr) const override;
+
+    bool is_eog_token(uint32_t token_id) const override;
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+    const llama_vocab* raw_vocab() const { return vocab_; }
+#endif
+
     std::string inspect_report() const override;
     EngineTelemetry telemetry_snapshot() const override;
 

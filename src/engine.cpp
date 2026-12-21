@@ -505,6 +505,14 @@ ModelMetadata probe_model_metadata(const std::string& path, const std::string& a
 }
 
 std::unique_ptr<InferenceEngine> load_engine(const std::string& path, const EngineLoadOptions& opts) {
+    if (opts.weight_merge_sources.size() >= 2) {
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        return std::make_unique<LlamaEngine>(opts.weight_merge_sources.front(), opts);
+#else
+        throw std::runtime_error(
+            "On-the-fly weight merge requires the llama.cpp backend, but this Phollama binary was built without llama.cpp support.");
+#endif
+    }
     ModelFormat fmt = detect_model_format(path);
     if (fmt == ModelFormat::Phuf) {
         auto pf = std::make_unique<PhufFile>();
@@ -538,6 +546,33 @@ std::vector<std::string> supported_backends() {
     out.emplace_back("llama.cpp");
 #endif
     return out;
+}
+
+GenerationResult InferenceEngine::generate_chat(
+    const std::vector<ChatMessage>& messages,
+    const JsonArray& tools,
+    const SamplingParams& params,
+    const std::function<bool(uint32_t, std::string_view)>& on_token) const {
+    std::string formatted = format_chat(messages, tools, true);
+    SamplingParams turn_sp = params;
+    for (const auto& ds : default_stop_sequences()) {
+        if (std::find(turn_sp.stop_sequences.begin(), turn_sp.stop_sequences.end(), ds) ==
+            turn_sp.stop_sequences.end()) {
+            turn_sp.stop_sequences.push_back(ds);
+        }
+    }
+    const size_t last_open = formatted.rfind("<think>");
+    const size_t last_close = formatted.rfind("</think>");
+    if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
+        if (turn_sp.reasoning_budget_tokens == 0) {
+            formatted += "</think>\n\n";
+            turn_sp.prompt_opens_think = false;
+        } else {
+            turn_sp.prompt_opens_think = true;
+        }
+    }
+    const std::vector<uint32_t> prompt_ids = tokenize(formatted, true);
+    return generate(prompt_ids, turn_sp, on_token);
 }
 
 EngineTelemetry InferenceEngine::telemetry_snapshot() const {
