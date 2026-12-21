@@ -19,7 +19,10 @@ NINJA_BIN := $(shell PATH="$(PATH)" command -v ninja 2>/dev/null)
 HAS_LLAMACPP := $(wildcard third_party/llama.cpp/CMakeLists.txt)
 
 LIB_SRCS := src/json.cpp src/tensor.cpp src/tokenizer.cpp src/phuf.cpp src/photon.cpp \
-            src/grammar.cpp src/safetensors_gguf.cpp src/engine.cpp src/kv_disk_cache.cpp src/llama_engine.cpp \
+            src/grammar.cpp src/safetensors_gguf.cpp src/engine.cpp src/kv_disk_cache.cpp \
+            src/image_gen.cpp src/sessions.cpp src/skills.cpp src/mcp_server.cpp \
+            src/moe_coactivation.cpp src/planner.cpp src/profiles.cpp src/daemon.cpp \
+            src/llama_engine.cpp \
             src/pull.cpp src/registry.cpp src/telemetry.cpp src/tui.cpp src/chat.cpp src/updater.cpp \
             src/security.cpp src/catalog.cpp src/connect.cpp src/mcp.cpp src/tools.cpp src/webui.cpp src/server.cpp
 LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
@@ -38,6 +41,15 @@ endif
 CMAKE_EXTRA_ARGS ?=
 ifeq ($(CUDA),1)
 	CMAKE_EXTRA_ARGS += -DPHOLLAMA_ENABLE_CUDA=ON
+endif
+ifeq ($(HIP),1)
+	CMAKE_EXTRA_ARGS += -DPHOLLAMA_ENABLE_HIP=ON
+endif
+ifeq ($(SYCL),1)
+	CMAKE_EXTRA_ARGS += -DPHOLLAMA_ENABLE_SYCL=ON
+endif
+ifeq ($(VULKAN),1)
+	CMAKE_EXTRA_ARGS += -DPHOLLAMA_ENABLE_VULKAN=ON
 endif
 
 .PHONY: all test photon-only test-photon-only clean

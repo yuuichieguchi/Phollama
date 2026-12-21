@@ -196,8 +196,14 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
     for (const auto& ar : archs) {
         if (ar.find("DeepseekV41") != std::string::npos) return "deepseek41";
         if (ar.find("Qwen4") != std::string::npos) return "qwen4exp";
+        if (ar.find("Qwen3Next") != std::string::npos || ar.find("Qwen3_8") != std::string::npos) return "qwen3next";
+        if (ar.find("Qwen3_6") != std::string::npos || ar.find("Ornith") != std::string::npos) return "qwen35moe";
         if (ar.find("Qwen3_5Moe") != std::string::npos) return "qwen35moe";
         if (ar.find("Qwen3_5") != std::string::npos) return "qwen35";
+        if (ar.find("HunYuan") != std::string::npos || ar.find("Hy4") != std::string::npos) return "hunyuan-moe";
+        if (ar.find("Inkling2") != std::string::npos) return "inkling2";
+        if (ar.find("BailingMoeV3") != std::string::npos || ar.find("BailingMoe3") != std::string::npos) return "bailingmoe3";
+        if (ar.find("BailingMoe") != std::string::npos) return "bailingmoe2";
         if (ar.find("MuseGlimmer") != std::string::npos) return "muse-glimmer";
         if (ar.find("Gemma4") != std::string::npos) return "gemma4";
         if (ar.find("Gemma3") != std::string::npos) return "gemma3";
@@ -210,8 +216,14 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
     }
     if (mt == "deepseek_v41" || mt == "deepseekv41" || mt == "deepseek41") return "deepseek41";
     if (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" || mt == "qwen4exp") return "qwen4exp";
+    if (mt == "qwen3_next" || mt == "qwen3next" || mt == "qwen3_8" || mt == "qwen38_flash_next") return "qwen3next";
+    if (mt == "qwen3_6_moe" || mt == "qwen3_6" || mt == "ornith" || mt == "ornith_1_5") return "qwen35moe";
     if (mt == "qwen3_5_moe" || mt == "qwen3_5_moe_text") return "qwen35moe";
     if (mt == "qwen3_5" || mt == "qwen3_5_text") return "qwen35";
+    if (mt == "hunyuan_moe" || mt == "hunyuan-moe" || mt == "hy4" || mt == "hy4_flash") return "hunyuan-moe";
+    if (mt == "inkling2" || mt == "inkling_2" || mt == "inkling2_mini") return "inkling2";
+    if (mt == "bailing_moe_v3" || mt == "bailingmoe3" || mt == "ling_3_2") return "bailingmoe3";
+    if (mt == "bailing_moe" || mt == "bailing_moe_v2" || mt == "bailingmoe2") return "bailingmoe2";
     if (mt == "muse_glimmer" || mt == "muse_glimmer_text" || mt == "muse-glimmer") return "muse-glimmer";
     if (mt == "gemma4" || mt == "gemma4_unified" || mt == "gemma4_unified_text" || mt == "gemma4_text") return "gemma4";
     if (mt == "gemma3" || mt == "gemma3_text") return "gemma3";
@@ -229,8 +241,13 @@ const ModelConvertProfile& get_model_convert_profile(std::string_view arch) {
     static const LlamaConvertProfile kLlamaProfile;
     if (arch == "deepseek41") return get_deepseek41_convert_profile();
     if (arch == "qwen4exp") return get_qwen4exp_convert_profile();
+    if (arch == "qwen3next") return get_qwen3next_convert_profile();
     if (arch == "qwen35") return get_qwen35_convert_profile(false);
     if (arch == "qwen35moe") return get_qwen35_convert_profile(true);
+    if (arch == "hunyuan-moe") return get_hunyuan_moe_convert_profile();
+    if (arch == "inkling2") return get_inkling2_convert_profile();
+    if (arch == "bailingmoe2") return get_bailingmoe_convert_profile(false);
+    if (arch == "bailingmoe3") return get_bailingmoe_convert_profile(true);
     if (arch == "qwen3moe") return get_qwen3moe_convert_profile();
     if (arch == "qwen2" || arch == "qwen3") return get_qwen_legacy_convert_profile();
     if (arch == "muse-glimmer") return get_muse_glimmer_convert_profile();

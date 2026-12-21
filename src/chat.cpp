@@ -951,6 +951,7 @@ void print_chat_help(std::ostream& out, const ChatBackend& backend) {
     out << "Chat commands:\n"
         << "  /help                 Show this help\n"
         << "  /clear, /reset        Clear conversation history and prefix KV cache\n"
+        << "  /compact [off|low|medium|high]  Summarize earlier turns to free context\n"
         << "  /system [text|off]    Show, set, or clear system prompt (resets history)\n"
         << "  /think [on|off|hide]  Show, disable budget, or hide <think> output\n"
         << "  /temp <value>         Set sampling temperature\n"
@@ -1872,6 +1873,53 @@ int run_chat_repl(ChatBackend& backend,
                 } else {
                     out << "Cleared conversation history (cache clear note: " << cerr_msg << ").\n";
                 }
+                if (got_eof) break;
+                continue;
+            }
+            if (cmd_name == "/compact") {
+                std::string effort = arg_str.empty() ? "off" : to_lower_ascii(arg_str);
+                if (effort != "off" && effort != "low" && effort != "medium" && effort != "high") {
+                    out << "Usage: /compact [off|low|medium|high]\n";
+                    if (got_eof) break;
+                    continue;
+                }
+                if (history.size() <= 4) {
+                    out << "Conversation is short (" << history.size() << " messages); nothing to compact.\n";
+                    if (got_eof) break;
+                    continue;
+                }
+                std::string summary;
+                const size_t keep = 4;
+                const size_t old_cnt = history.size() - keep;
+                std::ostringstream old_hist;
+                for (size_t i = 0; i < old_cnt; ++i) {
+                    old_hist << history[i].role << ": " << history[i].content << "\n";
+                }
+                std::vector<ChatMessage> sum_msgs;
+                sum_msgs.push_back({"system", "Summarize the earlier conversation concisely, preserving key facts, decisions, and open tasks.", "", {}, {}});
+                sum_msgs.push_back({"user", old_hist.str(), "", {}, {}});
+                SamplingParams csp;
+                csp.temperature = 0.0f;
+                csp.max_tokens = 384;
+                csp.reasoning_budget_tokens = (effort == "off") ? 0 : (effort == "low") ? 256 : (effort == "medium") ? 1024 : 4096;
+                try {
+                    ChatStreamCallbacks noop_cb;
+                    auto cres = backend.generate_turn(sum_msgs, csp, noop_cb, nullptr);
+                    summary = cres.content;
+                } catch (...) {
+                    summary = "Compacted " + std::to_string(old_cnt) + " earlier messages.";
+                }
+                std::vector<ChatMessage> next_hist;
+                ChatMessage sm;
+                sm.role = "system";
+                sm.content = "[Compacted conversation summary]\n" + summary;
+                next_hist.push_back(std::move(sm));
+                for (size_t i = old_cnt; i < history.size(); ++i) {
+                    next_hist.push_back(std::move(history[i]));
+                }
+                history = std::move(next_hist);
+                out << "Compacted " << old_cnt << " earlier messages (effort=" << effort
+                    << ", history now " << history.size() << " messages).\n";
                 if (got_eof) break;
                 continue;
             }

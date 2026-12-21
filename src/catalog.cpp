@@ -203,9 +203,36 @@ HardwareProfile detect_hardware(const std::string& models_dir) {
     hw.has_cuda = true;
     hw.gpu_name = "NVIDIA CUDA GPU";
   }
+  if (std::filesystem::exists("/dev/kfd")) {
+    hw.has_hip = true;
+    if (hw.gpu_name.empty()) hw.gpu_name = "AMD ROCm/HIP GPU";
+  }
+  // Probe Intel GPU vendor (0x8086) under DRM sysfs for Arc / SYCL.
+  {
+    std::error_code dec;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", dec)) {
+      if (dec) break;
+      std::string bn = entry.path().filename().string();
+      if (bn.rfind("card", 0) != 0 || bn.find('-') != std::string::npos) continue;
+      std::ifstream vf(entry.path() / "device" / "vendor");
+      std::string vid;
+      if (vf >> vid && to_lower_ascii(vid) == "0x8086") {
+        hw.has_sycl = true;
+        if (hw.gpu_name.empty()) hw.gpu_name = "Intel Arc/Xe GPU (SYCL)";
+        break;
+      }
+    }
+  }
   if (std::filesystem::exists("/dev/dri/renderD128")) {
     hw.has_vulkan = true;
     if (hw.gpu_name.empty()) hw.gpu_name = "Vulkan/DRM GPU";
+  }
+  std::string cpu_low = to_lower_ascii(hw.cpu_brand);
+  if (cpu_low.find("ryzen ai max") != std::string::npos ||
+      cpu_low.find("strix halo") != std::string::npos) {
+    hw.is_apu_uma = true;
+    hw.is_unified_memory = true;
+    hw.gpu_vram_bytes = (hw.total_ram_bytes * 3) / 4;
   }
 #elif defined(_WIN32)
   hw.os_name = "Windows";
@@ -392,23 +419,127 @@ const std::vector<CatalogEntry>& curated_catalog() {
           true,
           false,
           "Multi-shard IQ2_XXS GGUF (~280 GiB SSD); auto-tunes --cpu-moe and Metal MoE LRU cache on 32 GB Mac.",
+          {{"unsloth", "hf:unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ2_XXS"},
+           {"official", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:safetensors"}},
+      },
+      {
+          "qwen3.8-flash-next",
+          {"qwen38-flash", "qwen3.8-flash"},
+          "hf:unsloth/Qwen3.8-Flash-Next-GGUF:Q4_K_M",
+          "Qwen3.8-Flash-Next MoE",
+          "Qwen3.8-Flash-Next",
+          "MoE",
+          48.0,
+          24.0,
+          64.0,
+          true,
+          true,
+          "Large sparse MoE model with tiered RAM/SSD expert offloading.",
+          {{"unsloth", "hf:unsloth/Qwen3.8-Flash-Next-GGUF:Q4_K_M"},
+           {"official", "hf:Qwen/Qwen3.8-Flash-Next:safetensors"}},
+      },
+      {
+          "qwen3.6:35b-a3b",
+          {"qwen36-35b", "qwen3.6-35b-a3b"},
+          "hf:unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M",
+          "Qwen3.6 35B-A3B MoE",
+          "Qwen3.6-MoE",
+          "MoE",
+          19.5,
+          16.0,
+          32.0,
+          true,
+          true,
+          "Compact 35B-A3B hybrid MoE suited for 16-32 GiB systems.",
+          {{"unsloth", "hf:unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M"},
+           {"official", "hf:Qwen/Qwen3.6-35B-A3B:safetensors"}},
+      },
+      {
+          "ornith-1.5:35b-a3b",
+          {"ornith-1.5", "ornith35b"},
+          "hf:unsloth/Ornith-1.5-35B-A3B-GGUF:Q4_K_M",
+          "Ornith-1.5 35B-A3B MoE",
+          "Ornith-MoE",
+          "MoE",
+          19.5,
+          16.0,
+          32.0,
+          true,
+          false,
+          "35B-A3B MoE variant compatible with qwen35moe runtime.",
+          {},
+      },
+      {
+          "hy4-flash",
+          {"tencent-hy4-flash", "hunyuan4-flash"},
+          "hf:unsloth/Tencent-Hy4-Flash-GGUF:Q4_K_M",
+          "Tencent Hy4-Flash MoE",
+          "HunYuan-MoE",
+          "MoE",
+          36.0,
+          24.0,
+          48.0,
+          true,
+          false,
+          "High-throughput HunYuan MoE family with shared expert support.",
+          {},
+      },
+      {
+          "inkling-2-mini",
+          {"inkling2-mini", "inkling2"},
+          "hf:unsloth/Inkling-2-Mini-GGUF:Q4_K_M",
+          "Inkling-2-Mini MoE",
+          "Inkling2",
+          "MoE",
+          16.0,
+          12.0,
+          24.0,
+          true,
+          false,
+          "Compact reasoning MoE family supported via inkling2 profile.",
+          {},
+      },
+      {
+          "ling-3.2-air",
+          {"ling32-air", "bailing-3.2-air"},
+          "hf:unsloth/Ling-3.2-Air-GGUF:Q4_K_M",
+          "Ling-3.2-Air MoE",
+          "BailingMoe3",
+          "MoE",
+          28.0,
+          16.0,
+          32.0,
+          true,
+          false,
+          "BailingMoe v3 architecture with shared expert routing.",
+          {},
       },
   };
   return kCatalog;
 }
 
 std::string resolve_model_alias(std::string_view input) {
+  return resolve_model_alias_for_provider(input, "auto");
+}
+
+std::string resolve_model_alias_for_provider(std::string_view input, std::string_view provider) {
   if (input.empty()) return "";
   const std::string lower = to_lower_ascii(input);
+  const std::string prov_low = to_lower_ascii(provider);
   for (const auto& entry : curated_catalog()) {
-    if (to_lower_ascii(entry.alias) == lower) {
-      return entry.repo_spec;
-    }
-    for (const auto& alt : entry.aliases) {
-      if (to_lower_ascii(alt) == lower) {
-        return entry.repo_spec;
+    bool matched = (to_lower_ascii(entry.alias) == lower);
+    if (!matched) {
+      for (const auto& alt : entry.aliases) {
+        if (to_lower_ascii(alt) == lower) { matched = true; break; }
       }
     }
+    if (!matched) continue;
+    if (!prov_low.empty() && prov_low != "auto") {
+      for (const auto& [pname, pspec] : entry.provider_specs) {
+        if (to_lower_ascii(pname) == prov_low) return pspec;
+      }
+    }
+    return entry.repo_spec;
   }
   return std::string(input);
 }

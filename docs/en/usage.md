@@ -6,7 +6,7 @@
 
 Start a server as described in the [Quick Start](../../README.md#quick-start), then open [http://127.0.0.1:11435/](http://127.0.0.1:11435/). Press Ctrl+C in the server terminal to stop it.
 
-- **Chat** streams responses, saves threads in the browser and supports file attachments up to 512 KB. Expand the reasoning panel or preview HTML, SVG and JavaScript in a sandboxed frame.
+- **Chat** streams responses, syncs threads to disk via `/v1/sessions` (with browser `localStorage` fallback), supports text and image attachments, browser Web Speech voice dictation, per-message **Rewind** (with Undo banner) and **Branch**, and manual/auto context **Compact** (with separate compaction reasoning effort `off`/`low`/`medium`/`high`). Expand the reasoning panel, preview HTML, SVG and JavaScript in a sandboxed frame, or inspect workspace files and generated artifacts in the collapsible **Workspace & Deliverables** sidebar.
 - **Models** shows the local hardware profile, estimated memory fit and download progress. Downloads require network access and a build with libcurl.
 - **Arena** compares two models side by side. Register both with `Phollama serve --model ./a.gguf --model ./b.gguf` and select them in Arena.
 - **Fusion** opens Model Fusion Studio to combine multiple models via on-the-fly weight merging (`linear` / `slerp`), token-level logit fusion / Proxy Tuning, Think Relay, or Mixture-of-Agents. See [Model Fusion](model-fusion.md).
@@ -45,8 +45,24 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Anthropic-compatible clients | `/v1/messages`, `/v1/messages/count_tokens` |
 | Ollama clients | `/api/chat` and `/api/tags` with `serve --ollama-compat` |
 | Model management | `GET /v1/models`, `GET /v1/catalog`, `POST /v1/models/pull`, `POST /v1/models/fusion`, `POST /v1/models/fusion/delete` |
-| Tools & MCP | `GET /v1/tools`, `POST /v1/tools/execute`, `GET /v1/mcp/servers`, `POST /v1/mcp/servers` |
+| Tools & MCP | `GET /v1/tools`, `POST /v1/tools/execute`, `GET /v1/mcp/servers`, `POST /v1/mcp/servers`, `GET /v1/skills`, `POST /v1/skills/match` |
+| Sessions, Workspace & Media | `GET/POST /v1/sessions`, `GET/DELETE /v1/sessions/<id>`, `POST /v1/sessions/<id>/branch`, `POST /v1/compact`, `GET /v1/workspace/files`, `GET /v1/workspace/file`, `POST /v1/images/generations`, `GET /v1/artifacts/<name>` |
 | Monitoring | `GET /ready`, `GET /metrics`, `GET /v1/telemetry` |
+
+## CLI Workflow Commands
+
+```sh
+Phollama plan qwen3.6:35b-a3b --tier compact --json
+Phollama setup --family qwen3.6:35b-a3b --tier compact --save-profile daily --yes
+Phollama serve --profile daily --daemon --log-file ~/.phollama/logs/server.log
+Phollama status --json
+Phollama stop
+Phollama bench --model /path/to/model.gguf --json --save base.json
+Phollama bench compare base.json candidate.json
+Phollama mcp-server --url http://127.0.0.1:11435
+```
+
+In `Phollama chat`, use `/compact [off|low|medium|high]` to summarize earlier turns and free context.
 
 ## Network access and security
 

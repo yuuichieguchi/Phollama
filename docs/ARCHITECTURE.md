@@ -26,12 +26,28 @@ flowchart TB
   - **Direct-I/O Expert & PLE Streaming**: Sector-aligned (4 KiB) `F_NOCACHE=1` direct-I/O cache (`256 MiB`, 8 workers, single-flight prefetch coalescing) with RAM-resident PLE `.scale` (`1.19 GiB`) on supported Macs.
   - **Persistent Disk Radix & Modular KV Cache (`src/kv_disk_cache.cpp`, `src/llama_engine.cpp`)**: Prefix-keyed KV states persisted across server restarts, plus Winnowing content-defined modular KV chunks (`<fp>_mod_<hash>_<len>.kvcache` with a `'PHCB'` metadata footer, excluded from prefix lookup) composed via RoPE position shifting and selective boundary + high-KV-deviation recomputation on standard (non-hybrid, non-recurrent) Transformer KV caches.
   - **Adaptive Speculative Decoding**: Combines Multi-Token Prediction (MTP) and O(1) N-gram speculative drafting.
+- **Subcommands**: `doctor`, `plan`, `setup`, `serve`, `status`, `stop`, `run`, `chat`, `top`, `connect`, `mcp-server`, `bench` (including `bench compare`), `pull`, `convert`, `cache`, `update`.
+- **Dual Inference Engines**:
+  - **Statically linked `llama.cpp` Engine (`src/llama_engine.cpp`, `src/safetensors_gguf.cpp`)**:
+    - Optional `libmtmd` multimodal vision projector support (`--mmproj`, `--vision auto|on|off|gpu|cpu`, `--image-min-tokens`, `--image-max-tokens`).
+    - Multi-GPU selection and splitting (`--gpus`, `--layer-split`, `--split-mode`, `--main-gpu`, `--tensor-split`, `--peer-device`, `--pipeline-windows`).
+    - Active long-context KV spill storage (`--kv-spill-dir`, `--kv-spill-max-mib`) and MoE co-activation tracking (`.phca`, `--moe-adapt-mid`, `--moe-arena-pin-gib`, `--prefill-skip-tail-layers`).
+    - Optional Linux `io_uring` batched file read path with `pread` fallback (`src/moe_coactivation.cpp`).
+    - Build-time support for Metal (macOS), CUDA (Linux x86-64/aarch64, Windows), AMD ROCm/HIP (`PHOLLAMA_ENABLE_HIP`), Intel Arc SYCL (`PHOLLAMA_ENABLE_SYCL`), and Vulkan (`PHOLLAMA_ENABLE_VULKAN`).
+- **Companion Subsystems**:
+  - `src/image_gen.cpp`: safe subprocess image generation backend (`POST /v1/images/generations`, `GET /v1/artifacts/<name>`).
+  - `src/sessions.cpp`: atomic disk-backed JSON chat sessions and branching (`/v1/sessions`, `/v1/sessions/<id>/branch`).
+  - `src/skills.cpp`: `SKILL.md` frontmatter discovery and keyword routing (`/v1/skills`, `/v1/skills/match`).
+  - `src/mcp_server.cpp`: built-in stdio JSON-RPC 2.0 MCP server (`Phollama mcp-server`).
+  - `src/planner.cpp`: dry-run memory and launch estimator (`Phollama plan`, `serve --plan`).
+  - `src/profiles.cpp`: saved JSON profiles (`--profile`, `--save-profile`, `--set KEY=VALUE`) and `Phollama setup` wizard.
+  - `src/daemon.cpp`: background server lifecycle (`serve --daemon`, `status`, `stop`).
 - **Native PHOTON Engine (`src/photon.cpp`, `src/phuf.cpp`)**:
   - Implements hierarchical multi-resolution autoregressive generation (`RecGen` and `HierGen`, Theorem A.6 equivalence) with Apple `Accelerate` AMX/BLAS and ARM NEON acceleration.
 
 ### 2. Embedded Web UI (`src/webui.cpp`)
 - Served directly from `GET /`, `GET /ui`, and `GET /favicon.svg`. Local chat works offline. Remote model downloads require network access.
-- Features: real-time SSE streaming chat, collapsible `<think>` reasoning accordion, Markdown rendering with copy buttons, split-pane **Live Code Preview** in a sandboxed `<iframe sandbox="allow-scripts">`, live `/v1/telemetry` HUD with SVG tok/s sparkline, and an interactive Coding Agent Connect modal.
+- Features: real-time SSE streaming chat, collapsible `<think>` reasoning accordion, image attachments, browser Web Speech dictation, disk session sync, message Rewind with Undo and Branch, context compaction (`/v1/compact`), Markdown rendering with copy buttons, split-pane **Live Code Preview** in a sandboxed `<iframe sandbox="allow-scripts">`, collapsible **Workspace & Deliverables** sidebar, loaded `SKILL.md` list, live `/v1/telemetry` HUD with SVG tok/s sparkline, and an interactive Coding Agent Connect modal.
 
 ### 3. Hardware Profiler & Curated Catalog (`src/catalog.cpp`)
 - Cross-platform detection (macOS `sysctl`/Metal unified memory, Linux `/proc/meminfo` & GPU probes, Windows GlobalMemoryStatusEx).

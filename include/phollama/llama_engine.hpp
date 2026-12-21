@@ -22,9 +22,16 @@ struct llama_vocab;
 struct llama_sampler;
 struct llama_batch_ext;
 struct ggml_tensor;
+struct ggml_backend_device;
+typedef struct ggml_backend_device* ggml_backend_dev_t;
+#endif
+#if defined(PHOLLAMA_HAS_MTMD)
+struct mtmd_context;
 #endif
 
 namespace phollama {
+class MoeCoactivationTracker;
+class KvSpillStore;
 
 struct TokenProb {
     int32_t id = 0;
@@ -63,6 +70,12 @@ public:
                           const std::atomic<bool>* cancel_flag = nullptr) const override;
 
     bool is_eog_token(uint32_t token_id) const override;
+    bool supports_vision() const override;
+    GenerationResult generate_multimodal(
+        const std::string& prompt_text,
+        const std::vector<MediaAttachment>& media,
+        const SamplingParams& params,
+        const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const override;
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     const llama_vocab* raw_vocab() const { return vocab_; }
@@ -241,6 +254,23 @@ private:
 
     // Persistent storage for tensor_buft_overrides regex patterns (must outlive model load)
     std::vector<std::string> owned_override_patterns_;
+    std::vector<ggml_backend_dev_t> gpu_devices_storage_;
+    std::vector<float> tensor_split_storage_;
+    std::string resolved_mmproj_path_;
+    bool vision_use_gpu_ = true;
+    int32_t active_gpu_count_ = 0;
+
+#if defined(PHOLLAMA_HAS_MTMD)
+    mutable mtmd_context* mtmd_ctx_ = nullptr;
+#endif
+    mutable std::mutex mtmd_mutex_;
+    mutable bool pause_scheduler_requested_ = false;
+    mutable bool scheduler_paused_ = false;
+    mutable std::condition_variable pause_cv_;
+    mutable std::unique_ptr<KvSpillStore> kv_spill_store_;
+    mutable std::unique_ptr<MoeCoactivationTracker> coactivation_tracker_;
+    mutable uint64_t kv_spill_writes_ = 0;
+    mutable uint64_t kv_spill_reads_ = 0;
 
     std::string chat_template_;
     uint32_t n_slots_ = 1;

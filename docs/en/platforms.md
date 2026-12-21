@@ -34,6 +34,16 @@ For NVIDIA CUDA builds on Linux (requires CUDA Toolkit), pass `CUDA=1`:
 make CUDA=1 -j
 ```
 
+For AMD ROCm/HIP, Intel Arc SYCL (Level Zero), or Vulkan builds from source:
+
+```sh
+make HIP=1 -j
+make SYCL=1 -j
+make VULKAN=1 -j
+```
+
+Packaged Linux helper scripts are available in `scripts/build-linux-hip.sh`, `scripts/package-linux-hip.sh`, `scripts/build-linux-sycl.sh`, and `scripts/package-linux-sycl.sh`, alongside CI workflows in `.github/workflows/linux-hip.yml`, `.github/workflows/linux-sycl.yml`, and `.github/workflows/linux-arm64-cuda.yml`. On Linux, `liburing` is detected automatically at CMake configure time to enable optional `io_uring` batched file reads (with `pread` fallback).
+
 For a PHOTON-only build, use `make photon-only` and `make test-photon-only`.
 
 ## Docker

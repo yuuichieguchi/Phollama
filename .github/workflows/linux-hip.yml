@@ -1,0 +1,39 @@
+name: Linux x86-64 AMD ROCm HIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      amdgpu_targets:
+        description: "Semicolon-separated AMDGPU_TARGETS list"
+        required: false
+        default: "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1151;gfx1200;gfx1201"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: rocm/dev-ubuntu-22.04:6.3
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev python3
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build HIP binary
+        env:
+          AMDGPU_TARGETS: ${{ inputs.amdgpu_targets }}
+        run: |
+          chmod +x scripts/build-linux-hip.sh scripts/package-linux-hip.sh
+          ./scripts/build-linux-hip.sh
+          ./scripts/package-linux-hip.sh
+      - name: Upload HIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phollama-linux-x86_64-hip
+          path: dist/Phollama-*-linux-x86_64-hip.tar.gz*

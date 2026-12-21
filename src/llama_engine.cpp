@@ -2,6 +2,7 @@
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/model_chat_profile.hpp"
+#include "phollama/moe_coactivation.hpp"
 #include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -38,6 +40,10 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "llama.h"
+#endif
+#if defined(PHOLLAMA_HAS_MTMD)
+#include "mtmd.h"
+#include "mtmd-helper.h"
 #endif
 
 namespace phollama {
@@ -1372,6 +1378,78 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     mparams.n_gpu_layers = req_gpu_layers;
     if (req_gpu_layers == 0 && cpu_dev != nullptr) {
         mparams.devices = no_gpu_devs;
+    } else if (req_gpu_layers > 0) {
+        // Multi-GPU selection and splitting configuration.
+        std::vector<ggml_backend_dev_t> all_gpus;
+        for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                all_gpus.push_back(dev);
+            }
+        }
+        if (!opts_.gpu_indices.empty()) {
+            gpu_devices_storage_.clear();
+            for (int32_t idx : opts_.gpu_indices) {
+                if (idx >= 0 && static_cast<size_t>(idx) < all_gpus.size()) {
+                    gpu_devices_storage_.push_back(all_gpus[static_cast<size_t>(idx)]);
+                }
+            }
+            if (!gpu_devices_storage_.empty()) {
+                active_gpu_count_ = static_cast<int32_t>(gpu_devices_storage_.size());
+                gpu_devices_storage_.push_back(nullptr);
+                mparams.devices = gpu_devices_storage_.data();
+            }
+        } else {
+            active_gpu_count_ = static_cast<int32_t>(all_gpus.size());
+        }
+
+        if (opts_.split_mode == "none") mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+        else if (opts_.split_mode == "row") mparams.split_mode = LLAMA_SPLIT_MODE_ROW;
+        else mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
+
+        if (opts_.main_gpu >= 0) mparams.main_gpu = opts_.main_gpu;
+
+        const size_t n_active_gpus = static_cast<size_t>(std::max<int32_t>(1, active_gpu_count_));
+        if (!opts_.tensor_split.empty()) {
+            tensor_split_storage_ = opts_.tensor_split;
+            mparams.tensor_split = tensor_split_storage_.data();
+        } else if (!opts_.layer_split_spec.empty() && n_active_gpus > 1) {
+            std::vector<float> fracs;
+            std::string lerr;
+            int32_t est_layers = 0;
+            try {
+                auto pm = probe_model_metadata(actual_gguf_path);
+                if (pm.extra_details.count("block_count")) {
+                    est_layers = static_cast<int32_t>(pm.extra_details.at("block_count").as_int(0));
+                }
+            } catch (...) {
+            }
+            if (parse_layer_split_spec(opts_.layer_split_spec, est_layers, n_active_gpus, fracs, lerr)) {
+                tensor_split_storage_ = std::move(fracs);
+                mparams.tensor_split = tensor_split_storage_.data();
+            } else {
+                std::fprintf(stderr, "[phollama] Warning: %s\n", lerr.c_str());
+            }
+        }
+        if (opts_.enable_peer_device) {
+            ::setenv("PHOLLAMA_PEER_DEVICE", "1", 0);
+        }
+        if (opts_.pipeline_windows > 1) {
+            std::string pw = std::to_string(opts_.pipeline_windows);
+            ::setenv("PHOLLAMA_PIPELINE_WINDOWS", pw.c_str(), 0);
+        }
+    }
+    if (opts_.moe_adapt_mid) {
+        ::setenv("PHOLLAMA_MOE_ADAPT_MID", "1", 0);
+    }
+    if (opts_.moe_arena_pin_gib > 0.0f) {
+        char pbuf[32];
+        std::snprintf(pbuf, sizeof(pbuf), "%.2f", opts_.moe_arena_pin_gib);
+        ::setenv("PHOLLAMA_MOE_ARENA_PIN_GIB", pbuf, 0);
+    }
+    if (opts_.prefill_skip_tail_layers > 0) {
+        std::string st = std::to_string(opts_.prefill_skip_tail_layers);
+        ::setenv("PHOLLAMA_PREFILL_SKIP_TAIL_LAYERS", st.c_str(), 0);
     }
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
@@ -2491,6 +2569,73 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (kv_disk_cache_) {
             extra["kv_cache_dir"] = kv_disk_cache_->cache_dir();
         }
+
+        // Active long-context KV / session spill store
+        if (!opts_.kv_spill_dir.empty() && opts_.kv_spill_max_mib > 0) {
+            kv_spill_store_ = std::make_unique<KvSpillStore>(
+                opts_.kv_spill_dir, model_fingerprint_, opts_.kv_spill_max_mib * 1024ULL * 1024ULL);
+            extra["kv_spill_dir"] = opts_.kv_spill_dir;
+        }
+
+        // MoE co-activation tracker (.phca persistence)
+        if (opts_.moe_coactivation_prefetch && moe_offload_active_) {
+            coactivation_tracker_ = std::make_unique<MoeCoactivationTracker>();
+            if (!opts_.moe_coactivation_path.empty()) {
+                coactivation_tracker_->load_from_file(opts_.moe_coactivation_path);
+            }
+        }
+
+        // Optional multimodal vision projector via libmtmd
+#if defined(PHOLLAMA_HAS_MTMD)
+        if (opts_.vision_mode != "off") {
+            std::string cand_mmproj = opts_.mmproj_path;
+            if (cand_mmproj.empty() &&
+                (opts_.vision_mode == "on" || opts_.vision_mode == "gpu" || opts_.vision_mode == "cpu")) {
+                std::error_code ec;
+                std::filesystem::path parent = std::filesystem::path(actual_gguf_path).parent_path();
+                if (std::filesystem::exists(parent, ec) && std::filesystem::is_directory(parent, ec)) {
+                    for (const auto& de : std::filesystem::directory_iterator(parent, ec)) {
+                        if (ec || !de.is_regular_file()) continue;
+                        std::string fn = de.path().filename().string();
+                        std::string fn_low = fn;
+                        for (char& ch : fn_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (fn_low.find("mmproj") != std::string::npos &&
+                            fn_low.size() > 5 && fn_low.substr(fn_low.size() - 5) == ".gguf") {
+                            cand_mmproj = de.path().string();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!cand_mmproj.empty()) {
+                mtmd_context_params vparams = mtmd_context_params_default();
+                vparams.use_gpu = (opts_.vision_mode != "cpu") && (effective_gpu_layers_ > 0);
+                vparams.n_threads = static_cast<int>(std::max<uint32_t>(1u, effective_threads_));
+                if (opts_.image_min_tokens > 0) vparams.image_min_tokens = opts_.image_min_tokens;
+                if (opts_.image_max_tokens > 0) vparams.image_max_tokens = opts_.image_max_tokens;
+                vparams.print_timings = false;
+                vparams.warmup = false;
+                mtmd_ctx_ = mtmd_init_from_file(cand_mmproj.c_str(), model_, vparams);
+                if (mtmd_ctx_) {
+                    resolved_mmproj_path_ = cand_mmproj;
+                    vision_use_gpu_ = vparams.use_gpu;
+                } else {
+                    std::fprintf(stderr, "[phollama] Warning: failed to initialize mmproj '%s'\n", cand_mmproj.c_str());
+                }
+            }
+        }
+        extra["vision_enabled"] = (mtmd_ctx_ != nullptr);
+        if (mtmd_ctx_) {
+            extra["vision_device"] = vision_use_gpu_ ? "gpu" : "cpu";
+            extra["mmproj_path"] = resolved_mmproj_path_;
+        }
+#else
+        extra["vision_enabled"] = false;
+#endif
+        extra["active_gpu_count"] = static_cast<int64_t>(std::max<int32_t>(1, active_gpu_count_));
+        extra["split_mode"] = opts_.split_mode;
+        extra["moe_adapt_mid"] = opts_.moe_adapt_mid;
+        extra["prefill_skip_tail_layers"] = static_cast<int64_t>(opts_.prefill_skip_tail_layers);
     }
 
     metadata_.extra_details = std::move(extra);
@@ -2553,6 +2698,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         live_telemetry_.mtp_enabled = (mtp_ctx_ != nullptr);
         live_telemetry_.spec_ngram = opts_.spec_ngram;
         live_telemetry_.draft_model_enabled = (draft_ctx_ != nullptr);
+#if defined(PHOLLAMA_HAS_MTMD)
+        live_telemetry_.vision_enabled = (mtmd_ctx_ != nullptr);
+#endif
+        live_telemetry_.active_gpu_count = std::max<int32_t>(1, active_gpu_count_);
         live_telemetry_.slots.resize(n_slots_);
         for (uint32_t s = 0; s < n_slots_; ++s) {
             live_telemetry_.slots[s].seq_id = static_cast<int32_t>(s);
@@ -2605,6 +2754,15 @@ LlamaEngine::~LlamaEngine() {
         llama_model_free(draft_model_);
         draft_model_ = nullptr;
     }
+    if (coactivation_tracker_ && !opts_.moe_coactivation_path.empty()) {
+        coactivation_tracker_->save_to_file(opts_.moe_coactivation_path);
+    }
+#if defined(PHOLLAMA_HAS_MTMD)
+    if (mtmd_ctx_) {
+        mtmd_free(mtmd_ctx_);
+        mtmd_ctx_ = nullptr;
+    }
+#endif
     if (ctx_) {
         llama_free(ctx_);
         ctx_ = nullptr;
@@ -5342,8 +5500,20 @@ void LlamaEngine::scheduler_loop() const {
                 return false;
             };
             sched_cv_.wait(lock, [this, &any_active]() {
-                return stop_scheduler_ || clear_cache_requested_ || !pending_queue_.empty() || any_active();
+                return stop_scheduler_ || clear_cache_requested_ || pause_scheduler_requested_ ||
+                       !pending_queue_.empty() || any_active();
             });
+
+            if (pause_scheduler_requested_ && !stop_scheduler_ && !any_active()) {
+                scheduler_paused_ = true;
+                pause_cv_.notify_all();
+                sched_cv_.wait(lock, [this]() {
+                    return !pause_scheduler_requested_ || stop_scheduler_;
+                });
+                scheduler_paused_ = false;
+                pause_cv_.notify_all();
+                continue;
+            }
 
             if (stop_scheduler_ || abort_requested_.load(std::memory_order_acquire)) {
                 const std::string reason = stop_scheduler_ ? "LlamaEngine shutting down" : "Generation aborted";
@@ -5604,6 +5774,23 @@ void LlamaEngine::scheduler_loop() const {
                     if (!sl.cached_tokens.empty()) {
                         snapshot_to_radix(sl.seq_id, sl.cached_tokens);
                     }
+                    // Spill evicted long-context session KV to active spill store before clearing.
+                    if (kv_spill_store_ && sl.cached_tokens.size() >= 128) {
+                        const size_t sz = llama_state_seq_get_size(ctx_, sl.seq_id);
+                        if (sz > 0) {
+                            std::vector<uint8_t> sblob(sz);
+                            const size_t got = llama_state_seq_get_data(ctx_, sblob.data(), sz, sl.seq_id);
+                            if (got > 0) {
+                                sblob.resize(got);
+                                if (kv_spill_store_->save_session(sl.cached_tokens, sblob, !supports_partial_seq_rm_)) {
+                                    ++kv_spill_writes_;
+                                    std::lock_guard<std::mutex> tl(telemetry_mutex_);
+                                    live_telemetry_.kv_spill_writes = kv_spill_writes_;
+                                    live_telemetry_.kv_spill_bytes = kv_spill_store_->total_bytes();
+                                }
+                            }
+                        }
+                    }
                     llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                     sl.cached_tokens.clear();
 
@@ -5652,6 +5839,32 @@ void LlamaEngine::scheduler_loop() const {
                         llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                         sl.cached_tokens.clear();
                         common = 0;
+                    }
+                }
+                if (opts_.enable_prefix_cache && !used_disk_cache && kv_spill_store_ && common < 64) {
+                    KvSpillStore::SpillMeta spm;
+                    size_t sp_lcp = 0;
+                    if (kv_spill_store_->find_best_match(req->prompt, std::max<size_t>(64, common + 32), spm, sp_lcp)) {
+                        std::vector<uint32_t> stoks;
+                        std::vector<uint8_t> sblob;
+                        bool shybrid = false;
+                        if (kv_spill_store_->load_session(spm.filename, stoks, sblob, shybrid) &&
+                            !sblob.empty() &&
+                            llama_state_seq_set_data(ctx_, sblob.data(), sblob.size(), sl.seq_id) > 0) {
+                            bool ok = true;
+                            if (supports_partial_seq_rm_ && stoks.size() > sp_lcp) {
+                                ok = llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(sp_lcp), -1);
+                            }
+                            if (ok) {
+                                common = sp_lcp;
+                                sl.cached_tokens.assign(req->prompt.begin(),
+                                                        req->prompt.begin() + static_cast<ptrdiff_t>(common));
+                                used_disk_cache = true;
+                                ++kv_spill_reads_;
+                                std::lock_guard<std::mutex> tl(telemetry_mutex_);
+                                live_telemetry_.kv_spill_reads = kv_spill_reads_;
+                            }
+                        }
                     }
                 }
                 if (opts_.enable_prefix_cache && !used_disk_cache && common > 0 && best_src_seq_id >= 0) {
@@ -7448,7 +7661,20 @@ std::string LlamaEngine::inspect_report() const {
                        : (draft_ctx_ ? ("draft model (" + opts_.draft_model_path + ")")
                                      : (opts_.spec_ngram ? "N-gram Prompt Lookup" : "on-demand"))))
         << " (max_draft=" << opts_.spec_draft_max << ")\n"
-        << "Continuous Batching: " << n_slots_ << " concurrent slots\n\n";
+        << "Continuous Batching: " << n_slots_ << " concurrent slots\n"
+        << "Vision Projector   : "
+#if defined(PHOLLAMA_HAS_MTMD)
+        << (mtmd_ctx_ ? (std::string("enabled (") + (vision_use_gpu_ ? "gpu" : "cpu") + ", " + resolved_mmproj_path_ + ")") : "disabled")
+#else
+        << "unavailable (built without libmtmd)"
+#endif
+        << "\n"
+        << "Multi-GPU Layout   : gpus=" << std::max<int32_t>(1, active_gpu_count_)
+        << ", split_mode=" << opts_.split_mode
+        << (opts_.layer_split_spec.empty() ? "" : (", layer_split=" + opts_.layer_split_spec))
+        << "\n"
+        << "KV Spill Store     : " << (kv_spill_store_ ? kv_spill_store_->spill_dir() : "disabled")
+        << "\n\n";
 
     size_t head_dim = (n_head_ > 0 && n_embd_ > 0) ? static_cast<size_t>(n_embd_ / n_head_) : 64u;
     size_t n_kv_elems = static_cast<size_t>(std::max<int32_t>(1, n_head_kv_)) * head_dim;
@@ -7468,6 +7694,188 @@ std::string LlamaEngine::inspect_report() const {
             << " (" << std::fixed << std::setprecision(2) << ratio << "x vs F16)\n";
     }
     return oss.str();
+}
+
+bool LlamaEngine::supports_vision() const {
+#if defined(PHOLLAMA_HAS_MTMD)
+    return mtmd_ctx_ != nullptr;
+#else
+    return false;
+#endif
+}
+
+GenerationResult LlamaEngine::generate_multimodal(
+    const std::string& prompt_text,
+    const std::vector<MediaAttachment>& media,
+    const SamplingParams& params,
+    const std::function<bool(uint32_t, std::string_view)>& on_token) const {
+    if (media.empty()) {
+        return generate(tokenize(prompt_text, true), params, on_token);
+    }
+#if !defined(PHOLLAMA_HAS_MTMD)
+    throw std::runtime_error("Multimodal vision support is not enabled in this build (libmtmd unavailable).");
+#else
+    if (!mtmd_ctx_) {
+        throw std::runtime_error("No vision projector (mmproj) loaded for this model (pass --mmproj or --vision on).");
+    }
+
+    std::lock_guard<std::mutex> mm_lock(mtmd_mutex_);
+    // Pause scheduler cleanly when idle so we have exclusive access to ctx_ seq 0.
+    {
+        std::unique_lock<std::mutex> lock(sched_mutex_);
+        pause_scheduler_requested_ = true;
+        sched_cv_.notify_all();
+        pause_cv_.wait(lock, [this]() { return scheduler_paused_ || stop_scheduler_; });
+        if (stop_scheduler_) {
+            pause_scheduler_requested_ = false;
+            throw std::runtime_error("LlamaEngine shutting down during multimodal request.");
+        }
+    }
+
+    struct PauseGuard {
+        const LlamaEngine* self;
+        ~PauseGuard() {
+            std::lock_guard<std::mutex> lock(self->sched_mutex_);
+            self->pause_scheduler_requested_ = false;
+            self->sched_cv_.notify_all();
+        }
+    } guard{this};
+
+    GenerationResult result;
+    result.stats.is_photon = false;
+    result.stats.backend = "llama.cpp+mtmd";
+    result.stats.architecture = metadata_.architecture;
+    result.stats.kv_cache_type_k = effective_cache_type_k_str_;
+    result.stats.kv_cache_type_v = effective_cache_type_v_str_;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<mtmd_bitmap*> bitmaps;
+    bitmaps.reserve(media.size());
+    struct BitmapGuard {
+        std::vector<mtmd_bitmap*>& b;
+        ~BitmapGuard() {
+            for (auto* p : b) mtmd_bitmap_free(p);
+        }
+    } bm_guard{bitmaps};
+
+    mtmd_helper_init_opt hopt = mtmd_helper_init_opt_default();
+    for (const auto& m : media) {
+        auto w = mtmd_helper_bitmap_init_from_buf(mtmd_ctx_, m.bytes.data(), m.bytes.size(), false, hopt);
+        if (!w.bitmap) {
+            throw std::runtime_error("Failed to decode image/media attachment via libmtmd.");
+        }
+        bitmaps.push_back(w.bitmap);
+    }
+
+    mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+    struct ChunksGuard {
+        mtmd_input_chunks* c;
+        ~ChunksGuard() { mtmd_input_chunks_free(c); }
+    } ch_guard{chunks};
+
+    mtmd_input_text inp{};
+    inp.text = prompt_text.c_str();
+    inp.text_len = prompt_text.size();
+    inp.add_special = true;
+    inp.parse_special = true;
+    int32_t tok_rc = mtmd_tokenize(mtmd_ctx_, chunks, &inp, bitmaps.data(), bitmaps.size());
+    if (tok_rc != 0) {
+        throw std::runtime_error("mtmd_tokenize failed (rc=" + std::to_string(tok_rc) + ").");
+    }
+
+    llama_memory_t mem = llama_get_memory(ctx_);
+    llama_memory_seq_rm(mem, 0, -1, -1);
+
+    llama_pos n_past = 0;
+    int32_t eval_rc = mtmd_helper_eval_chunks(
+        mtmd_ctx_, ctx_, chunks, 0, 0, static_cast<int32_t>(n_batch_), true, &n_past);
+    if (eval_rc != 0) {
+        throw std::runtime_error("mtmd_helper_eval_chunks failed (rc=" + std::to_string(eval_rc) + ").");
+    }
+
+    const auto t_after_prefill = std::chrono::steady_clock::now();
+    result.stats.prompt_tokens = static_cast<size_t>(std::max<llama_pos>(0, n_past));
+    result.stats.prefill_ms =
+        std::chrono::duration<double, std::milli>(t_after_prefill - t0).count();
+
+    std::string smpl_err;
+    llama_sampler* smpl = create_sampler_chain(vocab_, params, smpl_err, LLAMA_TOKEN_NULL, nullptr);
+    if (!smpl) {
+        throw std::runtime_error("Failed to create multimodal sampler: " + smpl_err);
+    }
+    struct SmplGuard {
+        llama_sampler* s;
+        ~SmplGuard() { llama_sampler_free(s); }
+    } smpl_guard{smpl};
+
+    const uint32_t max_toks = std::max<uint32_t>(1u, params.max_tokens);
+    std::string generated;
+    llama_batch b = llama_batch_init(1, 0, 1);
+    struct BatchGuard {
+        llama_batch* b;
+        ~BatchGuard() { llama_batch_free(*b); }
+    } b_guard{&b};
+
+    for (uint32_t step = 0; step < max_toks; ++step) {
+        if (params.cancel_flag && params.cancel_flag->load(std::memory_order_relaxed)) {
+            result.finish_reason = "stop";
+            break;
+        }
+        if (static_cast<uint32_t>(n_past) + 2 >= n_ctx_per_slot_) {
+            result.finish_reason = "length";
+            result.stats.hit_context_limit = true;
+            break;
+        }
+        llama_token tok = llama_sampler_sample(smpl, ctx_, -1);
+        llama_sampler_accept(smpl, tok);
+        if (llama_vocab_is_eog(vocab_, tok)) {
+            result.finish_reason = "stop";
+            break;
+        }
+        result.token_ids.push_back(static_cast<uint32_t>(tok));
+        std::string piece = token_to_piece_str(vocab_, tok);
+        generated += piece;
+        if (on_token && !on_token(static_cast<uint32_t>(tok), piece)) {
+            result.finish_reason = "stop";
+            break;
+        }
+        bool hit_stop = false;
+        for (const auto& s : params.stop_sequences) {
+            if (!s.empty() && generated.size() >= s.size() &&
+                generated.compare(generated.size() - s.size(), s.size(), s) == 0) {
+                generated.resize(generated.size() - s.size());
+                hit_stop = true;
+                break;
+            }
+        }
+        if (hit_stop) {
+            result.finish_reason = "stop";
+            break;
+        }
+        if (step + 1 >= max_toks) {
+            result.finish_reason = "length";
+            break;
+        }
+        b.n_tokens = 1;
+        b.token[0] = tok;
+        b.pos[0] = n_past++;
+        b.n_seq_id[0] = 1;
+        b.seq_id[0][0] = 0;
+        b.logits[0] = 1;
+        if (llama_decode(ctx_, b) != 0) {
+            throw std::runtime_error("llama_decode failed during multimodal generation.");
+        }
+    }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    result.text = std::move(generated);
+    result.stats.completion_tokens = result.token_ids.size();
+    result.stats.decode_tokens = (result.token_ids.size() > 1) ? (result.token_ids.size() - 1) : 0;
+    result.stats.has_decode_tokens = true;
+    result.stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_after_prefill).count();
+    llama_memory_seq_rm(mem, 0, -1, -1);
+    return result;
+#endif
 }
 
 #else
@@ -7493,6 +7901,14 @@ GenerationResult LlamaEngine::generate(
     return {};
 }
 bool LlamaEngine::is_eog_token(uint32_t) const { return false; }
+bool LlamaEngine::supports_vision() const { return false; }
+GenerationResult LlamaEngine::generate_multimodal(
+    const std::string& prompt_text,
+    const std::vector<MediaAttachment>& media,
+    const SamplingParams& params,
+    const std::function<bool(uint32_t, std::string_view)>& on_token) const {
+    return InferenceEngine::generate_multimodal(prompt_text, media, params, on_token);
+}
 bool LlamaEngine::eval_next_logits(const std::vector<uint32_t>&, std::vector<float>&, double*, size_t*, const std::atomic<bool>*) const { return false; }
 std::string LlamaEngine::inspect_report() const { return ""; }
 EngineTelemetry LlamaEngine::telemetry_snapshot() const { return {}; }

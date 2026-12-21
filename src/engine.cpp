@@ -6,9 +6,11 @@
 #include "phollama/safetensors_gguf.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include "posix_compat.hpp"
 
@@ -546,6 +548,142 @@ std::vector<std::string> supported_backends() {
     out.emplace_back("llama.cpp");
 #endif
     return out;
+}
+
+std::vector<std::string> supported_capabilities() {
+    std::vector<std::string> out;
+#if defined(__APPLE__)
+    out.emplace_back("metal");
+#endif
+#if defined(PHOLLAMA_HAS_CUDA)
+    out.emplace_back("cuda");
+#endif
+#if defined(PHOLLAMA_HAS_HIP)
+    out.emplace_back("hip");
+#endif
+#if defined(PHOLLAMA_HAS_SYCL)
+    out.emplace_back("sycl");
+#endif
+#if defined(PHOLLAMA_HAS_VULKAN)
+    out.emplace_back("vulkan");
+#endif
+#if defined(PHOLLAMA_HAS_MTMD)
+    out.emplace_back("mtmd");
+#endif
+#if defined(__linux__) && defined(PHOLLAMA_HAS_IO_URING)
+    out.emplace_back("io_uring");
+#endif
+    return out;
+}
+
+GenerationResult InferenceEngine::generate_multimodal(
+    const std::string& prompt_text,
+    const std::vector<MediaAttachment>& media,
+    const SamplingParams& params,
+    const std::function<bool(uint32_t, std::string_view)>& on_token) const {
+    if (media.empty()) {
+        return generate(tokenize(prompt_text, true), params, on_token);
+    }
+    throw std::runtime_error(
+        "This engine or loaded model does not have a vision projector (mmproj) configured.");
+}
+
+bool parse_layer_split_spec(const std::string& spec,
+                            int32_t n_layers,
+                            size_t n_gpus,
+                            std::vector<float>& out_fractions,
+                            std::string& err_out) {
+    out_fractions.clear();
+    if (n_gpus == 0) {
+        err_out = "No GPUs available for layer split.";
+        return false;
+    }
+    if (spec.empty() || spec == "auto") {
+        out_fractions.assign(n_gpus, 1.0f / static_cast<float>(n_gpus));
+        return true;
+    }
+    if (n_gpus == 1) {
+        out_fractions.assign(1, 1.0f);
+        return true;
+    }
+    if (n_layers <= 0) {
+        err_out = "Model layer count must be positive for explicit --layer-split.";
+        return false;
+    }
+
+    std::vector<int32_t> cuts;
+    std::stringstream ss(spec);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (tok.empty()) {
+            err_out = "Empty entry in --layer-split: " + spec;
+            return false;
+        }
+        try {
+            int32_t v = std::stoi(tok);
+            cuts.push_back(v);
+        } catch (...) {
+            err_out = "Invalid integer in --layer-split: " + tok;
+            return false;
+        }
+    }
+    if (cuts.size() != n_gpus - 1) {
+        err_out = "Expected " + std::to_string(n_gpus - 1) +
+                  " cut points for " + std::to_string(n_gpus) +
+                  " GPUs, got " + std::to_string(cuts.size()) + ".";
+        return false;
+    }
+    int32_t prev = 0;
+    out_fractions.reserve(n_gpus);
+    for (int32_t c : cuts) {
+        if (c <= prev || c >= n_layers) {
+            err_out = "Layer split cut points must be strictly increasing within (0, " +
+                      std::to_string(n_layers) + ").";
+            return false;
+        }
+        out_fractions.push_back(static_cast<float>(c - prev) / static_cast<float>(n_layers));
+        prev = c;
+    }
+    out_fractions.push_back(static_cast<float>(n_layers - prev) / static_cast<float>(n_layers));
+    return true;
+}
+
+bool apply_tier_preset(const std::string& tier,
+                       EngineLoadOptions& opts,
+                       bool moe_quant_explicit,
+                       bool dense_quant_explicit,
+                       bool cache_k_explicit,
+                       bool cache_v_explicit,
+                       bool moe_cache_aware_explicit,
+                       std::string& err_out) {
+    std::string t = tier;
+    for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (t.empty() || t == "default") return true;
+    opts.tier = t;
+    if (t == "compact") {
+        if (!moe_quant_explicit) opts.moe_quant = "auto";
+        if (!dense_quant_explicit) opts.dense_quant = "q4_0";
+        if (!cache_k_explicit) opts.cache_type_k = "q8_0";
+        if (!cache_v_explicit) opts.cache_type_v = "q4_0";
+        if (!moe_cache_aware_explicit) opts.moe_cache_aware = true;
+        return true;
+    }
+    if (t == "balanced") {
+        if (!moe_quant_explicit) opts.moe_quant = "q4_0";
+        if (!dense_quant_explicit) opts.dense_quant = "none";
+        if (!cache_k_explicit) opts.cache_type_k = "q8_0";
+        if (!cache_v_explicit) opts.cache_type_v = "q8_0";
+        return true;
+    }
+    if (t == "ultra") {
+        if (!moe_quant_explicit) opts.moe_quant = "none";
+        if (!dense_quant_explicit) opts.dense_quant = "none";
+        if (!cache_k_explicit) opts.cache_type_k = "f16";
+        if (!cache_v_explicit) opts.cache_type_v = "f16";
+        return true;
+    }
+    err_out = "Unknown tier preset '" + tier + "' (expected compact, balanced, or ultra).";
+    return false;
 }
 
 GenerationResult InferenceEngine::generate_chat(

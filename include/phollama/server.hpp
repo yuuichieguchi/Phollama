@@ -1,8 +1,11 @@
 #pragma once
 
 #include "phollama/engine.hpp"
+#include "phollama/image_gen.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/registry.hpp"
+#include "phollama/sessions.hpp"
+#include "phollama/skills.hpp"
 #include "phollama/telemetry.hpp"
 
 #include <atomic>
@@ -61,6 +64,18 @@ struct ServerConfig {
     bool enable_entity_grounding = true;   // F2: suffix-automaton grounded edit-tool arguments (needs local tools)
     bool enable_speculative_tools = true;  // F3: PASTE/SWAN read-only tool speculation + next-turn KV pre-prefill
     std::string update_check_url;          // Optional override URL for update check (empty = GitHub Releases)
+
+    // Disk sessions, context compaction, image generation, skills & safety gate
+    std::string sessions_dir;              // Directory for disk-persisted sessions (empty = ~/.phollama/sessions)
+    bool auto_compact = false;             // Automatically compact long chat prompts above threshold
+    float compact_threshold = 0.85f;       // Fraction of context size triggering auto-compaction
+    std::string compaction_reasoning_effort = "off"; // off | low | medium | high
+    ImageGenConfig image_gen;              // Optional external sd-cli / diffusion backend
+    std::string skills_dir;                // Explicit SKILL.md directory override
+    bool enable_skills = true;             // Discover SKILL.md catalogs
+    bool auto_skills = false;              // Automatically inject matched skills into chat system context
+    std::string safety_gate_path;          // Optional external safety gate script/binary (--safety-gate)
+    uint32_t safety_gate_timeout_ms = 5000;
 };
 
 class HttpServer {
@@ -164,6 +179,8 @@ private:
     mutable std::vector<std::weak_ptr<InferenceEngine>> transient_engines_;
     mutable SystemMetricsSampler sys_sampler_;
     std::unique_ptr<ToolRuntime> tool_runtime_;
+    std::unique_ptr<SessionStore> session_store_;
+    SkillCatalog skill_catalog_;
 
     struct UpdateCacheState {
         bool checked = false;

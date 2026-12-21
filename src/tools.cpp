@@ -1045,10 +1045,171 @@ void ToolRuntime::record_kv_pre_prefill(bool aborted) {
 }
 
 bool ToolRuntime::is_speculatable_readonly_tool(const std::string& name) const {
+    if (!cfg_.safety_gate_path.empty()) {
+        // When a custom external safety gate is configured, avoid speculative execution
+        // of tools whose policy might dynamically deny or require approval.
+        return false;
+    }
     if (name == "read_file" || name == "list_dir" || name == "search_files") return cfg_.enable_local_tools;
     if (name == "web_fetch" || name == "web_search") return cfg_.enable_web_tools;
     if (name == "write_file" || name == "edit_file" || name == "run_shell") return false;
     return cfg_.enable_mcp && mcp_ && mcp_->is_read_only_tool(name);
+}
+
+SafetyGateVerdict run_safety_gate_process(const std::string& gate_path,
+                                          const std::string& tool_name,
+                                          const JsonObject& args,
+                                          const std::string& workdir,
+                                          const std::string& category,
+                                          uint32_t timeout_ms) {
+    SafetyGateVerdict v;
+    v.ok = false;
+    v.decision = "deny";
+#if defined(_WIN32)
+    (void)gate_path; (void)tool_name; (void)args; (void)workdir; (void)category; (void)timeout_ms;
+    v.reason = "External safety gate is not supported on Windows.";
+    return v;
+#else
+    if (gate_path.empty()) {
+        v.ok = true;
+        v.decision = "allow";
+        return v;
+    }
+
+    JsonObject payload;
+    payload["tool"] = tool_name;
+    payload["category"] = category;
+    payload["workdir"] = workdir;
+    payload["arguments"] = args;
+    const std::string req_json = JsonValue(std::move(payload)).dump() + "\n";
+
+    std::string ext = std::filesystem::path(gate_path).extension().string();
+    std::string ext_low = to_lower_ascii(ext);
+    std::vector<std::string> argv_s;
+    if (ext_low == ".mjs" || ext_low == ".js" || ext_low == ".cjs") {
+        argv_s.push_back("node");
+    } else if (ext_low == ".py") {
+        argv_s.push_back("python3");
+    } else if (ext_low == ".sh") {
+        argv_s.push_back("sh");
+    }
+    argv_s.push_back(gate_path);
+
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
+        if (in_pipe[0] >= 0) ::close(in_pipe[0]);
+        if (in_pipe[1] >= 0) ::close(in_pipe[1]);
+        v.reason = "Safety gate pipe() failed (fail-closed).";
+        return v;
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        v.reason = "Safety gate fork() failed (fail-closed).";
+        return v;
+    }
+    if (pid == 0) {
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::close(in_pipe[0]);
+        ::close(out_pipe[1]);
+        std::vector<char*> cargv;
+        cargv.reserve(argv_s.size() + 1);
+        for (auto& s : argv_s) cargv.push_back(s.data());
+        cargv.push_back(nullptr);
+        ::execvp(cargv[0], cargv.data());
+        ::_exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+
+    size_t written = 0;
+    while (written < req_json.size()) {
+        ssize_t nw = ::write(in_pipe[1], req_json.data() + written, req_json.size() - written);
+        if (nw <= 0) {
+            if (nw < 0 && errno == EINTR) continue;
+            break;
+        }
+        written += static_cast<size_t>(nw);
+    }
+    ::close(in_pipe[1]);
+
+    std::string stdout_buf;
+    const uint32_t limit_ms = (timeout_ms > 0) ? timeout_ms : 5000u;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+    int status = 0;
+    bool exited = false;
+    bool timed_out = false;
+    char tmp[1024];
+    while (!exited) {
+        struct pollfd pfd{};
+        pfd.fd = out_pipe[0];
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, 25) > 0 && (pfd.revents & POLLIN)) {
+            ssize_t nr = ::read(out_pipe[0], tmp, sizeof(tmp));
+            if (nr > 0 && stdout_buf.size() < 16384) stdout_buf.append(tmp, static_cast<size_t>(nr));
+        }
+        pid_t wp = ::waitpid(pid, &status, WNOHANG);
+        if (wp == pid || (wp < 0 && errno != EINTR)) {
+            exited = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+            break;
+        }
+    }
+    for (;;) {
+        ssize_t nr = ::read(out_pipe[0], tmp, sizeof(tmp));
+        if (nr <= 0) break;
+        if (stdout_buf.size() < 16384) stdout_buf.append(tmp, static_cast<size_t>(nr));
+    }
+    ::close(out_pipe[0]);
+
+    if (timed_out) {
+        v.reason = "Safety gate timed out (fail-closed).";
+        return v;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        v.reason = "Safety gate exited non-zero (fail-closed).";
+        return v;
+    }
+    try {
+        JsonValue parsed = JsonValue::parse(trim_ascii(stdout_buf));
+        if (!parsed.is_object()) {
+            v.reason = "Safety gate returned non-object JSON (fail-closed).";
+            return v;
+        }
+        std::string dec = to_lower_ascii(parsed.at_or_null("decision").as_string());
+        std::string reason = parsed.at_or_null("reason").as_string();
+        if (dec != "allow" && dec != "readonly" && dec != "require_approval" && dec != "deny") {
+            v.reason = "Safety gate returned unknown decision '" + dec + "' (fail-closed).";
+            return v;
+        }
+        v.ok = true;
+        v.decision = dec;
+        v.reason = reason;
+        return v;
+    } catch (const std::exception& e) {
+        v.reason = std::string("Safety gate returned invalid JSON (fail-closed): ") + e.what();
+        return v;
+    }
+#endif
+}
+
+SafetyGateVerdict ToolRuntime::evaluate_safety_gate(const std::string& name,
+                                                    const JsonObject& args,
+                                                    const std::string& category) const {
+    return run_safety_gate_process(
+        cfg_.safety_gate_path, name, args, cfg_.tools_workdir, category, cfg_.safety_gate_timeout_ms);
 }
 
 namespace {
@@ -1614,6 +1775,27 @@ ToolExecutionResult ToolRuntime::dispatch_tool_object(const std::string& name, c
     auto elapsed = [&t0]() -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
+
+    if (!cfg_.safety_gate_path.empty()) {
+        std::string cat = "unknown";
+        if (name == "web_fetch" || name == "web_search") cat = "web";
+        else if (name == "read_file" || name == "list_dir" || name == "search_files") cat = "local_read";
+        else if (name == "write_file" || name == "edit_file") cat = "local_write";
+        else if (name == "run_shell") cat = "local_exec";
+        else if (cfg_.enable_mcp && mcp_->has_tool(name)) cat = "mcp";
+
+        bool approved = false;
+        if (auto ap = args.find("_approved"); ap != args.end() && ap->second.as_bool(false)) {
+            approved = true;
+        }
+        SafetyGateVerdict verdict = evaluate_safety_gate(name, args, cat);
+        if (!verdict.ok || verdict.decision == "deny") {
+            return {false, "", "Blocked by safety gate: " + (verdict.reason.empty() ? "deny" : verdict.reason), 403, elapsed(), false};
+        }
+        if (verdict.decision == "require_approval" && !approved) {
+            return {false, "", "approval_required: " + (verdict.reason.empty() ? "explicit approval required" : verdict.reason), 403, elapsed(), false};
+        }
+    }
 
     if (name == "web_fetch") return exec_web_fetch(args);
     if (name == "web_search") return exec_web_search(args);

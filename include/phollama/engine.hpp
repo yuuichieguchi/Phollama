@@ -174,6 +174,38 @@ struct EngineLoadOptions {
     float kv_blend_recompute_ratio = 0.125f; // F8: fraction of each reused chunk recomputed (CacheBlend 10-15%)
     bool warmup = false;              // Run 1-token warmup pass on load
 
+    // Multimodal vision projector (llama.cpp libmtmd)
+    std::string mmproj_path;          // Explicit mmproj-*.gguf path (empty = auto-discover if vision_mode on/gpu/cpu)
+    std::string vision_mode = "auto"; // auto, on, off, gpu, cpu
+    int32_t image_min_tokens = 0;     // 0 = model metadata default
+    int32_t image_max_tokens = 0;     // 0 = model metadata default
+
+    // Multi-GPU layer/row splitting & role hints
+    std::string split_mode = "layer"; // none, layer, row
+    int32_t main_gpu = 0;
+    std::vector<int32_t> gpu_indices; // Optional subset of GPU device indices (--gpus 0,1)
+    std::string layer_split_spec;     // auto | <cut> | <c1,c2,...> (--layer-split)
+    std::vector<float> tensor_split;  // Explicit per-GPU fractions (--tensor-split)
+    bool enable_peer_device = false;  // Enable P2P/NVLink peer device hint (--peer-device)
+    uint32_t pipeline_windows = 1;    // Pipeline overlap windows for multi-GPU (--pipeline-windows)
+    int32_t prefill_gpu = -1;         // Optional GPU role hint for prefill (-1 = unset)
+    int32_t decode_gpu = -1;          // Optional GPU role hint for decode (-1 = unset)
+
+    // Tier preset & provider variant selector
+    std::string tier;                 // "", compact, balanced, ultra
+    std::string provider = "auto";    // auto, unsloth, official, bartowski, mlx
+
+    // Active long-context KV / session spill storage
+    std::string kv_spill_dir;         // Directory for active evicted session KV snapshots (empty = disabled)
+    size_t kv_spill_max_mib = 4096;   // Max disk bytes for KV spill store in MiB
+
+    // Co-activation expert prefetching & adaptive MoE/prefill controls
+    bool moe_adapt_mid = false;              // Adaptive swap tuning at mid VRAM cache occupancy (15-65%)
+    float moe_arena_pin_gib = 0.0f;          // Optional pinned RAM arena cap in GiB (0 = default)
+    bool moe_coactivation_prefetch = true;   // Track & persist MoE expert co-activation profiles (.phca)
+    std::string moe_coactivation_path;       // Optional explicit .phca profile path
+    uint32_t prefill_skip_tail_layers = 0;   // Opt-in hint to skip unused tail layers on long prefills
+
     // On-the-fly load-time weight merging (Pattern 1)
     std::vector<std::string> weight_merge_sources; // If size() >= 2, merge these models on the fly at load time
     std::vector<float> weight_merge_weights;       // Per-source weights for linear merge (empty = uniform 1/N)
@@ -253,6 +285,14 @@ public:
         return false;
     }
 
+    virtual bool supports_vision() const { return false; }
+
+    virtual GenerationResult generate_multimodal(
+        const std::string& prompt_text,
+        const std::vector<MediaAttachment>& media,
+        const SamplingParams& params,
+        const std::function<bool(uint32_t, std::string_view)>& on_token = nullptr) const;
+
     virtual bool uses_chat_orchestration() const { return false; }
 
     virtual GenerationResult generate_chat(
@@ -278,7 +318,26 @@ ModelFormat detect_model_format(const std::string& path);
 ModelMetadata probe_model_metadata(const std::string& path, const std::string& alias = "");
 std::unique_ptr<InferenceEngine> load_engine(const std::string& path, const EngineLoadOptions& opts = {});
 std::vector<std::string> supported_backends();
+std::vector<std::string> supported_capabilities();
 bool has_llamacpp_backend();
+
+// Parse `--layer-split` spec ("auto", "24", or "11,24,36") into normalized per-GPU fractions.
+bool parse_layer_split_spec(const std::string& spec,
+                            int32_t n_layers,
+                            size_t n_gpus,
+                            std::vector<float>& out_fractions,
+                            std::string& err_out);
+
+// Apply a named tier preset ("compact", "balanced", "ultra") to EngineLoadOptions
+// without overwriting fields explicitly supplied by the user.
+bool apply_tier_preset(const std::string& tier,
+                       EngineLoadOptions& opts,
+                       bool moe_quant_explicit,
+                       bool dense_quant_explicit,
+                       bool cache_k_explicit,
+                       bool cache_v_explicit,
+                       bool moe_cache_aware_explicit,
+                       std::string& err_out);
 
 std::string format_bytes_human(size_t bytes);
 

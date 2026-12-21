@@ -652,6 +652,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     <div class="controls">
       <select id="modelSelect" title="Select active model"><option value="">Loading models…</option></select>
       <button id="toolsBtn" title="Tools &amp; MCP settings">Tools</button>
+      <button id="compactBtn" title="Compact earlier conversation messages">Compact</button>
+      <button id="workspaceBtn" title="Toggle Workspace &amp; Deliverables sidebar">Workspace</button>
       <button id="arenaBtn" title="Compare 2 models side-by-side on the same prompt">Arena</button>
       <button id="fusionBtn" title="Combine multiple models (Weight Merge, Logit/Proxy Tuning, Think Relay, MoA)">Fusion</button>
       <button id="modelsBtn" title="Browse curated models, check RAM fit, and pull directly">Models</button>
@@ -697,16 +699,36 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       </div>
       <div class="messages" id="messages"></div>
       <div class="attach-bar" id="attachBar"></div>
+      <div id="undoRewindBar" style="display:none;align-items:center;gap:10px;padding:6px 14px;background:var(--panel2);border-top:1px solid var(--border);font-size:12px">
+        <span>Conversation rewound.</span>
+        <button id="undoRewindBtn" class="sm">Undo Rewind</button>
+      </div>
       <div class="composer">
         <div class="composer-box">
           <input type="file" id="fileInput" multiple style="display:none">
-          <button id="attachBtn" class="icon-btn" title="Attach code/text files (or drag & drop)">+</button>
+          <button id="attachBtn" class="icon-btn" title="Attach code/text/image files (or drag & drop)">+</button>
+          <select id="voiceLang" title="Voice dictation language" style="font-size:11px;max-width:74px;padding:2px 4px">
+            <option value="">auto</option>
+            <option value="en-US">en-US</option>
+            <option value="ja-JP">ja-JP</option>
+            <option value="zh-CN">zh-CN</option>
+          </select>
+          <button id="micBtn" class="icon-btn" title="Voice dictation (Web Speech API)">Mic</button>
           <textarea id="prompt" rows="1" placeholder="Message Phollama…"></textarea>
           <button id="sendBtn" class="primary send-btn">Send</button>
           <button id="stopBtn" class="danger send-btn" style="display:none">Stop</button>
         </div>
       </div>
     </section>
+
+    <aside id="workspaceSidebar" style="display:none;width:260px;min-width:220px;border-left:1px solid var(--border);background:var(--panel);padding:10px;overflow-y:auto;font-size:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <b>Workspace &amp; Deliverables</b>
+        <button id="refreshWorkspaceBtn" class="sm">Refresh</button>
+      </div>
+      <div id="workspaceFilesList" style="display:grid;gap:4px"></div>
+      <div id="workspacePreview" style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;max-height:320px;overflow:auto"></div>
+    </aside>
 
     <section class="preview-pane" id="previewPane">
       <div class="preview-head">
@@ -841,6 +863,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <div id="browserToolsList"></div>
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Server Tools (Web Search/Fetch &amp; Local Workspace)</div>
       <div id="serverToolsList"></div>
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Local Skills (SKILL.md)</div>
+      <div id="localSkillsList" style="font-size:12px;color:var(--muted)">Loading…</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;font-size:12px">
+        <label><input type="checkbox" id="autoCompactChk"> Auto-compact</label>
+        <label>Compaction effort:
+          <select id="compactEffortSel">
+            <option value="off">off</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+      </div>
     </div>
 
     <div class="tab-panel" id="tabPanel-mcp">
@@ -1370,6 +1405,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
   function saveThreads() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(threads)); } catch (_) {}
+    const cur = activeThread();
+    if (cur && cur.id) {
+      fetch('/v1/sessions', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          id: String(cur.id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96),
+          title: cur.title || 'Chat',
+          model: $('modelSelect') ? $('modelSelect').value : '',
+          messages: (cur.messages || []).map(m => ({role: m.role, content: m.content || ''}))
+        })
+      }).catch(() => {});
+    }
   }
   function activeThread() {
     return threads.find(t => t.id === activeThreadId) || threads[0];
@@ -1825,18 +1873,49 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (m.role === 'user') {
         const editB = document.createElement('button');
         editB.className = 'sm';
-        editB.textContent = 'Edit';
+        editB.textContent = 'Rewind';
+        editB.title = 'Rewind conversation to this message';
         editB.onclick = () => {
           if (aborters.length) return;
+          window._rewindSnapshot = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
           promptEl.value = m.content || '';
           autoResizePrompt();
           th.messages = th.messages.slice(0, idx);
           saveThreads();
           renderMessages();
+          const bar = $('undoRewindBar');
+          if (bar) {
+            bar.style.display = 'flex';
+            clearTimeout(window._rewindTimer);
+            window._rewindTimer = setTimeout(() => { bar.style.display = 'none'; window._rewindSnapshot = null; }, 12000);
+          }
           promptEl.focus();
         };
         right.appendChild(editB);
-      } else if (idx === th.messages.length - 1) {
+      }
+      const branchB = document.createElement('button');
+      branchB.className = 'sm';
+      branchB.textContent = 'Branch';
+      branchB.title = 'Branch into a new conversation from this message';
+      branchB.onclick = async () => {
+        if (aborters.length) return;
+        const safeId = String(th.id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+        const branchedMsgs = JSON.parse(JSON.stringify(th.messages.slice(0, idx + 1)));
+        const newTitle = 'Branch of ' + (th.title || 'Chat');
+        let newId = 'branch_' + Date.now();
+        try {
+          await fetch('/v1/sessions', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({id: safeId, title: th.title || 'Chat', messages: th.messages.map(x => ({role: x.role, content: x.content || ''}))})});
+          const br = await fetch('/v1/sessions/' + encodeURIComponent(safeId) + '/branch', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({at_index: idx, title: newTitle})});
+          if (br.ok) { const bj = await br.json(); if (bj && bj.id) newId = bj.id; }
+        } catch (_) {}
+        threads.unshift({id: newId, title: newTitle, messages: branchedMsgs});
+        activeThreadId = newId;
+        saveThreads();
+        renderThreads();
+        renderMessages();
+      };
+      right.appendChild(branchB);
+      if (m.role !== 'user' && idx === th.messages.length - 1) {
         const regenB = document.createElement('button');
         regenB.className = 'sm';
         regenB.textContent = 'Regenerate';
@@ -1856,7 +1935,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const body = document.createElement('div');
       body.className = 'msg-body';
       const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
-      if (m.role === 'user') body.textContent = m.content || '';
+      if (m.role === 'user') {
+        body.textContent = m.content || '';
+        if (Array.isArray(m.images) && m.images.length) {
+          const ig = document.createElement('div');
+          ig.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:6px';
+          m.images.forEach(imgUrl => {
+            const im = document.createElement('img');
+            im.src = imgUrl;
+            im.style.cssText = 'max-width:220px;max-height:180px;border-radius:6px;border:1px solid var(--border)';
+            ig.appendChild(im);
+          });
+          body.appendChild(ig);
+        }
+      }
       else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
       el.appendChild(head);
       el.appendChild(body);
@@ -1879,7 +1971,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     attachments.forEach((a, i) => {
       const chip = document.createElement('span');
       chip.className = 'attach-chip';
-      chip.innerHTML = `<span>${esc(a.name)} (${Math.max(1, Math.round(a.content.length / 1024))} KB)</span>`;
+      if (a.isImage && a.dataUrl) {
+        const img = document.createElement('img');
+        img.src = a.dataUrl;
+        img.style.cssText = 'width:24px;height:24px;object-fit:cover;border-radius:4px;margin-right:6px;vertical-align:middle';
+        chip.appendChild(img);
+        const sp = document.createElement('span');
+        sp.textContent = a.name;
+        chip.appendChild(sp);
+      } else {
+        chip.innerHTML = `<span>${esc(a.name)} (${Math.max(1, Math.round((a.content || '').length / 1024))} KB)</span>`;
+      }
       const x = document.createElement('button');
       x.className = 'sm';
       x.style.border = 'none';
@@ -1893,13 +1995,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   function handleFiles(fileList) {
     Array.from(fileList || []).forEach(f => {
-      if (f.size > 512 * 1024) { alert(f.name + ' is larger than 512 KB'); return; }
+      const isImg = /^image\//i.test(f.type || '') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
+      const limit = isImg ? (8 * 1024 * 1024) : (512 * 1024);
+      if (f.size > limit) { alert(f.name + ' exceeds size limit'); return; }
       const reader = new FileReader();
       reader.onload = () => {
-        attachments.push({name: f.name, content: String(reader.result || '')});
+        if (isImg) {
+          attachments.push({name: f.name, isImage: true, dataUrl: String(reader.result || ''), content: ''});
+        } else {
+          attachments.push({name: f.name, isImage: false, content: String(reader.result || '')});
+        }
         renderAttachments();
       };
-      reader.readAsText(f);
+      if (isImg) reader.readAsDataURL(f);
+      else reader.readAsText(f);
     });
   }
 
@@ -1909,7 +2018,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     if (sp) msgs.push({role: 'system', content: sp});
     th.messages.forEach(m => {
       if (m.role === 'user') {
-        msgs.push({role: 'user', content: m.content || ''});
+        if (Array.isArray(m.images) && m.images.length) {
+          const parts = [];
+          if (m.content) parts.push({type: 'text', text: m.content});
+          m.images.forEach(u => parts.push({type: 'image_url', image_url: {url: u}}));
+          msgs.push({role: 'user', content: parts});
+        } else {
+          msgs.push({role: 'user', content: m.content || ''});
+        }
       } else if (m.role === 'assistant') {
         const out = {role: 'assistant', content: m.content || ''};
         if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
@@ -2275,21 +2391,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       return;
     }
     const th = activeThread();
+    const textAtts = attachments.filter(a => !a.isImage);
+    const imgAtts = attachments.filter(a => a.isImage && a.dataUrl).map(a => a.dataUrl);
     if (attachments.length) {
       if (!Array.isArray(th.attachedFiles)) th.attachedFiles = [];
-      attachments.forEach(a => th.attachedFiles.push({name: a.name, content: a.content}));
-      const filesBlock = attachments.map(a => `[Attached file: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``).join('\n\n');
-      text = text ? (filesBlock + '\n\n' + text) : filesBlock;
+      textAtts.forEach(a => th.attachedFiles.push({name: a.name, content: a.content}));
+      if (textAtts.length) {
+        const filesBlock = textAtts.map(a => `[Attached file: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``).join('\n\n');
+        text = text ? (filesBlock + '\n\n' + text) : filesBlock;
+      }
       attachments = [];
       renderAttachments();
     }
     promptEl.value = '';
     promptEl.style.height = '34px';
     if (!th.messages.length) {
-      th.title = text.replace(/\s+/g, ' ').slice(0, 36);
+      th.title = (text || 'Image prompt').replace(/\s+/g, ' ').slice(0, 36);
       renderThreads();
     }
-    th.messages.push({role: 'user', content: text});
+    const umsg = {role: 'user', content: text};
+    if (imgAtts.length) umsg.images = imgAtts;
+    th.messages.push(umsg);
     saveThreads();
     renderMessages();
     await runCompletion();
@@ -2673,6 +2795,133 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   $('attachBtn').onclick = () => $('fileInput').click();
   $('fileInput').onchange = e => { handleFiles(e.target.files); e.target.value = ''; };
+
+  // Undo Rewind handler
+  if ($('undoRewindBtn')) {
+    $('undoRewindBtn').onclick = () => {
+      const snap = window._rewindSnapshot;
+      if (snap) {
+        const th = threads.find(t => t.id === snap.threadId);
+        if (th) { th.messages = snap.messages; saveThreads(); renderMessages(); }
+        window._rewindSnapshot = null;
+      }
+      if ($('undoRewindBar')) $('undoRewindBar').style.display = 'none';
+    };
+  }
+
+  // Voice dictation (Web Speech API)
+  let _speechRec = null;
+  if ($('micBtn')) {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      $('micBtn').disabled = true;
+      $('micBtn').title = 'Voice dictation unavailable in this browser';
+    } else {
+      $('micBtn').onclick = () => {
+        if (_speechRec) { try { _speechRec.stop(); } catch (_) {} _speechRec = null; $('micBtn').textContent = 'Mic'; return; }
+        _speechRec = new SR();
+        _speechRec.interimResults = true;
+        _speechRec.continuous = false;
+        const lang = $('voiceLang') ? $('voiceLang').value : '';
+        if (lang) _speechRec.lang = lang;
+        const base = promptEl.value;
+        $('micBtn').textContent = 'Rec';
+        _speechRec.onresult = ev => {
+          let transcript = '';
+          for (let i = 0; i < ev.results.length; i++) transcript += ev.results[i][0].transcript;
+          promptEl.value = (base ? (base + ' ') : '') + transcript;
+          autoResizePrompt();
+        };
+        _speechRec.onend = () => { _speechRec = null; $('micBtn').textContent = 'Mic'; };
+        _speechRec.onerror = () => { _speechRec = null; $('micBtn').textContent = 'Mic'; };
+        try { _speechRec.start(); } catch (_) { _speechRec = null; $('micBtn').textContent = 'Mic'; }
+      };
+    }
+  }
+
+  // Compact button
+  if ($('compactBtn')) {
+    $('compactBtn').onclick = async () => {
+      const th = activeThread();
+      if (!th || !th.messages || th.messages.length < 3) { alert('Conversation is too short to compact.'); return; }
+      const effort = $('compactEffortSel') ? $('compactEffortSel').value : 'off';
+      $('compactBtn').textContent = 'Compacting…';
+      try {
+        const r = await fetch('/v1/compact', {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            model: $('modelSelect').value,
+            messages: th.messages.map(m => ({role: m.role, content: m.content || ''})),
+            keep_recent: 4,
+            reasoning_effort: effort
+          })
+        });
+        if (r.ok) {
+          const j = await r.json();
+          if (Array.isArray(j.messages)) { th.messages = j.messages; saveThreads(); renderMessages(); }
+        }
+      } catch (_) {}
+      $('compactBtn').textContent = 'Compact';
+    };
+  }
+
+  // Workspace & Deliverables sidebar
+  async function refreshWorkspaceSidebar() {
+    const list = $('workspaceFilesList');
+    const prev = $('workspacePreview');
+    if (!list) return;
+    list.innerHTML = '<span style="color:var(--muted)">Loading…</span>';
+    try {
+      const r = await fetch('/v1/workspace/files', {headers: apiHeaders()});
+      const j = await r.json();
+      const files = Array.isArray(j.files) ? j.files : [];
+      list.innerHTML = '';
+      if (!files.length) { list.innerHTML = '<span style="color:var(--muted)">No files or artifacts.</span>'; return; }
+      files.forEach(f => {
+        const btn = document.createElement('button');
+        btn.className = 'sm';
+        btn.style.textAlign = 'left';
+        btn.textContent = (f.kind === 'image' ? '[img] ' : '') + f.path;
+        btn.onclick = async () => {
+          if (f.kind === 'image' && f.url) {
+            prev.innerHTML = `<img src="${esc(f.url)}" style="max-width:100%;border-radius:6px">`;
+          } else {
+            const fr = await fetch('/v1/workspace/file?path=' + encodeURIComponent(f.path), {headers: apiHeaders()});
+            prev.textContent = fr.ok ? (await fr.text()).slice(0, 8000) : 'Failed to load file';
+          }
+        };
+        list.appendChild(btn);
+      });
+    } catch (_) { list.innerHTML = '<span style="color:var(--muted)">Unavailable</span>'; }
+  }
+  if ($('workspaceBtn')) {
+    $('workspaceBtn').onclick = () => {
+      const sb = $('workspaceSidebar');
+      const show = sb.style.display === 'none';
+      sb.style.display = show ? 'block' : 'none';
+      if (show) refreshWorkspaceSidebar();
+    };
+  }
+  if ($('refreshWorkspaceBtn')) $('refreshWorkspaceBtn').onclick = refreshWorkspaceSidebar;
+
+  // Load local skills list in Tools modal
+  async function refreshSkillsList() {
+    const el = $('localSkillsList');
+    if (!el) return;
+    try {
+      const r = await fetch('/v1/skills', {headers: apiHeaders()});
+      const j = await r.json();
+      const skills = Array.isArray(j.skills) ? j.skills : [];
+      el.innerHTML = skills.length
+        ? skills.map(sk => `<div><b>${esc(sk.name)}</b>: ${esc(sk.description || '')}</div>`).join('')
+        : 'No SKILL.md files loaded.';
+    } catch (_) { el.textContent = 'Skills endpoint unavailable.'; }
+  }
+  if ($('toolsBtn')) {
+    const origToolsClick = $('toolsBtn').onclick;
+    $('toolsBtn').onclick = ev => { if (origToolsClick) origToolsClick(ev); refreshSkillsList(); };
+  }
   const chatPane = $('chatPane');
   chatPane.addEventListener('dragover', e => { e.preventDefault(); $('dropOverlay').classList.add('show'); });
   chatPane.addEventListener('dragleave', e => { if (e.target === $('dropOverlay')) $('dropOverlay').classList.remove('show'); });

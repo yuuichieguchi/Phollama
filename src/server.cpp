@@ -2,11 +2,14 @@
 #include "phollama/catalog.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
+#include "phollama/image_gen.hpp"
 #include "phollama/json.hpp"
 #include "phollama/mcp.hpp"
 #include "phollama/model_chat_profile.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/security.hpp"
+#include "phollama/sessions.hpp"
+#include "phollama/skills.hpp"
 #include "phollama/tools.hpp"
 #include "phollama/updater.hpp"
 #include "phollama/version.hpp"
@@ -23,6 +26,8 @@
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -609,7 +614,21 @@ std::shared_ptr<InferenceEngine> acquire_engine_with_fallback(ModelRegistry& reg
     }
 }
 
-std::string extract_message_text(const JsonValue& content_val) {
+bool parse_data_uri_media(const std::string& url, MediaAttachment& out) {
+    if (url.rfind("data:", 0) != 0) return false;
+    size_t comma = url.find(',');
+    if (comma == std::string::npos) return false;
+    std::string meta = url.substr(5, comma - 5);
+    size_t semi = meta.find(';');
+    if (semi == std::string::npos || meta.substr(semi).find("base64") == std::string::npos) {
+        return false;
+    }
+    out.mime_type = meta.substr(0, semi);
+    return base64_decode(url.substr(comma + 1), out.bytes) && !out.bytes.empty();
+}
+
+std::string extract_message_text_and_media(const JsonValue& content_val,
+                                           std::vector<MediaAttachment>* media_out) {
     if (content_val.is_string()) return content_val.as_string();
     if (content_val.is_array()) {
         std::string out;
@@ -620,12 +639,161 @@ std::string extract_message_text(const JsonValue& content_val) {
                 std::string ptype = part.at_or_null("type").as_string();
                 if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
                     out += part.at_or_null("text").as_string();
+                } else if (ptype == "image_url" && media_out) {
+                    const auto& iu = part.at_or_null("image_url");
+                    std::string url = iu.is_object() ? iu.at_or_null("url").as_string()
+                                                     : (iu.is_string() ? iu.as_string() : "");
+                    MediaAttachment ma;
+                    if (parse_data_uri_media(url, ma)) {
+                        media_out->push_back(std::move(ma));
+                        out += "<__media__>";
+                    }
+                } else if (ptype == "image" && media_out) {
+                    const auto& src = part.at_or_null("source");
+                    if (src.is_object() && src.at_or_null("type").as_string() == "base64") {
+                        MediaAttachment ma;
+                        ma.mime_type = src.at_or_null("media_type").as_string_or("image/png");
+                        if (base64_decode(src.at_or_null("data").as_string(), ma.bytes) && !ma.bytes.empty()) {
+                            media_out->push_back(std::move(ma));
+                            out += "<__media__>";
+                        }
+                    }
                 }
             }
         }
         return out;
     }
     return "";
+}
+
+std::string extract_message_text(const JsonValue& content_val) {
+    return extract_message_text_and_media(content_val, nullptr);
+}
+
+int32_t compaction_effort_to_budget(const std::string& effort) {
+    std::string e = to_lower(effort);
+    if (e == "off" || e == "none" || e == "0") return 0;
+    if (e == "low") return 256;
+    if (e == "medium") return 1024;
+    if (e == "high") return 4096;
+    return 0;
+}
+
+std::string query_param_value(const std::string& query, const std::string& key) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string pair = query.substr(pos, (amp == std::string::npos) ? std::string::npos : (amp - pos));
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos && pair.substr(0, eq) == key) {
+            std::string raw = pair.substr(eq + 1);
+            std::string decoded;
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (raw[i] == '+') {
+                    decoded.push_back(' ');
+                } else if (raw[i] == '%' && i + 2 < raw.size()) {
+                    try {
+                        int val = std::stoi(raw.substr(i + 1, 2), nullptr, 16);
+                        decoded.push_back(static_cast<char>(val));
+                        i += 2;
+                    } catch (...) {
+                        decoded.push_back(raw[i]);
+                    }
+                } else {
+                    decoded.push_back(raw[i]);
+                }
+            }
+            return decoded;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return "";
+}
+
+std::string mime_type_for_extension(const std::string& path) {
+    std::string low = to_lower(path);
+    auto ends = [&](const char* suf) {
+        size_t n = std::strlen(suf);
+        return low.size() >= n && low.compare(low.size() - n, n, suf) == 0;
+    };
+    if (ends(".png")) return "image/png";
+    if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
+    if (ends(".webp")) return "image/webp";
+    if (ends(".gif")) return "image/gif";
+    if (ends(".svg")) return "image/svg+xml";
+    if (ends(".html") || ends(".htm")) return "text/html; charset=utf-8";
+    if (ends(".json")) return "application/json; charset=utf-8";
+    if (ends(".md")) return "text/markdown; charset=utf-8";
+    return "text/plain; charset=utf-8";
+}
+
+bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
+                        const std::vector<ChatMessage>& messages,
+                        size_t keep_recent,
+                        const std::string& effort,
+                        uint32_t max_summary_tokens,
+                        std::vector<ChatMessage>& out_compacted,
+                        std::string& out_summary,
+                        size_t& out_orig_tokens,
+                        size_t& out_comp_tokens) {
+    out_compacted.clear();
+    out_summary.clear();
+    out_orig_tokens = 0;
+    out_comp_tokens = 0;
+    if (!engine || messages.empty()) return false;
+
+    const std::string orig_fmt = engine->format_chat(messages, {}, false);
+    out_orig_tokens = engine->tokenize(orig_fmt, false).size();
+
+    size_t sys_end = 0;
+    while (sys_end < messages.size() && messages[sys_end].role == "system") ++sys_end;
+    const size_t tail_start = (messages.size() > sys_end + keep_recent)
+                                  ? (messages.size() - keep_recent)
+                                  : messages.size();
+    if (tail_start <= sys_end) {
+        out_compacted = messages;
+        out_comp_tokens = out_orig_tokens;
+        return true;
+    }
+
+    std::ostringstream hist;
+    for (size_t i = sys_end; i < tail_start; ++i) {
+        hist << messages[i].role << ": " << messages[i].content << "\n";
+    }
+    std::string hist_str = hist.str();
+    if (hist_str.size() > 16000) hist_str.resize(16000);
+
+    std::vector<ChatMessage> sum_msgs;
+    sum_msgs.push_back({"system", "Summarize the earlier conversation accurately and concisely, preserving key facts, decisions, file paths, and open tasks.", "", {}, {}});
+    sum_msgs.push_back({"user", "Conversation to summarize:\n\n" + hist_str, "", {}, {}});
+
+    SamplingParams csp;
+    csp.temperature = 0.0f;
+    csp.max_tokens = std::max<uint32_t>(64u, max_summary_tokens);
+    csp.reasoning_budget_tokens = compaction_effort_to_budget(effort);
+
+    GenerationResult gres;
+    try {
+        gres = engine->generate_chat(sum_msgs, {}, csp);
+        ParsedAssistantReply parsed = engine->parse_assistant_output(gres.text);
+        out_summary = parsed.content.empty() ? gres.text : parsed.content;
+    } catch (...) {
+        // Fallback deterministic truncation summary if generation fails
+        out_summary = "Summary of " + std::to_string(tail_start - sys_end) + " earlier messages: " +
+                      hist_str.substr(0, std::min<size_t>(512, hist_str.size()));
+    }
+
+    for (size_t i = 0; i < sys_end; ++i) out_compacted.push_back(messages[i]);
+    ChatMessage sm;
+    sm.role = "system";
+    sm.content = "[Compacted conversation summary]\n" + out_summary;
+    out_compacted.push_back(std::move(sm));
+    for (size_t i = tail_start; i < messages.size(); ++i) out_compacted.push_back(messages[i]);
+
+    const std::string comp_fmt = engine->format_chat(out_compacted, {}, false);
+    out_comp_tokens = engine->tokenize(comp_fmt, false).size();
+    return true;
 }
 
 JsonObject make_photon_metrics_json(const GenerationStats& st) {
@@ -1862,6 +2030,21 @@ void parse_anthropic_request_payload(const JsonValue& body_json,
                 std::string btype = blk.at_or_null("type").as_string();
                 if (btype == "text") {
                     pending_user_text += blk.at_or_null("text").as_string();
+                } else if (btype == "image") {
+                    const JsonValue& src = blk.at_or_null("source");
+                    if (src.is_object() && src.at_or_null("type").as_string() == "base64") {
+                        MediaAttachment ma;
+                        ma.mime_type = src.at_or_null("media_type").as_string_or("image/png");
+                        if (base64_decode(src.at_or_null("data").as_string(), ma.bytes) && !ma.bytes.empty()) {
+                            flush_user_text();
+                            ChatMessage img_cm;
+                            img_cm.role = "user";
+                            img_cm.content = "<__media__>";
+                            img_cm.media.push_back(std::move(ma));
+                            messages_out.push_back(std::move(img_cm));
+                            emitted_any_for_turn = true;
+                        }
+                    }
                 } else if (btype == "tool_result") {
                     flush_user_text();
                     std::string tool_use_id = blk.at_or_null("tool_use_id").as_string();
@@ -2220,10 +2403,14 @@ HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
     : registry_(registry),
       cfg_(normalize_server_config(std::move(cfg))),
       start_time_(std::chrono::steady_clock::now()),
-      tool_runtime_(std::make_unique<ToolRuntime>(cfg_)) {
+      tool_runtime_(std::make_unique<ToolRuntime>(cfg_)),
+      session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    if (cfg_.enable_skills) {
+        skill_catalog_.load_from_directories(default_skill_search_dirs(cfg_.skills_dir, cfg_.tools_workdir));
+    }
     init_wake_pipe();
 }
 
@@ -2232,10 +2419,14 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
       registry_(*owned_registry_),
       cfg_(normalize_server_config(std::move(cfg))),
       start_time_(std::chrono::steady_clock::now()),
-      tool_runtime_(std::make_unique<ToolRuntime>(cfg_)) {
+      tool_runtime_(std::make_unique<ToolRuntime>(cfg_)),
+      session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    if (cfg_.enable_skills) {
+        skill_catalog_.load_from_directories(default_skill_search_dirs(cfg_.skills_dir, cfg_.tools_workdir));
+    }
     init_wake_pipe();
     std::shared_ptr<InferenceEngine> non_owning(
         const_cast<PhotonEngine*>(&engine),
@@ -3169,6 +3360,8 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
         if (req.method == "GET" && (req.path == "/health" || req.path == "/ready")) {
             JsonArray backends;
             for (const auto& b : supported_backends()) backends.emplace_back(b);
+            JsonArray capabilities;
+            for (const auto& c : supported_capabilities()) capabilities.emplace_back(c);
 
             RegisteredModelInfo def_info;
             std::string def_id = registry_.default_model_id();
@@ -3191,6 +3384,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             h["git_sha"] = std::string(git_sha_string());
             h["uptime_sec"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
             h["backends"] = std::move(backends);
+            h["capabilities"] = std::move(capabilities);
             h["apis"] = std::move(apis);
             h["architecture"] = def_arch;
             h["model"] = def_id;
@@ -3272,6 +3466,339 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
         if (req.method == "GET" && req.path == "/v1/tools") {
             send_json_response(out_fd, 200, "OK", tool_runtime_->list_tools_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // ---- Skills catalog & matching ----
+        if (req.method == "GET" && req.path == "/v1/skills") {
+            send_json_response(out_fd, 200, "OK", skill_catalog_.to_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (req.method == "POST" && req.path == "/v1/skills/match") {
+            JsonValue bj;
+            try {
+                bj = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string q = bj.at_or_null("query").as_string();
+            const size_t top_k = static_cast<size_t>(std::clamp<int64_t>(bj.at_or_null("top_k").as_int(3), 1, 16));
+            auto matches = skill_catalog_.match(q, top_k);
+            JsonArray marr;
+            for (const auto& m : matches) {
+                JsonObject mo;
+                mo["id"] = m.skill.id;
+                mo["name"] = m.skill.name;
+                mo["description"] = m.skill.description;
+                mo["score"] = m.score;
+                mo["instructions"] = m.skill.instructions;
+                marr.emplace_back(std::move(mo));
+            }
+            JsonObject resp;
+            resp["matches"] = std::move(marr);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // ---- OpenAI-compatible Image Generation ----
+        if (req.method == "POST" && req.path == "/v1/images/generations") {
+            JsonValue bj;
+            try {
+                bj = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            ImageGenRequest ireq;
+            ireq.prompt = bj.at_or_null("prompt").as_string();
+            ireq.negative_prompt = bj.at_or_null("negative_prompt").as_string();
+            if (bj.at_or_null("size").is_string()) {
+                uint32_t w = 1024, h = 1024;
+                if (parse_image_size(bj.at_or_null("size").as_string(), w, h)) {
+                    ireq.width = w;
+                    ireq.height = h;
+                }
+            }
+            if (bj.at_or_null("n").is_number()) ireq.n = static_cast<uint32_t>(std::max<int64_t>(1, bj.at_or_null("n").as_int(1)));
+            if (bj.at_or_null("seed").is_number()) ireq.seed = bj.at_or_null("seed").as_int(-1);
+            if (bj.at_or_null("steps").is_number()) ireq.steps = static_cast<uint32_t>(std::max<int64_t>(1, bj.at_or_null("steps").as_int(0)));
+            if (bj.at_or_null("cfg_scale").is_number()) ireq.cfg_scale = static_cast<float>(bj.at_or_null("cfg_scale").as_double(-1.0));
+            if (bj.at_or_null("response_format").is_string()) ireq.response_format = bj.at_or_null("response_format").as_string();
+
+            ImageGenResult ires = generate_images_via_subprocess(cfg_.image_gen, ireq);
+            if (!ires.ok) {
+                const char* st_txt = (ires.http_status == 501) ? "Not Implemented"
+                                   : (ires.http_status == 400) ? "Bad Request"
+                                   : (ires.http_status == 504) ? "Gateway Timeout"
+                                                               : "Internal Server Error";
+                send_openai_error(out_fd, ires.http_status, st_txt, ires.error,
+                                  "server_error", "image_gen_error", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            JsonArray data;
+            for (const auto& item : ires.data) {
+                JsonObject o;
+                if (!item.b64_json.empty()) o["b64_json"] = item.b64_json;
+                if (!item.url.empty()) o["url"] = item.url;
+                o["revised_prompt"] = item.revised_prompt;
+                o["filename"] = item.filename;
+                o["seed"] = item.seed;
+                data.emplace_back(std::move(o));
+            }
+            JsonObject resp;
+            resp["created"] = ires.created;
+            resp["data"] = std::move(data);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // ---- Generated image artifacts ----
+        if (req.method == "GET" && req.path.rfind("/v1/artifacts/", 0) == 0) {
+            std::string fname = req.path.substr(std::strlen("/v1/artifacts/"));
+            if (!is_valid_artifact_filename(fname)) {
+                send_openai_error(out_fd, 400, "Bad Request", "Invalid artifact filename",
+                                  "invalid_request_error", "invalid_artifact", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::filesystem::path dir = cfg_.image_gen.output_dir.empty()
+                                            ? (std::filesystem::temp_directory_path() / "phollama-images")
+                                            : std::filesystem::path(cfg_.image_gen.output_dir);
+            std::filesystem::path full = dir / fname;
+            std::ifstream ifs(full, std::ios::binary);
+            if (!ifs) {
+                send_openai_error(out_fd, 404, "Not Found", "Artifact not found",
+                                  "invalid_request_error", "not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            send_raw_response(out_fd, 200, "OK", mime_type_for_extension(fname), oss.str(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // ---- Disk-persisted Sessions CRUD & Branching ----
+        if (req.method == "GET" && req.path == "/v1/sessions") {
+            auto list = session_store_->list_sessions();
+            JsonArray arr;
+            for (const auto& s : list) arr.emplace_back(session_summary_to_json(s));
+            JsonObject resp;
+            resp["sessions"] = std::move(arr);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (req.method == "POST" && req.path == "/v1/sessions") {
+            JsonValue bj;
+            try {
+                bj = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            SessionRecord rec = session_record_from_json(bj);
+            SessionRecord saved;
+            std::string serr;
+            if (!session_store_->save_session(std::move(rec), saved, serr)) {
+                send_openai_error(out_fd, 400, "Bad Request", serr,
+                                  "invalid_request_error", "session_save_failed", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            send_json_response(out_fd, 200, "OK", JsonValue(session_record_to_json(saved)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (req.path.rfind("/v1/sessions/", 0) == 0 && req.path != "/v1/sessions/compact") {
+            const std::string rest = req.path.substr(std::strlen("/v1/sessions/"));
+            const std::string branch_suf = "/branch";
+            if (req.method == "POST" && rest.size() > branch_suf.size() &&
+                rest.compare(rest.size() - branch_suf.size(), branch_suf.size(), branch_suf) == 0) {
+                const std::string src_id = rest.substr(0, rest.size() - branch_suf.size());
+                int64_t at_index = -1;
+                std::string new_title;
+                if (!req.body.empty()) {
+                    try {
+                        JsonValue bj = JsonValue::parse(req.body);
+                        if (bj.is_object()) {
+                            at_index = bj.at_or_null("at_index").as_int(-1);
+                            new_title = bj.at_or_null("title").as_string();
+                        }
+                    } catch (...) {
+                    }
+                }
+                SessionRecord branched;
+                std::string berr;
+                if (!session_store_->branch_session(src_id, at_index, new_title, branched, berr)) {
+                    send_openai_error(out_fd, 404, "Not Found", berr,
+                                      "invalid_request_error", "branch_failed", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                send_json_response(out_fd, 200, "OK", JsonValue(session_record_to_json(branched)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (req.method == "GET") {
+                SessionRecord rec;
+                if (!session_store_->get_session(rest, rec)) {
+                    send_openai_error(out_fd, 404, "Not Found", "Session not found",
+                                      "invalid_request_error", "not_found", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                send_json_response(out_fd, 200, "OK", JsonValue(session_record_to_json(rec)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (req.method == "DELETE") {
+                bool ok = session_store_->delete_session(rest);
+                JsonObject resp;
+                resp["deleted"] = ok;
+                resp["id"] = rest;
+                send_json_response(out_fd, ok ? 200 : 404, ok ? "OK" : "Not Found",
+                                   JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+        }
+
+        // ---- Context Compaction ----
+        if (req.method == "POST" && (req.path == "/v1/compact" || req.path == "/v1/sessions/compact")) {
+            JsonValue bj;
+            try {
+                bj = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::string req_model = bj.at_or_null("model").as_string();
+            std::shared_ptr<InferenceEngine> engine;
+            try {
+                engine = registry_.acquire(req_model);
+            } catch (const std::exception& e) {
+                send_model_acquire_error(out_fd, e, stay_alive);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::vector<ChatMessage> in_msgs;
+            const JsonValue& mval = bj.at_or_null("messages");
+            if (mval.is_array()) {
+                for (const auto& item : mval.as_array()) {
+                    if (!item.is_object()) continue;
+                    ChatMessage cm;
+                    cm.role = item.at_or_null("role").as_string_or("user");
+                    cm.content = extract_message_text(item.at_or_null("content"));
+                    in_msgs.push_back(std::move(cm));
+                }
+            }
+            if (in_msgs.empty()) {
+                send_openai_error(out_fd, 400, "Bad Request", "'messages' must be a non-empty array",
+                                  "invalid_request_error", "invalid_messages", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            size_t keep_recent = static_cast<size_t>(std::clamp<int64_t>(bj.at_or_null("keep_recent").as_int(4), 0, 64));
+            std::string effort = bj.at_or_null("reasoning_effort").as_string_or(cfg_.compaction_reasoning_effort);
+            uint32_t max_sum_toks = static_cast<uint32_t>(std::clamp<int64_t>(bj.at_or_null("max_summary_tokens").as_int(512), 64, 4096));
+
+            std::vector<ChatMessage> out_msgs;
+            std::string summary;
+            size_t orig_toks = 0, comp_toks = 0;
+            execute_compaction(engine, in_msgs, keep_recent, effort, max_sum_toks,
+                               out_msgs, summary, orig_toks, comp_toks);
+            JsonArray out_arr;
+            for (const auto& m : out_msgs) {
+                JsonObject mo;
+                mo["role"] = m.role;
+                mo["content"] = m.content;
+                out_arr.emplace_back(std::move(mo));
+            }
+            JsonObject resp;
+            resp["messages"] = std::move(out_arr);
+            resp["summary"] = std::move(summary);
+            resp["reasoning_effort"] = effort;
+            resp["original_messages"] = static_cast<int64_t>(in_msgs.size());
+            resp["compacted_messages"] = static_cast<int64_t>(out_msgs.size());
+            resp["original_tokens"] = static_cast<int64_t>(orig_toks);
+            resp["compacted_tokens"] = static_cast<int64_t>(comp_toks);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // ---- Workspace files & generated deliverables sidebar ----
+        if (req.method == "GET" && req.path == "/v1/workspace/files") {
+            JsonArray files_arr;
+            if (!cfg_.tools_workdir.empty()) {
+                for (const auto& rel : list_workspace_editable_files(cfg_.tools_workdir, 512, 4 * 1024 * 1024)) {
+                    JsonObject f;
+                    f["path"] = rel;
+                    f["source"] = "workspace";
+                    f["kind"] = "file";
+                    files_arr.emplace_back(std::move(f));
+                }
+            }
+            std::filesystem::path art_dir = cfg_.image_gen.output_dir.empty()
+                                                ? (std::filesystem::temp_directory_path() / "phollama-images")
+                                                : std::filesystem::path(cfg_.image_gen.output_dir);
+            std::error_code ec;
+            if (std::filesystem::exists(art_dir, ec) && std::filesystem::is_directory(art_dir, ec)) {
+                for (const auto& de : std::filesystem::directory_iterator(art_dir, ec)) {
+                    if (ec || !de.is_regular_file()) continue;
+                    std::string fn = de.path().filename().string();
+                    if (!is_valid_artifact_filename(fn)) continue;
+                    JsonObject f;
+                    f["path"] = fn;
+                    f["source"] = "artifact";
+                    f["kind"] = "image";
+                    f["url"] = "/v1/artifacts/" + fn;
+                    files_arr.emplace_back(std::move(f));
+                }
+            }
+            JsonObject resp;
+            resp["files"] = std::move(files_arr);
+            resp["workdir"] = cfg_.tools_workdir;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (req.method == "GET" && req.path == "/v1/workspace/file") {
+            std::string rel = query_param_value(req.query, "path");
+            if (rel.empty() || cfg_.tools_workdir.empty()) {
+                send_openai_error(out_fd, cfg_.tools_workdir.empty() ? 403 : 400,
+                                  cfg_.tools_workdir.empty() ? "Forbidden" : "Bad Request",
+                                  cfg_.tools_workdir.empty() ? "Workspace root not configured (--tools-root)" : "Missing query param 'path'",
+                                  "invalid_request_error", "workspace_error", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            std::string content, jerr;
+            uint64_t mtime = 0;
+            if (!read_workspace_text_file_exact(cfg_.tools_workdir, rel, content, &mtime, jerr, 2 * 1024 * 1024)) {
+                send_openai_error(out_fd, 404, "Not Found", jerr,
+                                  "invalid_request_error", "workspace_file_error", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            (void)mtime;
+            send_raw_response(out_fd, 200, "OK", mime_type_for_extension(rel), content, stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
         }
@@ -3886,9 +4413,15 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = is_orch
-                              ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
-                              : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    std::vector<MediaAttachment> anth_media;
+                    for (const auto& cm : messages) {
+                        for (const auto& ma : cm.media) anth_media.push_back(ma);
+                    }
+                    gen = !anth_media.empty()
+                              ? engine->generate_multimodal(prompt_str, anth_media, sp)
+                              : (is_orch
+                                     ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
+                                     : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled));
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -5031,12 +5564,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             std::vector<ChatMessage> messages;
+            std::vector<MediaAttachment> collected_media;
+            std::string last_user_query;
             for (const auto& item : msgs_val.as_array()) {
                 if (!item.is_object()) continue;
                 ChatMessage cm;
                 cm.role = item.at_or_null("role").as_string_or("user");
                 if (cm.role == "developer") cm.role = "system";
-                cm.content = extract_message_text(item.at_or_null("content"));
+                cm.content = extract_message_text_and_media(item.at_or_null("content"), &cm.media);
+                for (const auto& ma : cm.media) collected_media.push_back(ma);
+                if (cm.role == "user") last_user_query = cm.content;
                 if (cm.role == "assistant" && item.at_or_null("reasoning_content").is_string()) {
                     std::string rc = item.at_or_null("reasoning_content").as_string();
                     if (!rc.empty()) {
@@ -5048,6 +5585,19 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     cm.tool_calls = item.at_or_null("tool_calls").as_array();
                 }
                 messages.push_back(std::move(cm));
+            }
+            const bool has_media = !collected_media.empty();
+            const bool use_skills = body_json.at_or_null("x_enable_skills").as_bool(cfg_.auto_skills);
+            if (use_skills && skill_catalog_.size() > 0 && !last_user_query.empty()) {
+                auto matched_skills = skill_catalog_.match(last_user_query, 3);
+                if (!matched_skills.empty()) {
+                    std::string inj = skill_catalog_.format_system_injection(matched_skills);
+                    if (!messages.empty() && messages.front().role == "system") {
+                        messages.front().content += "\n\n" + inj;
+                    } else {
+                        messages.insert(messages.begin(), {"system", std::move(inj), "", {}, {}});
+                    }
+                }
             }
 
             JsonArray tools = normalize_tools_array(body_json.at_or_null("tools"));
@@ -5077,6 +5627,8 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                            .as_bool(true);
 
             const bool is_orch = engine->uses_chat_orchestration();
+            const bool req_auto_compact = body_json.at_or_null("x_auto_compact").as_bool(cfg_.auto_compact);
+            bool did_auto_compact = false;
             std::string prompt_str;
             std::vector<uint32_t> prompt_ids;
             if (!is_orch) {
@@ -5084,7 +5636,23 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 prepare_prompt_for_thinking(prompt_str, sp, engine.get());
                 prompt_ids = engine->tokenize(prompt_str, true);
 
-                if (prompt_ids.size() >= mmeta.max_context_tokens) {
+                if (req_auto_compact && !has_media && mmeta.max_context_tokens > 0 &&
+                    static_cast<double>(prompt_ids.size()) >=
+                        static_cast<double>(mmeta.max_context_tokens) * static_cast<double>(cfg_.compact_threshold)) {
+                    std::vector<ChatMessage> comp_msgs;
+                    std::string comp_sum;
+                    size_t ot = 0, ct = 0;
+                    if (execute_compaction(engine, messages, 4, cfg_.compaction_reasoning_effort, 512,
+                                           comp_msgs, comp_sum, ot, ct) && !comp_msgs.empty()) {
+                        messages = std::move(comp_msgs);
+                        prompt_str = engine->format_chat(messages, tools, true);
+                        prepare_prompt_for_thinking(prompt_str, sp, engine.get());
+                        prompt_ids = engine->tokenize(prompt_str, true);
+                        did_auto_compact = true;
+                    }
+                }
+
+                if (!has_media && prompt_ids.size() >= mmeta.max_context_tokens) {
                     send_openai_error(out_fd, 400, "Bad Request",
                                       "This session's prompt length (" + std::to_string(prompt_ids.size()) +
                                           ") exceeds the model's maximum context window (" +
@@ -5096,6 +5664,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             } else {
                 sp.prompt_opens_think = false;
             }
+            (void)did_auto_compact;
 
             int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             std::string completion_id = "chatcmpl-photon-" + std::to_string(created_ts);
@@ -5276,9 +5845,11 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = is_orch
-                              ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
-                              : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    gen = has_media
+                              ? engine->generate_multimodal(prompt_str, collected_media, sp)
+                              : (is_orch
+                                     ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
+                                     : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled));
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -5448,15 +6019,17 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             };
             GenerationResult gen;
             try {
-                gen = is_orch
-                          ? run_chat_engine_watched(
-                                *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
-                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                openai_stream_cb)
-                          : run_engine_watched(
-                                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                openai_stream_cb);
+                gen = has_media
+                          ? engine->generate_multimodal(prompt_str, collected_media, sp, openai_stream_cb)
+                          : (is_orch
+                                 ? run_chat_engine_watched(
+                                       *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                                       &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                       openai_stream_cb)
+                                 : run_engine_watched(
+                                       *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                                       &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                                       openai_stream_cb));
             } catch (const std::exception& e) {
                 JsonObject err_inner;
                 err_inner["message"] = std::string(e.what());
