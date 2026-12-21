@@ -1,4 +1,4 @@
-[English](platforms.md) · [日本語](../ja/platforms.md) · [简体中文](../zh-CN/platforms.md) | [README](../../README.md) / [Docs Index](README.md)
+[English](platforms.md) · [日本語](../ja/platforms.md) · [简体中文](../zh-CN/platforms.md) | [README](../../README.md) | [Docs Index](README.md)
 
 # Updating and other platforms
 

@@ -1,4 +1,4 @@
-[English](../en/usage.md) · [日本語](usage.md) · [简体中文](../zh-CN/usage.md) | [README](../../README.ja.md) / [ドキュメント一覧](README.md)
+[English](../en/usage.md) · [日本語](usage.md) · [简体中文](../zh-CN/usage.md) | [README](../../README.ja.md) | [ドキュメント一覧](README.md)
 
 # 使い方
 

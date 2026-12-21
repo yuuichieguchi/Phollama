@@ -1,4 +1,4 @@
-[English](../en/model-fusion.md) · [日本語](model-fusion.md) · [简体中文](../zh-CN/model-fusion.md) | [README](../../README.ja.md) / [ドキュメント一覧](README.md)
+[English](../en/model-fusion.md) · [日本語](model-fusion.md) · [简体中文](../zh-CN/model-fusion.md) | [README](../../README.ja.md) | [ドキュメント一覧](README.md)
 
 # モデルの合体（Model Fusion）
 

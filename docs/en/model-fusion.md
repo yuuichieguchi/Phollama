@@ -1,4 +1,4 @@
-[English](model-fusion.md) · [日本語](../ja/model-fusion.md) · [简体中文](../zh-CN/model-fusion.md) | [README](../../README.md) / [Docs Index](README.md)
+[English](model-fusion.md) · [日本語](../ja/model-fusion.md) · [简体中文](../zh-CN/model-fusion.md) | [README](../../README.md) | [Docs Index](README.md)
 
 # Model Fusion
 
