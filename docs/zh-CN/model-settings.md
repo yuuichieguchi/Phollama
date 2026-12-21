@@ -1,4 +1,4 @@
-[English](../en/model-settings.md) · [日本語](../ja/model-settings.md) · [简体中文](model-settings.md) | [← README](../../README.zh-CN.md) · [文档索引](README.md)
+[English](../en/model-settings.md) · [日本語](../ja/model-settings.md) · [简体中文](model-settings.md) | [README](../../README.zh-CN.md) / [文档索引](README.md)
 
 # 模型与内存设置
 

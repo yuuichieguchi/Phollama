@@ -1,4 +1,4 @@
-[English](../en/README.md) · [日本語](../ja/README.md) · [简体中文](README.md) | [← README](../../README.zh-CN.md)
+[English](../en/README.md) · [日本語](../ja/README.md) · [简体中文](README.md) | [README](../../README.zh-CN.md)
 
 # Phollama 文档
 

@@ -1,4 +1,4 @@
-[English](../en/model-fusion.md) · [日本語](../ja/model-fusion.md) · [简体中文](model-fusion.md) | [← README](../../README.zh-CN.md) · [文档索引](README.md)
+[English](../en/model-fusion.md) · [日本語](../ja/model-fusion.md) · [简体中文](model-fusion.md) | [README](../../README.zh-CN.md) / [文档索引](README.md)
 
 # 多模型融合（Model Fusion）
 

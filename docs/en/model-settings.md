@@ -1,4 +1,4 @@
-[English](model-settings.md) · [日本語](../ja/model-settings.md) · [简体中文](../zh-CN/model-settings.md) | [← README](../../README.md) · [Docs Index](README.md)
+[English](model-settings.md) · [日本語](../ja/model-settings.md) · [简体中文](../zh-CN/model-settings.md) | [README](../../README.md) / [Docs Index](README.md)
 
 # Model and memory settings
 

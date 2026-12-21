@@ -1,4 +1,4 @@
-[English](../en/platforms.md) · [日本語](../ja/platforms.md) · [简体中文](platforms.md) | [← README](../../README.zh-CN.md) · [文档索引](README.md)
+[English](../en/platforms.md) · [日本語](../ja/platforms.md) · [简体中文](platforms.md) | [README](../../README.zh-CN.md) / [文档索引](README.md)
 
 # 更新与其他平台
 
