@@ -525,12 +525,13 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 }
 .voice-banner{
   display:none;max-width:780px;width:100%;margin:0 auto 8px;
-  padding:6px 12px;border-radius:999px;
+  min-height:50px;padding:7px 8px 7px 15px;border-radius:18px;
   background:var(--danger-soft);border:1px solid rgba(255,69,58,.32);
   align-items:center;justify-content:space-between;gap:10px;
-  font-size:12px;color:var(--text);
+  font-size:12.5px;color:var(--text);
 }
 .voice-banner.show{display:flex}
+.voice-banner #voiceStopBtn{height:34px;padding:0 14px;border-radius:999px;font-size:12.5px}
 .voice-banner-left{display:flex;align-items:center;gap:8px;min-width:0}
 .voice-dot{
   width:8px;height:8px;border-radius:50%;background:var(--danger);flex-shrink:0;
@@ -538,20 +539,21 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
 }
 .undo-bar{
   display:none;max-width:780px;width:100%;margin:0 auto 8px;
-  padding:7px 12px;border-radius:11px;
+  min-height:50px;padding:7px 8px 7px 15px;border-radius:18px;
   background:var(--panel2);border:1px solid var(--border);
   box-shadow:var(--inset-hi),var(--shadow-sm);
-  align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-soft);
+  align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--text-soft);
 }
 .undo-bar.show{display:flex}
 .undo-bar.ok{border-color:rgba(48,209,88,.35);background:var(--ok-soft);color:var(--text)}
 .undo-bar-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.undo-bar-actions button{height:34px;padding:0 14px;border-radius:999px;font-size:12.5px}
 .attach-thumb{width:24px;height:24px;object-fit:cover;border-radius:5px;flex-shrink:0}
 .msg-images{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 .msg-image-thumb{max-width:220px;max-height:180px;border-radius:8px;border:1px solid var(--border);object-fit:cover}
 .msg.system-summary{
   max-width:780px;width:100%;margin:0 auto;
-  padding:10px 14px;border-radius:13px;
+  min-height:50px;padding:11px 14px;border-radius:16px;
   background:var(--panel2);border:1px solid var(--border);
   box-shadow:var(--inset-hi);
 }
@@ -3422,10 +3424,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           } else {
             const metaLine = doneEvent.original_messages + ' -> ' + doneEvent.compacted_messages +
               ' msgs · ' + doneEvent.original_tokens + ' -> ' + doneEvent.compacted_tokens + ' tok · ' + sec + 's';
+            let metaAssigned = false;
             th.messages = doneEvent.messages.map(m => {
               const item = {role: m.role, content: m.content || ''};
-              if (m.role === 'system' && /^\[Compacted conversation summary\]/i.test(item.content)) {
+              if (!metaAssigned && m.role === 'system' && /^\[Compacted conversation summary\]/i.test(item.content)) {
                 item.meta = metaLine;
+                metaAssigned = true;
               }
               return item;
             });

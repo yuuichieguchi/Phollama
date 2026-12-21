@@ -728,6 +728,21 @@ std::string mime_type_for_extension(const std::string& path) {
     return "text/plain; charset=utf-8";
 }
 
+bool is_compacted_summary_message(const ChatMessage& m) {
+    static constexpr const char kMarker[] = "[Compacted conversation summary]";
+    return m.role == "system" && m.content.rfind(kMarker, 0) == 0;
+}
+
+std::string strip_compacted_summary_marker(const std::string& content) {
+    static constexpr const char kMarker[] = "[Compacted conversation summary]";
+    if (content.rfind(kMarker, 0) != 0) return content;
+    size_t pos = std::strlen(kMarker);
+    while (pos < content.size() && (content[pos] == '\r' || content[pos] == '\n' || content[pos] == ' ')) {
+        ++pos;
+    }
+    return content.substr(pos);
+}
+
 bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
                         const std::vector<ChatMessage>& messages,
                         size_t keep_recent,
@@ -750,12 +765,23 @@ bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
     const std::string orig_fmt = engine->format_chat(messages, {}, false);
     out_orig_tokens = engine->tokenize(orig_fmt, false).size();
 
+    // Preserve genuine leading system prompts, stopping at any prior compacted summary.
     size_t sys_end = 0;
-    while (sys_end < messages.size() && messages[sys_end].role == "system") ++sys_end;
+    while (sys_end < messages.size() &&
+           messages[sys_end].role == "system" &&
+           !is_compacted_summary_message(messages[sys_end])) {
+        ++sys_end;
+    }
     const size_t tail_start = (messages.size() > sys_end + keep_recent)
                                   ? (messages.size() - keep_recent)
                                   : messages.size();
-    if (tail_start <= sys_end) {
+    bool has_new_content = false;
+    size_t prior_summary_count = 0;
+    for (size_t i = sys_end; i < tail_start; ++i) {
+        if (is_compacted_summary_message(messages[i])) ++prior_summary_count;
+        else has_new_content = true;
+    }
+    if (tail_start <= sys_end || (!has_new_content && prior_summary_count <= 1)) {
         out_compacted = messages;
         out_comp_tokens = out_orig_tokens;
         if (out_did_compact) *out_did_compact = false;
@@ -764,7 +790,11 @@ bool execute_compaction(const std::shared_ptr<InferenceEngine>& engine,
 
     std::ostringstream hist;
     for (size_t i = sys_end; i < tail_start; ++i) {
-        hist << messages[i].role << ": " << messages[i].content << "\n";
+        if (is_compacted_summary_message(messages[i])) {
+            hist << "Earlier summary: " << strip_compacted_summary_marker(messages[i].content) << "\n";
+        } else {
+            hist << messages[i].role << ": " << messages[i].content << "\n";
+        }
     }
     std::string hist_str = hist.str();
     if (hist_str.size() > 16000) hist_str.resize(16000);
@@ -3744,7 +3774,11 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             const bool stream_compact = bj.at_or_null("stream").as_bool(false);
 
             size_t sys_end = 0;
-            while (sys_end < in_msgs.size() && in_msgs[sys_end].role == "system") ++sys_end;
+            while (sys_end < in_msgs.size() &&
+                   in_msgs[sys_end].role == "system" &&
+                   !is_compacted_summary_message(in_msgs[sys_end])) {
+                ++sys_end;
+            }
             const size_t summarizing_messages = (in_msgs.size() > sys_end + keep_recent)
                                                     ? (in_msgs.size() - keep_recent - sys_end)
                                                     : 0;

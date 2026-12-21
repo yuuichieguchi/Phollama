@@ -13384,6 +13384,20 @@ int main(int argc, char** argv) {
                   r_comp_sse.find("\"type\":\"done\"") != std::string::npos &&
                   r_comp_sse.find("\"did_compact\":true") != std::string::npos);
 
+            // Repeated compaction must consolidate prior summary into exactly one summary message (never stack duplicates).
+            std::string r_comp2 = fs_http(port, "POST", "/v1/compact",
+                                          R"({"messages":[{"role":"system","content":"You are helpful."},{"role":"system","content":"[Compacted conversation summary]\nFirst summary"},{"role":"user","content":"turn 2"},{"role":"assistant","content":"reply 2"},{"role":"user","content":"latest"}],"keep_recent":1,"reasoning_effort":"off"})");
+            CHECK(r_comp2.find("200 OK") != std::string::npos &&
+                  r_comp2.find("\"did_compact\":true") != std::string::npos &&
+                  r_comp2.find("You are helpful.") != std::string::npos);
+            size_t sum_count = 0, pos = 0;
+            const std::string marker = "[Compacted conversation summary]";
+            while ((pos = r_comp2.find(marker, pos)) != std::string::npos) {
+                ++sum_count;
+                pos += marker.size();
+            }
+            CHECK(sum_count == 1);
+
             std::string r_img = fs_http(port, "POST", "/v1/images/generations", R"({"prompt":"test"})");
             CHECK(r_img.find("501") != std::string::npos); // unconfigured returns clean 501
 

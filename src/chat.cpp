@@ -1883,20 +1883,46 @@ int run_chat_repl(ChatBackend& backend,
                     if (got_eof) break;
                     continue;
                 }
+                static constexpr const char kCompMarker[] = "[Compacted conversation summary]";
+                auto is_comp_sum = [&](const ChatMessage& cm) {
+                    return cm.role == "system" && cm.content.rfind(kCompMarker, 0) == 0;
+                };
                 size_t sys_end = 0;
-                while (sys_end < history.size() && history[sys_end].role == "system") ++sys_end;
-                const size_t non_sys = history.size() - sys_end;
-                if (non_sys < 3) {
+                while (sys_end < history.size() &&
+                       history[sys_end].role == "system" &&
+                       !is_comp_sum(history[sys_end])) {
+                    ++sys_end;
+                }
+                size_t non_sys = 0;
+                for (size_t i = sys_end; i < history.size(); ++i) {
+                    if (!is_comp_sum(history[i])) ++non_sys;
+                }
+                const size_t body_len = history.size() - sys_end;
+                if (body_len < 3 && non_sys < 3) {
                     out << "Conversation is short (" << non_sys << " non-system messages); nothing to compact.\n";
                     if (got_eof) break;
                     continue;
                 }
-                const size_t keep = std::min<size_t>(4, std::max<size_t>(1, non_sys - 2));
-                const size_t old_cnt = non_sys - keep;
-                const size_t tail_start = history.size() - keep;
+                const size_t keep = std::min<size_t>(4, std::max<size_t>(1, non_sys > 2 ? non_sys - 2 : 1));
+                const size_t tail_start = (body_len > keep) ? (history.size() - keep) : history.size();
+                if (tail_start <= sys_end) {
+                    out << "Conversation is already compact.\n";
+                    if (got_eof) break;
+                    continue;
+                }
+                const size_t old_cnt = tail_start - sys_end;
                 std::ostringstream old_hist;
                 for (size_t i = sys_end; i < tail_start; ++i) {
-                    old_hist << history[i].role << ": " << history[i].content << "\n";
+                    if (is_comp_sum(history[i])) {
+                        size_t p = std::strlen(kCompMarker);
+                        while (p < history[i].content.size() &&
+                               (history[i].content[p] == '\n' || history[i].content[p] == '\r' || history[i].content[p] == ' ')) {
+                            ++p;
+                        }
+                        old_hist << "Earlier summary: " << history[i].content.substr(p) << "\n";
+                    } else {
+                        old_hist << history[i].role << ": " << history[i].content << "\n";
+                    }
                 }
                 std::vector<ChatMessage> sum_msgs;
                 sum_msgs.push_back({"system", "Summarize the earlier conversation concisely, preserving key facts, decisions, file paths, and open tasks.", "", {}, {}});
