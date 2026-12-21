@@ -1836,13 +1836,18 @@ GenerationResult run_engine_watched(
         sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     }
     std::unique_ptr<IncrementalCodeStreamVerifier> cv_ptr;
+    std::string verified_out;
     if (t_code_verifier_opts && t_code_verifier_opts->enabled) {
         if (!sp.rewind_control) {
             sp.rewind_control = std::make_shared<InTurnRewindController>();
             sp.rewind_control->max_rewinds = t_code_verifier_opts->max_rewinds;
         }
+        auto cv_downstream = [&verified_out, &downstream_cb](uint32_t id, std::string_view piece) -> bool {
+            verified_out.append(piece);
+            return downstream_cb ? downstream_cb(id, piece) : true;
+        };
         cv_ptr = std::make_unique<IncrementalCodeStreamVerifier>(
-            *t_code_verifier_opts, sp.rewind_control, downstream_cb);
+            *t_code_verifier_opts, sp.rewind_control, cv_downstream);
     }
     SpeculativeToolTap* tap = t_spec_tap;
     std::function<bool(uint32_t, std::string_view)> tapped_cb;
@@ -1863,6 +1868,9 @@ GenerationResult run_engine_watched(
             (void)cv_ptr->finish();
             gen.stats.code_checks_run = cv_ptr->checks_run();
             gen.stats.code_verified = cv_ptr->all_verified();
+            if (cv_ptr->rewinds_requested() > 0 || cv_ptr->saw_code_region()) {
+                gen.text = std::move(verified_out);
+            }
         }
         if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
             *cancelled_out = true;

@@ -1458,21 +1458,36 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
     const size_t raw_target = static_cast<size_t>(std::ceil(static_cast<double>(context_len) * clamped_ratio));
     const size_t budget_with_extra = std::max(raw_target, mandatory_count);
 
-    // Caller-protected positions (turn/tool boundaries), added only while within target budget.
+    // Caller-protected positions (turn boundaries), capped so they never starve factual content tokens.
     if (!protected_positions.empty()) {
         std::unordered_set<uint32_t> prot_set(protected_positions.begin(), protected_positions.end());
-        for (size_t i = 0; i < N && mandatory_count < budget_with_extra; ++i) {
-            if (prot_set.count(static_cast<uint32_t>(L.meta[ctx_cells[i]].pos)) != 0) {
+        const size_t max_prot_extra = std::max<size_t>(2u, raw_target / 10u);
+        size_t prot_added = 0;
+        for (size_t i = 0; i < N && mandatory_count < budget_with_extra && prot_added < max_prot_extra; ++i) {
+            if (!mandatory[i] && prot_set.count(static_cast<uint32_t>(L.meta[ctx_cells[i]].pos)) != 0) {
                 mark_mandatory(i);
+                ++prot_added;
             }
         }
     }
 
     const size_t K = std::clamp(std::max(raw_target, mandatory_count), mandatory_count, N);
 
-    // Representative layers for query-agnostic KVzip scoring.
+    // Representative mid-to-deep semantic/retrieval layers (skip Layer 0 when >= 4 layers exist).
     std::vector<size_t> rep_layers;
-    if (L.n_layer > 0) {
+    if (L.n_layer >= 4) {
+        const size_t cands[4] = {
+            L.n_layer / 4,
+            L.n_layer / 2,
+            (3 * L.n_layer) / 4,
+            std::min<size_t>(L.n_layer - 1, (7 * L.n_layer) / 8),
+        };
+        for (size_t c : cands) {
+            if (rep_layers.empty() || rep_layers.back() != c) {
+                rep_layers.push_back(c);
+            }
+        }
+    } else if (L.n_layer > 0) {
         rep_layers.push_back(0);
         if (L.n_layer >= 3) rep_layers.push_back(L.n_layer / 2);
         if (L.n_layer >= 2) rep_layers.push_back(L.n_layer - 1);
@@ -1480,17 +1495,75 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
 
     std::vector<double> scores(N, 0.0);
     if (K < N && !rep_layers.empty()) {
+        auto decode_v_cell = [&](const SeqVBlock& vb, uint32_t cell_idx, std::vector<float>& dst) -> bool {
+            if (!vb.trans) {
+                decode_kv_row_to_f32(
+                    vb.type,
+                    vb.data + static_cast<size_t>(cell_idx) * vb.size_row,
+                    static_cast<size_t>(vb.size_row),
+                    dst);
+                return !dst.empty();
+            }
+            if (vb.type == 0 || vb.type == 1 || vb.type == 30) {
+                const uint32_t step = std::max<uint32_t>(1u, vb.n_embd_v / 256u);
+                const uint32_t d_use = (vb.n_embd_v + step - 1u) / step;
+                dst.resize(d_use);
+                for (uint32_t j = 0; j < d_use; ++j) {
+                    const uint32_t col_idx = j * step;
+                    const size_t off = (static_cast<size_t>(col_idx) * L.cell_count + cell_idx) * vb.size_el;
+                    const uint8_t* p = vb.data + off;
+                    float v = 0.0f;
+                    if (vb.type == 0) {
+                        std::memcpy(&v, p, 4);
+                    } else if (vb.type == 1) {
+                        uint16_t h = 0;
+                        std::memcpy(&h, p, 2);
+                        v = fp16_to_fp32(h);
+                    } else {
+                        uint16_t h = 0;
+                        std::memcpy(&h, p, 2);
+                        const uint32_t bits = static_cast<uint32_t>(h) << 16;
+                        std::memcpy(&v, &bits, 4);
+                    }
+                    dst[j] = std::isfinite(v) ? v : 0.0f;
+                }
+                return !dst.empty();
+            }
+            return false;
+        };
+
+        std::vector<std::vector<float>> v_vecs(N);
+        std::vector<std::vector<float>> probe_v(probe_cells.size());
         std::vector<std::vector<float>> k_vecs(N);
-        std::vector<float> tmp_v;
-        std::vector<std::vector<float>> probe_k(probe_cells.size());
 
         for (size_t l : rep_layers) {
             const bool has_k = (l < L.k.size());
             const bool has_v = (l < L.v.size());
             double max_v_norm = 0.0;
             std::vector<double> v_norms(N, 0.0);
+            bool v_decoded_ok = false;
 
-            if (has_k) {
+            if (has_v) {
+                const SeqVBlock& vb = L.v[l];
+                v_decoded_ok = true;
+                for (size_t i = 0; i < N; ++i) {
+                    if (!decode_v_cell(vb, ctx_cells[i], v_vecs[i])) {
+                        v_decoded_ok = false;
+                        break;
+                    }
+                    double e = 0.0;
+                    for (float x : v_vecs[i]) e += static_cast<double>(x) * static_cast<double>(x);
+                    v_norms[i] = std::sqrt(e);
+                    if (v_norms[i] > max_v_norm) max_v_norm = v_norms[i];
+                }
+                if (v_decoded_ok) {
+                    for (size_t r = 0; r < probe_cells.size(); ++r) {
+                        (void)decode_v_cell(vb, probe_cells[r], probe_v[r]);
+                    }
+                }
+            }
+            // Fallback to K vectors only if V cannot be decoded directly.
+            if (!v_decoded_ok && has_k) {
                 const SeqKBlock& kb = L.k[l];
                 for (size_t i = 0; i < N; ++i) {
                     decode_kv_row_to_f32(
@@ -1499,94 +1572,168 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
                         static_cast<size_t>(kb.size_row),
                         k_vecs[i]);
                 }
-                for (size_t r = 0; r < probe_cells.size(); ++r) {
-                    decode_kv_row_to_f32(
-                        kb.type,
-                        kb.data + static_cast<size_t>(probe_cells[r]) * kb.size_row,
-                        static_cast<size_t>(kb.size_row),
-                        probe_k[r]);
-                }
             }
 
-            if (has_v) {
-                const SeqVBlock& vb = L.v[l];
-                if (!vb.trans) {
-                    for (size_t i = 0; i < N; ++i) {
-                        v_norms[i] = std::sqrt(row_energy(
-                            vb.type,
-                            vb.data + static_cast<size_t>(ctx_cells[i]) * vb.size_row,
-                            static_cast<size_t>(vb.size_row)));
-                        if (v_norms[i] > max_v_norm) max_v_norm = v_norms[i];
-                    }
-                } else if (vb.type == 0 || vb.type == 1 || vb.type == 30) {
-                    for (size_t i = 0; i < N; ++i) {
-                        double e = 0.0;
-                        for (uint32_t j = 0; j < vb.n_embd_v; ++j) {
-                            const size_t off = (static_cast<size_t>(j) * L.cell_count + ctx_cells[i]) * vb.size_el;
-                            e += row_energy(vb.type, vb.data + off, vb.size_el);
-                        }
-                        v_norms[i] = std::sqrt(e);
-                        if (v_norms[i] > max_v_norm) max_v_norm = v_norms[i];
+            // Compute RoPE-invariant K L2 norms (||R(p) k||_2 == ||k||_2) to bound rank-1 KV magnitude.
+            double max_k_norm = 0.0;
+            std::vector<double> k_norms(N, 0.0);
+            if (has_k) {
+                const SeqKBlock& kb = L.k[l];
+                for (size_t i = 0; i < N; ++i) {
+                    const double e = row_energy(
+                        kb.type,
+                        kb.data + static_cast<size_t>(ctx_cells[i]) * kb.size_row,
+                        static_cast<size_t>(kb.size_row));
+                    k_norms[i] = std::sqrt(e);
+                    if (k_norms[i] > max_k_norm) max_k_norm = k_norms[i];
+                }
+            }
+            const double inv_max_k = (max_k_norm > 1e-12) ? (1.0 / max_k_norm) : 1.0;
+
+            // Compute document mean normalized Value vector (RoPE-free global centroid).
+            std::vector<float> mean_v;
+            if (v_decoded_ok && N > 0 && !v_vecs[0].empty()) {
+                const size_t dim = v_vecs[0].size();
+                mean_v.assign(dim, 0.0f);
+                for (size_t i = 0; i < N; ++i) {
+                    if (v_vecs[i].size() != dim || v_norms[i] <= 1e-12) continue;
+                    const float inv_n = static_cast<float>(1.0 / v_norms[i]);
+                    for (size_t d = 0; d < dim; ++d) {
+                        mean_v[d] += v_vecs[i][d] * inv_n;
                     }
                 }
+                const float inv_cnt = 1.0f / static_cast<float>(N);
+                for (float& x : mean_v) x *= inv_cnt;
             }
             const double inv_max_v = (max_v_norm > 1e-12) ? (1.0 / max_v_norm) : 0.0;
 
             for (size_t i = 0; i < N; ++i) {
                 if (mandatory[i]) continue;
-                const double norm_v = v_norms[i] * inv_max_v;
-                double recon_align = 0.0;
-                if (has_k && !probe_k.empty()) {
-                    for (size_t r = 0; r < probe_k.size(); ++r) {
-                        const double cs = std::max(0.0, cosine_sim(k_vecs[i], probe_k[r]));
-                        if (cs > recon_align) recon_align = cs;
+                if (v_decoded_ok) {
+                    const double norm_v = v_norms[i] * inv_max_v;
+                    const double norm_k = has_k ? (k_norms[i] * inv_max_k) : 1.0;
+                    const double kv_rank1 = norm_k * norm_v;
+                    const double global_rarity = mean_v.empty()
+                                                     ? 0.0
+                                                     : (1.0 - std::max(0.0, cosine_sim(v_vecs[i], mean_v)));
+                    if (!probe_v.empty() && !probe_v[0].empty()) {
+                        double recon_salience = 0.0;
+                        for (size_t r = 0; r < probe_v.size(); ++r) {
+                            const double cs = std::max(0.0, cosine_sim(v_vecs[i], probe_v[r]));
+                            if (cs > recon_salience) recon_salience = cs;
+                        }
+                        scores[i] += 0.45 * kv_rank1 + 0.35 * global_rarity +
+                                     0.10 * norm_v + 0.10 * recon_salience;
+                    } else {
+                        scores[i] += 0.50 * kv_rank1 + 0.40 * global_rarity +
+                                     0.10 * norm_v;
                     }
-                }
-                double max_nbr_sim = 0.0;
-                if (has_k) {
-                    const size_t lo = (i > 4) ? (i - 4) : 0;
-                    const size_t hi = std::min(N, i + 5);
+                } else if (has_k) {
+                    double max_nbr_sim = 0.0;
+                    const size_t lo = (i > 3) ? (i - 3) : 0;
+                    const size_t hi = std::min(N, i + 4);
                     for (size_t j = lo; j < hi; ++j) {
                         if (j == i) continue;
                         const double cs = std::max(0.0, cosine_sim(k_vecs[i], k_vecs[j]));
                         if (cs > max_nbr_sim) max_nbr_sim = cs;
                     }
-                }
-                const double uniqueness = 1.0 - max_nbr_sim;
-                if (!probe_k.empty()) {
-                    scores[i] += 0.45 * norm_v + 0.40 * recon_align + 0.15 * uniqueness;
-                } else {
-                    scores[i] += 0.60 * norm_v + 0.40 * uniqueness;
+                    scores[i] += (1.0 - max_nbr_sim);
                 }
             }
         }
     }
 
-    // Select mandatory cells + top-(K - mandatory_count) scored interior cells, then sort by ascending pos.
-    std::vector<uint32_t> keep;
-    keep.reserve(K);
-    std::vector<size_t> candidates;
-    candidates.reserve(N - mandatory_count);
+    // 2-token bilateral subword-span cohesion smoothing so multi-subword entities/numbers stay intact.
+    std::vector<double> smoothed(N, 0.0);
     for (size_t i = 0; i < N; ++i) {
         if (mandatory[i]) {
-            keep.push_back(ctx_cells[i]);
-        } else {
-            candidates.push_back(i);
+            smoothed[i] = scores[i];
+            continue;
+        }
+        double nb1 = 0.0, nb2 = 0.0;
+        if (i > 0) nb1 = std::max(nb1, scores[i - 1]);
+        if (i + 1 < N) nb1 = std::max(nb1, scores[i + 1]);
+        if (i > 1) nb2 = std::max(nb2, scores[i - 2]);
+        if (i + 2 < N) nb2 = std::max(nb2, scores[i + 2]);
+        smoothed[i] = 0.65 * scores[i] + 0.25 * nb1 + 0.10 * nb2;
+    }
+
+    // Select mandatory cells + highest-scoring sliding contiguous spans up to K total cells,
+    // with up to 3 tokens of adaptive rightward continuation when salience remains high.
+    double doc_sum_smoothed = 0.0;
+    size_t doc_cnt_smoothed = 0;
+    for (size_t i = 0; i < N; ++i) {
+        if (!mandatory[i]) {
+            doc_sum_smoothed += smoothed[i];
+            ++doc_cnt_smoothed;
         }
     }
-    const size_t extra = (K > keep.size()) ? (K - keep.size()) : 0;
-    if (extra > 0 && extra < candidates.size()) {
-        std::nth_element(candidates.begin(),
-                         candidates.begin() + static_cast<ptrdiff_t>(extra),
-                         candidates.end(),
-                         [&](size_t a, size_t b) {
-                             if (scores[a] != scores[b]) return scores[a] > scores[b];
-                             return a < b;
-                         });
-        candidates.resize(extra);
+    const double doc_mean_smoothed =
+        (doc_cnt_smoothed > 0) ? (doc_sum_smoothed / static_cast<double>(doc_cnt_smoothed)) : 0.0;
+
+    std::vector<uint8_t> kept = mandatory;
+    size_t kept_count = mandatory_count;
+    const size_t span_w = (N >= 160) ? 6u : ((N >= 64) ? 4u : 2u);
+    while (kept_count < K) {
+        size_t best_s = N;
+        size_t best_w = 0;
+        size_t best_run_hi = N;
+        double best_mean = 0.0;
+        double best_score = -1e300;
+        size_t i = 0;
+        while (i < N) {
+            if (kept[i]) {
+                ++i;
+                continue;
+            }
+            const size_t run_lo = i;
+            while (i < N && !kept[i]) {
+                ++i;
+            }
+            const size_t run_hi = i;
+            const size_t w = std::min({span_w, run_hi - run_lo, K - kept_count});
+            if (w == 0) continue;
+            for (size_t s = run_lo; s + w <= run_hi; ++s) {
+                double sum_s = 0.0;
+                double max_s = -1e300;
+                for (size_t j = s; j < s + w; ++j) {
+                    const double v = smoothed[j];
+                    sum_s += v;
+                    if (v > max_s) max_s = v;
+                }
+                const double mean_s = sum_s / static_cast<double>(w);
+                const double sc = 0.35 * max_s + 0.65 * mean_s;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_s = s;
+                    best_w = w;
+                    best_run_hi = run_hi;
+                    best_mean = mean_s;
+                }
+            }
+        }
+        if (best_s >= N || best_w == 0) break;
+        for (size_t j = best_s; j < best_s + best_w; ++j) {
+            kept[j] = 1;
+            ++kept_count;
+        }
+        const double cont_thresh = std::max(doc_mean_smoothed, 0.60 * best_mean);
+        size_t cur_end = best_s + best_w;
+        size_t ext = 0;
+        while (ext < 3u && cur_end < best_run_hi && kept_count < K && !kept[cur_end] &&
+               smoothed[cur_end] >= cont_thresh) {
+            kept[cur_end] = 1;
+            ++kept_count;
+            ++cur_end;
+            ++ext;
+        }
     }
-    for (size_t i = 0; i < std::min(extra, candidates.size()); ++i) {
-        keep.push_back(ctx_cells[candidates[i]]);
+    std::vector<uint32_t> keep;
+    keep.reserve(kept_count);
+    for (size_t i = 0; i < N; ++i) {
+        if (kept[i] != 0) {
+            keep.push_back(ctx_cells[i]);
+        }
     }
     std::sort(keep.begin(), keep.end(),
               [&](uint32_t a, uint32_t b) { return L.meta[a].pos < L.meta[b].pos; });

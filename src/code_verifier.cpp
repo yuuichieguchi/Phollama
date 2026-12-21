@@ -1197,6 +1197,8 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
     size_t target_gen = fallback_gen_idx;
     size_t target_kv = fallback_kv_pos;
     size_t chosen_raw_offset = fallback_raw_offset;
+    size_t chosen_code_offset = fence_committed_offset_;
+    const bool rewound_inside_fence = in_fence_;
     int32_t banned = fallback_tok;
     for (size_t i = ckpts.size(); i-- > 0;) {
         if (ckpts[i].code_byte_offset < fence_committed_offset_) break;
@@ -1204,6 +1206,7 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
             target_gen = ckpts[i].gen_idx;
             target_kv = ckpts[i].kv_pos;
             chosen_raw_offset = ckpts[i].raw_byte_offset;
+            chosen_code_offset = ckpts[i].code_byte_offset;
             banned = ckpts[i].first_token_after_ckpt;
             break;
         }
@@ -1217,15 +1220,31 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
     }
 
     std::ostringstream hint;
-    hint << "\n[Compiler error";
-    if (diag.error_line > 0) hint << " at line " << diag.error_line;
-    hint << ": " << diag.summary << ". Fix this directly and rewrite from here:]\n";
+    if (rewound_inside_fence) {
+        const std::string norm_l = CodeVerifier::normalize_language(fence_lang_);
+        const char* cmt = (norm_l == "python") ? "# " : "// ";
+        hint << cmt << "[Compiler error";
+        if (diag.error_line > 0) hint << " at line " << diag.error_line;
+        if (chosen_code_offset == 0) {
+            hint << ": " << diag.summary
+                 << " -> Apply this compiler fix (replace the invalid symbol, type, or syntax even if earlier text used a different name) and write ONLY the corrected "
+                 << fence_lang_ << " code body below without repeating ```" << fence_lang_ << ":]\n";
+        } else {
+            hint << ": " << diag.summary
+                 << " -> Apply this compiler fix (replace the invalid symbol, type, or syntax) and continue valid "
+                 << fence_lang_ << " code from here without repeating earlier lines or ```" << fence_lang_ << ":]\n";
+        }
+    } else {
+        hint << "\n[Compiler error";
+        if (diag.error_line > 0) hint << " at line " << diag.error_line;
+        hint << ": " << diag.summary << " -> Apply this compiler fix and rewrite valid code from here:]\n";
+    }
 
     InTurnRewindCommand cmd;
     cmd.target_gen_idx = target_gen;
     cmd.target_kv_pos = target_kv;
     cmd.diagnostic_hint = hint.str();
-    cmd.banned_first_token = banned;
+    cmd.banned_first_token = cmd.diagnostic_hint.empty() ? banned : -1;
 
     if (!rewind_ctrl_->request_rewind(std::move(cmd))) {
         return false;
@@ -1235,7 +1254,23 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
                                 ? (chosen_raw_offset - aligned_raw_bytes)
                                 : 0;
     ++rewinds_requested_;
-    reset_after_rewind();
+    if (rewound_inside_fence) {
+        // Stay inside the already-open fence so real LLMs continue emitting code lines cleanly.
+        if (chosen_code_offset < fence_committed_offset_) {
+            chosen_code_offset = fence_committed_offset_;
+        }
+        fence_code_.resize(std::min(fence_code_.size(), chosen_code_offset));
+        while (fence_ckpts_.size() > 1 && fence_ckpts_.back().code_byte_offset > chosen_code_offset) {
+            fence_ckpts_.pop_back();
+        }
+        awaiting_ckpt_first_tok_ = true;
+        scan_buf_.clear();
+        in_tool_hold_ = false;
+        tool_hold_kind_ = 0;
+        tool_buf_.clear();
+    } else {
+        reset_after_rewind();
+    }
     return true;
 }
 
@@ -1340,6 +1375,23 @@ bool IncrementalCodeStreamVerifier::on_token(uint32_t tok_id, std::string_view p
             awaiting_ckpt_first_tok_ = false;
         }
         fence_code_.append(piece);
+
+        // If the model repeated an opening fence header (e.g. ```cpp\n) after an in-fence rewind,
+        // strip the duplicate header so output stays a single well-formed fenced code block.
+        if (rewinds_requested_ > 0 && fence_code_.size() >= fence_committed_offset_ + 3 &&
+            fence_code_.compare(fence_committed_offset_, 3, "```") == 0) {
+            const size_t nl0 = fence_code_.find('\n', fence_committed_offset_);
+            if (nl0 != std::string::npos) {
+                const std::string dup_lang = trim_copy(
+                    fence_code_.substr(fence_committed_offset_ + 3, nl0 - (fence_committed_offset_ + 3)));
+                if (!dup_lang.empty()) {
+                    fence_code_.erase(fence_committed_offset_, nl0 + 1 - fence_committed_offset_);
+                }
+            } else if (fence_code_.size() - fence_committed_offset_ < 24) {
+                // Wait for the rest of the potential duplicate header line before deciding.
+                return true;
+            }
+        }
 
         // Check for closing fence ```
         const size_t close_pos = fence_code_.find("\n```");
@@ -1542,11 +1594,16 @@ bool IncrementalCodeStreamVerifier::on_token(uint32_t tok_id, std::string_view p
 
 bool IncrementalCodeStreamVerifier::finish() {
     if (in_fence_) {
-        CodeDiagnostic diag = verifier_.verify(fence_lang_, fence_code_, 0);
-        if (!diag.ok && trigger_rewind(diag, fence_ckpts_, fence_start_gen_idx_, fence_start_kv_pos_,
-                                       fence_start_raw_offset_,
-                                       fence_ckpts_.empty() ? -1 : fence_ckpts_.front().first_token_after_ckpt)) {
-            return false;
+        if (!fence_code_.empty()) {
+            CodeDiagnostic diag = verifier_.verify(fence_lang_, fence_code_, 0);
+            if (!diag.ok && trigger_rewind(diag, fence_ckpts_, fence_start_gen_idx_, fence_start_kv_pos_,
+                                           fence_start_raw_offset_,
+                                           fence_ckpts_.empty() ? -1 : fence_ckpts_.front().first_token_after_ckpt)) {
+                return false;
+            }
+            if (diag.ok) {
+                last_check_failed_ = false;
+            }
         }
         flush_region_prefix(fence_code_.size());
         in_fence_ = false;

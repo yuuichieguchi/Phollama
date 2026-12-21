@@ -5635,6 +5635,21 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         if (!is_forced_wrapup && llama_vocab_is_eog(vocab_, tok_id)) {
+            if (!sl.stop_triggered && !sl.pending.empty()) {
+                std::string tail = std::move(sl.pending);
+                sl.pending.clear();
+                sl.emitted_text += tail;
+                if (req->on_token && !req->on_token(static_cast<uint32_t>(sl.last_emitted_tok), tail)) {
+                    req->result.finish_reason = "stop";
+                    sl.stop_triggered = true;
+                    finish_slot(sl, "");
+                    return false;
+                }
+            }
+            if (req->params.rewind_control &&
+                req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire)) {
+                return true;
+            }
             req->result.finish_reason = "stop";
             finish_slot(sl, "");
             return false;
@@ -5709,7 +5724,11 @@ void LlamaEngine::scheduler_loop() const {
         if (earliest_stop != std::string::npos) {
             std::string before = sl.pending.substr(0, earliest_stop);
             sl.pending.clear();
-            emit_safe(before);
+            const bool keep_going = emit_safe(before);
+            if (keep_going && req->params.rewind_control &&
+                req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire)) {
+                return true;
+            }
             req->result.finish_reason = "stop";
             sl.stop_triggered = true;
             finish_slot(sl, "");
@@ -5766,6 +5785,15 @@ void LlamaEngine::scheduler_loop() const {
                                      : sl.n_pos;
         const size_t max_allowed_gen = static_cast<size_t>(req->params.max_tokens) + sl.extra_token_allowance;
         if (sl.generated_count >= max_allowed_gen || phys_used + 2 >= n_ctx_per_slot_) {
+            if (!sl.stop_triggered && !sl.pending.empty()) {
+                std::string tail = std::move(sl.pending);
+                sl.pending.clear();
+                (void)emit_safe(tail);
+            }
+            if (phys_used + 2 < n_ctx_per_slot_ && req->params.rewind_control &&
+                req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire)) {
+                return true;
+            }
             req->result.finish_reason = "length";
             if (phys_used + 2 >= n_ctx_per_slot_ && sl.generated_count < max_allowed_gen) {
                 req->result.stats.hit_context_limit = true;
@@ -5884,6 +5912,7 @@ void LlamaEngine::scheduler_loop() const {
             sl.raw_generated += token_to_piece_str(vocab_, static_cast<llama_token>(tid));
         }
         sl.emitted_text = sl.raw_generated;
+        sl.stop_triggered = false;
         sl.forced_tokens.clear();
         sl.forced_is_silent.clear();
         sl.forced_is_interjection.clear();
@@ -6244,12 +6273,12 @@ void LlamaEngine::scheduler_loop() const {
                     break;
                 }
 
-                // Collect structural turn/newline anchors as protected positions.
+                // Collect only true turn-end boundaries as protected anchors so formatting newlines do not starve content cells.
                 std::vector<uint32_t> prot;
                 for (size_t i = 0; i < log_toks.size(); ++i) {
-                    const uint32_t t = log_toks[i];
-                    if (std::find(structural_break_tids_.begin(), structural_break_tids_.end(), t) !=
-                        structural_break_tids_.end()) {
+                    const int32_t t = static_cast<int32_t>(log_toks[i]);
+                    if (std::find(turn_end_token_ids_.begin(), turn_end_token_ids_.end(), t) !=
+                        turn_end_token_ids_.end()) {
                         prot.push_back(static_cast<uint32_t>(i));
                     }
                 }
@@ -6261,7 +6290,9 @@ void LlamaEngine::scheduler_loop() const {
                                                     task->retain_ratio,
                                                     prot,
                                                     comp_blob,
-                                                    &st)) {
+                                                    &st,
+                                                    /*sink_tokens=*/4u,
+                                                    /*min_recent_tokens=*/16u)) {
                     continue;
                 }
                 if (task_cancelled()) {
@@ -7242,9 +7273,6 @@ void LlamaEngine::scheduler_loop() const {
         sl.next_token_is_silent = false;
         sl.has_next_soft_embd = false;
         sl.next_soft_embd.clear();
-        if (req->params.live_control) {
-            req->params.live_control->active.store(false, std::memory_order_release);
-        }
 
                 // Initialize Thinking Budget state
                 sl.saw_think_open = req->params.prompt_opens_think;
@@ -8582,6 +8610,7 @@ void LlamaEngine::scheduler_loop() const {
                     if (target_tok == draft_tok) {
                         ++accepted_in_step;
                         bool alive = false;
+                        bool interrupt_drafts = false;
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
                             ++req->result.stats.accepted_draft_tokens;
@@ -8589,7 +8618,11 @@ void LlamaEngine::scheduler_loop() const {
                                 ++sl.prof_accepted;
                             }
                             alive = emit_and_track_token(sl, target_tok, /*is_forced_wrapup=*/false);
-                            if (alive && sl.forced_tokens.empty()) {
+                            interrupt_drafts =
+                                !sl.forced_tokens.empty() ||
+                                (req->params.rewind_control &&
+                                 req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire));
+                            if (alive && !interrupt_drafts) {
                                 // Draft token k's KV entry at `sl.n_pos` is valid and will be attended to by k+1
                                 ++sl.n_pos;
                                 ++committed_count;
@@ -8600,13 +8633,13 @@ void LlamaEngine::scheduler_loop() const {
                                     sl.cached_tokens.push_back(static_cast<uint32_t>(draft_tok));
                                 }
                             } else if (alive) {
-                                // Thinking budget wrap-up triggered right on `target_tok`:
+                                // Thinking budget wrap-up or F6 rewind triggered right on `target_tok`:
                                 // discard unverified trailing draft KV `[sl.n_pos, -1)` and set `sl.next_token = target_tok`
                                 llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(sl.n_pos), -1);
                             }
                         }
                         if (!alive) break;
-                        if (!sl.forced_tokens.empty()) {
+                        if (interrupt_drafts) {
                             sl.has_next_token = true;
                             sl.next_token = target_tok;
                             break;
@@ -8647,6 +8680,7 @@ void LlamaEngine::scheduler_loop() const {
                         llama_sampler_accept(sl.filter_sampler, draft_tok);
                         ++accepted_in_step;
                         bool alive = false;
+                        bool interrupt_drafts = false;
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
                             ++req->result.stats.accepted_draft_tokens;
@@ -8654,7 +8688,11 @@ void LlamaEngine::scheduler_loop() const {
                                 ++sl.prof_accepted;
                             }
                             alive = emit_and_track_token(sl, draft_tok, /*is_forced_wrapup=*/false);
-                            if (alive && sl.forced_tokens.empty()) {
+                            interrupt_drafts =
+                                !sl.forced_tokens.empty() ||
+                                (req->params.rewind_control &&
+                                 req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire));
+                            if (alive && !interrupt_drafts) {
                                 ++sl.n_pos;
                                 ++committed_count;
                                 if (prof_decode) {
@@ -8668,7 +8706,7 @@ void LlamaEngine::scheduler_loop() const {
                             }
                         }
                         if (!alive) break;
-                        if (!sl.forced_tokens.empty()) {
+                        if (interrupt_drafts) {
                             sl.has_next_token = true;
                             sl.next_token = draft_tok;
                             break;
