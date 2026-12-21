@@ -89,6 +89,7 @@ std::string build_json_tool_preamble(const JsonArray& tools) {
 std::string format_json_assistant_tool_calls(const JsonArray& tool_calls) {
     std::string out;
     for (const auto& tc : tool_calls) {
+        if (!out.empty()) out += '\n';
         const JsonValue& fn = tc.at_or_null("function");
         const std::string& fname = fn.at_or_null("name").as_string();
         const std::string& args_str = fn.at_or_null("arguments").as_string();
@@ -175,6 +176,7 @@ std::vector<OwnedChatMessage> prepare_chat_messages_for_profile(
     for (const auto& m : messages) {
         std::string c = m.content;
         if (!m.tool_calls.empty()) {
+            if (!c.empty() && c.back() != '\n') c += '\n';
             c += format_assistant_tool_calls_for_format(m.tool_calls, caps.tool_call_format);
         }
         if (m.role == "tool" && caps.uses_tool_response_tag && profile.wraps_tool_response_as_user()) {

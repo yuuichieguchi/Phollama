@@ -1718,8 +1718,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           model: $('modelSelect') ? $('modelSelect').value : '',
           messages: (cur.messages || []).map(m => {
             const out = {role: m.role, content: m.content || ''};
+            if (m.model) out.model = m.model;
             if (m.reasoning) out.reasoning = m.reasoning;
             if (m.meta) out.meta = m.meta;
+            if (Array.isArray(m.tool_calls) && m.tool_calls.length) out.tool_calls = m.tool_calls;
+            if (m.tool_call_id) out.tool_call_id = m.tool_call_id;
+            if (m.name) out.name = m.name;
+            if (m.arguments !== undefined && m.arguments !== '') out.arguments = m.arguments;
+            if (m.status) out.status = m.status;
             return out;
           })
         })
@@ -2403,7 +2409,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const msgs = [];
     const sp = ($('sysPrompt').value || '').trim();
     if (sp) msgs.push({role: 'system', content: sp});
-    th.messages.forEach(m => {
+    let lastUserIdx = -1;
+    for (let i = th.messages.length - 1; i >= 0; i--) {
+      if (th.messages[i] && th.messages[i].role === 'user') { lastUserIdx = i; break; }
+    }
+    th.messages.forEach((m, idx) => {
       if (m.role === 'user') {
         if (Array.isArray(m.images) && m.images.length) {
           const parts = [];
@@ -2415,6 +2425,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         }
       } else if (m.role === 'assistant') {
         const out = {role: 'assistant', content: m.content || ''};
+        if (idx > lastUserIdx && m.reasoning) {
+          out.reasoning_content = m.reasoning;
+        }
         if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
           out.tool_calls = m.tool_calls;
         }

@@ -10221,10 +10221,17 @@ void test_model_chat_profiles() {
         ChatMessage t2{"tool", "res2", "c2", {}};
         const auto owned = prepare_chat_messages_for_profile(pq35, cq35, {u, a, t1, t2}, tools);
         CHECK(owned.size() == 4);
+        CHECK(owned[0].content.find("without writing a complete final answer beforehand") != std::string::npos);
         CHECK(owned[2].content.find("<function=get_weather>") != std::string::npos);
         CHECK(owned[2].content.find("<parameter=location>\nTokyo\n</parameter>") != std::string::npos);
         CHECK(owned[3].role == "user");
         CHECK(owned[3].content == "<tool_response>\nres1\n</tool_response>\n<tool_response>\nres2\n</tool_response>");
+
+        // Non-empty assistant prose before tool_calls must be separated by a newline
+        ChatMessage a_prose{"assistant", "<think>\nNeed weather.\n</think>\nChecking now.", "", assistant_tcs};
+        const auto owned_prose = prepare_chat_messages_for_profile(pq35, cq35, {u, a_prose, t1}, tools);
+        CHECK(owned_prose[2].content.find("Checking now.\n<tool_call>") != std::string::npos);
+        CHECK(owned_prose[2].content.find("Checking now.<tool_call>") == std::string::npos);
 
         const std::string q35_prompt = pq35.format_fallback_chat(owned, "", true, true);
         CHECK(q35_prompt.rfind("<|im_start|>assistant\n<think>\n") ==
@@ -13305,6 +13312,9 @@ int main(int argc, char** argv) {
             CHECK(html.find("x_compaction_reasoning_effort") != std::string::npos);
             CHECK(html.find("workspaceSidebar") != std::string::npos);
             CHECK(html.find("has-workspace") != std::string::npos);
+            CHECK(html.find("out.reasoning_content = m.reasoning") != std::string::npos);
+            CHECK(html.find("out.tool_calls = m.tool_calls") != std::string::npos);
+            CHECK(html.find("out.tool_call_id = m.tool_call_id") != std::string::npos);
             CHECK(html.find("/v1/sessions") != std::string::npos);
             CHECK(html.find("/v1/skills") != std::string::npos);
         }
@@ -13364,8 +13374,14 @@ int main(int argc, char** argv) {
             CHECK(r_wf.find("200 OK") != std::string::npos && r_wf.find("workspace hello content") != std::string::npos);
 
             std::string r_sess = fs_http(port, "POST", "/v1/sessions",
-                                          R"({"id":"s1","title":"Demo","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]})");
+                                          R"({"id":"s1","title":"Demo","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b","reasoning":"thought-1","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_current_time","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","name":"get_current_time","arguments":"{}","status":"done","content":"{\"iso\":\"2026-01-01T00:00:00Z\"}"}]})");
             CHECK(r_sess.find("200 OK") != std::string::npos && r_sess.find("\"s1\"") != std::string::npos);
+            std::string r_sess_get = fs_http(port, "GET", "/v1/sessions/s1");
+            CHECK(r_sess_get.find("200 OK") != std::string::npos &&
+                  r_sess_get.find("thought-1") != std::string::npos &&
+                  r_sess_get.find("get_current_time") != std::string::npos &&
+                  r_sess_get.find("call_1") != std::string::npos &&
+                  r_sess_get.find("\"status\":\"done\"") != std::string::npos);
 
             std::string r_br = fs_http(port, "POST", "/v1/sessions/s1/branch", R"({"at_index":0})");
             CHECK(r_br.find("200 OK") != std::string::npos && r_br.find("Branch of Demo") != std::string::npos);

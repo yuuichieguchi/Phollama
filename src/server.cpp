@@ -5795,7 +5795,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (cm.role == "assistant" && item.at_or_null("reasoning_content").is_string()) {
                     std::string rc = item.at_or_null("reasoning_content").as_string();
                     if (!rc.empty()) {
-                        cm.content = "<think>" + rc + "</think>\n" + cm.content;
+                        cm.content = cm.content.empty()
+                            ? ("<think>\n" + rc + "\n</think>")
+                            : ("<think>\n" + rc + "\n</think>\n" + cm.content);
                     }
                 }
                 cm.tool_call_id = item.at_or_null("tool_call_id").as_string();

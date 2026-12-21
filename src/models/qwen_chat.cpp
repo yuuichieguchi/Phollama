@@ -50,7 +50,10 @@ public:
 std::string build_qwen_xml_tool_preamble(const JsonArray& tools) {
     std::ostringstream oss;
     oss << "# Tools\n\n"
-           "You may call one or more functions to assist with the user query.\n\n"
+           "You may call one or more functions to assist with the user query.\n"
+           "Only call a function when external data or an action is genuinely needed. "
+           "If you call a function, emit the <tool_call> block first without writing a complete final answer beforehand, "
+           "then give your final answer once you receive the tool result.\n\n"
            "You are provided with function signatures within <tools></tools> XML tags:\n"
            "<tools>\n";
     for (const auto& t : tools) {
@@ -86,6 +89,7 @@ std::string build_qwen_xml_tool_preamble(const JsonArray& tools) {
 std::string format_qwen_xml_assistant_tool_calls(const JsonArray& tool_calls) {
     std::string out;
     for (const auto& tc : tool_calls) {
+        if (!out.empty()) out += '\n';
         const JsonValue& fn = tc.at_or_null("function");
         const std::string& fname = fn.at_or_null("name").as_string();
         const std::string& args_str = fn.at_or_null("arguments").as_string();
