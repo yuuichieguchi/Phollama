@@ -36,6 +36,7 @@
 #endif
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -51,6 +52,7 @@
 #include <netinet/in.h>
 #include <random>
 #include <signal.h>
+#include <sstream>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -11452,6 +11454,8 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 }
 #endif
 
+#include "test_f2_f3_f8.inc"
+
 } // namespace
 
 void test_disk_cache_guard_and_alerts(const std::string& bin_path, const std::string& tmp_dir) {
@@ -11737,6 +11741,15 @@ int main(int argc, char** argv) {
 
     test_json();
     test_tensor_and_quantization();
+    if (const char* f238 = std::getenv("PHOLLAMA_TEST_F238_ONLY"); f238 && f238[0] == '1') {
+        test_f2_suffix_automaton_entity_grounding(tmp_dir);
+        test_f3_speculative_tools_and_kv_preprefill(tmp_dir);
+        test_f8_cacheblend_modular_kv_composition(tmp_dir);
+        std::filesystem::remove_all(tmp_dir);
+        std::cout << "\nF2/F3/F8 FAST SUITE PASSED!\n";
+        return 0;
+    }
+
     test_tokenizer();
     test_safetensors_converter(tmp_dir);
     test_theorem_a6_and_arbitrary_prompt_lengths(tmp_dir);
@@ -11807,6 +11820,9 @@ int main(int argc, char** argv) {
     test_qwen_xml_tools_and_disconnect_fixes(tmp_dir);
     test_deepseek_dsml_tools(tmp_dir);
     test_webui_tools_and_mcp(argc >= 2 ? argv[1] : "", tmp_dir);
+    test_f2_suffix_automaton_entity_grounding(tmp_dir);
+    test_f3_speculative_tools_and_kv_preprefill(tmp_dir);
+    test_f8_cacheblend_modular_kv_composition(tmp_dir);
     test_model_chat_profiles();
     test_model_convert_profiles();
 #if defined(PHOLLAMA_HAS_LLAMACPP)

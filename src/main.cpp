@@ -442,6 +442,14 @@ bool try_parse_engine_opt(int& i,
         lopts.kv_cache_dir = argv[++i];
         return true;
     }
+    if (arg == "--no-modular-kv") {
+        lopts.enable_modular_kv = false;
+        return true;
+    }
+    if (arg == "--kv-blend-ratio" && i + 1 < argc) {
+        lopts.kv_blend_recompute_ratio = std::clamp(std::stof(argv[++i]), 0.0f, 0.5f);
+        return true;
+    }
     if (arg == "--kv-cache-max-mib" && i + 1 < argc) {
         lopts.kv_cache_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
         return true;
@@ -631,7 +639,8 @@ Usage:
                  [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
                  [--no-web-tools] [--web-search-url <url>]
-                 [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--no-shell-tool]
+                 [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--tools-root <dir>] [--no-shell-tool]
+                 [--no-entity-grounding] [--no-spec-tools] [--no-modular-kv] [--kv-blend-ratio <0..0.5>]
                  [--enable-mcp-stdio] [--no-mcp] [--mcp-config <path>] [--tool-timeout-ms <ms>]
   Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
@@ -1156,6 +1165,12 @@ int main(int argc, char** argv) {
                     scfg.tools_workdir = argv[++i];
                     explicit_local_tools = true;
                 }
+                else if (arg == "--tools-root" && i + 1 < argc) {
+                    scfg.tools_workdir = argv[++i];
+                    explicit_local_tools = true;
+                }
+                else if (arg == "--no-entity-grounding") scfg.enable_entity_grounding = false;
+                else if (arg == "--no-spec-tools") scfg.enable_speculative_tools = false;
                 else if (arg == "--no-shell-tool") disable_shell_tool = true;
                 else if (arg == "--enable-mcp-stdio") scfg.enable_mcp_stdio = true;
                 else if (arg == "--no-mcp") scfg.enable_mcp = false;
@@ -1356,6 +1371,11 @@ int main(int argc, char** argv) {
                     model_paths.push_back(argv[++i]);
                 } else if (arg == "--chat") chat_mode = true;
                 else if (arg == "--interactive") force_interactive = true;
+                else if ((arg == "--tools-root" || arg == "--tools-workdir") && i + 1 < argc) {
+                    copts.sampling.tools_root = argv[++i];
+                } else if (arg == "--no-entity-grounding") {
+                    copts.sampling.enable_entity_grounding = false;
+                }
                 else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for run: " + arg);
             }
@@ -1493,6 +1513,9 @@ int main(int argc, char** argv) {
                           << " | prefill " << std::fixed << std::setprecision(2) << res.stats.prefill_ms << " ms"
                           << " | cached " << res.stats.cached_prompt_tokens << "/" << res.stats.prompt_tokens << " tok"
                           << (res.stats.disk_kv_cache_hit ? " (disk)" : "")
+                          << (res.stats.modular_kv_cache_hit
+                                  ? (" (modular " + std::to_string(res.stats.modular_kv_chunks_matched) + " chunks)")
+                                  : std::string())
                           << " | decode " << res.stats.tokens_per_sec() << " tok/s"
                           << " | KV(" << res.stats.kv_cache_type_k << "/" << res.stats.kv_cache_type_v << ") "
                           << phollama::format_bytes_human(res.stats.global_kv_bytes);

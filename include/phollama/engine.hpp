@@ -51,6 +51,13 @@ struct SamplingParams {
 
     // Optional per-request cancellation signal (set true when HTTP client disconnects).
     std::shared_ptr<std::atomic<bool>> cancel_flag;
+
+    // F2: entity-grounded constrained decoding of edit-tool arguments (suffix automaton over the
+    // real file content + workspace path trie). Active only when `tools_root` is non-empty.
+    bool enable_entity_grounding = true;
+    std::string tools_root;
+    std::string forced_tool_name;
+    std::vector<std::string> grounded_edit_tools; // extra tool names that behave like edit_file
 };
 
 struct GenerationStats {
@@ -80,6 +87,11 @@ struct GenerationStats {
     bool thinking_budget_forced_close = false;
     bool hit_context_limit = false;
 
+    // F8: non-prefix modular KV composition (CacheBlend style)
+    bool modular_kv_cache_hit = false;
+    size_t modular_kv_chunks_matched = 0;
+    size_t modular_kv_reused_tokens = 0;
+    size_t modular_kv_recomputed_tokens = 0;
     double tokens_per_sec() const {
         return (decode_ms > 0.0) ? (static_cast<double>(completion_tokens) * 1000.0 / decode_ms) : 0.0;
     }
@@ -150,6 +162,8 @@ struct EngineLoadOptions {
     bool persist_kv_cache = true;     // Persist KV prefix states on disk across process restarts
     std::string kv_cache_dir;         // Custom directory for persistent .kvcache files (empty = ~/.cache/phollama/kv)
     size_t kv_cache_max_mib = 4096;   // Disk KV cache LRU capacity in MiB (0 = disable disk writes)
+    bool enable_modular_kv = true;    // F8: non-prefix modular KV chunk store + CacheBlend composition
+    float kv_blend_recompute_ratio = 0.125f; // F8: fraction of each reused chunk recomputed (CacheBlend 10-15%)
     bool warmup = false;              // Run 1-token warmup pass on load
 
     // On-the-fly load-time weight merging (Pattern 1)

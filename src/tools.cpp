@@ -604,6 +604,97 @@ JsonValue prop_bool(std::string desc) {
 
 } // namespace
 
+std::filesystem::path resolve_workspace_jailed_path(const std::string& workdir_str,
+                                                    const std::string& user_path,
+                                                    std::string& err_out) {
+    return resolve_jailed_path(workdir_str, user_path, err_out);
+}
+
+std::vector<std::string> list_workspace_editable_files(const std::string& workdir_str,
+                                                       size_t max_files,
+                                                       size_t max_file_bytes) {
+    std::vector<std::string> out;
+    if (workdir_str.empty()) return out;
+    std::error_code ec;
+    std::filesystem::path root = std::filesystem::canonical(std::filesystem::path(workdir_str), ec);
+    if (ec || root.empty()) return out;
+
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (std::filesystem::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        if (out.size() >= max_files) break;
+        std::error_code e2;
+        if (it->is_symlink(e2)) {
+            if (it->is_directory(e2)) it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_directory(e2)) {
+            const std::string fn = it->path().filename().string();
+            if (fn == ".git" || fn == "node_modules" || fn == "build" || fn == ".worktrees" || fn == "dist") {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!it->is_regular_file(e2)) continue;
+        const uint64_t sz = it->file_size(e2);
+        if (e2 || sz > max_file_bytes) continue;
+        std::ifstream ifs(it->path(), std::ios::binary);
+        if (!ifs.good()) continue;
+        char probe[1024];
+        ifs.read(probe, sizeof(probe));
+        const std::streamsize n = ifs.gcount();
+        if (n > 0 && contains_nul_byte(std::string_view(probe, static_cast<size_t>(n)))) continue;
+        out.push_back(make_relative_display(root, it->path()));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool read_workspace_text_file_exact(const std::string& workdir_str,
+                                    const std::string& user_path,
+                                    std::string& out_content,
+                                    uint64_t* out_mtime_ns,
+                                    std::string& err_out,
+                                    size_t max_bytes) {
+    out_content.clear();
+    std::filesystem::path target = resolve_jailed_path(workdir_str, user_path, err_out);
+    if (target.empty()) return false;
+    std::error_code ec;
+    auto st = std::filesystem::symlink_status(target, ec);
+    if (!ec && std::filesystem::is_symlink(st)) {
+        err_out = "Refusing to read symlink: " + user_path;
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(target, ec)) {
+        err_out = "Not a regular file: " + user_path;
+        return false;
+    }
+    const uint64_t sz = std::filesystem::file_size(target, ec);
+    if (ec || sz > max_bytes) {
+        err_out = "File too large or unreadable: " + user_path;
+        return false;
+    }
+    std::ifstream ifs(target, std::ios::binary);
+    if (!ifs.good()) {
+        err_out = "Failed to open file: " + user_path;
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    out_content = oss.str();
+    if (contains_nul_byte(out_content)) {
+        out_content.clear();
+        err_out = "Binary file: " + user_path;
+        return false;
+    }
+    if (out_mtime_ns) {
+        auto ft = std::filesystem::last_write_time(target, ec);
+        *out_mtime_ns = ec ? 0 : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                           ft.time_since_epoch()).count());
+    }
+    return true;
+}
+
 bool is_ssrf_blocked_ip(const std::string& ip_str) {
     std::string s = trim_ascii(ip_str);
     if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
@@ -876,9 +967,308 @@ ToolRuntime::ToolRuntime(const ServerConfig& cfg)
                       << "': " << e.what() << "\n";
         }
     }
+    if (cfg_.enable_speculative_tools) {
+        for (int i = 0; i < 2; ++i) {
+            spec_workers_.emplace_back(&ToolRuntime::spec_worker_loop, this);
+        }
+    }
 }
 
-ToolRuntime::~ToolRuntime() = default;
+ToolRuntime::~ToolRuntime() {
+    {
+        std::lock_guard<std::mutex> lk(spec_q_mu_);
+        spec_stop_ = true;
+    }
+    spec_q_cv_.notify_all();
+    paste_cv_.notify_all();
+    for (auto& t : spec_workers_) {
+        if (t.joinable()) t.join();
+    }
+}
+
+void ToolRuntime::spec_worker_loop() {
+    while (true) {
+        std::function<void()> fn;
+        {
+            std::unique_lock<std::mutex> lk(spec_q_mu_);
+            spec_q_cv_.wait(lk, [this]() { return spec_stop_ || !spec_q_.empty(); });
+            if (spec_stop_) return;
+            fn = std::move(spec_q_.front());
+            spec_q_.pop_front();
+        }
+        try {
+            fn();
+        } catch (...) {
+        }
+    }
+}
+
+bool ToolRuntime::enqueue_spec_task(std::function<void()> fn) {
+    {
+        std::lock_guard<std::mutex> lk(spec_q_mu_);
+        if (spec_stop_ || spec_workers_.empty() || spec_q_.size() >= 48) return false;
+        spec_q_.push_back(std::move(fn));
+    }
+    spec_q_cv_.notify_one();
+    return true;
+}
+
+void ToolRuntime::invalidate_speculative_caches() {
+    mutation_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(paste_mu_);
+        paste_cache_.clear();
+    }
+    paste_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(swan_mu_);
+        swan_cache_.clear();
+        swan_bytes_ = 0;
+    }
+}
+
+SpeculativeToolStats ToolRuntime::speculative_stats() const {
+    SpeculativeToolStats s;
+    s.paste_enqueued = paste_enqueued_.load(std::memory_order_relaxed);
+    s.paste_hits = paste_hits_.load(std::memory_order_relaxed);
+    s.paste_rejected_unsafe = paste_rejected_unsafe_.load(std::memory_order_relaxed);
+    s.swan_prefetches = swan_prefetches_.load(std::memory_order_relaxed);
+    s.swan_hits = swan_hits_.load(std::memory_order_relaxed);
+    s.kv_pre_prefills = kv_pre_prefills_.load(std::memory_order_relaxed);
+    s.kv_pre_prefill_aborts = kv_pre_prefill_aborts_.load(std::memory_order_relaxed);
+    return s;
+}
+
+void ToolRuntime::record_kv_pre_prefill(bool aborted) {
+    if (aborted) kv_pre_prefill_aborts_.fetch_add(1, std::memory_order_relaxed);
+    else kv_pre_prefills_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ToolRuntime::is_speculatable_readonly_tool(const std::string& name) const {
+    if (name == "read_file" || name == "list_dir" || name == "search_files") return cfg_.enable_local_tools;
+    if (name == "web_fetch" || name == "web_search") return cfg_.enable_web_tools;
+    if (name == "write_file" || name == "edit_file" || name == "run_shell") return false;
+    return cfg_.enable_mcp && mcp_ && mcp_->is_read_only_tool(name);
+}
+
+namespace {
+std::string paste_key(const std::string& name, const JsonObject& args) {
+    return name + "\n" + JsonValue(args).dump();
+}
+bool parse_tool_args_object(const JsonValue& v, JsonObject& out) {
+    if (v.is_object()) {
+        out = v.as_object();
+        return true;
+    }
+    if (v.is_null()) {
+        out.clear();
+        return true;
+    }
+    if (v.is_string()) {
+        const std::string s = trim_ascii(v.as_string());
+        if (s.empty()) {
+            out.clear();
+            return true;
+        }
+        try {
+            JsonValue parsed = JsonValue::parse(s);
+            if (!parsed.is_object()) return false;
+            out = parsed.as_object();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+uint64_t file_mtime_ns(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto ft = std::filesystem::last_write_time(p, ec);
+    return ec ? 0 : static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count());
+}
+constexpr std::chrono::seconds kPasteTtl{30};
+} // namespace
+
+void ToolRuntime::speculate_readonly_tool(const std::string& name, const JsonValue& arguments_val) {
+    if (!is_speculatable_readonly_tool(name)) {
+        paste_rejected_unsafe_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!cfg_.enable_speculative_tools) return;
+    JsonObject args;
+    if (!parse_tool_args_object(arguments_val, args)) return;
+    const std::string key = paste_key(name, args);
+    const auto now = std::chrono::steady_clock::now();
+    uint64_t epoch = 0;
+    {
+        std::lock_guard<std::mutex> lk(paste_mu_);
+        epoch = mutation_epoch_.load(std::memory_order_acquire);
+        auto it = paste_cache_.find(key);
+        if (it != paste_cache_.end() && it->second.epoch == epoch && (now - it->second.created) < kPasteTtl) {
+            return;
+        }
+        if (paste_cache_.size() >= 64) {
+            auto oldest = paste_cache_.begin();
+            for (auto jt = paste_cache_.begin(); jt != paste_cache_.end(); ++jt) {
+                if (jt->second.created < oldest->second.created) oldest = jt;
+            }
+            paste_cache_.erase(oldest);
+        }
+        PasteEntry e;
+        e.epoch = epoch;
+        e.in_flight = true;
+        e.created = now;
+        paste_cache_[key] = std::move(e);
+    }
+    const bool queued = enqueue_spec_task([this, name, args, key, epoch]() {
+        ToolExecutionResult res = dispatch_tool_object(name, args);
+        std::lock_guard<std::mutex> lk(paste_mu_);
+        auto it = paste_cache_.find(key);
+        if (it == paste_cache_.end() || it->second.epoch != epoch) {
+            paste_cv_.notify_all();
+            return;
+        }
+        const bool cacheable = (mutation_epoch_.load(std::memory_order_acquire) == epoch) &&
+                               (res.ok || (name != "web_fetch" && name != "web_search"));
+        if (cacheable) {
+            it->second.in_flight = false;
+            it->second.ready = true;
+            it->second.result = std::move(res);
+            it->second.ready_tp = std::chrono::steady_clock::now();
+        } else {
+            paste_cache_.erase(it);
+        }
+        paste_cv_.notify_all();
+    });
+    if (queued) {
+        paste_enqueued_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        std::lock_guard<std::mutex> lk(paste_mu_);
+        auto it = paste_cache_.find(key);
+        if (it != paste_cache_.end() && it->second.in_flight && it->second.epoch == epoch) paste_cache_.erase(it);
+    }
+}
+
+bool ToolRuntime::wait_for_speculated_result(const std::string& name,
+                                             const JsonValue& arguments_val,
+                                             uint32_t max_wait_ms,
+                                             ToolExecutionResult& out) {
+    JsonObject args;
+    if (!parse_tool_args_object(arguments_val, args)) return false;
+    const std::string key = paste_key(name, args);
+    std::unique_lock<std::mutex> lk(paste_mu_);
+    auto settled = [&]() {
+        auto it = paste_cache_.find(key);
+        return it == paste_cache_.end() || !it->second.in_flight;
+    };
+    paste_cv_.wait_for(lk, std::chrono::milliseconds(max_wait_ms), settled);
+    auto it = paste_cache_.find(key);
+    if (it == paste_cache_.end() || !it->second.ready ||
+        it->second.epoch != mutation_epoch_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    out = it->second.result;
+    return true;
+}
+
+void ToolRuntime::speculate_swan_path(const std::string& candidate_path) {
+    if (!cfg_.enable_speculative_tools || !cfg_.enable_local_tools || candidate_path.empty() ||
+        candidate_path.size() > 512) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(swan_mu_);
+        if (!swan_inflight_.insert(candidate_path).second) return;
+    }
+    const bool queued = enqueue_spec_task([this, candidate_path]() {
+        struct Done {
+            ToolRuntime* self;
+            const std::string& p;
+            ~Done() {
+                std::lock_guard<std::mutex> lk(self->swan_mu_);
+                self->swan_inflight_.erase(p);
+            }
+        } done{this, candidate_path};
+
+        const uint64_t start_epoch = mutation_epoch_.load(std::memory_order_acquire);
+        std::string err;
+        std::filesystem::path target = resolve_jailed_path(cfg_.tools_workdir, candidate_path, err);
+        if (target.empty()) return;
+        std::error_code ec;
+        if (std::filesystem::is_directory(target, ec)) {
+            JsonObject a;
+            a["path"] = candidate_path;
+            speculate_readonly_tool("list_dir", JsonValue(std::move(a)));
+            return;
+        }
+        if (!std::filesystem::is_regular_file(target, ec)) return;
+        const uint64_t sz = std::filesystem::file_size(target, ec);
+        if (ec || sz > 2ULL * 1024 * 1024) return;
+        std::ifstream ifs(target, std::ios::binary);
+        if (!ifs.good()) return;
+        char probe[4096];
+        ifs.read(probe, sizeof(probe));
+        const std::streamsize nread = ifs.gcount();
+        if (nread > 0 && contains_nul_byte(std::string_view(probe, static_cast<size_t>(nread)))) return;
+        ifs.clear();
+        ifs.seekg(0);
+        auto sw = std::make_shared<SwanFile>();
+        sw->canonical_path = target.string();
+        sw->mtime_ns = file_mtime_ns(target);
+        sw->file_size = sz;
+        std::string line;
+        size_t bytes = 0;
+        while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            bytes += line.size() + 32;
+            sw->lines.push_back(line);
+        }
+        sw->approx_bytes = bytes;
+        // The file must still match what was stat'ed before reading.
+        if (file_mtime_ns(target) != sw->mtime_ns) return;
+        std::lock_guard<std::mutex> lk(swan_mu_);
+        if (mutation_epoch_.load(std::memory_order_acquire) != start_epoch) return;
+        sw->epoch = start_epoch;
+        sw->last_used_tick = ++swan_tick_;
+        auto old = swan_cache_.find(sw->canonical_path);
+        if (old != swan_cache_.end()) {
+            swan_bytes_ -= std::min(swan_bytes_, old->second->approx_bytes);
+            swan_cache_.erase(old);
+        }
+        while (!swan_cache_.empty() && (swan_cache_.size() >= 32 || swan_bytes_ + sw->approx_bytes > (16ULL << 20))) {
+            auto victim = swan_cache_.begin();
+            for (auto it = swan_cache_.begin(); it != swan_cache_.end(); ++it) {
+                if (it->second->last_used_tick < victim->second->last_used_tick) victim = it;
+            }
+            swan_bytes_ -= std::min(swan_bytes_, victim->second->approx_bytes);
+            swan_cache_.erase(victim);
+        }
+        swan_bytes_ += sw->approx_bytes;
+        swan_cache_[sw->canonical_path] = sw;
+        swan_prefetches_.fetch_add(1, std::memory_order_relaxed);
+    });
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(swan_mu_);
+        swan_inflight_.erase(candidate_path);
+    }
+}
+
+std::shared_ptr<const ToolRuntime::SwanFile> ToolRuntime::swan_lookup(const std::filesystem::path& target) {
+    if (!cfg_.enable_speculative_tools) return nullptr;
+    std::lock_guard<std::mutex> lk(swan_mu_);
+    if (swan_cache_.empty()) return nullptr;
+    auto it = swan_cache_.find(target.string());
+    if (it == swan_cache_.end()) return nullptr;
+    std::error_code ec;
+    const uint64_t sz = std::filesystem::file_size(target, ec);
+    if (ec || it->second->epoch != mutation_epoch_.load(std::memory_order_acquire) ||
+        it->second->file_size != sz || it->second->mtime_ns != file_mtime_ns(target)) {
+        return nullptr;
+    }
+    it->second->last_used_tick = ++swan_tick_;
+    return it->second;
+}
 
 std::vector<ToolDefinition> ToolRuntime::build_builtin_definitions() const {
     std::vector<ToolDefinition> defs;
@@ -1043,6 +1433,8 @@ JsonValue ToolRuntime::list_tools_json() const {
     caps["mcp_stdio"] = (cfg_.enable_mcp && cfg_.enable_mcp_stdio);
     caps["tool_timeout_ms"] = static_cast<int64_t>(cfg_.tool_timeout_ms);
     caps["tool_max_output_bytes"] = static_cast<int64_t>(cfg_.tool_max_output_bytes);
+    caps["speculative_tools"] = cfg_.enable_speculative_tools;
+    caps["entity_grounding"] = cfg_.enable_entity_grounding;
 
     JsonArray tools_arr;
     auto push_def = [&](const ToolDefinition& d) {
@@ -1053,6 +1445,7 @@ JsonValue ToolRuntime::list_tools_json() const {
         o["category"] = d.category;
         o["source"] = d.source;
         o["requires_approval"] = d.requires_approval;
+        o["read_only"] = !d.requires_approval;
         o["enabled"] = d.enabled;
         o["disabled_reason"] = d.disabled_reason;
         o["parameters"] = d.parameters;
@@ -1070,7 +1463,7 @@ JsonValue ToolRuntime::list_tools_json() const {
             d.description = mt.description;
             d.category = "mcp";
             d.source = "mcp:" + mt.server_id;
-            d.requires_approval = true;
+            d.requires_approval = !mt.read_only;
             d.enabled = true;
             d.parameters = mt.input_schema;
             push_def(d);
@@ -1081,6 +1474,18 @@ JsonValue ToolRuntime::list_tools_json() const {
     root["capabilities"] = std::move(caps);
     root["tools"] = std::move(tools_arr);
     root["mcp_servers"] = list_mcp_servers_json();
+    {
+        const SpeculativeToolStats ss = speculative_stats();
+        JsonObject so;
+        so["paste_enqueued"] = static_cast<int64_t>(ss.paste_enqueued);
+        so["paste_hits"] = static_cast<int64_t>(ss.paste_hits);
+        so["paste_rejected_unsafe"] = static_cast<int64_t>(ss.paste_rejected_unsafe);
+        so["swan_prefetches"] = static_cast<int64_t>(ss.swan_prefetches);
+        so["swan_hits"] = static_cast<int64_t>(ss.swan_hits);
+        so["kv_pre_prefills"] = static_cast<int64_t>(ss.kv_pre_prefills);
+        so["kv_pre_prefill_aborts"] = static_cast<int64_t>(ss.kv_pre_prefill_aborts);
+        root["speculative_stats"] = std::move(so);
+    }
     return JsonValue(std::move(root));
 }
 
@@ -1167,6 +1572,48 @@ ToolExecutionResult ToolRuntime::execute_tool(const std::string& name, const Jso
     } else if (!arguments_val.is_null()) {
         return {false, "", "'arguments' must be a JSON object or JSON string", 400, elapsed(), false};
     }
+
+    if (!is_speculatable_readonly_tool(name)) {
+        // Any tool that might mutate state bumps the mutation epoch before and after it runs, so a
+        // speculative result computed before (or during) the mutation can never be served after it.
+        invalidate_speculative_caches();
+        ToolExecutionResult r = dispatch_tool_object(name, args);
+        invalidate_speculative_caches();
+        EntityGroundingCache::instance().clear();
+        return r;
+    }
+
+    if (cfg_.enable_speculative_tools) {
+        const std::string key = paste_key(name, args);
+        std::unique_lock<std::mutex> lk(paste_mu_);
+        const uint64_t epoch = mutation_epoch_.load(std::memory_order_acquire);
+        auto it = paste_cache_.find(key);
+        const auto now = std::chrono::steady_clock::now();
+        if (it != paste_cache_.end() && it->second.epoch == epoch && (now - it->second.created) < kPasteTtl) {
+            if (it->second.in_flight) {
+                paste_cv_.wait_for(lk, std::chrono::milliseconds(cfg_.tool_timeout_ms > 0 ? cfg_.tool_timeout_ms : 30000),
+                                   [&]() {
+                                       auto jt = paste_cache_.find(key);
+                                       return jt == paste_cache_.end() || !jt->second.in_flight;
+                                   });
+                it = paste_cache_.find(key);
+            }
+            if (it != paste_cache_.end() && it->second.ready && it->second.epoch == epoch &&
+                mutation_epoch_.load(std::memory_order_acquire) == epoch &&
+                (std::chrono::steady_clock::now() - it->second.ready_tp) < kPasteTtl) {
+                paste_hits_.fetch_add(1, std::memory_order_relaxed);
+                return it->second.result;
+            }
+        }
+    }
+    return dispatch_tool_object(name, args);
+}
+
+ToolExecutionResult ToolRuntime::dispatch_tool_object(const std::string& name, const JsonObject& args) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&t0]() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
 
     if (name == "web_fetch") return exec_web_fetch(args);
     if (name == "web_search") return exec_web_search(args);
@@ -1423,6 +1870,27 @@ ToolExecutionResult ToolRuntime::exec_read_file(const JsonObject& args) {
     if (end_line <= 0) end_line = start_line + 399;
     if (end_line < start_line) end_line = start_line;
 
+    if (auto sw = swan_lookup(target)) {
+        std::ostringstream soss;
+        bool struncated = false;
+        for (size_t li = 0; li < sw->lines.size(); ++li) {
+            const int64_t ln = static_cast<int64_t>(li) + 1;
+            if (ln < start_line) continue;
+            if (ln > end_line) {
+                struncated = true;
+                break;
+            }
+            std::string row = std::to_string(ln) + ": " + sw->lines[li] + "\n";
+            if (soss.tellp() >= 0 && static_cast<size_t>(soss.tellp()) + row.size() > cfg_.tool_max_output_bytes) {
+                struncated = true;
+                break;
+            }
+            soss << row;
+        }
+        swan_hits_.fetch_add(1, std::memory_order_relaxed);
+        return {true, soss.str(), "", 200, elapsed(), struncated};
+    }
+
     std::ifstream ifs(target, std::ios::binary);
     if (!ifs.good()) {
         return {false, "", "Failed to open file: " + rel, 200, elapsed(), false};
@@ -1503,6 +1971,33 @@ ToolExecutionResult ToolRuntime::exec_search_files(const JsonObject& args) {
         if (!std::filesystem::is_regular_file(fp, fec)) return;
         auto sz = std::filesystem::file_size(fp, fec);
         if (fec || sz > 2 * 1024 * 1024) return;
+
+        if (auto sw = swan_lookup(fp)) {
+            const std::string rel_name_sw = make_relative_display(root, fp);
+            for (size_t li = 0; li < sw->lines.size(); ++li) {
+                const std::string& line_sw = sw->lines[li];
+                bool found_sw = case_sensitive
+                                    ? (line_sw.find(pattern) != std::string::npos)
+                                    : (find_ci(line_sw, pattern) != std::string_view::npos);
+                if (!found_sw) continue;
+                std::string snippet = line_sw;
+                if (snippet.size() > 240) snippet.resize(240);
+                std::string row = rel_name_sw + ":" + std::to_string(li + 1) + ": " + snippet + "\n";
+                if (oss.tellp() >= 0 && static_cast<size_t>(oss.tellp()) + row.size() > cfg_.tool_max_output_bytes) {
+                    truncated = true;
+                    matches = max_matches;
+                    break;
+                }
+                oss << row;
+                ++matches;
+                if (matches >= max_matches) {
+                    truncated = true;
+                    break;
+                }
+            }
+            swan_hits_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
 
         std::ifstream ifs(fp, std::ios::binary);
         if (!ifs.good()) return;
@@ -1634,12 +2129,18 @@ ToolExecutionResult ToolRuntime::exec_edit_file(const JsonObject& args) {
         return {false, "", "Local workspace tools are disabled; start with --enable-local-tools", 403, elapsed(), false};
     }
 
-    auto p_it = args.find("path");
-    auto old_it = args.find("old_text");
-    auto new_it = args.find("new_text");
+    auto find_alias = [&args](std::initializer_list<const char*> keys) {
+        for (const char* k : keys) {
+            auto it = args.find(k);
+            if (it != args.end() && it->second.is_string()) return it;
+        }
+        return args.end();
+    };
+    auto p_it = find_alias({"path", "file_path", "filepath", "target_file"});
+    auto old_it = find_alias({"old_text", "old_string", "old_str", "Target", "target"});
+    auto new_it = find_alias({"new_text", "new_string", "new_str", "Replacement", "replacement"});
     std::string rel = (p_it != args.end()) ? p_it->second.as_string() : "";
-    if (rel.empty() || old_it == args.end() || !old_it->second.is_string() ||
-        new_it == args.end() || !new_it->second.is_string()) {
+    if (rel.empty() || old_it == args.end() || new_it == args.end()) {
         return {false, "", "edit_file requires 'path', 'old_text', and 'new_text'", 400, elapsed(), false};
     }
     const std::string& old_text = old_it->second.as_string();

@@ -13,6 +13,7 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 ## Why Phollama?
 
 - **Built for memory-constrained MoE & long prompts**: Streaming MoE/dense quantization, Direct-I/O weight caching, and a persistent disk Radix KV cache that survives restarts.
+- **Agentic tool grounding & non-prefix modular KV reuse**: Suffix-Automaton logit constraints eliminate hallucinated edit targets (`--tools-root`), read-only tools and next-turn KV prefill overlap speculatively with token generation, and CacheBlend modular KV composition reuses document chunks across reordered or edited prompts on standard Transformer models ([coding agents](docs/CODING_AGENTS.md), [settings](docs/en/model-settings.md)).
 - **Verified benchmark (32 GB M1 Pro + external USB SSD, `Qwen4-35B-A3B` cold 3-turn chat)**: **1.34×** faster decode (`37.22` vs `27.77 tok/s`), **2.13×** faster total prefill (`1,080.9` vs `2,298.3 ms`), and **1.69×** faster cold boot (`37.94` vs `64 s`) than Strata `v0.2.34` (`Compact`) with zero extra swap ([benchmarks](docs/BENCHMARKS.md)).
 - **Verified benchmark (32 GB M1 Pro + external USB SSD, 12-tool agentic prompt)**: Lossless NVFP4 achieved **2.63×** faster cold prefill, **10.5×** faster post-restart KV resume, and **>56×** fewer VM swapouts than Strata `v0.1.77-metal` ([benchmarks](docs/BENCHMARKS.md)).
 

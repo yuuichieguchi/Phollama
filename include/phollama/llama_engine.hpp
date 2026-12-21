@@ -132,6 +132,7 @@ private:
         uint32_t adaptive_draft_cap = 0;
         bool dspark_synced = true;
         size_t dspark_kv_min_pos = 0;
+        bool pending_modular_compose = false; // F8: try CacheBlend composition before normal prefill
 
         // Built-in MTP draft state & fused catchup+step0 cache
         std::vector<float> mtp_pending_h;
@@ -312,6 +313,10 @@ private:
         std::vector<uint32_t> tokens;
         std::vector<uint8_t> payload;
         bool is_hybrid_recurrent = false;
+        bool is_modular_chunk = false; // F8: payload is a sliced chunk blob, tokens are the chunk tokens
+        uint32_t orig_start_pos = 0;
+        uint16_t hkvd_offset = 0;
+        uint16_t hkvd_len = 0;
     };
     mutable std::unique_ptr<KvDiskCache> kv_disk_cache_;
     mutable std::mutex disk_kv_snap_mutex_;
@@ -330,6 +335,18 @@ private:
     uint64_t model_fingerprint_ = 0;
 
     void kv_writer_loop() const;
+    void enqueue_modular_chunk_save(std::vector<uint32_t> tokens,
+                                    uint32_t orig_start_pos,
+                                    uint16_t hkvd_offset,
+                                    uint16_t hkvd_len,
+                                    std::vector<uint8_t> chunk_blob) const;
+
+    // F8: non-prefix modular KV composition (CacheBlend style). Internal sequence ids live in the
+    // unified KV pool right after the slot sequences; -1 when the feature is unavailable.
+    int32_t mod_scratch_seq_id_ = -1;
+    int32_t mod_stage_seq_id_ = -1;
+    std::vector<uint32_t> structural_break_tids_;
+    mutable std::unique_ptr<ModularKvStore> modular_kv_store_;
     void enqueue_kv_disk_save(std::vector<uint32_t> tokens,
                               std::vector<uint8_t> payload,
                               bool is_hybrid_recurrent) const;

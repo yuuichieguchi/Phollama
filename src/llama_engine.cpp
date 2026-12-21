@@ -362,6 +362,166 @@ llama_sampler* cond_suppress_clone(const llama_sampler* smpl) {
     return create_conditional_suppress_sampler(ctx->suppress_id, ctx->active_flag);
 }
 
+// ---------------------------------------------------------------------------
+// F2: entity-grounded constrained decoding sampler (suffix automaton over real file content)
+// ---------------------------------------------------------------------------
+std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id);
+
+struct EntityVocabTables {
+    std::vector<std::string> pieces;
+    std::vector<uint8_t> is_eog;
+};
+
+std::mutex g_entity_vocab_mu;
+std::map<const llama_vocab*, std::shared_ptr<const EntityVocabTables>>& entity_vocab_cache() {
+    static std::map<const llama_vocab*, std::shared_ptr<const EntityVocabTables>> cache;
+    return cache;
+}
+
+std::shared_ptr<const EntityVocabTables> entity_vocab_tables(const llama_vocab* vocab) {
+    if (!vocab) return nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_entity_vocab_mu);
+        auto it = entity_vocab_cache().find(vocab);
+        if (it != entity_vocab_cache().end()) return it->second;
+    }
+    auto t = std::make_shared<EntityVocabTables>();
+    const int32_t n = std::max<int32_t>(0, llama_vocab_n_tokens(vocab));
+    t->pieces.resize(static_cast<size_t>(n));
+    t->is_eog.assign(static_cast<size_t>(n), 0);
+    for (int32_t i = 0; i < n; ++i) {
+        t->pieces[static_cast<size_t>(i)] = token_to_piece_str(vocab, static_cast<llama_token>(i));
+        t->is_eog[static_cast<size_t>(i)] = llama_vocab_is_eog(vocab, static_cast<llama_token>(i)) ? 1 : 0;
+    }
+    std::lock_guard<std::mutex> lk(g_entity_vocab_mu);
+    auto& slot = entity_vocab_cache()[vocab];
+    if (!slot) slot = std::move(t);
+    return slot;
+}
+
+void entity_vocab_tables_release(const llama_vocab* vocab) {
+    std::lock_guard<std::mutex> lk(g_entity_vocab_mu);
+    entity_vocab_cache().erase(vocab);
+}
+
+struct EntityGroundingCtx {
+    EntityGroundingOptions opts;
+    EntityGroundingTracker tracker;
+    std::shared_ptr<const EntityVocabTables> tables;
+    std::vector<uint8_t> keep;
+};
+
+const char* entity_grounding_name(const llama_sampler*) {
+    return "phollama_entity_grounding";
+}
+
+void entity_grounding_accept(llama_sampler* smpl, llama_token tok) {
+    auto* c = static_cast<EntityGroundingCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c || !c->tables || tok < 0 || static_cast<size_t>(tok) >= c->tables->pieces.size()) return;
+    c->tracker.accept_piece(c->tables->pieces[static_cast<size_t>(tok)]);
+}
+
+void entity_grounding_apply(llama_sampler* smpl, llama_token_data_array* cur_p) {
+    auto* c = static_cast<EntityGroundingCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c || !c->tables || !cur_p || cur_p->size == 0 || !c->tracker.is_constraining()) return;
+    const auto& pieces = c->tables->pieces;
+    const auto& eog = c->tables->is_eog;
+    float best_logit = -std::numeric_limits<float>::infinity();
+    size_t top_id = 0;
+    bool have_top = false;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const llama_token_data& td = cur_p->data[i];
+        if (td.logit > best_logit && td.id >= 0 && static_cast<size_t>(td.id) < pieces.size()) {
+            best_logit = td.logit;
+            top_id = static_cast<size_t>(td.id);
+            have_top = true;
+        }
+    }
+    auto run_filter = [&](bool allow_close) -> size_t {
+        bool valid_first[256];
+        c->tracker.compute_valid_first_bytes(valid_first, allow_close);
+        c->keep.assign(cur_p->size, 0);
+        size_t cnt = 0;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const llama_token_data& td = cur_p->data[i];
+            if (td.logit == -std::numeric_limits<float>::infinity()) continue;
+            if (td.id < 0 || static_cast<size_t>(td.id) >= pieces.size()) continue;
+            const size_t id = static_cast<size_t>(td.id);
+            const std::string& p = pieces[id];
+            if (eog[id] != 0 || p.empty() || !valid_first[static_cast<uint8_t>(p[0])]) continue;
+            if (c->tracker.can_accept_piece(p, false, allow_close)) {
+                c->keep[i] = 1;
+                ++cnt;
+            }
+        }
+        return cnt;
+    };
+    const bool want_close = !have_top || c->tracker.should_allow_close(pieces[top_id], eog[top_id] != 0);
+    size_t survivors = run_filter(want_close);
+    if (survivors == 0 && !want_close) {
+        survivors = run_filter(true);
+    }
+    if (survivors == 0) {
+        // Invariant: at least one candidate always survives. Abandon the constraint instead of
+        // masking everything.
+        c->tracker.drop_constraint();
+        return;
+    }
+    bool masked = false;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        if (!c->keep[i] && cur_p->data[i].logit != -std::numeric_limits<float>::infinity()) {
+            cur_p->data[i].logit = -std::numeric_limits<float>::infinity();
+            masked = true;
+        }
+    }
+    if (masked) {
+        cur_p->sorted = false;
+        c->tracker.note_masked_step();
+    }
+}
+
+void entity_grounding_reset(llama_sampler* smpl) {
+    auto* c = static_cast<EntityGroundingCtx*>(smpl ? smpl->ctx : nullptr);
+    if (c) c->tracker = EntityGroundingTracker(c->opts);
+}
+
+llama_sampler* entity_grounding_clone(const llama_sampler* smpl);
+
+void entity_grounding_free(llama_sampler* smpl) {
+    delete static_cast<EntityGroundingCtx*>(smpl ? smpl->ctx : nullptr);
+}
+
+llama_sampler_i g_entity_grounding_iface = []() {
+    llama_sampler_i iface{};
+    iface.name = entity_grounding_name;
+    iface.accept = entity_grounding_accept;
+    iface.apply = entity_grounding_apply;
+    iface.reset = entity_grounding_reset;
+    iface.clone = entity_grounding_clone;
+    iface.free = entity_grounding_free;
+    return iface;
+}();
+
+llama_sampler* entity_grounding_clone(const llama_sampler* smpl) {
+    const auto* c = static_cast<const EntityGroundingCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c) return nullptr;
+    auto* n = new EntityGroundingCtx(*c);
+    return llama_sampler_init(&g_entity_grounding_iface, n);
+}
+
+llama_sampler* create_entity_grounding_sampler(const llama_vocab* vocab, const SamplingParams& params) {
+    auto tables = entity_vocab_tables(vocab);
+    if (!tables) return nullptr;
+    auto* c = new EntityGroundingCtx();
+    c->opts.tools_root = params.tools_root;
+    c->opts.forced_tool_name = params.forced_tool_name;
+    c->opts.edit_tools = params.grounded_edit_tools;
+    c->opts.prompt_opens_think = params.prompt_opens_think;
+    c->tracker = EntityGroundingTracker(c->opts);
+    c->tables = std::move(tables);
+    return llama_sampler_init(&g_entity_grounding_iface, c);
+}
+
 bool add_filters_to_chain(llama_sampler* smpl,
                           const llama_vocab* vocab,
                           const SamplingParams& params,
@@ -423,6 +583,11 @@ bool add_filters_to_chain(llama_sampler* smpl,
             return false;
         }
         llama_sampler_chain_add(smpl, gsmpl);
+    }
+
+    if (params.enable_entity_grounding && !params.tools_root.empty()) {
+        llama_sampler* es = create_entity_grounding_sampler(vocab, params);
+        if (es) llama_sampler_chain_add(smpl, es);
     }
 
     if (params.temperature > 0.0f) {
@@ -501,6 +666,7 @@ llama_sampler* resolve_draft_filter_chain(const llama_vocab* target_vocab,
     }
     const bool same_vocab = (filter_vocab == nullptr || filter_vocab == target_vocab);
     const bool stateful = !params.grammar.empty() ||
+                          (params.enable_entity_grounding && !params.tools_root.empty()) ||
                           params.repeat_penalty != 1.0f ||
                           params.frequency_penalty != 0.0f ||
                           params.presence_penalty != 0.0f;
@@ -581,6 +747,7 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
 
 bool has_stateful_filters(const SamplingParams& params) {
     return !params.grammar.empty() ||
+           (params.enable_entity_grounding && !params.tools_root.empty()) ||
            params.repeat_penalty != 1.0f ||
            params.frequency_penalty != 0.0f ||
            params.presence_penalty != 0.0f;
@@ -2078,12 +2245,22 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
     // Reserve virtual Radix Prefix Cache sequence IDs in the unified KV cell bitset
     size_t max_parallel_seqs = llama_max_parallel_sequences();
+    size_t radix_first_seq = n_slots_;
+    // F8: two internal sequences (scratch + stage) for CacheBlend-style modular KV composition.
+    // The context keeps n_seq_max == n_slots_; the unified KV cache accepts any id < LLAMA_MAX_SEQ for
+    // state restore and sequence copy/shift, and these ids are never decoded directly.
+    if (opts_.enable_prefix_cache && opts_.enable_modular_kv && supports_partial_seq_rm_ &&
+        max_parallel_seqs >= static_cast<size_t>(n_slots_) + 2 && llama_memory_can_shift(llama_get_memory(ctx_))) {
+        mod_scratch_seq_id_ = static_cast<int32_t>(n_slots_);
+        mod_stage_seq_id_ = static_cast<int32_t>(n_slots_ + 1);
+        radix_first_seq = static_cast<size_t>(n_slots_) + 2;
+    }
     if (opts_.enable_prefix_cache && supports_partial_seq_rm_ &&
-        opts_.radix_cache_sequences > 0 && max_parallel_seqs > n_slots_) {
-        size_t radix_cap = std::min<size_t>(opts_.radix_cache_sequences, max_parallel_seqs - n_slots_);
+        opts_.radix_cache_sequences > 0 && max_parallel_seqs > radix_first_seq) {
+        size_t radix_cap = std::min<size_t>(opts_.radix_cache_sequences, max_parallel_seqs - radix_first_seq);
         free_radix_seq_ids_.reserve(radix_cap);
         for (size_t r = 0; r < radix_cap; ++r) {
-            free_radix_seq_ids_.push_back(static_cast<int32_t>(n_slots_ + r));
+            free_radix_seq_ids_.push_back(static_cast<int32_t>(radix_first_seq + r));
         }
     } else if (opts_.enable_prefix_cache && !supports_partial_seq_rm_) {
         uint64_t avail_ram = 0;
@@ -2121,6 +2298,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     metadata_.quantization = (ftype_str && ftype_str[0] != '\0') ? ftype_str : (is_safetensors_origin ? "SafeTensors" : "GGUF");
     metadata_.path = model_path;
     metadata_.vocab_size = static_cast<uint32_t>(std::max<int32_t>(0, llama_vocab_n_tokens(vocab_)));
+    (void)entity_vocab_tables(vocab_); // F2: precompute per-token byte pieces once
     metadata_.max_context_tokens = n_ctx_per_slot_;
     metadata_.parameter_count = llama_model_n_params(model_);
     uint64_t msize = llama_model_size(model_);
@@ -2325,6 +2503,27 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         size_t row_v = ggml_row_size(static_cast<ggml_type>(effective_type_v_), static_cast<int64_t>(n_kv_elems));
         kv_pool_bytes_ = static_cast<size_t>(n_ctx_total_) * layers_cnt * (row_k + row_v);
     }
+    if (mod_scratch_seq_id_ >= 0) {
+        auto push_break = [this](llama_token t) {
+            if (t < 0 || t == LLAMA_TOKEN_NULL) return;
+            const uint32_t u = static_cast<uint32_t>(t);
+            if (std::find(structural_break_tids_.begin(), structural_break_tids_.end(), u) ==
+                structural_break_tids_.end()) {
+                structural_break_tids_.push_back(u);
+            }
+        };
+        for (int32_t t : turn_end_token_ids_) push_break(t);
+        push_break(newline_token_id_);
+        for (const char* marker : {"\n\n", "```\n", "</tool_response>", "</tool_call>", "</document>", "---"}) {
+            llama_token tbuf[4];
+            const int32_t tn = llama_tokenize(vocab_, marker, static_cast<int32_t>(std::strlen(marker)), tbuf, 4,
+                                              false, true);
+            if (tn == 1) push_break(tbuf[0]);
+        }
+        const size_t mod_ram_bytes =
+            std::clamp<size_t>(kv_pool_bytes_ > 0 ? kv_pool_bytes_ : (64ULL << 20), 32ULL << 20, 256ULL << 20);
+        modular_kv_store_ = std::make_unique<ModularKvStore>(mod_ram_bytes, kv_disk_cache_.get());
+    }
     slot_t_start_.assign(n_slots_, std::chrono::steady_clock::time_point{});
     slot_t_after_prefill_.assign(n_slots_, std::chrono::steady_clock::time_point{});
     {
@@ -2395,6 +2594,12 @@ LlamaEngine::~LlamaEngine() {
     if (draft_ctx_) {
         llama_free(draft_ctx_);
         draft_ctx_ = nullptr;
+    }
+    if (draft_vocab_) {
+        entity_vocab_tables_release(draft_vocab_);
+    }
+    if (vocab_) {
+        entity_vocab_tables_release(vocab_);
     }
     if (draft_model_) {
         llama_model_free(draft_model_);
@@ -2523,9 +2728,37 @@ void LlamaEngine::kv_writer_loop() const {
             kv_writer_queue_.pop_front();
         }
         if (kv_disk_cache_ && !job.tokens.empty() && !job.payload.empty()) {
-            (void)kv_disk_cache_->save_entry(job.tokens, job.payload, job.is_hybrid_recurrent);
+            if (job.is_modular_chunk) {
+                (void)kv_disk_cache_->save_modular_chunk(job.tokens, job.orig_start_pos, job.hkvd_offset,
+                                                         job.hkvd_len, job.payload);
+            } else {
+                (void)kv_disk_cache_->save_entry(job.tokens, job.payload, job.is_hybrid_recurrent);
+            }
         }
     }
+}
+
+void LlamaEngine::enqueue_modular_chunk_save(std::vector<uint32_t> tokens,
+                                             uint32_t orig_start_pos,
+                                             uint16_t hkvd_offset,
+                                             uint16_t hkvd_len,
+                                             std::vector<uint8_t> chunk_blob) const {
+    if (!kv_disk_cache_ || tokens.empty() || chunk_blob.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(kv_writer_mutex_);
+        if (stop_kv_writer_ || kv_writer_queue_.size() >= 64) {
+            return;
+        }
+        KvSaveJob job;
+        job.tokens = std::move(tokens);
+        job.payload = std::move(chunk_blob);
+        job.is_modular_chunk = true;
+        job.orig_start_pos = orig_start_pos;
+        job.hkvd_offset = hkvd_offset;
+        job.hkvd_len = hkvd_len;
+        kv_writer_queue_.push_back(std::move(job));
+    }
+    kv_writer_cv_.notify_one();
 }
 
 void LlamaEngine::enqueue_kv_disk_save(std::vector<uint32_t> tokens,
@@ -4446,7 +4679,19 @@ void LlamaEngine::scheduler_loop() const {
             tokens.size() >= cached_prompt_tokens + min_disk_len &&
             !kv_disk_cache_->has_exact_entry(tokens);
 
-        if (!need_hybrid && !need_disk) {
+        // F8: collect chunks (>= 48 tokens) whose KV state is not stored yet.
+        std::vector<TokenChunkSpan> missing_mod_spans;
+        if (opts_.enable_modular_kv && supports_partial_seq_rm_ && modular_kv_store_ && tokens.size() >= 48 &&
+            !(sl.req && sl.req->capture_logits_only)) {
+            for (const TokenChunkSpan& c : segment_tokens_modular(tokens, structural_break_tids_)) {
+                if (c.length < 48) continue;
+                if (modular_kv_store_->contains(tokens.data() + c.start, c.length)) continue;
+                missing_mod_spans.push_back(c);
+                if (missing_mod_spans.size() >= 16) break;
+            }
+        }
+
+        if (!need_hybrid && !need_disk && missing_mod_spans.empty()) {
             return;
         }
 
@@ -4457,6 +4702,27 @@ void LlamaEngine::scheduler_loop() const {
         std::vector<uint8_t> ctx_blob(seq_sz);
         const size_t got = llama_state_seq_get_data(ctx_, ctx_blob.data(), seq_sz, sl.seq_id);
         if (got != seq_sz) {
+            return;
+        }
+
+        // F8: slice per-chunk KV states out of the full sequence blob into the modular store.
+        for (const TokenChunkSpan& c : missing_mod_spans) {
+            std::vector<uint8_t> chunk_blob;
+            uint16_t hk_off = 0;
+            uint16_t hk_len = 0;
+            if (!slice_llama_seq_state_chunk(ctx_blob, static_cast<uint32_t>(c.start),
+                                             static_cast<uint32_t>(c.start + c.length), chunk_blob, &hk_off,
+                                             &hk_len)) {
+                continue;
+            }
+            std::vector<uint32_t> ctoks(tokens.begin() + static_cast<ptrdiff_t>(c.start),
+                                        tokens.begin() + static_cast<ptrdiff_t>(c.start + c.length));
+            if (kv_disk_cache_ && !kv_disk_cache_->has_modular_chunk(ctoks.data(), ctoks.size())) {
+                enqueue_modular_chunk_save(ctoks, static_cast<uint32_t>(c.start), hk_off, hk_len, chunk_blob);
+            }
+            modular_kv_store_->put(ctoks, static_cast<uint32_t>(c.start), hk_off, hk_len, std::move(chunk_blob));
+        }
+        if (!need_hybrid && !need_disk) {
             return;
         }
 
@@ -4715,6 +4981,207 @@ void LlamaEngine::scheduler_loop() const {
         return (desired_room > 0) ? (sl.wrapup_tokens_pretokenized.size() + desired_room) : 0;
     };
 
+    // F8: CacheBlend-style composition of non-prefix modular KV chunks before the normal prefill.
+    // Invariant: on every exit path sl.seq_id holds exactly the positions [0, sl.n_pos) contiguously
+    // (either the original [0, common) or [0, compose_end)), as llama_batch_allocr requires.
+    auto compose_modular_for_slot = [&](Slot& sl) {
+        if (!sl.req || !batch || !modular_kv_store_ || mod_scratch_seq_id_ < 0 || mod_stage_seq_id_ < 0) return;
+        for (const auto& other : slots_) {
+            if (&other != &sl && other.req) return; // keep concurrent decode latency jitter-free
+        }
+        const std::shared_ptr<ActiveRequest> req = sl.req;
+        const std::vector<uint32_t>& prompt = req->prompt;
+        const size_t common = sl.prompt_cursor;
+        if (prompt.size() < common + 48 || prompt.size() < 2) return;
+
+        struct Matched {
+            size_t start = 0;
+            ModularKvStore::Entry entry;
+            std::vector<std::pair<size_t, size_t>> copy;
+        };
+        std::vector<Matched> matched;
+        const double ratio = std::clamp<double>(opts_.kv_blend_recompute_ratio, 0.0, 0.5);
+        size_t total_reused = 0;
+        size_t total_recomputed = 0;
+        for (const TokenChunkSpan& c : segment_tokens_modular(prompt, structural_break_tids_)) {
+            if (c.start < common || c.length < 48 || c.start + 1 >= prompt.size()) continue;
+            const size_t usable_end = std::min(c.start + c.length, prompt.size() - 1);
+            const size_t usable_len = usable_end - c.start;
+            if (usable_len < 32) continue;
+            ModularKvStore::Entry entry;
+            if (!modular_kv_store_->get(prompt.data() + c.start, c.length, entry)) continue;
+            if (!entry.blob || entry.tokens.size() != c.length) continue;
+
+            size_t R = 0;
+            if (!(c.start == 0 && entry.orig_start_pos == 0) && ratio > 0.0) {
+                R = std::clamp<size_t>(static_cast<size_t>(std::llround(static_cast<double>(usable_len) * ratio)), 4,
+                                       usable_len / 2);
+            }
+            const size_t b_front = (entry.hkvd_len > 0 && R >= 6) ? ((R * 65 + 50) / 100) : R;
+            const size_t b_hkvd = R - b_front;
+            Matched m;
+            m.start = c.start;
+            if (b_hkvd > 0) {
+                const size_t hk_start =
+                    c.start + std::clamp<size_t>(entry.hkvd_offset, b_front, usable_len - b_hkvd);
+                if (c.start + b_front < hk_start) m.copy.emplace_back(c.start + b_front, hk_start);
+                if (hk_start + b_hkvd < usable_end) m.copy.emplace_back(hk_start + b_hkvd, usable_end);
+            } else if (c.start + b_front < usable_end) {
+                m.copy.emplace_back(c.start + b_front, usable_end);
+            }
+            if (m.copy.empty()) continue;
+            for (const auto& r : m.copy) total_reused += r.second - r.first;
+            total_recomputed += R;
+            m.entry = std::move(entry);
+            matched.push_back(std::move(m));
+        }
+        if (matched.empty() || total_reused < 40) return;
+
+        struct StageGuard {
+            llama_memory_t mem;
+            int32_t a;
+            int32_t b;
+            ~StageGuard() {
+                llama_memory_seq_rm(mem, a, -1, -1);
+                llama_memory_seq_rm(mem, b, -1, -1);
+            }
+        } stage_guard{mem, mod_scratch_seq_id_, mod_stage_seq_id_};
+        llama_memory_seq_rm(mem, mod_stage_seq_id_, -1, -1);
+        llama_memory_seq_rm(mem, mod_scratch_seq_id_, -1, -1);
+
+        // Stage phase: load every matched chunk into the scratch sequence, RoPE-shift it to its new
+        // position and keep only the reusable sub-ranges in the stage sequence.
+        for (const Matched& m : matched) {
+            llama_memory_seq_rm(mem, mod_scratch_seq_id_, -1, -1);
+            size_t loaded = llama_state_seq_set_data(ctx_, m.entry.blob->data(), m.entry.blob->size(),
+                                                     mod_scratch_seq_id_);
+            if (loaded == 0) {
+                bool evicted = false;
+                {
+                    std::lock_guard<std::mutex> lock(sched_mutex_);
+                    evicted = evict_one_cached_sequence();
+                }
+                if (evicted) {
+                    loaded = llama_state_seq_set_data(ctx_, m.entry.blob->data(), m.entry.blob->size(),
+                                                      mod_scratch_seq_id_);
+                }
+            }
+            if (loaded == 0) return; // nothing was committed to sl.seq_id yet
+            const int32_t delta = static_cast<int32_t>(m.start) - static_cast<int32_t>(m.entry.orig_start_pos);
+            if (delta != 0) {
+                llama_memory_seq_add(mem, mod_scratch_seq_id_, -1, -1, delta);
+            }
+            for (const auto& r : m.copy) {
+                llama_memory_seq_cp(mem, mod_scratch_seq_id_, mod_stage_seq_id_, static_cast<llama_pos>(r.first),
+                                    static_cast<llama_pos>(r.second));
+            }
+            llama_memory_seq_rm(mem, mod_scratch_seq_id_, -1, -1);
+        }
+
+        std::vector<std::pair<size_t, size_t>> copy_runs;
+        for (const Matched& m : matched) {
+            for (const auto& r : m.copy) copy_runs.push_back(r);
+        }
+        const size_t compose_end = copy_runs.back().second;
+
+        struct CancelBind {
+            AbortContext* ctx;
+            CancelBind(AbortContext* c, const std::atomic<bool>* f) : ctx(c) {
+                ctx->req_cancel.store(f, std::memory_order_release);
+            }
+            ~CancelBind() { ctx->req_cancel.store(nullptr, std::memory_order_release); }
+        } cancel_bind(&abort_ctx_, req->params.cancel_flag ? req->params.cancel_flag.get() : nullptr);
+
+        auto cancelled = [&]() {
+            return abort_requested_.load(std::memory_order_acquire) || is_req_cancelled(req);
+        };
+        auto run_recompute = [&](size_t a, size_t b) -> bool {
+            size_t cur = a;
+            while (cur < b) {
+                const size_t step = std::min<size_t>(b - cur, n_batch_);
+                llama_batch_ext_clear(batch);
+                for (size_t j = 0; j < step; ++j) {
+                    const size_t p = cur + j;
+                    const int32_t bidx = llama_batch_ext_add_token(batch, sl.seq_id, static_cast<llama_token>(prompt[p]));
+                    if (bidx < 0) return false;
+                    llama_pos pos_arr[4] = {static_cast<llama_pos>(p), static_cast<llama_pos>(p),
+                                            static_cast<llama_pos>(p), 0};
+                    llama_batch_ext_set_pos(batch, bidx, pos_arr);
+                    llama_batch_ext_set_output_logits(batch, bidx, false);
+                }
+                int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                for (int tries = 0; rc == 1 && tries < 8 && !cancelled(); ++tries) {
+                    bool evicted = false;
+                    {
+                        std::lock_guard<std::mutex> lock(sched_mutex_);
+                        evicted = evict_one_cached_sequence();
+                    }
+                    if (!evicted) break;
+                    rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                }
+                if (rc != 0) return false;
+                cur += step;
+            }
+            llama_synchronize(ctx_);
+            return true;
+        };
+
+        // Compose phase, strictly left to right so sl.seq_id stays contiguous in [0, cursor).
+        bool failed = false;
+        size_t pos = common;
+        for (const auto& r : copy_runs) {
+            if (cancelled()) {
+                failed = true;
+                break;
+            }
+            if (r.first > pos && !run_recompute(pos, r.first)) {
+                failed = true;
+                break;
+            }
+            llama_memory_seq_cp(mem, mod_stage_seq_id_, sl.seq_id, static_cast<llama_pos>(r.first),
+                                static_cast<llama_pos>(r.second));
+            llama_memory_seq_rm(mem, mod_stage_seq_id_, static_cast<llama_pos>(r.first),
+                                static_cast<llama_pos>(r.second));
+            pos = r.second;
+        }
+        if (failed) {
+            llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(common), -1);
+            return;
+        }
+
+        sl.prompt_cursor = compose_end;
+        sl.n_pos = compose_end;
+        sl.cached_tokens.assign(prompt.begin(), prompt.begin() + static_cast<ptrdiff_t>(compose_end));
+        if (mtp_mem) {
+            llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+            sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+            sl.mtp_pos = 0;
+            sl.mtp_kv_synced = false;
+        }
+        if (draft_is_dflash_family_ && draft_mem) {
+            llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+            sl.draft_cached_tokens.clear();
+            sl.dspark_kv_min_pos = 0;
+            const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+            sl.dspark_synced = (swa_keep > 0 && prompt.size() >= compose_end + swa_keep);
+        }
+        req->result.stats.modular_kv_cache_hit = true;
+        req->result.stats.modular_kv_chunks_matched = matched.size();
+        req->result.stats.modular_kv_reused_tokens = total_reused;
+        req->result.stats.modular_kv_recomputed_tokens = total_recomputed;
+        req->result.stats.cached_prompt_tokens = common + total_reused;
+        {
+            std::lock_guard<std::mutex> tl(telemetry_mutex_);
+            const size_t sidx = static_cast<size_t>(sl.seq_id);
+            if (sidx < live_telemetry_.slots.size()) {
+                auto& st = live_telemetry_.slots[sidx];
+                st.cached_prompt_tokens = req->result.stats.cached_prompt_tokens;
+                st.prefill_done_tokens = compose_end;
+                st.n_pos = sl.n_pos;
+            }
+        }
+    };
+
     // Unified token emission + stop sequence + thinking budget tracker.
     // Returns true if the slot remains active, or false if the slot finished.
     auto emit_and_track_token = [&](Slot& sl, llama_token tok_id, bool is_forced_wrapup) -> bool {
@@ -4931,6 +5398,9 @@ void LlamaEngine::scheduler_loop() const {
                 radix_entries_.clear();
                 hybrid_radix_entries_.clear();
                 radix_entry_count_atomic_.store(0, std::memory_order_relaxed);
+                if (modular_kv_store_) modular_kv_store_->clear();
+                if (mod_scratch_seq_id_ >= 0) llama_memory_seq_rm(mem, mod_scratch_seq_id_, -1, -1);
+                if (mod_stage_seq_id_ >= 0) llama_memory_seq_rm(mem, mod_stage_seq_id_, -1, -1);
                 clear_cache_requested_ = false;
                 cache_cv_.notify_all();
             }
@@ -5305,6 +5775,11 @@ void LlamaEngine::scheduler_loop() const {
                 sl.spec_rng.seed(req->params.seed ^ 0x9E3779B97F4A7C15ULL);
                 sl.prompt_cursor = common;
                 sl.n_pos = common;
+                sl.pending_modular_compose =
+                    opts_.enable_prefix_cache && opts_.enable_modular_kv && supports_partial_seq_rm_ &&
+                    modular_kv_store_ != nullptr && mod_scratch_seq_id_ >= 0 && mod_stage_seq_id_ >= 0 &&
+                    !require_live_dflash_donor && !req->capture_logits_only &&
+                    req->prompt.size() >= common + 48;
                 if (draft_is_dflash_family_ && draft_mem) {
                     if (forked_across_seq) {
                         // Cross-slot fork already synchronized draft_mem and draft_cached_tokens above.
@@ -5495,6 +5970,16 @@ void LlamaEngine::scheduler_loop() const {
             for (auto& sl : slots_) {
                 if (sl.req && is_req_cancelled(sl.req)) {
                     finish_slot(sl, "Client disconnected");
+                }
+            }
+        }
+
+        // F8: CacheBlend-style modular KV composition for freshly assigned slots
+        for (auto& csl : slots_) {
+            if (csl.req && csl.pending_modular_compose) {
+                csl.pending_modular_compose = false;
+                if (!is_req_cancelled(csl.req) && !abort_requested_.load(std::memory_order_acquire)) {
+                    compose_modular_for_slot(csl);
                 }
             }
         }

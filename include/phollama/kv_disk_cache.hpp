@@ -3,8 +3,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace phollama {
@@ -15,7 +19,53 @@ struct DiskKvEntryMeta {
     uint64_t file_bytes = 0;
     int64_t last_used_ns = 0;
     bool is_hybrid_recurrent = false;
+    bool is_modular_chunk = false;
 };
+
+// ---------------------------------------------------------------------------
+// F8: modular (non-prefix) KV chunks.
+// ---------------------------------------------------------------------------
+
+struct TokenChunkSpan {
+    size_t start = 0;
+    size_t length = 0;
+    uint64_t hash = 0;
+};
+
+// Content-defined chunking by Winnowing: position i (a 4-gram hash minimum inside a +-horizon
+// window) starts a new chunk. Cut points depend only on local content, so an unchanged document
+// is cut identically wherever it appears in a prompt. Structural break tokens (turn ends, blank
+// lines, fences, tool-result closers) win every window and therefore always become anchors
+// unless an earlier anchor lies within `horizon`. Consecutive anchors are at least
+// `horizon + 1` tokens apart. Spans longer than `max_chunk_len` are cut every 256 tokens.
+std::vector<TokenChunkSpan> segment_tokens_modular(const std::vector<uint32_t>& tokens,
+                                                   const std::vector<uint32_t>& structural_break_tids = {},
+                                                   size_t horizon = 48,
+                                                   size_t max_chunk_len = 384);
+
+// Extracts the cells with positions [p_start, p_end) from a single-stream `llama_state_seq`
+// blob (as produced by llama_state_seq_get_data for a plain `llama_kv_cache`). The cells keep
+// their original positions so llama_memory_seq_add can shift positions and K rotations together.
+// Also reports the contiguous "HKVD" window (relative to p_start) with the largest Layer-0/1 KV
+// energy, i.e. the span whose keys/values deviate most and are best recomputed after a shift.
+// Returns false (and leaves outputs untouched) for any layout it does not fully understand.
+bool slice_llama_seq_state_chunk(const std::vector<uint8_t>& full_seq_blob,
+                                 uint32_t p_start,
+                                 uint32_t p_end,
+                                 std::vector<uint8_t>& out_chunk_blob,
+                                 uint16_t* out_hkvd_offset = nullptr,
+                                 uint16_t* out_hkvd_len = nullptr);
+
+// Footer helpers ('PHCB') appended to modular chunk payloads.
+std::vector<uint8_t> encode_modular_kv_chunk_blob(const std::vector<uint8_t>& chunk_seq_blob,
+                                                  uint32_t orig_start_pos,
+                                                  uint16_t hkvd_offset,
+                                                  uint16_t hkvd_len);
+bool decode_modular_kv_chunk_blob(const std::vector<uint8_t>& payload,
+                                  std::vector<uint8_t>& out_chunk_seq_blob,
+                                  uint32_t& out_orig_start_pos,
+                                  uint16_t& out_hkvd_offset,
+                                  uint16_t& out_hkvd_len);
 
 class KvDiskCache {
 public:
@@ -23,6 +73,7 @@ public:
 
     static std::string default_cache_dir();
     static uint64_t compute_tokens_hash(const std::vector<uint32_t>& tokens);
+    static uint64_t compute_tokens_hash(const uint32_t* tokens, size_t n);
     static uint64_t fnv1a64_append(uint64_t seed, const void* data, size_t nbytes);
 
     bool find_best_match(const std::vector<uint32_t>& prompt,
@@ -41,6 +92,20 @@ public:
                     const std::vector<uint8_t>& payload,
                     bool is_hybrid_recurrent);
 
+    // F8: modular chunk persistence (keyed by the chunk's own token hash, independent of prefix).
+    bool save_modular_chunk(const std::vector<uint32_t>& chunk_tokens,
+                            uint32_t orig_start_pos,
+                            uint16_t hkvd_offset,
+                            uint16_t hkvd_len,
+                            const std::vector<uint8_t>& chunk_seq_blob);
+    bool load_modular_chunk(const uint32_t* toks,
+                            size_t len,
+                            uint32_t& out_orig_start_pos,
+                            uint16_t& out_hkvd_offset,
+                            uint16_t& out_hkvd_len,
+                            std::vector<uint8_t>& out_chunk_seq_blob);
+    bool has_modular_chunk(const uint32_t* toks, size_t len) const;
+
     size_t entry_count() const;
     size_t total_bytes() const;
     uint64_t mutation_gen() const noexcept { return mutation_gen_.load(std::memory_order_acquire); }
@@ -55,6 +120,10 @@ private:
         bool is_current_model = false;
     };
 
+    bool save_with_flags(const std::vector<uint32_t>& tokens,
+                         const std::vector<uint8_t>& payload,
+                         uint32_t flags,
+                         const std::string& fname);
     void scan_directory();
     void evict_if_needed_locked(const std::string& protect_filename = "");
     void remove_file_locked(const std::string& filename);
@@ -66,8 +135,48 @@ private:
     mutable std::mutex mutex_;
     std::vector<DiskKvEntryMeta> entries_;
     std::vector<TrackedFile> all_files_;
+    std::unordered_set<std::string> modular_names_;
     size_t total_bytes_ = 0;
     std::atomic<uint64_t> mutation_gen_{1};
+};
+
+// In-RAM hot LRU of modular KV chunks, optionally backed by a KvDiskCache for persistence.
+class ModularKvStore {
+public:
+    struct Entry {
+        std::vector<uint32_t> tokens;
+        uint32_t orig_start_pos = 0;
+        uint16_t hkvd_offset = 0;
+        uint16_t hkvd_len = 0;
+        std::shared_ptr<const std::vector<uint8_t>> blob;
+    };
+
+    ModularKvStore(size_t max_ram_bytes, KvDiskCache* disk);
+
+    bool contains(const uint32_t* toks, size_t len) const;
+    void put(const std::vector<uint32_t>& chunk_tokens,
+             uint32_t orig_start_pos,
+             uint16_t hkvd_offset,
+             uint16_t hkvd_len,
+             std::vector<uint8_t> chunk_seq_blob);
+    bool get(const uint32_t* toks, size_t len, Entry& out);
+    void clear();
+    size_t ram_entry_count() const;
+    size_t ram_bytes() const;
+
+private:
+    struct Node {
+        uint64_t key = 0;
+        Entry entry;
+    };
+    void evict_locked();
+
+    size_t max_ram_bytes_ = 0;
+    KvDiskCache* disk_ = nullptr;
+    mutable std::mutex mu_;
+    std::list<Node> lru_; // front = most recent
+    std::unordered_map<uint64_t, std::list<Node>::iterator> index_;
+    size_t ram_bytes_ = 0;
 };
 
 // Append / extract optional MTP pending hidden state + MTP sequence KV state footer ('PHMT') on disk KV blobs

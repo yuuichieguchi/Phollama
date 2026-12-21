@@ -24,6 +24,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #if defined(__APPLE__)
@@ -663,6 +664,10 @@ JsonObject make_phollama_metrics_json(const GenerationStats& st) {
     m["thinking_tokens"] = static_cast<int64_t>(st.thinking_tokens);
     m["thinking_budget_forced_close"] = st.thinking_budget_forced_close;
     m["hit_context_limit"] = st.hit_context_limit;
+    m["modular_kv_cache_hit"] = st.modular_kv_cache_hit;
+    m["modular_kv_chunks_matched"] = static_cast<int64_t>(st.modular_kv_chunks_matched);
+    m["modular_kv_reused_tokens"] = static_cast<int64_t>(st.modular_kv_reused_tokens);
+    m["modular_kv_recomputed_tokens"] = static_cast<int64_t>(st.modular_kv_recomputed_tokens);
     return m;
 }
 
@@ -783,6 +788,14 @@ SamplingParams parse_sampling_params(const JsonValue& body_json,
 
     if (opts.contains("seed")) {
         sp.seed = static_cast<uint64_t>(opts.at_or_null("seed").as_int(12345));
+    }
+
+    // F2: per-request override of entity-grounded edit-tool decoding
+    sp.enable_entity_grounding = cfg.enable_entity_grounding;
+    for (const char* gk : {"entity_grounding", "x_entity_grounding"}) {
+        if (body_json.at_or_null(gk).is_bool()) {
+            sp.enable_entity_grounding = body_json.at_or_null(gk).as_bool(sp.enable_entity_grounding);
+        }
     }
 
     if (body_json.contains("grammar") && body_json.at_or_null("grammar").is_string()) {
@@ -941,7 +954,8 @@ JsonArray normalize_tools_array(const JsonValue& tools_val) {
 void apply_response_format_and_tools_grammar(const JsonValue& body_json,
                                              JsonArray& tools,
                                              SamplingParams& sp,
-                                             ToolCallFormat tool_format = ToolCallFormat::Json) {
+                                             ToolCallFormat tool_format = ToolCallFormat::Json,
+                                             const ServerConfig* cfg = nullptr) {
     // Support both OpenAI Chat `response_format` and OpenAI Responses `text.format`
     JsonValue rf = body_json.at_or_null("response_format");
     if (!rf.is_object()) {
@@ -995,6 +1009,32 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
     if (mode == "none") {
         tools.clear();
         return;
+    }
+
+    // F2: activate entity-grounded decoding only when an edit-capable tool is offered, so ordinary
+    // chat keeps the fast greedy path. Must run before the Qwen XML `auto` early return below.
+    if (sp.enable_entity_grounding && cfg != nullptr && cfg->enable_entity_grounding &&
+        cfg->enable_local_tools && !cfg->tools_workdir.empty()) {
+        static const char* const kBuiltinEditNames[] = {"edit_file", "str_replace_editor", "str_replace",
+                                                        "replace_in_file", "str_replace_based_edit_tool"};
+        std::vector<std::string> edit_names;
+        for (const auto& t : tools) {
+            const JsonValue& fn = t.at_or_null("function");
+            if (!fn.is_object()) continue;
+            const std::string fname = fn.at_or_null("name").as_string();
+            bool builtin = false;
+            for (const char* b : kBuiltinEditNames) {
+                if (fname == b) builtin = true;
+            }
+            if (!fname.empty() && (builtin || tool_schema_is_edit_capable(fn))) {
+                edit_names.push_back(fname);
+            }
+        }
+        if (!edit_names.empty()) {
+            sp.tools_root = cfg->tools_workdir;
+            sp.forced_tool_name = forced_fn;
+            sp.grounded_edit_tools = std::move(edit_names);
+        }
     }
 
     if (sp.grammar.empty()) {
@@ -1277,6 +1317,366 @@ GenerationResult run_engine_with_budget_guard(
     return combined;
 }
 
+void prepare_prompt_for_thinking(std::string& prompt_str,
+                                 SamplingParams& sp,
+                                 const InferenceEngine* engine);
+
+// ---------------------------------------------------------------------------
+// F3: streaming observer that starts SWAN path prefetches and PASTE read-only tool executions
+// while the model is still generating.
+// ---------------------------------------------------------------------------
+class SpeculativeToolTap {
+public:
+    explicit SpeculativeToolTap(ToolRuntime* rt) : rt_(rt) {}
+
+    void begin(bool prompt_opens_think) {
+        text_.clear();
+        proc_pos_ = word_pos_ = scan_pos_ = 0;
+        in_think_ = prompt_opens_think;
+        opens_think_ = prompt_opens_think;
+        swan_seen_.clear();
+        capped_ = false;
+        has_result_ = false;
+    }
+
+    void feed(std::string_view piece) {
+        if (!rt_ || piece.empty() || capped_) return;
+        text_.append(piece);
+        if (text_.size() > (1u << 20)) {
+            capped_ = true;
+            return;
+        }
+        advance();
+    }
+
+    void record_result(const std::string& text) {
+        result_text_ = text;
+        has_result_ = true;
+    }
+    bool has_result() const { return has_result_; }
+    const std::string& result_text() const { return result_text_; }
+    bool opens_think() const { return opens_think_; }
+
+private:
+    static size_t find_any(const std::string& s, size_t from,
+                           std::initializer_list<std::string_view> pats, size_t& len) {
+        size_t best = std::string::npos;
+        for (std::string_view p : pats) {
+            const size_t q = s.find(p, from);
+            if (q != std::string::npos && (best == std::string::npos || q < best)) {
+                best = q;
+                len = p.size();
+            }
+        }
+        return best;
+    }
+
+    static bool is_delim(char c) {
+        if (std::isspace(static_cast<unsigned char>(c))) return true;
+        switch (c) {
+            case '"': case '\'': case '`': case '(': case ')': case '[': case ']': case '{': case '}':
+            case '<': case '>': case ',': case ';': case '|': case '*': case ':':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static bool looks_like_path(std::string& tok) {
+        while (!tok.empty() && (tok.back() == '.' || tok.back() == '!' || tok.back() == '?')) tok.pop_back();
+        if (tok.size() < 3 || tok.size() > 160) return false;
+        if (tok.find("://") != std::string::npos || tok.find("..") != std::string::npos) return false;
+        if (tok[0] == '-' || tok.rfind("//", 0) == 0) return false;
+        bool alnum = false;
+        for (char c : tok) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (std::isalnum(u)) alnum = true;
+            else if (c != '.' && c != '_' && c != '/' && c != '-' && c != '+' && c != '@') return false;
+        }
+        if (!alnum) return false;
+        if (tok.find('/') != std::string::npos) return true;
+        static const char* const kExts[] = {".cpp", ".hpp", ".h", ".c", ".cc", ".py", ".rs", ".go", ".ts", ".tsx",
+                                            ".js", ".json", ".md", ".txt", ".toml", ".yaml", ".yml", ".cmake", ".sh"};
+        for (const char* e : kExts) {
+            const size_t n = std::strlen(e);
+            if (tok.size() > n && tok.compare(tok.size() - n, n, e) == 0) return true;
+        }
+        return false;
+    }
+
+    void consider_path(std::string tok) {
+        if (swan_seen_.size() >= 8) return;
+        while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.front()))) tok.erase(tok.begin());
+        while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
+        if (!looks_like_path(tok)) return;
+        if (!swan_seen_.insert(tok).second) return;
+        rt_->speculate_swan_path(tok);
+    }
+
+    void scan_think_words(size_t limit, bool final_flush) {
+        size_t start = word_pos_;
+        for (size_t i = word_pos_; i < limit; ++i) {
+            if (is_delim(text_[i])) {
+                if (i > start) consider_path(text_.substr(start, i - start));
+                start = i + 1;
+            }
+        }
+        if (final_flush && limit > start) {
+            consider_path(text_.substr(start, limit - start));
+            start = limit;
+        }
+        word_pos_ = start;
+    }
+
+    static size_t dsml_find(std::string_view sv, size_t from, bool close, std::string_view word, size_t* after) {
+        const std::string_view base = close ? std::string_view("</｜DSML｜") : std::string_view("<｜DSML｜");
+        size_t pos = from;
+        while (pos < sv.size()) {
+            const size_t p = sv.find(base, pos);
+            if (p == std::string_view::npos) return std::string_view::npos;
+            size_t q = p + base.size();
+            while (q < sv.size() && sv[q] == ' ') ++q;
+            if (q + word.size() < sv.size() && sv.compare(q, word.size(), word) == 0) {
+                const size_t a = q + word.size();
+                const char c = sv[a];
+                if (close ? (c == '>') : (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>')) {
+                    if (after) *after = close ? a + 1 : a;
+                    return p;
+                }
+            }
+            pos = p + base.size();
+        }
+        return std::string_view::npos;
+    }
+
+    // Early path detection inside a (possibly still open) tool call.
+    void scan_partial_paths(std::string_view region) {
+        for (std::string_view key : {std::string_view("\"path\""), std::string_view("\"file_path\""),
+                                     std::string_view("\"filepath\"")}) {
+            size_t p = 0;
+            while ((p = region.find(key, p)) != std::string_view::npos) {
+                size_t q = p + key.size();
+                while (q < region.size() && std::isspace(static_cast<unsigned char>(region[q]))) ++q;
+                if (q < region.size() && region[q] == ':') {
+                    ++q;
+                    while (q < region.size() && std::isspace(static_cast<unsigned char>(region[q]))) ++q;
+                    if (q < region.size() && region[q] == '"') {
+                        const size_t e = region.find('"', q + 1);
+                        if (e != std::string_view::npos) {
+                            std::string_view v = region.substr(q + 1, e - q - 1);
+                            if (v.find('\\') == std::string_view::npos) consider_path(std::string(v));
+                        }
+                    }
+                }
+                p += key.size();
+            }
+        }
+        for (std::string_view key : {std::string_view("<parameter=path>"), std::string_view("<parameter=file_path>"),
+                                     std::string_view("<parameter=filepath>")}) {
+            size_t p = 0;
+            while ((p = region.find(key, p)) != std::string_view::npos) {
+                const size_t vs = p + key.size();
+                const size_t e = region.find("</parameter>", vs);
+                if (e != std::string_view::npos) consider_path(std::string(region.substr(vs, e - vs)));
+                p = vs;
+            }
+        }
+        for (std::string_view key : {std::string_view("name=\"path\""), std::string_view("name=\"file_path\""),
+                                     std::string_view("name=\"filepath\"")}) {
+            size_t p = 0;
+            while ((p = region.find(key, p)) != std::string_view::npos) {
+                const size_t gt = region.find('>', p + key.size());
+                if (gt == std::string_view::npos) break;
+                const size_t e = region.find("</", gt + 1);
+                if (e != std::string_view::npos) consider_path(std::string(region.substr(gt + 1, e - gt - 1)));
+                p = gt + 1;
+            }
+        }
+    }
+
+    void process_payload(std::string_view payload) {
+        std::vector<ParsedToolCallItem> items;
+        if (!parse_tool_calls_payload(payload, items)) return;
+        for (auto& item : items) {
+            if (!rt_->is_speculatable_readonly_tool(item.name)) continue;
+            JsonValue args;
+            try {
+                args = JsonValue::parse(item.arguments_json.empty() ? std::string("{}") : item.arguments_json);
+            } catch (...) {
+                continue;
+            }
+            rt_->speculate_readonly_tool(item.name, args);
+        }
+    }
+
+    void scan_tools(size_t limit) {
+        const std::string_view region(text_.data(), limit);
+        while (scan_pos_ < limit) {
+            struct Cand {
+                size_t pos;
+                int kind;
+            };
+            Cand best{std::string_view::npos, 0};
+            auto consider = [&](size_t p, int kind) {
+                if (p != std::string_view::npos && (best.pos == std::string_view::npos || p < best.pos)) best = {p, kind};
+            };
+            consider(region.find("<tool_call>", scan_pos_), 1);
+            consider(region.find("<function=", scan_pos_), 2);
+            size_t ds_after = 0;
+            consider(dsml_find(region, scan_pos_, false, "invoke", &ds_after), 3);
+            consider(region.find("[TOOL_CALLS]", scan_pos_), 4);
+            if (best.pos == std::string_view::npos) return;
+
+            size_t end = std::string_view::npos;
+            size_t inner_start = best.pos;
+            size_t inner_end = std::string_view::npos;
+            switch (best.kind) {
+                case 1: {
+                    const size_t e = region.find("</tool_call>", best.pos + 11);
+                    if (e != std::string_view::npos) {
+                        end = e + 12;
+                        inner_start = best.pos + 11;
+                        inner_end = e;
+                    }
+                    break;
+                }
+                case 2: {
+                    const size_t e = region.find("</function>", best.pos + 10);
+                    if (e != std::string_view::npos) end = e + 11;
+                    break;
+                }
+                case 3: {
+                    size_t after_close = 0;
+                    size_t after_open = 0;
+                    dsml_find(region, best.pos, false, "invoke", &after_open);
+                    if (dsml_find(region, after_open, true, "invoke", &after_close) != std::string_view::npos) {
+                        end = after_close;
+                    }
+                    break;
+                }
+                default: {
+                    const size_t args = region.find("[ARGS]", best.pos + 12);
+                    if (args == std::string_view::npos) break;
+                    const size_t brace = region.find('{', args + 6);
+                    if (brace == std::string_view::npos) break;
+                    int depth = 0;
+                    bool in_str = false;
+                    bool esc = false;
+                    for (size_t i = brace; i < region.size(); ++i) {
+                        const char c = region[i];
+                        if (in_str) {
+                            if (esc) esc = false;
+                            else if (c == '\\') esc = true;
+                            else if (c == '"') in_str = false;
+                        } else if (c == '"') {
+                            in_str = true;
+                        } else if (c == '{') {
+                            ++depth;
+                        } else if (c == '}' && --depth == 0) {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (end == std::string_view::npos) {
+                scan_partial_paths(region.substr(best.pos));
+                return;
+            }
+            const std::string_view span = region.substr(best.pos, end - best.pos);
+            const std::string_view payload =
+                (inner_end != std::string_view::npos) ? region.substr(inner_start, inner_end - inner_start) : span;
+            scan_partial_paths(span);
+            process_payload(payload);
+            scan_pos_ = end;
+        }
+    }
+
+    void advance() {
+        for (int guard = 0; guard < 64; ++guard) {
+            size_t len = 0;
+            if (in_think_) {
+                const size_t close = find_any(text_, proc_pos_, {"</think>", "[/THINK]"}, len);
+                const size_t limit = (close == std::string::npos) ? text_.size() : close;
+                scan_think_words(limit, close != std::string::npos);
+                if (close == std::string::npos) return;
+                proc_pos_ = close + len;
+                word_pos_ = scan_pos_ = proc_pos_;
+                in_think_ = false;
+            } else {
+                const size_t open = find_any(text_, proc_pos_, {"<think>", "[THINK]"}, len);
+                const size_t limit = (open == std::string::npos) ? text_.size() : open;
+                scan_tools(limit);
+                if (open == std::string::npos) return;
+                proc_pos_ = open + len;
+                word_pos_ = scan_pos_ = proc_pos_;
+                in_think_ = true;
+            }
+        }
+    }
+
+    ToolRuntime* rt_ = nullptr;
+    std::string text_;
+    size_t proc_pos_ = 0;
+    size_t word_pos_ = 0;
+    size_t scan_pos_ = 0;
+    bool in_think_ = false;
+    bool opens_think_ = false;
+    bool capped_ = false;
+    bool has_result_ = false;
+    std::string result_text_;
+    std::set<std::string> swan_seen_;
+};
+
+thread_local SpeculativeToolTap* t_spec_tap = nullptr;
+
+// Binds a SpeculativeToolTap to the current request thread. On scope exit, if the generation
+// finished normally, `on_complete` may schedule the next-turn KV pre-prefill.
+class ScopedSpecTap {
+public:
+    ScopedSpecTap(ToolRuntime* rt, bool enabled) : prev_(t_spec_tap) {
+        if (rt != nullptr && enabled) {
+            tap_ = std::make_unique<SpeculativeToolTap>(rt);
+            t_spec_tap = tap_.get();
+        }
+    }
+    ~ScopedSpecTap() {
+        t_spec_tap = prev_;
+        if (tap_ && on_complete && tap_->has_result()) {
+            try {
+                on_complete(tap_->result_text(), tap_->opens_think());
+            } catch (...) {
+            }
+        }
+    }
+    ScopedSpecTap(const ScopedSpecTap&) = delete;
+    ScopedSpecTap& operator=(const ScopedSpecTap&) = delete;
+    bool active() const { return tap_ != nullptr; }
+
+    std::function<void(const std::string&, bool)> on_complete;
+
+private:
+    SpeculativeToolTap* prev_ = nullptr;
+    std::unique_ptr<SpeculativeToolTap> tap_;
+};
+
+bool request_enables_spec_tools(const JsonValue& body_json, const ServerConfig& cfg) {
+    bool en = cfg.enable_speculative_tools;
+    for (const char* k : {"x_speculative_tools", "speculative_tools"}) {
+        if (body_json.at_or_null(k).is_bool()) en = body_json.at_or_null(k).as_bool(en);
+    }
+    return en;
+}
+
+ServerConfig normalize_server_config(ServerConfig cfg) {
+    if (cfg.enable_local_tools && cfg.tools_workdir.empty()) {
+        std::error_code ec;
+        cfg.tools_workdir = std::filesystem::current_path(ec).string();
+    }
+    return cfg;
+}
+
 GenerationResult run_engine_watched(
     const InferenceEngine& engine,
     const std::vector<uint32_t>& prompt_ids,
@@ -1291,12 +1691,24 @@ GenerationResult run_engine_watched(
     if (!sp.cancel_flag) {
         sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     }
+    SpeculativeToolTap* tap = t_spec_tap;
+    std::function<bool(uint32_t, std::string_view)> tapped_cb;
+    if (tap) {
+        tap->begin(sp.prompt_opens_think);
+        tapped_cb = [tap, &downstream_cb](uint32_t id, std::string_view piece) {
+            tap->feed(piece);
+            return downstream_cb ? downstream_cb(id, piece) : true;
+        };
+    }
+    const std::function<bool(uint32_t, std::string_view)>& eff_cb = tap ? tapped_cb : downstream_cb;
     ClientDisconnectWatcher watcher(in_fd, out_fd, sp.cancel_flag, out_mtx, first_token_seen, sse_keepalive);
     try {
-        GenerationResult gen = run_engine_with_budget_guard(engine, prompt_ids, sp, downstream_cb);
+        GenerationResult gen = run_engine_with_budget_guard(engine, prompt_ids, sp, eff_cb);
         watcher.stop();
         if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
             *cancelled_out = true;
+        } else if (tap) {
+            tap->record_result(gen.text);
         }
         return gen;
     } catch (const std::exception&) {
@@ -1324,12 +1736,24 @@ GenerationResult run_chat_engine_watched(
     if (!sp.cancel_flag) {
         sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     }
+    SpeculativeToolTap* tap = t_spec_tap;
+    std::function<bool(uint32_t, std::string_view)> tapped_cb;
+    if (tap) {
+        tap->begin(sp.prompt_opens_think);
+        tapped_cb = [tap, &downstream_cb](uint32_t id, std::string_view piece) {
+            tap->feed(piece);
+            return downstream_cb ? downstream_cb(id, piece) : true;
+        };
+    }
+    const std::function<bool(uint32_t, std::string_view)>& eff_cb = tap ? tapped_cb : downstream_cb;
     ClientDisconnectWatcher watcher(in_fd, out_fd, sp.cancel_flag, out_mtx, first_token_seen, sse_keepalive);
     try {
-        GenerationResult gen = engine.generate_chat(messages, tools, sp, downstream_cb);
+        GenerationResult gen = engine.generate_chat(messages, tools, sp, eff_cb);
         watcher.stop();
         if (cancelled_out && sp.cancel_flag->load(std::memory_order_acquire)) {
             *cancelled_out = true;
+        } else if (tap) {
+            tap->record_result(gen.text);
         }
         return gen;
     } catch (const std::exception&) {
@@ -1788,7 +2212,7 @@ bool process_stream_sections(std::string& buf,
 
 HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
     : registry_(registry),
-      cfg_(std::move(cfg)),
+      cfg_(normalize_server_config(std::move(cfg))),
       start_time_(std::chrono::steady_clock::now()),
       tool_runtime_(std::make_unique<ToolRuntime>(cfg_)) {
 #ifdef SIGPIPE
@@ -1800,7 +2224,7 @@ HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
 HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
     : owned_registry_(std::make_unique<ModelRegistry>()),
       registry_(*owned_registry_),
-      cfg_(std::move(cfg)),
+      cfg_(normalize_server_config(std::move(cfg))),
       start_time_(std::chrono::steady_clock::now()),
       tool_runtime_(std::make_unique<ToolRuntime>(cfg_)) {
 #ifdef SIGPIPE
@@ -2070,9 +2494,173 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
     return snap;
 }
 
+void HttpServer::schedule_next_turn_kv_pre_prefill(const std::shared_ptr<InferenceEngine>& engine,
+                                                   const std::vector<ChatMessage>& messages,
+                                                   const JsonArray& tools,
+                                                   const SamplingParams& sp,
+                                                   const std::string& gen_text,
+                                                   bool prompt_opens_think) const {
+    if (!cfg_.enable_speculative_tools || !tool_runtime_ || !engine ||
+        stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const ModelMetadata& meta = engine->metadata();
+    if (meta.is_photon || engine->uses_chat_orchestration() || !meta.supports_prefix_cache) return;
+    ParsedAssistantReply parsed =
+        engine->parse_assistant_output(prompt_opens_think ? ("<think>" + gen_text) : gen_text);
+    if (parsed.tool_calls.empty() || parsed.tool_calls.size() > 8) return;
+
+    std::vector<std::pair<std::string, JsonValue>> calls;
+    for (const auto& tc : parsed.tool_calls) {
+        const JsonValue& fn = tc.at_or_null("function");
+        const std::string name = fn.at_or_null("name").as_string();
+        if (name.empty() || !tool_runtime_->is_speculatable_readonly_tool(name)) return;
+        JsonValue args;
+        try {
+            const std::string a = fn.at_or_null("arguments").as_string();
+            args = JsonValue::parse(a.empty() ? std::string("{}") : a);
+        } catch (...) {
+            return;
+        }
+        calls.emplace_back(name, std::move(args));
+    }
+    for (const auto& [name, args] : calls) {
+        tool_runtime_->speculate_readonly_tool(name, args);
+    }
+
+    auto job = std::make_unique<PrePrefillJob>();
+    job->engine = engine;
+    job->base_messages = messages;
+    job->tools = tools;
+    job->assistant_content = parsed.content;
+    job->tool_calls = parsed.tool_calls;
+    job->base_sp = sp;
+    job->base_sp.cancel_flag.reset();
+    {
+        std::lock_guard<std::mutex> lk(pre_prefill_mutex_);
+        if (pre_prefill_stop_) return;
+        pending_pre_prefill_ = std::move(job);
+        if (!pre_prefill_thread_.joinable()) {
+            pre_prefill_thread_ = std::thread([this]() { pre_prefill_worker_loop(); });
+        }
+    }
+    pre_prefill_cv_.notify_all();
+}
+
+void HttpServer::pre_prefill_worker_loop() const {
+    while (true) {
+        std::unique_ptr<PrePrefillJob> job;
+        {
+            std::unique_lock<std::mutex> lk(pre_prefill_mutex_);
+            pre_prefill_cv_.wait(lk, [this]() {
+                return pre_prefill_stop_ ||
+                       (pending_pre_prefill_ != nullptr &&
+                        active_foreground_generations_.load(std::memory_order_acquire) == 0);
+            });
+            if (pre_prefill_stop_) return;
+            job = std::move(pending_pre_prefill_);
+        }
+        if (job) {
+            try {
+                run_pre_prefill_job(*job);
+            } catch (...) {
+            }
+        }
+    }
+}
+
+void HttpServer::run_pre_prefill_job(PrePrefillJob& job) const {
+    std::shared_ptr<InferenceEngine> eng = job.engine.lock();
+    if (!eng || !tool_runtime_) return;
+    auto should_abort = [this]() {
+        std::lock_guard<std::mutex> lk(pre_prefill_mutex_);
+        return pre_prefill_stop_ || active_foreground_generations_.load(std::memory_order_acquire) > 0;
+    };
+
+    std::vector<ChatMessage> next_msgs = job.base_messages;
+    {
+        ChatMessage ass;
+        ass.role = "assistant";
+        ass.content = job.assistant_content;
+        ass.tool_calls = job.tool_calls;
+        next_msgs.push_back(std::move(ass));
+    }
+    size_t ti = 0;
+    for (const auto& tc : job.tool_calls) {
+        if (should_abort()) return;
+        const JsonValue& fn = tc.at_or_null("function");
+        const std::string name = fn.at_or_null("name").as_string();
+        JsonValue args;
+        try {
+            const std::string a = fn.at_or_null("arguments").as_string();
+            args = JsonValue::parse(a.empty() ? std::string("{}") : a);
+        } catch (...) {
+            return;
+        }
+        ToolExecutionResult res;
+        if (!tool_runtime_->wait_for_speculated_result(name, args, 1500, res) || !res.ok) return;
+        const std::string id = tc.at_or_null("id").as_string_or("call_photon_" + std::to_string(ti));
+        next_msgs.push_back({"tool", res.content, id, {}});
+        ++ti;
+    }
+    if (should_abort()) return;
+
+    SamplingParams psp = job.base_sp;
+    psp.max_tokens = 0;
+    psp.enable_speculative = false;
+    psp.enable_entity_grounding = false;
+    psp.tools_root.clear();
+    psp.forced_tool_name.clear();
+    psp.grounded_edit_tools.clear();
+    psp.grammar.clear();
+    psp.grammar_trigger_patterns.clear();
+    std::string next_prompt = eng->format_chat(next_msgs, job.tools, true);
+    prepare_prompt_for_thinking(next_prompt, psp, eng.get());
+    std::vector<uint32_t> next_ids = eng->tokenize(next_prompt, true);
+    if (next_ids.empty() || next_ids.size() >= eng->metadata().max_context_tokens) return;
+
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(pre_prefill_mutex_);
+        if (pre_prefill_stop_ || active_foreground_generations_.load(std::memory_order_acquire) > 0) {
+            cancel->store(true, std::memory_order_release);
+        }
+        active_pre_prefill_cancel_ = cancel;
+    }
+    psp.cancel_flag = cancel;
+    bool aborted = cancel->load(std::memory_order_acquire);
+    if (!aborted) {
+        try {
+            (void)eng->generate(next_ids, psp);
+        } catch (...) {
+            aborted = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(pre_prefill_mutex_);
+        if (active_pre_prefill_cancel_ == cancel) active_pre_prefill_cancel_.reset();
+    }
+    aborted = aborted || cancel->load(std::memory_order_acquire);
+    tool_runtime_->record_kv_pre_prefill(aborted);
+}
+
+void HttpServer::stop_pre_prefill_worker() const {
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(pre_prefill_mutex_);
+        pre_prefill_stop_ = true;
+        pending_pre_prefill_.reset();
+        if (active_pre_prefill_cancel_) active_pre_prefill_cancel_->store(true, std::memory_order_release);
+        t = std::move(pre_prefill_thread_);
+    }
+    pre_prefill_cv_.notify_all();
+    if (t.joinable()) t.join();
+}
+
 HttpServer::~HttpServer() {
     stop();
     join_all_workers();
+    stop_pre_prefill_worker();
     std::thread pending_upd;
     {
         std::lock_guard<std::mutex> lk(update_mutex_);
@@ -2464,6 +3052,7 @@ void HttpServer::stop() {
     if (!running_.load(std::memory_order_acquire)) {
         close_listener();
     }
+    stop_pre_prefill_worker();
 }
 
 bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) const {
@@ -2501,6 +3090,32 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             req_origin = oit->second;
         }
         const std::string allowed_cors = sanitize_cors_origin(req_origin, cfg_.cors_origin);
+
+        // F3: a foreground generation preempts any background next-turn KV pre-prefill.
+        struct ScopedFgGen {
+            const HttpServer* s;
+            explicit ScopedFgGen(const HttpServer* h) : s(h) {
+                s->active_foreground_generations_.fetch_add(1, std::memory_order_acq_rel);
+                std::lock_guard<std::mutex> lk(s->pre_prefill_mutex_);
+                if (s->active_pre_prefill_cancel_) {
+                    s->active_pre_prefill_cancel_->store(true, std::memory_order_release);
+                }
+                s->pending_pre_prefill_.reset();
+            }
+            ~ScopedFgGen() {
+                s->active_foreground_generations_.fetch_sub(1, std::memory_order_acq_rel);
+                std::lock_guard<std::mutex> lk(s->pre_prefill_mutex_);
+                s->pre_prefill_cv_.notify_all();
+            }
+            ScopedFgGen(const ScopedFgGen&) = delete;
+            ScopedFgGen& operator=(const ScopedFgGen&) = delete;
+        };
+        std::optional<ScopedFgGen> fg_guard;
+        if (req.method == "POST" &&
+            (req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses" ||
+             req.path == "/api/chat" || req.path == "/v1/completions" || req.path == "/api/generate")) {
+            fg_guard.emplace(this);
+        }
 
         // DNS-rebinding defense for TCP listeners
         if (!cfg_.stdio_mode && cfg_.unix_socket_path.empty()) {
@@ -3219,11 +3834,18 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format, &cfg_);
             } catch (const std::exception& e) {
                 send_anthropic_error(out_fd, 400, "Bad Request", e.what(), "invalid_request_error", stay_alive);
                 if (!stay_alive) break;
                 continue;
+            }
+
+            ScopedSpecTap spec_scope(tool_runtime_.get(), request_enables_spec_tools(body_json, cfg_) && !tools.empty());
+            if (spec_scope.active()) {
+                spec_scope.on_complete = [this, engine, &messages, &tools, &sp](const std::string& text, bool opens_think) {
+                    schedule_next_turn_kv_pre_prefill(engine, messages, tools, sp, text, opens_think);
+                };
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
@@ -3669,12 +4291,19 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
             SamplingParams sp = parse_sampling_params(body_json, body_json, cfg_, *engine, /*default_max_tokens=*/4096);
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format, &cfg_);
             } catch (const std::exception& e) {
                 send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                   "invalid_request_error", "invalid_schema_or_tools", stay_alive);
                 if (!stay_alive) break;
                 continue;
+            }
+
+            ScopedSpecTap spec_scope(tool_runtime_.get(), request_enables_spec_tools(body_json, cfg_) && !tools.empty());
+            if (spec_scope.active()) {
+                spec_scope.on_complete = [this, engine, &messages, &tools, &sp](const std::string& text, bool opens_think) {
+                    schedule_next_turn_kv_pre_prefill(engine, messages, tools, sp, text, opens_think);
+                };
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
@@ -4420,12 +5049,19 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             SamplingParams sp = parse_sampling_params(body_json, opts, cfg_, *engine);
 
             try {
-                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format);
+                apply_response_format_and_tools_grammar(body_json, tools, sp, mmeta.tool_call_format, &cfg_);
             } catch (const std::exception& e) {
                 send_openai_error(out_fd, 400, "Bad Request", e.what(),
                                   "invalid_request_error", "invalid_schema_or_tools", stay_alive);
                 if (!stay_alive) break;
                 continue;
+            }
+
+            ScopedSpecTap spec_scope(tool_runtime_.get(), request_enables_spec_tools(body_json, cfg_) && !tools.empty());
+            if (spec_scope.active()) {
+                spec_scope.on_complete = [this, engine, &messages, &tools, &sp](const std::string& text, bool opens_think) {
+                    schedule_next_turn_kv_pre_prefill(engine, messages, tools, sp, text, opens_think);
+                };
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(is_ollama_chat);

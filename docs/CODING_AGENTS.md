@@ -72,3 +72,18 @@ Start Phollama with `--ollama-compat`, then point any Ollama client at Phollama:
 ```sh
 export OLLAMA_HOST="http://127.0.0.1:11435"
 ```
+
+## Agentic Acceleration (Entity Grounding, Speculative Read-Only Tools & Modular KV)
+
+Point Phollama at your workspace when serving coding agents:
+
+```sh
+Phollama serve /path/to/model --tools-root /path/to/workspace --port 11435
+```
+
+- **Entity-Grounded Edit Decoding (`--tools-root <dir>`, `--no-entity-grounding`)**:
+  Builds an $O(N)$ Suffix Automaton over real workspace file contents and a path trie over editable files, masking logits to $-\infty$ while generating path and target-substring arguments (`old_text`, `old_string`, `old_str`, `Target`, `target`) for edit-capable tools (`edit_file`, `replace_in_file`, `str_replace*`, and schemas pairing a path key with an edit-target key). Works across JSON `<tool_call>`, forced JSON schemas, Mistral `[TOOL_CALLS]`, Qwen XML `<function=...>`, and DeepSeek DSML. Disable globally with `--no-entity-grounding` or per request with `"x_entity_grounding": false`.
+- **Overlapping Speculative Read-Only Tools & Next-Turn KV Pre-Prefill (`--no-spec-tools`)**:
+  Preloads workspace files mentioned in `<think>` or partial tool arguments (SWAN), starts background execution as soon as each read-only tool call closes (PASTE: `read_file`, `list_dir`, `search_files`, `web_fetch`, `web_search`, and MCP tools with `annotations.readOnlyHint: true` and without `destructiveHint: true`), and runs a preemptible idle `max_tokens: 0` prefill for the next turn when all emitted tool calls are read-only. Approval-required tools (`write_file`, `edit_file`, `run_shell`, and non-read-only MCP tools) are never executed speculatively, and any write/edit invalidates cached speculative entries and file automatons via `mutation_epoch`. Disable globally with `--no-spec-tools` or per request with `"x_speculative_tools": false`. Inspect live counters in `GET /v1/tools` under `speculative_stats`.
+- **Non-Prefix Modular KV Composition (`--no-modular-kv`, `--kv-blend-ratio <0..0.5>`)**:
+  On standard (non-hybrid, non-recurrent) Transformer KV caches, Phollama stores content-defined Winnowing document chunks in RAM and on disk (`<fp>_mod_<hash>_<len>.kvcache`) and composes reordered or prefix-edited prompts using RoPE position shifting (`llama_memory_seq_add`) with selective boundary and high-KV-deviation recomputation (default `0.125`). Per-request reuse counts are exposed in `x_phollama_metrics` (`modular_kv_cache_hit`, `modular_kv_chunks_matched`, `modular_kv_reused_tokens`, `modular_kv_recomputed_tokens`). Hybrid and recurrent architectures fall back automatically to prefix KV matching.

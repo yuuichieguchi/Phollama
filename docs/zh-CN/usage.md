@@ -45,6 +45,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Anthropic 兼容客户端 | `/v1/messages`、`/v1/messages/count_tokens` |
 | Ollama 客户端 | `/api/chat` 与 `/api/tags`（需要 `serve --ollama-compat`） |
 | 模型管理 | `GET /v1/models`、`GET /v1/catalog`、`POST /v1/models/pull`、`POST /v1/models/fusion`、`POST /v1/models/fusion/delete` |
+| 工具与 MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers` |
 | 监控 | `GET /ready`、`GET /metrics`、`GET /v1/telemetry` |
 
 ## 网络访问与安全

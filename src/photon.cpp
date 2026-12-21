@@ -708,6 +708,15 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     size_t think_open_end_offset = 0;
     size_t thinking_tokens = 0;
     std::deque<uint32_t> forced_wrapup_tokens;
+    EntityGroundingTracker grounding_tracker;
+    if (params.enable_entity_grounding && !params.tools_root.empty()) {
+        EntityGroundingOptions gopts;
+        gopts.tools_root = params.tools_root;
+        gopts.forced_tool_name = params.forced_tool_name;
+        gopts.edit_tools = params.grounded_edit_tools;
+        gopts.prompt_opens_think = params.prompt_opens_think;
+        grounding_tracker = EntityGroundingTracker(std::move(gopts));
+    }
     std::vector<uint32_t> wrapup_tokens_pretokenized;
     if (params.reasoning_budget_tokens >= 0 || params.enable_answer_room || params.answer_room_tokens > 0) {
         std::string wrap_str = params.reasoning_budget_message.empty()
@@ -800,6 +809,55 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                     } else {
                         linear_forward(last_hidden.data(), 1, d_target, lm_head_, nullptr, logits.data());
                         if (tokenizer().pad_id() < cfg_.vocab_size) logits[tokenizer().pad_id()] = -1e9f;
+                        if (grounding_tracker.enabled() && grounding_tracker.is_constraining()) {
+                            float best_logit = -1e8f;
+                            uint32_t top_t = 0;
+                            bool have_top = false;
+                            for (uint32_t t = 0; t < cfg_.vocab_size; ++t) {
+                                if (logits[t] > best_logit) {
+                                    best_logit = logits[t];
+                                    top_t = t;
+                                    have_top = true;
+                                }
+                            }
+                            const bool top_eog = have_top && (top_t == tokenizer().eos_id() ||
+                                                              top_t == tokenizer().im_end_id() ||
+                                                              top_t == tokenizer().pad_id());
+                            const std::string top_pc = have_top ? tokenizer().decode_token(top_t, true) : std::string();
+                            const bool want_close = !have_top || grounding_tracker.should_allow_close(top_pc, top_eog);
+                            std::vector<uint8_t> keep(cfg_.vocab_size, 0);
+                            auto run_filter = [&](bool allow_close) -> size_t {
+                                bool valid_first[256];
+                                grounding_tracker.compute_valid_first_bytes(valid_first, allow_close);
+                                keep.assign(cfg_.vocab_size, 0);
+                                size_t cnt = 0;
+                                for (uint32_t t = 0; t < cfg_.vocab_size; ++t) {
+                                    if (logits[t] <= -1e8f || t == tokenizer().eos_id() ||
+                                        t == tokenizer().im_end_id() || t == tokenizer().pad_id()) {
+                                        continue;
+                                    }
+                                    const std::string pc = tokenizer().decode_token(t, true);
+                                    if (pc.empty() || !valid_first[static_cast<uint8_t>(pc[0])]) continue;
+                                    if (grounding_tracker.can_accept_piece(pc, false, allow_close)) {
+                                        keep[t] = 1;
+                                        ++cnt;
+                                    }
+                                }
+                                return cnt;
+                            };
+                            size_t survivors = run_filter(want_close);
+                            if (survivors == 0 && !want_close) {
+                                survivors = run_filter(true);
+                            }
+                            if (survivors == 0) {
+                                grounding_tracker.drop_constraint();
+                            } else {
+                                for (uint32_t t = 0; t < cfg_.vocab_size; ++t) {
+                                    if (!keep[t]) logits[t] = -1e9f;
+                                }
+                                grounding_tracker.note_masked_step();
+                            }
+                        }
                         chosen_token = sample_logits(logits.data(), cfg_.vocab_size, params, rng);
                     }
 
@@ -808,6 +866,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         result.finish_reason = "stop";
                     } else {
                         std::string piece = tokenizer().decode_token(chosen_token, true);
+                        if (grounding_tracker.enabled()) grounding_tracker.accept_piece(piece);
                         result.token_ids.push_back(chosen_token);
                         result.text += piece;
                         ++generated_count;

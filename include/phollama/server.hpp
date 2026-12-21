@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -57,6 +58,8 @@ struct ServerConfig {
     size_t tool_max_output_bytes = 65536;  // Max response bytes returned by any tool
     bool allow_private_web_urls_for_test = false; // Internal test-only bypass for loopback fixtures
     bool enable_update_check = true;       // Background version check for /v1/update and Web UI
+    bool enable_entity_grounding = true;   // F2: suffix-automaton grounded edit-tool arguments (needs local tools)
+    bool enable_speculative_tools = true;  // F3: PASTE/SWAN read-only tool speculation + next-turn KV pre-prefill
     std::string update_check_url;          // Optional override URL for update check (empty = GitHub Releases)
 };
 
@@ -87,6 +90,33 @@ public:
     void cancel_active_inference() const;
 
 private:
+    // F3: next-turn KV pre-prefill (runs only while no foreground generation is active).
+    struct PrePrefillJob {
+        std::weak_ptr<InferenceEngine> engine;
+        std::vector<ChatMessage> base_messages;
+        JsonArray tools;
+        std::string assistant_content;
+        JsonArray tool_calls;
+        SamplingParams base_sp;
+    };
+    void schedule_next_turn_kv_pre_prefill(const std::shared_ptr<InferenceEngine>& engine,
+                                           const std::vector<ChatMessage>& messages,
+                                           const JsonArray& tools,
+                                           const SamplingParams& sp,
+                                           const std::string& gen_text,
+                                           bool prompt_opens_think) const;
+    void pre_prefill_worker_loop() const;
+    void run_pre_prefill_job(PrePrefillJob& job) const;
+    void stop_pre_prefill_worker() const;
+
+    mutable std::atomic<uint32_t> active_foreground_generations_{0};
+    mutable std::mutex pre_prefill_mutex_;
+    mutable std::condition_variable pre_prefill_cv_;
+    mutable std::shared_ptr<std::atomic<bool>> active_pre_prefill_cancel_;
+    mutable std::unique_ptr<PrePrefillJob> pending_pre_prefill_;
+    mutable bool pre_prefill_stop_ = false;
+    mutable std::thread pre_prefill_thread_;
+
     struct WorkerEntry {
         StreamHandle client_fd = -1;
         std::atomic<bool> finished{false};

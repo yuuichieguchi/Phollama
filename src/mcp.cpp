@@ -297,6 +297,7 @@ JsonValue server_status_to_json(const McpServerStatus& s) {
         to["exposed_name"] = t.exposed_name;
         to["description"] = t.description;
         to["input_schema"] = t.input_schema;
+        to["read_only"] = t.read_only;
         tools_arr.emplace_back(std::move(to));
     }
 
@@ -752,6 +753,18 @@ McpServerStatus McpManager::connect_and_list(const std::shared_ptr<ServerEntry>&
                         info.original_name = orig_name;
                         info.exposed_name = make_exposed_tool_name(entry->config.id, orig_name);
                         info.description = t.at_or_null("description").as_string();
+                        {
+                            // MCP tool annotations: only an explicit readOnlyHint without destructiveHint
+                            // makes a tool eligible for speculative execution.
+                            const JsonValue& ann = t.at_or_null("annotations");
+                            if (ann.is_object()) {
+                                info.read_only = ann.at_or_null("readOnlyHint").as_bool(false) &&
+                                                 !ann.at_or_null("destructiveHint").as_bool(false);
+                            } else if (t.contains("readOnlyHint")) {
+                                info.read_only = t.at_or_null("readOnlyHint").as_bool(false) &&
+                                                 !t.at_or_null("destructiveHint").as_bool(false);
+                            }
+                        }
                         const JsonValue& schema = t.at_or_null("inputSchema");
                         if (schema.is_object()) {
                             info.input_schema = schema.as_object();
@@ -953,6 +966,16 @@ std::vector<McpToolInfo> McpManager::all_tools() const {
 bool McpManager::has_tool(const std::string& exposed_name) const {
     std::lock_guard<std::mutex> lk(mu_);
     return exposed_to_target_.find(exposed_name) != exposed_to_target_.end();
+}
+
+bool McpManager::is_read_only_tool(const std::string& exposed_name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& s : servers_) {
+        for (const auto& t : s->tools) {
+            if (t.exposed_name == exposed_name) return t.read_only;
+        }
+    }
+    return false;
 }
 
 McpManager::CallResult McpManager::call_tool(const std::string& exposed_name, const JsonObject& arguments) {

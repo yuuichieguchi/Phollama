@@ -31,6 +31,7 @@ struct McpToolInfo {
     std::string exposed_name;
     std::string description;
     JsonObject input_schema;
+    bool read_only = false; // annotations.readOnlyHint && !destructiveHint
 };
 
 struct McpServerStatus {
@@ -71,6 +72,7 @@ public:
     std::vector<McpServerStatus> list_servers() const;
     std::vector<McpToolInfo> all_tools() const;
     bool has_tool(const std::string& exposed_name) const;
+    bool is_read_only_tool(const std::string& exposed_name) const;
     CallResult call_tool(const std::string& exposed_name, const JsonObject& arguments);
 
     void load_config_file(const std::string& path);

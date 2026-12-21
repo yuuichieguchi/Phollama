@@ -24,7 +24,7 @@ flowchart TB
   - Loads `.gguf`, HuggingFace SafeTensors directories, and Ollama manifests (`nvfp4` / `mxfp8` / GGUF) for supported model architectures.
   - **Embedded Metal MLX Kernels**: Native `MLX_NVFP4` and `MLX_MXFP8` dequantization/GEMV/MMA kernels compiled directly into the binary.
   - **Direct-I/O Expert & PLE Streaming**: Sector-aligned (4 KiB) `F_NOCACHE=1` direct-I/O cache (`256 MiB`, 8 workers, single-flight prefetch coalescing) with RAM-resident PLE `.scale` (`1.19 GiB`) on supported Macs.
-  - **Persistent Disk Radix KV Cache (`src/kv_disk_cache.cpp`)**: Prefix-keyed KV states persisted across server restarts.
+  - **Persistent Disk Radix & Modular KV Cache (`src/kv_disk_cache.cpp`, `src/llama_engine.cpp`)**: Prefix-keyed KV states persisted across server restarts, plus Winnowing content-defined modular KV chunks (`<fp>_mod_<hash>_<len>.kvcache` with a `'PHCB'` metadata footer, excluded from prefix lookup) composed via RoPE position shifting and selective boundary + high-KV-deviation recomputation on standard (non-hybrid, non-recurrent) Transformer KV caches.
   - **Adaptive Speculative Decoding**: Combines Multi-Token Prediction (MTP) and O(1) N-gram speculative drafting.
 - **Native PHOTON Engine (`src/photon.cpp`, `src/phuf.cpp`)**:
   - Implements hierarchical multi-resolution autoregressive generation (`RecGen` and `HierGen`, Theorem A.6 equivalence) with Apple `Accelerate` AMX/BLAS and ARM NEON acceleration.
@@ -44,3 +44,8 @@ flowchart TB
 - **DNS-Rebinding Defense**: Validates HTTP `Host` headers against the bound address/loopback aliases, returning `403 Forbidden` on mismatched hosts.
 - **Strict Opt-In CORS**: No `Access-Control-Allow-Origin` header is emitted unless `--cors-origin <origin>` is explicitly configured.
 - **Prometheus `/metrics`**: Exposes OpenMetrics-compatible counters and gauges for request volume, generated tokens, decode throughput, KV cache hits, MoE cache stats, MTP acceptance, and RSS memory.
+
+### 5. Agentic Tool Runtime & Entity-Grounded Decoding (`src/grammar.cpp`, `src/tools.cpp`, `src/mcp.cpp`, `src/server.cpp`)
+- **Entity-Grounded Sampler**: Combines a 256-bit bitmap `SuffixAutomaton` and `WorkspacePathTrie` inside the `llama_sampler_i` chain (`phollama_entity_grounding`) and `PhotonEngine`, preventing invalid path and edit-target tokens while enforcing JSON escape viability and premature-close protection.
+- **SWAN / PASTE Speculative Execution**: `SpeculativeToolTap` feeds streamed tokens to a 2-thread background pool restricted strictly to read-only built-in and `readOnlyHint` (non-destructive) MCP tools, keeping approval-required write/shell tools outside the speculative path and invalidating caches via `mutation_epoch` on mutations.
+- **Preemptible Next-Turn KV Pre-Prefill**: When a turn ends with read-only tool calls only, a background worker runs a cancelable `max_tokens = 0` prefill for the assembled next-turn history and aborts immediately when any foreground generation arrives.

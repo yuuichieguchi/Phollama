@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
@@ -24,6 +26,7 @@ namespace {
 
 constexpr char kMagic[8] = {'P', 'H', 'K', 'V', '0', '0', '0', '1'};
 constexpr uint32_t kFlagHybridRecurrent = 1u << 0;
+constexpr uint32_t kFlagModularChunk = 1u << 1;
 
 #pragma pack(push, 1)
 struct RawHeader {
@@ -64,9 +67,13 @@ uint64_t KvDiskCache::fnv1a64_append(uint64_t seed, const void* data, size_t nby
     return h;
 }
 
-uint64_t KvDiskCache::compute_tokens_hash(const std::vector<uint32_t>& tokens) {
+uint64_t KvDiskCache::compute_tokens_hash(const uint32_t* tokens, size_t n) {
     constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
-    return fnv1a64_append(kFnvOffset, tokens.data(), tokens.size() * sizeof(uint32_t));
+    return fnv1a64_append(kFnvOffset, tokens, n * sizeof(uint32_t));
+}
+
+uint64_t KvDiskCache::compute_tokens_hash(const std::vector<uint32_t>& tokens) {
+    return compute_tokens_hash(tokens.data(), tokens.size());
 }
 
 std::string KvDiskCache::default_cache_dir() {
@@ -101,6 +108,7 @@ void KvDiskCache::scan_directory() {
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
     all_files_.clear();
+    modular_names_.clear();
     total_bytes_ = 0;
 
     std::error_code ec;
@@ -151,8 +159,10 @@ void KvDiskCache::scan_directory() {
             meta.file_bytes = fsize;
             meta.last_used_ns = mtime_ns;
             meta.is_hybrid_recurrent = (hdr.flags & kFlagHybridRecurrent) != 0;
+            meta.is_modular_chunk = (hdr.flags & kFlagModularChunk) != 0;
             meta.tokens.resize(hdr.n_tokens);
             if (std::fread(meta.tokens.data(), sizeof(uint32_t), hdr.n_tokens, fp) == hdr.n_tokens) {
+                if (meta.is_modular_chunk) modular_names_.insert(fname);
                 entries_.push_back(std::move(meta));
             } else {
                 ok_hdr = false;
@@ -196,6 +206,7 @@ void KvDiskCache::remove_file_locked(const std::string& filename) {
             break;
         }
     }
+    modular_names_.erase(target);
     mutation_gen_.fetch_add(1, std::memory_order_release);
 }
 
@@ -244,7 +255,7 @@ bool KvDiskCache::find_best_match(const std::vector<uint32_t>& prompt,
 
     for (size_t i = 0; i < entries_.size(); ++i) {
         const auto& e = entries_[i];
-        if (e.tokens.empty()) {
+        if (e.tokens.empty() || e.is_modular_chunk) {
             continue;
         }
         if (!allow_partial_trim) {
@@ -282,7 +293,7 @@ bool KvDiskCache::find_best_match(const std::vector<uint32_t>& prompt,
 bool KvDiskCache::has_exact_entry(const std::vector<uint32_t>& tokens) const {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& e : entries_) {
-        if (e.tokens.size() == tokens.size() && e.tokens == tokens) {
+        if (!e.is_modular_chunk && e.tokens.size() == tokens.size() && e.tokens == tokens) {
             return true;
         }
     }
@@ -366,7 +377,18 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
         << std::setw(16) << model_fingerprint_ << "_"
         << std::setw(16) << tok_hash << "_"
         << std::dec << tokens.size() << ".kvcache";
-    const std::string fname = oss.str();
+    return save_with_flags(tokens, payload, is_hybrid_recurrent ? kFlagHybridRecurrent : 0u, oss.str());
+}
+
+bool KvDiskCache::save_with_flags(const std::vector<uint32_t>& tokens,
+                                  const std::vector<uint8_t>& payload,
+                                  uint32_t flags,
+                                  const std::string& fname) {
+    if (tokens.empty() || payload.empty() || max_bytes_ == 0) {
+        return false;
+    }
+    const bool is_hybrid_recurrent = (flags & kFlagHybridRecurrent) != 0;
+    const bool is_modular = (flags & kFlagModularChunk) != 0;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -409,7 +431,7 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
     std::memcpy(hdr.magic, kMagic, sizeof(kMagic));
     hdr.model_fingerprint = model_fingerprint_;
     hdr.n_tokens = static_cast<uint32_t>(tokens.size());
-    hdr.flags = is_hybrid_recurrent ? kFlagHybridRecurrent : 0u;
+    hdr.flags = flags;
     hdr.payload_size = static_cast<uint64_t>(payload.size());
     {
         constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
@@ -476,7 +498,17 @@ bool KvDiskCache::save_entry(const std::vector<uint32_t>& tokens,
         }
     }
 
-    entries_.push_back({fname, tokens, total_file_bytes, now_ns, is_hybrid_recurrent});
+    {
+        DiskKvEntryMeta meta;
+        meta.filename = fname;
+        meta.tokens = tokens;
+        meta.file_bytes = total_file_bytes;
+        meta.last_used_ns = now_ns;
+        meta.is_hybrid_recurrent = is_hybrid_recurrent;
+        meta.is_modular_chunk = is_modular;
+        entries_.push_back(std::move(meta));
+    }
+    if (is_modular) modular_names_.insert(fname);
     all_files_.push_back({fname, total_file_bytes, now_ns, true});
     total_bytes_ += static_cast<size_t>(total_file_bytes);
 
@@ -579,6 +611,629 @@ bool decode_disk_kv_with_mtp(const std::vector<uint8_t>& payload,
         payload.begin() + static_cast<ptrdiff_t>(ctx_size + pending_bytes + mtp_blob_bytes));
     out_has_mtp = true;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// F8: modular (non-prefix) KV chunks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kPhcbFooterMagic = 0x42434850u; // 'PHCB' little-endian
+constexpr size_t kPhcbFooterBytes = sizeof(uint32_t) + sizeof(uint16_t) + sizeof(uint16_t) + sizeof(uint32_t);
+constexpr uint32_t kSeqStateMagic = 0xaf143cd8u;
+
+inline uint64_t splitmix64(uint64_t z) {
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+std::string modular_chunk_filename(uint64_t model_fingerprint, const uint32_t* toks, size_t len) {
+    const uint64_t h = KvDiskCache::compute_tokens_hash(toks, len);
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0')
+        << std::setw(16) << model_fingerprint << "_mod_"
+        << std::setw(16) << h << "_"
+        << std::dec << len << ".kvcache";
+    return oss.str();
+}
+
+float fp16_to_fp32(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// Squared L2 energy of one KV row (ggml types: 0 f32, 1 f16, 30 bf16, 8 q8_0, others byte-variance).
+double row_energy(int32_t type, const uint8_t* p, size_t nbytes) {
+    double e = 0.0;
+    auto finite_sq = [&](float v) {
+        if (std::isfinite(v)) e += static_cast<double>(v) * static_cast<double>(v);
+    };
+    if (type == 0) {
+        for (size_t i = 0; i + 4 <= nbytes; i += 4) {
+            float v;
+            std::memcpy(&v, p + i, 4);
+            finite_sq(v);
+        }
+    } else if (type == 1) {
+        for (size_t i = 0; i + 2 <= nbytes; i += 2) {
+            uint16_t h;
+            std::memcpy(&h, p + i, 2);
+            finite_sq(fp16_to_fp32(h));
+        }
+    } else if (type == 30) {
+        for (size_t i = 0; i + 2 <= nbytes; i += 2) {
+            uint16_t h;
+            std::memcpy(&h, p + i, 2);
+            const uint32_t bits = static_cast<uint32_t>(h) << 16;
+            float v;
+            std::memcpy(&v, &bits, 4);
+            finite_sq(v);
+        }
+    } else if (type == 8) {
+        for (size_t b = 0; b + 34 <= nbytes; b += 34) {
+            uint16_t dh;
+            std::memcpy(&dh, p + b, 2);
+            const float d = fp16_to_fp32(dh);
+            double s = 0.0;
+            for (size_t j = 0; j < 32; ++j) {
+                const int q = static_cast<int8_t>(p[b + 2 + j]);
+                s += static_cast<double>(q) * static_cast<double>(q);
+            }
+            if (std::isfinite(d)) e += s * static_cast<double>(d) * static_cast<double>(d);
+        }
+    } else {
+        for (size_t i = 0; i < nbytes; ++i) {
+            const int c = static_cast<int>(p[i]) - 128;
+            e += static_cast<double>(c * c);
+        }
+    }
+    return e;
+}
+
+struct SeqBlob {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t cur = 0;
+    bool ok = true;
+    template <typename T>
+    T rd() {
+        T v{};
+        if (!ok || cur + sizeof(T) > size) {
+            ok = false;
+            return v;
+        }
+        std::memcpy(&v, data + cur, sizeof(T));
+        cur += sizeof(T);
+        return v;
+    }
+    const uint8_t* skip(uint64_t n) {
+        if (!ok || n > size - cur) {
+            ok = false;
+            return nullptr;
+        }
+        const uint8_t* p = data + cur;
+        cur += static_cast<size_t>(n);
+        return p;
+    }
+};
+
+struct SeqCellMeta {
+    int32_t pos = 0;
+    uint8_t ext[12] = {0};
+    int32_t seq_id = 0;
+};
+
+struct SeqKBlock {
+    int32_t type = 0;
+    uint64_t size_row = 0;
+    const uint8_t* data = nullptr;
+};
+
+struct SeqVBlock {
+    int32_t type = 0;
+    bool trans = false;
+    uint64_t size_row = 0;   // non-transposed
+    uint32_t size_el = 0;    // transposed
+    uint32_t n_embd_v = 0;   // transposed
+    const uint8_t* data = nullptr;
+};
+
+struct SeqLayout {
+    int32_t outer_seq_id = 0;
+    uint32_t cell_count = 0;
+    bool with_ext = false;
+    std::vector<SeqCellMeta> meta;
+    uint32_t v_trans = 0;
+    uint32_t n_layer = 0;
+    uint32_t n_rot_k = 0;
+    uint32_t n_rot_v = 0;
+    std::vector<SeqKBlock> k;
+    std::vector<SeqVBlock> v;
+};
+
+bool try_parse_seq_layout(const std::vector<uint8_t>& blob, bool with_ext, SeqLayout& L) {
+    SeqBlob r;
+    r.data = blob.data();
+    r.size = blob.size();
+    const uint32_t magic = r.rd<uint32_t>();
+    if (!r.ok || magic != kSeqStateMagic) return false;
+    L = SeqLayout{};
+    L.with_ext = with_ext;
+    L.outer_seq_id = r.rd<int32_t>();
+    const uint32_t n_stream = r.rd<uint32_t>();
+    L.cell_count = r.rd<uint32_t>();
+    if (!r.ok || n_stream != 1u || L.cell_count == 0 || L.cell_count > (1u << 22)) return false;
+
+    L.meta.resize(L.cell_count);
+    for (uint32_t i = 0; i < L.cell_count; ++i) {
+        SeqCellMeta& m = L.meta[i];
+        m.pos = r.rd<int32_t>();
+        const uint32_t n_seq_id = r.rd<uint32_t>();
+        if (!r.ok || n_seq_id != 1u) return false;
+        if (with_ext) {
+            const uint8_t* e = r.skip(12);
+            if (!e) return false;
+            std::memcpy(m.ext, e, 12);
+        }
+        m.seq_id = r.rd<int32_t>();
+        if (!r.ok || m.seq_id < 0) return false;
+    }
+
+    L.v_trans = r.rd<uint32_t>();
+    L.n_layer = r.rd<uint32_t>();
+    L.n_rot_k = r.rd<uint32_t>();
+    L.n_rot_v = r.rd<uint32_t>();
+    if (!r.ok || L.v_trans > 1u || L.n_layer == 0 || L.n_layer > 512u) return false;
+
+    for (uint32_t l = 0; l < L.n_layer; ++l) {
+        SeqKBlock kb;
+        kb.type = r.rd<int32_t>();
+        kb.size_row = r.rd<uint64_t>();
+        if (!r.ok || kb.size_row == 0 || kb.size_row > (1ULL << 24)) return false;
+        kb.data = r.skip(kb.size_row * static_cast<uint64_t>(L.cell_count));
+        if (!kb.data) return false;
+        L.k.push_back(kb);
+    }
+    while (r.cur < r.size && L.v.size() < L.n_layer) {
+        SeqVBlock vb;
+        vb.type = r.rd<int32_t>();
+        vb.trans = (L.v_trans == 1u);
+        if (!vb.trans) {
+            vb.size_row = r.rd<uint64_t>();
+            if (!r.ok || vb.size_row == 0 || vb.size_row > (1ULL << 24)) return false;
+            vb.data = r.skip(vb.size_row * static_cast<uint64_t>(L.cell_count));
+        } else {
+            vb.size_el = r.rd<uint32_t>();
+            vb.n_embd_v = r.rd<uint32_t>();
+            if (!r.ok || vb.size_el == 0 || vb.size_el > 16 || vb.n_embd_v == 0 || vb.n_embd_v > (1u << 20)) return false;
+            vb.data = r.skip(static_cast<uint64_t>(vb.n_embd_v) * L.cell_count * vb.size_el);
+        }
+        if (!vb.data) return false;
+        L.v.push_back(vb);
+    }
+    return r.ok && r.cur == r.size;
+}
+
+template <typename T>
+void put_raw(std::vector<uint8_t>& out, const T& v) {
+    const size_t off = out.size();
+    out.resize(off + sizeof(T));
+    std::memcpy(out.data() + off, &v, sizeof(T));
+}
+
+void put_bytes(std::vector<uint8_t>& out, const uint8_t* p, size_t n) {
+    if (n == 0) return;
+    const size_t off = out.size();
+    out.resize(off + n);
+    std::memcpy(out.data() + off, p, n);
+}
+
+} // namespace
+
+std::vector<TokenChunkSpan> segment_tokens_modular(const std::vector<uint32_t>& tokens,
+                                                   const std::vector<uint32_t>& structural_break_tids,
+                                                   size_t horizon,
+                                                   size_t max_chunk_len) {
+    std::vector<TokenChunkSpan> out;
+    const size_t N = tokens.size();
+    if (N == 0) return out;
+    if (horizon == 0) horizon = 1;
+    if (max_chunk_len < 64) max_chunk_len = 64;
+
+    std::unordered_set<uint32_t> brk(structural_break_tids.begin(), structural_break_tids.end());
+    std::vector<uint64_t> h(N);
+    for (size_t i = 0; i < N; ++i) {
+        uint64_t z = tokens[i];
+        z = splitmix64(z ^ (static_cast<uint64_t>(i + 1 < N ? tokens[i + 1] : 0xFFFFFFFFu) << 17));
+        z = splitmix64(z ^ (static_cast<uint64_t>(i + 2 < N ? tokens[i + 2] : 0xFFFFFFFFu) << 5));
+        z = splitmix64(z ^ static_cast<uint64_t>(i + 3 < N ? tokens[i + 3] : 0xFFFFFFFFu));
+        h[i] = z | 1ULL;
+        if (i > 0 && brk.count(tokens[i - 1]) != 0) h[i] = 0;
+    }
+
+    std::vector<size_t> cuts;
+    cuts.push_back(0);
+    for (size_t i = horizon; i < N; ++i) {
+        // A structural anchor (priority hash 0) wins every right window by definition (0 <= anything),
+        // so its existence depends only on the left window. This keeps the last document of a prompt
+        // cleanly separable from a short trailing question. Regular anchors still need a full window.
+        const bool structural = (h[i] == 0);
+        if (!structural && i + horizon >= N) continue;
+        bool is_min = true;
+        for (size_t j = i - horizon; j < i && is_min; ++j) {
+            if (!(h[i] < h[j])) is_min = false;
+        }
+        if (!structural) {
+            for (size_t j = i + 1; j <= i + horizon && is_min; ++j) {
+                if (!(h[i] <= h[j])) is_min = false;
+            }
+        }
+        if (is_min) cuts.push_back(i);
+    }
+    cuts.push_back(N);
+
+    auto push_span = [&](size_t s, size_t e) {
+        TokenChunkSpan sp;
+        sp.start = s;
+        sp.length = e - s;
+        sp.hash = KvDiskCache::compute_tokens_hash(tokens.data() + s, e - s);
+        out.push_back(sp);
+    };
+    for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+        size_t pos = cuts[k];
+        const size_t e = cuts[k + 1];
+        while (e - pos > max_chunk_len) {
+            push_span(pos, pos + 256);
+            pos += 256;
+        }
+        if (e > pos) push_span(pos, e);
+    }
+    return out;
+}
+
+bool slice_llama_seq_state_chunk(const std::vector<uint8_t>& full_seq_blob,
+                                 uint32_t p_start,
+                                 uint32_t p_end,
+                                 std::vector<uint8_t>& out_chunk_blob,
+                                 uint16_t* out_hkvd_offset,
+                                 uint16_t* out_hkvd_len) {
+    if (p_end <= p_start || full_seq_blob.size() < 16) return false;
+    SeqLayout L;
+    if (!try_parse_seq_layout(full_seq_blob, false, L) && !try_parse_seq_layout(full_seq_blob, true, L)) {
+        return false;
+    }
+
+    std::vector<uint32_t> keep;
+    for (uint32_t c = 0; c < L.cell_count; ++c) {
+        const int32_t pos = L.meta[c].pos;
+        if (pos >= 0 && static_cast<uint32_t>(pos) >= p_start && static_cast<uint32_t>(pos) < p_end) keep.push_back(c);
+    }
+    const size_t chunk_len = static_cast<size_t>(p_end - p_start);
+    if (keep.size() != chunk_len) return false;
+    std::sort(keep.begin(), keep.end(), [&](uint32_t a, uint32_t b) { return L.meta[a].pos < L.meta[b].pos; });
+    for (size_t k = 0; k < chunk_len; ++k) {
+        if (L.meta[keep[k]].pos != static_cast<int32_t>(p_start + k)) return false;
+    }
+    bool contiguous = true;
+    for (size_t k = 1; k < chunk_len; ++k) {
+        if (keep[k] != keep[k - 1] + 1) {
+            contiguous = false;
+            break;
+        }
+    }
+
+    // HKVD window: contiguous span with the largest layer-0/1 KV energy.
+    uint16_t hk_off = 0;
+    uint16_t hk_len = 0;
+    {
+        std::vector<double> energy(chunk_len, 0.0);
+        const size_t n_e = std::min<size_t>(2, L.k.size());
+        for (size_t l = 0; l < n_e; ++l) {
+            const SeqKBlock& kb = L.k[l];
+            for (size_t k = 0; k < chunk_len; ++k) {
+                energy[k] += row_energy(kb.type, kb.data + static_cast<size_t>(keep[k]) * kb.size_row,
+                                        static_cast<size_t>(kb.size_row));
+            }
+        }
+        for (size_t l = 0; l < std::min<size_t>(2, L.v.size()); ++l) {
+            const SeqVBlock& vb = L.v[l];
+            if (!vb.trans) {
+                for (size_t k = 0; k < chunk_len; ++k) {
+                    energy[k] += row_energy(vb.type, vb.data + static_cast<size_t>(keep[k]) * vb.size_row,
+                                            static_cast<size_t>(vb.size_row));
+                }
+            } else if (vb.type == 0 || vb.type == 1 || vb.type == 30) {
+                for (size_t k = 0; k < chunk_len; ++k) {
+                    for (uint32_t j = 0; j < vb.n_embd_v; ++j) {
+                        const size_t off = (static_cast<size_t>(j) * L.cell_count + keep[k]) * vb.size_el;
+                        energy[k] += row_energy(vb.type, vb.data + off, vb.size_el);
+                    }
+                }
+            }
+        }
+        const size_t W = std::clamp<size_t>(chunk_len / 16, 4, std::min<size_t>(24, chunk_len));
+        if (chunk_len >= W && chunk_len > 0) {
+            const size_t skip_front = std::min<size_t>(chunk_len / 4, chunk_len > W ? chunk_len - W : 0);
+            double window = 0.0;
+            for (size_t t = 0; t < W; ++t) window += energy[skip_front + t];
+            double best = window;
+            size_t best_off = skip_front;
+            for (size_t off = skip_front + 1; off + W <= chunk_len; ++off) {
+                window += energy[off + W - 1] - energy[off - 1];
+                if (window > best) {
+                    best = window;
+                    best_off = off;
+                }
+            }
+            hk_off = static_cast<uint16_t>(std::min<size_t>(best_off, 65535));
+            hk_len = static_cast<uint16_t>(std::min<size_t>(W, 65535));
+        }
+    }
+
+    std::vector<uint8_t> out;
+    put_raw<uint32_t>(out, kSeqStateMagic);
+    put_raw<int32_t>(out, L.outer_seq_id);
+    put_raw<uint32_t>(out, 1u);
+    put_raw<uint32_t>(out, static_cast<uint32_t>(chunk_len));
+    for (size_t k = 0; k < chunk_len; ++k) {
+        const SeqCellMeta& m = L.meta[keep[k]];
+        put_raw<int32_t>(out, m.pos);
+        put_raw<uint32_t>(out, 1u);
+        if (L.with_ext) put_bytes(out, m.ext, 12);
+        put_raw<int32_t>(out, m.seq_id);
+    }
+    put_raw<uint32_t>(out, L.v_trans);
+    put_raw<uint32_t>(out, L.n_layer);
+    put_raw<uint32_t>(out, L.n_rot_k);
+    put_raw<uint32_t>(out, L.n_rot_v);
+    for (const SeqKBlock& kb : L.k) {
+        put_raw<int32_t>(out, kb.type);
+        put_raw<uint64_t>(out, kb.size_row);
+        if (contiguous) {
+            put_bytes(out, kb.data + static_cast<size_t>(keep[0]) * kb.size_row, chunk_len * kb.size_row);
+        } else {
+            for (size_t k = 0; k < chunk_len; ++k) {
+                put_bytes(out, kb.data + static_cast<size_t>(keep[k]) * kb.size_row, kb.size_row);
+            }
+        }
+    }
+    for (const SeqVBlock& vb : L.v) {
+        put_raw<int32_t>(out, vb.type);
+        if (!vb.trans) {
+            put_raw<uint64_t>(out, vb.size_row);
+            if (contiguous) {
+                put_bytes(out, vb.data + static_cast<size_t>(keep[0]) * vb.size_row, chunk_len * vb.size_row);
+            } else {
+                for (size_t k = 0; k < chunk_len; ++k) {
+                    put_bytes(out, vb.data + static_cast<size_t>(keep[k]) * vb.size_row, vb.size_row);
+                }
+            }
+        } else {
+            put_raw<uint32_t>(out, vb.size_el);
+            put_raw<uint32_t>(out, vb.n_embd_v);
+            for (uint32_t j = 0; j < vb.n_embd_v; ++j) {
+                const uint8_t* col = vb.data + static_cast<size_t>(j) * L.cell_count * vb.size_el;
+                if (contiguous) {
+                    put_bytes(out, col + static_cast<size_t>(keep[0]) * vb.size_el, chunk_len * vb.size_el);
+                } else {
+                    for (size_t k = 0; k < chunk_len; ++k) {
+                        put_bytes(out, col + static_cast<size_t>(keep[k]) * vb.size_el, vb.size_el);
+                    }
+                }
+            }
+        }
+    }
+
+    out_chunk_blob = std::move(out);
+    if (out_hkvd_offset) *out_hkvd_offset = hk_off;
+    if (out_hkvd_len) *out_hkvd_len = hk_len;
+    return true;
+}
+
+std::vector<uint8_t> encode_modular_kv_chunk_blob(const std::vector<uint8_t>& chunk_seq_blob,
+                                                  uint32_t orig_start_pos,
+                                                  uint16_t hkvd_offset,
+                                                  uint16_t hkvd_len) {
+    std::vector<uint8_t> out;
+    out.reserve(chunk_seq_blob.size() + kPhcbFooterBytes);
+    out.insert(out.end(), chunk_seq_blob.begin(), chunk_seq_blob.end());
+    put_raw<uint32_t>(out, orig_start_pos);
+    put_raw<uint16_t>(out, hkvd_offset);
+    put_raw<uint16_t>(out, hkvd_len);
+    put_raw<uint32_t>(out, kPhcbFooterMagic);
+    return out;
+}
+
+bool decode_modular_kv_chunk_blob(const std::vector<uint8_t>& payload,
+                                  std::vector<uint8_t>& out_chunk_seq_blob,
+                                  uint32_t& out_orig_start_pos,
+                                  uint16_t& out_hkvd_offset,
+                                  uint16_t& out_hkvd_len) {
+    if (payload.size() <= kPhcbFooterBytes) return false;
+    const uint8_t* tail = payload.data() + payload.size() - kPhcbFooterBytes;
+    uint32_t orig = 0;
+    uint16_t hoff = 0;
+    uint16_t hlen = 0;
+    uint32_t magic = 0;
+    std::memcpy(&orig, tail, 4);
+    std::memcpy(&hoff, tail + 4, 2);
+    std::memcpy(&hlen, tail + 6, 2);
+    std::memcpy(&magic, tail + 8, 4);
+    if (magic != kPhcbFooterMagic) return false;
+    out_chunk_seq_blob.assign(payload.begin(), payload.end() - static_cast<ptrdiff_t>(kPhcbFooterBytes));
+    out_orig_start_pos = orig;
+    out_hkvd_offset = hoff;
+    out_hkvd_len = hlen;
+    return true;
+}
+
+bool KvDiskCache::has_modular_chunk(const uint32_t* toks, size_t len) const {
+    if (toks == nullptr || len == 0) return false;
+    const std::string fname = modular_chunk_filename(model_fingerprint_, toks, len);
+    std::lock_guard<std::mutex> lock(mutex_);
+    return modular_names_.count(fname) > 0;
+}
+
+bool KvDiskCache::save_modular_chunk(const std::vector<uint32_t>& chunk_tokens,
+                                     uint32_t orig_start_pos,
+                                     uint16_t hkvd_offset,
+                                     uint16_t hkvd_len,
+                                     const std::vector<uint8_t>& chunk_seq_blob) {
+    if (chunk_tokens.empty() || chunk_seq_blob.empty()) return false;
+    const std::string fname = modular_chunk_filename(model_fingerprint_, chunk_tokens.data(), chunk_tokens.size());
+    const std::vector<uint8_t> wrapped =
+        encode_modular_kv_chunk_blob(chunk_seq_blob, orig_start_pos, hkvd_offset, hkvd_len);
+    return save_with_flags(chunk_tokens, wrapped, kFlagModularChunk, fname);
+}
+
+bool KvDiskCache::load_modular_chunk(const uint32_t* toks,
+                                     size_t len,
+                                     uint32_t& out_orig_start_pos,
+                                     uint16_t& out_hkvd_offset,
+                                     uint16_t& out_hkvd_len,
+                                     std::vector<uint8_t>& out_chunk_seq_blob) {
+    if (!has_modular_chunk(toks, len)) return false;
+    const std::string fname = modular_chunk_filename(model_fingerprint_, toks, len);
+    std::vector<uint32_t> loaded_toks;
+    std::vector<uint8_t> payload;
+    if (!load_payload(fname, loaded_toks, payload)) return false;
+    if (loaded_toks.size() != len || std::memcmp(loaded_toks.data(), toks, len * sizeof(uint32_t)) != 0) {
+        return false;
+    }
+    return decode_modular_kv_chunk_blob(payload, out_chunk_seq_blob, out_orig_start_pos, out_hkvd_offset,
+                                        out_hkvd_len);
+}
+
+ModularKvStore::ModularKvStore(size_t max_ram_bytes, KvDiskCache* disk)
+    : max_ram_bytes_(max_ram_bytes), disk_(disk) {}
+
+bool ModularKvStore::contains(const uint32_t* toks, size_t len) const {
+    if (toks == nullptr || len == 0) return false;
+    const uint64_t key = KvDiskCache::compute_tokens_hash(toks, len);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(key);
+        if (it != index_.end()) {
+            const auto& t = it->second->entry.tokens;
+            if (t.size() == len && std::memcmp(t.data(), toks, len * sizeof(uint32_t)) == 0) return true;
+        }
+    }
+    return disk_ != nullptr && disk_->has_modular_chunk(toks, len);
+}
+
+void ModularKvStore::evict_locked() {
+    while (ram_bytes_ > max_ram_bytes_ && lru_.size() > 1) {
+        Node& victim = lru_.back();
+        const size_t b = victim.entry.tokens.size() * sizeof(uint32_t) + (victim.entry.blob ? victim.entry.blob->size() : 0);
+        ram_bytes_ = (ram_bytes_ >= b) ? (ram_bytes_ - b) : 0;
+        index_.erase(victim.key);
+        lru_.pop_back();
+    }
+}
+
+void ModularKvStore::put(const std::vector<uint32_t>& chunk_tokens,
+                         uint32_t orig_start_pos,
+                         uint16_t hkvd_offset,
+                         uint16_t hkvd_len,
+                         std::vector<uint8_t> chunk_seq_blob) {
+    if (chunk_tokens.empty() || chunk_seq_blob.empty()) return;
+    const uint64_t key = KvDiskCache::compute_tokens_hash(chunk_tokens);
+    Node node;
+    node.key = key;
+    node.entry.tokens = chunk_tokens;
+    node.entry.orig_start_pos = orig_start_pos;
+    node.entry.hkvd_offset = hkvd_offset;
+    node.entry.hkvd_len = hkvd_len;
+    node.entry.blob = std::make_shared<const std::vector<uint8_t>>(std::move(chunk_seq_blob));
+    const size_t bytes = node.entry.tokens.size() * sizeof(uint32_t) + node.entry.blob->size();
+    if (bytes > max_ram_bytes_) return;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(key);
+    if (it != index_.end()) {
+        const size_t old_b = it->second->entry.tokens.size() * sizeof(uint32_t) +
+                             (it->second->entry.blob ? it->second->entry.blob->size() : 0);
+        ram_bytes_ = (ram_bytes_ >= old_b) ? (ram_bytes_ - old_b) : 0;
+        lru_.erase(it->second);
+        index_.erase(it);
+    }
+    lru_.push_front(std::move(node));
+    index_[key] = lru_.begin();
+    ram_bytes_ += bytes;
+    evict_locked();
+}
+
+bool ModularKvStore::get(const uint32_t* toks, size_t len, Entry& out) {
+    if (toks == nullptr || len == 0) return false;
+    const uint64_t key = KvDiskCache::compute_tokens_hash(toks, len);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(key);
+        if (it != index_.end()) {
+            const auto& t = it->second->entry.tokens;
+            if (t.size() == len && std::memcmp(t.data(), toks, len * sizeof(uint32_t)) == 0) {
+                lru_.splice(lru_.begin(), lru_, it->second);
+                out = it->second->entry;
+                return true;
+            }
+        }
+    }
+    if (disk_ == nullptr) return false;
+    uint32_t orig = 0;
+    uint16_t hoff = 0;
+    uint16_t hlen = 0;
+    std::vector<uint8_t> blob;
+    if (!disk_->load_modular_chunk(toks, len, orig, hoff, hlen, blob)) return false;
+    std::vector<uint32_t> tvec(toks, toks + len);
+    out.tokens = tvec;
+    out.orig_start_pos = orig;
+    out.hkvd_offset = hoff;
+    out.hkvd_len = hlen;
+    out.blob = std::make_shared<const std::vector<uint8_t>>(blob);
+    put(tvec, orig, hoff, hlen, std::move(blob));
+    return true;
+}
+
+void ModularKvStore::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    lru_.clear();
+    index_.clear();
+    ram_bytes_ = 0;
+}
+
+size_t ModularKvStore::ram_entry_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return lru_.size();
+}
+
+size_t ModularKvStore::ram_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ram_bytes_;
 }
 
 } // namespace phollama
