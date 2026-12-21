@@ -2423,6 +2423,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
     try_gguf_float("general.sampling.min_p", loaded_sampling_defaults.has_min_p, loaded_sampling_defaults.min_p, false, false);
     try_gguf_float("general.sampling.penalty_repeat", loaded_sampling_defaults.has_repeat_penalty, loaded_sampling_defaults.repeat_penalty, true, false);
+    try_gguf_float("general.sampling.penalty_present", loaded_sampling_defaults.has_presence_penalty, loaded_sampling_defaults.presence_penalty, false, true);
+    try_gguf_float("general.sampling.penalty_freq", loaded_sampling_defaults.has_frequency_penalty, loaded_sampling_defaults.frequency_penalty, false, true);
+    if (is_low_bit_moe_quant(resolved_moe_quant)) {
+        apply_low_bit_moe_sampling_guard(loaded_sampling_defaults, resolved_moe_quant);
+    }
     metadata_.default_sampling = loaded_sampling_defaults;
 
     load_mode_str_ = opts_.load_mode;
@@ -4958,6 +4963,19 @@ void LlamaEngine::scheduler_loop() const {
         }
         sl.forced_tokens.clear();
 
+        auto t_end = std::chrono::steady_clock::now();
+        const bool has_decode_phase =
+            sl.prefill_done &&
+            sl.decoded_count > 0 &&
+            sl.t_after_prefill != std::chrono::steady_clock::time_point{};
+        req->result.stats.decode_ms =
+            has_decode_phase
+                ? std::chrono::duration<double, std::milli>(t_end - sl.t_after_prefill).count()
+                : 0.0;
+        req->result.stats.completion_tokens = req->result.token_ids.size();
+        req->result.stats.decode_tokens = sl.decoded_count;
+        req->result.stats.has_decode_tokens = true;
+
         if (err_msg.empty()) {
             if (!sl.stop_triggered && !sl.pending.empty()) {
                 sl.emitted_text += sl.pending;
@@ -4967,18 +4985,6 @@ void LlamaEngine::scheduler_loop() const {
                 sl.pending.clear();
             }
             req->result.text = std::move(sl.emitted_text);
-            auto t_end = std::chrono::steady_clock::now();
-            const bool has_decode_phase =
-                sl.prefill_done &&
-                sl.decoded_count > 0 &&
-                sl.t_after_prefill != std::chrono::steady_clock::time_point{};
-            req->result.stats.decode_ms =
-                has_decode_phase
-                    ? std::chrono::duration<double, std::milli>(t_end - sl.t_after_prefill).count()
-                    : 0.0;
-            req->result.stats.completion_tokens = req->result.token_ids.size();
-            req->result.stats.decode_tokens = sl.decoded_count;
-            req->result.stats.has_decode_tokens = true;
 
             if (!sl.mtp_deferred_toks.empty()) {
                 sl.mtp_deferred_toks.clear();
@@ -5849,20 +5855,37 @@ void LlamaEngine::scheduler_loop() const {
                         std::vector<uint8_t> sblob;
                         bool shybrid = false;
                         if (kv_spill_store_->load_session(spm.filename, stoks, sblob, shybrid) &&
-                            !sblob.empty() &&
-                            llama_state_seq_set_data(ctx_, sblob.data(), sblob.size(), sl.seq_id) > 0) {
-                            bool ok = true;
-                            if (supports_partial_seq_rm_ && stoks.size() > sp_lcp) {
-                                ok = llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(sp_lcp), -1);
+                            !sblob.empty()) {
+                            const size_t min_len = std::min(req->prompt.size(), stoks.size());
+                            size_t actual_lcp = 0;
+                            while (actual_lcp < min_len && req->prompt[actual_lcp] == stoks[actual_lcp]) {
+                                ++actual_lcp;
                             }
-                            if (ok) {
-                                common = sp_lcp;
-                                sl.cached_tokens.assign(req->prompt.begin(),
-                                                        req->prompt.begin() + static_cast<ptrdiff_t>(common));
-                                used_disk_cache = true;
-                                ++kv_spill_reads_;
-                                std::lock_guard<std::mutex> tl(telemetry_mutex_);
-                                live_telemetry_.kv_spill_reads = kv_spill_reads_;
+                            if (actual_lcp == req->prompt.size() && actual_lcp > 0) {
+                                --actual_lcp;
+                            }
+                            const size_t min_needed = std::max<size_t>(64, common + 32);
+                            const bool hybrid_match_ok = supports_partial_seq_rm_ || (actual_lcp == stoks.size());
+                            if (actual_lcp >= min_needed &&
+                                hybrid_match_ok &&
+                                llama_state_seq_set_data(ctx_, sblob.data(), sblob.size(), sl.seq_id) > 0) {
+                                bool ok = true;
+                                if (supports_partial_seq_rm_ && stoks.size() > actual_lcp) {
+                                    ok = llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(actual_lcp), -1);
+                                }
+                                if (ok) {
+                                    common = actual_lcp;
+                                    sl.cached_tokens.assign(req->prompt.begin(),
+                                                            req->prompt.begin() + static_cast<ptrdiff_t>(common));
+                                    used_disk_cache = true;
+                                    ++kv_spill_reads_;
+                                    std::lock_guard<std::mutex> tl(telemetry_mutex_);
+                                    live_telemetry_.kv_spill_reads = kv_spill_reads_;
+                                } else {
+                                    llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
+                                    sl.cached_tokens.clear();
+                                    common = 0;
+                                }
                             }
                         }
                     }

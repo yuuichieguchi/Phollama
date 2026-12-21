@@ -954,10 +954,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
               <option value="4096">4096 tokens (Deep)</option>
             </select>
           </label>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
             <label style="font-size:11px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7" style="width:100%;margin-top:4px;padding:5px 7px"></label>
-            <label style="font-size:11px;color:var(--muted)">Rep Pen <input id="repPenInput" type="number" min="1" max="2" step="0.05" value="1.0" title="Repetition penalty (1.0 = model default / off, e.g. 1.05-1.15 to discourage loops)" style="width:100%;margin-top:4px;padding:5px 7px"></label>
             <label style="font-size:11px;color:var(--muted)">Max Tok <input id="maxTokInput" type="number" min="16" max="32768" step="64" value="4096" style="width:100%;margin-top:4px;padding:5px 7px"></label>
+            <label style="font-size:11px;color:var(--muted)">Rep Pen <input id="repPenInput" type="number" min="1" max="2" step="0.05" value="1.0" title="Repetition penalty (1.0 = model default / off, e.g. 1.05-1.15 to discourage loops)" style="width:100%;margin-top:4px;padding:5px 7px"></label>
+            <label style="font-size:11px;color:var(--muted)">Pres Pen <input id="presPenInput" type="number" min="0" max="2" step="0.1" value="0.0" title="Presence penalty (0.0 = off, e.g. 0.5-1.5 to discourage repetition loops)" style="width:100%;margin-top:4px;padding:5px 7px"></label>
           </div>
           <div id="ctxHint" style="font-size:11px;color:var(--muted);line-height:1.4"></div>
           <label style="font-size:11.5px;color:var(--muted)">System Prompt
@@ -1261,6 +1262,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   let activeLiveFusion = null;
   let tempUserEdited = false;
   let repPenUserEdited = false;
+  let presPenUserEdited = false;
   let telemetryCtx = 0;
   let attachments = [];
   let arenaMode = false;
@@ -1480,6 +1482,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const rp = ds.repeat_penalty;
       $('repPenInput').value = Number.isInteger(rp) ? rp.toFixed(1) : String(Number(rp.toFixed(3)));
     }
+    if (!presPenUserEdited && ds && typeof ds.presence_penalty === 'number' && Number.isFinite(ds.presence_penalty)) {
+      const pp = ds.presence_penalty;
+      $('presPenInput').value = Number.isInteger(pp) ? pp.toFixed(1) : String(Number(pp.toFixed(3)));
+    }
   }
 
   function esc(s) {
@@ -1493,7 +1499,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
            codes.push(c);
            return '\uE000' + (codes.length - 1) + '\uE001';
          });
-    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+    s = s.replace(/\*\*\*((?:(?!\*\*\*)[^\n])+?)\*\*\*/g, '<strong><em>$1</em></strong>')
+         .replace(/\*\*(?!\s)((?:(?!\*\*)[^\n]|\*(?=\*\*))+?)(?<!\s)\*\*(?!\*)/g, '<strong>$1</strong>')
          .replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
          .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, '$1<em>$2</em>')
          .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
@@ -2452,6 +2459,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   async function streamSingle(modelId, apiMsgs, onUpdate, aborter, toolsPayload) {
     const tv = parseFloat($('tempInput').value);
     const rp = parseFloat($('repPenInput').value);
+    const pp = parseFloat($('presPenInput').value);
     const mv = parseInt($('maxTokInput').value, 10);
     const payload = {
       model: modelId,
@@ -2461,7 +2469,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       temperature: Number.isFinite(tv) ? tv : 0.7,
       max_tokens: (Number.isFinite(mv) && mv > 0) ? mv : 2048
     };
-    if (Number.isFinite(rp) && rp >= 1.0) payload.repeat_penalty = rp;
+    if ((repPenUserEdited && Number.isFinite(rp) && rp >= 1.0) || (Number.isFinite(rp) && rp > 1.0)) {
+      payload.repeat_penalty = rp;
+    }
+    if ((presPenUserEdited && Number.isFinite(pp) && pp >= 0.0) || (Number.isFinite(pp) && pp > 0.0)) {
+      payload.presence_penalty = pp;
+    }
     const tb = parseInt($('thinkBudget').value, 10);
     if (!Number.isNaN(tb) && tb >= 0) payload.reasoning_budget_tokens = tb;
     if (tb !== 0) payload.answer_room = true;
@@ -2771,6 +2784,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       }
       saveThreads();
       if (activeThreadId === th.id) renderMessages();
+      if ((arenaMode && (($('arenaModelA').value && modelMetaMap[$('arenaModelA').value] && !modelMetaMap[$('arenaModelA').value].loaded) ||
+                         ($('arenaModelB').value && modelMetaMap[$('arenaModelB').value] && !modelMetaMap[$('arenaModelB').value].loaded))) ||
+          (!arenaMode && modelSelect.value && modelMetaMap[modelSelect.value] && !modelMetaMap[modelSelect.value].loaded)) {
+        refreshModels();
+      }
       pollTelemetry();
     } catch (err) {
       const last = th.messages[th.messages.length - 1];
@@ -2909,6 +2927,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('tempInput').addEventListener('change', () => { tempUserEdited = true; });
   $('repPenInput').addEventListener('input', () => { repPenUserEdited = true; });
   $('repPenInput').addEventListener('change', () => { repPenUserEdited = true; });
+  $('presPenInput').addEventListener('input', () => { presPenUserEdited = true; });
+  $('presPenInput').addEventListener('change', () => { presPenUserEdited = true; });
   $('maxTokInput').addEventListener('input', updateCtxHint);
   modelSelect.addEventListener('change', () => {
     if (activeLiveFusion) {

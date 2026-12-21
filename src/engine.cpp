@@ -686,6 +686,39 @@ bool apply_tier_preset(const std::string& tier,
     return false;
 }
 
+bool is_low_bit_moe_quant(std::string_view moe_quant) {
+    size_t b = 0;
+    size_t e = moe_quant.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(moe_quant[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(moe_quant[e - 1]))) --e;
+    std::string q;
+    q.reserve(e - b);
+    for (size_t i = b; i < e; ++i) {
+        q.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(moe_quant[i]))));
+    }
+    return q == "q2_k" || q == "q2_0" || q == "iq2_s" || q == "iq2_xs" ||
+           q == "iq2_xxs" || q == "iq1_s";
+}
+
+void apply_low_bit_moe_sampling_guard(ModelSamplingDefaults& d, std::string_view moe_quant) {
+    if (!is_low_bit_moe_quant(moe_quant)) {
+        return;
+    }
+    const bool no_repeat = (!d.has_repeat_penalty || d.repeat_penalty <= 1.0f);
+    const bool no_presence = (!d.has_presence_penalty || d.presence_penalty == 0.0f);
+    const bool no_frequency = (!d.has_frequency_penalty || d.frequency_penalty == 0.0f);
+    if (no_repeat && no_presence && no_frequency) {
+        d.has_repeat_penalty = true;
+        d.repeat_penalty = 1.05f;
+        d.has_presence_penalty = true;
+        d.presence_penalty = 0.6f;
+    }
+    if (!d.has_min_p || d.min_p <= 0.0f) {
+        d.has_min_p = true;
+        d.min_p = 0.05f;
+    }
+}
+
 GenerationResult InferenceEngine::generate_chat(
     const std::vector<ChatMessage>& messages,
     const JsonArray& tools,

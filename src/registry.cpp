@@ -248,6 +248,11 @@ std::string ModelRegistry::register_model(const std::string& path,
     entry.stem = path_stem(path);
     entry.id = make_unique_id_locked(probed.model_name);
     probed.model_name = entry.id;
+    auto is_moe_it = probed.extra_details.find("is_moe");
+    if (is_moe_it != probed.extra_details.end() && is_moe_it->second.as_bool(false) &&
+        is_low_bit_moe_quant(default_opts_.moe_quant)) {
+        apply_low_bit_moe_sampling_guard(probed.default_sampling, default_opts_.moe_quant);
+    }
     entry.meta = std::move(probed);
     entry.evictable = true;
 

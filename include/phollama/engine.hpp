@@ -339,6 +339,14 @@ bool apply_tier_preset(const std::string& tier,
                        bool moe_cache_aware_explicit,
                        std::string& err_out);
 
+// True for aggressive 2-bit / 1-bit MoE quantization modes that are prone to
+// repetition loops when sampling penalties and min_p are left completely disabled.
+bool is_low_bit_moe_quant(std::string_view moe_quant);
+
+// Apply safe anti-loop sampling defaults for low-bit MoE quantizations without
+// overriding explicit non-neutral model defaults.
+void apply_low_bit_moe_sampling_guard(ModelSamplingDefaults& d, std::string_view moe_quant);
+
 std::string format_bytes_human(size_t bytes);
 
 } // namespace phollama

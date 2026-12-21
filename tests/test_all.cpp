@@ -7597,6 +7597,9 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("pendingPostCompEnter") != std::string::npos);
     CHECK(phollama::webui_index_html().find("repPenInput") != std::string::npos);
     CHECK(phollama::webui_index_html().find("repPenUserEdited") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("presPenInput") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("presPenUserEdited") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("<strong><em>$1</em></strong>") != std::string::npos);
     CHECK(phollama::webui_index_html().find("syncModelSamplingDefaults") != std::string::npos);
     CHECK(phollama::webui_index_html().find("modelSamplingMap") != std::string::npos);
     CHECK(phollama::webui_index_html().find("<\\|channel>thought") != std::string::npos);
@@ -8769,6 +8772,48 @@ void test_sampling_defaults_and_chatml_think(const std::string& tmp_dir) {
         CHECK(std::abs(meng->last_sp.top_p - 0.95f) < 1e-4f);
         CHECK(meng->last_sp.prompt_opens_think == false);
         CHECK(meng->last_prompt.rfind("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos);
+    }
+
+    // 3b. Low-bit MoE anti-loop sampling guard
+    {
+        CHECK(phollama::is_low_bit_moe_quant("q2_k"));
+        CHECK(phollama::is_low_bit_moe_quant(" Q2_0 "));
+        CHECK(phollama::is_low_bit_moe_quant("iq2_xxs"));
+        CHECK(phollama::is_low_bit_moe_quant("iq2_xs"));
+        CHECK(phollama::is_low_bit_moe_quant("iq2_s"));
+        CHECK(phollama::is_low_bit_moe_quant("iq1_s"));
+        CHECK(!phollama::is_low_bit_moe_quant("q4_0"));
+        CHECK(!phollama::is_low_bit_moe_quant("mixed"));
+        CHECK(!phollama::is_low_bit_moe_quant("none"));
+
+        phollama::ModelSamplingDefaults d_neutral;
+        d_neutral.has_repeat_penalty = true;
+        d_neutral.repeat_penalty = 1.0f;
+        d_neutral.has_presence_penalty = true;
+        d_neutral.presence_penalty = 0.0f;
+        d_neutral.has_min_p = true;
+        d_neutral.min_p = 0.0f;
+        phollama::apply_low_bit_moe_sampling_guard(d_neutral, "q2_k");
+        CHECK(d_neutral.has_repeat_penalty && std::abs(d_neutral.repeat_penalty - 1.05f) < 1e-4f);
+        CHECK(d_neutral.has_presence_penalty && std::abs(d_neutral.presence_penalty - 0.6f) < 1e-4f);
+        CHECK(d_neutral.has_min_p && std::abs(d_neutral.min_p - 0.05f) < 1e-4f);
+
+        phollama::ModelSamplingDefaults d_custom;
+        d_custom.has_presence_penalty = true;
+        d_custom.presence_penalty = 0.3f;
+        d_custom.has_min_p = true;
+        d_custom.min_p = 0.02f;
+        phollama::apply_low_bit_moe_sampling_guard(d_custom, "q2_k");
+        CHECK(!d_custom.has_repeat_penalty);
+        CHECK(std::abs(d_custom.presence_penalty - 0.3f) < 1e-4f);
+        CHECK(std::abs(d_custom.min_p - 0.02f) < 1e-4f);
+
+        phollama::ModelSamplingDefaults d_q4;
+        d_q4.has_repeat_penalty = true;
+        d_q4.repeat_penalty = 1.0f;
+        phollama::apply_low_bit_moe_sampling_guard(d_q4, "q4_0");
+        CHECK(std::abs(d_q4.repeat_penalty - 1.0f) < 1e-4f);
+        CHECK(!d_q4.has_presence_penalty);
     }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
