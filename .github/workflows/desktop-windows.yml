@@ -63,24 +63,81 @@ jobs:
       - name: Install NSIS and Ninja
         shell: pwsh
         run: choco install nsis ninja -y --no-progress
-      - name: Build Phollama and PhollamaDesktop
+      - name: Download and verify curl source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $curlVersion = '8.24.0'
+          $curlSha256 = 'fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174'
+          $buildAbs = Join-Path (Get-Location).Path 'build/desktop-win'
+          New-Item -ItemType Directory -Force -Path $buildAbs | Out-Null
+          $curlArchive = Join-Path $buildAbs "curl-$curlVersion.tar.xz"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://curl.se/download/curl-$curlVersion.tar.xz" -OutFile $curlArchive
+          $actualHash = (Get-FileHash -LiteralPath $curlArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $curlSha256) {
+            throw "SHA-256 mismatch for curl-$curlVersion.tar.xz (expected $curlSha256, got $actualHash)"
+          }
+          Push-Location $buildAbs
+          try {
+            & cmake -E tar xf $curlArchive
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to extract curl source archive.' }
+          } finally {
+            Pop-Location
+          }
+      - name: Build static libcurl, Phollama, and PhollamaDesktop
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cmake -B build/desktop-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DPHOLLAMA_ENABLE_LLAMACPP=ON -DPHOLLAMA_ENABLE_CURL=OFF -DPHOLLAMA_ENABLE_MTMD=ON -DPHOLLAMA_PORTABLE_BUILD=ON -DPHOLLAMA_BUILD_DESKTOP=ON
           if errorlevel 1 exit /b %errorlevel%
-          cmake --build build/desktop-win --target Phollama PhollamaDesktop -j
+          set "BUILD_ABS=%CD%\build\desktop-win"
+          cmake -S "%BUILD_ABS%\curl-8.24.0" -B "%BUILD_ABS%\curl-build" -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INSTALL_PREFIX="%BUILD_ABS%\deps" ^
+            -DBUILD_SHARED_LIBS=OFF ^
+            -DBUILD_CURL_EXE=OFF ^
+            -DBUILD_TESTING=OFF ^
+            -DCURL_USE_SCHANNEL=ON ^
+            -DCURL_USE_OPENSSL=OFF ^
+            -DCURL_DISABLE_LDAP=ON ^
+            -DCURL_DISABLE_LDAPS=ON ^
+            -DCURL_USE_LIBPSL=OFF ^
+            -DCURL_USE_LIBSSH2=OFF ^
+            -DCURL_ZLIB=OFF ^
+            -DCURL_BROTLI=OFF ^
+            -DCURL_ZSTD=OFF ^
+            -DUSE_NGHTTP2=OFF ^
+            -DCURL_USE_LIBIDN2=OFF ^
+            -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON ^
+            -DBUILD_LIBCURL_DOCS=OFF ^
+            -DBUILD_MISC_DOCS=OFF
+          if errorlevel 1 exit /b %errorlevel%
+          cmake --build "%BUILD_ABS%\curl-build" --target install --parallel
+          if errorlevel 1 exit /b %errorlevel%
+          copy /Y "%BUILD_ABS%\curl-8.24.0\COPYING" "%BUILD_ABS%\LICENSE-curl"
+          if errorlevel 1 exit /b %errorlevel%
+          cmake -B "%BUILD_ABS%\app" -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DPHOLLAMA_ENABLE_LLAMACPP=ON ^
+            -DPHOLLAMA_ENABLE_CURL=ON ^
+            -DPHOLLAMA_ENABLE_MTMD=ON ^
+            -DPHOLLAMA_PORTABLE_BUILD=ON ^
+            -DPHOLLAMA_BUILD_DESKTOP=ON ^
+            -DCURL_DIR="%BUILD_ABS%\deps\lib\cmake\CURL" ^
+            -DCMAKE_PREFIX_PATH="%BUILD_ABS%\deps" ^
+            -DCMAKE_REQUIRE_FIND_PACKAGE_CURL=ON
+          if errorlevel 1 exit /b %errorlevel%
+          cmake --build "%BUILD_ABS%\app" --target Phollama PhollamaDesktop --parallel
           if errorlevel 1 exit /b %errorlevel%
       - name: Smoke-test PhollamaDesktop
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath build/desktop-win/PhollamaDesktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
+          $p = Start-Process -FilePath build/desktop-win/app/PhollamaDesktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             throw "Smoke test failed with exit code $($p.ExitCode)"
           }
       - name: Package NSIS installer
         shell: pwsh
-        run: ./scripts/package-desktop-windows.ps1 -BuildDir build/desktop-win -OutDir dist
+        run: ./scripts/package-desktop-windows.ps1 -BuildDir build/desktop-win/app -OutDir dist
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
