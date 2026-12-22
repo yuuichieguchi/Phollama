@@ -6,16 +6,16 @@
 
 [クイックスタート](../../README.ja.md#クイックスタート)の手順でサーバーを起動し、ブラウザで [http://127.0.0.1:11435/](http://127.0.0.1:11435/) を開きます。サーバーを停止するには、起動したターミナルで Ctrl+C を押します。
 
-- **Chat** では応答をストリーミング表示し、会話履歴をブラウザに保存できます。512 KB までのファイル添付、推論パネルの展開、HTML・SVG・JavaScript のサンドボックス付きプレビューにも対応しています。
+- **Chat** では応答をストリーミング表示し、会話スレッドを `/v1/sessions` 経由でディスクへ永続化します（ブラウザ `localStorage` フォールバック付き）。テキストおよびマルチモーダル画像添付、ブラウザ Web Speech 音声入力（HUD Controls 内の Voice Language セレクタ）、ホバー表示のメッセージ下アイコン操作（**Copy**、Undo バナー付き **Rewind**、**Branch**、**Regenerate**）、ストリーミング対応の手動/自動コンテキスト **Compact**（ライブ進捗カード、単一に統合される要約カード、Auto-compact トグル、推論と独立した Compaction Effort `off`/`low`/`medium`/`high`）に対応しています。推論パネルの展開、HTML・SVG・JavaScript のサンドボックス付きプレビュー、開閉式 **Workspace & Deliverables** サイドバーでのワークスペースファイル・生成成果物確認、読み込まれた `SKILL.md` スキル一覧の確認も可能です。
 - **Models** ではローカルのハードウェア情報、メモリに収まるかどうかの目安、ダウンロードの進捗を確認できます。ダウンロードにはネット接続と libcurl 対応ビルドが必要です。
 - **Arena** では2つのモデルに同じ質問を送り、回答を左右に並べて比較できます。`Phollama serve --model ./a.gguf --model ./b.gguf` で両方を登録し、Arena で選択します。
 - **Fusion**（Model Fusion Studio）では、オンザフライ重みマージ（`linear` / `slerp`）、ロジット合成 / Proxy Tuning、`Think Relay`、`Mixture-of-Agents` の各方式で複数モデルを組み合わせて対話できます。詳しくは[モデルの合体（Model Fusion）](model-fusion.md)を参照してください。
-- **Thinking Budget** で推論に使うトークン数を調整できます。Answer Room は最終回答用のトークンを確保します。監視パネルにはメモリ使用量、アクティブなスロット、キャッシュの利用状況、ドラフトトークンの採用率が表示されます。
+- **Controls & Telemetry** では Thinking Budget、Answer Room、2x2 サンプリング設定（`Temp`、`Max Tok`、`Rep Pen`、`Pres Pen`）、Voice Language、Auto-compact、Compaction Effort を調整できます。監視パネルにはメモリ使用量、アクティブなスロット、キャッシュの利用状況、ドラフトトークンの採用率が表示されます。
 - **Connect Agents** にはクライアントの設定例があります。Web UI を無効にするには `--no-ui` を指定します。
 
 ## ターミナルでの会話と監視
 
-ターミナルで会話するには `Phollama run /path/to/model.gguf` を実行します。1回だけ質問する場合は `-p "Explain this algorithm."` を追加します。起動中のサーバーを使う場合は、別のターミナルで `Phollama chat` を実行します。`/clear` で会話をリセットし、`/exit` で終了します。
+ターミナルで会話するには `Phollama run /path/to/model.gguf` を実行します。1回だけ質問する場合は `-p "Explain this algorithm."` を追加します。起動中のサーバーを使う場合は、別のターミナルで `Phollama chat` を実行します。`Phollama chat` では `/compact [off|low|medium|high]` で過去のターンを要約してコンテキストを解放し、`/clear` で会話をリセットし、`/exit` で終了します。
 
 ```sh
 # ターミナル 1
@@ -45,9 +45,23 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Anthropic 互換クライアント | `/v1/messages`、`/v1/messages/count_tokens` |
 | Ollama クライアント | `/api/chat` と `/api/tags`（`serve --ollama-compat` が必要） |
 | モデル管理 | `GET /v1/models`、`GET /v1/catalog`、`POST /v1/models/pull`、`POST /v1/models/fusion`、`POST /v1/models/fusion/delete` |
-| ツールと MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers` |
+| ツール・スキル・MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers`、`GET /v1/skills`、`POST /v1/skills/match` |
+| セッション・ワークスペース・画像 | `GET/POST /v1/sessions`、`GET/DELETE /v1/sessions/<id>`、`POST /v1/sessions/<id>/branch`、`POST /v1/compact`（別名 `/v1/sessions/compact`）、`GET /v1/workspace/files`、`GET /v1/workspace/file`、`POST /v1/images/generations`、`GET /v1/artifacts/<name>` |
 | ライブ制御と KV API | `GET /v1/requests/active`、`POST /v1/interject`、`POST /v1/cancel`、`GET /v1/kv/daemon`、`POST /v1/kv/compress`、`/v1/kv/branches*` |
 | 監視 | `GET /ready`、`GET /metrics`、`GET /v1/telemetry` |
+
+## CLI ワークフローコマンド
+
+```sh
+Phollama plan qwen3.6:35b-a3b --tier compact --json
+Phollama setup --family qwen3.6:35b-a3b --tier compact --save-profile daily --yes
+Phollama serve --profile daily --daemon --log-file ~/.phollama/logs/server.log
+Phollama status --json
+Phollama stop
+Phollama bench --model /path/to/model.gguf --json --save base.json
+Phollama bench compare base.json candidate.json
+Phollama mcp-server --url http://127.0.0.1:11435
+```
 
 ## ネットワーク公開とセキュリティ
 

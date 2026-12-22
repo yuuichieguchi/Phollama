@@ -12,11 +12,17 @@
 
 namespace phollama {
 
+struct MediaAttachment {
+    std::string mime_type;
+    std::vector<uint8_t> bytes;
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
     std::string tool_call_id;
     JsonArray tool_calls;
+    std::vector<MediaAttachment> media;
 };
 
 struct ParsedAssistantReply {

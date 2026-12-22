@@ -208,6 +208,11 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     eo["disk_kv_entries"] = eng.disk_kv_entries;
     eo["disk_kv_bytes"] = eng.disk_kv_bytes;
     eo["disk_kv_max_bytes"] = eng.disk_kv_max_bytes;
+    eo["kv_spill_writes"] = eng.kv_spill_writes;
+    eo["kv_spill_reads"] = eng.kv_spill_reads;
+    eo["kv_spill_bytes"] = eng.kv_spill_bytes;
+    eo["vision_enabled"] = eng.vision_enabled;
+    eo["active_gpu_count"] = static_cast<int64_t>(eng.active_gpu_count);
     eo["moe_offload_active"] = eng.moe_offload_active;
     eo["moe_cache_bytes"] = eng.moe_cache_bytes;
     eo["moe_quant"] = eng.moe_quant;
@@ -355,6 +360,11 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         eng.disk_kv_entries = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("disk_kv_entries").as_int(0)));
         eng.disk_kv_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("disk_kv_bytes").as_int(0)));
         eng.disk_kv_max_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("disk_kv_max_bytes").as_int(0)));
+        eng.kv_spill_writes = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("kv_spill_writes").as_int(0)));
+        eng.kv_spill_reads = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("kv_spill_reads").as_int(0)));
+        eng.kv_spill_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("kv_spill_bytes").as_int(0)));
+        eng.vision_enabled = eo.at_or_null("vision_enabled").as_bool(false);
+        eng.active_gpu_count = static_cast<int32_t>(eo.at_or_null("active_gpu_count").as_int(1));
         eng.moe_offload_active = eo.at_or_null("moe_offload_active").as_bool(false);
         eng.moe_cache_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("moe_cache_bytes").as_int(0)));
         eng.moe_quant = eo.at_or_null("moe_quant").as_string_or("none");

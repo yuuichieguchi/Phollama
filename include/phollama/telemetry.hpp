@@ -90,6 +90,12 @@ struct EngineTelemetry {
     size_t disk_kv_bytes = 0;
     size_t disk_kv_max_bytes = 0;
 
+    uint64_t kv_spill_writes = 0;
+    uint64_t kv_spill_reads = 0;
+    size_t kv_spill_bytes = 0;
+    bool vision_enabled = false;
+    int32_t active_gpu_count = 1;
+
     bool moe_offload_active = false;
     size_t moe_cache_bytes = 0;
     std::string moe_quant = "none";

@@ -62,6 +62,15 @@ add_library(phollama_core STATIC
     src/models/qwen_convert.cpp
     src/models/gemma_convert.cpp
     src/models/muse_glimmer_convert.cpp
+    src/models/extra_models_convert.cpp
+    src/image_gen.cpp
+    src/sessions.cpp
+    src/skills.cpp
+    src/mcp_server.cpp
+    src/moe_coactivation.cpp
+    src/planner.cpp
+    src/profiles.cpp
+    src/daemon.cpp
     src/llama_engine.cpp
     src/pull.cpp
     src/registry.cpp
@@ -167,6 +176,19 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     option(PHOLLAMA_ENABLE_CUDA "Enable NVIDIA CUDA backend for llama.cpp" OFF)
     option(PHOLLAMA_ENABLE_VULKAN "Enable Vulkan backend for llama.cpp" OFF)
     option(PHOLLAMA_ENABLE_HIP "Enable AMD ROCm/HIP backend for llama.cpp" OFF)
+    option(PHOLLAMA_ENABLE_SYCL "Enable Intel Arc SYCL/Level Zero backend for llama.cpp" OFF)
+    option(PHOLLAMA_ENABLE_MTMD "Enable multimodal vision/audio via llama.cpp libmtmd" ON)
+    option(PHOLLAMA_ENABLE_IO_URING "Enable Linux io_uring async file reads when liburing is installed" ON)
+    if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_IO_URING)
+        find_library(PHOLLAMA_LIBURING_LIBRARY uring)
+        find_path(PHOLLAMA_LIBURING_INCLUDE_DIR liburing.h)
+        if(PHOLLAMA_LIBURING_LIBRARY AND PHOLLAMA_LIBURING_INCLUDE_DIR)
+            message(STATUS "Phollama: enabling Linux io_uring backend")
+            target_include_directories(phollama_core PRIVATE ${PHOLLAMA_LIBURING_INCLUDE_DIR})
+            target_link_libraries(phollama_core PUBLIC ${PHOLLAMA_LIBURING_LIBRARY})
+            target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_IO_URING=1)
+        endif()
+    endif()
     if(APPLE)
         set(GGML_METAL ON CACHE BOOL "" FORCE)
         set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
@@ -185,9 +207,28 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     endif()
     if(PHOLLAMA_ENABLE_VULKAN)
         set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_VULKAN=1)
     endif()
     if(PHOLLAMA_ENABLE_HIP)
         set(GGML_HIP ON CACHE BOOL "" FORCE)
+        set(GGML_HIP_NO_VMM ON CACHE BOOL "" FORCE)
+        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_HIP=1)
+        if(PHOLLAMA_PORTABLE_BUILD AND NOT AMDGPU_TARGETS)
+            set(AMDGPU_TARGETS "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1151;gfx1200;gfx1201" CACHE STRING "Portable AMD GPU targets" FORCE)
+        endif()
+    endif()
+    if(PHOLLAMA_ENABLE_SYCL)
+        set(GGML_SYCL ON CACHE BOOL "" FORCE)
+        set(GGML_SYCL_F16 ON CACHE BOOL "" FORCE)
+        set(GGML_SYCL_SUPPORT_LEVEL_ZERO_API ON CACHE BOOL "" FORCE)
+        set(GGML_SYCL_TARGET "INTEL" CACHE STRING "" FORCE)
+        if(PHOLLAMA_SYCL_DEVICE_ARCH)
+            set(GGML_SYCL_DEVICE_ARCH "${PHOLLAMA_SYCL_DEVICE_ARCH}" CACHE STRING "" FORCE)
+        endif()
+        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_SYCL=1)
+    endif()
+    if(PHOLLAMA_ENABLE_MTMD)
+        set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
     endif()
 
     set(PHOLLAMA_SAVED_CXX_STANDARD "${CMAKE_CXX_STANDARD}")
@@ -196,6 +237,11 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     set(CMAKE_CXX_STANDARD "${PHOLLAMA_SAVED_CXX_STANDARD}")
     target_link_libraries(phollama_core PUBLIC llama)
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_LLAMACPP=1)
+    if(PHOLLAMA_ENABLE_MTMD AND TARGET mtmd)
+        target_link_libraries(phollama_core PUBLIC mtmd)
+        target_include_directories(phollama_core PUBLIC "${PHOLLAMA_LLAMA_SRC_DIR}/tools/mtmd")
+        target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_MTMD=1)
+    endif()
 elseif(PHOLLAMA_ENABLE_LLAMACPP)
     message(WARNING "PHOLLAMA_ENABLE_LLAMACPP=ON, but third_party/llama.cpp not found; building PHOTON-only.")
 endif()

@@ -2,6 +2,34 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.15.0] - 2026-12-22
+
+- **Agentic Acceleration (Entity Grounding, Speculative Read-Only Tools & Modular KV)**:
+  - Added Suffix-Automaton and workspace path-trie entity-grounded edit decoding (`--tools-root`, `--no-entity-grounding`) to constrain edit-tool paths and target substrings (`old_text` / `old_string`) to real workspace contents across JSON, Mistral `[TOOL_CALLS]`, Qwen XML, and DeepSeek DSML.
+  - Added overlapping speculative read-only tool execution (`read_file`, `list_dir`, `search_files`, `web_fetch`, `web_search`, and `readOnlyHint` non-destructive MCP tools) with preemptible next-turn KV pre-prefill and `mutation_epoch` invalidation (`--no-spec-tools`).
+  - Added Winnowing content-defined modular KV composition (CacheBlend) for non-hybrid, non-recurrent Transformer KV caches (`--kv-blend-ratio <0..0.5>`, default `0.125`, disable with `--no-modular-kv`), reusing document chunks across reordered or prefix-edited prompts.
+- **Multimodal Vision, Image Generation & Voice Dictation**:
+  - Added optional `libmtmd` vision projector support (`--mmproj`, `--vision auto|on|off|gpu|cpu`, `--image-min-tokens`, `--image-max-tokens`) and multimodal image attachments in the embedded Web UI.
+  - Added OpenAI-compatible image generation (`POST /v1/images/generations`, `GET /v1/artifacts/<name>`) via safe subprocess backend flags (`--image-gen-bin`, `--image-gen-model`, `--image-gen-dir`, `--image-gen-steps`, `--image-gen-cfg`).
+  - Added browser Web Speech voice dictation with a Voice Language selector in HUD Controls.
+- **Multi-GPU, Alternative Backends & Linux `io_uring`**:
+  - Added multi-GPU layer/row splitting (`--gpus`, `--layer-split`, `--split-mode layer|row|none`, `--main-gpu`, `--tensor-split`, `--peer-device`, `--pipeline-windows`, `--prefill-gpu`, `--decode-gpu`).
+  - Added AMD ROCm/HIP (`HIP=1`), Intel Arc SYCL (`SYCL=1`), and Vulkan (`VULKAN=1`) source build support, Linux helper scripts (`scripts/build-linux-{hip,sycl}.sh`, `scripts/package-linux-{hip,sycl}.sh`), CI workflows (`.github/workflows/linux-{hip,sycl,arm64-cuda}.yml`), and automatic Linux `liburing` / `io_uring` batched read detection with `pread` fallback.
+- **Sessions, Streaming Compaction, Skills, Safety Gate & MCP Server**:
+  - Added atomic disk-backed chat sessions and branching (`GET/POST /v1/sessions`, `GET/DELETE /v1/sessions/<id>`, `POST /v1/sessions/<id>/branch`, `--sessions-dir`) with Web UI sync, `localStorage` fallback, Rewind with Undo bar, and Branch actions.
+  - Added streaming context compaction (`POST /v1/compact`, alias `/v1/sessions/compact`) with live progress card, single consolidated summary card, Auto-compact toggle (`--auto-compact`, `--compact-threshold`), separate compaction reasoning effort (`--compact-reasoning-effort off|low|medium|high`), and CLI `/compact`.
+  - Added collapsible **Workspace & Deliverables** sidebar (`GET /v1/workspace/files`, `GET /v1/workspace/file`), local `SKILL.md` discovery and matching (`GET /v1/skills`, `POST /v1/skills/match`, `--skills-dir`, `--auto-skills`, `--no-skills`), built-in stdio JSON-RPC 2.0 MCP server (`Phollama mcp-server`), and fail-closed pluggable tool execution policy (`--safety-gate`, `--safety-gate-timeout-ms`, `scripts/phollama-safety-gate.mjs`).
+- **KV Spill, MoE Co-Activation & Operator CLI Workflows**:
+  - Added active long-context KV spill storage (`--kv-spill-dir`, `--kv-spill-max-mib`) with exact-match restoration safety for hybrid/recurrent models (`!supports_partial_seq_rm_`), plus MoE co-activation tracking (`.phca`, `--moe-adapt-mid`, `--moe-arena-pin-gib`, `--moe-coactivation-path`, `--no-moe-coactivation`, `--prefill-skip-tail-layers`).
+  - Added `Phollama plan`, `setup`, `status`, `stop`, `bench compare`, `--daemon`, `--log-file`, `--profile`, `--save-profile`, `--set KEY=VALUE`, `--tier compact|balanced|ultra`, and `--provider auto|unsloth|official|bartowski|mlx`.
+- **Reliability, Sampling & Web UI Fixes**:
+  - Excluded the prefill-sampled first token from decode `tok/s` calculations and recorded accurate `decode` elapsed time and `tok/s` on client-disconnected/cancelled generations.
+  - Read GGUF `general.sampling.penalty_present` and `general.sampling.penalty_freq` metadata and applied safe anti-loop defaults (`repeat_penalty=1.05`, `presence_penalty=0.6`, `min_p=0.05`) on low-bit MoE quantizations (`q2_k`, `q2_0`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `iq1_s`) when model defaults disable penalties and `min_p`.
+  - Preserved intra-turn `reasoning_content` and full tool call/result history across reloads with clean `<tool_call>` boundaries and Qwen XML tool guidance.
+  - Polished the embedded Web UI: compact composer with SVG `+` and mic buttons, hover-only icon message actions (Copy, Rewind, Branch, Regenerate), non-overlapping toast/undo bar with unified card heights, 2x2 sampling controls (`Temp`, `Max Tok`, `Rep Pen`, `Pres Pen`), and nested bold/italic Markdown rendering.
+- **Documentation & CLI Help**:
+  - Split detailed guides into `docs/{en,ja,zh-CN}/`, removed `README` from release archives, synchronized localized `README` and docs plus `docs/ARCHITECTURE.md` and `docs/CODING_AGENTS.md`, and updated `Phollama --help` with all implemented flags and HTTP endpoints.
+
 ## [0.14.0] - 2026-12-21
 
 - **Multi-Model Fusion Studio (5 Fusion Modes across CLI, HTTP API, and Embedded Web UI)**:

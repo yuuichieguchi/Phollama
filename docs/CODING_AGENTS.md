@@ -73,6 +73,31 @@ Start Phollama with `--ollama-compat`, then point any Ollama client at Phollama:
 export OLLAMA_HOST="http://127.0.0.1:11435"
 ```
 
+### 9. Built-In Phollama MCP Server
+
+External coding agents can inspect and control Phollama over stdio JSON-RPC 2.0:
+
+```json
+{
+  "mcpServers": {
+    "phollama": {
+      "command": "Phollama",
+      "args": ["mcp-server", "--url", "http://127.0.0.1:11435"]
+    }
+  }
+}
+```
+
+Exposed tools: `phollama_status`, `phollama_list_models`, `phollama_doctor`, `phollama_plan`, `phollama_start_server`, `phollama_stop_server`, `phollama_clear_cache`, and `phollama_compact`.
+
+### 10. Local `SKILL.md` Catalogs & Pluggable Safety Gate
+
+Place `SKILL.md` files (YAML frontmatter `name`, `description`, `triggers`, `tools`) in `~/.phollama/skills`, `<tools_root>/.phollama/skills`, or pass `--skills-dir <dir>`. Query them via `GET /v1/skills` and `POST /v1/skills/match`, or inject top matches automatically with `--auto-skills` (or `"x_enable_skills": true`).
+
+To apply a custom policy before tool execution, pass `--safety-gate scripts/phollama-safety-gate.mjs` (or set `PHOLLAMA_SAFETY_GATE`), optionally tuning timeout with `--safety-gate-timeout-ms <ms>`. The gate receives JSON on stdin and returns `{ "decision": "allow"|"readonly"|"require_approval"|"deny", "reason": "..." }`. Any crash, timeout, or invalid JSON fails closed with HTTP 403.
+
+For long coding agent sessions, call `POST /v1/compact` (alias `/v1/sessions/compact`) explicitly or start the server with `--auto-compact --compact-threshold 0.85 --compact-reasoning-effort off|low|medium|high` (or pass `"x_auto_compact": true` per request) to summarize earlier turns while preserving recent context.
+
 ## Agentic Acceleration (Entity Grounding, Speculative Read-Only Tools & Modular KV)
 
 Point Phollama at your workspace when serving coding agents:

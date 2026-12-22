@@ -34,6 +34,16 @@ make test
 make CUDA=1 -j
 ```
 
+AMD ROCm/HIP、Intel Arc SYCL（Level Zero）与 Vulkan 源码构建：
+
+```sh
+make HIP=1 -j
+make SYCL=1 -j
+make VULKAN=1 -j
+```
+
+Linux 打包与构建脚本位于 `scripts/build-linux-hip.sh`、`scripts/package-linux-hip.sh`、`scripts/build-linux-sycl.sh` 和 `scripts/package-linux-sycl.sh`，CI 工作流位于 `.github/workflows/linux-hip.yml`、`.github/workflows/linux-sycl.yml` 和 `.github/workflows/linux-arm64-cuda.yml`。在 Linux 上，CMake 配置阶段会自动检测 `liburing`，以启用可选的 `io_uring` 批量文件读取（不可用时回退到 `pread`）。
+
 如需仅构建 PHOTON，请使用 `make photon-only` 和 `make test-photon-only`。
 
 ## Docker

@@ -1,0 +1,51 @@
+name: Linux aarch64 CUDA
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_archs:
+        description: "Optional CMAKE_CUDA_ARCHITECTURES override (e.g. 121 for GB10)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file binutils ca-certificates python3
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build Linux aarch64 CUDA binary
+        env:
+          PHOLLAMA_CUDA_ARCHITECTURES: ${{ inputs.cuda_archs }}
+        run: |
+          cmake -B build/linux-arm64-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPHOLLAMA_ENABLE_LLAMACPP=ON \
+            -DPHOLLAMA_ENABLE_CURL=ON \
+            -DPHOLLAMA_ENABLE_MTMD=ON \
+            -DPHOLLAMA_ENABLE_CUDA=ON \
+            -DPHOLLAMA_PORTABLE_BUILD=ON \
+            ${PHOLLAMA_CUDA_ARCHITECTURES:+-DCMAKE_CUDA_ARCHITECTURES="${PHOLLAMA_CUDA_ARCHITECTURES}"}
+          cmake --build build/linux-arm64-cuda -j "$(nproc)"
+          VER="$(tr -d '[:space:]' < VERSION)"
+          mkdir -p "dist/Phollama-v${VER}-linux-aarch64-cuda/bin"
+          cp build/linux-arm64-cuda/Phollama "dist/Phollama-v${VER}-linux-aarch64-cuda/bin/"
+          tar -C dist -czf "dist/Phollama-v${VER}-linux-aarch64-cuda.tar.gz" "Phollama-v${VER}-linux-aarch64-cuda"
+          rm -rf "dist/Phollama-v${VER}-linux-aarch64-cuda"
+          sha256sum "dist/Phollama-v${VER}-linux-aarch64-cuda.tar.gz" > "dist/Phollama-v${VER}-linux-aarch64-cuda.tar.gz.sha256"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phollama-linux-aarch64-cuda
+          path: dist/Phollama-*-linux-aarch64-cuda.tar.gz*

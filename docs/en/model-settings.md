@@ -7,6 +7,7 @@ Run `Phollama --help` for the full option list. These settings depend on the mod
 | Goal | Options |
 | --- | --- |
 | Reduce memory use for supported MoE models | `--moe-quant auto` selects an expert quantization based on memory. `--fast` also quantizes dense weights. Quantization can affect output quality. |
+| Low-bit MoE anti-loop sampling defaults | When `--moe-quant` is `q2_k`, `q2_0`, `iq2_s`, `iq2_xs`, `iq2_xxs`, or `iq1_s` and model defaults leave repetition/presence/frequency penalties and `min_p` disabled, Phollama automatically applies `repeat_penalty=1.05`, `presence_penalty=0.6`, and `min_p=0.05`. Explicit CLI flags or API parameters always override. |
 | Keep experts on the CPU with a GPU cache | `--cpu-moe --moe-cache-mib 4096` |
 | Cache-aware MoE routing (experimental) | `--moe-cache-aware` enables guarded L1/L2 cache-aware expert routing on large MoE models while preserving exact routing on edge layers (off by default). |
 | Reduce KV cache size | `--cache-type-k q8_0 --cache-type-v q4_0` |
@@ -16,6 +17,13 @@ Run `Phollama --help` for the full option list. These settings depend on the mod
 | Accelerate `Muse-Glimmer-1.5-30B` with companion DFlash-2 | `--hyper-fast` applies Q4_0 dense quantization, Q8_0 KV cache, and single-slot UMA defaults, and auto-pairs the official DFlash-2 drafter (using a local `Muse-Glimmer-1.5-30B-assistant` directory or downloading the INT4 draft GGUF into `~/.phollama/drafts/`). |
 | Try speculative decoding | Use `--spec-ngram` for repeated text or `--draft-model ./draft.gguf` for a compatible draft model. Gains depend on the workload and verification cost. |
 | Ground edit-tool targets & speculate read-only tools | `--tools-root <dir>` (alias `--tools-workdir <dir>`) scopes local file tools, constrains edit-tool path and target-substring (`old_text` / `old_string`) logits to real workspace files via a Suffix Automaton, and speculatively runs read-only tools (`read_file`, `list_dir`, `search_files`, `web_fetch`, `web_search`, and `readOnlyHint` MCP tools) with background next-turn KV pre-prefill. Disable individually with `--no-entity-grounding` or `--no-spec-tools`. |
+| Enable multimodal vision input (`libmtmd`) | `--mmproj /path/to/mmproj.gguf --vision gpu` (modes: `auto`, `on`, `off`, `gpu`, `cpu`; bounds: `--image-min-tokens <n>`, `--image-max-tokens <n>`). |
+| Configure OpenAI-compatible image generation | `--image-gen-bin /path/to/sd-cli --image-gen-model /path/to/model.gguf --image-gen-dir <dir> --image-gen-steps 8 --image-gen-cfg 1.0`. |
+| Multi-GPU layer/row splitting | `--gpus 0,1 --layer-split auto` (or explicit cut points like `--layer-split 11,24,36`), `--split-mode layer|row|none`, `--main-gpu <id>`, `--tensor-split <f1,f2,...>`, `--peer-device`, `--pipeline-windows <n>`, `--prefill-gpu <id>`, `--decode-gpu <id>`. |
+| Tier presets & provider selection | `--tier compact|balanced|ultra` and `--provider auto|unsloth|official|bartowski|mlx`. Explicit user flags override tier defaults. |
+| Active long-context KV spill & MoE co-activation | `--kv-spill-dir <dir> --kv-spill-max-mib 4096`, `--moe-adapt-mid`, `--moe-arena-pin-gib <gib>`, `--moe-coactivation-path <file.phca>`, `--no-moe-coactivation`, `--prefill-skip-tail-layers <n>`. |
+| Profiles, daemon & dry-run plan | `--profile <name|path>`, `--save-profile <name>`, repeatable `--set KEY=VALUE`, `--plan` (`--json`), `--daemon`, and `--log-file <path>`. |
+| Sessions, compaction, skills & safety gate | `--sessions-dir <dir>`, `--auto-compact`, `--compact-threshold 0.85`, `--compact-reasoning-effort off|low|medium|high`, `--skills-dir <dir>`, `--auto-skills`, `--no-skills`, `--safety-gate <script_or_bin>`, `--safety-gate-timeout-ms <ms>`. |
 | Idle KVzip compression & workspace prewarm (F5) | Runs automatically while the GPU is idle (`--idle-grace-ms <ms>`, default `400`). Tunes retention ratio with `--kvzip-ratio <0.1..1.0>` (default `0.28`) and minimum sequence length with `--kvzip-min-tokens <n>` (default `256`). Disable with `--no-idle-daemon`. |
 | In-turn compiler / LSP code verification (F6) | `--verify-code` rolls back broken code blocks inside the active turn using compiler or stdio LSP checks (`--code-verifier-cmd <cmd>`, `--lsp-cmd <cmd>`, `--max-code-rewinds <n>`). |
 | Soft Thinking continuous concept reasoning (F9) | `--soft-thinking` mixes top embedding candidates inside `<think>` until Cold-Stop entropy convergence or `</think>`. Tune with `--soft-thinking-topk <1..64>` and `--soft-thinking-entropy <f>`. |
@@ -26,6 +34,21 @@ For example, to serve a directory of models with a persistent KV cache, run
 Phollama serve --models-dir ~/.phollama/models --parallel 2 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 --tui
+```
+
+Additional examples:
+
+```sh
+# Multi-GPU split with tier preset and dry-run plan
+Phollama serve /path/to/model.gguf --gpus 0,1 --layer-split auto --tier compact --plan --json
+
+# Multimodal vision input
+Phollama serve /path/to/model.gguf --mmproj /path/to/mmproj.gguf --vision gpu --image-max-tokens 1024
+
+# Agent session with compaction, SKILL.md catalog, and fail-closed safety gate
+Phollama serve /path/to/model.gguf --tools-root /path/to/workspace \
+  --auto-compact --compact-threshold 0.85 --compact-reasoning-effort low \
+  --auto-skills --safety-gate scripts/phollama-safety-gate.mjs
 ```
 
 ## PHOTON conversion

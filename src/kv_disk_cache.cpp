@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -1340,6 +1341,14 @@ double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
     return (denom > 1e-12) ? (dot / denom) : 0.0;
 }
 
+constexpr uint32_t kPhspMagic = 0x50534850u; // 'PHSP' little-endian
+constexpr uint32_t kPhspVersion = 1u;
+
+int64_t spill_now_ns() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 } // namespace
 
 std::vector<uint8_t> encode_kvzip_footer(const std::vector<uint8_t>& compressed_blob,
@@ -1950,6 +1959,227 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
     }
     out_compressed_blob = std::move(out);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Active long-context KV / session spill store ('PHSP' v1).
+// ---------------------------------------------------------------------------
+
+KvSpillStore::KvSpillStore(std::string dir, uint64_t model_fingerprint, size_t max_bytes)
+    : dir_(std::move(dir)), model_fingerprint_(model_fingerprint), max_bytes_(max_bytes) {
+    if (!dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir_, ec);
+        scan_dir();
+    }
+}
+
+void KvSpillStore::scan_dir() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+    total_bytes_ = 0;
+    if (dir_.empty()) return;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir_, ec)) return;
+    for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
+        if (ec || !de.is_regular_file()) continue;
+        if (de.path().extension() != ".kvspill") continue;
+        std::ifstream ifs(de.path(), std::ios::binary);
+        if (!ifs) continue;
+        uint32_t magic = 0, ver = 0, flags = 0;
+        uint64_t fp = 0, thash = 0, ntok = 0, blen = 0;
+        ifs.read(reinterpret_cast<char*>(&magic), 4);
+        ifs.read(reinterpret_cast<char*>(&ver), 4);
+        ifs.read(reinterpret_cast<char*>(&flags), 4);
+        ifs.read(reinterpret_cast<char*>(&fp), 8);
+        ifs.read(reinterpret_cast<char*>(&thash), 8);
+        ifs.read(reinterpret_cast<char*>(&ntok), 8);
+        ifs.read(reinterpret_cast<char*>(&blen), 8);
+        (void)flags;
+        (void)blen;
+        if (!ifs || magic != kPhspMagic || ver != kPhspVersion || fp != model_fingerprint_) continue;
+        if (ntok == 0 || ntok > 1048576ULL) continue;
+        SpillMeta m;
+        m.filename = de.path().filename().string();
+        m.token_hash = thash;
+        m.tokens.resize(static_cast<size_t>(ntok));
+        if (!ifs.read(reinterpret_cast<char*>(m.tokens.data()), static_cast<std::streamsize>(ntok * sizeof(uint32_t)))) {
+            continue;
+        }
+        m.file_bytes = static_cast<uint64_t>(de.file_size(ec));
+        m.last_used_ns = spill_now_ns();
+        total_bytes_ += static_cast<size_t>(m.file_bytes);
+        entries_.push_back(std::move(m));
+    }
+}
+
+void KvSpillStore::evict_if_needed_locked(const std::string& protect_name) {
+    if (max_bytes_ == 0) return;
+    while (total_bytes_ > max_bytes_ && !entries_.empty()) {
+        size_t victim = entries_.size();
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].filename == protect_name) continue;
+            if (victim == entries_.size() || entries_[i].last_used_ns < entries_[victim].last_used_ns) {
+                victim = i;
+            }
+        }
+        if (victim == entries_.size()) break;
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(dir_) / entries_[victim].filename, ec);
+        const size_t fb = static_cast<size_t>(entries_[victim].file_bytes);
+        total_bytes_ = (total_bytes_ >= fb) ? (total_bytes_ - fb) : 0;
+        entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+}
+
+bool KvSpillStore::save_session(const std::vector<uint32_t>& tokens,
+                                const std::vector<uint8_t>& blob,
+                                bool is_hybrid_recurrent) {
+    if (dir_.empty() || tokens.empty() || blob.empty()) return false;
+    const uint64_t thash = KvDiskCache::compute_tokens_hash(tokens);
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "spill_%016llx_%016llx_%zu.kvspill",
+                  static_cast<unsigned long long>(model_fingerprint_),
+                  static_cast<unsigned long long>(thash),
+                  tokens.size());
+    std::filesystem::path final_path = std::filesystem::path(dir_) / fname;
+    std::filesystem::path tmp_path = final_path.string() + ".tmp";
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::error_code ec;
+    std::filesystem::create_directories(dir_, ec);
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        uint32_t magic = kPhspMagic;
+        uint32_t ver = kPhspVersion;
+        uint32_t flags = is_hybrid_recurrent ? 1u : 0u;
+        uint64_t fp = model_fingerprint_;
+        uint64_t ntok = tokens.size();
+        uint64_t blen = blob.size();
+        ofs.write(reinterpret_cast<const char*>(&magic), 4);
+        ofs.write(reinterpret_cast<const char*>(&ver), 4);
+        ofs.write(reinterpret_cast<const char*>(&flags), 4);
+        ofs.write(reinterpret_cast<const char*>(&fp), 8);
+        ofs.write(reinterpret_cast<const char*>(&thash), 8);
+        ofs.write(reinterpret_cast<const char*>(&ntok), 8);
+        ofs.write(reinterpret_cast<const char*>(&blen), 8);
+        ofs.write(reinterpret_cast<const char*>(tokens.data()), static_cast<std::streamsize>(ntok * sizeof(uint32_t)));
+        ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blen));
+        ofs.flush();
+        if (!ofs) return false;
+    }
+    std::filesystem::rename(tmp_path, final_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    const uint64_t fsz = static_cast<uint64_t>(std::filesystem::file_size(final_path, ec));
+    bool updated = false;
+    for (auto& e : entries_) {
+        if (e.filename == fname) {
+            total_bytes_ = (total_bytes_ >= e.file_bytes) ? (total_bytes_ - static_cast<size_t>(e.file_bytes)) : 0;
+            e.file_bytes = fsz;
+            e.last_used_ns = spill_now_ns();
+            total_bytes_ += static_cast<size_t>(fsz);
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        SpillMeta m;
+        m.filename = fname;
+        m.token_hash = thash;
+        m.tokens = tokens;
+        m.file_bytes = fsz;
+        m.last_used_ns = spill_now_ns();
+        total_bytes_ += static_cast<size_t>(fsz);
+        entries_.push_back(std::move(m));
+    }
+    evict_if_needed_locked(fname);
+    return true;
+}
+
+bool KvSpillStore::find_best_match(const std::vector<uint32_t>& prompt,
+                                   size_t min_tokens,
+                                   SpillMeta& out_meta,
+                                   size_t& out_lcp) const {
+    out_lcp = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool found = false;
+    for (const auto& e : entries_) {
+        const size_t lim = std::min(prompt.size(), e.tokens.size());
+        size_t lcp = 0;
+        while (lcp < lim && prompt[lcp] == e.tokens[lcp]) ++lcp;
+        if (lcp >= min_tokens && lcp > out_lcp) {
+            out_lcp = lcp;
+            out_meta = e;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool KvSpillStore::load_session(const std::string& filename,
+                                std::vector<uint32_t>& out_tokens,
+                                std::vector<uint8_t>& out_blob,
+                                bool& out_is_hybrid) {
+    out_tokens.clear();
+    out_blob.clear();
+    out_is_hybrid = false;
+    if (filename.empty() || filename.find('/') != std::string::npos || filename.find("..") != std::string::npos) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::ifstream ifs(std::filesystem::path(dir_) / filename, std::ios::binary);
+    if (!ifs) return false;
+    uint32_t magic = 0, ver = 0, flags = 0;
+    uint64_t fp = 0, thash = 0, ntok = 0, blen = 0;
+    ifs.read(reinterpret_cast<char*>(&magic), 4);
+    ifs.read(reinterpret_cast<char*>(&ver), 4);
+    ifs.read(reinterpret_cast<char*>(&flags), 4);
+    ifs.read(reinterpret_cast<char*>(&fp), 8);
+    ifs.read(reinterpret_cast<char*>(&thash), 8);
+    ifs.read(reinterpret_cast<char*>(&ntok), 8);
+    ifs.read(reinterpret_cast<char*>(&blen), 8);
+    (void)thash;
+    if (!ifs || magic != kPhspMagic || ver != kPhspVersion || fp != model_fingerprint_) return false;
+    out_is_hybrid = (flags & 1u) != 0;
+    out_tokens.resize(static_cast<size_t>(ntok));
+    if (ntok > 0 && !ifs.read(reinterpret_cast<char*>(out_tokens.data()), static_cast<std::streamsize>(ntok * sizeof(uint32_t)))) {
+        return false;
+    }
+    out_blob.resize(static_cast<size_t>(blen));
+    if (blen > 0 && !ifs.read(reinterpret_cast<char*>(out_blob.data()), static_cast<std::streamsize>(blen))) {
+        return false;
+    }
+    for (auto& e : entries_) {
+        if (e.filename == filename) {
+            e.last_used_ns = spill_now_ns();
+            break;
+        }
+    }
+    return true;
+}
+
+size_t KvSpillStore::entry_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.size();
+}
+
+size_t KvSpillStore::total_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return total_bytes_;
+}
+
+void KvSpillStore::clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::error_code ec;
+    for (const auto& e : entries_) {
+        std::filesystem::remove(std::filesystem::path(dir_) / e.filename, ec);
+    }
+    entries_.clear();
+    total_bytes_ = 0;
 }
 
 } // namespace phollama

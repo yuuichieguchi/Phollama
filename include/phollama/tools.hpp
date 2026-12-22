@@ -78,6 +78,20 @@ struct SpeculativeToolStats {
     uint64_t kv_pre_prefill_aborts = 0;
 };
 
+struct SafetyGateVerdict {
+    std::string decision = "allow"; // allow | readonly | require_approval | deny
+    std::string reason;
+    bool ok = true; // false when gate execution failed (fail-closed)
+};
+
+// Invoke an external safety gate executable/script with JSON on stdin and parse {decision, reason}.
+SafetyGateVerdict run_safety_gate_process(const std::string& gate_path,
+                                          const std::string& tool_name,
+                                          const JsonObject& args,
+                                          const std::string& workdir,
+                                          const std::string& category,
+                                          uint32_t timeout_ms);
+
 class ToolRuntime {
 public:
     explicit ToolRuntime(const ServerConfig& cfg);
@@ -120,6 +134,9 @@ private:
     ToolExecutionResult exec_run_shell(const JsonObject& args);
 
     ToolExecutionResult dispatch_tool_object(const std::string& name, const JsonObject& args);
+    SafetyGateVerdict evaluate_safety_gate(const std::string& name,
+                                           const JsonObject& args,
+                                           const std::string& category) const;
     void invalidate_speculative_caches();
     bool enqueue_spec_task(std::function<void()> fn);
     void spec_worker_loop();

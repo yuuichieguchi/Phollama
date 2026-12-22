@@ -7,6 +7,7 @@
 | 目标 | 选项 |
 | --- | --- |
 | 降低受支持 MoE 模型的内存占用 | `--moe-quant auto` 会根据内存选择专家量化方式。`--fast` 还会量化稠密权重。量化可能影响输出质量。 |
+| 低比特 MoE 防重复默认采样 | 当 `--moe-quant` 为 `q2_k`、`q2_0`、`iq2_s`、`iq2_xs`、`iq2_xxs` 或 `iq1_s`，且模型默认值未启用惩罚与 `min_p` 时，Phollama 会自动应用 `repeat_penalty=1.05`、`presence_penalty=0.6` 与 `min_p=0.05`。显式 CLI 参数或 API 参数始终优先。 |
 | 将专家保留在 CPU 并使用 GPU 缓存 | `--cpu-moe --moe-cache-mib 4096` |
 | 缓存感知的 MoE 路由（实验性） | `--moe-cache-aware` 在大型 MoE 模型上启用带保护的 L1/L2 缓存感知专家路由，同时在边缘层保持精确路由（默认关闭）。 |
 | 减小 KV 缓存大小 | `--cache-type-k q8_0 --cache-type-v q4_0` |
@@ -16,6 +17,13 @@
 | 用配套的 DFlash-2 加速 `Muse-Glimmer-1.5-30B` | `--hyper-fast` 会应用 Q4_0 稠密量化、Q8_0 KV 缓存和单槽位 UMA 默认值，并自动配对官方 DFlash-2 草稿模型（使用本地的 `Muse-Glimmer-1.5-30B-assistant` 目录，或将 INT4 草稿 GGUF 下载到 `~/.phollama/drafts/`）。 |
 | 尝试投机解码 | 对重复文本使用 `--spec-ngram`，对兼容的草稿模型使用 `--draft-model ./draft.gguf`。收益取决于工作负载和验证开销。 |
 | 编辑工具参数实体约束与只读工具投机预执行 | `--tools-root <dir>`（别名 `--tools-workdir <dir>`）用于限定工作区目录，利用后缀自动机将编辑工具的路径与目标子串（`old_text` / `old_string`）约束为真实文件子串，并在流式生成期间并行预执行只读工具（`read_file`、`list_dir`、`search_files`、`web_fetch`、`web_search` 及带 `readOnlyHint` 的 MCP 工具）与下一轮后台 KV 预填充。可分别用 `--no-entity-grounding` 或 `--no-spec-tools` 关闭。 |
+| 多模态视觉输入（`libmtmd`） | `--mmproj /path/to/mmproj.gguf --vision gpu`（模式：`auto`、`on`、`off`、`gpu`、`cpu`；token 范围：`--image-min-tokens <n>`、`--image-max-tokens <n>`）。 |
+| OpenAI 兼容图像生成 | `--image-gen-bin /path/to/sd-cli --image-gen-model /path/to/model.gguf --image-gen-dir <dir> --image-gen-steps 8 --image-gen-cfg 1.0`。 |
+| 多 GPU 层/行切分 | `--gpus 0,1 --layer-split auto`（或显式切分点如 `--layer-split 11,24,36`）、`--split-mode layer|row|none`、`--main-gpu <id>`、`--tensor-split <f1,f2,...>`、`--peer-device`、`--pipeline-windows <n>`、`--prefill-gpu <id>`、`--decode-gpu <id>`。 |
+| 档位预设与提供方选择 | `--tier compact|balanced|ultra` 与 `--provider auto|unsloth|official|bartowski|mlx`。显式参数会覆盖档位默认值。 |
+| 活跃 KV 溢出与 MoE 共激活跟踪 | `--kv-spill-dir <dir> --kv-spill-max-mib 4096`、`--moe-adapt-mid`、`--moe-arena-pin-gib <gib>`、`--moe-coactivation-path <file.phca>`、`--no-moe-coactivation`、`--prefill-skip-tail-layers <n>`。 |
+| 配置文件、守护进程与试运行规划 | `--profile <name|path>`、`--save-profile <name>`、可重复传入的 `--set KEY=VALUE`、`--plan`（`--json`）、`--daemon` 与 `--log-file <path>`。 |
+| 会话、压缩、技能与安全门禁 | `--sessions-dir <dir>`、`--auto-compact`、`--compact-threshold 0.85`、`--compact-reasoning-effort off|low|medium|high`、`--skills-dir <dir>`、`--auto-skills`、`--no-skills`、`--safety-gate <script_or_bin>`、`--safety-gate-timeout-ms <ms>`。 |
 | 空闲 KVzip 压缩与工作区 KV 预热 (F5) | GPU 空闲期自动运行（`--idle-grace-ms <ms>`，默认 `400`）。可用 `--kvzip-ratio <0.1..1.0>`（默认 `0.28`）和 `--kvzip-min-tokens <n>`（默认 `256`）调整，或用 `--no-idle-daemon` 关闭。 |
 | 同回合编译器/LSP 校验回滚 (F6) | `--verify-code` 在同一生成回合内检测代码错误并回滚 KV 重新生成（支持 `--code-verifier-cmd <cmd>`、`--lsp-cmd <cmd>`、`--max-code-rewinds <n>`）。 |
 | Soft Thinking 连续概念空间推理 (F9) | `--soft-thinking` 在 `<think>` 阶段将高概率嵌入混合向量直接反馈至输入层（支持 `--soft-thinking-topk <1..64>`、`--soft-thinking-entropy <f>`）。 |
@@ -26,6 +34,21 @@
 Phollama serve --models-dir ~/.phollama/models --parallel 2 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --kv-cache-dir ~/.cache/phollama/kv --kv-cache-max-mib 4096 --tui
+```
+
+更多示例：
+
+```sh
+# 多 GPU 切分、档位预设与试运行规划
+Phollama serve /path/to/model.gguf --gpus 0,1 --layer-split auto --tier compact --plan --json
+
+# 多模态视觉输入
+Phollama serve /path/to/model.gguf --mmproj /path/to/mmproj.gguf --vision gpu --image-max-tokens 1024
+
+# 启用自动压缩、SKILL.md 目录与 fail-closed 安全门禁
+Phollama serve /path/to/model.gguf --tools-root /path/to/workspace \
+  --auto-compact --compact-threshold 0.85 --compact-reasoning-effort low \
+  --auto-skills --safety-gate scripts/phollama-safety-gate.mjs
 ```
 
 ## PHOTON 转换

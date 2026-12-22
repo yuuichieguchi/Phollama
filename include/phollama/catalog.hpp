@@ -16,8 +16,11 @@ struct HardwareProfile {
   uint64_t available_ram_bytes = 0;
   bool has_metal = false;
   bool has_cuda = false;
+  bool has_hip = false;
+  bool has_sycl = false;
   bool has_vulkan = false;
   bool is_unified_memory = false;
+  bool is_apu_uma = false;
   std::string gpu_name;
   uint64_t gpu_vram_bytes = 0;
   uint64_t free_disk_bytes = 0;
@@ -43,6 +46,7 @@ struct CatalogEntry {
   bool is_moe = false;
   bool supports_mtp = false;
   std::string notes;
+  std::vector<std::pair<std::string, std::string>> provider_specs;
 };
 
 struct ModelRecommendation {
@@ -63,6 +67,7 @@ std::string default_models_dir();
 HardwareProfile detect_hardware(const std::string& models_dir = "");
 const std::vector<CatalogEntry>& curated_catalog();
 std::string resolve_model_alias(std::string_view input);
+std::string resolve_model_alias_for_provider(std::string_view input, std::string_view provider);
 FitLevel evaluate_fit(const CatalogEntry& entry, const HardwareProfile& hw);
 std::vector<ModelRecommendation> recommend_models(const HardwareProfile& hw);
 std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir);

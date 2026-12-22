@@ -2,23 +2,31 @@
 #include "phollama/chat.hpp"
 #include "phollama/code_verifier.hpp"
 #include "phollama/connect.hpp"
+#include "phollama/daemon.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
+#include "phollama/image_gen.hpp"
 #include "phollama/json.hpp"
 #include "phollama/kv_disk_cache.hpp"
 #include "phollama/llama_engine.hpp"
 #include "phollama/mcp.hpp"
+#include "phollama/mcp_server.hpp"
 #include "phollama/model_chat_profile.hpp"
 #include "phollama/model_convert_profile.hpp"
+#include "phollama/moe_coactivation.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
+#include "phollama/planner.hpp"
+#include "phollama/profiles.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/security.hpp"
 #include "phollama/server.hpp"
+#include "phollama/sessions.hpp"
+#include "phollama/skills.hpp"
 #include "phollama/telemetry.hpp"
 #include "phollama/tensor.hpp"
 #include "phollama/tokenizer.hpp"
@@ -7590,6 +7598,9 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("pendingPostCompEnter") != std::string::npos);
     CHECK(phollama::webui_index_html().find("repPenInput") != std::string::npos);
     CHECK(phollama::webui_index_html().find("repPenUserEdited") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("presPenInput") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("presPenUserEdited") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("<strong><em>$1</em></strong>") != std::string::npos);
     CHECK(phollama::webui_index_html().find("syncModelSamplingDefaults") != std::string::npos);
     CHECK(phollama::webui_index_html().find("modelSamplingMap") != std::string::npos);
     CHECK(phollama::webui_index_html().find("<\\|channel>thought") != std::string::npos);
@@ -8762,6 +8773,48 @@ void test_sampling_defaults_and_chatml_think(const std::string& tmp_dir) {
         CHECK(std::abs(meng->last_sp.top_p - 0.95f) < 1e-4f);
         CHECK(meng->last_sp.prompt_opens_think == false);
         CHECK(meng->last_prompt.rfind("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos);
+    }
+
+    // 3b. Low-bit MoE anti-loop sampling guard
+    {
+        CHECK(phollama::is_low_bit_moe_quant("q2_k"));
+        CHECK(phollama::is_low_bit_moe_quant(" Q2_0 "));
+        CHECK(phollama::is_low_bit_moe_quant("iq2_xxs"));
+        CHECK(phollama::is_low_bit_moe_quant("iq2_xs"));
+        CHECK(phollama::is_low_bit_moe_quant("iq2_s"));
+        CHECK(phollama::is_low_bit_moe_quant("iq1_s"));
+        CHECK(!phollama::is_low_bit_moe_quant("q4_0"));
+        CHECK(!phollama::is_low_bit_moe_quant("mixed"));
+        CHECK(!phollama::is_low_bit_moe_quant("none"));
+
+        phollama::ModelSamplingDefaults d_neutral;
+        d_neutral.has_repeat_penalty = true;
+        d_neutral.repeat_penalty = 1.0f;
+        d_neutral.has_presence_penalty = true;
+        d_neutral.presence_penalty = 0.0f;
+        d_neutral.has_min_p = true;
+        d_neutral.min_p = 0.0f;
+        phollama::apply_low_bit_moe_sampling_guard(d_neutral, "q2_k");
+        CHECK(d_neutral.has_repeat_penalty && std::abs(d_neutral.repeat_penalty - 1.05f) < 1e-4f);
+        CHECK(d_neutral.has_presence_penalty && std::abs(d_neutral.presence_penalty - 0.6f) < 1e-4f);
+        CHECK(d_neutral.has_min_p && std::abs(d_neutral.min_p - 0.05f) < 1e-4f);
+
+        phollama::ModelSamplingDefaults d_custom;
+        d_custom.has_presence_penalty = true;
+        d_custom.presence_penalty = 0.3f;
+        d_custom.has_min_p = true;
+        d_custom.min_p = 0.02f;
+        phollama::apply_low_bit_moe_sampling_guard(d_custom, "q2_k");
+        CHECK(!d_custom.has_repeat_penalty);
+        CHECK(std::abs(d_custom.presence_penalty - 0.3f) < 1e-4f);
+        CHECK(std::abs(d_custom.min_p - 0.02f) < 1e-4f);
+
+        phollama::ModelSamplingDefaults d_q4;
+        d_q4.has_repeat_penalty = true;
+        d_q4.repeat_penalty = 1.0f;
+        phollama::apply_low_bit_moe_sampling_guard(d_q4, "q4_0");
+        CHECK(std::abs(d_q4.repeat_penalty - 1.0f) < 1e-4f);
+        CHECK(!d_q4.has_presence_penalty);
     }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -10214,10 +10267,17 @@ void test_model_chat_profiles() {
         ChatMessage t2{"tool", "res2", "c2", {}};
         const auto owned = prepare_chat_messages_for_profile(pq35, cq35, {u, a, t1, t2}, tools);
         CHECK(owned.size() == 4);
+        CHECK(owned[0].content.find("without writing a complete final answer beforehand") != std::string::npos);
         CHECK(owned[2].content.find("<function=get_weather>") != std::string::npos);
         CHECK(owned[2].content.find("<parameter=location>\nTokyo\n</parameter>") != std::string::npos);
         CHECK(owned[3].role == "user");
         CHECK(owned[3].content == "<tool_response>\nres1\n</tool_response>\n<tool_response>\nres2\n</tool_response>");
+
+        // Non-empty assistant prose before tool_calls must be separated by a newline
+        ChatMessage a_prose{"assistant", "<think>\nNeed weather.\n</think>\nChecking now.", "", assistant_tcs};
+        const auto owned_prose = prepare_chat_messages_for_profile(pq35, cq35, {u, a_prose, t1}, tools);
+        CHECK(owned_prose[2].content.find("Checking now.\n<tool_call>") != std::string::npos);
+        CHECK(owned_prose[2].content.find("Checking now.<tool_call>") == std::string::npos);
 
         const std::string q35_prompt = pq35.format_fallback_chat(owned, "", true, true);
         CHECK(q35_prompt.rfind("<|im_start|>assistant\n<think>\n") ==
@@ -13014,6 +13074,403 @@ int main(int argc, char** argv) {
 
     test_decode_tps_excludes_prefill_first_token(tmp_dir);
     run_all_f4_f5_f6_f7_f9_tests(tmp_dir);
+
+    // Comprehensive verification of the new clean-room feature suite
+    {
+        std::cout << "[FeatureSuite] Testing multi-GPU split, tiers, sessions, compaction, skills, safety gate, MCP server, spill, coactivation, planner, profiles, image gen, daemon...\n";
+
+        // 1. parse_layer_split_spec
+        {
+            std::vector<float> fracs;
+            std::string err;
+            CHECK(phollama::parse_layer_split_spec("auto", 40, 2, fracs, err));
+            CHECK(fracs.size() == 2 && std::abs(fracs[0] - 0.5f) < 1e-4f && std::abs(fracs[1] - 0.5f) < 1e-4f);
+            CHECK(phollama::parse_layer_split_spec("10,30", 40, 3, fracs, err));
+            CHECK(fracs.size() == 3 && std::abs(fracs[0] - 0.25f) < 1e-4f &&
+                  std::abs(fracs[1] - 0.50f) < 1e-4f && std::abs(fracs[2] - 0.25f) < 1e-4f);
+            CHECK(!phollama::parse_layer_split_spec("30,10", 40, 3, fracs, err));
+            CHECK(!phollama::parse_layer_split_spec("12", 40, 3, fracs, err));
+        }
+
+        // 2. Tier presets & provider-aware alias resolution
+        {
+            phollama::EngineLoadOptions o;
+            std::string err;
+            CHECK(phollama::apply_tier_preset("compact", o, false, false, false, false, false, err));
+            CHECK(o.moe_quant == "auto" && o.dense_quant == "q4_0" && o.cache_type_k == "q8_0" &&
+                  o.cache_type_v == "q4_0" && o.moe_cache_aware);
+            phollama::EngineLoadOptions o2;
+            CHECK(phollama::apply_tier_preset("ultra", o2, false, false, false, false, false, err));
+            CHECK(o2.moe_quant == "none" && o2.dense_quant == "none" && o2.cache_type_k == "f16");
+            CHECK(!phollama::apply_tier_preset("invalid-tier", o2, false, false, false, false, false, err));
+
+            std::string spec = phollama::resolve_model_alias_for_provider("qwen3.8-flash-next", "official");
+            CHECK(spec.find("Qwen3.8-Flash-Next") != std::string::npos);
+            CHECK(phollama::resolve_model_alias("qwen3.6:35b-a3b").find("Qwen3.6") != std::string::npos);
+            CHECK(phollama::resolve_model_alias("ornith-1.5:35b-a3b").find("Ornith") != std::string::npos);
+            CHECK(phollama::resolve_model_alias("hy4-flash").find("Hy4-Flash") != std::string::npos);
+            CHECK(phollama::resolve_model_alias("inkling-2-mini").find("Inkling-2-Mini") != std::string::npos);
+            CHECK(phollama::resolve_model_alias("ling-3.2-air").find("Ling-3.2-Air") != std::string::npos);
+        }
+
+        // 3. New model conversion profiles
+        {
+            auto check_arch = [](const char* arch_str, const char* expected) {
+                phollama::JsonObject c;
+                phollama::JsonArray arr;
+                arr.emplace_back(std::string(arch_str));
+                c["architectures"] = std::move(arr);
+                CHECK(phollama::resolve_convert_arch_name(phollama::JsonValue(std::move(c)), phollama::JsonValue(phollama::JsonObject{})) == expected);
+            };
+            check_arch("Qwen3NextForCausalLM", "qwen3next");
+            check_arch("Qwen3_6MoeForCausalLM", "qwen35moe");
+            check_arch("OrnithForCausalLM", "qwen35moe");
+            check_arch("HunYuanMoEForCausalLM", "hunyuan-moe");
+            check_arch("Inkling2ForCausalLM", "inkling2");
+            check_arch("BailingMoeV3ForCausalLM", "bailingmoe3");
+            check_arch("BailingMoeV2ForCausalLM", "bailingmoe2");
+        }
+
+        // 4. Base64 & image size parser + mock subprocess image generator
+        {
+            const std::string raw = "Phollama-PNG-test";
+            std::string b64 = phollama::base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+            std::vector<uint8_t> dec;
+            CHECK(phollama::base64_decode(b64, dec));
+            CHECK(std::string(dec.begin(), dec.end()) == raw);
+            uint32_t w = 0, h = 0;
+            CHECK(phollama::parse_image_size("512x768", w, h) && w == 512 && h == 768);
+            CHECK(!phollama::parse_image_size("bad", w, h));
+            CHECK(phollama::is_valid_artifact_filename("img_123_0.png"));
+            CHECK(!phollama::is_valid_artifact_filename("../evil.png"));
+
+            std::string mock_bin = tmp_dir + "/mock_sd.sh";
+            {
+                std::ofstream ofs(mock_bin, std::ios::trunc);
+                ofs << "#!/bin/sh\n"
+                    << "OUT=\"\"\n"
+                    << "while [ $# -gt 0 ]; do\n"
+                    << "  if [ \"$1\" = \"-o\" ]; then OUT=\"$2\"; shift 2; else shift; fi\n"
+                    << "done\n"
+                    << "printf '\\211PNG\\r\\n\\032\\nFAKE' > \"$OUT\"\n";
+            }
+            ::chmod(mock_bin.c_str(), 0755);
+            phollama::ImageGenConfig igc;
+            igc.bin_path = mock_bin;
+            igc.model_path = "/tmp/dummy.gguf";
+            igc.output_dir = tmp_dir + "/img_out";
+            phollama::ImageGenRequest ireq;
+            ireq.prompt = "test sloth";
+            ireq.width = 256;
+            ireq.height = 256;
+            ireq.n = 1;
+            auto ires = phollama::generate_images_via_subprocess(igc, ireq);
+            CHECK(ires.ok && ires.data.size() == 1 && !ires.data[0].b64_json.empty());
+        }
+
+        // 5. SessionStore CRUD & branching
+        {
+            phollama::SessionStore store(tmp_dir + "/sessions");
+            phollama::SessionRecord rec;
+            rec.title = "Main Thread";
+            phollama::JsonObject m1; m1["role"] = "user"; m1["content"] = "hi";
+            phollama::JsonObject m2; m2["role"] = "assistant"; m2["content"] = "hello";
+            phollama::JsonObject m3; m3["role"] = "user"; m3["content"] = "next";
+            rec.messages.emplace_back(std::move(m1));
+            rec.messages.emplace_back(std::move(m2));
+            rec.messages.emplace_back(std::move(m3));
+            phollama::SessionRecord saved;
+            std::string err;
+            CHECK(store.save_session(rec, saved, err));
+            phollama::SessionRecord loaded;
+            CHECK(store.get_session(saved.id, loaded) && loaded.messages.size() == 3);
+            phollama::SessionRecord branched;
+            CHECK(store.branch_session(saved.id, 1, "", branched, err));
+            CHECK(branched.title == "Branch of Main Thread");
+            CHECK(branched.messages.size() == 2);
+            CHECK(branched.parent_id == saved.id);
+            CHECK(store.list_sessions().size() == 2);
+            CHECK(store.delete_session(branched.id));
+            CHECK(!phollama::is_valid_session_id("../escape"));
+        }
+
+        // 6. SkillCatalog parsing & matching
+        {
+            std::string skdir = tmp_dir + "/skills/cpp-review";
+            std::filesystem::create_directories(skdir);
+            {
+                std::ofstream ofs(skdir + "/SKILL.md", std::ios::trunc);
+                ofs << "---\n"
+                    << "name: cpp-reviewer\n"
+                    << "description: Review C++20 code for memory safety and UB.\n"
+                    << "triggers: [cpp, memory safety, ub]\n"
+                    << "tools: [read_file, search_files]\n"
+                    << "---\n"
+                    << "Check RAII, bounds, and signed overflow.\n";
+            }
+            phollama::SkillCatalog cat;
+            CHECK(cat.load_from_directories({tmp_dir + "/skills"}) == 1);
+            auto matches = cat.match("please review cpp memory safety", 3);
+            CHECK(!matches.empty() && matches[0].skill.name == "cpp-reviewer");
+            CHECK(cat.format_system_injection(matches).find("RAII") != std::string::npos);
+        }
+
+        // 7. Safety gate allow / require_approval / deny / fail-closed
+        {
+            std::string gate_ok = tmp_dir + "/gate_ok.sh";
+            std::string gate_bad = tmp_dir + "/gate_bad.sh";
+            {
+                std::ofstream ofs(gate_ok, std::ios::trunc);
+                ofs << "#!/bin/sh\n"
+                    << "IN=$(cat)\n"
+                    << "case \"$IN\" in\n"
+                    << "  *BLOCK*) echo '{\"decision\":\"deny\",\"reason\":\"blocked\"}' ;;\n"
+                    << "  *ASK*) echo '{\"decision\":\"require_approval\",\"reason\":\"ask\"}' ;;\n"
+                    << "  *) echo '{\"decision\":\"readonly\",\"reason\":\"safe\"}' ;;\n"
+                    << "esac\n";
+            }
+            {
+                std::ofstream ofs(gate_bad, std::ios::trunc);
+                ofs << "#!/bin/sh\necho NOT_JSON\n";
+            }
+            ::chmod(gate_ok.c_str(), 0755);
+            ::chmod(gate_bad.c_str(), 0755);
+            phollama::JsonObject args;
+            args["command"] = "ls";
+            auto v1 = phollama::run_safety_gate_process(gate_ok, "run_shell", args, tmp_dir, "local_exec", 3000);
+            CHECK(v1.ok && v1.decision == "readonly");
+            args["command"] = "BLOCK";
+            auto v2 = phollama::run_safety_gate_process(gate_ok, "run_shell", args, tmp_dir, "local_exec", 3000);
+            CHECK(v2.ok && v2.decision == "deny");
+            args["command"] = "ASK";
+            auto v3 = phollama::run_safety_gate_process(gate_ok, "run_shell", args, tmp_dir, "local_exec", 3000);
+            CHECK(v3.ok && v3.decision == "require_approval");
+            auto v4 = phollama::run_safety_gate_process(gate_bad, "run_shell", args, tmp_dir, "local_exec", 3000);
+            CHECK(!v4.ok && v4.decision == "deny");
+        }
+
+        // 8. KvSpillStore save / match / load / LRU evict
+        {
+            phollama::KvSpillStore spill(tmp_dir + "/kv_spill", 0xABCD1234ULL, 1024);
+            std::vector<uint32_t> t1 = {1, 2, 3, 4, 5, 6, 7, 8};
+            std::vector<uint8_t> b1(200, 0x5A);
+            CHECK(spill.save_session(t1, b1, false));
+            phollama::KvSpillStore::SpillMeta meta;
+            size_t lcp = 0;
+            CHECK(spill.find_best_match({1, 2, 3, 4, 5, 6, 9}, 4, meta, lcp));
+            CHECK(lcp == 6);
+            std::vector<uint32_t> lt;
+            std::vector<uint8_t> lb;
+            bool lhyb = false;
+            CHECK(spill.load_session(meta.filename, lt, lb, lhyb));
+            CHECK(lt == t1 && lb == b1 && !lhyb);
+            spill.clear();
+            CHECK(spill.entry_count() == 0);
+        }
+
+        // 9. MoeCoactivationTracker recording, prediction, .phca persistence
+        {
+            phollama::MoeCoactivationTracker tr;
+            for (int i = 0; i < 10; ++i) {
+                tr.record_layer_selection(0, {2, 7, 11});
+                tr.record_layer_selection(1, {4, 9});
+            }
+            tr.record_layer_selection(0, {2, 3});
+            auto pred = tr.predict_coactivated(0, {2}, 2);
+            CHECK(!pred.empty() && (pred[0] == 7 || pred[0] == 11));
+            std::string phca = tmp_dir + "/test.phca";
+            CHECK(tr.save_to_file(phca));
+            phollama::MoeCoactivationTracker tr2;
+            CHECK(tr2.load_from_file(phca));
+            CHECK(tr2.total_observations() == tr.total_observations());
+            auto hot = tr2.seed_hot_experts(0, 1);
+            CHECK(!hot.empty() && hot[0] == 2);
+        }
+
+        // 10. MCP server JSON-RPC dispatcher
+        {
+            phollama::McpServerCliConfig mcfg;
+            phollama::JsonValue resp;
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})"),
+                mcfg, resp));
+            CHECK(resp.at_or_null("result").at_or_null("serverInfo").at_or_null("name").as_string() == "phollama");
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})"),
+                mcfg, resp));
+            CHECK(resp.at_or_null("result").at_or_null("tools").as_array().size() == 8);
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phollama_plan","arguments":{"model":"qwen3.6:35b-a3b","tier":"compact"}}})"),
+                mcfg, resp));
+            CHECK(!resp.at_or_null("result").at_or_null("isError").as_bool(true));
+        }
+
+        // 11. Launch planner & profiles
+        {
+            auto hw = phollama::detect_hardware();
+            phollama::EngineLoadOptions lo;
+            lo.tier = "compact";
+            std::string err;
+            phollama::apply_tier_preset("compact", lo, false, false, false, false, false, err);
+            auto plan = phollama::compute_launch_plan("qwen3.6:35b-a3b", lo, hw);
+            CHECK(plan.is_moe && plan.needs_download && plan.tier == "compact");
+            CHECK(phollama::format_launch_plan_text(plan).find("Launch Plan") != std::string::npos);
+
+            phollama::ModelProfile prof;
+            prof.name = "test-suite-prof";
+            prof.model = "qwen3.6:35b-a3b";
+            prof.tier = "balanced";
+            prof.engine_opts.context_size = 4096;
+            std::string kverr;
+            CHECK(phollama::parse_and_apply_set_kv("cache_type_k=q8_0", prof.engine_opts, &prof, kverr));
+            CHECK(prof.engine_opts.cache_type_k == "q8_0");
+            std::string spath;
+            CHECK(phollama::save_model_profile(prof, spath, kverr));
+            phollama::ModelProfile loaded;
+            CHECK(phollama::load_model_profile("test-suite-prof", loaded, kverr));
+            CHECK(loaded.model == "qwen3.6:35b-a3b" && loaded.engine_opts.context_size == 4096);
+            std::filesystem::remove(spath);
+        }
+
+        // 12. Web UI markup contains all new controls (SVG mic, HUD voiceLang/autoCompact, rewind, branch, streaming compact, workspace, skills)
+        {
+            const std::string& html = phollama::webui_index_html();
+            size_t mic_pos = html.find("id=\"micBtn\"");
+            CHECK(mic_pos != std::string::npos);
+            CHECK(html.find("<svg", mic_pos) < html.find("</button>", mic_pos));
+            CHECK(html.find(">Mic</button>") == std::string::npos);
+            size_t send_pos = html.find("id=\"sendBtn\"");
+            size_t vlang_pos = html.find("id=\"voiceLang\"");
+            CHECK(send_pos != std::string::npos && vlang_pos != std::string::npos && vlang_pos > send_pos);
+            CHECK(html.find("SpeechRecognition") != std::string::npos);
+            CHECK(html.find("voice-banner") != std::string::npos);
+            CHECK(html.find("top:62px") != std::string::npos);
+            CHECK(html.find("bottom:84px") == std::string::npos);
+            CHECK(html.find(".msg-act-btn") != std::string::npos);
+            CHECK(html.find(".msg.streaming .msg-actions{display:none}") != std::string::npos);
+            CHECK(html.find("ACT_REWIND_SVG") != std::string::npos);
+            CHECK(html.find("ACT_BRANCH_SVG") != std::string::npos);
+            CHECK(html.find("undoRewindBar") != std::string::npos);
+            CHECK(html.find("Branch of ") != std::string::npos);
+            CHECK(html.find("compactBtn") != std::string::npos);
+            CHECK(html.find("compact-progress-card") != std::string::npos);
+            CHECK(html.find("system-summary") != std::string::npos);
+            CHECK(html.find("stream: true") != std::string::npos);
+            CHECK(html.find("x_auto_compact") != std::string::npos);
+            CHECK(html.find("x_compaction_reasoning_effort") != std::string::npos);
+            CHECK(html.find("workspaceSidebar") != std::string::npos);
+            CHECK(html.find("has-workspace") != std::string::npos);
+            CHECK(html.find("out.reasoning_content = m.reasoning") != std::string::npos);
+            CHECK(html.find("out.tool_calls = m.tool_calls") != std::string::npos);
+            CHECK(html.find("out.tool_call_id = m.tool_call_id") != std::string::npos);
+            CHECK(html.find("/v1/sessions") != std::string::npos);
+            CHECK(html.find("/v1/skills") != std::string::npos);
+        }
+
+        // 13. Connect output includes mcp-server
+        {
+            phollama::ConnectOptions copts;
+            auto tools = phollama::list_connect_tools(copts);
+            bool found_mcp = false;
+            for (const auto& t : tools) if (t.id == "mcp-server") found_mcp = true;
+            CHECK(found_mcp);
+        }
+
+        // 14. End-to-end HTTP server checks for /v1/sessions, /v1/skills, /v1/compact, /v1/workspace/files, /v1/images/generations
+        {
+            const std::string bin_path = (argc > 1) ? std::string(argv[1]) : "./build/Phollama";
+            auto fs_http = [](uint16_t port, const std::string& method, const std::string& path, const std::string& body = "") {
+                std::string raw = method + " " + path + " HTTP/1.1\r\n"
+                                + "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                                + "Content-Type: application/json\r\n"
+                                + "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                + "Connection: close\r\n\r\n" + body;
+                return http_request_tcp(port, raw);
+            };
+            std::string toy_phuf = tmp_dir + "/fs-toy.phuf";
+            std::string init_cmd = "\"" + bin_path + "\" init-toy --out \"" + toy_phuf + "\" --quant f32 >/dev/null 2>&1";
+            CHECK(std::system(init_cmd.c_str()) == 0);
+            auto pf = std::make_unique<phollama::PhufFile>();
+            pf->open(toy_phuf);
+            phollama::PhotonEngine peng(std::move(pf), 128, "fs-toy");
+
+            std::string ws_dir = tmp_dir + "/fs_ws";
+            std::filesystem::create_directories(ws_dir);
+            { std::ofstream ofs(ws_dir + "/hello.txt"); ofs << "workspace hello content"; }
+
+            phollama::ServerConfig scfg;
+            scfg.host = "127.0.0.1";
+            scfg.port = 0;
+            scfg.enable_local_tools = true;
+            scfg.tools_workdir = ws_dir;
+            scfg.sessions_dir = tmp_dir + "/http_sessions";
+            scfg.skills_dir = tmp_dir + "/skills";
+            scfg.enable_skills = true;
+            scfg.enable_update_check = false;
+            phollama::HttpServer srv(peng, scfg);
+            srv.bind_listener();
+            std::thread st([&]() { srv.run(); });
+            const uint16_t port = srv.bound_port();
+
+            std::string r_sk = fs_http(port, "GET", "/v1/skills");
+            CHECK(r_sk.find("200 OK") != std::string::npos && r_sk.find("cpp-reviewer") != std::string::npos);
+
+            std::string r_ws = fs_http(port, "GET", "/v1/workspace/files");
+            CHECK(r_ws.find("200 OK") != std::string::npos && r_ws.find("hello.txt") != std::string::npos);
+
+            std::string r_wf = fs_http(port, "GET", "/v1/workspace/file?path=hello.txt");
+            CHECK(r_wf.find("200 OK") != std::string::npos && r_wf.find("workspace hello content") != std::string::npos);
+
+            std::string r_sess = fs_http(port, "POST", "/v1/sessions",
+                                          R"({"id":"s1","title":"Demo","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b","reasoning":"thought-1","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_current_time","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","name":"get_current_time","arguments":"{}","status":"done","content":"{\"iso\":\"2026-01-01T00:00:00Z\"}"}]})");
+            CHECK(r_sess.find("200 OK") != std::string::npos && r_sess.find("\"s1\"") != std::string::npos);
+            std::string r_sess_get = fs_http(port, "GET", "/v1/sessions/s1");
+            CHECK(r_sess_get.find("200 OK") != std::string::npos &&
+                  r_sess_get.find("thought-1") != std::string::npos &&
+                  r_sess_get.find("get_current_time") != std::string::npos &&
+                  r_sess_get.find("call_1") != std::string::npos &&
+                  r_sess_get.find("\"status\":\"done\"") != std::string::npos);
+
+            std::string r_br = fs_http(port, "POST", "/v1/sessions/s1/branch", R"({"at_index":0})");
+            CHECK(r_br.find("200 OK") != std::string::npos && r_br.find("Branch of Demo") != std::string::npos);
+
+            std::string r_comp = fs_http(port, "POST", "/v1/compact",
+                                          R"({"messages":[{"role":"user","content":"old 1"},{"role":"assistant","content":"old 2"},{"role":"user","content":"recent"}],"keep_recent":1,"reasoning_effort":"off"})");
+            CHECK(r_comp.find("200 OK") != std::string::npos && r_comp.find("summary") != std::string::npos &&
+                  r_comp.find("\"did_compact\":true") != std::string::npos &&
+                  r_comp.find("elapsed_ms") != std::string::npos);
+
+            std::string r_comp_sse = fs_http(port, "POST", "/v1/compact",
+                                              R"({"messages":[{"role":"user","content":"old 1"},{"role":"assistant","content":"old 2"},{"role":"user","content":"recent"}],"keep_recent":1,"reasoning_effort":"off","stream":true})");
+            CHECK(r_comp_sse.find("200 OK") != std::string::npos &&
+                  r_comp_sse.find("text/event-stream") != std::string::npos &&
+                  r_comp_sse.find("\"type\":\"progress\"") != std::string::npos &&
+                  r_comp_sse.find("\"type\":\"done\"") != std::string::npos &&
+                  r_comp_sse.find("\"did_compact\":true") != std::string::npos);
+
+            // Repeated compaction must consolidate prior summary into exactly one summary message (never stack duplicates).
+            std::string r_comp2 = fs_http(port, "POST", "/v1/compact",
+                                          R"({"messages":[{"role":"system","content":"You are helpful."},{"role":"system","content":"[Compacted conversation summary]\nFirst summary"},{"role":"user","content":"turn 2"},{"role":"assistant","content":"reply 2"},{"role":"user","content":"latest"}],"keep_recent":1,"reasoning_effort":"off"})");
+            CHECK(r_comp2.find("200 OK") != std::string::npos &&
+                  r_comp2.find("\"did_compact\":true") != std::string::npos &&
+                  r_comp2.find("You are helpful.") != std::string::npos);
+            size_t sum_count = 0, pos = 0;
+            const std::string marker = "[Compacted conversation summary]";
+            while ((pos = r_comp2.find(marker, pos)) != std::string::npos) {
+                ++sum_count;
+                pos += marker.size();
+            }
+            CHECK(sum_count == 1);
+
+            std::string r_img = fs_http(port, "POST", "/v1/images/generations", R"({"prompt":"test"})");
+            CHECK(r_img.find("501") != std::string::npos); // unconfigured returns clean 501
+
+            srv.stop();
+            st.join();
+        }
+
+        std::cout << "  [FeatureSuite] PASS\n";
+    }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

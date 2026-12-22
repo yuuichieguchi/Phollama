@@ -1,0 +1,39 @@
+name: Linux x86-64 Intel Arc SYCL
+
+on:
+  workflow_dispatch:
+    inputs:
+      sycl_device_arch:
+        description: "Optional AOT target (e.g. bmg-g21 for Arc B580)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: intel/oneapi-basekit:2025.0-0-devel-ubuntu22.04
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev python3
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build SYCL binary
+        env:
+          PHOLLAMA_SYCL_DEVICE_ARCH: ${{ inputs.sycl_device_arch }}
+        run: |
+          chmod +x scripts/build-linux-sycl.sh scripts/package-linux-sycl.sh
+          ./scripts/build-linux-sycl.sh
+          ./scripts/package-linux-sycl.sh
+      - name: Upload SYCL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phollama-linux-x86_64-sycl
+          path: dist/Phollama-*-linux-x86_64-sycl.tar.gz*

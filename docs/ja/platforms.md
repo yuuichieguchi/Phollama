@@ -34,6 +34,16 @@ Linux で NVIDIA CUDA 向けにビルドする場合（CUDA Toolkit が必要）
 make CUDA=1 -j
 ```
 
+AMD ROCm/HIP、Intel Arc SYCL（Level Zero）、Vulkan のソースビルドは次の通りです。
+
+```sh
+make HIP=1 -j
+make SYCL=1 -j
+make VULKAN=1 -j
+```
+
+Linux 向けの補助スクリプトは `scripts/build-linux-hip.sh`、`scripts/package-linux-hip.sh`、`scripts/build-linux-sycl.sh`、`scripts/package-linux-sycl.sh`、CI ワークフローは `.github/workflows/linux-hip.yml`、`.github/workflows/linux-sycl.yml`、`.github/workflows/linux-arm64-cuda.yml` にあります。Linux では CMake 設定時に `liburing` を自動検出し、任意の `io_uring` バッチ読み込みを有効化します（未対応時は `pread` にフォールバック）。
+
 PHOTON のみのビルドには `make photon-only` と `make test-photon-only` を使います。
 
 ## Docker

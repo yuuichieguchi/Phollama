@@ -1,12 +1,16 @@
 #include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
 #include "phollama/connect.hpp"
+#include "phollama/daemon.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/json.hpp"
+#include "phollama/mcp_server.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
+#include "phollama/planner.hpp"
+#include "phollama/profiles.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/safetensors_gguf.hpp"
@@ -24,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -33,8 +38,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <vector>
 
@@ -514,6 +521,121 @@ bool try_parse_engine_opt(int& i,
         lopts.verbose = true;
         return true;
     }
+    if (arg == "--mmproj" && i + 1 < argc) {
+        lopts.mmproj_path = argv[++i];
+        return true;
+    }
+    if (arg == "--vision" && i + 1 < argc) {
+        lopts.vision_mode = argv[++i];
+        return true;
+    }
+    if (arg == "--image-min-tokens" && i + 1 < argc) {
+        lopts.image_min_tokens = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--image-max-tokens" && i + 1 < argc) {
+        lopts.image_max_tokens = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--split-mode" && i + 1 < argc) {
+        lopts.split_mode = argv[++i];
+        return true;
+    }
+    if (arg == "--main-gpu" && i + 1 < argc) {
+        lopts.main_gpu = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--gpus" && i + 1 < argc) {
+        lopts.gpu_indices.clear();
+        std::stringstream ss(argv[++i]);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) lopts.gpu_indices.push_back(std::stoi(tok));
+        }
+        return true;
+    }
+    if (arg == "--layer-split" && i + 1 < argc) {
+        lopts.layer_split_spec = argv[++i];
+        return true;
+    }
+    if (arg == "--tensor-split" && i + 1 < argc) {
+        lopts.tensor_split.clear();
+        std::stringstream ss(argv[++i]);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) lopts.tensor_split.push_back(std::stof(tok));
+        }
+        return true;
+    }
+    if (arg == "--peer-device") {
+        lopts.enable_peer_device = true;
+        return true;
+    }
+    if (arg == "--pipeline-windows" && i + 1 < argc) {
+        lopts.pipeline_windows = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(argv[++i])));
+        return true;
+    }
+    if (arg == "--prefill-gpu" && i + 1 < argc) {
+        lopts.prefill_gpu = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--decode-gpu" && i + 1 < argc) {
+        lopts.decode_gpu = std::stoi(argv[++i]);
+        return true;
+    }
+    if (arg == "--tier" && i + 1 < argc) {
+        std::string terr;
+        if (!phollama::apply_tier_preset(
+                argv[++i], lopts,
+                explicit_opts && explicit_opts->moe_quant,
+                explicit_opts && explicit_opts->dense_quant,
+                explicit_opts && explicit_opts->cache_type_k,
+                explicit_opts && explicit_opts->cache_type_v,
+                explicit_opts && explicit_opts->moe_cache_aware,
+                terr)) {
+            throw std::runtime_error(terr);
+        }
+        return true;
+    }
+    if (arg == "--provider" && i + 1 < argc) {
+        lopts.provider = argv[++i];
+        return true;
+    }
+    if (arg == "--kv-spill-dir" && i + 1 < argc) {
+        lopts.kv_spill_dir = argv[++i];
+        return true;
+    }
+    if (arg == "--kv-spill-max-mib" && i + 1 < argc) {
+        lopts.kv_spill_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
+        return true;
+    }
+    if (arg == "--moe-adapt-mid") {
+        lopts.moe_adapt_mid = true;
+        return true;
+    }
+    if (arg == "--moe-arena-pin-gib" && i + 1 < argc) {
+        lopts.moe_arena_pin_gib = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--no-moe-coactivation") {
+        lopts.moe_coactivation_prefetch = false;
+        return true;
+    }
+    if (arg == "--moe-coactivation-path" && i + 1 < argc) {
+        lopts.moe_coactivation_path = argv[++i];
+        return true;
+    }
+    if (arg == "--prefill-skip-tail-layers" && i + 1 < argc) {
+        lopts.prefill_skip_tail_layers = static_cast<uint32_t>(std::stoul(argv[++i]));
+        return true;
+    }
+    if (arg == "--set" && i + 1 < argc) {
+        std::string kverr;
+        if (!phollama::parse_and_apply_set_kv(argv[++i], lopts, nullptr, kverr)) {
+            throw std::runtime_error(kverr);
+        }
+        return true;
+    }
     return false;
 }
 
@@ -628,6 +750,11 @@ Supports PHOTON (.phuf), GGUF, HuggingFace SafeTensors directories, and Ollama m
 
 Usage:
   Phollama doctor [--json] [--models-dir <dir>]
+  Phollama plan <model|alias> [engine opts] [--json]
+  Phollama setup [--family <alias>] [--tier compact|balanced|ultra] [--ctx-size <n>] [--vision auto|on|off|gpu|cpu] [--save-profile <name>] [--yes]
+  Phollama status [--json]
+  Phollama stop [--timeout-ms 5000]
+  Phollama mcp-server [--url http://127.0.0.1:11435] [--api-key <token>] [--models-dir <dir>]
   Phollama cache [status | config [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--prompt ask|yes|no] [--reset] | prune [--all|--moe|--gguf|--dense|--kv] [--yes]]
   Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--model <id>] [--api-key <token>]
   Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
@@ -657,6 +784,17 @@ Usage:
                  [--verify-code] [--max-code-rewinds <n>] [--code-verifier-cmd <cmd>] [--lsp-cmd <cmd>]
                  [--soft-thinking] [--soft-thinking-topk <1..64>] [--soft-thinking-entropy <f>]
                  [--enable-mcp-stdio] [--no-mcp] [--mcp-config <path>] [--tool-timeout-ms <ms>]
+                 [--mmproj <path>] [--vision <auto|on|off|gpu|cpu>] [--image-min-tokens <n>] [--image-max-tokens <n>]
+                 [--image-gen-bin <path>] [--image-gen-model <path>] [--image-gen-dir <dir>] [--image-gen-steps <n>] [--image-gen-cfg <f>]
+                 [--gpus <ids>] [--split-mode <layer|row|none>] [--main-gpu <id>] [--layer-split <auto|cuts>]
+                 [--tensor-split <f1,f2,...>] [--peer-device] [--pipeline-windows <n>] [--prefill-gpu <id>] [--decode-gpu <id>]
+                 [--tier <compact|balanced|ultra>] [--provider <auto|unsloth|official|bartowski|mlx>]
+                 [--kv-spill-dir <dir>] [--kv-spill-max-mib <mib>]
+                 [--moe-adapt-mid] [--moe-arena-pin-gib <gib>] [--moe-coactivation-path <file.phca>] [--no-moe-coactivation]
+                 [--prefill-skip-tail-layers <n>]
+                 [--sessions-dir <dir>] [--auto-compact] [--compact-threshold <0.5..0.98>] [--compact-reasoning-effort <off|low|medium|high>]
+                 [--skills-dir <dir>] [--auto-skills] [--no-skills] [--safety-gate <path>] [--safety-gate-timeout-ms <ms>]
+                 [--profile <name|path>] [--save-profile <name>] [--set <KEY=VALUE>] [--plan] [--json] [--daemon] [--log-file <path>]
   Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
   Phollama chat [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
@@ -680,7 +818,8 @@ Usage:
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>] [--fast] [--hyper-fast]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
-  Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--cache-type-k <dtype>]
+  Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--json] [--save <path.json>] ...
+  Phollama bench compare <baseline.json> <candidate.json> [--json]
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>] [--cpu-moe] [--moe-quant <mode>]
                  [--moe-cache-mib <mib>] [--moe-cache-aware] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
@@ -707,6 +846,15 @@ Endpoints served by `Phollama serve`:
   POST /v1/tokenize                Token count & token IDs
   GET  /v1/tools                   List Web, Local Workspace, and MCP tool definitions + capabilities
   POST /v1/tools/execute           Execute a server-side Web, Local Workspace, Shell, or MCP tool
+  GET  /v1/skills                  List discovered local SKILL.md catalogs
+  POST /v1/skills/match            Rank matching skills for a prompt
+  GET/POST /v1/sessions            List or create disk-backed chat sessions (also GET/DELETE /v1/sessions/<id>)
+  POST /v1/sessions/<id>/branch    Fork a new session branch from an existing session
+  POST /v1/compact                 Summarize earlier turns to free context (alias /v1/sessions/compact)
+  GET  /v1/workspace/files         List workspace files and deliverables
+  GET  /v1/workspace/file          Read a workspace file preview
+  POST /v1/images/generations      Generate an image via configured image-gen backend
+  GET  /v1/artifacts/<name>        Serve generated image/artifact files
   GET/POST /v1/mcp/servers         List or connect MCP servers (Streamable HTTP/SSE & stdio)
   POST /v1/mcp/servers/<id>/refresh  Refresh tools from a connected MCP server
   DELETE /v1/mcp/servers/<id>      Disconnect and remove an MCP server
@@ -753,6 +901,51 @@ int main(int argc, char** argv) {
 
         if (cmd == "doctor") {
             return phollama::run_doctor_cli(argc - 2, argv + 2);
+        }
+
+        if (cmd == "plan") {
+            std::string model_spec;
+            bool json_out = false;
+            std::string profile_name;
+            phollama::EngineLoadOptions lopts;
+            phollama::ExplicitEngineOptions explicit_opts;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--json") { json_out = true; continue; }
+                if (a == "--profile" && i + 1 < argc) { profile_name = argv[++i]; continue; }
+                if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
+                if (a[0] != '-') model_spec = a;
+                else throw std::runtime_error("Unknown argument for plan: " + a);
+            }
+            if (!profile_name.empty()) {
+                phollama::ModelProfile prof;
+                std::string perr;
+                if (!phollama::load_model_profile(profile_name, prof, perr)) throw std::runtime_error(perr);
+                lopts = prof.engine_opts;
+                if (model_spec.empty()) model_spec = prof.model;
+            }
+            if (model_spec.empty()) throw std::runtime_error("Usage: Phollama plan <model|alias> [options] [--json]");
+            auto hw = phollama::detect_hardware();
+            auto plan = phollama::compute_launch_plan(model_spec, lopts, hw);
+            std::cout << (json_out ? (phollama::launch_plan_to_json(plan).dump() + "\n")
+                                   : phollama::format_launch_plan_text(plan));
+            return 0;
+        }
+
+        if (cmd == "setup") {
+            return phollama::run_setup_wizard_cli(argc, argv);
+        }
+
+        if (cmd == "status") {
+            return phollama::run_status_cli(argc, argv);
+        }
+
+        if (cmd == "stop") {
+            return phollama::run_stop_cli(argc, argv);
+        }
+
+        if (cmd == "mcp-server") {
+            return phollama::run_mcp_server_cli(argc, argv);
         }
 
         if (cmd == "cache") {
@@ -1128,12 +1321,45 @@ int main(int argc, char** argv) {
             bool explicit_local_tools = false;
             bool disable_local_tools = false;
             bool disable_shell_tool = false;
+            bool dry_run_plan = false;
+            bool plan_json = false;
+            bool daemon_mode = false;
+            std::string daemon_log_file;
+            std::string profile_name;
+            std::string save_profile_name;
 
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
                 if (try_parse_fusion_opt(i, argc, argv, fopts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
+                else if (arg == "--plan") dry_run_plan = true;
+                else if (arg == "--json") plan_json = true;
+                else if (arg == "--daemon") daemon_mode = true;
+                else if (arg == "--log-file" && i + 1 < argc) daemon_log_file = argv[++i];
+                else if (arg == "--profile" && i + 1 < argc) {
+                    profile_name = argv[++i];
+                    phollama::ModelProfile prof;
+                    std::string perr;
+                    if (!phollama::load_model_profile(profile_name, prof, perr)) throw std::runtime_error(perr);
+                    lopts = prof.engine_opts;
+                    if (model_paths.empty() && !prof.model.empty()) model_paths.push_back(prof.model);
+                }
+                else if (arg == "--save-profile" && i + 1 < argc) save_profile_name = argv[++i];
+                else if (arg == "--image-gen-bin" && i + 1 < argc) scfg.image_gen.bin_path = argv[++i];
+                else if (arg == "--image-gen-model" && i + 1 < argc) scfg.image_gen.model_path = argv[++i];
+                else if (arg == "--image-gen-dir" && i + 1 < argc) scfg.image_gen.output_dir = argv[++i];
+                else if (arg == "--image-gen-steps" && i + 1 < argc) scfg.image_gen.default_steps = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--image-gen-cfg" && i + 1 < argc) scfg.image_gen.default_cfg = std::stof(argv[++i]);
+                else if (arg == "--sessions-dir" && i + 1 < argc) scfg.sessions_dir = argv[++i];
+                else if (arg == "--auto-compact") scfg.auto_compact = true;
+                else if (arg == "--compact-threshold" && i + 1 < argc) scfg.compact_threshold = std::clamp(std::stof(argv[++i]), 0.5f, 0.98f);
+                else if (arg == "--compact-reasoning-effort" && i + 1 < argc) scfg.compaction_reasoning_effort = argv[++i];
+                else if (arg == "--skills-dir" && i + 1 < argc) scfg.skills_dir = argv[++i];
+                else if (arg == "--no-skills") scfg.enable_skills = false;
+                else if (arg == "--auto-skills") scfg.auto_skills = true;
+                else if (arg == "--safety-gate" && i + 1 < argc) scfg.safety_gate_path = argv[++i];
+                else if (arg == "--safety-gate-timeout-ms" && i + 1 < argc) scfg.safety_gate_timeout_ms = static_cast<uint32_t>(std::stoul(argv[++i]));
                 else if (arg == "--models-dir" && i + 1 < argc) {
                     models_dir = argv[++i];
                     scfg.models_dir = models_dir;
@@ -1255,6 +1481,77 @@ int main(int argc, char** argv) {
             if (model_paths.empty() && models_dir.empty()) {
                 models_dir = phollama::default_models_dir();
                 scfg.models_dir = models_dir;
+            }
+            if (scfg.safety_gate_path.empty()) {
+                if (const char* eg = std::getenv("PHOLLAMA_SAFETY_GATE")) {
+                    if (*eg != '\0') scfg.safety_gate_path = eg;
+                }
+            }
+            if (!save_profile_name.empty()) {
+                phollama::ModelProfile prof;
+                prof.name = save_profile_name;
+                prof.model = model_paths.empty() ? "" : model_paths.front();
+                prof.tier = lopts.tier;
+                prof.provider = lopts.provider;
+                prof.engine_opts = lopts;
+                std::string spath, serr;
+                if (!phollama::save_model_profile(prof, spath, serr)) throw std::runtime_error(serr);
+                std::cerr << "Saved profile '" << prof.name << "' -> " << spath << "\n";
+            }
+            if (dry_run_plan) {
+                auto hw = phollama::detect_hardware(models_dir);
+                std::string target = model_paths.empty() ? "" : model_paths.front();
+                auto plan = phollama::compute_launch_plan(target, lopts, hw);
+                std::cout << (plan_json ? (phollama::launch_plan_to_json(plan).dump() + "\n")
+                                        : phollama::format_launch_plan_text(plan));
+                return 0;
+            }
+            if (daemon_mode) {
+#if defined(_WIN32)
+                throw std::runtime_error("Background --daemon mode is not supported on Windows.");
+#else
+                std::string log_path = daemon_log_file;
+                if (log_path.empty()) {
+                    const char* home = std::getenv("HOME");
+                    std::filesystem::path ldir = (home && *home)
+                        ? (std::filesystem::path(home) / ".phollama" / "logs")
+                        : std::filesystem::temp_directory_path();
+                    std::error_code ec;
+                    std::filesystem::create_directories(ldir, ec);
+                    log_path = (ldir / "daemon.log").string();
+                }
+                pid_t pid = ::fork();
+                if (pid < 0) throw std::runtime_error("fork() failed for --daemon mode");
+                if (pid > 0) {
+                    phollama::DaemonState st;
+                    st.pid = static_cast<int64_t>(pid);
+                    st.host = scfg.host;
+                    st.port = scfg.port;
+                    st.unix_socket = scfg.unix_socket_path;
+                    st.model = model_paths.empty() ? "" : model_paths.front();
+                    st.log_file = log_path;
+                    st.api_key = scfg.api_key;
+                    st.started_at_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    std::string derr;
+                    if (!phollama::write_daemon_state(st, derr)) throw std::runtime_error(derr);
+                    const bool ready = phollama::wait_for_daemon_ready(st, 15000);
+                    std::cout << "Phollama daemon started (PID " << pid << ", port " << scfg.port
+                              << ", ready=" << (ready ? "yes" : "pending") << ", log=" << log_path << ")\n";
+                    return ready ? 0 : 1;
+                }
+                // Child process detaches and continues into normal server startup.
+                ::setsid();
+                int devnull = ::open("/dev/null", O_RDONLY);
+                if (devnull >= 0) { ::dup2(devnull, STDIN_FILENO); ::close(devnull); }
+                int lfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+                if (lfd >= 0) {
+                    ::dup2(lfd, STDOUT_FILENO);
+                    ::dup2(lfd, STDERR_FILENO);
+                    ::close(lfd);
+                }
+                enable_tui = false;
+#endif
             }
 
             if (model_paths.size() == 1 && models_dir.empty() && !fopts.active) {
@@ -1580,9 +1877,65 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "bench") {
+            if (argc >= 3 && std::string(argv[2]) == "compare") {
+                bool json_out = false;
+                std::vector<std::string> files;
+                for (int i = 3; i < argc; ++i) {
+                    std::string a = argv[i];
+                    if (a == "--json") json_out = true;
+                    else files.push_back(a);
+                }
+                if (files.size() != 2) {
+                    throw std::runtime_error("Usage: Phollama bench compare <baseline.json> <candidate.json> [--json]");
+                }
+                auto load_j = [](const std::string& p) {
+                    std::ifstream ifs(p);
+                    if (!ifs) throw std::runtime_error("Cannot open bench file: " + p);
+                    std::ostringstream oss; oss << ifs.rdbuf();
+                    return phollama::JsonValue::parse(oss.str());
+                };
+                auto jb = load_j(files[0]);
+                auto jc = load_j(files[1]);
+                double b_pref = jb.at_or_null("prefill_ms").as_double(0.0);
+                double c_pref = jc.at_or_null("prefill_ms").as_double(0.0);
+                double b_tps = jb.at_or_null("decode_tps").as_double(0.0);
+                double c_tps = jc.at_or_null("decode_tps").as_double(0.0);
+                double b_spec = jb.at_or_null("spec_rate").as_double(0.0);
+                double c_spec = jc.at_or_null("spec_rate").as_double(0.0);
+                double tps_delta = c_tps - b_tps;
+                double tps_speedup = (b_tps > 0.001) ? (c_tps / b_tps) : 1.0;
+                double pref_speedup = (c_pref > 0.001) ? (b_pref / c_pref) : 1.0;
+                if (json_out) {
+                    phollama::JsonObject o;
+                    o["baseline"] = files[0];
+                    o["candidate"] = files[1];
+                    o["baseline_prefill_ms"] = b_pref;
+                    o["candidate_prefill_ms"] = c_pref;
+                    o["prefill_speedup"] = pref_speedup;
+                    o["baseline_decode_tps"] = b_tps;
+                    o["candidate_decode_tps"] = c_tps;
+                    o["decode_tps_delta"] = tps_delta;
+                    o["decode_speedup"] = tps_speedup;
+                    o["baseline_spec_rate"] = b_spec;
+                    o["candidate_spec_rate"] = c_spec;
+                    std::cout << phollama::JsonValue(std::move(o)).dump() << "\n";
+                } else {
+                    std::cout << "=== Phollama Benchmark Comparison ===\n"
+                              << "Baseline  : " << files[0] << "\n"
+                              << "Candidate : " << files[1] << "\n"
+                              << std::fixed << std::setprecision(2)
+                              << "Prefill   : " << b_pref << " ms -> " << c_pref << " ms (" << pref_speedup << "x)\n"
+                              << "Decode    : " << b_tps << " tok/s -> " << c_tps << " tok/s ("
+                              << (tps_delta >= 0 ? "+" : "") << tps_delta << " tok/s, " << tps_speedup << "x)\n"
+                              << "Spec Rate : " << (b_spec * 100.0) << "% -> " << (c_spec * 100.0) << "%\n";
+                }
+                return 0;
+            }
             std::vector<std::string> model_paths;
             size_t prompt_len = 64;
             uint32_t gen_len = 64;
+            bool json_out = false;
+            std::string save_path;
             phollama::EngineLoadOptions lopts;
             phollama::ExplicitEngineOptions explicit_opts;
             FusionCliOptions fopts;
@@ -1594,6 +1947,8 @@ int main(int argc, char** argv) {
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
                 else if (arg == "--prompt-tokens" && i + 1 < argc) prompt_len = std::stoull(argv[++i]);
                 else if (arg == "--gen-tokens" && i + 1 < argc) gen_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (arg == "--json") json_out = true;
+                else if (arg == "--save" && i + 1 < argc) save_path = argv[++i];
                 else if (arg[0] != '-') model_paths.push_back(arg);
                 else throw std::runtime_error("Unknown argument for bench: " + arg);
             }
@@ -1613,19 +1968,36 @@ int main(int argc, char** argv) {
                 for (size_t idx = 0; idx < prompt_len; ++idx) {
                     prompt[idx] = static_cast<uint32_t>(40 + (idx % 8));
                 }
+                phollama::GenerationResult last_res;
                 for (auto mode : {phollama::InferenceMode::HierGen, phollama::InferenceMode::RecGen}) {
                     phollama::SamplingParams sp;
                     sp.mode = mode;
                     sp.temperature = 0.0f;
                     sp.max_tokens = gen_len;
                     auto res = eng->generate(prompt, sp);
-                    std::cout << (mode == phollama::InferenceMode::RecGen ? "RecGen " : "HierGen")
-                              << " | Prefill: " << std::fixed << std::setprecision(2) << res.stats.prefill_ms << " ms"
-                              << " | Decode: " << res.stats.decode_ms << " ms (" << res.stats.tokens_per_sec() << " tok/s)"
-                              << " | Global KV: " << phollama::format_bytes_human(res.stats.global_kv_bytes)
-                              << " | Local KV: " << phollama::format_bytes_human(res.stats.local_kv_bytes)
-                              << " | KV Reduction: " << std::setprecision(1) << res.stats.kv_reduction_ratio << "x\n";
+                    last_res = res;
+                    if (!json_out) {
+                        std::cout << (mode == phollama::InferenceMode::RecGen ? "RecGen " : "HierGen")
+                                  << " | Prefill: " << std::fixed << std::setprecision(2) << res.stats.prefill_ms << " ms"
+                                  << " | Decode: " << res.stats.decode_ms << " ms (" << res.stats.tokens_per_sec() << " tok/s)"
+                                  << " | Global KV: " << phollama::format_bytes_human(res.stats.global_kv_bytes)
+                                  << " | Local KV: " << phollama::format_bytes_human(res.stats.local_kv_bytes)
+                                  << " | KV Reduction: " << std::setprecision(1) << res.stats.kv_reduction_ratio << "x\n";
+                    }
                 }
+                phollama::JsonObject bj;
+                bj["model"] = eng->metadata().model_name;
+                bj["architecture"] = eng->metadata().architecture;
+                bj["prefill_ms"] = last_res.stats.prefill_ms;
+                bj["decode_ms"] = last_res.stats.decode_ms;
+                bj["decode_tps"] = last_res.stats.tokens_per_sec();
+                bj["spec_rate"] = last_res.stats.draft_acceptance_rate();
+                std::string jstr = phollama::JsonValue(std::move(bj)).dump();
+                if (!save_path.empty()) {
+                    std::ofstream ofs(save_path, std::ios::trunc);
+                    ofs << jstr << "\n";
+                }
+                if (json_out) std::cout << jstr << "\n";
             } else {
                 // Build a realistic structured C++20 code-refactoring prompt of exact length `prompt_len` tokens
                 const std::string kCodeCorpus =
@@ -1710,6 +2082,19 @@ int main(int argc, char** argv) {
                               << " | Decode: " << base_warm.stats.decode_ms << " ms (" << base_tps << " tok/s)"
                               << " | Spec Speedup: " << std::setprecision(2) << spec_speedup << "x\n";
                 }
+                phollama::JsonObject bj;
+                bj["model"] = eng->metadata().model_name;
+                bj["architecture"] = eng->metadata().architecture;
+                bj["prefill_ms"] = cold.stats.prefill_ms;
+                bj["decode_ms"] = cold.stats.decode_ms;
+                bj["decode_tps"] = cold.stats.tokens_per_sec();
+                bj["spec_rate"] = cold.stats.draft_acceptance_rate();
+                std::string jstr = phollama::JsonValue(std::move(bj)).dump();
+                if (!save_path.empty()) {
+                    std::ofstream ofs(save_path, std::ios::trunc);
+                    ofs << jstr << "\n";
+                }
+                if (json_out) std::cout << jstr << "\n";
             }
             return 0;
         }

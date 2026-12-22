@@ -241,4 +241,49 @@ bool decode_disk_kv_with_mtp(const std::vector<uint8_t>& payload,
                              std::vector<uint8_t>& out_mtp_seq_blob,
                              bool& out_has_mtp);
 
+// Active long-context KV / session spill store for offloading evicted slot KV snapshots
+// to disk so long conversations survive slot reclamation without full re-prefill.
+class KvSpillStore {
+public:
+    struct SpillMeta {
+        std::string filename;
+        uint64_t token_hash = 0;
+        std::vector<uint32_t> tokens;
+        uint64_t file_bytes = 0;
+        int64_t last_used_ns = 0;
+    };
+
+    KvSpillStore(std::string dir, uint64_t model_fingerprint, size_t max_bytes);
+
+    bool save_session(const std::vector<uint32_t>& tokens,
+                      const std::vector<uint8_t>& blob,
+                      bool is_hybrid_recurrent = false);
+
+    bool find_best_match(const std::vector<uint32_t>& prompt,
+                         size_t min_tokens,
+                         SpillMeta& out_meta,
+                         size_t& out_lcp) const;
+
+    bool load_session(const std::string& filename,
+                      std::vector<uint32_t>& out_tokens,
+                      std::vector<uint8_t>& out_blob,
+                      bool& out_is_hybrid);
+
+    size_t entry_count() const;
+    size_t total_bytes() const;
+    const std::string& spill_dir() const { return dir_; }
+    void clear();
+
+private:
+    void scan_dir();
+    void evict_if_needed_locked(const std::string& protect_name);
+
+    std::string dir_;
+    uint64_t model_fingerprint_ = 0;
+    size_t max_bytes_ = 0;
+    mutable std::mutex mutex_;
+    std::vector<SpillMeta> entries_;
+    size_t total_bytes_ = 0;
+};
+
 } // namespace phollama

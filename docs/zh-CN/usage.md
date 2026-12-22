@@ -6,16 +6,16 @@
 
 按照[快速上手](../../README.zh-CN.md#快速上手)启动服务器后，在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)。要停止服务器，请在启动它的终端中按 Ctrl+C。
 
-- **Chat** 以流式方式显示回答，将对话历史保存在浏览器中，支持最大 512 KB 的文件附件。可展开推理面板，也可在沙箱框架中预览 HTML、SVG 和 JavaScript。
+- **Chat** 以流式方式显示回答，并通过 `/v1/sessions` 将对话线程持久化到磁盘（带浏览器 `localStorage` 回退）。支持文本与多模态图片附件、浏览器 Web Speech 语音听写（HUD Controls 内提供 Voice Language 选择）、悬停显示的消息下方图标操作（**Copy**、带撤销横幅的 **Rewind**、**Branch**、**Regenerate**），以及流式手动/自动上下文 **Compact**（实时进度卡片、合并为单张的摘要卡片、Auto-compact 开关与独立的 Compaction Effort `off`/`low`/`medium`/`high`）。支持展开推理面板、在沙箱框架中预览 HTML/SVG/JavaScript，以及在可折叠的 **Workspace & Deliverables** 侧边栏与工具面板中查看工作区文件、生成产物与已加载的 `SKILL.md` 技能。
 - **Models** 可查看本地硬件信息、预计内存需求和下载进度。下载需要网络连接和支持 libcurl 的构建版本。
 - **Arena** 可并排比较两个模型对同一问题的回答。用 `Phollama serve --model ./a.gguf --model ./b.gguf` 注册两个模型，然后在 Arena 中选择。
 - **Fusion**（Model Fusion Studio）支持通过实时权重合并（`linear` / `slerp`）、Logit 合成 / Proxy Tuning、`Think Relay` 与 `Mixture-of-Agents` 组合多个模型进行对话。详见[多模型融合（Model Fusion）](model-fusion.md)。
-- **Thinking Budget** 用于调整推理预算。Answer Room 会为最终回答预留 token。监控面板显示内存占用、活动槽位、缓存命中情况和草稿令牌接受率。
+- **Controls & Telemetry** 提供 Thinking Budget、Answer Room、2x2 采样网格（`Temp`、`Max Tok`、`Rep Pen`、`Pres Pen`）、Voice Language、Auto-compact 与 Compaction Effort。监控面板显示内存占用、活动槽位、缓存命中情况和草稿令牌接受率。
 - **Connect Agents** 提供客户端配置示例。使用 `--no-ui` 可关闭 Web UI。
 
 ## 终端对话与监控
 
-要在终端中对话，请运行 `Phollama run /path/to/model.gguf`。如只需单次请求，加上 `-p "Explain this algorithm."`。要复用已在运行的服务器，请在另一个终端中运行 `Phollama chat`。使用 `/clear` 重置对话，`/exit` 退出。
+要在终端中对话，请运行 `Phollama run /path/to/model.gguf`。如只需单次请求，加上 `-p "Explain this algorithm."`。要复用已在运行的服务器，请在另一个终端中运行 `Phollama chat`。在 `Phollama chat` 中，使用 `/compact [off|low|medium|high]` 摘要早期对话释放上下文，使用 `/clear` 重置对话，`/exit` 退出。
 
 ```sh
 # 终端 1
@@ -45,9 +45,23 @@ Phollama connect codex --url http://127.0.0.1:11435
 | Anthropic 兼容客户端 | `/v1/messages`、`/v1/messages/count_tokens` |
 | Ollama 客户端 | `/api/chat` 与 `/api/tags`（需要 `serve --ollama-compat`） |
 | 模型管理 | `GET /v1/models`、`GET /v1/catalog`、`POST /v1/models/pull`、`POST /v1/models/fusion`、`POST /v1/models/fusion/delete` |
-| 工具与 MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers` |
+| 工具、技能与 MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers`、`GET /v1/skills`、`POST /v1/skills/match` |
+| 会话、工作区与图像 | `GET/POST /v1/sessions`、`GET/DELETE /v1/sessions/<id>`、`POST /v1/sessions/<id>/branch`、`POST /v1/compact`（别名 `/v1/sessions/compact`）、`GET /v1/workspace/files`、`GET /v1/workspace/file`、`POST /v1/images/generations`、`GET /v1/artifacts/<name>` |
 | 实时控制与 KV API | `GET /v1/requests/active`、`POST /v1/interject`、`POST /v1/cancel`、`GET /v1/kv/daemon`、`POST /v1/kv/compress`、`/v1/kv/branches*` |
 | 监控 | `GET /ready`、`GET /metrics`、`GET /v1/telemetry` |
+
+## CLI 工作流命令
+
+```sh
+Phollama plan qwen3.6:35b-a3b --tier compact --json
+Phollama setup --family qwen3.6:35b-a3b --tier compact --save-profile daily --yes
+Phollama serve --profile daily --daemon --log-file ~/.phollama/logs/server.log
+Phollama status --json
+Phollama stop
+Phollama bench --model /path/to/model.gguf --json --save base.json
+Phollama bench compare base.json candidate.json
+Phollama mcp-server --url http://127.0.0.1:11435
+```
 
 ## 网络访问与安全
 

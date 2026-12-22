@@ -218,6 +218,24 @@ std::vector<ConnectToolInfo> list_connect_tools(const ConnectOptions& opts) {
       "curl " + base + "/api/tags",
   });
 
+  // 9. Built-in Phollama MCP Server (manage Phollama from Claude Code / Cursor / VS Code)
+  tools.push_back({
+      "mcp-server",
+      "Phollama Built-In MCP Server",
+      "Phollama",
+      true,
+      "mcp",
+      "Phollama mcp-server --url \"" + base + "\"",
+      "{\n"
+      "  \"mcpServers\": {\n"
+      "    \"phollama\": {\n"
+      "      \"command\": \"Phollama\",\n"
+      "      \"args\": [\"mcp-server\", \"--url\", \"" + base + "\"]\n"
+      "    }\n"
+      "  }\n"
+      "}",
+  });
+
   return tools;
 }
 

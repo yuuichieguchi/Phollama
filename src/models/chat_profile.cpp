@@ -89,6 +89,7 @@ std::string build_json_tool_preamble(const JsonArray& tools) {
 std::string format_json_assistant_tool_calls(const JsonArray& tool_calls) {
     std::string out;
     for (const auto& tc : tool_calls) {
+        if (!out.empty()) out += '\n';
         const JsonValue& fn = tc.at_or_null("function");
         const std::string& fname = fn.at_or_null("name").as_string();
         const std::string& args_str = fn.at_or_null("arguments").as_string();
@@ -111,10 +112,13 @@ const ModelChatProfile& get_model_chat_profile(std::string_view arch) {
     if (arch == "deepseek41") return get_deepseek41_chat_profile();
     if (arch == "deepseek4") return get_deepseek4_chat_profile();
     if (arch == "qwen4exp") return get_qwen4exp_chat_profile();
-    if (arch == "qwen35" || arch == "qwen35moe") return get_qwen35_chat_profile();
+    if (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen3next") return get_qwen35_chat_profile();
     if (arch == "gemma4") return get_gemma4_chat_profile();
     if (arch == "nemochonk") return get_nemochonk_chat_profile();
     if (arch == "muse-glimmer") return get_muse_glimmer_chat_profile();
+    if (arch == "hunyuan-moe" || arch == "inkling2" || arch == "bailingmoe2" || arch == "bailingmoe3") {
+        return kDefaultProfile;
+    }
     return kDefaultProfile;
 }
 
@@ -172,6 +176,7 @@ std::vector<OwnedChatMessage> prepare_chat_messages_for_profile(
     for (const auto& m : messages) {
         std::string c = m.content;
         if (!m.tool_calls.empty()) {
+            if (!c.empty() && c.back() != '\n') c += '\n';
             c += format_assistant_tool_calls_for_format(m.tool_calls, caps.tool_call_format);
         }
         if (m.role == "tool" && caps.uses_tool_response_tag && profile.wraps_tool_response_as_user()) {

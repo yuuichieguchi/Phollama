@@ -11,7 +11,7 @@ if [[ ! -d "$SRC_DIR" || ! -f "$PATCH_FILE" ]]; then
 fi
 
 SRC_HEAD="nogit"
-if git -C "$SRC_DIR" rev-parse HEAD >/dev/null 2>&1; then
+if [[ -e "$SRC_DIR/.git" ]] && git -C "$SRC_DIR" rev-parse HEAD >/dev/null 2>&1; then
     SRC_HEAD="$(git -C "$SRC_DIR" rev-parse HEAD)"
 fi
 
