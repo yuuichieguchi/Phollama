@@ -1384,6 +1384,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       aborters.forEach(a => a.abort());
       fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
     }
+    resetPromptImeState();
     const cur = threads.find(x => x.id === activeThreadId);
     if (!forceNew && cur && cur.messages.length === 0) {
       renderThreads();
@@ -2224,8 +2225,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         }).then(r => r.ok).catch(() => false)
       ));
       if (results.some(Boolean)) {
-        promptEl.value = '';
-        autoResizePrompt();
+        clearPromptInput();
       }
     } finally {
       interjectInFlight = false;
@@ -2345,8 +2345,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       attachments = [];
       renderAttachments();
     }
-    promptEl.value = '';
-    promptEl.style.height = '34px';
+    clearPromptInput();
     if (!th.messages.length) {
       th.title = text.replace(/\s+/g, ' ').slice(0, 36);
       renderThreads();
@@ -2382,6 +2381,22 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   let imeEnterDuringComp = false;
   let pendingPostCompEnter = false;
   let lastCompEnd = 0;
+  function resetPromptImeState() {
+    imeComposing = false;
+    imeEnterDuringComp = false;
+    pendingPostCompEnter = false;
+  }
+  function clearPromptInput() {
+    const wasFocused = (document.activeElement === promptEl);
+    resetPromptImeState();
+    promptEl.value = '';
+    if (wasFocused) {
+      promptEl.blur();
+      promptEl.focus();
+    }
+    promptEl.style.height = '34px';
+  }
+  promptEl.addEventListener('blur', resetPromptImeState);
   promptEl.addEventListener('compositionstart', () => {
     imeComposing = true;
     imeEnterDuringComp = false;
@@ -2394,11 +2409,24 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     lastCompEnd = performance.now();
   });
   promptEl.addEventListener('keydown', e => {
+    if (!e.isComposing && e.keyCode !== 229 && imeComposing) {
+      imeComposing = false;
+    }
     if (e.key !== 'Enter') {
       if (!e.isComposing && !imeComposing) pendingPostCompEnter = false;
       return;
     }
-    if (e.shiftKey) return;
+    if (e.shiftKey || e.altKey || e.metaKey) return;
+    if (e.ctrlKey) {
+      pendingPostCompEnter = false;
+      e.preventDefault();
+      if (aborters.length > 0) {
+        interjectLiveThinking();
+      } else {
+        send();
+      }
+      return;
+    }
     if (e.isComposing || imeComposing) {
       imeEnterDuringComp = true;
       return;
@@ -2408,13 +2436,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       e.preventDefault();
       return;
     }
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
-      pendingPostCompEnter = false;
-      e.preventDefault();
-      interjectLiveThinking();
-      return;
-    }
-    if (e.metaKey || e.altKey) return;
     pendingPostCompEnter = false;
     e.preventDefault();
     send();
