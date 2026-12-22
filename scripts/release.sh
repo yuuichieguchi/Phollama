@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 if [ $# -lt 1 ]; then
-    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda] [--skip-linux-hip] [--skip-linux-sycl] [--skip-linux-arm64-cuda] [--skip-desktop]" >&2
+    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda] [--skip-linux-hip] [--skip-linux-sycl] [--skip-linux-arm64-cuda] [--skip-desktop] [--skip-notarize]" >&2
     echo "Example: $0 0.7.2 --publish" >&2
     exit 1
 fi
@@ -21,6 +21,7 @@ SKIP_LINUX_HIP=0
 SKIP_LINUX_SYCL=0
 SKIP_LINUX_ARM64_CUDA=0
 SKIP_DESKTOP=0
+SKIP_NOTARIZE=0
 shift
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -50,6 +51,10 @@ while [ $# -gt 0 ]; do
             ;;
         --skip-desktop)
             SKIP_DESKTOP=1
+            shift
+            ;;
+        --skip-notarize)
+            SKIP_NOTARIZE=1
             shift
             ;;
         *)
@@ -157,6 +162,30 @@ if [ "${MODE}" = "--publish" ]; then
     for req in gh jq git stat; do
         command -v "${req}" >/dev/null 2>&1 || { echo "ERROR: Required tool '${req}' not found on PATH." >&2; exit 1; }
     done
+
+    if [ "${SKIP_DESKTOP}" -eq 0 ]; then
+        for req in codesign xcrun security spctl ditto hdiutil; do
+            command -v "${req}" >/dev/null 2>&1 || { echo "ERROR: Required macOS signing tool '${req}' not found on PATH." >&2; exit 1; }
+        done
+        RESOLVED_SIGN_ID="${PHOLLAMA_SIGN_IDENTITY:-${SIGN_IDENTITY:-}}"
+        if [ -z "${RESOLVED_SIGN_ID}" ]; then
+            RESOLVED_SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
+        if [ -z "${RESOLVED_SIGN_ID}" ]; then
+            echo "ERROR: No Developer ID Application identity found in Keychain (required for macOS release publish)." >&2
+            exit 1
+        fi
+        echo "==> Using macOS signing identity: ${RESOLVED_SIGN_ID}"
+        if [ "${SKIP_NOTARIZE}" -eq 0 ]; then
+            : "${APPLE_API_KEY:?APPLE_API_KEY is not set (required for macOS notarization; pass --skip-notarize to opt out)}"
+            : "${APPLE_API_KEY_ID:?APPLE_API_KEY_ID is not set (required for macOS notarization; pass --skip-notarize to opt out)}"
+            : "${APPLE_API_ISSUER:?APPLE_API_ISSUER is not set (required for macOS notarization; pass --skip-notarize to opt out)}"
+            if [ ! -f "${APPLE_API_KEY}" ]; then
+                echo "ERROR: APPLE_API_KEY file not found: ${APPLE_API_KEY}" >&2
+                exit 1
+            fi
+        fi
+    fi
 
     if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
         echo "ERROR: Working tree is dirty; commit changes before --publish." >&2
@@ -267,7 +296,11 @@ rm -rf dist/stage "dist/${MAC_PKG}" "dist/${MAC_SUMS}" "dist/${WIN_PKG}" "dist/$
 mkdir -p dist/stage
 
 echo "==> Building & testing macOS arm64 Phollama ${TAG} (${COMMIT_SHA})..."
-make -j
+if [ "${SKIP_DESKTOP}" -eq 0 ]; then
+    CMAKE_EXTRA_ARGS="${CMAKE_EXTRA_ARGS:-} -DPHOLLAMA_BUILD_DESKTOP=ON" make -j
+else
+    make -j
+fi
 make test
 MAC_VER_OUT="$(./build/Phollama --version)"
 echo "macOS binary version: ${MAC_VER_OUT}"
@@ -279,19 +312,38 @@ if [ "${MODE}" = "--publish" ]; then
     fi
 fi
 
+if [ "${SKIP_DESKTOP}" -eq 0 ]; then
+    if [ ! -d build/PhollamaDesktop.app ]; then
+        echo "ERROR: build/PhollamaDesktop.app is missing after build (pass --skip-desktop to omit desktop packaging)." >&2
+        exit 1
+    fi
+    echo "==> Packaging macOS Desktop app dist/${MAC_DMG}..."
+    chmod +x scripts/package-desktop-macos.sh
+    DESKTOP_PKG_ARGS=(--export-signed-cli dist/stage/Phollama)
+    if [ "${SKIP_NOTARIZE}" -eq 1 ]; then
+        DESKTOP_PKG_ARGS+=(--no-notarize)
+    elif [ "${MODE}" = "--publish" ]; then
+        DESKTOP_PKG_ARGS+=(--notarize)
+    fi
+    ./scripts/package-desktop-macos.sh "${DESKTOP_PKG_ARGS[@]}"
+    HAVE_MAC_DMG=1
+else
+    cp build/Phollama dist/stage/Phollama
+    SIGN_ID_CLI="${PHOLLAMA_SIGN_IDENTITY:-${SIGN_IDENTITY:-}}"
+    if [ -z "${SIGN_ID_CLI}" ]; then
+        SIGN_ID_CLI="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1 || true)"
+    fi
+    if [ -n "${SIGN_ID_CLI}" ]; then
+        codesign --force --sign "${SIGN_ID_CLI}" --timestamp --options runtime dist/stage/Phollama
+    fi
+fi
+
 echo "==> Packaging dist/${MAC_PKG}..."
-cp build/Phollama LICENSE CHANGELOG.md dist/stage/
+cp LICENSE CHANGELOG.md dist/stage/
 tar -C dist/stage -czf "dist/${MAC_PKG}" Phollama LICENSE CHANGELOG.md
 rm -rf dist/stage
 (cd dist && shasum -a 256 "${MAC_PKG}" > "${MAC_SUMS}")
 (cd dist && shasum -a 256 -c "${MAC_SUMS}")
-
-if [ "${SKIP_DESKTOP}" -eq 0 ] && [ -d build/PhollamaDesktop.app ]; then
-    echo "==> Packaging macOS Desktop app dist/${MAC_DMG}..."
-    chmod +x scripts/package-desktop-macos.sh
-    ./scripts/package-desktop-macos.sh
-    HAVE_MAC_DMG=1
-fi
 
 echo "==> Cross-compiling Windows x86-64 Phollama ${TAG} (${COMMIT_SHA})..."
 ./scripts/build-windows.sh
@@ -473,6 +525,9 @@ fi
 if [ "${MODE}" = "--package-only" ]; then
     echo "==> Verified local release artifacts:"
     cat "dist/${MAC_SUMS}"
+    if [ "${HAVE_MAC_DMG}" -eq 1 ]; then
+        cat "dist/${MAC_DMG_SUMS}"
+    fi
     cat "dist/${WIN_SUMS}"
     if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
         cat "dist/${LINUX_SUMS}"

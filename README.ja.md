@@ -31,7 +31,19 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 ## インストール
 
-**macOS（Apple Silicon）・Linux（x86-64 CUDA / AMD HIP / Intel SYCL、aarch64 CUDA）**（ドライバのみで動作、`PHOLLAMA_BACKEND=auto|cuda|hip|sycl` でバックエンド指定、`PHOLLAMA_INSTALL_DESKTOP=1` で Desktop App を選択）：
+### Desktop App（GUI インストーラー）
+
+最新のリリースから [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) でインストーラーを取得してください:
+
+- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（Developer ID 署名・Apple 公証済み）をダウンロードして開き、`Phollama.app` を `Applications` にドラッグして起動します。
+- **Windows（x86-64）**: `Phollama-v<VER>-windows-x64-setup.exe` をダウンロードして実行します。
+- **Linux（x86-64）**: `Phollama-v<VER>-linux-x86_64.AppImage` をダウンロードし、`chmod +x` で実行権限を付与して起動します。
+
+初回起動時にモデル未設定の場合は、検出ハードウェアの 1 行表示付きで **1. Storage Disk**（ネイティブフォルダ選択と検証付き `Phollama models move` 対応）、続いて **2. Choose Model**（既存モデル選択または推奨モデルのダウンロード）の 2 ステップウィザードが開きます。
+
+### CLI / サーバー（ターミナル）
+
+**macOS（Apple Silicon）・Linux（x86-64 CUDA / AMD HIP / Intel SYCL、aarch64 CUDA）**（ドライバのみで動作、`PHOLLAMA_BACKEND=auto|cuda|hip|sycl` でバックエンド指定、`PHOLLAMA_INSTALL_DESKTOP=1` で Desktop App をインストール）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
@@ -43,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-**ネイティブ Desktop App と初回セットアップウィザード:** 公式リリース資産として `Phollama-v<VER>-macos-arm64.dmg`（macOS `WKWebView`）、`Phollama-v<VER>-linux-x86_64.AppImage`（Linux `GTK3` + `WebKitGTK`）、`Phollama-v<VER>-windows-x64-setup.exe`（Windows `WebView2` / ブラウザフォールバック）を配布します。初回起動時にモデル未設定の場合は、検出ハードウェアの 1 行表示付きで、保存先ディスク選択（ネイティブフォルダ選択と検証付き `Phollama models move` 対応）、既存モデル選択または推奨モデルのワンクリックダウンロード（そのままチャット開始）の 2 ステップウィザードが開きます。CLI からは `Phollama models dir [<new_dir>]`、`Phollama models move <model|--all> --to <dst_dir> [--set-default]`、`Phollama serve --desktop` を利用できます。
+CLI からは `Phollama models dir [<new_dir>]`、`Phollama models move <model|--all> --to <dst_dir> [--set-default]`、`Phollama serve --desktop` を利用できます。
 
 インストーラーが`PATH`の設定方法を表示した場合は、そのコマンドも実行してください。Docker、ソースビルド、各環境の詳細、更新については[その他の環境と更新](docs/ja/platforms.md)を参照してください。
 

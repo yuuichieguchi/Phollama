@@ -2,6 +2,26 @@
 
 # Updating and other platforms
 
+## Desktop App
+
+Download native installers from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest):
+
+- **macOS (Apple Silicon)**: `Phollama-v<VER>-macos-arm64.dmg` (`WKWebView`). Official releases are signed with an Apple Developer ID Application certificate (hardened runtime) and notarized/stapled by Apple Notary Service. Open the DMG and drag `Phollama.app` to `Applications`. Use `Phollama -> Check for Updates...` in the menu bar to check for newer releases, and `Phollama -> About Phollama` for the GitHub link.
+- **Windows (x86-64)**: `Phollama-v<VER>-windows-x64-setup.exe` (`WebView2` with browser fallback).
+- **Linux (x86-64)**: `Phollama-v<VER>-linux-x86_64.AppImage` (`GTK3` + `WebKitGTK`).
+
+For maintainers packaging macOS releases:
+
+```sh
+# Auto-detects Developer ID Application in Keychain and notarizes when APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER are set
+./scripts/package-desktop-macos.sh --notarize
+
+# Full release publish (enforces Developer ID signing and notarization unless --skip-notarize is passed)
+./scripts/release.sh <version> --publish
+```
+
+Contributors without an Apple Developer ID can pass `--adhoc` to `./scripts/package-desktop-macos.sh` for local packaging.
+
 ## Apple Silicon macOS & Linux x86-64
 
 Use the [Installation](../../README.md#installation) command. If it prints an instruction to update `PATH`, run that command before starting Phollama. Set `PHOLLAMA_VERSION` or `PHOLLAMA_INSTALL_DIR` to override the release or installation directory.

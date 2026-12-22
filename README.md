@@ -29,7 +29,19 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ## Installation
 
-**macOS (Apple Silicon) & Linux (x86-64 CUDA / AMD HIP / Intel SYCL, aarch64 CUDA)** (driver-only where applicable; optional Desktop App installer with `PHOLLAMA_INSTALL_DESKTOP=1` and backend override with `PHOLLAMA_BACKEND=auto|cuda|hip|sycl`):
+### Desktop App (GUI Installer)
+
+Download the latest release installer from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest):
+
+- **macOS (Apple Silicon)**: Download `Phollama-v<VER>-macos-arm64.dmg` (Developer ID signed and Apple notarized), open it, drag `Phollama.app` into `Applications`, and launch.
+- **Windows (x86-64)**: Download and run `Phollama-v<VER>-windows-x64-setup.exe`.
+- **Linux (x86-64)**: Download `Phollama-v<VER>-linux-x86_64.AppImage`, make it executable (`chmod +x`), and run.
+
+On first launch with no models configured, the 2-step Setup Wizard shows a compact detected hardware line and opens directly to **1. Storage Disk** (with native folder picker and verified `Phollama models move`), followed by **2. Choose Model** to pick a local model or download a recommended model.
+
+### CLI / Server (Terminal)
+
+**macOS (Apple Silicon) & Linux (x86-64 CUDA / AMD HIP / Intel SYCL, aarch64 CUDA)** (driver-only where applicable; optional backend override with `PHOLLAMA_BACKEND=auto|cuda|hip|sycl`, or add `PHOLLAMA_INSTALL_DESKTOP=1` to install the Desktop App):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
@@ -41,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-**Native Desktop App & First-Run Setup Wizard:** Official release assets include `Phollama-v<VER>-macos-arm64.dmg` (macOS `WKWebView`), `Phollama-v<VER>-linux-x86_64.AppImage` (Linux `GTK3` + `WebKitGTK`), and `Phollama-v<VER>-windows-x64-setup.exe` (Windows `WebView2` / browser fallback). On first launch with no models configured, the 2-step Setup Wizard shows a compact detected hardware line and opens directly to storage disk selection (with native folder picker and verified `Phollama models move`), followed by choosing a local model or downloading a recommended model to start chatting. From the CLI, manage storage with `Phollama models dir [<new_dir>]` and `Phollama models move <model|--all> --to <dst_dir> [--set-default]`, or start the server in desktop mode via `Phollama serve --desktop`.
+From the CLI, manage storage with `Phollama models dir [<new_dir>]` and `Phollama models move <model|--all> --to <dst_dir> [--set-default]`, or start the server in desktop mode via `Phollama serve --desktop`.
 
 For Docker, source builds, platform details and updates, see [Updating and other platforms](docs/en/platforms.md).
 

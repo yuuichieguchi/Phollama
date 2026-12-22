@@ -300,6 +300,10 @@ if(PHOLLAMA_BUILD_DESKTOP)
             ${PHOLLAMA_DESKTOP_COMMON}
         )
         target_include_directories(PhollamaDesktop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src)
+        target_compile_definitions(PhollamaDesktop PRIVATE
+            PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
+            PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
+        )
         target_compile_options(PhollamaDesktop PRIVATE -fobjc-arc)
         target_link_libraries(PhollamaDesktop PRIVATE
             Threads::Threads

@@ -29,7 +29,19 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 ## 安装
 
-**macOS（Apple Silicon）/ Linux（x86-64 CUDA / AMD HIP / Intel SYCL，aarch64 CUDA）**（支持 `PHOLLAMA_BACKEND=auto|cuda|hip|sycl` 覆盖后端，`PHOLLAMA_INSTALL_DESKTOP=1` 选择 Desktop App）：
+### Desktop App（GUI 安装包）
+
+前往 [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) 下载最新版本安装包：
+
+- **macOS（Apple Silicon）**：下载 `Phollama-v<VER>-macos-arm64.dmg`（已使用 Developer ID 签名并通过 Apple 公证），打开后将 `Phollama.app` 拖入 `Applications` 并启动。
+- **Windows（x86-64）**：下载并运行 `Phollama-v<VER>-windows-x64-setup.exe`。
+- **Linux（x86-64）**：下载 `Phollama-v<VER>-linux-x86_64.AppImage`，赋予可执行权限（`chmod +x`）后运行。
+
+首次启动且尚无模型时，2 步向导会在顶部以单行显示检测到的硬件信息，并直接进入 **1. Storage Disk**（原生目录选择器与带校验的 `Phollama models move`），随后进入 **2. Choose Model** 选择本地模型或下载推荐模型。
+
+### CLI / 服务端（终端）
+
+**macOS（Apple Silicon）/ Linux（x86-64 CUDA / AMD HIP / Intel SYCL，aarch64 CUDA）**（支持 `PHOLLAMA_BACKEND=auto|cuda|hip|sycl` 覆盖后端，`PHOLLAMA_INSTALL_DESKTOP=1` 安装 Desktop App）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
@@ -41,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-**原生 Desktop App 与首次启动向导：** 官方发布资产包括 `Phollama-v<VER>-macos-arm64.dmg`（macOS `WKWebView`）、`Phollama-v<VER>-linux-x86_64.AppImage`（Linux `GTK3` + `WebKitGTK`）以及 `Phollama-v<VER>-windows-x64-setup.exe`（Windows `WebView2` / 浏览器回退）。首次启动且尚无模型时，2 步向导会在顶部以单行显示检测到的硬件信息，并直接进入存储磁盘选择（原生目录选择器与带校验的 `Phollama models move`），随后选择本地模型或一键下载推荐模型即可开始对话。CLI 支持 `Phollama models dir [<new_dir>]`、`Phollama models move <model|--all> --to <dst_dir> [--set-default]` 和 `Phollama serve --desktop`。
+CLI 支持 `Phollama models dir [<new_dir>]`、`Phollama models move <model|--all> --to <dst_dir> [--set-default]` 和 `Phollama serve --desktop`。
 
 如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。Docker、从源码构建、各平台详情及更新说明请参见[更新与其他平台](docs/zh-CN/platforms.md)。
 

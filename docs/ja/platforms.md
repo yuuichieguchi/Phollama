@@ -2,6 +2,26 @@
 
 # その他の環境と更新
 
+## Desktop App
+
+ネイティブインストーラーは [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) からダウンロードできます:
+
+- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（`WKWebView`）。公式リリースは Apple Developer ID Application 証明書（Hardened Runtime 有効）で署名し、Apple Notary Service で公証・ステープル済みです。DMG を開いて `Phollama.app` を `Applications` にドラッグして起動します。メニューバーの `Phollama -> Check for Updates...` で最新リリースを確認でき、`Phollama -> About Phollama` から GitHub リンクを開けます。
+- **Windows（x86-64）**: `Phollama-v<VER>-windows-x64-setup.exe`（`WebView2`、未導入時はブラウザフォールバック）。
+- **Linux（x86-64）**: `Phollama-v<VER>-linux-x86_64.AppImage`（`GTK3` + `WebKitGTK`）。
+
+メンテナー向けの macOS パッケージ作成手順:
+
+```sh
+# Keychain の Developer ID Application を自動検出し、APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER があれば公証・ステープル
+./scripts/package-desktop-macos.sh --notarize
+
+# 公式リリース（--skip-notarize 未指定時は Developer ID 署名と Apple 公証を必須チェック）
+./scripts/release.sh <version> --publish
+```
+
+Apple Developer ID を持たないコントリビューターは、ローカルビルド時に `./scripts/package-desktop-macos.sh --adhoc` を指定できます。
+
 ## Apple Silicon macOS・Linux x86-64
 
 [インストール](../../README.ja.md#インストール)のコマンドを使います。`PATH` の更新を促すメッセージが表示された場合は、Phollama を起動する前にそのコマンドを実行してください。`PHOLLAMA_VERSION` または `PHOLLAMA_INSTALL_DIR` を設定すると、取得するリリースやインストール先を変更できます。

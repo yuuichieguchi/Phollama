@@ -10,3 +10,6 @@ build_photon_only/
 compile_commands.json
 dist/
 .worktrees/
+desktop/assets/phollama.icns
+desktop/assets/phollama.ico
+desktop/assets/phollama.png
