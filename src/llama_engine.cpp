@@ -42,6 +42,7 @@
 #if defined(PHOLLAMA_HAS_LLAMACPP)
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 
 // C++ linkage helper defined in llama-model.cpp (declared in src/llama-ext.h).
@@ -10567,6 +10568,557 @@ GenerationResult LlamaEngine::generate_multimodal(
 #endif
 }
 
+ImatrixCollectResult LlamaEngine::collect_imatrix_to_gguf(
+    const std::string& text,
+    const std::string& out_path,
+    const std::string& dataset_label,
+    int32_t chunk_size,
+    int32_t max_chunks) const {
+    if (out_path.empty()) {
+        throw std::runtime_error("collect_imatrix_to_gguf requires a non-empty output path");
+    }
+    if (!model_ || !vocab_) {
+        throw std::runtime_error("LlamaEngine model is not loaded");
+    }
+    if (chunk_size < 32) {
+        throw std::runtime_error("imatrix chunk_size must be >= 32");
+    }
+    const std::vector<uint32_t> tokens = tokenize(text, true);
+    if (tokens.size() < static_cast<size_t>(chunk_size)) {
+        throw std::runtime_error(
+            "Calibration text tokenized to " + std::to_string(tokens.size()) +
+            " tokens, which is fewer than chunk_size=" + std::to_string(chunk_size));
+    }
+    const int32_t total_chunks = static_cast<int32_t>(tokens.size() / static_cast<size_t>(chunk_size));
+    const int32_t n_chunks = (max_chunks > 0) ? std::min(total_chunks, max_chunks) : total_chunks;
+    if (n_chunks < 1) {
+        throw std::runtime_error("No full calibration chunks available for imatrix collection");
+    }
+
+    struct ImatStat {
+        std::vector<float> sum2;
+        std::vector<float> sum1;
+        std::vector<int64_t> counts;
+        bool is_moe = false;
+    };
+    struct CollectorState {
+        std::mutex mtx;
+        std::map<std::string, ImatStat> stats;
+        std::vector<uint8_t> src1_host;
+        std::vector<uint8_t> ids_host;
+        bool active = false;
+        std::string error;
+
+        static std::string filter_name(const char* raw) {
+            if (!raw) return {};
+            const char* p = std::strchr(raw, '#');
+            if (p) {
+                ++p;
+                const char* q = std::strchr(p, '#');
+                return q ? std::string(p, static_cast<size_t>(q - p)) : std::string(p);
+            }
+            return std::string(raw);
+        }
+
+        static bool cb(struct ggml_tensor* t, bool ask, void* ud) {
+            auto* st = static_cast<CollectorState*>(ud);
+            if (!st || !st->active || !t) return false;
+            const struct ggml_tensor* src0 = t->src[0];
+            const struct ggml_tensor* src1 = t->src[1];
+            if (!src0 || !src1) return false;
+
+            const std::string wname = filter_name(src0->name);
+            if (ask) {
+                if (t->op == GGML_OP_MUL_MAT_ID) {
+                    if (wname.rfind("moe_cache.", 0) == 0) return false;
+                    if (wname.rfind("blk.", 0) != 0) return false;
+                    if (src1->type != GGML_TYPE_F32 || !t->src[2]) return false;
+                    return true;
+                }
+                if (t->op != GGML_OP_MUL_MAT) return false;
+                if (src1->ne[1] < 16 || src1->type != GGML_TYPE_F32) return false;
+                return (wname.rfind("blk.", 0) == 0);
+            }
+
+            std::lock_guard<std::mutex> lk(st->mtx);
+            if (!st->error.empty()) return true;
+
+            if (src1->buffer == nullptr || src1->nb[0] != sizeof(float)) {
+                return true;
+            }
+            const bool src1_is_host = ggml_backend_buffer_is_host(src1->buffer);
+            const uint8_t* src1_ptr = nullptr;
+            if (src1_is_host) {
+                src1_ptr = static_cast<const uint8_t*>(src1->data);
+            } else {
+                const size_t nbytes = ggml_nbytes(src1);
+                if (st->src1_host.size() < nbytes) st->src1_host.resize(nbytes);
+                ggml_backend_tensor_get(src1, st->src1_host.data(), 0, nbytes);
+                src1_ptr = st->src1_host.data();
+            }
+
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                const struct ggml_tensor* ids = t->src[2];
+                if (!ids || ids->buffer == nullptr) return true;
+                const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
+                const uint8_t* ids_ptr = nullptr;
+                if (ids_is_host) {
+                    ids_ptr = static_cast<const uint8_t*>(ids->data);
+                } else {
+                    const size_t nbytes = ggml_nbytes(ids);
+                    if (st->ids_host.size() < nbytes) st->ids_host.resize(nbytes);
+                    ggml_backend_tensor_get(ids, st->ids_host.data(), 0, nbytes);
+                    ids_ptr = st->ids_host.data();
+                }
+
+                const int64_t n_as = src0->ne[2];
+                const int64_t n_ids = ids->ne[0];
+                const int64_t ne0 = src1->ne[0];
+                const int64_t n_tokens = src1->ne[2];
+                if (n_as <= 0 || ne0 <= 0 || n_tokens <= 0 || ids->ne[1] != n_tokens) return true;
+
+                auto& e = st->stats[wname];
+                if (e.sum2.empty()) {
+                    e.sum2.assign(static_cast<size_t>(ne0 * n_as), 0.0f);
+                    e.sum1.assign(static_cast<size_t>(ne0 * n_as), 0.0f);
+                    e.counts.assign(static_cast<size_t>(n_as), 0);
+                    e.is_moe = true;
+                } else if (e.sum2.size() != static_cast<size_t>(ne0 * n_as) ||
+                           e.counts.size() != static_cast<size_t>(n_as)) {
+                    st->error = "Inconsistent MoE imatrix shape for " + wname;
+                    return true;
+                }
+
+                for (int64_t idx = 0; idx < n_ids; ++idx) {
+                    for (int64_t row = 0; row < n_tokens; ++row) {
+                        const int32_t ex = *reinterpret_cast<const int32_t*>(
+                            ids_ptr + row * ids->nb[1] + idx * ids->nb[0]);
+                        if (ex < 0 || ex >= n_as) continue;
+                        const int64_t i11 = idx % src1->ne[1];
+                        const float* x = reinterpret_cast<const float*>(
+                            src1_ptr + i11 * src1->nb[1] + row * src1->nb[2]);
+                        float* acc2 = e.sum2.data() + static_cast<size_t>(ex) * static_cast<size_t>(ne0);
+                        float* acc1 = e.sum1.data() + static_cast<size_t>(ex) * static_cast<size_t>(ne0);
+                        e.counts[static_cast<size_t>(ex)] += 1;
+                        for (int64_t j = 0; j < ne0; ++j) {
+                            const float xv = x[j];
+                            if (std::isfinite(xv)) {
+                                acc2[j] += xv * xv;
+                                acc1[j] += xv;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            // Standard GGML_OP_MUL_MAT
+            const int64_t ne0 = src1->ne[0];
+            const int64_t ne1 = src1->ne[1];
+            const int64_t ne2 = src1->ne[2];
+            const int64_t ne3 = src1->ne[3];
+            if (ne0 <= 0 || ne1 <= 0) return true;
+
+            auto& e = st->stats[wname];
+            if (e.sum2.empty()) {
+                e.sum2.assign(static_cast<size_t>(ne0), 0.0f);
+                e.sum1.assign(static_cast<size_t>(ne0), 0.0f);
+                e.counts.assign(1, 0);
+                e.is_moe = false;
+            } else if (e.sum2.size() != static_cast<size_t>(ne0)) {
+                return true;
+            }
+            for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                    for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                        const float* x = reinterpret_cast<const float*>(
+                            src1_ptr + i1 * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
+                        e.counts[0] += 1;
+                        for (int64_t j = 0; j < ne0; ++j) {
+                            const float xv = x[j];
+                            if (std::isfinite(xv)) {
+                                e.sum2[static_cast<size_t>(j)] += xv * xv;
+                                e.sum1[static_cast<size_t>(j)] += xv;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    CollectorState col;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = static_cast<uint32_t>(chunk_size);
+    cp.n_batch = static_cast<uint32_t>(chunk_size);
+    cp.n_ubatch = static_cast<uint32_t>(chunk_size);
+    cp.n_seq_max = 1;
+    cp.n_outputs_max = chunk_size;
+    cp.n_outputs_max_per_seq = chunk_size;
+    cp.n_threads = static_cast<int32_t>(effective_threads_);
+    cp.n_threads_batch = static_cast<int32_t>(effective_threads_);
+    cp.flash_attn_type =
+        (opts_.flash_attn || ggml_is_quantized(static_cast<ggml_type>(effective_type_v_)))
+            ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+            : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cp.type_k = static_cast<ggml_type>(effective_type_k_);
+    cp.type_v = static_cast<ggml_type>(effective_type_v_);
+    cp.no_perf = true;
+    cp.offload_kqv = (effective_gpu_layers_ > 0);
+    cp.op_offload = (effective_gpu_layers_ > 0);
+    cp.kv_unified = false;
+    cp.cb_eval = &CollectorState::cb;
+    cp.cb_eval_user_data = &col;
+
+    llama_context* ectx = llama_init_from_model(model_, cp);
+    if (!ectx) {
+        throw std::runtime_error("Failed to create dedicated context for imatrix collection");
+    }
+    struct CtxGuard {
+        llama_context* c = nullptr;
+        llama_batch_ext* b = nullptr;
+        ~CtxGuard() {
+            if (b) llama_batch_ext_free(b);
+            if (c) llama_free(c);
+        }
+    } guard{ectx, nullptr};
+    guard.b = llama_batch_ext_init(ectx);
+    if (!guard.b) {
+        throw std::runtime_error("Failed to allocate llama_batch_ext for imatrix collection");
+    }
+
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
+    const int32_t eval_start = chunk_size / 2;
+    double nll_sum = 0.0;
+    size_t nll_cnt = 0;
+
+    std::fprintf(stderr, "[phollama] imatrix collect: %d chunk(s) x %d tok (%zu total tok)\n",
+                 n_chunks, chunk_size, tokens.size());
+    std::fflush(stderr);
+
+    for (int32_t ci = 0; ci < n_chunks; ++ci) {
+        llama_memory_clear(llama_get_memory(ectx), true);
+        llama_batch_ext_clear(guard.b);
+        const size_t base = static_cast<size_t>(ci) * static_cast<size_t>(chunk_size);
+        for (int32_t j = 0; j < chunk_size; ++j) {
+            const int32_t bi = llama_batch_ext_add_token(
+                guard.b, 0, static_cast<llama_token>(tokens[base + static_cast<size_t>(j)]));
+            if (bi < 0) {
+                throw std::runtime_error("llama_batch_ext_add_token failed during imatrix collection");
+            }
+            llama_pos pa[4] = {static_cast<llama_pos>(j), static_cast<llama_pos>(j), static_cast<llama_pos>(j), 0};
+            llama_batch_ext_set_pos(guard.b, bi, pa);
+            const bool want_logits = (j >= eval_start && j + 1 < chunk_size);
+            llama_batch_ext_set_output_logits(guard.b, bi, want_logits);
+        }
+        col.active = true;
+        const int rc = llama_process(ectx, LLAMA_PROCESS_TYPE_DECODE, guard.b);
+        col.active = false;
+        if (rc != 0) {
+            throw std::runtime_error("llama_process failed during imatrix collection at chunk " + std::to_string(ci));
+        }
+        if (!col.error.empty()) {
+            throw std::runtime_error(col.error);
+        }
+        for (int32_t j = eval_start; j + 1 < chunk_size; ++j) {
+            const float* logits = llama_get_logits_ith(ectx, j);
+            const int32_t target = static_cast<int32_t>(tokens[base + static_cast<size_t>(j + 1)]);
+            if (!logits || target < 0 || target >= n_vocab) continue;
+            float max_l = -1e30f;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                if (logits[v] > max_l) max_l = logits[v];
+            }
+            double lse = 0.0;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                lse += std::exp(static_cast<double>(logits[v] - max_l));
+            }
+            const double nll = std::log(std::max(lse, 1e-30)) - static_cast<double>(logits[target] - max_l);
+            nll_sum += nll;
+            ++nll_cnt;
+        }
+        std::fprintf(stderr, "[phollama] imatrix chunk %d/%d done (running PPL=%.4f, tensors=%zu)\n",
+                     ci + 1, n_chunks,
+                     (nll_cnt > 0) ? std::exp(nll_sum / static_cast<double>(nll_cnt)) : 0.0,
+                     col.stats.size());
+        std::fflush(stderr);
+    }
+
+    if (col.stats.empty()) {
+        throw std::runtime_error("No activation statistics were collected for imatrix");
+    }
+
+    // Write standard upstream-compatible GGUF imatrix file
+    struct gguf_context* gctx = gguf_init_empty();
+    if (!gctx) {
+        throw std::runtime_error("Failed to create gguf_context for imatrix output");
+    }
+    const char* ds_cstr = dataset_label.empty() ? "phollama-calib" : dataset_label.c_str();
+    gguf_set_arr_str(gctx, "imatrix.datasets", &ds_cstr, 1);
+    gguf_set_val_u32(gctx, "imatrix.chunk_count", static_cast<uint32_t>(n_chunks));
+    gguf_set_val_u32(gctx, "imatrix.chunk_size", static_cast<uint32_t>(chunk_size));
+
+    const size_t n_ggml_tensors = col.stats.size() * 3 + 4;
+    struct ggml_init_params gp = { ggml_tensor_overhead() * n_ggml_tensors + 4096, nullptr, true };
+    struct ggml_context* tctx = ggml_init(gp);
+    if (!tctx) {
+        gguf_free(gctx);
+        throw std::runtime_error("Failed to allocate ggml_context for imatrix tensors");
+    }
+    struct GgufGuard {
+        struct gguf_context* g = nullptr;
+        struct ggml_context* c = nullptr;
+        ~GgufGuard() {
+            if (c) ggml_free(c);
+            if (g) gguf_free(g);
+        }
+    } gguard{gctx, tctx};
+
+    std::vector<std::vector<float>> counts_f32_backing;
+    counts_f32_backing.reserve(col.stats.size());
+    size_t n_moe = 0;
+
+    for (const auto& [name, st] : col.stats) {
+        if (st.is_moe) ++n_moe;
+        const int64_t ncnt = static_cast<int64_t>(st.counts.size());
+        const int64_t nval = static_cast<int64_t>(st.sum2.size());
+        const int64_t ne0 = (ncnt > 0) ? (nval / ncnt) : nval;
+
+        struct ggml_tensor* t_s2 = (ncnt > 1)
+            ? ggml_new_tensor_2d(tctx, GGML_TYPE_F32, ne0, ncnt)
+            : ggml_new_tensor_1d(tctx, GGML_TYPE_F32, nval);
+        ggml_set_name(t_s2, (name + ".in_sum2").c_str());
+        t_s2->data = const_cast<float*>(st.sum2.data());
+        gguf_add_tensor(gctx, t_s2);
+
+        struct ggml_tensor* t_s1 = (ncnt > 1)
+            ? ggml_new_tensor_2d(tctx, GGML_TYPE_F32, ne0, ncnt)
+            : ggml_new_tensor_1d(tctx, GGML_TYPE_F32, nval);
+        ggml_set_name(t_s1, (name + ".in_sum").c_str());
+        t_s1->data = const_cast<float*>(st.sum1.data());
+        gguf_add_tensor(gctx, t_s1);
+
+        std::vector<float> cnt_f32(st.counts.size());
+        for (size_t i = 0; i < st.counts.size(); ++i) {
+            cnt_f32[i] = static_cast<float>(st.counts[i]);
+        }
+        counts_f32_backing.push_back(std::move(cnt_f32));
+        struct ggml_tensor* t_c = ggml_new_tensor_1d(tctx, GGML_TYPE_F32, ncnt);
+        ggml_set_name(t_c, (name + ".counts").c_str());
+        t_c->data = counts_f32_backing.back().data();
+        gguf_add_tensor(gctx, t_c);
+    }
+
+    if (!gguf_write_to_file(gctx, out_path.c_str(), false)) {
+        throw std::runtime_error("Failed writing GGUF imatrix to: " + out_path);
+    }
+
+    ImatrixCollectResult res;
+    res.n_tensors = col.stats.size();
+    res.n_moe_tensors = n_moe;
+    res.chunks_processed = n_chunks;
+    res.ppl = (nll_cnt > 0) ? std::exp(nll_sum / static_cast<double>(nll_cnt)) : 0.0;
+    return res;
+}
+
+PerplexityEvalResult LlamaEngine::evaluate_perplexity(
+    const std::string& text,
+    int32_t chunk_size,
+    int32_t max_chunks,
+    const std::string& save_logits_path,
+    const std::string& ref_logits_path) const {
+    if (!model_ || !vocab_) {
+        throw std::runtime_error("LlamaEngine model is not loaded");
+    }
+    if (chunk_size < 16) {
+        throw std::runtime_error("ppl chunk_size must be >= 16");
+    }
+    const std::vector<uint32_t> tokens = tokenize(text, true);
+    if (tokens.size() < static_cast<size_t>(chunk_size)) {
+        throw std::runtime_error(
+            "Evaluation text tokenized to " + std::to_string(tokens.size()) +
+            " tokens, which is fewer than chunk_size=" + std::to_string(chunk_size));
+    }
+    const int32_t total_chunks = static_cast<int32_t>(tokens.size() / static_cast<size_t>(chunk_size));
+    const int32_t n_chunks = (max_chunks > 0) ? std::min(total_chunks, max_chunks) : total_chunks;
+    const int32_t eval_start = chunk_size / 2;
+    const uint64_t expected_eval_toks =
+        static_cast<uint64_t>(n_chunks) * static_cast<uint64_t>(chunk_size - 1 - eval_start);
+
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
+    if (n_vocab <= 0) {
+        throw std::runtime_error("Invalid vocabulary size for perplexity evaluation");
+    }
+
+    std::ofstream save_f;
+    if (!save_logits_path.empty()) {
+        save_f.open(save_logits_path, std::ios::binary | std::ios::trunc);
+        if (!save_f) {
+            throw std::runtime_error("Failed to open save-logits path for writing: " + save_logits_path);
+        }
+        const char magic[8] = {'P', 'H', 'L', 'G', '0', '0', '0', '1'};
+        const uint32_t uv = static_cast<uint32_t>(n_vocab);
+        save_f.write(magic, 8);
+        save_f.write(reinterpret_cast<const char*>(&uv), sizeof(uv));
+        save_f.write(reinterpret_cast<const char*>(&expected_eval_toks), sizeof(expected_eval_toks));
+    }
+
+    std::ifstream ref_f;
+    if (!ref_logits_path.empty()) {
+        ref_f.open(ref_logits_path, std::ios::binary);
+        if (!ref_f) {
+            throw std::runtime_error("Failed to open ref-logits path for reading: " + ref_logits_path);
+        }
+        char magic[8] = {};
+        uint32_t ref_v = 0;
+        uint64_t ref_n = 0;
+        ref_f.read(magic, 8);
+        ref_f.read(reinterpret_cast<char*>(&ref_v), sizeof(ref_v));
+        ref_f.read(reinterpret_cast<char*>(&ref_n), sizeof(ref_n));
+        if (!ref_f || std::memcmp(magic, "PHLG0001", 8) != 0) {
+            throw std::runtime_error("Invalid PHLG0001 header in ref-logits: " + ref_logits_path);
+        }
+        if (ref_v != static_cast<uint32_t>(n_vocab)) {
+            throw std::runtime_error("ref-logits vocab size mismatch");
+        }
+        if (ref_n < expected_eval_toks) {
+            throw std::runtime_error("ref-logits contains fewer evaluated tokens than requested");
+        }
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = static_cast<uint32_t>(chunk_size);
+    cp.n_batch = static_cast<uint32_t>(chunk_size);
+    cp.n_ubatch = static_cast<uint32_t>(chunk_size);
+    cp.n_seq_max = 1;
+    cp.n_outputs_max = chunk_size;
+    cp.n_outputs_max_per_seq = chunk_size;
+    cp.n_threads = static_cast<int32_t>(effective_threads_);
+    cp.n_threads_batch = static_cast<int32_t>(effective_threads_);
+    cp.flash_attn_type =
+        (opts_.flash_attn || ggml_is_quantized(static_cast<ggml_type>(effective_type_v_)))
+            ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+            : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cp.type_k = static_cast<ggml_type>(effective_type_k_);
+    cp.type_v = static_cast<ggml_type>(effective_type_v_);
+    cp.no_perf = true;
+    cp.offload_kqv = (effective_gpu_layers_ > 0);
+    cp.op_offload = (effective_gpu_layers_ > 0);
+    cp.kv_unified = false;
+
+    llama_context* ectx = llama_init_from_model(model_, cp);
+    if (!ectx) {
+        throw std::runtime_error("Failed to create dedicated context for perplexity evaluation");
+    }
+    struct CtxGuard {
+        llama_context* c = nullptr;
+        llama_batch_ext* b = nullptr;
+        ~CtxGuard() {
+            if (b) llama_batch_ext_free(b);
+            if (c) llama_free(c);
+        }
+    } guard{ectx, nullptr};
+    guard.b = llama_batch_ext_init(ectx);
+    if (!guard.b) {
+        throw std::runtime_error("Failed to allocate llama_batch_ext for perplexity evaluation");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<float> log_p(static_cast<size_t>(n_vocab));
+    std::vector<float> ref_log_p(ref_f.is_open() ? static_cast<size_t>(n_vocab) : 0);
+    double nll_sum = 0.0;
+    double kld_sum = 0.0;
+    size_t top1_hits = 0;
+    size_t eval_count = 0;
+
+    for (int32_t ci = 0; ci < n_chunks; ++ci) {
+        llama_memory_clear(llama_get_memory(ectx), true);
+        llama_batch_ext_clear(guard.b);
+        const size_t base = static_cast<size_t>(ci) * static_cast<size_t>(chunk_size);
+        for (int32_t j = 0; j < chunk_size; ++j) {
+            const int32_t bi = llama_batch_ext_add_token(
+                guard.b, 0, static_cast<llama_token>(tokens[base + static_cast<size_t>(j)]));
+            if (bi < 0) {
+                throw std::runtime_error("llama_batch_ext_add_token failed during perplexity evaluation");
+            }
+            llama_pos pa[4] = {static_cast<llama_pos>(j), static_cast<llama_pos>(j), static_cast<llama_pos>(j), 0};
+            llama_batch_ext_set_pos(guard.b, bi, pa);
+            const bool want_logits = (j >= eval_start && j + 1 < chunk_size);
+            llama_batch_ext_set_output_logits(guard.b, bi, want_logits);
+        }
+        if (llama_process(ectx, LLAMA_PROCESS_TYPE_DECODE, guard.b) != 0) {
+            throw std::runtime_error("llama_process failed during perplexity evaluation at chunk " + std::to_string(ci));
+        }
+
+        for (int32_t j = eval_start; j + 1 < chunk_size; ++j) {
+            const float* logits = llama_get_logits_ith(ectx, j);
+            const int32_t target = static_cast<int32_t>(tokens[base + static_cast<size_t>(j + 1)]);
+            if (!logits || target < 0 || target >= n_vocab) {
+                throw std::runtime_error("Invalid logits pointer or target token id in perplexity evaluation");
+            }
+            float max_l = -1e30f;
+            int32_t argmax_q = 0;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                if (logits[v] > max_l) {
+                    max_l = logits[v];
+                    argmax_q = v;
+                }
+            }
+            double sum_exp = 0.0;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                sum_exp += std::exp(static_cast<double>(logits[v] - max_l));
+            }
+            const float lse_shift = max_l + static_cast<float>(std::log(std::max(sum_exp, 1e-30)));
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                log_p[static_cast<size_t>(v)] = logits[v] - lse_shift;
+            }
+            nll_sum += static_cast<double>(-log_p[static_cast<size_t>(target)]);
+
+            if (save_f.is_open()) {
+                save_f.write(reinterpret_cast<const char*>(log_p.data()),
+                             static_cast<std::streamsize>(static_cast<size_t>(n_vocab) * sizeof(float)));
+            }
+            if (ref_f.is_open()) {
+                ref_f.read(reinterpret_cast<char*>(ref_log_p.data()),
+                           static_cast<std::streamsize>(static_cast<size_t>(n_vocab) * sizeof(float)));
+                if (!ref_f) {
+                    throw std::runtime_error("Unexpected EOF reading ref-logits");
+                }
+                double kld = 0.0;
+                float best_r = -1e30f;
+                int32_t argmax_r = 0;
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    const float rl = ref_log_p[static_cast<size_t>(v)];
+                    if (rl > best_r) {
+                        best_r = rl;
+                        argmax_r = v;
+                    }
+                    const double rp = std::exp(static_cast<double>(rl));
+                    kld += rp * (static_cast<double>(rl) - static_cast<double>(log_p[static_cast<size_t>(v)]));
+                }
+                kld_sum += std::max(0.0, kld);
+                if (argmax_r == argmax_q) ++top1_hits;
+            }
+            ++eval_count;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    PerplexityEvalResult res;
+    res.evaluated_tokens = eval_count;
+    res.chunks_processed = n_chunks;
+    res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+    if (eval_count > 0) {
+        res.mean_nll = nll_sum / static_cast<double>(eval_count);
+        res.ppl = std::exp(res.mean_nll);
+        if (ref_f.is_open()) {
+            res.mean_kld = kld_sum / static_cast<double>(eval_count);
+            res.top1_match_pct = (static_cast<double>(top1_hits) * 100.0) / static_cast<double>(eval_count);
+        }
+    }
+    return res;
+}
+
 #else
 
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
@@ -10606,6 +11158,14 @@ void LlamaEngine::request_shutdown() {}
 void LlamaEngine::clear_prefix_cache() const {}
 void LlamaEngine::cancel_active_requests() const {}
 size_t LlamaEngine::radix_cache_entry_count() const { return 0; }
+ImatrixCollectResult LlamaEngine::collect_imatrix_to_gguf(
+    const std::string&, const std::string&, const std::string&, int32_t, int32_t) const {
+    throw std::runtime_error("Phollama imatrix requires llama.cpp backend");
+}
+PerplexityEvalResult LlamaEngine::evaluate_perplexity(
+    const std::string&, int32_t, int32_t, const std::string&, const std::string&) const {
+    throw std::runtime_error("Phollama ppl requires llama.cpp backend");
+}
 
 #endif
 

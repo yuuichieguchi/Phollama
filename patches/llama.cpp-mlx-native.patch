@@ -17384,7 +17384,7 @@ index 17d2c03..142d6fc 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 2dbca03..6ea223b 100644
+index 2dbca03..7a6d173 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,5 +1,6 @@
@@ -17394,7 +17394,7 @@ index 2dbca03..6ea223b 100644
  #include "llama-ext.h"
  #include "llama-graph.h"
  #include "llama-impl.h"
-@@ -11,12 +12,17 @@
+@@ -11,12 +12,18 @@
  
  #include <algorithm>
  #include <array>
@@ -17403,6 +17403,7 @@ index 2dbca03..6ea223b 100644
  #include <cerrno>
 +#include <chrono>
  #include <cmath>
++#include <cstdint>
  #include <condition_variable>
  #include <cstdio>
  #include <cstdlib>
@@ -17412,7 +17413,7 @@ index 2dbca03..6ea223b 100644
  #include <fstream>
  #include <mutex>
  #include <sstream>
-@@ -27,10 +33,17 @@
+@@ -27,10 +34,17 @@
  #include <vector>
  
  #if defined(__linux__)
@@ -17430,7 +17431,7 @@ index 2dbca03..6ea223b 100644
  #include <unistd.h>
  #elif defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
-@@ -39,10 +52,670 @@
+@@ -39,10 +53,670 @@
  #endif
  #include <windows.h>
  #include <io.h>
@@ -18101,7 +18102,7 @@ index 2dbca03..6ea223b 100644
  // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
  // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
  // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
-@@ -53,14 +726,19 @@ struct moe_cache_lru {
+@@ -53,14 +727,19 @@ struct moe_cache_lru {
      static constexpr float crf_half_life = 128.0f; // tokens
      static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
  
@@ -18125,7 +18126,7 @@ index 2dbca03..6ea223b 100644
  
      // one LRU list per class, the head is the least recently used end
      std::vector<int32_t> prev;    // [n_slots] -1 at the ends
-@@ -69,6 +747,13 @@ struct moe_cache_lru {
+@@ -69,6 +748,13 @@ struct moe_cache_lru {
      int32_t tail[n_class];
      std::vector<int8_t>  list_of; // [n_slots] class list of the slot
      int32_t n_filled = 0;         // slots that hold an expert
@@ -18139,7 +18140,7 @@ index 2dbca03..6ea223b 100644
  
      std::vector<float>   crf;      // [n_layer*n_expert]
      std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
-@@ -80,23 +765,31 @@ struct moe_cache_lru {
+@@ -80,23 +766,31 @@ struct moe_cache_lru {
      std::vector<int32_t> misses;
      std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
  
@@ -18175,7 +18176,7 @@ index 2dbca03..6ea223b 100644
          prev.resize(n_slots);
          next.resize(n_slots);
          for (int32_t s = 0; s < n_slots; ++s) {
-@@ -111,12 +804,25 @@ struct moe_cache_lru {
+@@ -111,12 +805,25 @@ struct moe_cache_lru {
          tail[0] = n_slots - 1;
          list_of.assign(n_slots, 0);
          n_filled = 0;
@@ -18204,7 +18205,7 @@ index 2dbca03..6ea223b 100644
              return;
          }
          if (prev[s] >= 0) {
-@@ -129,6 +835,42 @@ struct moe_cache_lru {
+@@ -129,6 +836,42 @@ struct moe_cache_lru {
          } else {
              tail[from] = prev[s];
          }
@@ -18247,7 +18248,7 @@ index 2dbca03..6ea223b 100644
  
          prev[s] = tail[c];
          next[s] = -1;
-@@ -160,6 +902,11 @@ struct moe_cache_lru {
+@@ -160,6 +903,11 @@ struct moe_cache_lru {
          return std::exp2(-d/crf_half_life);
      }
  
@@ -18259,7 +18260,7 @@ index 2dbca03..6ea223b 100644
      // an unused key gets 1 because crf[key] is 0 prior to first use
      // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
      void use(int32_t il, int32_t key) {
-@@ -203,6 +950,28 @@ struct moe_cache_lru {
+@@ -203,6 +951,28 @@ struct moe_cache_lru {
  
      // the least recently used slot of list c that this plan() does not select, -1 if none
      int32_t candidate(int c, int32_t il) const {
@@ -18288,7 +18289,7 @@ index 2dbca03..6ea223b 100644
          for (int32_t s = head[c]; s >= 0; s = next[s]) {
              if (!is_selected(il, key_of[s])) {
                  return s;
-@@ -212,6 +981,31 @@ struct moe_cache_lru {
+@@ -212,6 +982,31 @@ struct moe_cache_lru {
      }
  
      int32_t victim(int32_t il) const {
@@ -18320,7 +18321,7 @@ index 2dbca03..6ea223b 100644
          int32_t res = -1;
          double res_score = -1.0;
          for (int c = 0; c < n_class; ++c) {
-@@ -223,8 +1017,12 @@ struct moe_cache_lru {
+@@ -223,8 +1018,12 @@ struct moe_cache_lru {
              if (key < 0) {
                  return s; // unused slot
              }
@@ -18335,7 +18336,7 @@ index 2dbca03..6ea223b 100644
              if (score > res_score) {
                  res       = s;
                  res_score = score;
-@@ -245,12 +1043,16 @@ struct moe_cache_lru {
+@@ -245,12 +1044,16 @@ struct moe_cache_lru {
      // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
      // a zero slot is used at most once per token, a miss that does not get one is cached instead
      // returns false if the ids select more distinct experts than there are slots
@@ -18355,7 +18356,7 @@ index 2dbca03..6ea223b 100644
  
          if (++seen_gen == 0) {
              std::fill(seen.begin(), seen.end(), 0);
-@@ -264,7 +1066,7 @@ struct moe_cache_lru {
+@@ -264,7 +1067,7 @@ struct moe_cache_lru {
                  uniq.push_back(ids[i]);
              }
          }
@@ -18364,7 +18365,7 @@ index 2dbca03..6ea223b 100644
              return false;
          }
  
-@@ -276,6 +1078,11 @@ struct moe_cache_lru {
+@@ -276,6 +1079,11 @@ struct moe_cache_lru {
              const int32_t key = make_key(il, e);
              use(il, key);
              if (slots[e] < n_slots) {
@@ -18376,7 +18377,7 @@ index 2dbca03..6ea223b 100644
                  move(slots[e], class_of(key));
                  n_hit++;
              } else {
-@@ -286,73 +1093,183 @@ struct moe_cache_lru {
+@@ -286,73 +1094,183 @@ struct moe_cache_lru {
          // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
          // all misses are used at the same clock, so their CRF compare without decay
          const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
@@ -18594,7 +18595,7 @@ index 2dbca03..6ea223b 100644
      for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
          if (t != nullptr) {
              res.push_back(t);
-@@ -364,6 +1281,71 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_laye
+@@ -364,6 +1282,71 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_laye
      return res;
  }
  
@@ -18666,7 +18667,7 @@ index 2dbca03..6ea223b 100644
  static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b) {
      if (a.size() != b.size()) {
          return false;
-@@ -485,6 +1467,36 @@ static size_t llama_moe_cache_mem_available() {
+@@ -485,6 +1468,36 @@ static size_t llama_moe_cache_mem_available() {
  #endif
  }
  
@@ -18703,7 +18704,7 @@ index 2dbca03..6ea223b 100644
  // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
  // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
  struct moe_cache_reader {
-@@ -493,9 +1505,23 @@ struct moe_cache_reader {
+@@ -493,9 +1506,23 @@ struct moe_cache_reader {
          size_t          offs; // in dst
          const uint8_t * src;  // in a mapping
          size_t          size;
@@ -18727,7 +18728,7 @@ index 2dbca03..6ea223b 100644
      static constexpr size_t  slot_size = 2ull*1024*1024; // per read
      static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
  
-@@ -509,13 +1535,102 @@ struct moe_cache_reader {
+@@ -509,13 +1536,102 @@ struct moe_cache_reader {
          const uint8_t * addr;
          size_t size;
          size_t align;
@@ -18830,7 +18831,7 @@ index 2dbca03..6ea223b 100644
          size_t          offs;   // aligned
          size_t          size;   // aligned
          size_t          n_need; // bytes that must be read, less than size at the end of the file
-@@ -526,6 +1641,16 @@ struct moe_cache_reader {
+@@ -526,6 +1642,16 @@ struct moe_cache_reader {
          const uint8_t * src;
          size_t          skew;   // of src in buf
          size_t          n;      // bytes uploaded
@@ -18847,7 +18848,7 @@ index 2dbca03..6ea223b 100644
      };
  
      struct slot {
-@@ -534,16 +1659,84 @@ struct moe_cache_reader {
+@@ -534,16 +1660,84 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -18934,7 +18935,7 @@ index 2dbca03..6ea223b 100644
  
      // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
      std::vector<std::thread> workers;
-@@ -552,1472 +1745,7308 @@ struct moe_cache_reader {
+@@ -552,1472 +1746,7308 @@ struct moe_cache_reader {
      std::condition_variable cv_done;
      std::vector<piece>   pieces;
      std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
@@ -21674,7 +21675,7 @@ index 2dbca03..6ea223b 100644
 +                                        if (!sqe) break;
 +                                        const uring_req & ur = ureqs[ubase + k];
 +                                        io_uring_prep_read(sqe, phmc_fd, pieces[ur.piece_idx].buf, (unsigned) ur.rec_aligned, (__u64) ur.off);
-+                                        io_uring_sqe_set_data64(sqe, (__u64) (ubase + k));
++                                        io_uring_sqe_set_data(sqe, reinterpret_cast<void *>(static_cast<uintptr_t>(ubase + k)));
 +                                        submitted++;
 +                                    }
 +                                    if (submitted == 0) break;
@@ -21682,7 +21683,7 @@ index 2dbca03..6ea223b 100644
 +                                    for (size_t c = 0; c < submitted; ++c) {
 +                                        struct io_uring_cqe * cqe = nullptr;
 +                                        if (io_uring_wait_cqe(&uring_ring, &cqe) == 0 && cqe != nullptr) {
-+                                            const size_t ui = (size_t) io_uring_cqe_get_data64(cqe);
++                                            const size_t ui = static_cast<size_t>(reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqe)));
 +                                            const int res = cqe->res;
 +                                            io_uring_cqe_seen(&uring_ring, cqe);
 +                                            if (ui < ureqs.size()) {
@@ -27447,7 +27448,7 @@ index 2dbca03..6ea223b 100644
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
                  cpu_map[e] = -1;
-@@ -2029,29 +9058,284 @@ struct llama_moe_cache::impl {
+@@ -2029,29 +9059,284 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -27736,7 +27737,7 @@ index 2dbca03..6ea223b 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -2063,21 +9347,274 @@ struct llama_moe_cache::impl {
+@@ -2063,21 +9348,274 @@ struct llama_moe_cache::impl {
                  i += n;
              }
          }
@@ -28013,7 +28014,7 @@ index 2dbca03..6ea223b 100644
          return true;
      }
  
-@@ -2353,6 +9890,26 @@ struct llama_moe_cache::impl {
+@@ -2353,6 +9891,26 @@ struct llama_moe_cache::impl {
          }
      }
  
@@ -28040,7 +28041,7 @@ index 2dbca03..6ea223b 100644
      void log_stats() const {
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
-@@ -2367,15 +9924,51 @@ struct llama_moe_cache::impl {
+@@ -2367,15 +9925,51 @@ struct llama_moe_cache::impl {
          if (stats_copy.hits > 0) {
              LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
          }
@@ -28093,7 +28094,7 @@ index 2dbca03..6ea223b 100644
      }
  };
  
-@@ -2388,8 +9981,10 @@ llama_moe_cache::~llama_moe_cache() = default;
+@@ -2388,8 +9982,10 @@ llama_moe_cache::~llama_moe_cache() = default;
  bool llama_moe_cache::required(const llama_model & model) {
      for (const auto & layer : model.layers) {
          const auto experts = llama_moe_cache_layer_experts(layer);
@@ -28106,7 +28107,7 @@ index 2dbca03..6ea223b 100644
          }
      }
      return false;
-@@ -2415,7 +10010,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2415,7 +10011,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
  
      bool needs_cache = false;
      for (const ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
@@ -28115,7 +28116,7 @@ index 2dbca03..6ea223b 100644
      }
      auto skip = [&]() -> llama_moe_cache_lookup {
          if (needs_cache) {
-@@ -2432,14 +10027,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2432,14 +10028,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
      }
  
@@ -28140,7 +28141,7 @@ index 2dbca03..6ea223b 100644
      if (slot_map == nullptr) {
          return skip();
      }
-@@ -2524,6 +10127,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2524,6 +10128,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      g.cb(slots, "ffn_moe_slots", il);
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -28148,7 +28149,7 @@ index 2dbca03..6ea223b 100644
  
      // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
      ggml_build_forward_expand(g.gf, slots);
-@@ -2535,7 +10139,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2535,7 +10140,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -28168,7 +28169,7 @@ index 2dbca03..6ea223b 100644
  }
  
  ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-@@ -2564,8 +10179,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -2564,8 +10180,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -28180,7 +28181,7 @@ index 2dbca03..6ea223b 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-@@ -2576,13 +10192,41 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -2576,13 +10193,41 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
      if (!pimpl->reader || pimpl->pins.has(w)) {
          return false;
      }
@@ -28224,7 +28225,7 @@ index 2dbca03..6ea223b 100644
          pimpl->uploads.clear();
      }
  }
-@@ -2603,6 +10247,10 @@ bool llama_moe_cache::borrow_active() const {
+@@ -2603,6 +10248,10 @@ bool llama_moe_cache::borrow_active() const {
      return pimpl->borrow_active();
  }
  
@@ -28235,7 +28236,7 @@ index 2dbca03..6ea223b 100644
  void llama_moe_cache::borrow_invalidate() {
      for (auto & d : pimpl->devices) {
          d.borrow.buf = nullptr;
-@@ -2628,6 +10276,294 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
+@@ -2628,6 +10277,294 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
      return res;
  }
  
@@ -28530,7 +28531,7 @@ index 2dbca03..6ea223b 100644
  std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
-@@ -2645,3 +10581,68 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+@@ -2645,3 +10582,68 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
      }
      return res;
  }

@@ -39,6 +39,23 @@ struct TokenProb {
     float p = 0.0f;
 };
 
+struct ImatrixCollectResult {
+    size_t n_tensors = 0;
+    size_t n_moe_tensors = 0;
+    int32_t chunks_processed = 0;
+    double ppl = 0.0;
+};
+
+struct PerplexityEvalResult {
+    double ppl = 0.0;
+    double mean_nll = 0.0;
+    double mean_kld = -1.0;
+    double top1_match_pct = -1.0;
+    size_t evaluated_tokens = 0;
+    int32_t chunks_processed = 0;
+    double elapsed_sec = 0.0;
+};
+
 class LlamaEngine final : public InferenceEngine {
 public:
     explicit LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts = {});
@@ -85,6 +102,20 @@ public:
     std::string inspect_report() const override;
     JsonObject kv_runtime_stats_json() const;
     EngineTelemetry telemetry_snapshot() const override;
+
+    ImatrixCollectResult collect_imatrix_to_gguf(
+        const std::string& text,
+        const std::string& out_path,
+        const std::string& dataset_label,
+        int32_t chunk_size = 512,
+        int32_t max_chunks = 0) const;
+
+    PerplexityEvalResult evaluate_perplexity(
+        const std::string& text,
+        int32_t chunk_size = 512,
+        int32_t max_chunks = 0,
+        const std::string& save_logits_path = "",
+        const std::string& ref_logits_path = "") const;
 
     void request_abort_async_safe() noexcept override;
     void request_shutdown() override;

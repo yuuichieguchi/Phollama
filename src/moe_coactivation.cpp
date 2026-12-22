@@ -1,6 +1,7 @@
 #include "phollama/moe_coactivation.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
@@ -437,7 +438,7 @@ bool read_file_batch_async_or_pread(const std::string& path,
                 const size_t idx = base + k;
                 io_uring_prep_read(sqe, fd, items[idx].dst, static_cast<unsigned>(items[idx].length),
                                    static_cast<__u64>(items[idx].offset));
-                io_uring_sqe_set_data64(sqe, static_cast<__u64>(idx));
+                io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(static_cast<uintptr_t>(idx)));
                 ++submitted;
             }
             if (submitted == 0) {
@@ -448,7 +449,7 @@ bool read_file_batch_async_or_pread(const std::string& path,
             for (size_t completed = 0; completed < submitted; ++completed) {
                 struct io_uring_cqe* cqe = nullptr;
                 if (io_uring_wait_cqe(&ring, &cqe) == 0 && cqe) {
-                    size_t idx = static_cast<size_t>(io_uring_cqe_get_data64(cqe));
+                    size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqe)));
                     int32_t res = cqe->res;
                     io_uring_cqe_seen(&ring, cqe);
                     if (idx < items.size()) {

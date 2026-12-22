@@ -8,6 +8,7 @@
 | --- | --- |
 | 降低受支持 MoE 模型的内存占用 | `--moe-quant auto` 会根据内存选择专家量化方式。`--fast` 还会量化稠密权重。量化可能影响输出质量。 |
 | 基于敏感度的混合精度量化（imatrix / 等效 GSQ-RCO） | `--imatrix <path\|auto\|none>` 支持加载 GGUF imatrix（`.in_sum2`/`.counts`）、传统 `.dat` 或 `.phsp.json` 敏感度配置（自动探测模型目录与 `~/.cache/phollama/imatrix/`，无外部文件时回退至内置配置 `qwen4-35b-a3b`、`deepseek-v4.1-flash`、`nemochonk-nano-95b-a7b`、`qwen3-moe`、`generic-moe`）。使用 `--no-imatrix` 禁用、`--imatrix-auto-fetch` 启用可选远程拉取、`--sensitivity-profile <id\|path>` 覆盖配置、`--moe-bpw <float>` 设置 `--moe-quant mixed` 的目标平均位宽。`.phdc` 与 `PHMC0002` 磁盘缓存键包含 imatrix 指纹以避免冲突。 |
+| 原生 imatrix 校准与 PPL/KLD 评估 | `Phollama imatrix <model> -f <text_file> -o <out.gguf> [--chunk-size <n>] [--chunks <n>]` 会收集各张量（含 MoE 专家投影）的激活统计并保存为 GGUF imatrix 文件。`Phollama ppl <model> -f <text_file> [--chunk-size <n>] [--chunks <n>] [--save-logits <path>] [--ref-logits <path>] [--json]` 用于测量困惑度、全词表 KL 散度（对比 `PHLG0001` 参考 logits）与 top-1 一致率。两条命令均支持 `--dense-quant`、`--moe-quant`、`--imatrix`、`--no-imatrix`、`--moe-bpw`、`--sensitivity-profile` 等常用参数。 |
 | 低比特 MoE 防重复默认采样 | 当 `--moe-quant` 为 `q2_k`、`q2_0`、`iq2_s`、`iq2_xs`、`iq2_xxs` 或 `iq1_s`，且模型默认值未启用惩罚与 `min_p` 时，Phollama 会自动应用 `repeat_penalty=1.05`、`presence_penalty=0.6` 与 `min_p=0.05`。显式 CLI 参数或 API 参数始终优先。 |
 | 将专家保留在 CPU 并使用 GPU 缓存 | `--cpu-moe --moe-cache-mib 4096` |
 | 缓存感知的 MoE 路由（实验性） | `--moe-cache-aware` 在大型 MoE 模型上启用带保护的 L1/L2 缓存感知专家路由，同时在边缘层保持精确路由（默认关闭）。 |

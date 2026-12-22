@@ -443,11 +443,24 @@ static void run_all_imatrix_mixed_quant_tests(const std::string& tmp_dir, const 
         vocab_obj["<s>"] = 1;
         vocab_obj["</s>"] = 2;
         vocab_obj["<|im_end|>"] = 3;
-        vocab_obj[" "] = 4;
+        vocab_obj["<|pad|>"] = 4;
+        // Standard GPT-2 byte-to-unicode single-byte alphabet (ids 5..260) so BPE tokenizes ASCII losslessly.
+        uint32_t next_cp = 0x100;
         for (uint32_t b = 0; b < 256; ++b) {
-            char buf[8];
-            std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
-            vocab_obj[std::string(buf)] = static_cast<int64_t>(5 + b);
+            uint32_t cp = 0;
+            if ((b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF)) {
+                cp = b;
+            } else {
+                cp = next_cp++;
+            }
+            std::string tok;
+            if (cp < 0x80) {
+                tok.push_back(static_cast<char>(cp));
+            } else {
+                tok.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                tok.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            vocab_obj[tok] = static_cast<int64_t>(5 + b);
         }
         phollama::JsonArray added_toks;
         {
@@ -460,7 +473,7 @@ static void run_all_imatrix_mixed_quant_tests(const std::string& tmp_dir, const 
         phollama::JsonObject mod_obj;
         mod_obj["type"] = "BPE";
         mod_obj["vocab"] = std::move(vocab_obj);
-        mod_obj["merges"] = phollama::JsonArray{phollama::JsonArray{"<0x48>", "<0x69>"}};
+        mod_obj["merges"] = phollama::JsonArray{phollama::JsonArray{"H", "i"}};
         phollama::JsonObject tok_root;
         tok_root["version"] = "1.0";
         tok_root["model"] = std::move(mod_obj);
@@ -687,6 +700,49 @@ static void run_all_imatrix_mixed_quant_tests(const std::string& tmp_dir, const 
         }
         ::unsetenv("PHOLLAMA_DENSE_CACHE_DIR");
         ::unsetenv("PHOLLAMA_DENSE_CACHE");
+
+        // 6. Native collect_imatrix_to_gguf + evaluate_perplexity (save-logits / ref-logits KLD) E2E
+        {
+            const std::string col_imat_path = tmp_dir + "/native_collected_imatrix.gguf";
+            const std::string ref_logits_path = tmp_dir + "/native_ref_logits.bin";
+            const std::string calib_text =
+                "The transformer architecture uses multi-head attention and mixture of experts layers "
+                "to route each token through specialized feed-forward networks. Calibrating quantization "
+                "scales with real activation statistics protects outlier channels from rounding error. ";
+            phollama::EngineLoadOptions oc;
+            oc.n_parallel = 1;
+            oc.context_size = 64;
+            oc.n_batch = 64;
+            oc.moe_quant = "none";
+            oc.persist_kv_cache = false;
+            auto eng_c = std::make_unique<phollama::LlamaEngine>(moe6_dir, oc);
+            const auto cres = eng_c->collect_imatrix_to_gguf(calib_text, col_imat_path, "toy-calib", 32, 2);
+            CHECK(cres.chunks_processed == 2);
+            CHECK(cres.n_tensors > 0);
+            CHECK(cres.n_moe_tensors >= 12);
+            CHECK(cres.ppl > 0.0 && std::isfinite(cres.ppl));
+
+            phollama::ImatrixBundle reloaded;
+            std::string rerr;
+            CHECK(phollama::load_imatrix_file(col_imat_path, reloaded, &rerr));
+            CHECK(reloaded.source_kind == phollama::ImatrixSourceKind::ExternalGguf);
+            CHECK(reloaded.entries.size() == cres.n_tensors);
+
+            const auto pref = eng_c->evaluate_perplexity(calib_text, 32, 2, ref_logits_path, "");
+            CHECK(pref.evaluated_tokens == 30);
+            CHECK(pref.ppl > 0.0 && std::isfinite(pref.ppl));
+            CHECK(pref.mean_kld < 0.0);
+
+            const auto pself = eng_c->evaluate_perplexity(calib_text, 32, 2, "", ref_logits_path);
+            CHECK(pself.evaluated_tokens == 30);
+            CHECK(std::abs(pself.ppl - pref.ppl) < 1e-4);
+            CHECK(pself.mean_kld >= 0.0 && pself.mean_kld < 1e-5);
+            CHECK(pself.top1_match_pct > 99.99);
+            std::cout << "  [NativeImatrixPPL] PASS (tensors=" << cres.n_tensors
+                      << ", moe=" << cres.n_moe_tensors
+                      << ", self_kld=" << pself.mean_kld
+                      << ", top1=" << pself.top1_match_pct << "%)\n";
+        }
 
         // 5. CLI & planner JSON verification
         if (!phollama_bin.empty() && std::filesystem::exists(phollama_bin)) {

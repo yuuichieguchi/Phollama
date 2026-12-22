@@ -6,6 +6,7 @@
 #include "phollama/engine.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/json.hpp"
+#include "phollama/llama_engine.hpp"
 #include "phollama/mcp_server.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
@@ -881,6 +882,8 @@ Usage:
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--json] [--save <path.json>] ...
   Phollama bench compare <baseline.json> <candidate.json> [--json]
+  Phollama imatrix <model> -f <text_file> -o <out.gguf> [--chunk-size <n>] [--chunks <n>] [--dense-quant <mode>] [--moe-quant <mode>]
+  Phollama ppl <model> -f <text_file> [--chunk-size <n>] [--chunks <n>] [--save-logits <path>] [--ref-logits <path>] [--dense-quant <mode>] [--moe-quant <mode>]
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>] [--cpu-moe] [--moe-quant <mode>]
                  [--moe-cache-mib <mib>] [--moe-cache-aware] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
@@ -2161,6 +2164,115 @@ int main(int argc, char** argv) {
                     ofs << jstr << "\n";
                 }
                 if (json_out) std::cout << jstr << "\n";
+            }
+            return 0;
+        }
+
+        if (cmd == "imatrix") {
+            std::string model_path;
+            std::string text_path;
+            std::string out_path;
+            int32_t chunk_size = 512;
+            int32_t max_chunks = 0;
+            phollama::EngineLoadOptions lopts;
+            lopts.n_parallel = 1;
+            lopts.persist_kv_cache = false;
+            for (int i = 2; i < argc; ++i) {
+                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                std::string arg = argv[i];
+                if ((arg == "-f" || arg == "--file") && i + 1 < argc) text_path = argv[++i];
+                else if ((arg == "-o" || arg == "--out" || arg == "--output") && i + 1 < argc) out_path = argv[++i];
+                else if (arg == "--chunk-size" && i + 1 < argc) chunk_size = std::stoi(argv[++i]);
+                else if (arg == "--chunks" && i + 1 < argc) max_chunks = std::stoi(argv[++i]);
+                else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+                else if (arg[0] != '-' && model_path.empty()) model_path = arg;
+                else throw std::runtime_error("Unknown argument for imatrix: " + arg);
+            }
+            if (model_path.empty() || text_path.empty() || out_path.empty()) {
+                throw std::runtime_error("Usage: Phollama imatrix <model> -f <text_file> -o <out.gguf> [--chunk-size <n>] [--chunks <n>]");
+            }
+            if (lopts.context_size == 0) lopts.context_size = static_cast<uint32_t>(chunk_size);
+            if (lopts.n_batch == 0) lopts.n_batch = static_cast<uint32_t>(chunk_size);
+            std::ifstream tf(text_path, std::ios::binary);
+            if (!tf) throw std::runtime_error("Failed to open calibration text file: " + text_path);
+            std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+            auto eng = std::make_unique<phollama::LlamaEngine>(model_path, lopts);
+            const std::string ds_label = std::filesystem::path(text_path).filename().string();
+            const auto res = eng->collect_imatrix_to_gguf(text, out_path, ds_label, chunk_size, max_chunks);
+            std::cout << "imatrix saved: " << out_path
+                      << " | tensors=" << res.n_tensors
+                      << " (moe=" << res.n_moe_tensors << ")"
+                      << " | chunks=" << res.chunks_processed
+                      << " | calib_ppl=" << std::fixed << std::setprecision(4) << res.ppl << "\n";
+            return 0;
+        }
+
+        if (cmd == "ppl") {
+            std::string model_path;
+            std::string text_path;
+            std::string save_logits_path;
+            std::string ref_logits_path;
+            int32_t chunk_size = 512;
+            int32_t max_chunks = 0;
+            bool json_out = false;
+            phollama::EngineLoadOptions lopts;
+            lopts.n_parallel = 1;
+            lopts.persist_kv_cache = false;
+            for (int i = 2; i < argc; ++i) {
+                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                std::string arg = argv[i];
+                if ((arg == "-f" || arg == "--file") && i + 1 < argc) text_path = argv[++i];
+                else if (arg == "--chunk-size" && i + 1 < argc) chunk_size = std::stoi(argv[++i]);
+                else if (arg == "--chunks" && i + 1 < argc) max_chunks = std::stoi(argv[++i]);
+                else if (arg == "--save-logits" && i + 1 < argc) save_logits_path = argv[++i];
+                else if (arg == "--ref-logits" && i + 1 < argc) ref_logits_path = argv[++i];
+                else if (arg == "--json") json_out = true;
+                else if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
+                else if (arg[0] != '-' && model_path.empty()) model_path = arg;
+                else throw std::runtime_error("Unknown argument for ppl: " + arg);
+            }
+            if (model_path.empty() || text_path.empty()) {
+                throw std::runtime_error("Usage: Phollama ppl <model> -f <text_file> [--chunk-size <n>] [--chunks <n>] [--save-logits <path>] [--ref-logits <path>] [--json]");
+            }
+            if (lopts.context_size == 0) lopts.context_size = static_cast<uint32_t>(chunk_size);
+            if (lopts.n_batch == 0) lopts.n_batch = static_cast<uint32_t>(chunk_size);
+            std::ifstream tf(text_path, std::ios::binary);
+            if (!tf) throw std::runtime_error("Failed to open evaluation text file: " + text_path);
+            std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+            auto eng = std::make_unique<phollama::LlamaEngine>(model_path, lopts);
+            const auto res = eng->evaluate_perplexity(text, chunk_size, max_chunks, save_logits_path, ref_logits_path);
+            if (json_out) {
+                phollama::JsonObject pj;
+                pj["model"] = eng->metadata().model_name;
+                pj["moe_quant"] = eng->metadata().extra_details.count("moe_quant")
+                    ? eng->metadata().extra_details.at("moe_quant").as_string() : "";
+                pj["dense_quant"] = eng->metadata().extra_details.count("dense_quant")
+                    ? eng->metadata().extra_details.at("dense_quant").as_string() : "";
+                pj["imatrix_source"] = eng->metadata().extra_details.count("imatrix_source")
+                    ? eng->metadata().extra_details.at("imatrix_source").as_string() : "";
+                pj["imatrix_matched_tensors"] = eng->metadata().extra_details.count("imatrix_matched_tensors")
+                    ? eng->metadata().extra_details.at("imatrix_matched_tensors").as_int(0) : 0;
+                pj["moe_effective_bpw"] = eng->metadata().extra_details.count("moe_effective_bpw")
+                    ? eng->metadata().extra_details.at("moe_effective_bpw").as_double(0.0) : 0.0;
+                pj["ppl"] = res.ppl;
+                pj["mean_nll"] = res.mean_nll;
+                pj["mean_kld"] = res.mean_kld;
+                pj["top1_match_pct"] = res.top1_match_pct;
+                pj["evaluated_tokens"] = static_cast<int64_t>(res.evaluated_tokens);
+                pj["chunks"] = static_cast<int64_t>(res.chunks_processed);
+                pj["elapsed_sec"] = res.elapsed_sec;
+                std::cout << phollama::JsonValue(std::move(pj)).dump() << "\n";
+            } else {
+                std::cout << std::fixed << std::setprecision(4)
+                          << "ppl=" << res.ppl
+                          << " | nll=" << res.mean_nll;
+                if (res.mean_kld >= 0.0) {
+                    std::cout << std::setprecision(6) << " | kld=" << res.mean_kld
+                              << std::setprecision(2) << " | top1=" << res.top1_match_pct << "%";
+                }
+                std::cout << " | eval_tok=" << res.evaluated_tokens
+                          << " | chunks=" << res.chunks_processed
+                          << std::setprecision(2) << " | time=" << res.elapsed_sec << "s\n";
             }
             return 0;
         }
