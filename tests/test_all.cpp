@@ -11528,6 +11528,7 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 #include "test_f2_f3_f8.inc"
 #include "test_f4_f5_f6_f7_f9.inc"
 #include "test_cuda_moe_and_flags.inc"
+#include "test_kv_streaming_grow_hadamard.inc"
 
 } // namespace
 
@@ -13086,6 +13087,7 @@ int main(int argc, char** argv) {
     test_decode_tps_excludes_prefill_first_token(tmp_dir);
     run_all_f4_f5_f6_f7_f9_tests(tmp_dir);
     run_all_cuda_moe_and_flags_tests(tmp_dir, argc >= 2 ? argv[1] : "");
+    run_all_kv_streaming_grow_hadamard_tests(tmp_dir, argc >= 2 ? argv[1] : "");
 
     // Comprehensive verification of the new clean-room feature suite
     {

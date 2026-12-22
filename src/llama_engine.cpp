@@ -204,11 +204,11 @@ ggml_type parse_kv_ggml_type(std::string_view name) {
     if (s == "q5_1") return GGML_TYPE_Q5_1;
     if (s == "q5_0") return GGML_TYPE_Q5_0;
     if (s == "q4_1") return GGML_TYPE_Q4_1;
-    if (s == "q4_0" || s == "q4") return GGML_TYPE_Q4_0;
+    if (s == "q4_0" || s == "q4" || s == "hq4_0" || s == "q4_0_h") return GGML_TYPE_Q4_0;
     if (s == "iq4_nl") return GGML_TYPE_IQ4_NL;
     if (s == "f8_e4m3" || s == "fp8") return GGML_TYPE_F8_E4M3;
     throw std::runtime_error("Unsupported KV cache type '" + std::string(name) +
-                             "' (expected f16, f32, bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, or f8_e4m3)");
+                             "' (expected f16, f32, bf16, q8_0, q5_1, q5_0, q4_1, q4_0, hq4_0, iq4_nl, or f8_e4m3)");
 }
 
 llama_load_mode parse_llama_load_mode(std::string_view mode_str, bool use_mmap) {
@@ -1288,6 +1288,23 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         std::string st = std::to_string(opts_.prefill_skip_tail_layers);
         set_env_default("PHOLLAMA_PREFILL_SKIP_TAIL_LAYERS", st.c_str());
     }
+    auto set_env_overwrite = [](const char* k, const char* v) {
+#ifdef _WIN32
+        _putenv_s(k, v);
+#else
+        ::setenv(k, v, 1);
+#endif
+    };
+    const bool req_had_alias =
+        (ascii_lower(opts_.cache_type_k) == "hq4_0" || ascii_lower(opts_.cache_type_k) == "q4_0_h" ||
+         ascii_lower(opts_.cache_type_v) == "hq4_0" || ascii_lower(opts_.cache_type_v) == "q4_0_h");
+    const int32_t eff_kv_hadamard = (opts_.kv_hadamard >= 0) ? opts_.kv_hadamard : (req_had_alias ? 1 : -1);
+    set_env_overwrite("PHOLLAMA_KV_STREAMING", opts_.kv_streaming ? "1" : "0");
+    {
+        const int32_t rl = (opts_.kv_resident_layers >= 0) ? opts_.kv_resident_layers : 0;
+        set_env_overwrite("PHOLLAMA_KV_RESIDENT_LAYERS", std::to_string(rl).c_str());
+    }
+    set_env_overwrite("PHOLLAMA_KV_HADAMARD", std::to_string(eff_kv_hadamard).c_str());
     ensure_llama_backend(opts_.verbose);
 
     auto is_dflash_draft_model_path = [](const std::string& draft_path) -> bool {
@@ -1763,8 +1780,18 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (per_slot_ctx < 32) per_slot_ctx = 32;
 
     uint32_t total_ctx = per_slot_ctx * n_slots_;
+    n_ctx_max_per_slot_ = per_slot_ctx;
+    n_ctx_max_total_ = total_ctx;
     uint32_t target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
     if (target_batch < n_slots_) target_batch = n_slots_;
+    kv_grow_enabled_ = opts_.kv_grow && (total_ctx > 256u);
+    if (kv_grow_enabled_) {
+        const uint32_t req_init_total = opts_.kv_grow_init * n_slots_;
+        if (req_init_total > 0 && req_init_total < target_batch) {
+            target_batch = std::max<uint32_t>(n_slots_, std::min<uint32_t>(req_init_total, 256u));
+        }
+        total_ctx = compute_kv_grow_initial_ctx(n_ctx_max_total_, target_batch, req_init_total);
+    }
 
     const char* env_l1s = std::getenv("PHOLLAMA_SPEC_L1");
     const bool want_l1_spec = (opts_.moe_cache_mib > 0) &&
@@ -1833,7 +1860,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         cp.n_outputs_max_per_seq = cp.n_outputs_max;
         cp.n_threads = static_cast<int32_t>(n_thr);
         cp.n_threads_batch = static_cast<int32_t>(n_thr_batch);
-        bool force_fa = fa || ggml_is_quantized(tv);
+        bool force_fa = fa || ggml_is_quantized(tv) || opts_.kv_streaming;
         cp.flash_attn_type = force_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
         cp.type_k = tk;
         cp.type_v = tv;
@@ -1844,7 +1871,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         cp.offload_kqv = gpu_offload;
         cp.op_offload = gpu_offload;
         cp.kv_unified = true;
-        if (partial_cpu_offload) {
+        if (partial_cpu_offload && !opts_.kv_streaming) {
             cp.cb_eval = &LlamaEngine::prefill_eval_callback_trampoline;
             cp.cb_eval_user_data = &prefill_eval_ctx_;
         }
@@ -2541,9 +2568,25 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
     n_ctx_total_ = llama_n_ctx(ctx_);
     uint32_t ctx_seq = llama_n_ctx_seq(ctx_);
-    n_ctx_per_slot_ = std::min<uint32_t>(
-        (ctx_seq > 0) ? ctx_seq : (n_ctx_total_ / n_slots_),
-        std::max<uint32_t>(32u, per_slot_ctx));
+    if (kv_grow_enabled_) {
+        n_ctx_max_total_ = std::max(n_ctx_max_total_, n_ctx_total_);
+        n_ctx_per_slot_ = std::max<uint32_t>(32u, n_ctx_max_per_slot_);
+    } else {
+        n_ctx_per_slot_ = std::min<uint32_t>(
+            (ctx_seq > 0) ? ctx_seq : (n_ctx_total_ / n_slots_),
+            std::max<uint32_t>(32u, per_slot_ctx));
+    }
+    {
+        llama_kv_runtime_stats kvs{};
+        if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
+            kv_streaming_active_ = kvs.kv_streaming_enabled;
+            kv_resident_layers_actual_ = kvs.kv_resident_layers;
+            kv_streamed_layers_actual_ = kvs.kv_streamed_layers;
+            kv_rot_k_ = kvs.n_rot_k;
+            kv_rot_v_ = kvs.n_rot_v;
+            kv_grow_events_ = kvs.kv_grow_events;
+        }
+    }
     n_batch_ = (draft_is_dflash_family_ || partial_cpu_offload)
                    ? std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_))
                    : llama_n_batch(ctx_);
@@ -2720,6 +2763,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["radix_cache_sequences"] = static_cast<int64_t>(radix_capacity_);
     extra["cache_type_k"] = effective_cache_type_k_str_;
     extra["cache_type_v"] = effective_cache_type_v_str_;
+    extra["kv_streaming"] = kv_streaming_active_;
+    extra["kv_resident_layers"] = static_cast<int64_t>(kv_resident_layers_actual_);
+    extra["kv_streamed_layers"] = static_cast<int64_t>(kv_streamed_layers_actual_);
+    extra["kv_grow"] = kv_grow_enabled_;
+    extra["kv_cur_capacity"] = static_cast<int64_t>(n_ctx_total_);
+    extra["kv_max_capacity"] = static_cast<int64_t>(n_ctx_max_total_);
+    extra["kv_grow_events"] = static_cast<int64_t>(kv_grow_events_);
+    extra["kv_rot_k"] = static_cast<int64_t>(kv_rot_k_);
+    extra["kv_rot_v"] = static_cast<int64_t>(kv_rot_v_);
     extra["continuous_batching"] = (n_slots_ > 1);
     extra["gpu_offload_supported"] = llama_supports_gpu_offload();
     extra["spec_ngram"] = opts_.spec_ngram;
@@ -5313,6 +5365,80 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
     return proposals;
 }
 
+bool LlamaEngine::try_grow_kv_context(uint32_t needed_total_ctx) const {
+    if (!kv_grow_enabled_ || !ctx_ || n_ctx_total_ >= n_ctx_max_total_) {
+        return false;
+    }
+    const uint32_t next_cap = compute_kv_grow_next_ctx(n_ctx_total_, needed_total_ctx, n_ctx_max_total_);
+    if (next_cap <= n_ctx_total_) {
+        return false;
+    }
+    const uint32_t old_cap = n_ctx_total_;
+    if (!llama_context_kv_grow(ctx_, next_cap)) {
+        return false;
+    }
+    n_ctx_total_ = llama_n_ctx(ctx_);
+    {
+        size_t head_dim = (n_head_ > 0 && n_embd_ > 0) ? static_cast<size_t>(n_embd_ / n_head_) : 64u;
+        size_t n_kv_elems = static_cast<size_t>(std::max<int32_t>(1, n_head_kv_)) * head_dim;
+        size_t layers_cnt = static_cast<size_t>(std::max<int32_t>(1, n_layer_));
+        size_t row_k = ggml_row_size(static_cast<ggml_type>(effective_type_k_), static_cast<int64_t>(n_kv_elems));
+        size_t row_v = ggml_row_size(static_cast<ggml_type>(effective_type_v_), static_cast<int64_t>(n_kv_elems));
+        kv_pool_bytes_ = static_cast<size_t>(n_ctx_total_) * layers_cnt * (row_k + row_v);
+    }
+    llama_kv_runtime_stats kvs{};
+    if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
+        kv_grow_events_ = kvs.kv_grow_events;
+    } else {
+        kv_grow_events_++;
+    }
+    {
+        std::lock_guard<std::mutex> tl(telemetry_mutex_);
+        live_telemetry_.kv_bytes = kv_pool_bytes_;
+    }
+    if (!is_quiet_log()) {
+        std::ostringstream oss;
+        oss << "[phollama] KV cache grown: " << old_cap << " -> " << n_ctx_total_
+            << " cells (max=" << n_ctx_max_total_ << ", event #" << kv_grow_events_ << ")\n";
+        if (is_log_capture_enabled()) {
+            push_engine_log(oss.str());
+        } else {
+            std::cerr << oss.str() << std::flush;
+        }
+    }
+    return true;
+}
+
+void LlamaEngine::refresh_kv_runtime_stats_locked() const {
+    if (!ctx_) return;
+    llama_kv_runtime_stats kvs{};
+    if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
+        kv_grow_events_ = kvs.kv_grow_events;
+    }
+}
+
+JsonObject LlamaEngine::kv_runtime_stats_json() const {
+    JsonObject o;
+    llama_kv_runtime_stats kvs{};
+    const bool ok = ctx_ && llama_get_kv_runtime_stats(ctx_, &kvs);
+    o["kv_streaming"] = ok ? kvs.kv_streaming_enabled : kv_streaming_active_;
+    o["kv_resident_layers"] = static_cast<int64_t>(ok ? kvs.kv_resident_layers : kv_resident_layers_actual_);
+    o["kv_streamed_layers"] = static_cast<int64_t>(ok ? kvs.kv_streamed_layers : kv_streamed_layers_actual_);
+    o["kv_grow"] = kv_grow_enabled_;
+    o["kv_cur_capacity"] = static_cast<int64_t>(ok ? kvs.kv_cur_capacity : n_ctx_total_);
+    o["kv_max_capacity"] = static_cast<int64_t>(n_ctx_max_total_);
+    o["kv_grow_events"] = static_cast<int64_t>(ok ? kvs.kv_grow_events : kv_grow_events_);
+    o["n_rot_k"] = static_cast<int64_t>(ok ? kvs.n_rot_k : kv_rot_k_);
+    o["n_rot_v"] = static_cast<int64_t>(ok ? kvs.n_rot_v : kv_rot_v_);
+    o["kv_vram_bytes"] = static_cast<int64_t>(ok ? kvs.kv_vram_bytes : 0);
+    o["kv_host_bytes"] = static_cast<int64_t>(ok ? kvs.kv_host_bytes : 0);
+    o["kv_stage_bytes"] = static_cast<int64_t>(ok ? kvs.kv_stage_bytes : 0);
+    o["kv_stream_h2d_bytes"] = static_cast<int64_t>(ok ? kvs.kv_stream_h2d_bytes : 0);
+    o["kv_stream_d2h_bytes"] = static_cast<int64_t>(ok ? kvs.kv_stream_d2h_bytes : 0);
+    o["kv_stream_calls"] = static_cast<int64_t>(ok ? kvs.kv_stream_calls : 0);
+    return o;
+}
+
 void LlamaEngine::scheduler_loop() const {
     BatchExtGuard batch_guard(ctx_);
     BatchExtGuard draft_batch_guard(draft_ctx_);
@@ -6679,6 +6805,10 @@ void LlamaEngine::scheduler_loop() const {
                 }
                 int32_t rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
                 while (rc == 1) {
+                    if (try_grow_kv_context(n_ctx_total_ + 256u)) {
+                        rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                        continue;
+                    }
                     bool evicted = false;
                     if (sched_locked) {
                         evicted = evict_one_cached_sequence();
@@ -8937,6 +9067,27 @@ void LlamaEngine::scheduler_loop() const {
         const size_t pf_chunk_tok = track_prefill_layers ? plans[0].submitted_tokens.size() : 0;
 
         int32_t rc = 0;
+        if (kv_grow_enabled_ && n_ctx_total_ < n_ctx_max_total_) {
+            uint32_t needed = 0;
+            for (const auto& plan : plans) {
+                const Slot& psl = slots_[plan.slot_idx];
+                const uint32_t end_pos = static_cast<uint32_t>(plan.step_start_pos + plan.submitted_tokens.size());
+                needed = std::max(needed, end_pos + 16u);
+                (void)psl;
+            }
+            uint32_t sum_active = 0;
+            for (const auto& sl : slots_) {
+                if (sl.req) {
+                    sum_active += static_cast<uint32_t>(sl.n_pos);
+                }
+            }
+            sum_active += static_cast<uint32_t>(batch_count) + 16u;
+            needed = std::max(needed, sum_active);
+            if (needed > n_ctx_total_) {
+                try_grow_kv_context(needed);
+            }
+        }
+
         {
             ScopedReqCancelBind bind(&abort_ctx_, active_cancel_guard.get());
             ScopedPrefillProgressBind pf_bind(&prefill_eval_ctx_, track_prefill_layers, pf_slot_id, pf_base_tok, pf_chunk_tok);
@@ -8946,6 +9097,14 @@ void LlamaEngine::scheduler_loop() const {
                 const auto ts1 = std::chrono::steady_clock::now();
                 double submit_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
                 while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
+                    if (try_grow_kv_context(n_ctx_total_ + 256u)) {
+                        const auto tr0 = std::chrono::steady_clock::now();
+                        rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                        submit_ms += std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - tr0)
+                                         .count();
+                        continue;
+                    }
                     bool evicted = false;
                     {
                         std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -8976,6 +9135,10 @@ void LlamaEngine::scheduler_loop() const {
             } else {
                 rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
                 while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
+                    if (try_grow_kv_context(n_ctx_total_ + 256u)) {
+                        rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                        continue;
+                    }
                     // KV pool needed free cells occupied by inactive Radix/idle snapshots: evict LRU and retry!
                     bool evicted = false;
                     {
@@ -10155,7 +10318,23 @@ std::string LlamaEngine::inspect_report() const {
         << ", coactivation=" << (coactivation_tracker_ ? ("on (seeded=" + std::to_string(moe_coactivation_seeded_) + ")") : "off")
         << "\n"
         << "KV Spill Store     : " << (kv_spill_store_ ? kv_spill_store_->spill_dir() : "disabled")
-        << "\n\n";
+        << "\n"
+        << "KV Stream / Grow   : streaming=" << (kv_streaming_active_ ? "on" : "off")
+        << " (resident=" << kv_resident_layers_actual_ << ", streamed=" << kv_streamed_layers_actual_ << ")"
+        << ", grow=" << (kv_grow_enabled_ ? "on" : "off")
+        << " (cap=" << n_ctx_total_ << "/" << n_ctx_max_total_ << ", events=" << kv_grow_events_ << ")"
+        << ", hadamard_rot=k:" << kv_rot_k_ << "/v:" << kv_rot_v_;
+    {
+        llama_kv_runtime_stats kvs{};
+        if (ctx_ && llama_get_kv_runtime_stats(ctx_, &kvs) && kvs.kv_streaming_enabled) {
+            oss << ", vram=" << format_bytes_human(kvs.kv_vram_bytes)
+                << ", host=" << format_bytes_human(kvs.kv_host_bytes)
+                << ", stage=" << format_bytes_human(kvs.kv_stage_bytes)
+                << ", h2d=" << format_bytes_human(kvs.kv_stream_h2d_bytes)
+                << ", d2h=" << format_bytes_human(kvs.kv_stream_d2h_bytes);
+        }
+    }
+    oss << "\n\n";
 
     size_t head_dim = (n_head_ > 0 && n_embd_ > 0) ? static_cast<size_t>(n_embd_ / n_head_) : 64u;
     size_t n_kv_elems = static_cast<size_t>(std::max<int32_t>(1, n_head_kv_)) * head_dim;

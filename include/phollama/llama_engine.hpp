@@ -83,6 +83,7 @@ public:
 #endif
 
     std::string inspect_report() const override;
+    JsonObject kv_runtime_stats_json() const;
     EngineTelemetry telemetry_snapshot() const override;
 
     void request_abort_async_safe() noexcept override;
@@ -354,8 +355,17 @@ private:
 
     std::string chat_template_;
     uint32_t n_slots_ = 1;
-    uint32_t n_ctx_total_ = 0;
+    mutable uint32_t n_ctx_total_ = 0;
     uint32_t n_ctx_per_slot_ = 0;
+    uint32_t n_ctx_max_total_ = 0;
+    uint32_t n_ctx_max_per_slot_ = 0;
+    bool kv_grow_enabled_ = false;
+    mutable uint32_t kv_grow_events_ = 0;
+    bool kv_streaming_active_ = false;
+    int32_t kv_resident_layers_actual_ = 0;
+    int32_t kv_streamed_layers_actual_ = 0;
+    uint32_t kv_rot_k_ = 0;
+    uint32_t kv_rot_v_ = 0;
     uint32_t n_batch_ = 512;
     int32_t n_layer_ = 0;
     int32_t n_embd_ = 0;
@@ -405,7 +415,7 @@ private:
     size_t radix_capacity_ = 0;
     size_t hybrid_radix_capacity_ = 0;
     size_t hybrid_radix_max_bytes_ = 96ULL * 1024ULL * 1024ULL;
-    size_t kv_pool_bytes_ = 0;
+    mutable size_t kv_pool_bytes_ = 0;
     struct AbortContext {
         const std::atomic<bool>* global_abort = nullptr;
         std::atomic<const std::atomic<bool>*> req_cancel{nullptr};
@@ -468,6 +478,8 @@ private:
                               bool is_hybrid_recurrent) const;
     size_t find_prefill_checkpoint_pos(const std::vector<uint32_t>& prompt) const;
 
+    bool try_grow_kv_context(uint32_t needed_total_ctx) const;
+    void refresh_kv_runtime_stats_locked() const;
     void scheduler_loop() const;
     static void build_ple_tail_window(const Slot& sl,
                                       std::vector<int32_t>& ple_window,

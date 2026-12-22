@@ -780,6 +780,79 @@ float compute_adapt_mid_share(float base_share, double occupancy, double hit_rat
     return static_cast<float>(eff);
 }
 
+static uint32_t pad_up_256(uint32_t v) {
+    return (v + 255u) & ~255u;
+}
+
+KvStreamingPlan compute_kv_streaming_plan(bool streaming,
+                                          int32_t req_resident_layers,
+                                          int32_t n_kv_layers,
+                                          uint64_t total_kv_bytes) {
+    KvStreamingPlan plan;
+    if (n_kv_layers <= 0) {
+        return plan;
+    }
+    if (!streaming) {
+        plan.enabled = false;
+        plan.resident_layers = n_kv_layers;
+        plan.streamed_layers = 0;
+        plan.vram_kv_bytes = total_kv_bytes;
+        plan.host_kv_bytes = 0;
+        plan.stage_kv_bytes = 0;
+        return plan;
+    }
+    const int32_t raw_res = (req_resident_layers < 0) ? 0 : req_resident_layers;
+    const int32_t res = std::clamp<int32_t>(raw_res, 0, n_kv_layers);
+    const int32_t str = n_kv_layers - res;
+    const uint64_t per_layer = total_kv_bytes / static_cast<uint64_t>(n_kv_layers);
+    plan.enabled = (str > 0);
+    plan.resident_layers = res;
+    plan.streamed_layers = str;
+    plan.vram_kv_bytes = per_layer * static_cast<uint64_t>(res);
+    plan.host_kv_bytes = (total_kv_bytes > plan.vram_kv_bytes) ? (total_kv_bytes - plan.vram_kv_bytes) : 0;
+    const uint64_t stage_slots = (str > 0) ? static_cast<uint64_t>(std::min<int32_t>(2, str)) : 0;
+    plan.stage_kv_bytes = per_layer * stage_slots;
+    return plan;
+}
+
+uint32_t compute_kv_grow_initial_ctx(uint32_t max_total_ctx,
+                                     uint32_t target_batch,
+                                     uint32_t req_init_total_ctx) {
+    if (max_total_ctx == 0) {
+        return 256u;
+    }
+    const uint32_t max_aligned = (max_total_ctx >= 256u) ? pad_up_256(max_total_ctx) : 256u;
+    const uint32_t min_floor = std::max<uint32_t>(256u, pad_up_256(target_batch));
+    const uint32_t desired = (req_init_total_ctx > 0)
+        ? pad_up_256(req_init_total_ctx)
+        : std::max<uint32_t>(512u, min_floor);
+    const uint32_t clamped = std::max<uint32_t>(min_floor, desired);
+    return std::min<uint32_t>(clamped, max_aligned);
+}
+
+uint32_t compute_kv_grow_next_ctx(uint32_t cur_ctx,
+                                  uint32_t needed_ctx,
+                                  uint32_t max_ctx) {
+    if (max_ctx == 0) {
+        return cur_ctx;
+    }
+    const uint32_t max_aligned = pad_up_256(max_ctx);
+    if (cur_ctx >= max_aligned) {
+        return max_aligned;
+    }
+    const uint32_t need_aligned = (needed_ctx > 0) ? pad_up_256(needed_ctx) : 256u;
+    const uint32_t doubled = (cur_ctx == 0)
+        ? 512u
+        : ((cur_ctx <= max_aligned / 2u) ? pad_up_256(cur_ctx * 2u) : max_aligned);
+    const uint32_t next_sz = std::max<uint32_t>(doubled, need_aligned);
+    const uint32_t bounded = std::min<uint32_t>(next_sz, max_aligned);
+    if (bounded <= cur_ctx) {
+        const uint32_t stepped = (cur_ctx + 256u <= max_aligned) ? (cur_ctx + 256u) : max_aligned;
+        return stepped;
+    }
+    return bounded;
+}
+
 bool is_low_bit_moe_quant(std::string_view moe_quant) {
     size_t b = 0;
     size_t e = moe_quant.size();

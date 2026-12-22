@@ -312,11 +312,17 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--cache-type-k" && i + 1 < argc) {
         lopts.cache_type_k = argv[++i];
+        if (lopts.cache_type_k == "hq4_0" || lopts.cache_type_k == "q4_0_h") {
+            lopts.kv_hadamard = 1;
+        }
         if (explicit_opts) explicit_opts->cache_type_k = true;
         return true;
     }
     if (arg == "--cache-type-v" && i + 1 < argc) {
         lopts.cache_type_v = argv[++i];
+        if (lopts.cache_type_v == "hq4_0" || lopts.cache_type_v == "q4_0_h") {
+            lopts.kv_hadamard = 1;
+        }
         if (explicit_opts) explicit_opts->cache_type_v = true;
         return true;
     }
@@ -609,6 +615,34 @@ bool try_parse_engine_opt(int& i,
         lopts.kv_spill_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
         return true;
     }
+    if (arg == "--kv-streaming") {
+        lopts.kv_streaming = true;
+        return true;
+    }
+    if (arg == "--kv-resident" && i + 1 < argc) {
+        lopts.kv_streaming = true;
+        lopts.kv_resident_layers = std::max(0, std::stoi(argv[++i]));
+        return true;
+    }
+    if (arg == "--kv-grow") {
+        lopts.kv_grow = true;
+        return true;
+    }
+    if (arg == "--kv-grow-init" && i + 1 < argc) {
+        lopts.kv_grow = true;
+        lopts.kv_grow_init = static_cast<uint32_t>(std::max(256, std::stoi(argv[++i])));
+        return true;
+    }
+    if (arg == "--kv-hadamard") {
+        lopts.kv_hadamard = 1;
+        if (!explicit_opts || !explicit_opts->cache_type_k) lopts.cache_type_k = "q4_0";
+        if (!explicit_opts || !explicit_opts->cache_type_v) lopts.cache_type_v = "q4_0";
+        return true;
+    }
+    if (arg == "--no-kv-hadamard") {
+        lopts.kv_hadamard = 0;
+        return true;
+    }
     if (arg == "--moe-adapt-mid") {
         lopts.moe_adapt_mid = true;
         return true;
@@ -790,6 +824,7 @@ Usage:
                  [--tensor-split <f1,f2,...>] [--peer-device] [--pipeline-windows <n>] [--prefill-gpu <id>] [--decode-gpu <id>]
                  [--tier <compact|balanced|ultra>] [--provider <auto|unsloth|official|bartowski|mlx>]
                  [--kv-spill-dir <dir>] [--kv-spill-max-mib <mib>]
+                 [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
                  [--moe-adapt-mid] [--moe-arena-pin-gib <gib>] [--moe-coactivation-path <file.phca>] [--no-moe-coactivation]
                  [--prefill-skip-tail-layers <n>]
                  [--sessions-dir <dir>] [--auto-compact] [--compact-threshold <0.5..0.98>] [--compact-reasoning-effort <off|low|medium|high>]
@@ -808,6 +843,7 @@ Usage:
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>]
                [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>]
+               [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
@@ -818,6 +854,7 @@ Usage:
                [--soft-thinking] [--soft-thinking-topk <1..64>] [--soft-thinking-entropy <f>]
   Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>] [--fast] [--hyper-fast]
+                   [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--json] [--save <path.json>] ...

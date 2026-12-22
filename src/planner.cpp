@@ -30,7 +30,7 @@ double quant_bytes_per_param(const std::string& q) {
 }
 
 double kv_dtype_bytes_per_elem(const std::string& dt) {
-    if (dt == "q4_0" || dt == "q4_1" || dt == "iq4_nl") return 0.56;
+    if (dt == "q4_0" || dt == "hq4_0" || dt == "q4_0_h" || dt == "q4_1" || dt == "iq4_nl") return 0.56;
     if (dt == "q5_0" || dt == "q5_1") return 0.69;
     if (dt == "q8_0" || dt == "f8_e4m3") return 1.06;
     if (dt == "f32") return 4.0;
@@ -115,6 +115,18 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
         static_cast<double>(plan.n_parallel) *
         kv_elems_per_tok * kv_bpp * 0.25);
 
+    plan.kv_streaming = opts.kv_streaming;
+    plan.kv_resident_layers = opts.kv_resident_layers;
+    plan.kv_grow = opts.kv_grow;
+    plan.kv_grow_init = opts.kv_grow_init;
+    plan.kv_hadamard = opts.kv_hadamard;
+    const int32_t est_layers = plan.is_moe ? 32 : 32;
+    const auto kv_plan = compute_kv_streaming_plan(
+        opts.kv_streaming, opts.kv_resident_layers, est_layers, plan.estimated_kv_bytes);
+    plan.estimated_kv_vram_bytes = kv_plan.vram_kv_bytes + kv_plan.stage_kv_bytes;
+    plan.estimated_kv_host_bytes = kv_plan.host_kv_bytes;
+    plan.estimated_kv_stage_bytes = kv_plan.stage_kv_bytes;
+
     if (opts.moe_cache_mib > 0) {
         plan.estimated_moe_cache_bytes = static_cast<uint64_t>(opts.moe_cache_mib) * 1024ULL * 1024ULL;
     } else if (plan.is_moe && opts.cpu_moe) {
@@ -154,6 +166,21 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     if (hw.has_sycl) plan.compatibility_notes.push_back("Intel Arc SYCL backend available.");
     if (hw.has_vulkan) plan.compatibility_notes.push_back("Vulkan backend available.");
     if (plan.io_uring_available) plan.compatibility_notes.push_back("Linux io_uring async I/O enabled.");
+    if (plan.kv_streaming) {
+        plan.compatibility_notes.push_back(
+            "Live KV streaming enabled (resident_layers=" +
+            std::to_string(plan.kv_resident_layers < 0 ? 0 : plan.kv_resident_layers) + ").");
+    }
+    if (plan.kv_grow) {
+        plan.compatibility_notes.push_back(
+            "Dynamic KV growth enabled (init=" +
+            (plan.kv_grow_init > 0 ? std::to_string(plan.kv_grow_init) : std::string("auto")) + ").");
+    }
+    if (plan.kv_hadamard > 0) {
+        plan.compatibility_notes.push_back("Hadamard KV rotation forced on.");
+    } else if (plan.kv_hadamard == 0) {
+        plan.compatibility_notes.push_back("Hadamard KV rotation disabled.");
+    }
     if (!opts.layer_split_spec.empty()) {
         plan.compatibility_notes.push_back("Multi-GPU layer split requested: " + opts.layer_split_spec);
     }
@@ -178,7 +205,11 @@ std::string format_launch_plan_text(const LaunchPlan& p) {
         << "Quantization       : moe=" << p.moe_quant << ", dense=" << p.dense_quant << "\n"
         << "Est. Model Size    : " << fmt_gib(p.weight_bytes) << "\n"
         << "Est. Active RAM    : " << fmt_gib(p.estimated_active_ram_bytes) << "\n"
-        << "Est. KV Cache      : " << fmt_gib(p.estimated_kv_bytes) << "\n"
+        << "Est. KV Cache      : " << fmt_gib(p.estimated_kv_bytes)
+        << (p.kv_streaming ? (" (VRAM " + fmt_gib(p.estimated_kv_vram_bytes) + ", host " + fmt_gib(p.estimated_kv_host_bytes) + ")") : "") << "\n"
+        << "KV Controls        : streaming=" << (p.kv_streaming ? "on" : "off")
+        << ", grow=" << (p.kv_grow ? "on" : "off")
+        << ", hadamard=" << (p.kv_hadamard > 0 ? "on" : (p.kv_hadamard == 0 ? "off" : "auto")) << "\n"
         << "Est. MoE Cache     : " << fmt_gib(p.estimated_moe_cache_bytes) << "\n"
         << "Est. Total Memory  : " << fmt_gib(p.estimated_total_mem_bytes)
         << " / " << fmt_gib(p.total_ram_bytes) << " RAM\n"
@@ -226,6 +257,14 @@ JsonValue launch_plan_to_json(const LaunchPlan& p) {
     o["moe_cache_aware"] = p.moe_cache_aware;
     o["moe_adapt_mid"] = p.moe_adapt_mid;
     o["io_uring_available"] = p.io_uring_available;
+    o["kv_streaming"] = p.kv_streaming;
+    o["kv_resident_layers"] = static_cast<int64_t>(p.kv_resident_layers);
+    o["kv_grow"] = p.kv_grow;
+    o["kv_grow_init"] = static_cast<int64_t>(p.kv_grow_init);
+    o["kv_hadamard"] = static_cast<int64_t>(p.kv_hadamard);
+    o["estimated_kv_vram_bytes"] = static_cast<int64_t>(p.estimated_kv_vram_bytes);
+    o["estimated_kv_host_bytes"] = static_cast<int64_t>(p.estimated_kv_host_bytes);
+    o["estimated_kv_stage_bytes"] = static_cast<int64_t>(p.estimated_kv_stage_bytes);
     o["fit"] = fit_level_to_string(p.fit);
     JsonArray notes;
     for (const auto& n : p.compatibility_notes) notes.emplace_back(n);

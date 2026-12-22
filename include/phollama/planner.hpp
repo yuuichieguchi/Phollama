@@ -43,6 +43,14 @@ struct LaunchPlan {
     bool moe_cache_aware = false;
     bool moe_adapt_mid = false;
     bool io_uring_available = false;
+    bool kv_streaming = false;
+    int32_t kv_resident_layers = -1;
+    bool kv_grow = false;
+    uint32_t kv_grow_init = 0;
+    int32_t kv_hadamard = -1;
+    uint64_t estimated_kv_vram_bytes = 0;
+    uint64_t estimated_kv_host_bytes = 0;
+    uint64_t estimated_kv_stage_bytes = 0;
 
     FitLevel fit = FitLevel::Tight;
     std::vector<std::string> compatibility_notes;

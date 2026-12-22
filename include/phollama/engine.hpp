@@ -451,6 +451,13 @@ struct EngineLoadOptions {
     std::string kv_spill_dir;         // Directory for active evicted session KV snapshots (empty = disabled)
     size_t kv_spill_max_mib = 4096;   // Max disk bytes for KV spill store in MiB
 
+    // Live KV streaming, dynamic KV growth, and Hadamard-rotated Q4 KV
+    bool kv_streaming = false;        // Stream inactive KV layers from pinned host RAM via 2-slot VRAM staging
+    int32_t kv_resident_layers = -1;  // Number of KV layers kept resident in VRAM (-1 = 0 when streaming enabled)
+    bool kv_grow = false;             // Start with compact KV capacity and grow dynamically up to --ctx-size
+    uint32_t kv_grow_init = 0;        // Optional initial per-slot KV capacity for --kv-grow (0 = auto)
+    int32_t kv_hadamard = -1;         // -1 = auto (llama.cpp default), 0 = force off, 1 = force on
+
     // Co-activation expert prefetching & adaptive MoE/prefill controls
     bool moe_adapt_mid = false;              // Adaptive swap tuning at mid VRAM cache occupancy (15-65%)
     float moe_arena_pin_gib = 0.0f;          // Optional pinned RAM arena cap in GiB (0 = default)
@@ -649,6 +656,29 @@ GpuRolePlan resolve_gpu_role_assignment(int32_t prefill_gpu,
 int32_t effective_prefill_skip_tail_layers(int32_t requested, int32_t n_layers);
 size_t compute_pinned_arena_budget_bytes(float requested_gib, size_t total_ram_bytes, size_t avail_ram_bytes);
 float compute_adapt_mid_share(float base_share, double occupancy, double hit_rate_ema);
+
+// Pure invariant helpers for Live KV streaming and dynamic KV growth.
+struct KvStreamingPlan {
+    bool enabled = false;
+    int32_t resident_layers = 0;
+    int32_t streamed_layers = 0;
+    uint64_t vram_kv_bytes = 0;
+    uint64_t host_kv_bytes = 0;
+    uint64_t stage_kv_bytes = 0;
+};
+
+KvStreamingPlan compute_kv_streaming_plan(bool streaming,
+                                          int32_t req_resident_layers,
+                                          int32_t n_kv_layers,
+                                          uint64_t total_kv_bytes);
+
+uint32_t compute_kv_grow_initial_ctx(uint32_t max_total_ctx,
+                                     uint32_t target_batch,
+                                     uint32_t req_init_total_ctx);
+
+uint32_t compute_kv_grow_next_ctx(uint32_t cur_ctx,
+                                  uint32_t needed_ctx,
+                                  uint32_t max_ctx);
 
 // True for aggressive 2-bit / 1-bit MoE quantization modes that are prone to
 // repetition loops when sampling penalties and min_p are left completely disabled.
