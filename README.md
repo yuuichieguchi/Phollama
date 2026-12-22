@@ -29,29 +29,27 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ## Installation
 
-### Desktop App
-
-Download the installer for your platform from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest):
-
-- **macOS (Apple Silicon)**: `.dmg` (open and drag `Phollama.app` to `Applications`)
-- **Windows (x86-64)**: `.exe` Setup installer (CUDA 12 + CPU)
-- **Linux (x86-64)**: `.AppImage` (CUDA 12 + CPU)
-
-### CLI
-
-**macOS (Apple Silicon) & Linux (NVIDIA CUDA / AMD HIP / Intel SYCL):**
+**macOS (Apple Silicon) & Linux (NVIDIA CUDA / AMD HIP / Intel SYCL, aarch64 CUDA):**
 
 ```sh
+# CLI / TUI
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
+
+# Desktop App
+curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | PHOLLAMA_INSTALL_DESKTOP=1 sh
 ```
 
-**Windows (x86-64, CUDA / CPU):**
+**Windows (x86-64, NVIDIA CUDA / CPU):**
 
 ```powershell
+# CLI / TUI
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
+
+# Desktop App
+$env:PHOLLAMA_INSTALL_DESKTOP='1'; irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-For Desktop App install flags, backend overrides, Docker, source builds, and updates, see [Updating and other platforms](docs/en/platforms.md).
+For backend overrides (`PHOLLAMA_BACKEND`), Docker, source builds, platform details, and updates, see [Updating and other platforms](docs/en/platforms.md).
 
 ## Quick Start
 

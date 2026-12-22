@@ -4,9 +4,9 @@
 
 ## Desktop App
 
-ネイティブインストーラーは [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) からダウンロードできます:
+Desktop App を入れる場合は、[インストール](../../README.ja.md#インストール)のコマンドに `PHOLLAMA_INSTALL_DESKTOP=1`（macOS / Linux）または `$env:PHOLLAMA_INSTALL_DESKTOP='1'`（Windows）を付けて実行してください。オフライン環境などの手動取得用に [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) にも各インストーラーを添付しています:
 
-- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（`WKWebView`）。公式リリースは Apple Developer ID Application 証明書（Hardened Runtime 有効）で署名し、Apple Notary Service で公証・ステープル済みです。DMG を開いて `Phollama.app` を `Applications` にドラッグして起動します。メニューバーの `Phollama -> Check for Updates...` で最新リリースを確認でき、`Phollama -> About Phollama` から GitHub リンクを開けます。
+- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（`WKWebView`）。公式リリースは Apple Developer ID Application 証明書（Hardened Runtime 有効）で署名し、Apple Notary Service で公証・ステープル済みです。`install.sh` が DMG をマウントして `Phollama.app` を `Applications` に直接配置します。メニューバーの `Phollama -> Check for Updates...` で最新リリースを確認でき、`Phollama -> About Phollama` から GitHub リンクを開けます。
 - **Windows（x86-64）**: `Phollama-v<VER>-windows-x64-setup.exe`（`WebView2`、未導入時はブラウザフォールバック）。NVIDIA CUDA 12 ランタイム DLL 同梱（ドライバのみ）で自動 CPU フォールバックに対応します。
 - **Linux（x86-64）**: `Phollama-v<VER>-linux-x86_64.AppImage`（`GTK3` + `WebKitGTK`）。NVIDIA CUDA 12 ランタイムライブラリ同梱（ドライバのみ）で自動 CPU フォールバックに対応します。`curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | PHOLLAMA_INSTALL_DESKTOP=1 sh` を実行すると NVIDIA CUDA / AMD ROCm HIP / Intel Arc SYCL を自動判別して対応エンジンと AppImage を同時導入し、`AppRun` が `PATH` 上の同一バージョン `Phollama` を自動利用します。
 

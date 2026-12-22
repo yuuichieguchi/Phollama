@@ -29,29 +29,27 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 ## 安装
 
-### Desktop App
-
-前往 [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) 下载对应平台的安装包：
-
-- **macOS（Apple Silicon）**：`.dmg`（打开后将 `Phollama.app` 拖入 `Applications`）
-- **Windows（x86-64）**：`.exe` 安装包（CUDA 12 / CPU）
-- **Linux（x86-64）**：`.AppImage`（CUDA 12 / CPU）
-
-### CLI
-
-**macOS（Apple Silicon）/ Linux（NVIDIA CUDA / AMD HIP / Intel SYCL）：**
+**macOS（Apple Silicon）/ Linux（NVIDIA CUDA / AMD HIP / Intel SYCL，aarch64 CUDA）：**
 
 ```sh
+# CLI / TUI
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
+
+# Desktop App
+curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | PHOLLAMA_INSTALL_DESKTOP=1 sh
 ```
 
-**Windows（x86-64，CUDA / CPU）：**
+**Windows（x86-64，NVIDIA CUDA / CPU）：**
 
 ```powershell
+# CLI / TUI
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
+
+# Desktop App
+$env:PHOLLAMA_INSTALL_DESKTOP='1'; irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-关于 Desktop App 安装参数、后端指定、Docker、源码构建及更新说明，请参见[更新与其他平台](docs/zh-CN/platforms.md)。
+关于后端指定（`PHOLLAMA_BACKEND`）、Docker、源码构建、各平台详情及更新说明，请参见[更新与其他平台](docs/zh-CN/platforms.md)。
 
 ## 快速上手
 
