@@ -35,7 +35,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 # CLI / TUI
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 
-# Desktop App
+# Desktop App（同时包含 CLI / TUI）
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | PHOLLAMA_INSTALL_DESKTOP=1 sh
 ```
 
@@ -45,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install
 # CLI / TUI
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 
-# Desktop App
+# Desktop App（同时包含 CLI / TUI）
 $env:PHOLLAMA_INSTALL_DESKTOP='1'; irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
