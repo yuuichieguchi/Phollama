@@ -748,6 +748,7 @@ void test_f4_live_interjection(const std::string& tmp_dir) {
         phollama::EngineLoadOptions o;
         o.context_size = 512;
         o.n_parallel = 1;
+        o.persist_kv_cache = false;
         o.enable_kvzip_daemon = false;
         auto eng = phollama::load_engine(gguf_path, o);
         CHECK(eng != nullptr);
@@ -851,6 +852,7 @@ void test_f5_kvzip_and_idle_daemon(const std::string& tmp_dir) {
         o.context_size = 128;
         o.n_parallel = 1;
         o.enable_prefix_cache = true;
+        o.kv_cache_dir = tmp_dir + "/f5_engine_kv";
         o.enable_kvzip_daemon = true;
         o.kvzip_retain_ratio = 0.28f;
         o.kvzip_min_tokens = 48;
@@ -947,6 +949,7 @@ void test_f5_kvzip_and_idle_daemon(const std::string& tmp_dir) {
 void test_f6_code_verifier_and_rewind(const std::string& tmp_dir) {
     std::cout << "[F6] Testing real clang++ -fsyntax-only, Python stdio LSP, and in-turn KV rewind...\n";
 
+#if !defined(_WIN32)
     // 1. Real clang++ verifier on valid, prefix, and broken C++.
     {
         phollama::CodeVerifierOptions opts;
@@ -1020,6 +1023,7 @@ while True:
         CHECK(d2.summary.find("BAD_SYMBOL") != std::string::npos);
         lsp.stop();
     }
+#endif
 
     // 3. HttpServer (stream: true and false) with deterministic scripted engine: broken C++ -> rewind -> fixed C++,
     // confirming zero broken code bytes leak to SSE and code_rewinds >= 1.
@@ -1131,6 +1135,7 @@ while True:
         phollama::EngineLoadOptions o;
         o.context_size = 512;
         o.n_parallel = 1;
+        o.persist_kv_cache = false;
         o.enable_kvzip_daemon = false;
         auto eng = phollama::load_engine(gguf_path, o);
         CHECK(eng != nullptr);
@@ -1208,6 +1213,7 @@ void test_f7_kv_branches(const std::string& tmp_dir) {
     phollama::EngineLoadOptions o;
     o.context_size = 512;
     o.n_parallel = 1;
+    o.persist_kv_cache = false;
     o.enable_prefix_cache = true;
     o.enable_kvzip_daemon = false;
     auto eng = phollama::load_engine(gguf_path, o);
@@ -1284,6 +1290,7 @@ void test_f9_soft_thinking(const std::string& tmp_dir) {
     phollama::EngineLoadOptions o;
     o.context_size = 512;
     o.n_parallel = 1;
+    o.persist_kv_cache = false;
     o.enable_prefix_cache = true;
     o.enable_kvzip_daemon = false;
     auto eng = phollama::load_engine(gguf_path, o);

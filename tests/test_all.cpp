@@ -46,6 +46,7 @@
 
 #include <arpa/inet.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -59,6 +60,7 @@
 #include <functional>
 #include <iostream>
 #include <netinet/in.h>
+#include <queue>
 #include <random>
 #include <signal.h>
 #include <sstream>
@@ -69,6 +71,8 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {

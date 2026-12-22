@@ -2,6 +2,7 @@
 #include "phollama/grammar.hpp"
 #include "phollama/json.hpp"
 #include "phollama/tools.hpp"
+#include "posix_compat.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1008,7 +1009,7 @@ CodeDiagnostic CodeVerifier::verify(const std::string& lang_or_path,
 
     // 3. Write candidate source to scratch file (unlinked unconditionally on scope exit).
     const std::string tmp_path = (fs::temp_directory_path() /
-                                  ("phollama_verify_" + std::to_string(::getpid()) + "_" +
+                                  ("phollama_verify_" + std::to_string(phollama_getpid()) + "_" +
                                    std::to_string(g_tmp_counter.fetch_add(1)) +
                                    temp_ext_for_lang(norm)))
                                      .string();
@@ -1029,9 +1030,18 @@ CodeDiagnostic CodeVerifier::verify(const std::string& lang_or_path,
         argv = opts_.custom_verifier_argv;
         argv.push_back(tmp_path);
     } else if (norm == "cpp") {
-        const std::string exe = find_executable_in_path("clang++");
+        std::string exe = find_executable_in_path("clang++");
+        if (exe.empty()) exe = find_executable_in_path("g++");
         if (exe.empty()) return diag;
-        argv = {exe, "-fsyntax-only", "-std=c++20", "-fno-color-diagnostics", "-fno-caret-diagnostics"};
+        const bool is_clang = (exe.find("clang") != std::string::npos);
+        if (is_clang) {
+            argv = {exe, "-fsyntax-only", "-std=c++20", "-fno-color-diagnostics", "-fno-caret-diagnostics"};
+        } else {
+            argv = {exe, "-fsyntax-only", "-std=c++20", "-fno-diagnostics-color", "-fno-diagnostics-show-caret"};
+        }
+        if (synthetic_suffix_start_line > 0) {
+            argv.push_back("-Wno-return-type");
+        }
         if (!opts_.workdir.empty()) {
             argv.push_back("-I" + opts_.workdir);
             const std::string inc = opts_.workdir + "/include";
@@ -1040,9 +1050,18 @@ CodeDiagnostic CodeVerifier::verify(const std::string& lang_or_path,
         }
         argv.push_back(tmp_path);
     } else if (norm == "c") {
-        const std::string exe = find_executable_in_path("clang");
+        std::string exe = find_executable_in_path("clang");
+        if (exe.empty()) exe = find_executable_in_path("gcc");
         if (exe.empty()) return diag;
-        argv = {exe, "-fsyntax-only", "-fno-color-diagnostics", "-fno-caret-diagnostics"};
+        const bool is_clang = (exe.find("clang") != std::string::npos);
+        if (is_clang) {
+            argv = {exe, "-fsyntax-only", "-fno-color-diagnostics", "-fno-caret-diagnostics"};
+        } else {
+            argv = {exe, "-fsyntax-only", "-fno-diagnostics-color", "-fno-diagnostics-show-caret"};
+        }
+        if (synthetic_suffix_start_line > 0) {
+            argv.push_back("-Wno-return-type");
+        }
         if (!opts_.workdir.empty()) {
             argv.push_back("-I" + opts_.workdir);
         }

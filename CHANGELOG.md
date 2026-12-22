@@ -2,6 +2,28 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.16.0] - 2026-12-22
+
+- **Live `<think>` Interjection & KV Hot-Splice (`POST /v1/interject`, `GET /v1/requests/active`)**:
+  - Added mid-stream `<think>...</think>` steering without cancelling the active SSE stream or recomputing prefix KV cache (`request_id`, `X-Request-Id` header, targeted `POST /v1/cancel`, `409 Conflict` guard after `</think>` unless `allow_outside_think` is set, lazy `<tool_call>` GBNF grammar gating inside `<think>`, and `spliced_tokens` budget accounting).
+  - Updated the embedded Web UI to send live interjections from the single `#prompt` composer via `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows/Linux), rendering applied interjections chronologically as user message bubbles and reconciling any `</think>`-race note back into `#prompt`.
+- **Autonomous Idle-GPU KVzip Compression & Workspace Prewarm Daemon (`POST /v1/kv/compress`, `GET /v1/kv/daemon`)**:
+  - Added attention- and reconstruction-guided query-agnostic KVzip compression across F32, F16, and Q8_0 KV caches (`PHKZ` persistent metadata footers, up to `4x` extended logical context admission on compressed prefixes, `--kvzip-ratio <0.1..1.0>`, `--kvzip-min-tokens <n>`).
+  - Added preemptible idle-GPU background scheduling (`--no-idle-daemon`, `--idle-grace-ms <ms>`) with OS-native workspace watching (macOS `FSEvents`, Linux `inotify`, and polling fallback) for proactive chunk tokenization and modular KV prewarming.
+- **Compiler & LSP In-Turn KV Checkpoint Rollback Regeneration (`--verify-code`)**:
+  - Added statement- and block-boundary KV checkpointing with background compiler checks (`clang++`/`g++ -fsyntax-only`, `clang`/`gcc`, `python3` AST, `node --check`, `tsc --noEmit`, JSON, or `--code-verifier-cmd <cmd>`) and persistent JSON-RPC 2.0 stdio LSP diagnostics (`--lsp-cmd <cmd>`).
+  - Rewinds broken fenced code blocks or `write_file`/`edit_file` tool calls in-turn with diagnostic hints before broken bytes reach SSE (`verify_code`, `--max-code-rewinds <n>`), while staying muted inside `<think>...</think>` reasoning.
+- **Zero-Copy Git-Style KV Context Branching & Squash-Merge API (`/v1/kv/branches`)**:
+  - Added HTTP context-folding endpoints (`GET/POST /v1/kv/branches`, `POST /v1/kv/branches/fork`, `POST /v1/kv/branches/rewind`, `POST /v1/kv/branches/squash-merge`, `DELETE /v1/kv/branches/<id>`, and `X-Phollama-KV-Branch` header) for zero-copy subagent KV prefix forking, intermediate tool-log KV reclamation, and summary squash-merging without parent prefix recomputation.
+- **Training-Free Soft Thinking Continuous Concept Space Reasoning (`--soft-thinking`)**:
+  - Added probability-weighted top-k token embedding mixture feedback inside `<think>...</think>` across `LlamaEngine` and `PhotonEngine` with Shannon entropy Cold-Stop convergence (`soft_thinking`, `--soft-thinking-topk <1..64>`, `--soft-thinking-entropy <f>`) and automatic Radix prefix-cache truncation at the first continuous-embedding divergence point.
+- **Embedded Web UI Thinking Card, Layout Stability & Action Order Polish**:
+  - Collapsed Thinking panels by default with a flicker-free live ~4-line streaming tail preview during active reasoning and clean auto-collapse on completion without WebKit GPU mask repaint artifacts.
+  - Stabilized horizontal layout with symmetric `scrollbar-gutter: stable both-edges` and `minmax(0, 1fr)` grid tracks, unified hover action button order across messages (`Copy`, `Branch`, then `Rewind` on user messages or `Regenerate` on the latest assistant message), added HUD Controls toggles for Soft Thinking and Verify Code, and added `Escape`/backdrop close on the Model Fusion Studio modal.
+- **Cross-Platform Portability, Documentation & CLI Help**:
+  - Added `g++`/`gcc` fallback and `phollama_getpid()` portability in `src/code_verifier.cpp`, explicit STL includes for GCC/MSVC, and hermetic KV cache isolation in the F4/F5/F6/F7/F9 test suite.
+  - Synchronized `README.md`, `README.ja.md`, `README.zh-CN.md`, `docs/{en,ja,zh-CN}/{usage,model-settings}.md`, `docs/ARCHITECTURE.md`, `docs/CODING_AGENTS.md`, and `Phollama --help`.
+
 ## [0.15.0] - 2026-12-22
 
 - **Agentic Acceleration (Entity Grounding, Speculative Read-Only Tools & Modular KV)**:
