@@ -35,8 +35,9 @@ struct InterjectionItem {
 
 inline constexpr std::string_view kLiveInterjectPrefix =
     "[LIVE USER MESSAGE UPDATE - The user sent a new message while you were thinking. "
-    "This is now the user's active request and overrides the original user message "
-    "wherever it changes, corrects, or replaces the question: ";
+    "STOP finalizing any draft reply you already planned: you MUST re-evaluate and directly "
+    "incorporate or answer this latest user message in your final response (it overrides earlier "
+    "details if it changes the question, and adds required new context if it supplements it): ";
 inline constexpr std::string_view kLiveInterjectSuffix = "]";
 
 inline std::string format_live_interjection(std::string_view text) {

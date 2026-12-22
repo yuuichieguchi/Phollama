@@ -453,10 +453,6 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
   cursor:pointer;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;
   color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
 }
-.think-live-tail.has-overflow{
-  -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.28),#000 36%);
-  mask-image:linear-gradient(to bottom,rgba(0,0,0,.28),#000 36%);
-}
 .think-card.is-thinking > details.think:not([open]) + .think-live-tail{display:block}
 
 /* Progress / Typing */
@@ -1921,17 +1917,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     el._rawText = nextText;
   }
 
-  function toggleThinkDetails(card, det, sum, preEl, tailEl, onPersist) {
+  function toggleThinkDetails(card, det, sum, preEl, onPersist) {
     const beforeTop = sum.getBoundingClientRect().top;
     const nextOpen = !det.open;
     det.open = nextOpen;
     card.classList.toggle('is-open', nextOpen);
     if (onPersist) onPersist(nextOpen);
+    const tailEl = card.querySelector(':scope > .think-live-tail');
     if (!nextOpen && tailEl && card.classList.contains('is-thinking')) {
       const fullTxt = (preEl && (typeof preEl._rawText === 'string' ? preEl._rawText : preEl.textContent)) || '';
       syncThinkTextNode(tailEl, sliceThinkTailBuffer(fullTxt));
       tailEl.scrollTop = tailEl.scrollHeight;
-      tailEl.classList.toggle('has-overflow', tailEl.scrollHeight > tailEl.clientHeight + 2);
     }
     const afterTop = sum.getBoundingClientRect().top;
     if (Math.abs(afterTop - beforeTop) > 0.5) {
@@ -1965,36 +1961,48 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         pre.className = 'think-pre';
         det.appendChild(sum);
         det.appendChild(pre);
-        const tail = document.createElement('div');
-        tail.className = 'think-live-tail';
         const persistOpen = open => { if (stateObj) thinkOpenState.set(stateObj, open); };
         sum.addEventListener('click', ev => {
           ev.preventDefault();
-          toggleThinkDetails(card, det, sum, pre, tail, persistOpen);
-        });
-        tail.addEventListener('click', () => {
-          const sel = window.getSelection ? String(window.getSelection()) : '';
-          if (!sel && !det.open) toggleThinkDetails(card, det, sum, pre, tail, persistOpen);
+          toggleThinkDetails(card, det, sum, pre, persistOpen);
         });
         card.appendChild(det);
-        card.appendChild(tail);
         container.insertBefore(card, container.firstChild);
       }
       const det = card.querySelector(':scope > details.think');
+      const sum = det ? det.querySelector('summary') : null;
       const sumHead = det ? det.querySelector('.think-sum-head') : null;
       const preEl = det ? det.querySelector('pre.think-pre') : null;
-      const tailEl = card.querySelector(':scope > .think-live-tail');
+      let tailEl = card.querySelector(':scope > .think-live-tail');
       const isOpen = Boolean(det && det.open);
-      card.classList.toggle('is-thinking', isActivelyThinking);
       card.classList.toggle('is-open', isOpen);
       if (sumHead) sumHead.textContent = (isActivelyThinking ? 'Thinking\u2026 (' : 'Thinking (') + thinkText.length + ' chars)';
       if (preEl) syncThinkTextNode(preEl, thinkText);
-      if (tailEl && isActivelyThinking) {
+      if (isActivelyThinking) {
+        if (!tailEl) {
+          tailEl = document.createElement('div');
+          tailEl.className = 'think-live-tail';
+          const persistOpen = open => { if (stateObj) thinkOpenState.set(stateObj, open); };
+          tailEl.addEventListener('click', () => {
+            const sel = window.getSelection ? String(window.getSelection()) : '';
+            if (!sel && det && !det.open && sum) toggleThinkDetails(card, det, sum, preEl, persistOpen);
+          });
+          card.appendChild(tailEl);
+        }
+        card.classList.add('is-thinking');
         syncThinkTextNode(tailEl, sliceThinkTailBuffer(thinkText));
         if (!isOpen) {
           tailEl.scrollTop = tailEl.scrollHeight;
-          tailEl.classList.toggle('has-overflow', tailEl.scrollHeight > tailEl.clientHeight + 2);
         }
+      } else {
+        if (tailEl) {
+          tailEl.textContent = '';
+          delete tailEl._rawText;
+          // Force in-flow block invalidation before tearing down the live preview so WebKit repaints the full shrunk region.
+          void card.offsetHeight;
+          tailEl.remove();
+        }
+        card.classList.remove('is-thinking');
       }
     } else if (card) {
       card.remove();
@@ -2148,8 +2156,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   const ACT_BRANCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 9v12"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
   const ACT_REGEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
 
-  const LIVE_INTERJECT_PREFIX = '[LIVE USER MESSAGE UPDATE - The user sent a new message while you were thinking. This is now the user\'s active request and overrides the original user message wherever it changes, corrects, or replaces the question: ';
-  const INTERJECT_PREFIXES = [LIVE_INTERJECT_PREFIX, '[User note: '];
+  const LIVE_INTERJECT_PREFIX = '[LIVE USER MESSAGE UPDATE - The user sent a new message while you were thinking. STOP finalizing any draft reply you already planned: you MUST re-evaluate and directly incorporate or answer this latest user message in your final response (it overrides earlier details if it changes the question, and adds required new context if it supplements it): ';
+  const LEGACY_LIVE_INTERJECT_PREFIX = '[LIVE USER MESSAGE UPDATE - The user sent a new message while you were thinking. This is now the user\'s active request and overrides the original user message wherever it changes, corrects, or replaces the question: ';
+  const INTERJECT_PREFIXES = [LIVE_INTERJECT_PREFIX, LEGACY_LIVE_INTERJECT_PREFIX, '[User note: '];
 
   function stripRawInterjectMarkers(s) {
     return String(s || '').replace(/\[LIVE USER MESSAGE UPDATE - [^\]\r\n]*\]\r?\n?/g, '').trim();
@@ -2259,7 +2268,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       pre.textContent = seg.think;
       sum.addEventListener('click', ev => {
         ev.preventDefault();
-        toggleThinkDetails(card, det, sum, pre, null, persistIjOpen);
+        toggleThinkDetails(card, det, sum, pre, persistIjOpen);
       });
       det.appendChild(sum);
       det.appendChild(pre);
@@ -2926,7 +2935,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     if (finalMetrics && finalMetrics.auto_compacted) {
       showToast('Context was automatically compacted for this turn.', 'ok');
     }
-    return {content: accText, reasoning: accReason, tool_calls: getToolList(), meta, finishReason, hitContextLimit};
+    const interjectionsApplied = (finalMetrics && typeof finalMetrics.interjections_applied === 'number')
+      ? finalMetrics.interjections_applied
+      : null;
+    return {content: accText, reasoning: accReason, tool_calls: getToolList(), meta, finishReason, hitContextLimit, interjectionsApplied};
   }
 
   function rejectPendingToolPrompts() {
@@ -3127,6 +3139,26 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+  function reconcileAppliedInterjections(targetEntry, res, restoredSet) {
+    if (!targetEntry || !res || typeof res.interjectionsApplied !== 'number') return;
+    if (!Array.isArray(targetEntry.interjections)) return;
+    if (targetEntry.interjections.length > res.interjectionsApplied) {
+      const missed = targetEntry.interjections.splice(res.interjectionsApplied);
+      const toRestore = missed.filter(txt => {
+        if (!restoredSet) return true;
+        if (restoredSet.has(txt)) return false;
+        restoredSet.add(txt);
+        return true;
+      });
+      if (toRestore.length) {
+        const restoreTxt = toRestore.join('\n');
+        promptEl.value = promptEl.value ? (restoreTxt + '\n' + promptEl.value) : restoreTxt;
+        autoResizePrompt();
+        showToast('Thinking finished right as your note arrived; press Enter to send it next.', 'warn');
+      }
+    }
+  }
+
   async function runCompletion() {
     const th = activeThread();
     sendBtn.style.display = 'none';
@@ -3146,12 +3178,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const a1 = new AbortController(), a2 = new AbortController();
         aborters.push(a1, a2);
         liveThinkTargets = [null, null];
+        const restoredArenaNotes = new Set();
         await Promise.all([
           streamSingle(mA, apiMsgs, (c, r, meta, tcs, lm) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (lm) { entry.a.requestId = lm.requestId; entry.a.thinkClosed = lm.thinkClosed; liveThinkTargets[0] = Object.assign({}, lm, {entry: entry.a}); syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a1, null)
-            .then(res => { liveThinkTargets[0] = null; syncPromptInterjectHint(); Object.assign(entry.a, res); })
+            .then(res => { liveThinkTargets[0] = null; syncPromptInterjectHint(); Object.assign(entry.a, res); reconcileAppliedInterjections(entry.a, res, restoredArenaNotes); })
             .catch(e => { liveThinkTargets[0] = null; syncPromptInterjectHint(); if (e.name === 'AbortError') entry.a.meta = 'Stopped'; else entry.a.content = 'Error: ' + e.message; }),
           streamSingle(mB, apiMsgs, (c, r, meta, tcs, lm) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (lm) { entry.b.requestId = lm.requestId; entry.b.thinkClosed = lm.thinkClosed; liveThinkTargets[1] = Object.assign({}, lm, {entry: entry.b}); syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a2, null)
-            .then(res => { liveThinkTargets[1] = null; syncPromptInterjectHint(); Object.assign(entry.b, res); })
+            .then(res => { liveThinkTargets[1] = null; syncPromptInterjectHint(); Object.assign(entry.b, res); reconcileAppliedInterjections(entry.b, res, restoredArenaNotes); })
             .catch(e => { liveThinkTargets[1] = null; syncPromptInterjectHint(); if (e.name === 'AbortError') entry.b.meta = 'Stopped'; else entry.b.content = 'Error: ' + e.message; })
         ]);
       } else {
@@ -3184,6 +3217,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           liveThinkTargets = [];
           syncPromptInterjectHint();
           Object.assign(entry, res);
+          reconcileAppliedInterjections(entry, res, null);
           const hasNextTools = toolPrefs.enabled && res.tool_calls && res.tool_calls.length > 0;
           if (!hasNextTools) break;
           saveThreads();
