@@ -120,11 +120,11 @@ jobs:
           if [ -n "${CUDA_ARCHS}" ]; then
             BUILD_ARGS+=("--cuda-archs" "${CUDA_ARCHS}")
           fi
-          ./scripts/build-linux-cuda.sh "${BUILD_ARGS[@]}"
+          PHOLLAMA_BUILD_DESKTOP=ON ./scripts/build-linux-cuda.sh "${BUILD_ARGS[@]}"
           ./scripts/package-linux-cuda.sh
 
           cmake --build build/linux-cuda --target PhollamaDesktop -j "$(nproc)"
-          build/linux-cuda/PhollamaDesktop --smoke-test
+          env -u LD_LIBRARY_PATH build/linux-cuda/PhollamaDesktop --smoke-test
           chmod +x scripts/package-desktop-linux.sh
           PHOLLAMA_BUILD_DIR=build/linux-cuda ./scripts/package-desktop-linux.sh
 

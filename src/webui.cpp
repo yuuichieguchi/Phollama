@@ -269,7 +269,8 @@ select:focus,input:focus,textarea:focus{
   font-size:12px;padding:6px 10px;border-radius:9px;
   background:var(--panel2);border-color:transparent;
 }
-#threadSearch::placeholder{color:var(--muted)}
+)HTML";
+    s += R"HTML(#threadSearch::placeholder{color:var(--muted)}
 #threadSearch:focus{background:var(--panel2-hover);border-color:var(--accent)}
 .sidebar-section-label{
   font-size:10.5px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;
@@ -558,7 +559,8 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
 .composer-box textarea:focus{box-shadow:none;border:none}
 .composer-box textarea::placeholder{color:var(--muted)}
 .icon-btn{
-  width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;
+)HTML";
+    s += R"HTML(  width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;
   border-radius:50%;flex-shrink:0;font-size:19px;line-height:1;
   background:transparent;border-color:transparent;color:var(--muted);
 }
@@ -831,7 +833,8 @@ svg.spark{
 .model-row-cat{min-width:80px;text-align:center;font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel2);white-space:nowrap}
 .model-row-act{min-width:98px;height:32px;padding:0 12px;border-radius:8px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 #connectList .tool-head > button{min-width:66px;height:28px;padding:0 10px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center}
-#connectList .tool-item pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+)HTML";
+    s += R"HTML(#connectList .tool-item pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
 .field-label{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--muted);min-width:0}
 .field-label > input,.field-label > select{width:100%}
 .fusion-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted);margin-top:2px}
@@ -1035,7 +1038,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     <section class="preview-pane" id="previewPane">
       <div class="preview-head">
         <span>Live Code Preview</span>
-        <button id="closePreviewBtn" class="sm">Close</button>
+)HTML";
+    s += R"HTML(        <button id="closePreviewBtn" class="sm">Close</button>
       </div>
       <iframe id="previewFrame" sandbox="allow-scripts"></iframe>
     </section>
@@ -1292,7 +1296,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         </div>
         <div id="mcpHttpFields" style="display:grid;gap:6px">
           <input id="mcpUrlInput" placeholder="MCP Endpoint URL (e.g. http://127.0.0.1:3001/mcp)">
-          <textarea id="mcpHeadersInput" rows="2" placeholder='Optional Headers JSON (e.g. {"Authorization": "Bearer ..."})' style="font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
+)HTML";
+    s += R"HTML(          <textarea id="mcpHeadersInput" rows="2" placeholder='Optional Headers JSON (e.g. {"Authorization": "Bearer ..."})' style="font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
         </div>
         <div id="mcpStdioFields" style="display:none;gap:6px">
           <div id="mcpStdioHint" style="font-size:11.5px;color:var(--muted)"></div>
@@ -1727,7 +1732,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  function esc(s) {
+)HTML";
+    s += R"HTML(  function esc(s) {
     return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   }
   // Inline Markdown on text already HTML-escaped by esc().
@@ -2713,7 +2719,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const badge = document.createElement('span');
         badge.className = 'sys-sum-badge';
         badge.textContent = 'Compacted Context';
-        left.appendChild(badge);
+)HTML";
+    s += R"HTML(        left.appendChild(badge);
         if (m.meta) {
           const mp = document.createElement('span');
           mp.className = 'msg-meta';
@@ -3511,7 +3518,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       }
       return;
     }
-    const curH = promptEl.clientHeight || 34;
+)HTML";
+    s += R"HTML(    const curH = promptEl.clientHeight || 34;
     if (curH <= 34 && promptEl.scrollHeight <= 34) return;
     promptEl.style.height = '34px';
     const nextPx = Math.min(180, Math.max(34, promptEl.scrollHeight)) + 'px';
@@ -3838,7 +3846,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('fusionEditBtn').onclick = () => { populateFusionSelects(); $('fusionModal').classList.add('open'); };
   $('fusionOffBtn').onclick = () => { activeLiveFusion = null; updateFusionBar(); };
   $('closeFusionBtn').onclick = () => $('fusionModal').classList.remove('open');
-  $('fusionModal').onclick = e => { if (e.target === $('fusionModal')) $('fusionModal').classList.remove('open'); };
+)HTML";
+    s += R"HTML(  $('fusionModal').onclick = e => { if (e.target === $('fusionModal')) $('fusionModal').classList.remove('open'); };
   $('fusionTabBar').querySelectorAll('button').forEach(btn => {
     btn.onclick = () => {
       $('fusionTabBar').querySelectorAll('button').forEach(b => b.classList.remove('active-tab'));
@@ -4141,7 +4150,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
               if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
             } else if (j.type === 'done') {
               doneEvent = j;
-            } else if (j.type === 'error') {
+)HTML";
+    s += R"HTML(            } else if (j.type === 'error') {
               const err = new Error(j.error || 'Compaction failed');
               if (j.cancelled) err.name = 'AbortError';
               throw err;
@@ -4469,7 +4479,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             $('pullStatusPct').textContent = pct + '%';
             $('pullProgFill').style.width = pct + '%';
           }
-          if (j.status) $('pullStatusLabel').textContent = spec + ' — ' + j.status;
+)HTML";
+    s += R"HTML(          if (j.status) $('pullStatusLabel').textContent = spec + ' — ' + j.status;
         }
       }
       $('pullStatusLabel').textContent = 'Pulled ' + spec + ' (ready!)';
@@ -4705,7 +4716,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  async function finishSetupWizard() {
+)HTML";
+    s += R"HTML(  async function finishSetupWizard() {
     try {
       await fetch('/v1/storage/config', {
         method: 'POST', headers: apiHeaders(),
@@ -4957,7 +4969,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const j = await r.json();
       const hw = j.hardware || {};
       const ramGib = ((hw.total_ram_bytes || 0) / (1024**3)).toFixed(1);
-      $('hwSummary').textContent = `${hw.cpu_brand || hw.os || 'Local'} · ${ramGib} GiB RAM · ${hw.gpu_name || 'CPU'}`;
+)HTML";
+    s += R"HTML(      $('hwSummary').textContent = `${hw.cpu_brand || hw.os || 'Local'} · ${ramGib} GiB RAM · ${hw.gpu_name || 'CPU'}`;
       catalogRecs = j.recommendations || [];
       renderCatalogList();
     } catch (e) {
@@ -5313,7 +5326,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (hr.ok) {
         const hj = await hr.json();
         if (hj.auth_required) $('keyBtn').style.display = '';
-      }
+)HTML";
+    s += R"HTML(      }
       const r = await fetch('/v1/models', {headers: apiHeaders()});
       if (!r.ok) {
         if (r.status === 401) $('keyBtn').style.display = '';
