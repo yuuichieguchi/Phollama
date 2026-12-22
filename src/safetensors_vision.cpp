@@ -2,6 +2,7 @@
 
 #include "phollama/json.hpp"
 #include "phollama/safetensors_gguf.hpp"
+#include "posix_compat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +21,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -1415,8 +1415,12 @@ EmbeddedVisionMaterializeResult materialize_embedded_safetensors_mmproj(
             return res;
         }
     } else {
-        target_path = "/tmp/phollama-mmproj-" + std::to_string(static_cast<unsigned long>(::getpid())) +
-                      "-" + hex64(fp) + ".gguf";
+        std::error_code tec;
+        const fs::path tmp_root = fs::temp_directory_path(tec);
+        const fs::path tmp_base = tec ? fs::path(".") : tmp_root;
+        target_path = (tmp_base / ("phollama-mmproj-" +
+                                   std::to_string(static_cast<unsigned long>(phollama_getpid())) +
+                                   "-" + hex64(fp) + ".gguf")).string();
         res.is_ephemeral = true;
     }
 
@@ -1446,7 +1450,7 @@ EmbeddedVisionMaterializeResult materialize_embedded_safetensors_mmproj(
         return res;
     }
 
-    const std::string tmp_path = target_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+    const std::string tmp_path = target_path + ".tmp." + std::to_string(static_cast<unsigned long>(phollama_getpid()));
     uint64_t written_bytes = 0;
     if (!gw.write(tmp_path, res.error, written_bytes)) {
         std::error_code ec;

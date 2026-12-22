@@ -1,6 +1,7 @@
 #include "phollama/storage_config.hpp"
 
 #include "phollama/disk_cache_guard.hpp"
+#include "posix_compat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,13 +15,13 @@
 #include <set>
 #include <sstream>
 #include <system_error>
-#include <unistd.h>
 
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 
 namespace phollama {
@@ -245,7 +246,7 @@ bool copy_tree_stream(const fs::path& src,
 std::string unique_temp_sibling(const fs::path& dst_path) {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     return dst_path.string() + ".phollama_move_tmp_" +
-           std::to_string(static_cast<unsigned long>(::getpid())) + "_" +
+           std::to_string(static_cast<unsigned long>(phollama_getpid())) + "_" +
            std::to_string(static_cast<long long>(now));
 }
 
