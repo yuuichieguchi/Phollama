@@ -1739,6 +1739,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             if (m.name) out.name = m.name;
             if (m.arguments !== undefined && m.arguments !== '') out.arguments = m.arguments;
             if (m.status) out.status = m.status;
+            if (Array.isArray(m.interjections) && m.interjections.length) out.interjections = m.interjections;
             return out;
           })
         })
@@ -2023,6 +2024,112 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   const ACT_BRANCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 9v12"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
   const ACT_REGEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
 
+  function splitAssistantInterjections(m) {
+    const raw = String((m && m.reasoning) || '');
+    const recorded = (m && Array.isArray(m.interjections))
+      ? m.interjections.map(x => String(x || '').trim()).filter(Boolean)
+      : [];
+    const prefixSegments = [];
+    let pos = 0;
+    let recIdx = 0;
+    while (pos < raw.length) {
+      let bestIdx = -1;
+      let bestEnd = -1;
+      let bestText = '';
+      if (recIdx < recorded.length) {
+        const expected = recorded[recIdx];
+        const marker = '[User note: ' + expected + ']';
+        const litPos = raw.indexOf(marker, pos);
+        if (litPos !== -1) {
+          bestIdx = litPos;
+          bestEnd = litPos + marker.length;
+          if (raw[bestEnd] === '\r' && raw[bestEnd + 1] === '\n') bestEnd += 2;
+          else if (raw[bestEnd] === '\n') bestEnd += 1;
+          bestText = expected;
+          recIdx += 1;
+        }
+      }
+      if (bestIdx === -1) {
+        const re = /\[User note: ([^\r\n]*)\](?:\r?\n|$)/g;
+        re.lastIndex = pos;
+        const match = re.exec(raw);
+        if (match) {
+          bestIdx = match.index;
+          bestEnd = match.index + match[0].length;
+          bestText = (match[1] || '').trim();
+          if (recIdx < recorded.length && recorded[recIdx] === bestText) {
+            recIdx += 1;
+          }
+        }
+      }
+      if (bestIdx === -1) break;
+      const before = raw.slice(pos, bestIdx).trim();
+      if (bestText) {
+        prefixSegments.push({think: before, note: bestText});
+      }
+      pos = bestEnd;
+    }
+    const tailThink = raw.slice(pos).trim();
+    const pendingNotes = recorded.slice(recIdx);
+    for (let i = 0; i < pendingNotes.length; i++) {
+      prefixSegments.push({think: i === 0 ? tailThink : '', note: pendingNotes[i]});
+    }
+    return {
+      prefixSegments,
+      tailThink: pendingNotes.length ? '' : tailThink,
+      allNotes: prefixSegments.map(s => s.note).filter(Boolean)
+    };
+  }
+
+  function appendInterjectSegmentNodes(m, idx, seg, segIdx, totalSegs) {
+)HTML";
+    s += R"HTML(    if (seg.think) {
+      const aEl = document.createElement('div');
+      aEl.className = 'msg assistant msg-interject-pre';
+      aEl.dataset.msgIdx = String(idx);
+      aEl.dataset.msgRole = 'assistant';
+      aEl.dataset.ijSeg = String(segIdx);
+      const head = document.createElement('div');
+      head.className = 'msg-role';
+      const label = document.createElement('span');
+      label.textContent = m.model || 'Phollama';
+      head.appendChild(label);
+      aEl.appendChild(head);
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      renderRichContent(body, '', seg.think, '', false, false, null, m);
+      aEl.appendChild(body);
+      messagesEl.appendChild(aEl);
+    }
+    const uEl = document.createElement('div');
+    uEl.className = 'msg user msg-interject-note';
+    uEl.dataset.msgIdx = String(idx);
+    uEl.dataset.msgRole = 'user';
+    uEl.dataset.ijNote = String(segIdx);
+    const uBody = document.createElement('div');
+    uBody.className = 'msg-body';
+    uBody.textContent = seg.note;
+    uEl.appendChild(uBody);
+    const uActs = document.createElement('div');
+    uActs.className = 'msg-actions';
+    const uCopy = document.createElement('button');
+    uCopy.type = 'button';
+    uCopy.className = 'msg-act-btn';
+    uCopy.title = 'Copy';
+    uCopy.setAttribute('aria-label', 'Copy');
+    uCopy.innerHTML = ACT_COPY_SVG;
+    uCopy.onclick = () => {
+      navigator.clipboard.writeText(seg.note);
+      uCopy.innerHTML = ACT_CHECK_SVG;
+      uCopy.classList.add('copied');
+      setTimeout(() => { uCopy.innerHTML = ACT_COPY_SVG; uCopy.classList.remove('copied'); }, 1400);
+    };
+    uActs.appendChild(uCopy);
+    uEl.appendChild(uActs);
+    messagesEl.appendChild(uEl);
+    void totalSegs;
+  }
+
   function renderMessages(isStreamingUpdate) {
     const th = activeThread();
     const nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
@@ -2033,16 +2140,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const lastEl = messagesEl.lastElementChild;
       if (lastEl && lastEl.dataset.msgIdx === String(lastIdx) && lastEl.dataset.msgRole === m.role) {
         if (m.role === 'assistant') {
-          lastEl.classList.add('streaming');
-          const metaEl = lastEl.querySelector('.msg-meta');
-          if (metaEl) metaEl.textContent = m.meta || '';
-          const bodyEl = lastEl.querySelector(':scope > .msg-body');
-          if (bodyEl) {
-            renderRichContent(bodyEl, m.content || '', m.reasoning || '', m.finishReason || '', true, !!m.hitContextLimit, m.tool_calls, m);
+          const ijSplit = splitAssistantInterjections(m);
+          if (lastEl.dataset.ijCount === String(ijSplit.prefixSegments.length)) {
+            lastEl.classList.add('streaming');
+            const metaEl = lastEl.querySelector('.msg-meta');
+            if (metaEl) metaEl.textContent = m.meta || '';
+            const bodyEl = lastEl.querySelector(':scope > .msg-body');
+            if (bodyEl) {
+              renderRichContent(bodyEl, m.content || '', ijSplit.tailThink, m.finishReason || '', true, !!m.hitContextLimit, m.tool_calls, m);
+            }
+            if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+            else messagesEl.scrollTop = prevScroll;
+            return;
           }
-          if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-          else messagesEl.scrollTop = prevScroll;
-          return;
         }
         if (m.role === 'arena') {
           const cols = lastEl.querySelectorAll(':scope > .arena-col');
@@ -2245,10 +2355,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         messagesEl.appendChild(el);
         return;
       }
+      const ijSplit = (m.role === 'assistant') ? splitAssistantInterjections(m) : null;
+      if (ijSplit && ijSplit.prefixSegments.length) {
+        ijSplit.prefixSegments.forEach((seg, segIdx) => {
+          appendInterjectSegmentNodes(m, idx, seg, segIdx, ijSplit.prefixSegments.length);
+        });
+      }
       const el = document.createElement('div');
       el.className = 'msg ' + m.role;
       el.dataset.msgIdx = String(idx);
       el.dataset.msgRole = m.role;
+      if (ijSplit) el.dataset.ijCount = String(ijSplit.prefixSegments.length);
       const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
       if (streamingMsg && m.role === 'assistant') el.classList.add('streaming');
       if (m.role !== 'user') {
@@ -2279,7 +2396,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           body.appendChild(ig);
         }
       }
-      else renderRichContent(body, m.content || '', m.reasoning || '', m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
+      else renderRichContent(body, m.content || '', ijSplit ? ijSplit.tailThink : (m.reasoning || ''), m.finishReason || '', streamingMsg, !!m.hitContextLimit, m.tool_calls, m);
       el.appendChild(body);
       const actions = document.createElement('div');
       actions.className = 'msg-actions';
@@ -2450,6 +2567,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const out = {role: 'assistant', content: m.content || ''};
         if (idx > lastUserIdx && m.reasoning) {
           out.reasoning_content = m.reasoning;
+        } else if (idx < lastUserIdx) {
+          const ij = splitAssistantInterjections(m);
+          if (ij.allNotes.length) {
+            const noteText = ij.allNotes.map(n => '[User note: ' + n + ']').join('\n');
+            for (let k = msgs.length - 1; k >= 0; k--) {
+              if (msgs[k].role === 'user' || msgs[k].role === 'tool') {
+                if (typeof msgs[k].content === 'string') {
+                  msgs[k].content = msgs[k].content ? (msgs[k].content + '\n' + noteText) : noteText;
+                } else if (Array.isArray(msgs[k].content)) {
+                  msgs[k].content = msgs[k].content.concat([{type: 'text', text: noteText}]);
+                }
+                break;
+              }
+            }
+          }
         }
         if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
           out.tool_calls = m.tool_calls;
@@ -2747,14 +2879,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+  const IS_APPLE_PLATFORM = /Mac|iPhone|iPad|iPod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '');
+  const INTERJECT_SHORTCUT_HINT = IS_APPLE_PLATFORM ? 'Cmd+Enter' : 'Ctrl+Enter';
   let liveThinkTargets = [];
   let interjectInFlight = false;
   function syncPromptInterjectHint() {
     const active = aborters.length > 0 && liveThinkTargets.some(t => t && t.inThink);
-    promptEl.placeholder = active ? 'Thinking… (Ctrl+Enter to interject)' : 'Message Phollama…';
+    promptEl.placeholder = active ? ('Thinking… (' + INTERJECT_SHORTCUT_HINT + ' to interject)') : 'Message Phollama…';
   }
   async function interjectLiveThinking() {
-    const text = promptEl.value.trim();
+)HTML";
+    s += R"HTML(    const text = promptEl.value.trim();
     const targets = liveThinkTargets.filter(t => t && t.inThink);
     if (!text || !aborters.length || !targets.length || interjectInFlight) return;
     interjectInFlight = true;
@@ -2764,10 +2899,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           method: 'POST',
           headers: apiHeaders(),
           body: JSON.stringify({request_id: t.requestId || '', text})
-        }).then(r => r.ok).catch(() => false)
+        }).then(r => ({ok: r.ok, target: t})).catch(() => ({ok: false, target: t}))
       ));
-      if (results.some(Boolean)) {
+      let anyOk = false;
+      results.forEach(res => {
+        if (!res.ok) return;
+        anyOk = true;
+        if (res.target && res.target.entry) {
+          if (!Array.isArray(res.target.entry.interjections)) res.target.entry.interjections = [];
+          res.target.entry.interjections.push(text);
+        }
+      });
+      if (anyOk) {
         clearPromptInput();
+        saveThreads();
+        renderMessages(false);
       }
     } finally {
       interjectInFlight = false;
@@ -2794,10 +2940,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         aborters.push(a1, a2);
         liveThinkTargets = [null, null];
         await Promise.all([
-          streamSingle(mA, apiMsgs, (c, r, meta, tcs, lm) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (lm) { entry.a.requestId = lm.requestId; entry.a.thinkClosed = lm.thinkClosed; liveThinkTargets[0] = lm; syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a1, null)
+          streamSingle(mA, apiMsgs, (c, r, meta, tcs, lm) => { entry.a.content = c; entry.a.reasoning = r; entry.a.meta = meta; entry.a.tool_calls = tcs; if (lm) { entry.a.requestId = lm.requestId; entry.a.thinkClosed = lm.thinkClosed; liveThinkTargets[0] = Object.assign({}, lm, {entry: entry.a}); syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a1, null)
             .then(res => { liveThinkTargets[0] = null; syncPromptInterjectHint(); Object.assign(entry.a, res); })
             .catch(e => { liveThinkTargets[0] = null; syncPromptInterjectHint(); if (e.name === 'AbortError') entry.a.meta = 'Stopped'; else entry.a.content = 'Error: ' + e.message; }),
-          streamSingle(mB, apiMsgs, (c, r, meta, tcs, lm) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (lm) { entry.b.requestId = lm.requestId; entry.b.thinkClosed = lm.thinkClosed; liveThinkTargets[1] = lm; syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a2, null)
+          streamSingle(mB, apiMsgs, (c, r, meta, tcs, lm) => { entry.b.content = c; entry.b.reasoning = r; entry.b.meta = meta; entry.b.tool_calls = tcs; if (lm) { entry.b.requestId = lm.requestId; entry.b.thinkClosed = lm.thinkClosed; liveThinkTargets[1] = Object.assign({}, lm, {entry: entry.b}); syncPromptInterjectHint(); } if (activeThreadId === th.id) renderMessages(true); }, a2, null)
             .then(res => { liveThinkTargets[1] = null; syncPromptInterjectHint(); Object.assign(entry.b, res); })
             .catch(e => { liveThinkTargets[1] = null; syncPromptInterjectHint(); if (e.name === 'AbortError') entry.b.meta = 'Stopped'; else entry.b.content = 'Error: ' + e.message; })
         ]);
@@ -2825,7 +2971,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs, lm) => {
             if (c || r || (tcs && tcs.length)) stopWaitPolling();
             entry.content = c; entry.reasoning = r; entry.meta = meta; entry.tool_calls = tcs;
-            if (lm) { entry.requestId = lm.requestId; entry.thinkClosed = lm.thinkClosed; liveThinkTargets = [lm]; syncPromptInterjectHint(); }
+            if (lm) { entry.requestId = lm.requestId; entry.thinkClosed = lm.thinkClosed; liveThinkTargets = [Object.assign({}, lm, {entry})]; syncPromptInterjectHint(); }
             if (activeThreadId === th.id) renderMessages(true);
           }, ac, toolsPayload);
           liveThinkTargets = [];
@@ -2969,8 +3115,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (!e.isComposing && !imeComposing) pendingPostCompEnter = false;
       return;
     }
-    if (e.shiftKey || e.altKey || e.metaKey) return;
-    if (e.ctrlKey) {
+    if (e.shiftKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey) {
       pendingPostCompEnter = false;
       e.preventDefault();
       if (aborters.length > 0) {
