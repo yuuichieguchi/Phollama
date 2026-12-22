@@ -10582,10 +10582,10 @@ index 741da34..98805e4 100644
  
  void ggml_quantize_init(enum ggml_type type) {
 diff --git a/include/llama.h b/include/llama.h
-index 3fb2bb3..7265da5 100644
+index 3fb2bb3..8dc640d 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -535,6 +535,52 @@ extern "C" {
+@@ -535,6 +535,55 @@ extern "C" {
                                     void * set_tensor_data_ud, // userdata for function
                struct llama_model_params   params);
  
@@ -10625,6 +10625,9 @@ index 3fb2bb3..7265da5 100644
 +        float                                      global_scale;
 +        size_t                                      n_experts;
 +        const struct llama_external_expert_source * experts;
++        const float *                               imatrix;         // NULL if none; n_cols (shared) or n_experts * n_cols (per-expert)
++        size_t                                      imatrix_nfloats;
++        uint64_t                                    imatrix_hash;
 +    };
 +
 +    LLAMA_API struct llama_model * llama_model_load_from_external(
@@ -10638,7 +10641,7 @@ index 3fb2bb3..7265da5 100644
      // Load a model from a file
      // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
      // If the split file name does not follow this pattern, use llama_model_load_from_splits
-@@ -593,6 +639,37 @@ extern "C" {
+@@ -593,6 +642,37 @@ extern "C" {
      LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
      LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
      LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
@@ -10676,7 +10679,7 @@ index 3fb2bb3..7265da5 100644
  
      LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
-@@ -604,6 +681,11 @@ extern "C" {
+@@ -604,6 +684,11 @@ extern "C" {
      LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
@@ -10688,7 +10691,7 @@ index 3fb2bb3..7265da5 100644
      LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
-@@ -796,6 +878,16 @@ extern "C" {
+@@ -796,6 +881,16 @@ extern "C" {
                   llama_pos p0,
                   llama_pos p1);
  
@@ -10705,7 +10708,7 @@ index 3fb2bb3..7265da5 100644
      // Copy all tokens that belong to the specified sequence to another sequence
      // p0 < 0 : [0,  p1]
      // p1 < 0 : [p0, inf)
-@@ -958,6 +1050,23 @@ extern "C" {
+@@ -958,6 +1053,23 @@ extern "C" {
                      llama_seq_id   dest_seq_id,
             llama_state_seq_flags   flags);
  
@@ -10729,7 +10732,7 @@ index 3fb2bb3..7265da5 100644
      //
      // Decoding
      //
-@@ -1771,6 +1880,34 @@ extern "C" {
+@@ -1771,6 +1883,34 @@ extern "C" {
              ggml_opt_epoch_callback   callback_train,
              ggml_opt_epoch_callback   callback_eval);
  
@@ -15456,7 +15459,7 @@ index 6f2645e..522e11d 100644
 -void llama_prefetch(llama_memory_ranges mr);
 +void llama_prefetch(llama_memory_ranges mr, bool track_rss_cap = false);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index d076412..5f87394 100644
+index d076412..8e8b74a 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -547,7 +547,9 @@ llama_model_loader::llama_model_loader(
@@ -15470,7 +15473,7 @@ index d076412..5f87394 100644
          : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
      int trace = 0;
      if (getenv("LLAMA_TRACE")) {
-@@ -800,6 +802,100 @@ llama_model_loader::llama_model_loader(
+@@ -800,6 +802,104 @@ llama_model_loader::llama_model_loader(
      } else {
          get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
          llm_kv = LLM_KV(llm_arch_from_string(arch_name));
@@ -15548,6 +15551,10 @@ index d076412..5f87394 100644
 +                        ei.experts.push_back(std::move(ex));
 +                    }
 +                }
++                if (s.imatrix != nullptr && s.imatrix_nfloats > 0) {
++                    ei.imatrix.assign(s.imatrix, s.imatrix + s.imatrix_nfloats);
++                    ei.imatrix_hash = s.imatrix_hash;
++                }
 +                ei.global_scale = s.global_scale;
 +                ei.meta = meta_t;
 +
@@ -15571,7 +15578,7 @@ index d076412..5f87394 100644
      }
  
      n_kv      = gguf_get_n_kv(metadata);
-@@ -808,7 +904,9 @@ llama_model_loader::llama_model_loader(
+@@ -808,7 +908,9 @@ llama_model_loader::llama_model_loader(
      fver = (enum llama_fver) gguf_get_version(metadata);
  
      LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
@@ -15582,7 +15589,7 @@ index d076412..5f87394 100644
  
      // determine file type based on the number of tensors for each quantization and print meta data
      // TODO: make optional
-@@ -868,7 +966,9 @@ llama_model_loader::llama_model_loader(
+@@ -868,7 +970,9 @@ llama_model_loader::llama_model_loader(
              case GGML_TYPE_NVFP4:   ftype = LLAMA_FTYPE_MOSTLY_NVFP4;   break;
              case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
              case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
@@ -15593,7 +15600,7 @@ index d076412..5f87394 100644
              default:
                  {
                      LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
-@@ -1212,6 +1312,30 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+@@ -1212,6 +1316,30 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
      return true;
  }
  
@@ -15624,7 +15631,7 @@ index d076412..5f87394 100644
  struct ggml_tensor * llama_model_loader::create_tensor(
          const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
          const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-@@ -1227,7 +1351,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1227,7 +1355,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              int max_n_tensors = n_tensors;
              max_n_tensors += 1;                   // duplicated output tensor
              max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
@@ -15633,7 +15640,7 @@ index d076412..5f87394 100644
                  max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
              }
              const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
-@@ -1346,7 +1470,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1346,7 +1474,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                      scale_meta = &user_scale_meta;
                  }
              }
@@ -15642,7 +15649,7 @@ index d076412..5f87394 100644
                  throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
                      tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
              }
-@@ -1361,6 +1485,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1361,6 +1489,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -15659,7 +15666,7 @@ index d076412..5f87394 100644
          if (is_lazy) {
              if (is_matmul_weight) {
                  matmul_weight_bufts[tn.str()] = lazy_read::buft();
-@@ -1390,7 +1524,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1390,7 +1528,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          // check overrides
          if (tensor_buft_overrides) {
              std::string tensor_name = tn.str();
@@ -15672,7 +15679,7 @@ index d076412..5f87394 100644
                  std::regex pattern(overrides->pattern);
                  if (std::regex_search(tensor_name, pattern)) {
                      if (overrides->buft == ggml_backend_cpu_buffer_type()) {
-@@ -1449,7 +1588,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1449,7 +1592,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return buft;
      };
  
@@ -15681,7 +15688,7 @@ index d076412..5f87394 100644
          if (flags & TENSOR_SKIP_IF_VIRTUAL) {
              return nullptr;
          }
-@@ -1500,11 +1639,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1500,11 +1643,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      }
  
      if (flags & TENSOR_READ_LAZY) {
@@ -15706,7 +15713,7 @@ index d076412..5f87394 100644
      if (flags & TENSOR_ALLOW_RESHAPE) {
          for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
              t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
-@@ -1561,6 +1711,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1561,6 +1715,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
              if (!ggml_needs_scale(t->type)) {
                  continue;
              }
@@ -15720,7 +15727,7 @@ index d076412..5f87394 100644
              std::string scale_name = ggml_get_name(t);
              if (scale_name.size() > 7 && scale_name.compare(scale_name.size() - 7, 7, ".weight") == 0) {
                  scale_name.resize(scale_name.size() - 7);
-@@ -1577,7 +1734,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1577,7 +1738,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
          throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
      }
      if (n_created < n_tensors) {
@@ -15729,7 +15736,7 @@ index d076412..5f87394 100644
              throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
          }
          LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
-@@ -1738,7 +1895,7 @@ bool llama_model_loader::load_all_data(
+@@ -1738,7 +1899,7 @@ bool llama_model_loader::load_all_data(
          llama_mlocks * lmlocks,
          llama_progress_callback progress_callback,
          void * progress_callback_user_data) {
@@ -15739,7 +15746,7 @@ index d076412..5f87394 100644
              set_tensor_data(t, set_tensor_data_ud);
          }
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index e2db739..758b391 100644
+index e2db739..ee7b4a1 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -35,6 +35,8 @@ struct llama_model_loader {
@@ -15759,7 +15766,7 @@ index e2db739..758b391 100644
  
          bool any() const {
              return !ranges.empty();
-@@ -126,6 +129,47 @@ struct llama_model_loader {
+@@ -126,6 +129,49 @@ struct llama_model_loader {
      std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
      const llama_model_tensor_buft_override * tensor_buft_overrides;
  
@@ -15796,6 +15803,8 @@ index e2db739..758b391 100644
 +        uint64_t    scale_nbytes = 0;
 +        std::vector<external_shard_info>  shards;
 +        std::vector<external_expert_info> experts;
++        std::vector<float> imatrix;
++        uint64_t      imatrix_hash = 0;
 +        float         global_scale = 0.0f;
 +        ggml_tensor * meta = nullptr;
 +    };
@@ -15807,7 +15816,7 @@ index e2db739..758b391 100644
      gguf_context_ptr metadata_ptr;
      struct gguf_context * metadata; // either metadata_ptr.get() or externally set
      llama_model_set_tensor_data_t set_tensor_data;
-@@ -185,7 +229,9 @@ struct llama_model_loader {
+@@ -185,7 +231,9 @@ struct llama_model_loader {
          bool no_alloc,
          bool load_mtp,
          const llama_model_kv_override * param_overrides_p,
@@ -15819,7 +15828,7 @@ index e2db739..758b391 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 0cc4421..23ce6f9 100644
+index 0cc4421..02f54ef 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,21 +26,43 @@
@@ -15980,7 +15989,7 @@ index 0cc4421..23ce6f9 100644
      ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -2187,6 +2272,1108 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2187,6 +2272,1110 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -16836,6 +16845,8 @@ index 0cc4421..23ce6f9 100644
 +                    loc.scale_nbytes    = ex.scale_nbytes;
 +                    tbl.experts.push_back(loc);
 +                }
++                tbl.imatrix = ext.imatrix;
++                tbl.imatrix_hash = ext.imatrix_hash;
 +                pimpl->ext_moe_tables.emplace(t, std::move(tbl));
 +                t->buffer = embuf;
 +                t->data   = sentinel_base;
@@ -17089,7 +17100,7 @@ index 0cc4421..23ce6f9 100644
      if (per_layer_tok_embd_s) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
-@@ -2549,7 +3736,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2549,7 +3738,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
          return t;
      }
@@ -17100,7 +17111,7 @@ index 0cc4421..23ce6f9 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -2647,6 +3836,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
+@@ -2647,6 +3838,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
      return res;
  }
  
@@ -17116,7 +17127,7 @@ index 0cc4421..23ce6f9 100644
  bool llama_model::no_alloc() const {
      return params.no_alloc;
  }
-@@ -3463,7 +4661,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3463,7 +4663,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      // only the sparse-attention architectures use llama_memory_hybrid_idx
                      // a null filter_idx means the GGUF has no indexer tensors
                      llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
@@ -17125,7 +17136,7 @@ index 0cc4421..23ce6f9 100644
                      if (arch == LLM_ARCH_KIMI_K31) {
                          // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                          // the KDA layers stay recurrent
-@@ -3487,7 +4685,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3487,7 +4687,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                          };
                      } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
@@ -17134,7 +17145,7 @@ index 0cc4421..23ce6f9 100644
                          filter_attn = [&](uint32_t il) {
                              return il < hparams.n_layer() && !hparams.is_recr(il);
                          };
-@@ -3495,15 +4693,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3495,15 +4695,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return il < hparams.n_layer() && hparams.is_recr(il);
                          };
  
@@ -17153,7 +17164,7 @@ index 0cc4421..23ce6f9 100644
                              filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                              filter_recr = [&](uint32_t)    { return false; };
                              if (filter_idx) {
-@@ -3678,6 +4873,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3678,6 +4875,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -17164,7 +17175,7 @@ index 0cc4421..23ce6f9 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3700,6 +4899,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3700,6 +4901,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -17178,7 +17189,7 @@ index 0cc4421..23ce6f9 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -3852,6 +5058,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3852,6 +5060,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_RWKV7:
          case LLM_ARCH_ARWKV7:
          case LLM_ARCH_WAVTOKENIZER_DEC:
@@ -17186,7 +17197,7 @@ index 0cc4421..23ce6f9 100644
          case LLM_ARCH_NEMOTRON_H:
          case LLM_ARCH_NEMOTRON_H_MOE:
          case LLM_ARCH_METIS16:
-@@ -4407,3 +5614,108 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4407,3 +5616,108 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
@@ -17296,7 +17307,7 @@ index 0cc4421..23ce6f9 100644
 +    }
 +}
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 17d2c03..3d85dd2 100644
+index 17d2c03..142d6fc 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -641,6 +641,7 @@ struct llama_layer {
@@ -17315,7 +17326,7 @@ index 17d2c03..3d85dd2 100644
      struct ggml_tensor * hc_head_base  = nullptr;
      struct ggml_tensor * hc_head_scale = nullptr;
  
-@@ -1005,6 +1007,23 @@ struct llama_model {
+@@ -1005,6 +1007,39 @@ struct llama_model {
      };
      std::vector<mapping> get_mappings() const;
  
@@ -17332,6 +17343,22 @@ index 17d2c03..3d85dd2 100644
 +        int64_t rows = 0;
 +        int64_t cols = 0;
 +        std::vector<ext_moe_expert_loc> experts;
++        std::vector<float> imatrix;
++        uint64_t imatrix_hash = 0;
++        const float * imatrix_for_expert(int64_t ex) const {
++            if (imatrix.empty() || cols <= 0 || ex < 0) {
++                return nullptr;
++            }
++            const size_t n_cols = (size_t) cols;
++            const size_t n_exp  = experts.size();
++            if (n_exp > 0 && imatrix.size() == n_exp * n_cols && (size_t) ex < n_exp) {
++                return imatrix.data() + (size_t) ex * n_cols;
++            }
++            if (imatrix.size() == n_cols) {
++                return imatrix.data();
++            }
++            return nullptr;
++        }
 +    };
 +    const ext_moe_expert_table     * get_ext_moe_table(const ggml_tensor * t) const;
 +    const std::vector<std::string> & get_ext_moe_files() const;
@@ -17339,7 +17366,7 @@ index 17d2c03..3d85dd2 100644
      // for quantize-stats only
      std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
  
-@@ -1077,6 +1096,8 @@ struct llama_model {
+@@ -1077,6 +1112,8 @@ struct llama_model {
      // graph size budget: max graph nodes per model tensor
      virtual uint32_t graph_nodes_per_tensor() const { return 8; }
  
@@ -17348,7 +17375,7 @@ index 17d2c03..3d85dd2 100644
      // apply Hadamard transform to the lightning indexer keys
      virtual bool lid_k_hdmd() const { return false; }
  
-@@ -1159,6 +1180,7 @@ struct llama_model_base : public llama_model {
+@@ -1159,6 +1196,7 @@ struct llama_model_base : public llama_model {
      void load_hparams(llama_model_loader & ml) override;
      void load_vocab  (llama_model_loader & ml) override;
      bool load_tensors(llama_model_loader & ml) override;
@@ -17357,7 +17384,7 @@ index 17d2c03..3d85dd2 100644
  
      // model must define these
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 2dbca03..3e7508e 100644
+index 2dbca03..6ea223b 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,5 +1,6 @@
@@ -17403,7 +17430,7 @@ index 2dbca03..3e7508e 100644
  #include <unistd.h>
  #elif defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
-@@ -39,10 +52,640 @@
+@@ -39,10 +52,670 @@
  #endif
  #include <windows.h>
  #include <io.h>
@@ -17661,12 +17688,13 @@ index 2dbca03..3e7508e 100644
 +        uint8_t * dst_out,
 +        enum ggml_type dst_type,
 +        int64_t rows,
-+        int64_t cols) {
++        int64_t cols,
++        const float * ext_imatrix = nullptr) {
 +    if (dst_type == GGML_TYPE_MXFP4) {
 +        repack_mxfp4_expert_from_packed(packed, scales, dst_out, rows, cols);
 +        return true;
 +    }
-+    if (dst_type == GGML_TYPE_Q2_K && (cols % 256) == 0) {
++    if (dst_type == GGML_TYPE_Q2_K && (cols % 256) == 0 && ext_imatrix == nullptr) {
 +        repack_mxfp4_to_q2_K_fast(packed, scales, dst_out, rows, cols);
 +        return true;
 +    }
@@ -17677,6 +17705,7 @@ index 2dbca03..3e7508e 100644
 +    thread_local std::vector<uint8_t> tl_mxfp4;
 +    thread_local std::vector<float> tl_f32;
 +    thread_local std::vector<float> tl_imatrix;
++    thread_local std::vector<double> tl_col_sq;
 +    constexpr int64_t kStripRows = 16;
 +    const size_t n_blocks = (size_t) (cols / 32);
 +    const size_t src_pack_row = n_blocks * 16u;
@@ -17691,12 +17720,40 @@ index 2dbca03..3e7508e 100644
 +    if (tl_f32.size() < strip_elems) {
 +        tl_f32.resize(strip_elems);
 +    }
-+    const float * imat = nullptr;
-+    if (ggml_quantize_requires_imatrix(dst_type)) {
-+        if (tl_imatrix.size() < (size_t) cols) {
-+            tl_imatrix.assign((size_t) cols, 1.0f);
-+        } else {
-+            std::fill_n(tl_imatrix.data(), (size_t) cols, 1.0f);
++    const float * imat = ext_imatrix;
++    if (imat == nullptr && ggml_quantize_requires_imatrix(dst_type)) {
++        tl_imatrix.assign((size_t) cols, 1.0f);
++        if (rows > 0 && cols > 0) {
++            tl_col_sq.assign((size_t) cols, 0.0);
++            for (int64_t r0 = 0; r0 < rows; r0 += kStripRows) {
++                const int64_t r_cnt = std::min<int64_t>(kStripRows, rows - r0);
++                repack_mxfp4_expert_from_packed(
++                    packed + (size_t) r0 * src_pack_row,
++                    scales + (size_t) r0 * src_scale_row,
++                    tl_mxfp4.data(), r_cnt, cols);
++                mxfp4_traits->to_float(tl_mxfp4.data(), tl_f32.data(), r_cnt * cols);
++                for (int64_t r = 0; r < r_cnt; ++r) {
++                    const float * row_p = tl_f32.data() + (size_t) r * (size_t) cols;
++                    for (int64_t c = 0; c < cols; ++c) {
++                        const double v = (double) row_p[c];
++                        tl_col_sq[(size_t) c] += v * v;
++                    }
++                }
++            }
++            const double inv_r = 1.0 / (double) rows;
++            double sum_s = 0.0;
++            for (int64_t c = 0; c < cols; ++c) {
++                tl_col_sq[(size_t) c] *= inv_r;
++                sum_s += tl_col_sq[(size_t) c];
++            }
++            const double mean_s = sum_s / (double) cols;
++            if (std::isfinite(mean_s) && mean_s > 1e-20) {
++                const double denom = mean_s + 1e-12;
++                for (int64_t c = 0; c < cols; ++c) {
++                    const double val = 0.5 + 0.5 * (tl_col_sq[(size_t) c] / denom);
++                    tl_imatrix[(size_t) c] = (float) std::clamp(val, 0.5, 4.0);
++                }
++            }
 +        }
 +        imat = tl_imatrix.data();
 +    }
@@ -18044,7 +18101,7 @@ index 2dbca03..3e7508e 100644
  // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
  // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
  // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
-@@ -53,14 +696,19 @@ struct moe_cache_lru {
+@@ -53,14 +726,19 @@ struct moe_cache_lru {
      static constexpr float crf_half_life = 128.0f; // tokens
      static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
  
@@ -18068,7 +18125,7 @@ index 2dbca03..3e7508e 100644
  
      // one LRU list per class, the head is the least recently used end
      std::vector<int32_t> prev;    // [n_slots] -1 at the ends
-@@ -69,6 +717,13 @@ struct moe_cache_lru {
+@@ -69,6 +747,13 @@ struct moe_cache_lru {
      int32_t tail[n_class];
      std::vector<int8_t>  list_of; // [n_slots] class list of the slot
      int32_t n_filled = 0;         // slots that hold an expert
@@ -18082,7 +18139,7 @@ index 2dbca03..3e7508e 100644
  
      std::vector<float>   crf;      // [n_layer*n_expert]
      std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
-@@ -80,23 +735,31 @@ struct moe_cache_lru {
+@@ -80,23 +765,31 @@ struct moe_cache_lru {
      std::vector<int32_t> misses;
      std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
  
@@ -18118,7 +18175,7 @@ index 2dbca03..3e7508e 100644
          prev.resize(n_slots);
          next.resize(n_slots);
          for (int32_t s = 0; s < n_slots; ++s) {
-@@ -111,12 +774,25 @@ struct moe_cache_lru {
+@@ -111,12 +804,25 @@ struct moe_cache_lru {
          tail[0] = n_slots - 1;
          list_of.assign(n_slots, 0);
          n_filled = 0;
@@ -18147,7 +18204,7 @@ index 2dbca03..3e7508e 100644
              return;
          }
          if (prev[s] >= 0) {
-@@ -129,6 +805,42 @@ struct moe_cache_lru {
+@@ -129,6 +835,42 @@ struct moe_cache_lru {
          } else {
              tail[from] = prev[s];
          }
@@ -18190,7 +18247,7 @@ index 2dbca03..3e7508e 100644
  
          prev[s] = tail[c];
          next[s] = -1;
-@@ -160,6 +872,11 @@ struct moe_cache_lru {
+@@ -160,6 +902,11 @@ struct moe_cache_lru {
          return std::exp2(-d/crf_half_life);
      }
  
@@ -18202,7 +18259,7 @@ index 2dbca03..3e7508e 100644
      // an unused key gets 1 because crf[key] is 0 prior to first use
      // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
      void use(int32_t il, int32_t key) {
-@@ -203,6 +920,28 @@ struct moe_cache_lru {
+@@ -203,6 +950,28 @@ struct moe_cache_lru {
  
      // the least recently used slot of list c that this plan() does not select, -1 if none
      int32_t candidate(int c, int32_t il) const {
@@ -18231,7 +18288,7 @@ index 2dbca03..3e7508e 100644
          for (int32_t s = head[c]; s >= 0; s = next[s]) {
              if (!is_selected(il, key_of[s])) {
                  return s;
-@@ -212,6 +951,31 @@ struct moe_cache_lru {
+@@ -212,6 +981,31 @@ struct moe_cache_lru {
      }
  
      int32_t victim(int32_t il) const {
@@ -18263,7 +18320,7 @@ index 2dbca03..3e7508e 100644
          int32_t res = -1;
          double res_score = -1.0;
          for (int c = 0; c < n_class; ++c) {
-@@ -223,8 +987,12 @@ struct moe_cache_lru {
+@@ -223,8 +1017,12 @@ struct moe_cache_lru {
              if (key < 0) {
                  return s; // unused slot
              }
@@ -18278,7 +18335,7 @@ index 2dbca03..3e7508e 100644
              if (score > res_score) {
                  res       = s;
                  res_score = score;
-@@ -245,12 +1013,16 @@ struct moe_cache_lru {
+@@ -245,12 +1043,16 @@ struct moe_cache_lru {
      // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
      // a zero slot is used at most once per token, a miss that does not get one is cached instead
      // returns false if the ids select more distinct experts than there are slots
@@ -18298,7 +18355,7 @@ index 2dbca03..3e7508e 100644
  
          if (++seen_gen == 0) {
              std::fill(seen.begin(), seen.end(), 0);
-@@ -264,7 +1036,7 @@ struct moe_cache_lru {
+@@ -264,7 +1066,7 @@ struct moe_cache_lru {
                  uniq.push_back(ids[i]);
              }
          }
@@ -18307,7 +18364,7 @@ index 2dbca03..3e7508e 100644
              return false;
          }
  
-@@ -276,6 +1048,11 @@ struct moe_cache_lru {
+@@ -276,6 +1078,11 @@ struct moe_cache_lru {
              const int32_t key = make_key(il, e);
              use(il, key);
              if (slots[e] < n_slots) {
@@ -18319,7 +18376,7 @@ index 2dbca03..3e7508e 100644
                  move(slots[e], class_of(key));
                  n_hit++;
              } else {
-@@ -286,84 +1063,259 @@ struct moe_cache_lru {
+@@ -286,73 +1093,183 @@ struct moe_cache_lru {
          // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
          // all misses are used at the same clock, so their CRF compare without decay
          const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
@@ -18470,11 +18527,6 @@ index 2dbca03..3e7508e 100644
 -// gate, up, down or gate_up, down
 -static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer, const llama_weight_scales * ws = nullptr, std::vector<llama_moe_cache_scales> * scales = nullptr) {
 -    std::vector<ggml_tensor *> res;
--    for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
--        if (t != nullptr) {
--            res.push_back(t);
--            if (scales != nullptr) {
--                scales->push_back({ ws->get(t), ws->get_input(t) });
 +    // seed a score-ordered list of hot experts for layer il into unused slots ONLY, marked evictable (crf=0, is_seeded=1)
 +    void seed_plan(int32_t il, const std::vector<std::pair<int32_t, float>> & hot_experts, std::vector<fill> & fills) {
 +        fills.clear();
@@ -18539,14 +18591,10 @@ index 2dbca03..3e7508e 100644
 +// gate, up, down or gate_up, down
 +static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer, const llama_weight_scales * ws = nullptr, std::vector<llama_moe_cache_scales> * scales = nullptr) {
 +    std::vector<ggml_tensor *> res;
-+    for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
-+        if (t != nullptr) {
-+            res.push_back(t);
-+            if (scales != nullptr) {
-+                scales->push_back({ ws->get(t), ws->get_input(t) });
-             }
-         }
-     }
+     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+         if (t != nullptr) {
+             res.push_back(t);
+@@ -364,6 +1281,71 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_laye
      return res;
  }
  
@@ -18601,12 +18649,12 @@ index 2dbca03..3e7508e 100644
 +        const size_t dst_off = (size_t) ex * expert_size;
 +        uint8_t * dst_uma = shared_ptr_fn ? (uint8_t *) shared_ptr_fn(dst, dst_off, expert_size) : nullptr;
 +        if (dst_uma != nullptr) {
-+            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), dst_uma, dst->type, ext_tbl->rows, ext_tbl->cols)) {
++            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), dst_uma, dst->type, ext_tbl->rows, ext_tbl->cols, ext_tbl->imatrix_for_expert(ex))) {
 +                return false;
 +            }
 +        } else {
 +            out.resize(expert_size);
-+            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), dst->type, ext_tbl->rows, ext_tbl->cols)) {
++            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), dst->type, ext_tbl->rows, ext_tbl->cols, ext_tbl->imatrix_for_expert(ex))) {
 +                return false;
 +            }
 +            ggml_backend_tensor_set(dst, out.data(), dst_off, expert_size);
@@ -18618,7 +18666,7 @@ index 2dbca03..3e7508e 100644
  static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b) {
      if (a.size() != b.size()) {
          return false;
-@@ -485,6 +1437,36 @@ static size_t llama_moe_cache_mem_available() {
+@@ -485,6 +1467,36 @@ static size_t llama_moe_cache_mem_available() {
  #endif
  }
  
@@ -18655,7 +18703,7 @@ index 2dbca03..3e7508e 100644
  // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
  // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
  struct moe_cache_reader {
-@@ -493,9 +1475,22 @@ struct moe_cache_reader {
+@@ -493,9 +1505,23 @@ struct moe_cache_reader {
          size_t          offs; // in dst
          const uint8_t * src;  // in a mapping
          size_t          size;
@@ -18671,6 +18719,7 @@ index 2dbca03..3e7508e 100644
 +        uint32_t        phmc_rec_bytes = 0;          // 4096-aligned full expert record size
 +        uint8_t         phmc_n_projs   = 0;          // total projections in this layer's expert record
 +        bool            l2_is_pinned   = false;
++        const float   * ext_imatrix    = nullptr;
      };
  
      static constexpr int32_t n_threads = 8;
@@ -18678,7 +18727,7 @@ index 2dbca03..3e7508e 100644
      static constexpr size_t  slot_size = 2ull*1024*1024; // per read
      static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
  
-@@ -509,13 +1504,101 @@ struct moe_cache_reader {
+@@ -509,13 +1535,102 @@ struct moe_cache_reader {
          const uint8_t * addr;
          size_t size;
          size_t align;
@@ -18771,6 +18820,7 @@ index 2dbca03..3e7508e 100644
 +        int64_t         cols           = 0;
 +        enum ggml_type  dst_type       = GGML_TYPE_MXFP4;
 +        uint8_t       * l2_capture_dst = nullptr;
++        const float   * ext_imatrix    = nullptr;
 +    };
 +
      // a read into a slot and the upload from it
@@ -18780,7 +18830,7 @@ index 2dbca03..3e7508e 100644
          size_t          offs;   // aligned
          size_t          size;   // aligned
          size_t          n_need; // bytes that must be read, less than size at the end of the file
-@@ -526,6 +1609,16 @@ struct moe_cache_reader {
+@@ -526,6 +1641,16 @@ struct moe_cache_reader {
          const uint8_t * src;
          size_t          skew;   // of src in buf
          size_t          n;      // bytes uploaded
@@ -18797,7 +18847,7 @@ index 2dbca03..3e7508e 100644
      };
  
      struct slot {
-@@ -534,16 +1627,83 @@ struct moe_cache_reader {
+@@ -534,16 +1659,84 @@ struct moe_cache_reader {
          bool                 busy;
      };
  
@@ -18849,6 +18899,7 @@ index 2dbca03..3e7508e 100644
 +        enum ggml_type                          ext_dst_type   = GGML_TYPE_MXFP4;
 +        uint64_t                                phmc_slot_id   = UINT64_MAX;
 +        uint32_t                                phmc_proj_offs = 0;
++        const float *                           ext_imatrix    = nullptr;
 +    };
 +    struct pred_entry {
 +        const uint8_t *                         src     = nullptr;
@@ -18883,7 +18934,7 @@ index 2dbca03..3e7508e 100644
  
      // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
      std::vector<std::thread> workers;
-@@ -552,1472 +1712,7307 @@ struct moe_cache_reader {
+@@ -552,1472 +1745,7308 @@ struct moe_cache_reader {
      std::condition_variable cv_done;
      std::vector<piece>   pieces;
      std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
@@ -19463,7 +19514,7 @@ index 2dbca03..3e7508e 100644
 +            if (ftruncate(fd, 0) != 0) {
 +                ::close(fd);
 +                return;
-             }
++            }
 +            if (!meta_buf.ensure((size_t) payload_off)) {
 +                ::close(fd);
 +                return;
@@ -19482,7 +19533,7 @@ index 2dbca03..3e7508e 100644
 +            if (!pwrite_exact_offset(fd, meta_buf.ptr, (size_t) payload_off, 0)) {
 +                ::close(fd);
 +                return;
-+            }
+             }
 +            s2k.assign((size_t) max_rec, -1);
 +            sstate.assign((size_t) max_rec, 0);
          }
@@ -19922,9 +19973,14 @@ index 2dbca03..3e7508e 100644
 -    // the group that a device caches in its compute buffer
 -    struct borrowed {
 -        int32_t ig = -1; // -1 if none
- 
+-
 -        // where the banks were when last filled, no buffer if they must be filled again
 -        ggml_backend_buffer_t buf      = nullptr;
+-        const void *          data     = nullptr;
+-        size_t                buf_size = 0;
+-    };
+ 
+-    // a GPU with its own budget and banks, it caches the layers assigned to it
 +    void flush_phmc_meta(bool force = false) {
 +#if defined(__linux__) || defined(__APPLE__)
 +        const int mfd = (phmc_wfd >= 0) ? phmc_wfd : phmc_fd;
@@ -20518,7 +20574,7 @@ index 2dbca03..3e7508e 100644
 +            w_ptr = tl_io_buf.ptr + w_start_skew;
 +            st_bytes_read += w_len + s_len;
 +        }
-+        return convert_mxfp4_expert_to_type(w_ptr, s_ptr, dst_out, ep.dst_type, ep.rows, ep.cols);
++        return convert_mxfp4_expert_to_type(w_ptr, s_ptr, dst_out, ep.dst_type, ep.rows, ep.cols, ep.ext_imatrix);
 +#else
 +        GGML_UNUSED(ep); GGML_UNUSED(nocache); GGML_UNUSED(dst_out); GGML_UNUSED(st_bytes_read);
 +        return false;
@@ -20863,7 +20919,7 @@ index 2dbca03..3e7508e 100644
 +                ep.phmc_slot_id     = rr.phmc_slot_id;
 +                ep.phmc_full_record = false;
 +                ep.ext_n_projs      = 1;
-+                ep.ext_projs[0]     = { nullptr, 0, rr.size, rr.phmc_proj_offs, pe.data->ptr, rr.ext_loc, rr.ext_rows, rr.ext_cols, rr.ext_dst_type, nullptr };
++                ep.ext_projs[0]     = { nullptr, 0, rr.size, rr.phmc_proj_offs, pe.data->ptr, rr.ext_loc, rr.ext_rows, rr.ext_cols, rr.ext_dst_type, nullptr, rr.ext_imatrix };
 +                pp.push_back(ep);
 +                k++;
 +                continue;
@@ -21049,7 +21105,7 @@ index 2dbca03..3e7508e 100644
 +            const uint8_t pi = g.ext_n_projs++;
 +            g.ext_projs[pi] = {
 +                r.dst, r.offs, r.size, r.phmc_proj_offs, nullptr,
-+                r.ext_loc, r.ext_rows, r.ext_cols, r.ext_dst_type, r.l2_capture_dst
++                r.ext_loc, r.ext_rows, r.ext_cols, r.ext_dst_type, r.l2_capture_dst, r.ext_imatrix
 +            };
 +        }
 +
@@ -21791,7 +21847,7 @@ index 2dbca03..3e7508e 100644
 +                    }
 +                }
 +                if (read_ok) {
-+                    convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), r.ext_dst_type, r.ext_rows, r.ext_cols);
++                    convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), r.ext_dst_type, r.ext_rows, r.ext_cols, r.ext_imatrix);
 +                    ggml_backend_tensor_set(r.dst, out.data(), r.offs, r.size);
 +                    if (r.l2_capture_dst != nullptr) {
 +                        std::memcpy(r.l2_capture_dst, out.data(), r.size);
@@ -22136,23 +22192,21 @@ index 2dbca03..3e7508e 100644
 +
 +        // where the banks were when last filled, no buffer if they must be filled again
 +        ggml_backend_buffer_t buf      = nullptr;
-         const void *          data     = nullptr;
-         size_t                buf_size = 0;
-     };
- 
--    // a GPU with its own budget and banks, it caches the layers assigned to it
--    struct device {
--        ggml_backend_t backend;
--        ggml_backend_buffer_type_t buft;
--        size_t host_bytes = 0; // host experts of the layers it caches
--        double split = 0.0;    // share of the budget
-+    // a GPU with its own budget and banks, it caches the layers assigned to it
-+    struct device {
-+        ggml_backend_t backend;
-+        ggml_backend_buffer_type_t buft;
-+        size_t host_bytes = 0; // host experts of the layers it caches
-+        double split = 0.0;    // share of the budget
++        const void *          data     = nullptr;
++        size_t                buf_size = 0;
++    };
 +
++    // a GPU with its own budget and banks, it caches the layers assigned to it
+     struct device {
+         ggml_backend_t backend;
+         ggml_backend_buffer_type_t buft;
+         size_t host_bytes = 0; // host experts of the layers it caches
+         double split = 0.0;    // share of the budget
+ 
+-        // banks and their views
+-        ggml_context_ptr ctx;
+-        ggml_backend_buffer_ptr buf;
+-        size_t buf_size = 0;
 +        // banks and their views
 +        ggml_context_ptr ctx;
 +        ggml_backend_buffer_ptr buf;
@@ -23362,10 +23416,9 @@ index 2dbca03..3e7508e 100644
 +            throw std::runtime_error("MoE cache is too small to hold the experts of one token");
 +        }
  
--        // banks and their views
--        ggml_context_ptr ctx;
--        ggml_backend_buffer_ptr buf;
--        size_t buf_size = 0;
+-        borrowed borrow;
+-        int64_t  n_fill = 0; // times the borrowed banks were filled
+-    };
 +        for (size_t id = 0; id < devices.size(); ++id) {
 +            if (n_tensors[id] > 0) {
 +                devices[id].ctx = init_ctx(n_tensors[id]);
@@ -23373,10 +23426,7 @@ index 2dbca03..3e7508e 100644
 +        }
 +        ctx_host  = init_ctx(n_tensors_host);
 +        ctx_views = init_ctx(4);
- 
--        borrowed borrow;
--        int64_t  n_fill = 0; // times the borrowed banks were filled
--    };
++
 +        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 +
 +        ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
@@ -23706,6 +23756,7 @@ index 2dbca03..3e7508e 100644
 +                        mix_u64((uint64_t) w->type);
 +                        mix_u64((uint64_t) w->nb[2]);
 +                        mix_u64((uint64_t) ext_tbl->experts.size());
++                        mix_u64(ext_tbl->imatrix_hash);
 +                    }
 +                    if (layer_n_exp > 0) {
 +                        l.ext_phmc_key_base  = next_slot;
@@ -24004,7 +24055,7 @@ index 2dbca03..3e7508e 100644
 +                                const uint64_t phmc_id = (lr.ext_phmc_key_base != UINT64_MAX)
 +                                    ? (lr.ext_phmc_key_base + (uint64_t) sf.expert)
 +                                    : UINT64_MAX;
-+                                seed_uploads.push_back({ bank, (size_t) sf.slot * expert_size, nullptr, expert_size, 1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, nullptr, w->type, phmc_id, proj_offs, lr.ext_phmc_rec_bytes, lr.ext_phmc_n_projs, false });
++                                seed_uploads.push_back({ bank, (size_t) sf.slot * expert_size, nullptr, expert_size, 1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, nullptr, w->type, phmc_id, proj_offs, lr.ext_phmc_rec_bytes, lr.ext_phmc_n_projs, false, ext_tbl->imatrix_for_expert(sf.expert) });
 +                            }
 +                        }
 +                        total_l1_seeded += seed_fills.size();
@@ -25919,7 +25970,7 @@ index 2dbca03..3e7508e 100644
 +                            ? (l_next.ext_phmc_key_base + (uint64_t) pe)
 +                            : UINT64_MAX;
 +                        const uint32_t proj_offs = (ip < l_next.ext_phmc_proj_offs.size()) ? l_next.ext_phmc_proj_offs[ip] : 0;
-+                        pred_reqs.push_back({ nullptr, wn->nb[2], &ext_tbl->experts[(size_t) pe], ext_tbl->rows, ext_tbl->cols, wn->type, phmc_id, proj_offs });
++                        pred_reqs.push_back({ nullptr, wn->nb[2], &ext_tbl->experts[(size_t) pe], ext_tbl->rows, ext_tbl->cols, wn->type, phmc_id, proj_offs, ext_tbl->imatrix_for_expert(pe) });
 +                    }
 +                } else if (wn->data != nullptr) {
 +                    pred_reqs.push_back({ (const uint8_t *) wn->data + (size_t) pe * wn->nb[2], wn->nb[2] });
@@ -26782,7 +26833,7 @@ index 2dbca03..3e7508e 100644
 +                        } else if (reader && reader->try_consume_pred(backend, nullptr, &loc, expert_size, bank, (size_t) sl * expert_size, cap_dst)) {
 +                            // already copied from predictive prefetch ring buffer
 +                        } else if (reader) {
-+                            uploads.push_back({ bank, (size_t) sl * expert_size, nullptr, expert_size, -1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, cap_dst, w->type, phmc_id, proj_offs, l.ext_phmc_rec_bytes, l.ext_phmc_n_projs, false });
++                            uploads.push_back({ bank, (size_t) sl * expert_size, nullptr, expert_size, -1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, cap_dst, w->type, phmc_id, proj_offs, l.ext_phmc_rec_bytes, l.ext_phmc_n_projs, false, ext_tbl->imatrix_for_expert(ex) });
 +                        }
 +                        bytes += expert_size;
 +                    }
@@ -27237,7 +27288,7 @@ index 2dbca03..3e7508e 100644
 +                                } else if (reader && reader->try_consume_pred(backend, nullptr, &loc, expert_size, bank, (size_t) sl * expert_size, cap_dst)) {
 +                                    // already copied from predictive prefetch ring buffer
 +                                } else if (reader) {
-+                                    uploads.push_back({ bank, (size_t) sl * expert_size, nullptr, expert_size, 1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, cap_dst, w->type, phmc_id, proj_offs, l.ext_phmc_rec_bytes, l.ext_phmc_n_projs, false });
++                                    uploads.push_back({ bank, (size_t) sl * expert_size, nullptr, expert_size, 1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, cap_dst, w->type, phmc_id, proj_offs, l.ext_phmc_rec_bytes, l.ext_phmc_n_projs, false, ext_tbl->imatrix_for_expert(ex) });
 +                                }
 +                                bytes += expert_size;
 +                            }
@@ -27396,7 +27447,7 @@ index 2dbca03..3e7508e 100644
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
                  cpu_map[e] = -1;
-@@ -2029,29 +9024,284 @@ struct llama_moe_cache::impl {
+@@ -2029,29 +9058,284 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -27568,7 +27619,7 @@ index 2dbca03..3e7508e 100644
 +                    } else if (reader && reader->try_consume_pred(backend, nullptr, &loc, expert_size, bank, (size_t) sl * expert_size, cap_dst)) {
 +                        // already copied from predictive prefetch ring buffer
 +                    } else if (reader) {
-+                        uploads.push_back({ bank, (size_t) sl * expert_size, nullptr, expert_size, nc_w, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, cap_dst, w->type, phmc_id, proj_offs, l.ext_phmc_rec_bytes, l.ext_phmc_n_projs, false });
++                        uploads.push_back({ bank, (size_t) sl * expert_size, nullptr, expert_size, nc_w, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, cap_dst, w->type, phmc_id, proj_offs, l.ext_phmc_rec_bytes, l.ext_phmc_n_projs, false, ext_tbl->imatrix_for_expert(ex) });
 +                    } else {
 +                        const auto & ext_files = model.get_ext_moe_files();
 +                        std::vector<uint8_t> wbuf((size_t) loc.weight_nbytes);
@@ -27593,7 +27644,7 @@ index 2dbca03..3e7508e 100644
 +                            }
 +                        }
 +                        if (read_ok) {
-+                            convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), w->type, ext_tbl->rows, ext_tbl->cols);
++                            convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), w->type, ext_tbl->rows, ext_tbl->cols, ext_tbl->imatrix_for_expert(ex));
 +                            ggml_backend_tensor_set_async(backend, bank, out.data(), (size_t) sl * expert_size, expert_size);
 +                        }
 +                    }
@@ -27685,7 +27736,7 @@ index 2dbca03..3e7508e 100644
                  for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
-@@ -2063,21 +9313,274 @@ struct llama_moe_cache::impl {
+@@ -2063,21 +9347,274 @@ struct llama_moe_cache::impl {
                  i += n;
              }
          }
@@ -27962,7 +28013,7 @@ index 2dbca03..3e7508e 100644
          return true;
      }
  
-@@ -2353,6 +9856,26 @@ struct llama_moe_cache::impl {
+@@ -2353,6 +9890,26 @@ struct llama_moe_cache::impl {
          }
      }
  
@@ -27989,7 +28040,7 @@ index 2dbca03..3e7508e 100644
      void log_stats() const {
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
-@@ -2367,15 +9890,51 @@ struct llama_moe_cache::impl {
+@@ -2367,15 +9924,51 @@ struct llama_moe_cache::impl {
          if (stats_copy.hits > 0) {
              LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
          }
@@ -28042,7 +28093,7 @@ index 2dbca03..3e7508e 100644
      }
  };
  
-@@ -2388,8 +9947,10 @@ llama_moe_cache::~llama_moe_cache() = default;
+@@ -2388,8 +9981,10 @@ llama_moe_cache::~llama_moe_cache() = default;
  bool llama_moe_cache::required(const llama_model & model) {
      for (const auto & layer : model.layers) {
          const auto experts = llama_moe_cache_layer_experts(layer);
@@ -28055,7 +28106,7 @@ index 2dbca03..3e7508e 100644
          }
      }
      return false;
-@@ -2415,7 +9976,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2415,7 +10010,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
  
      bool needs_cache = false;
      for (const ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
@@ -28064,7 +28115,7 @@ index 2dbca03..3e7508e 100644
      }
      auto skip = [&]() -> llama_moe_cache_lookup {
          if (needs_cache) {
-@@ -2432,14 +9993,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2432,14 +10027,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
      }
  
@@ -28089,7 +28140,7 @@ index 2dbca03..3e7508e 100644
      if (slot_map == nullptr) {
          return skip();
      }
-@@ -2524,6 +10093,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2524,6 +10127,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      g.cb(slots, "ffn_moe_slots", il);
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -28097,7 +28148,7 @@ index 2dbca03..3e7508e 100644
  
      // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
      ggml_build_forward_expand(g.gf, slots);
-@@ -2535,7 +10105,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2535,7 +10139,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -28117,7 +28168,7 @@ index 2dbca03..3e7508e 100644
  }
  
  ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-@@ -2564,8 +10145,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
+@@ -2564,8 +10179,9 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
      return pimpl->get_scales(w, kind);
  }
  
@@ -28129,7 +28180,7 @@ index 2dbca03..3e7508e 100644
  }
  
  int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-@@ -2576,13 +10158,41 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -2576,13 +10192,41 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
      if (!pimpl->reader || pimpl->pins.has(w)) {
          return false;
      }
@@ -28157,7 +28208,7 @@ index 2dbca03..3e7508e 100644
 +            const int64_t ex = first_e + e;
 +            const auto & loc = ext_tbl->experts.at((size_t) ex);
 +            const uint64_t pid = (phmc_base != UINT64_MAX) ? (phmc_base + (uint64_t) ex) : UINT64_MAX;
-+            pimpl->uploads.push_back({ dst, (size_t) ex * expert_size, nullptr, expert_size, -1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, nullptr, w->type, pid, proj_offs, rec_bytes, n_projs, false });
++            pimpl->uploads.push_back({ dst, (size_t) ex * expert_size, nullptr, expert_size, -1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, nullptr, w->type, pid, proj_offs, rec_bytes, n_projs, false, ext_tbl->imatrix_for_expert(ex) });
 +        }
 +        return true;
 +    }
@@ -28173,7 +28224,7 @@ index 2dbca03..3e7508e 100644
          pimpl->uploads.clear();
      }
  }
-@@ -2603,6 +10213,10 @@ bool llama_moe_cache::borrow_active() const {
+@@ -2603,6 +10247,10 @@ bool llama_moe_cache::borrow_active() const {
      return pimpl->borrow_active();
  }
  
@@ -28184,7 +28235,7 @@ index 2dbca03..3e7508e 100644
  void llama_moe_cache::borrow_invalidate() {
      for (auto & d : pimpl->devices) {
          d.borrow.buf = nullptr;
-@@ -2628,6 +10242,294 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
+@@ -2628,6 +10276,294 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
      return res;
  }
  
@@ -28418,7 +28469,7 @@ index 2dbca03..3e7508e 100644
 +                    for (const auto & sf : seed_fills) {
 +                        const auto & loc = ext_tbl->experts.at((size_t) sf.expert);
 +                        const uint64_t phmc_id = (lr.ext_phmc_key_base != UINT64_MAX) ? (lr.ext_phmc_key_base + (uint64_t) sf.expert) : UINT64_MAX;
-+                        seed_uploads.push_back({ bank, (size_t) sf.slot * exp_sz, nullptr, exp_sz, 1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, nullptr, w->type, phmc_id, proj_offs, lr.ext_phmc_rec_bytes, lr.ext_phmc_n_projs, false });
++                        seed_uploads.push_back({ bank, (size_t) sf.slot * exp_sz, nullptr, exp_sz, 1, &loc, ext_tbl->rows, ext_tbl->cols, nullptr, nullptr, w->type, phmc_id, proj_offs, lr.ext_phmc_rec_bytes, lr.ext_phmc_n_projs, false, ext_tbl->imatrix_for_expert(sf.expert) });
 +                    }
 +                } else if (g.host && w->data != nullptr) {
 +                    const bool is_pinned = d.is_pinned_host_tensor(w) || pimpl->pins.has(w);
@@ -28479,7 +28530,7 @@ index 2dbca03..3e7508e 100644
  std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
-@@ -2645,3 +10547,68 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+@@ -2645,3 +10581,68 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
      }
      return res;
  }
@@ -28535,12 +28586,12 @@ index 2dbca03..3e7508e 100644
 +        const size_t dst_off = (size_t) ex * expert_size;
 +        uint8_t * dst_uma = shared_ptr_fn ? (uint8_t *) shared_ptr_fn(dst, dst_off, expert_size) : nullptr;
 +        if (dst_uma != nullptr) {
-+            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), dst_uma, dst->type, ext_tbl->rows, ext_tbl->cols)) {
++            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), dst_uma, dst->type, ext_tbl->rows, ext_tbl->cols, ext_tbl->imatrix_for_expert(ex))) {
 +                return false;
 +            }
 +        } else {
 +            out.resize(expert_size);
-+            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), dst->type, ext_tbl->rows, ext_tbl->cols)) {
++            if (!convert_mxfp4_expert_to_type(wbuf.data(), sbuf.data(), out.data(), dst->type, ext_tbl->rows, ext_tbl->cols, ext_tbl->imatrix_for_expert(ex))) {
 +                return false;
 +            }
 +            ggml_backend_tensor_set(dst, out.data(), dst_off, expert_size);

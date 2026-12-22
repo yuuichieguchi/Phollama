@@ -50,6 +50,7 @@ add_library(phollama_core STATIC
     src/fusion.cpp
     src/kv_disk_cache.cpp
     src/code_verifier.cpp
+    src/imatrix.cpp
     src/models/chat_profile.cpp
     src/models/deepseek_chat.cpp
     src/models/qwen_chat.cpp

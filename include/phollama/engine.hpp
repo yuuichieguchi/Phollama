@@ -409,6 +409,10 @@ struct EngineLoadOptions {
     float moe_cache_cpu_share = 0.5f; // Fraction [0..1] of MoE cache misses computed in-place on CPU in parallel
     std::string moe_quant = "none";   // In-memory MoE expert quantization (none, auto, mixed, q4_0, iq3_xxs, q2_k, q3_k, iq2_s, iq2_xs, iq2_xxs, q2_0)
     std::string dense_quant = "none"; // In-memory dense projection quantization (none, q4_0, q4_k, q8_0)
+    std::string imatrix_path;         // External imatrix (.gguf/.dat/.phsp.json), "auto", "none", or URL
+    bool imatrix_auto_fetch = false;  // Allow auto-fetching remote imatrix when PHOLLAMA_IMATRIX_BASE_URL/profile URL is set
+    float moe_target_bpw = 0.0f;      // Target average bits-per-weight for sensitivity-based --moe-quant mixed (0 = auto)
+    std::string sensitivity_profile;  // Optional built-in profile id or .phsp.json path
     bool hyper_fast = false;              // Auto-pair official companion DFlash2/draft + q4_0 dense + q8_0 KV
     bool spec_draft_max_explicit = false; // True when user explicitly passed --spec-draft-max
     std::vector<std::string> tensor_buft_overrides; // Custom <regex>=<buft> tensor placement overrides

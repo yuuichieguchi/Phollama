@@ -1,6 +1,7 @@
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/fusion.hpp"
+#include "phollama/imatrix.hpp"
 #include "phollama/json.hpp"
 #include "phollama/model_convert_profile.hpp"
 #include "phollama/pull.hpp"
@@ -7381,7 +7382,8 @@ struct DenseDiskCache {
               const std::vector<VirtualTensorPlan>& plans,
               const std::unordered_map<std::string, const VirtualTensorPlan*>& plan_by_name,
               size_t dense_quant_tensor_total,
-              uint64_t dense_quant_dst_total) {
+              uint64_t dense_quant_dst_total,
+              uint64_t imatrix_fingerprint = 0) {
 #if defined(_WIN32)
         (void) path_or_manifest;
         (void) arch;
@@ -7390,6 +7392,7 @@ struct DenseDiskCache {
         (void) plan_by_name;
         (void) dense_quant_tensor_total;
         (void) dense_quant_dst_total;
+        (void) imatrix_fingerprint;
         return;
 #else
         if (dense_quant_tensor_total == 0 || dense_quant_dst_total == 0) {
@@ -7415,6 +7418,10 @@ struct DenseDiskCache {
         hasher.feed_str("PHDC_V1");
         hasher.feed_str(norm_dense_quant);
         hasher.feed_str(arch);
+        if (imatrix_fingerprint != 0) {
+            hasher.feed_str("IMAT");
+            hasher.feed_u64(imatrix_fingerprint);
+        }
 
         std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> file_meta_cache;
         auto feed_file_ref = [&](const std::string& fpath) {
@@ -7729,6 +7736,168 @@ struct DenseDiskCache {
     }
 };
 
+int32_t parse_blk_layer_idx(std::string_view gguf_name) {
+    if (!starts_with(gguf_name, "blk.")) return -1;
+    const size_t dot = gguf_name.find('.', 4);
+    if (dot == std::string_view::npos || dot == 4) return -1;
+    int32_t val = 0;
+    for (size_t i = 4; i < dot; ++i) {
+        const char c = gguf_name[i];
+        if (c < '0' || c > '9') return -1;
+        val = val * 10 + (c - '0');
+    }
+    return val;
+}
+
+std::vector<uint8_t> detect_full_attn_layers(const LoadedSourceModel& src, size_t n_layers) {
+    std::vector<uint8_t> flags(n_layers, 0);
+    if (n_layers == 0) return flags;
+
+    const JsonValue& lt = src.text_config.at_or_null("layer_types").is_array()
+        ? src.text_config.at_or_null("layer_types")
+        : src.config.at_or_null("layer_types");
+    if (lt.is_array() && !lt.as_array().empty()) {
+        const auto& arr = lt.as_array();
+        for (size_t i = 0; i < std::min(n_layers, arr.size()); ++i) {
+            const std::string t = ascii_lower(arr[i].as_string());
+            if (t == "full_attention" || t == "attention" || t == "global_attention") {
+                flags[i] = 1;
+            }
+        }
+        return flags;
+    }
+
+    const std::string pat = src.config.at_or_null("hybrid_layer_pattern").as_string();
+    if (!pat.empty()) {
+        size_t bid = 0;
+        size_t i = 0;
+        while (i < pat.size() && bid < n_layers) {
+            const char c = pat[i++];
+            if (i < pat.size() && (pat[i] == '-' || pat[i] == 'E')) {
+                ++i;
+            }
+            if (c == '*') flags[bid] = 1;
+            ++bid;
+        }
+        return flags;
+    }
+
+    const int64_t fai = get_hparam_int(src, {"full_attention_interval"}, 0);
+    if (fai > 0) {
+        for (size_t i = 0; i < n_layers; ++i) {
+            if (((i + 1) % static_cast<size_t>(fai)) == 0) flags[i] = 1;
+        }
+    }
+    return flags;
+}
+
+double apply_sensitivity_mixed_moe_allocation(
+    std::vector<VirtualTensorPlan>& plans,
+    const LoadedSourceModel& src,
+    const ImatrixBundle& imatrix,
+    float moe_target_bpw,
+    bool verbose) {
+    std::vector<size_t> plan_indices;
+    std::vector<MoeTensorAllocSpec> specs;
+    int32_t max_layer = -1;
+
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto& p = plans[i];
+        if (p.is_mtp) continue;
+        if (p.xform != TensorTransform::QuantizeMoeExperts &&
+            p.xform != TensorTransform::ExternalMoeMxfp4) {
+            continue;
+        }
+        if (p.gguf_dims.size() < 2 || p.gguf_dims[0] == 0) continue;
+
+        MoeProjRole role = MoeProjRole::Gate;
+        if (ends_with(p.gguf_name, "ffn_down_exps.weight")) {
+            role = MoeProjRole::Down;
+        } else if (ends_with(p.gguf_name, "ffn_gate_up_exps.weight")) {
+            role = MoeProjRole::GateUp;
+        } else if (ends_with(p.gguf_name, "ffn_up_exps.weight")) {
+            role = MoeProjRole::Up;
+        } else if (ends_with(p.gguf_name, "ffn_gate_exps.weight")) {
+            role = MoeProjRole::Gate;
+        }
+
+        const int32_t il = parse_blk_layer_idx(p.gguf_name);
+        if (il > max_layer) max_layer = il;
+
+        uint64_t n_elems = 1;
+        for (uint64_t d : p.gguf_dims) n_elems *= d;
+        const size_t n_cols = static_cast<size_t>(p.gguf_dims[0]);
+        const size_t n_rows_total = static_cast<size_t>(n_elems / n_cols);
+
+        MoeTensorAllocSpec sp;
+        sp.gguf_name = p.gguf_name;
+        sp.layer_idx = (il >= 0) ? il : 0;
+        sp.n_layers = 1;
+        sp.role = role;
+        sp.n_elements = n_elems;
+        sp.n_cols = n_cols;
+        sp.n_rows_total = n_rows_total;
+
+        plan_indices.push_back(i);
+        specs.push_back(std::move(sp));
+    }
+
+    if (specs.empty()) return 0.0;
+
+    const int32_t n_layers = std::max<int32_t>(1, max_layer + 1);
+    const std::vector<uint8_t> full_attn = detect_full_attn_layers(src, static_cast<size_t>(n_layers));
+    for (auto& sp : specs) {
+        sp.n_layers = n_layers;
+        if (sp.layer_idx >= 0 && static_cast<size_t>(sp.layer_idx) < full_attn.size()) {
+            sp.is_full_attn_layer = (full_attn[static_cast<size_t>(sp.layer_idx)] != 0);
+        }
+    }
+
+    const bool has_cal = (imatrix.source_kind == ImatrixSourceKind::ExternalGguf ||
+                          imatrix.source_kind == ImatrixSourceKind::ExternalDat) &&
+                         !imatrix.entries.empty();
+    const double target_bpw = (moe_target_bpw > 0.0f)
+        ? static_cast<double>(moe_target_bpw)
+        : (has_cal ? 3.0625 : 3.25);
+
+    const MoeMixedAllocResult alloc = allocate_sensitivity_mixed_moe_types(specs, imatrix, target_bpw);
+    for (size_t k = 0; k < plan_indices.size(); ++k) {
+        VirtualTensorPlan& p = plans[plan_indices[k]];
+        p.ggml_type = alloc.assigned_ggml_types[k];
+        const size_t n_cols = static_cast<size_t>(p.gguf_dims[0]);
+        size_t n_rows_total = 1;
+        for (size_t d = 1; d < p.gguf_dims.size(); ++d) {
+            n_rows_total *= static_cast<size_t>(p.gguf_dims[d]);
+        }
+        p.byte_size = static_cast<uint64_t>(n_rows_total) * ggml_row_bytes(p.ggml_type, n_cols);
+    }
+
+    std::string dist;
+    for (const auto& [qt, cnt] : alloc.type_counts) {
+        if (!dist.empty()) dist += ", ";
+        const char* tname = ggml_type_name(static_cast<enum ggml_type>(qt));
+        dist += std::string(tname ? tname : "?") + "=" + std::to_string(cnt);
+    }
+    std::fprintf(stderr,
+                 "[phollama] MoE mixed allocation (%s, target %.2f -> actual %.2f bpw, %zu tensors): %s\n",
+                 imatrix.has_profile ? imatrix.profile.profile_id.c_str() : "generic-moe",
+                 target_bpw,
+                 alloc.effective_bpw,
+                 specs.size(),
+                 dist.c_str());
+    if (verbose) {
+        for (size_t k = 0; k < std::min<size_t>(plan_indices.size(), 12); ++k) {
+            const auto& p = plans[plan_indices[k]];
+            std::fprintf(stderr, "  [mixed] %-38s score=%.3f type=%s\n",
+                         p.gguf_name.c_str(),
+                         alloc.sensitivity_scores[k],
+                         ggml_type_name(static_cast<enum ggml_type>(p.ggml_type)));
+        }
+    }
+    std::fflush(stderr);
+    return alloc.effective_bpw;
+}
+
 NativeSafeTensorsLoadResult load_native_plans_with_llama(
     const std::string& path_or_manifest,
     const LoadedSourceModel& src,
@@ -7739,7 +7908,9 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
     bool verbose,
     const std::string& norm_moe_quant,
     const std::string& norm_dense_quant,
-    LoadPhaseProgress* pre_prog = nullptr) {
+    LoadPhaseProgress* pre_prog = nullptr,
+    const ImatrixBundle* imatrix = nullptr,
+    double moe_effective_bpw = 0.0) {
     std::unordered_map<std::string, const VirtualTensorPlan*> plan_by_name;
     plan_by_name.reserve(plans.size());
     size_t moe_quant_tensor_total = 0;
@@ -7785,6 +7956,11 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
     shard_storage.reserve(plans.size());
     std::vector<std::vector<llama_external_expert_source>> expert_storage;
     expert_storage.reserve(plans.size());
+    std::vector<std::vector<float>> imatrix_storage;
+    imatrix_storage.reserve(plans.size());
+    size_t ext_imatrix_matched = 0;
+    size_t ext_imatrix_per_exp = 0;
+    size_t ext_imatrix_shared = 0;
     struct PendingGScale {
         std::string file_path;
         uint64_t    offset = 0;
@@ -7829,6 +8005,36 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             expert_storage.push_back(std::move(ext_exps));
             es.n_experts = expert_storage.back().size();
             es.experts = expert_storage.back().data();
+            if (imatrix && !imatrix->entries.empty() && !p.gguf_dims.empty()) {
+                const size_t n_cols = static_cast<size_t>(p.gguf_dims[0]);
+                const size_t n_exp = expert_storage.back().size();
+                std::vector<float> tmp_scratch;
+                bool is_pe = false;
+                if (const float* p0 = lookup_imatrix_tensor(*imatrix, p.gguf_name, n_cols, n_exp, 0, tmp_scratch, &is_pe)) {
+                    (void)p0;
+                    std::vector<float> packed;
+                    if (is_pe) {
+                        packed.resize(n_exp * n_cols);
+                        for (size_t e = 0; e < n_exp; ++e) {
+                            const float* pe_ptr = lookup_imatrix_tensor(*imatrix, p.gguf_name, n_cols, n_exp, e, tmp_scratch, nullptr);
+                            if (pe_ptr) {
+                                std::memcpy(packed.data() + e * n_cols, pe_ptr, n_cols * sizeof(float));
+                            } else {
+                                std::fill_n(packed.data() + e * n_cols, n_cols, 1.0f);
+                            }
+                        }
+                        ++ext_imatrix_per_exp;
+                    } else {
+                        packed.assign(p0, p0 + n_cols);
+                        ++ext_imatrix_shared;
+                    }
+                    ++ext_imatrix_matched;
+                    imatrix_storage.push_back(std::move(packed));
+                    es.imatrix = imatrix_storage.back().data();
+                    es.imatrix_nfloats = imatrix_storage.back().size();
+                    es.imatrix_hash = imatrix->fingerprint_u64;
+                }
+            }
             sources.push_back(es);
             continue;
         }
@@ -8010,7 +8216,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         if (pre_prog) pre_prog->update(0.09, "checking cache");
         dense_cache.init(
             path_or_manifest, arch, norm_dense_quant, plans, plan_by_name,
-            dense_quant_tensor_total, dense_quant_dst_total);
+            dense_quant_tensor_total, dense_quant_dst_total,
+            imatrix ? imatrix->fingerprint_u64 : 0ULL);
     }
 
     struct NativeCallbackCtx {
@@ -8042,6 +8249,10 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         double last_ratio = 0.0;
         int last_nontty_bucket = -1;
         DenseDiskCache* dense_cache = nullptr;
+        const ImatrixBundle* imatrix = nullptr;
+        std::atomic<size_t> imatrix_matched{0};
+        std::atomic<size_t> imatrix_per_exp{0};
+        std::atomic<size_t> imatrix_shared{0};
     } cb_ctx{
         plan_by_name,
         norm_moe_quant,
@@ -8074,7 +8285,8 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         0,
         0.0,
         -1,
-        &dense_cache
+        &dense_cache,
+        imatrix
     };
 
     auto render_load_progress = [](NativeCallbackCtx* ctx, double ratio, bool force_tty) {
@@ -8240,11 +8452,19 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             const enum ggml_type target_type = static_cast<enum ggml_type>(plan.ggml_type);
             ggml_quantize_init(target_type);
 
-            std::vector<float> uniform_imatrix;
-            const float* imatrix_ptr = nullptr;
-            if (ggml_quantize_requires_imatrix(target_type)) {
-                uniform_imatrix.assign(n_cols, 1.0f);
-                imatrix_ptr = uniform_imatrix.data();
+            bool tensor_has_imatrix = false;
+            if (ctx->imatrix && !ctx->imatrix->entries.empty()) {
+                std::vector<float> probe_scratch;
+                bool is_pe = false;
+                if (lookup_imatrix_tensor(*ctx->imatrix, name, n_cols, n_experts, 0, probe_scratch, &is_pe) != nullptr) {
+                    tensor_has_imatrix = true;
+                    ctx->imatrix_matched.fetch_add(1, std::memory_order_relaxed);
+                    if (is_pe) {
+                        ctx->imatrix_per_exp.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        ctx->imatrix_shared.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
             }
 
             std::vector<float> gs(n_experts, 1.0f);
@@ -8325,6 +8545,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                         std::vector<uint8_t> sc_buf(s_exp_bytes);
                         std::vector<float> f32_buf(rows_per_exp * n_cols);
                         std::vector<uint8_t> q_buf(q_exp_bytes);
+                        std::vector<float> imat_scratch;
 
                         while (true) {
                             const size_t e = next_exp.fetch_add(1, std::memory_order_relaxed);
@@ -8374,7 +8595,36 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                                 std::memcpy(f32_buf.data(), pk_buf.data(), rows_per_exp * n_cols * sizeof(float));
                             }
 
-                            if (target_type == GGML_TYPE_Q2_K) {
+                            const float* exp_imat = nullptr;
+                            if (tensor_has_imatrix && ctx->imatrix) {
+                                exp_imat = lookup_imatrix_tensor(*ctx->imatrix, name, n_cols, n_experts, e, imat_scratch, nullptr);
+                            }
+                            if (exp_imat != nullptr) {
+                                const size_t written = ggml_quantize_chunk(
+                                    target_type,
+                                    f32_buf.data(),
+                                    q_buf.data(),
+                                    0,
+                                    static_cast<int64_t>(rows_per_exp),
+                                    static_cast<int64_t>(n_cols),
+                                    exp_imat);
+                                if (written != q_exp_bytes) {
+                                    throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                                }
+                            } else if (ggml_quantize_requires_imatrix(target_type)) {
+                                compute_weight_channel_imatrix(f32_buf.data(), rows_per_exp, n_cols, imat_scratch);
+                                const size_t written = ggml_quantize_chunk(
+                                    target_type,
+                                    f32_buf.data(),
+                                    q_buf.data(),
+                                    0,
+                                    static_cast<int64_t>(rows_per_exp),
+                                    static_cast<int64_t>(n_cols),
+                                    imat_scratch.data());
+                                if (written != q_exp_bytes) {
+                                    throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
+                                }
+                            } else if (target_type == GGML_TYPE_Q2_K) {
                                 quantize_rows_q2_K_fast(f32_buf.data(), q_buf.data(), rows_per_exp, n_cols);
                             } else if (target_type == GGML_TYPE_Q3_K) {
                                 quantize_rows_q3_K_fast(f32_buf.data(), q_buf.data(), rows_per_exp, n_cols);
@@ -8386,7 +8636,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                                     0,
                                     static_cast<int64_t>(rows_per_exp),
                                     static_cast<int64_t>(n_cols),
-                                    imatrix_ptr);
+                                    nullptr);
                                 if (written != q_exp_bytes) {
                                     throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
                                 }
@@ -8519,6 +8769,15 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             }
             const enum ggml_type target_type = static_cast<enum ggml_type>(plan.ggml_type);
             ggml_quantize_init(target_type);
+            std::vector<float> dense_imat_scratch;
+            const float* dense_imat_ptr = nullptr;
+            if (ctx->imatrix && !ctx->imatrix->entries.empty()) {
+                dense_imat_ptr = lookup_imatrix_tensor(*ctx->imatrix, name, n_cols, 1, 0, dense_imat_scratch, nullptr);
+                if (dense_imat_ptr != nullptr) {
+                    ctx->imatrix_matched.fetch_add(1, std::memory_order_relaxed);
+                    ctx->imatrix_shared.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             const size_t q_row_bytes = ggml_row_size(target_type, static_cast<int64_t>(n_cols));
             if (ggml_nbytes(t) != n_rows * q_row_bytes) {
                 throw std::runtime_error(std::string("Quantized dense tensor size mismatch for ") + name);
@@ -8552,7 +8811,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                         0,
                         static_cast<int64_t>(r1 - r0),
                         static_cast<int64_t>(n_cols),
-                        nullptr);
+                        dense_imat_ptr);
                     if (written != (r1 - r0) * q_row_bytes) {
                         throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
                     }
@@ -8574,7 +8833,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                         0,
                         static_cast<int64_t>(r1 - r0),
                         static_cast<int64_t>(n_cols),
-                        nullptr);
+                        dense_imat_ptr);
                     if (written != (r1 - r0) * q_row_bytes) {
                         throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
                     }
@@ -8598,7 +8857,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                         0,
                         static_cast<int64_t>(r1 - r0),
                         static_cast<int64_t>(n_cols),
-                        nullptr);
+                        dense_imat_ptr);
                     if (written != (r1 - r0) * q_row_bytes) {
                         throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
                     }
@@ -8721,7 +8980,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                             0,
                             static_cast<int64_t>(r1 - r0),
                             static_cast<int64_t>(n_cols),
-                            nullptr);
+                            dense_imat_ptr);
                         if (written != (r1 - r0) * q_row_bytes) {
                             throw std::runtime_error("ggml_quantize_chunk returned unexpected byte count");
                         }
@@ -8865,6 +9124,25 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         std::fflush(stderr);
     }
 
+    const size_t total_imat_matched =
+        ext_imatrix_matched + cb_ctx.imatrix_matched.load(std::memory_order_relaxed);
+    const size_t total_imat_pe =
+        ext_imatrix_per_exp + cb_ctx.imatrix_per_exp.load(std::memory_order_relaxed);
+    const size_t total_imat_sh =
+        ext_imatrix_shared + cb_ctx.imatrix_shared.load(std::memory_order_relaxed);
+    if (imatrix &&
+        (imatrix->source_kind != ImatrixSourceKind::None || total_imat_matched > 0) &&
+        (cb_ctx.moe_tensor_done > 0 || cb_ctx.dense_tensor_done > 0 || total_imat_matched > 0)) {
+        std::fprintf(stderr,
+                     "[phollama] imatrix: source=%s (%s), matched=%zu (per_expert=%zu, shared=%zu)\n",
+                     imatrix->source_label.c_str(),
+                     imatrix_source_kind_name(imatrix->source_kind),
+                     total_imat_matched,
+                     total_imat_pe,
+                     total_imat_sh);
+        std::fflush(stderr);
+    }
+
     NativeSafeTensorsLoadResult res;
     res.model = model;
     res.total_weight_bytes = src.total_weight_bytes;
@@ -8876,6 +9154,10 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
     res.default_sampling = extract_model_sampling_defaults(src);
     res.resolved_moe_quant = norm_moe_quant;
     res.resolved_dense_quant = norm_dense_quant;
+    res.resolved_imatrix_source = imatrix ? imatrix->source_label : std::string("none");
+    res.resolved_sensitivity_profile = (imatrix && imatrix->has_profile) ? imatrix->profile.profile_id : std::string();
+    res.resolved_moe_effective_bpw = moe_effective_bpw;
+    res.imatrix_matched_tensors = total_imat_matched;
     return res;
 }
 
@@ -8973,7 +9255,8 @@ NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
     const llama_model_params& mparams,
     bool verbose,
     const std::string& moe_quant,
-    const std::string& dense_quant) {
+    const std::string& dense_quant,
+    const SafeTensorsImatrixOptions* imat_opts) {
     std::string norm_moe_quant = "none";
     if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
         throw std::runtime_error("Unsupported --moe-quant mode '" + moe_quant + "'");
@@ -8992,7 +9275,7 @@ NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
     LoadedSourceModel src = load_source_model(draft_path_or_manifest, true, stage_cb);
     if (!is_safetensors_dflash_config(src.config, src.text_config)) {
         return load_safetensors_model_native(
-            draft_path_or_manifest, mparams, verbose, norm_moe_quant, norm_dense_quant);
+            draft_path_or_manifest, mparams, verbose, norm_moe_quant, norm_dense_quant, nullptr, imat_opts);
     }
 
     if (const char* env_dq = std::getenv("PHOLLAMA_DFLASH_DENSE_QUANT"); env_dq != nullptr && *env_dq != '\0') {
@@ -9269,7 +9552,8 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     bool verbose,
     const std::string& moe_quant,
     const std::string& dense_quant,
-    const UmaDenseBudgetRequest* uma_budget) {
+    const UmaDenseBudgetRequest* uma_budget,
+    const SafeTensorsImatrixOptions* imat_opts) {
     std::string norm_moe_quant = "none";
     if (!normalize_moe_quant_mode(moe_quant, norm_moe_quant)) {
         throw std::runtime_error(
@@ -9376,6 +9660,34 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
         gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant, stage_cb);
 
+    ImatrixBundle imatrix;
+    double moe_effective_bpw = 0.0;
+    const bool explicit_imat = imat_opts && (!imat_opts->imatrix_path.empty() || !imat_opts->sensitivity_profile.empty());
+    bool has_ext_moe_plan = false;
+    for (const auto& p : plans) {
+        if (p.xform == TensorTransform::ExternalMoeMxfp4) {
+            has_ext_moe_plan = true;
+            break;
+        }
+    }
+    if (explicit_imat || norm_moe_quant != "none" || norm_dense_quant != "none" || has_ext_moe_plan) {
+        ImatrixResolveOptions iro;
+        iro.model_path = path_or_manifest;
+        iro.arch = arch;
+        iro.model_name = src.display_name;
+        if (imat_opts) {
+            iro.imatrix_path = imat_opts->imatrix_path;
+            iro.auto_fetch = imat_opts->auto_fetch;
+            iro.sensitivity_profile = imat_opts->sensitivity_profile;
+        }
+        imatrix = resolve_imatrix_for_model(iro);
+    }
+    if (norm_moe_quant == "mixed") {
+        const float req_bpw = imat_opts ? imat_opts->moe_target_bpw : 0.0f;
+        moe_effective_bpw = apply_sensitivity_mixed_moe_allocation(
+            plans, src, imatrix, req_bpw, verbose);
+    }
+
     llama_model_params mp_eff = mparams;
     int32_t resolved_gpu_layers = mparams.n_gpu_layers;
     if (uma_budget && uma_budget->enabled && mp_eff.n_gpu_layers > 0) {
@@ -9422,7 +9734,8 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     }
 
     NativeSafeTensorsLoadResult out = load_native_plans_with_llama(
-        path_or_manifest, src, std::move(arch), gctx, plans, mp_eff, verbose, norm_moe_quant, norm_dense_quant, &pre_prog);
+        path_or_manifest, src, std::move(arch), gctx, plans, mp_eff, verbose, norm_moe_quant, norm_dense_quant, &pre_prog,
+        &imatrix, moe_effective_bpw);
     out.resolved_gpu_layers = resolved_gpu_layers;
     return out;
 }
@@ -10063,7 +10376,9 @@ NativeSafeTensorsLoadResult load_merged_model_native(
     bool verbose,
     const std::string& moe_quant,
     const std::string& dense_quant,
-    const UmaDenseBudgetRequest* uma_budget) {
+    const UmaDenseBudgetRequest* uma_budget,
+    const SafeTensorsImatrixOptions* imat_opts) {
+    (void)imat_opts;
     if (source_paths.size() < 2) {
         throw std::runtime_error("On-the-fly weight merge requires at least 2 source models");
     }

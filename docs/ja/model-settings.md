@@ -7,6 +7,7 @@
 | 目的 | オプション |
 | --- | --- |
 | 対応する MoE モデルのメモリ使用量を減らす | `--moe-quant auto` はメモリ容量に応じてエキスパートの量子化方式を選びます。`--fast` は Dense 重みも量子化します。量子化は出力品質に影響する場合があります。 |
+| 感度ベース混合精度量子化（imatrix / GSQ-RCO 相当） | `--imatrix <path\|auto\|none>` で GGUF 形式 imatrix（`.in_sum2`/`.counts`）、レガシー `.dat`、または `.phsp.json` 感度プロファイルを読み込みます（未指定時はモデル同ディレクトリや `~/.cache/phollama/imatrix/` を自動探索し、内蔵プロファイル `qwen4-35b-a3b`・`deepseek-v4.1-flash`・`nemochonk-nano-95b-a7b`・`qwen3-moe`・`generic-moe` へフォールバック）。`--no-imatrix` で無効化、`--imatrix-auto-fetch` で任意のリモート取得（`PHOLLAMA_IMATRIX_BASE_URL` 等）、`--sensitivity-profile <id\|path>` でプロファイル指定、`--moe-bpw <float>` で `--moe-quant mixed` の目標平均ビット幅を指定できます。`.phdc` および `PHMC0002` ディスクキャッシュは imatrix フィンガープリントをキーに含め、異プロファイル混在を防ぎます。 |
 | 低ビット MoE の繰り返し防止サンプリング既定値 | `--moe-quant` が `q2_k`、`q2_0`、`iq2_s`、`iq2_xs`、`iq2_xxs`、`iq1_s` で、かつモデル側デフォルトで各種ペナルティと `min_p` が無効な場合、自動的に `repeat_penalty=1.05`、`presence_penalty=0.6`、`min_p=0.05` を適用します。CLI フラグや API パラメータで明示指定した値は常に優先されます。 |
 | エキスパートを CPU に置き、GPU にキャッシュする | `--cpu-moe --moe-cache-mib 4096` |
 | キャッシュを考慮した MoE ルーティング（実験的） | `--moe-cache-aware` は、大規模 MoE モデルで L1/L2 キャッシュを考慮したエキスパートルーティングを保護付きで有効にします。端の層では厳密なルーティングを維持します（既定ではオフ）。 |

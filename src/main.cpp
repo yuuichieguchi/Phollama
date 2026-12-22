@@ -405,6 +405,26 @@ bool try_parse_engine_opt(int& i,
         if (explicit_opts) explicit_opts->dense_quant = true;
         return true;
     }
+    if (arg == "--imatrix" && i + 1 < argc) {
+        lopts.imatrix_path = argv[++i];
+        return true;
+    }
+    if (arg == "--no-imatrix") {
+        lopts.imatrix_path = "none";
+        return true;
+    }
+    if (arg == "--imatrix-auto-fetch") {
+        lopts.imatrix_auto_fetch = true;
+        return true;
+    }
+    if (arg == "--moe-bpw" && i + 1 < argc) {
+        lopts.moe_target_bpw = std::stof(argv[++i]);
+        return true;
+    }
+    if (arg == "--sensitivity-profile" && i + 1 < argc) {
+        lopts.sensitivity_profile = argv[++i];
+        return true;
+    }
     if (arg == "--fast") {
         if (!explicit_opts || !explicit_opts->dense_quant) {
             lopts.dense_quant = "q4_0";
@@ -802,6 +822,7 @@ Usage:
                  [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-cpu-share <0..1>]
                  [--moe-quant <none|auto|mixed|q4_0|iq3_xxs|q2_k|q3_k|iq2_s|iq2_xs|iq2_xxs|q2_0>]
                  [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
+                 [--imatrix <path|auto|none>] [--no-imatrix] [--imatrix-auto-fetch] [--moe-bpw <float>] [--sensitivity-profile <id|path>]
                  [--override-tensor <regex=buft>] [--load-mode <mode>] [--lazy-mode <auto|on|off>]
                  [--fusion <weight_merge|logit_ensemble|proxy_tuning|moa|think_relay>]
                  [--merge-method <linear|slerp>] [--slerp-t <0..1>] [--fusion-weights <w1,w2,...>]
@@ -846,6 +867,7 @@ Usage:
                [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
+               [--imatrix <path|auto|none>] [--no-imatrix] [--imatrix-auto-fetch] [--moe-bpw <float>] [--sensitivity-profile <id|path>]
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]

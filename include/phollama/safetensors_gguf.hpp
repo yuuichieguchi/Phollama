@@ -233,6 +233,13 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_for_gguf_file(
     const std::string& gguf_path,
     const UmaDenseBudgetRequest& req);
 
+struct SafeTensorsImatrixOptions {
+    std::string imatrix_path;
+    bool auto_fetch = false;
+    float moe_target_bpw = 0.0f;
+    std::string sensitivity_profile;
+};
+
 struct NativeSafeTensorsLoadResult {
     llama_model* model = nullptr;
     uint64_t total_weight_bytes = 0;
@@ -244,6 +251,10 @@ struct NativeSafeTensorsLoadResult {
     ModelSamplingDefaults default_sampling;
     std::string resolved_moe_quant = "none";
     std::string resolved_dense_quant = "none";
+    std::string resolved_imatrix_source = "none";
+    std::string resolved_sensitivity_profile;
+    double resolved_moe_effective_bpw = 0.0;
+    size_t imatrix_matched_tensors = 0;
     int32_t resolved_gpu_layers = -1;
 };
 
@@ -253,7 +264,8 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     bool verbose = false,
     const std::string& moe_quant = "none",
     const std::string& dense_quant = "none",
-    const UmaDenseBudgetRequest* uma_budget = nullptr);
+    const UmaDenseBudgetRequest* uma_budget = nullptr,
+    const SafeTensorsImatrixOptions* imat_opts = nullptr);
 
 bool safetensors_has_dspark_draft(const std::string& path_or_manifest);
 
@@ -272,7 +284,8 @@ NativeSafeTensorsLoadResult load_safetensors_draft_model_native(
     const llama_model_params& mparams,
     bool verbose = false,
     const std::string& moe_quant = "none",
-    const std::string& dense_quant = "none");
+    const std::string& dense_quant = "none",
+    const SafeTensorsImatrixOptions* imat_opts = nullptr);
 
 NativeSafeTensorsLoadResult load_merged_model_native(
     const std::vector<std::string>& source_paths,
@@ -284,7 +297,8 @@ NativeSafeTensorsLoadResult load_merged_model_native(
     bool verbose = false,
     const std::string& moe_quant = "none",
     const std::string& dense_quant = "none",
-    const UmaDenseBudgetRequest* uma_budget = nullptr);
+    const UmaDenseBudgetRequest* uma_budget = nullptr,
+    const SafeTensorsImatrixOptions* imat_opts = nullptr);
 #endif
 
 // Low-level MLX SafeTensors quantization & repack helpers (exposed for unit tests)

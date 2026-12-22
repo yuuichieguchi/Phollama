@@ -54,6 +54,9 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     plan.cache_type_v = opts.cache_type_v;
     plan.moe_quant = opts.moe_quant;
     plan.dense_quant = opts.dense_quant;
+    plan.imatrix_path = opts.imatrix_path;
+    plan.sensitivity_profile = opts.sensitivity_profile;
+    plan.moe_target_bpw = opts.moe_target_bpw;
     plan.vision_mode = opts.vision_mode;
     plan.split_mode = opts.split_mode;
     plan.layer_split_spec = opts.layer_split_spec;
@@ -79,6 +82,9 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
             }
             uint64_t param_count = meta.parameter_count;
             double mq_bpp = quant_bytes_per_param(opts.moe_quant);
+            if (opts.moe_quant == "mixed" && opts.moe_target_bpw > 0.0f) {
+                mq_bpp = static_cast<double>(opts.moe_target_bpw) / 8.0;
+            }
             if (plan.is_moe && mq_bpp > 0.0 && param_count > 0) {
                 uint64_t est = static_cast<uint64_t>(static_cast<double>(param_count) * mq_bpp);
                 plan.estimated_active_ram_bytes = std::min<uint64_t>(plan.weight_bytes, est);
@@ -202,7 +208,15 @@ std::string format_launch_plan_text(const LaunchPlan& p) {
         << "MoE Model          : " << (p.is_moe ? "yes" : "no") << "\n"
         << "Context / Parallel : " << p.context_size << " / " << p.n_parallel << "\n"
         << "KV Cache DType     : K=" << p.cache_type_k << ", V=" << p.cache_type_v << "\n"
-        << "Quantization       : moe=" << p.moe_quant << ", dense=" << p.dense_quant << "\n"
+        << "Quantization       : moe=" << p.moe_quant << ", dense=" << p.dense_quant;
+    if (p.moe_target_bpw > 0.0f) {
+        oss << " (target " << std::fixed << std::setprecision(2) << p.moe_target_bpw << " bpw)";
+    }
+    if (!p.imatrix_path.empty() || !p.sensitivity_profile.empty()) {
+        oss << ", imatrix=" << (p.imatrix_path.empty() ? "auto" : p.imatrix_path);
+        if (!p.sensitivity_profile.empty()) oss << ", profile=" << p.sensitivity_profile;
+    }
+    oss << "\n"
         << "Est. Model Size    : " << fmt_gib(p.weight_bytes) << "\n"
         << "Est. Active RAM    : " << fmt_gib(p.estimated_active_ram_bytes) << "\n"
         << "Est. KV Cache      : " << fmt_gib(p.estimated_kv_bytes)
@@ -250,6 +264,9 @@ JsonValue launch_plan_to_json(const LaunchPlan& p) {
     o["cache_type_v"] = p.cache_type_v;
     o["moe_quant"] = p.moe_quant;
     o["dense_quant"] = p.dense_quant;
+    o["imatrix_path"] = p.imatrix_path;
+    o["sensitivity_profile"] = p.sensitivity_profile;
+    o["moe_target_bpw"] = static_cast<double>(p.moe_target_bpw);
     o["vision_mode"] = p.vision_mode;
     o["split_mode"] = p.split_mode;
     o["layer_split_spec"] = p.layer_split_spec;

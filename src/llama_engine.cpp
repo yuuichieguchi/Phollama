@@ -1440,6 +1440,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     uint64_t virtual_trunk_n_bytes = 0;
     std::string chat_template_override;
     ModelSamplingDefaults loaded_sampling_defaults;
+    std::string resolved_imatrix_source = "none";
+    std::string resolved_sensitivity_profile;
+    double resolved_moe_effective_bpw = 0.0;
+    size_t imatrix_matched_tensors = 0;
+    SafeTensorsImatrixOptions imat_opts;
+    imat_opts.imatrix_path = opts_.imatrix_path;
+    imat_opts.auto_fetch = opts_.imatrix_auto_fetch;
+    imat_opts.moe_target_bpw = opts_.moe_target_bpw;
+    imat_opts.sensitivity_profile = opts_.sensitivity_profile;
 
     if (input_fmt == ModelFormat::OllamaManifest) {
         OllamaManifestInfo mi;
@@ -1553,7 +1562,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 opts_.verbose,
                 resolved_moe_quant,
                 resolved_dense_quant,
-                budget_ptr);
+                budget_ptr,
+                &imat_opts);
             virtual_weight_bytes = res.total_weight_bytes;
             virtual_trunk_n_elements = res.trunk_n_elements;
             virtual_trunk_n_bytes = res.trunk_n_bytes;
@@ -1563,6 +1573,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             loaded_sampling_defaults = res.default_sampling;
             if (!res.resolved_moe_quant.empty()) resolved_moe_quant = res.resolved_moe_quant;
             if (!res.resolved_dense_quant.empty()) resolved_dense_quant = res.resolved_dense_quant;
+            if (!res.resolved_imatrix_source.empty()) resolved_imatrix_source = res.resolved_imatrix_source;
+            if (!res.resolved_sensitivity_profile.empty()) resolved_sensitivity_profile = res.resolved_sensitivity_profile;
+            if (res.resolved_moe_effective_bpw > 0.0) resolved_moe_effective_bpw = res.resolved_moe_effective_bpw;
+            imatrix_matched_tensors = res.imatrix_matched_tensors;
             if (res.resolved_gpu_layers >= 0) req_gpu_layers = res.resolved_gpu_layers;
             return res.model;
         }
@@ -1570,7 +1584,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             const UmaDenseBudgetRequest* budget_ptr =
                 (uma_budget.enabled && mp.n_gpu_layers > 0) ? &uma_budget : nullptr;
             NativeSafeTensorsLoadResult res = load_safetensors_model_native(
-                model_path, mp, opts_.verbose, resolved_moe_quant, resolved_dense_quant, budget_ptr);
+                model_path, mp, opts_.verbose, resolved_moe_quant, resolved_dense_quant, budget_ptr, &imat_opts);
             virtual_weight_bytes = res.total_weight_bytes;
             virtual_trunk_n_elements = res.trunk_n_elements;
             virtual_trunk_n_bytes = res.trunk_n_bytes;
@@ -1584,6 +1598,16 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             if (!res.resolved_dense_quant.empty()) {
                 resolved_dense_quant = res.resolved_dense_quant;
             }
+            if (!res.resolved_imatrix_source.empty()) {
+                resolved_imatrix_source = res.resolved_imatrix_source;
+            }
+            if (!res.resolved_sensitivity_profile.empty()) {
+                resolved_sensitivity_profile = res.resolved_sensitivity_profile;
+            }
+            if (res.resolved_moe_effective_bpw > 0.0) {
+                resolved_moe_effective_bpw = res.resolved_moe_effective_bpw;
+            }
+            imatrix_matched_tensors = res.imatrix_matched_tensors;
             if (res.resolved_gpu_layers >= 0) {
                 req_gpu_layers = res.resolved_gpu_layers;
             }
@@ -2789,6 +2813,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["moe_cache_cpu_share"] = static_cast<double>(clamped_moe_cpu_share);
     extra["moe_quant"] = resolved_moe_quant;
     extra["dense_quant"] = resolved_dense_quant;
+    extra["imatrix_source"] = resolved_imatrix_source;
+    extra["sensitivity_profile"] = resolved_sensitivity_profile;
+    extra["moe_effective_bpw"] = resolved_moe_effective_bpw;
+    extra["imatrix_matched_tensors"] = static_cast<int64_t>(imatrix_matched_tensors);
     extra["load_mode"] = load_mode_str_;
     extra["lazy_mode"] = lazy_mode_str_;
     if (!mmap_cache_path_.empty()) {

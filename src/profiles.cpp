@@ -111,6 +111,15 @@ bool apply_profile_key_value(const std::string& key_raw,
             opts.moe_quant = value;
         } else if (key == "dense_quant") {
             opts.dense_quant = value;
+        } else if (key == "imatrix" || key == "imatrix_path") {
+            opts.imatrix_path = value;
+        } else if (key == "imatrix_auto_fetch") {
+            if (!parse_bool_val(value, b)) { err_out = "Invalid bool for " + key; return false; }
+            opts.imatrix_auto_fetch = b;
+        } else if (key == "moe_bpw" || key == "moe_target_bpw") {
+            opts.moe_target_bpw = std::stof(value);
+        } else if (key == "sensitivity_profile") {
+            opts.sensitivity_profile = value;
         } else if (key == "moe_cache_mib") {
             opts.moe_cache_mib = static_cast<size_t>(std::stoull(value));
         } else if (key == "moe_cache_aware") {

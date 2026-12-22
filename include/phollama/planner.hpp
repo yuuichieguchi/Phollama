@@ -36,6 +36,9 @@ struct LaunchPlan {
     std::string cache_type_v = "f16";
     std::string moe_quant = "none";
     std::string dense_quant = "none";
+    std::string imatrix_path;
+    std::string sensitivity_profile;
+    float moe_target_bpw = 0.0f;
     std::string vision_mode = "auto";
     std::string split_mode = "layer";
     std::string layer_split_spec;
