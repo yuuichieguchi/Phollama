@@ -100,7 +100,9 @@ BUMPED=0
 CREATED_COMMIT=0
 CREATED_TAG=0
 PUSHED_REFS=0
-PUSHED_MAIN=0
+RELEASE_BRANCH=""
+PUSHED_RELEASE_BRANCH=0
+ACTIVE_CI_RUNS=()
 DRAFT_RELEASE_ID=""
 TMP_CL=""
 REPO=""
@@ -114,6 +116,7 @@ cleanup() {
     fi
     CLEANUP_RAN=1
     set +e
+    set +u
 
     if [ -n "${TMP_CL}" ]; then
         rm -f "${TMP_CL}"
@@ -122,10 +125,23 @@ cleanup() {
 
     if [ "${MODE}" = "--publish" ] && [ "${PUBLISHED}" -ne 1 ]; then
         echo "==> Release did not complete (exit ${rc}); rolling back..." >&2
+        if [ "${#ACTIVE_CI_RUNS[@]}" -gt 0 ]; then
+            for entry in "${ACTIVE_CI_RUNS[@]}"; do
+                local rid="${entry%%:*}"
+                local label="${entry#*:}"
+                echo "==> Cancelling active CI run ${rid} (${label})..." >&2
+                gh run cancel "${rid}" >/dev/null 2>&1 || true
+            done
+        fi
         if [ -n "${DRAFT_RELEASE_ID}" ] && [ -n "${REPO}" ]; then
             echo "==> Deleting draft GitHub release ${DRAFT_RELEASE_ID}..." >&2
             gh api -X DELETE "repos/${REPO}/releases/${DRAFT_RELEASE_ID}" >/dev/null 2>&1 \
                 || echo "WARNING: Failed to delete draft release ${DRAFT_RELEASE_ID}." >&2
+        fi
+        if [ "${PUSHED_RELEASE_BRANCH}" -eq 1 ] && [ -n "${RELEASE_BRANCH}" ]; then
+            echo "==> Deleting temporary remote staging branch ${RELEASE_BRANCH}..." >&2
+            git push origin ":refs/heads/${RELEASE_BRANCH}" >/dev/null 2>&1 \
+                || echo "WARNING: Failed to delete remote staging branch ${RELEASE_BRANCH}." >&2
         fi
         if [ "${PUSHED_REFS}" -eq 1 ]; then
             echo "==> Deleting pushed remote tag ${TAG}..." >&2
@@ -137,10 +153,10 @@ cleanup() {
             git tag -d "${TAG}" >/dev/null 2>&1 \
                 || echo "WARNING: Failed to delete local tag ${TAG}." >&2
         fi
-        if [ "${CREATED_COMMIT}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ] && [ "${PUSHED_MAIN}" -eq 0 ] && [ -n "${ORIG_HEAD}" ]; then
+        if [ "${CREATED_COMMIT}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ] && [ -n "${ORIG_HEAD}" ]; then
             git reset --hard "${ORIG_HEAD}" >/dev/null 2>&1 \
                 || echo "WARNING: Failed to reset HEAD to ${ORIG_HEAD}." >&2
-        elif [ "${BUMPED}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ] && [ "${PUSHED_MAIN}" -eq 0 ]; then
+        elif [ "${BUMPED}" -eq 1 ] && [ "${PUSHED_REFS}" -eq 0 ]; then
             git checkout -- VERSION CHANGELOG.md >/dev/null 2>&1 \
                 || echo "WARNING: Failed to restore VERSION and CHANGELOG.md." >&2
         fi
@@ -603,10 +619,11 @@ if [ "${SKIP_DESKTOP}" -eq 0 ]; then
     fi
 fi
 
-    if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-    echo "==> Pushing main (without tag) so GitHub Actions can build release artifacts for ${COMMIT_SHA}..."
-    git push origin main
-    PUSHED_MAIN=1
+if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+    RELEASE_BRANCH="release/${TAG}"
+    echo "==> Pushing temporary staging branch ${RELEASE_BRANCH} (leaving origin/main untouched) for ${COMMIT_SHA}..."
+    git push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
+    PUSHED_RELEASE_BRANCH=1
 fi
 
 echo "==> Creating draft GitHub Release ${TAG}..."
@@ -634,37 +651,42 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_
     DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     if [ "${NEED_LINUX_CI}" -eq 1 ]; then
-        echo "==> Dispatching linux-cuda.yml workflow on main (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run linux-cuda.yml --ref main \
+        echo "==> Dispatching linux-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run linux-cuda.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" \
             -f release_tag="${TAG}" \
             -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
-        echo "==> Dispatching windows-cuda.yml workflow on main (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run windows-cuda.yml --ref main \
+        echo "==> Dispatching windows-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run windows-cuda.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" \
             -f release_tag="${TAG}" \
             -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
-        gh workflow run linux-hip.yml --ref main \
+        echo "==> Dispatching linux-hip.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run linux-hip.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
-        gh workflow run linux-sycl.yml --ref main \
+        echo "==> Dispatching linux-sycl.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run linux-sycl.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
-        gh workflow run linux-arm64-cuda.yml --ref main \
+        echo "==> Dispatching linux-arm64-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run linux-arm64-cuda.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
-        gh workflow run desktop-linux.yml --ref main \
+        echo "==> Dispatching desktop-linux.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run desktop-linux.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-        gh workflow run desktop-windows.yml --ref main \
+        echo "==> Dispatching desktop-windows.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        gh workflow run desktop-windows.yml --ref "${RELEASE_BRANCH}" \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
 
@@ -672,7 +694,7 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_
         local wf="$1"
         local found=""
         for _ in $(seq 1 30); do
-            found="$(gh run list --workflow="${wf}" --branch main --event workflow_dispatch --limit 10 \
+            found="$(gh run list --workflow="${wf}" --branch "${RELEASE_BRANCH}" --event workflow_dispatch --limit 10 \
                 --json databaseId,headSha,createdAt \
                 --jq "[.[] | select(.headSha == \"${FULL_SHA}\" and .createdAt >= \"${DISPATCH_TIME}\")][0].databaseId // empty")"
             if [ -n "${found}" ]; then
@@ -689,27 +711,34 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_
             echo "ERROR: Could not locate dispatched linux-cuda.yml run for ${FULL_SHA}." >&2
             exit 1
         }
+        ACTIVE_CI_RUNS+=("${LINUX_RUN_ID}:linux-cuda.yml")
     fi
     if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
         WIN_CUDA_RUN_ID="$(find_workflow_run windows-cuda.yml)" || {
             echo "ERROR: Could not locate dispatched windows-cuda.yml run for ${FULL_SHA}." >&2
             exit 1
         }
+        ACTIVE_CI_RUNS+=("${WIN_CUDA_RUN_ID}:windows-cuda.yml")
     fi
     if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
         LINUX_HIP_RUN_ID="$(find_workflow_run linux-hip.yml)" || { echo "ERROR: Could not locate linux-hip.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${LINUX_HIP_RUN_ID}:linux-hip.yml")
     fi
     if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
         LINUX_SYCL_RUN_ID="$(find_workflow_run linux-sycl.yml)" || { echo "ERROR: Could not locate linux-sycl.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${LINUX_SYCL_RUN_ID}:linux-sycl.yml")
     fi
     if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
         LINUX_ARM64_CUDA_RUN_ID="$(find_workflow_run linux-arm64-cuda.yml)" || { echo "ERROR: Could not locate linux-arm64-cuda.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${LINUX_ARM64_CUDA_RUN_ID}:linux-arm64-cuda.yml")
     fi
     if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
         DESKTOP_LINUX_RUN_ID="$(find_workflow_run desktop-linux.yml)" || { echo "ERROR: Could not locate desktop-linux.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${DESKTOP_LINUX_RUN_ID}:desktop-linux.yml")
     fi
     if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
         DESKTOP_WIN_RUN_ID="$(find_workflow_run desktop-windows.yml)" || { echo "ERROR: Could not locate desktop-windows.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${DESKTOP_WIN_RUN_ID}:desktop-windows.yml")
     fi
 fi
 
@@ -796,15 +825,9 @@ watch_all_workflow_runs() {
     done
 }
 
-ACTIVE_CI_RUNS=()
-if [ -n "${LINUX_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_RUN_ID}:linux-cuda.yml"); fi
-if [ -n "${WIN_CUDA_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${WIN_CUDA_RUN_ID}:windows-cuda.yml"); fi
-if [ -n "${LINUX_HIP_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_HIP_RUN_ID}:linux-hip.yml"); fi
-if [ -n "${LINUX_SYCL_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_SYCL_RUN_ID}:linux-sycl.yml"); fi
-if [ -n "${LINUX_ARM64_CUDA_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_ARM64_CUDA_RUN_ID}:linux-arm64-cuda.yml"); fi
-if [ -n "${DESKTOP_LINUX_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${DESKTOP_LINUX_RUN_ID}:desktop-linux.yml"); fi
-if [ -n "${DESKTOP_WIN_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${DESKTOP_WIN_RUN_ID}:desktop-windows.yml"); fi
-watch_all_workflow_runs "${ACTIVE_CI_RUNS[@]}"
+if [ "${#ACTIVE_CI_RUNS[@]}" -gt 0 ]; then
+    watch_all_workflow_runs "${ACTIVE_CI_RUNS[@]}"
+fi
 
 echo "==> Verifying all ${#EXPECTED_ASSETS[@]} uploaded draft release assets..."
 ASSETS_JSON="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets")"
@@ -908,4 +931,9 @@ for attempt in 1 2 3; do
 done
 
 PUBLISHED=1
+if [ "${PUSHED_RELEASE_BRANCH}" -eq 1 ] && [ -n "${RELEASE_BRANCH}" ]; then
+    git push origin ":refs/heads/${RELEASE_BRANCH}" >/dev/null 2>&1 \
+        || echo "WARNING: Failed to delete temporary staging branch ${RELEASE_BRANCH}." >&2
+    PUSHED_RELEASE_BRANCH=0
+fi
 echo "==> Published GitHub Release ${TAG}: ${RELEASE_URL}"

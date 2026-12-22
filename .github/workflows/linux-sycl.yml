@@ -56,13 +56,34 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ubuntu-22.04
-    container: intel/oneapi-basekit:2025.1.3-0-devel-ubuntu22.04
+    runs-on: ubuntu-24.04
+    env:
+      ONEAPI_ROOT: /opt/intel/oneapi/
+      LEVEL_ZERO_VERSION: "1.34.0"
+      LEVEL_ZERO_UBUNTU_VERSION: "u24.04"
     steps:
       - name: Install dependencies
+        shell: bash
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git build-essential cmake ninja-build pkg-config libcurl4-openssl-dev libssl-dev file python3 wget
+      - name: Install Intel oneAPI, GPU oneDNN, and Level Zero SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp
+          wget -q "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/aef232d2-aac5-4cd6-bceb-911019bbb6a8/intel-deep-learning-essentials-2026.2.0.640_offline.sh" -O intel-deep-learning-essentials_offline.sh
+          sudo bash intel-deep-learning-essentials_offline.sh -s -a --silent --eula accept
+          rm -f intel-deep-learning-essentials_offline.sh
+
+          wget -q "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/46452a4a-7b7f-49f2-be4c-602a900180bb/intel-onednn-2026.1.0.625_offline.sh" -O intel-onednn_offline.sh
+          sudo bash intel-onednn_offline.sh -s -a --silent --eula accept
+          rm -f intel-onednn_offline.sh
+
+          wget -q "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze1_${LEVEL_ZERO_VERSION}%2B${LEVEL_ZERO_UBUNTU_VERSION}_amd64.deb" -O libze1.deb
+          wget -q "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze-dev_${LEVEL_ZERO_VERSION}%2B${LEVEL_ZERO_UBUNTU_VERSION}_amd64.deb" -O libze-dev.deb
+          sudo apt-get install -y ./libze1.deb ./libze-dev.deb
+          rm -f libze1.deb libze-dev.deb
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -70,20 +91,20 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
-      - name: Configure git safe directory
-        run: git config --global --add safe.directory '*'
       - name: Build SYCL binary
         shell: bash
         env:
           PHOLLAMA_SYCL_DEVICE_ARCH: ${{ inputs.sycl_device_arch }}
         run: |
-          if [ -f /opt/intel/oneapi/setvars.sh ]; then
-            set +u
-            source /opt/intel/oneapi/setvars.sh --force
-            set -u
-          fi
+          set -euo pipefail
+          test -f /opt/intel/oneapi/setvars.sh || { echo "ERROR: /opt/intel/oneapi/setvars.sh not found." >&2; exit 1; }
+          set +u
+          source /opt/intel/oneapi/setvars.sh --force
+          set -u
           chmod +x scripts/build-linux-sycl.sh scripts/package-linux-sycl.sh
           ./scripts/build-linux-sycl.sh
+          grep -q '^GGML_SYCL_DNN:BOOL=ON$' build/linux-sycl/CMakeCache.txt
+          ldd build/linux-sycl/Phollama || true
           ./scripts/package-linux-sycl.sh
           file build/linux-sycl/Phollama | grep -qE 'ELF 64-bit LSB.*x86-64'
       - name: Upload SYCL artifact
