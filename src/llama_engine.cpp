@@ -534,6 +534,124 @@ llama_sampler* create_entity_grounding_sampler(const llama_vocab* vocab, const S
     return llama_sampler_init(&g_entity_grounding_iface, c);
 }
 
+std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id);
+
+void safe_sampler_accept(llama_sampler* s, llama_token tok) {
+    if (!s) return;
+    try {
+        llama_sampler_accept(s, tok);
+    } catch (const std::exception&) {
+        llama_sampler_reset(s);
+    }
+}
+
+struct ThinkGatedGrammarCtx {
+    const llama_vocab* vocab = nullptr;
+    llama_sampler* inner = nullptr;
+    bool prompt_opens_think = false;
+    bool saw_open = false;
+    bool in_think = false;
+    bool think_closed = false;
+    size_t open_end_offset = 0;
+    std::string raw_text;
+};
+
+const char* think_gated_grammar_name(const llama_sampler*) {
+    return "phollama-think-gated-lazy-grammar";
+}
+
+void think_gated_grammar_accept(llama_sampler* smpl, llama_token token) {
+    auto* c = static_cast<ThinkGatedGrammarCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c) return;
+    c->raw_text += token_to_piece_str(c->vocab, token);
+    if (!c->think_closed) {
+        if (!c->saw_open) {
+            const ThinkTagMatch om = find_earliest_think_open(c->raw_text);
+            if (om.pos != std::string::npos) {
+                c->saw_open = true;
+                c->in_think = true;
+                c->open_end_offset = om.pos + om.len;
+            }
+        }
+        if (c->in_think) {
+            const ThinkTagMatch cm = find_earliest_think_close(c->raw_text, c->open_end_offset);
+            if (cm.pos != std::string::npos) {
+                c->in_think = false;
+                c->think_closed = true;
+            }
+        }
+    }
+    if (!(c->in_think && !c->think_closed)) {
+        safe_sampler_accept(c->inner, token);
+    }
+}
+
+void think_gated_grammar_apply(llama_sampler* smpl, llama_token_data_array* cur_p) {
+    auto* c = static_cast<ThinkGatedGrammarCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c || !cur_p) return;
+    if (c->in_think && !c->think_closed) return;
+    if (c->inner) llama_sampler_apply(c->inner, cur_p);
+}
+
+void think_gated_grammar_reset(llama_sampler* smpl) {
+    auto* c = static_cast<ThinkGatedGrammarCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c) return;
+    c->saw_open = c->prompt_opens_think;
+    c->in_think = c->prompt_opens_think;
+    c->think_closed = false;
+    c->open_end_offset = 0;
+    c->raw_text.clear();
+    if (c->inner) llama_sampler_reset(c->inner);
+}
+
+llama_sampler* think_gated_grammar_clone(const llama_sampler* smpl);
+
+void think_gated_grammar_free(llama_sampler* smpl) {
+    auto* c = static_cast<ThinkGatedGrammarCtx*>(smpl ? smpl->ctx : nullptr);
+    if (c && c->inner) llama_sampler_free(c->inner);
+    delete c;
+}
+
+llama_sampler_i g_think_gated_grammar_iface = []() {
+    llama_sampler_i iface{};
+    iface.name = think_gated_grammar_name;
+    iface.accept = think_gated_grammar_accept;
+    iface.apply = think_gated_grammar_apply;
+    iface.reset = think_gated_grammar_reset;
+    iface.clone = think_gated_grammar_clone;
+    iface.free = think_gated_grammar_free;
+    return iface;
+}();
+
+llama_sampler* think_gated_grammar_clone(const llama_sampler* smpl) {
+    const auto* c = static_cast<const ThinkGatedGrammarCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c) return nullptr;
+    auto* n = new ThinkGatedGrammarCtx();
+    n->vocab = c->vocab;
+    n->inner = c->inner ? llama_sampler_clone(c->inner) : nullptr;
+    n->prompt_opens_think = c->prompt_opens_think;
+    n->saw_open = c->saw_open;
+    n->in_think = c->in_think;
+    n->think_closed = c->think_closed;
+    n->open_end_offset = c->open_end_offset;
+    n->raw_text = c->raw_text;
+    return llama_sampler_init(&g_think_gated_grammar_iface, n);
+}
+
+llama_sampler* create_think_gated_lazy_grammar_sampler(const llama_vocab* vocab,
+                                                       llama_sampler* inner,
+                                                       bool prompt_opens_think) {
+    auto* c = new ThinkGatedGrammarCtx();
+    c->vocab = vocab;
+    c->inner = inner;
+    c->prompt_opens_think = prompt_opens_think;
+    c->saw_open = prompt_opens_think;
+    c->in_think = prompt_opens_think;
+    c->think_closed = false;
+    c->open_end_offset = 0;
+    return llama_sampler_init(&g_think_gated_grammar_iface, c);
+}
+
 bool add_filters_to_chain(llama_sampler* smpl,
                           const llama_vocab* vocab,
                           const SamplingParams& params,
@@ -593,6 +711,9 @@ bool add_filters_to_chain(llama_sampler* smpl,
         if (!gsmpl) {
             error_out = "Failed to initialize GBNF grammar sampler";
             return false;
+        }
+        if (!params.grammar_trigger_patterns.empty()) {
+            gsmpl = create_think_gated_lazy_grammar_sampler(vocab, gsmpl, params.prompt_opens_think);
         }
         llama_sampler_chain_add(smpl, gsmpl);
     }
@@ -5846,7 +5967,7 @@ void LlamaEngine::scheduler_loop() const {
         sl.raw_generated += piece;
 
         // Track `<think>...</think>`, `[THINK]...[/THINK]`, or `<|channel>thought...<channel|>` state for Thinking Budget enforcement
-        if (!is_forced_wrapup && !sl.think_closed && !sl.budget_wrapup_injected) {
+        if (!sl.think_closed && !sl.budget_wrapup_injected) {
             if (!sl.saw_think_open) {
                 const ThinkTagMatch om = find_earliest_think_open(sl.raw_generated);
                 if (om.pos != std::string::npos) {
@@ -5872,7 +5993,8 @@ void LlamaEngine::scheduler_loop() const {
                         req->params.live_control->in_think.store(true, std::memory_order_release);
                     }
                     // Only count tokens emitted after `<think>` opened (or all tokens if prompt opened `<think>`)
-                    if (sl.raw_generated.size() > sl.think_open_end_offset || req->params.prompt_opens_think) {
+                    if (!is_forced_wrapup &&
+                        (sl.raw_generated.size() > sl.think_open_end_offset || req->params.prompt_opens_think)) {
                         ++sl.thinking_tokens;
                         ++req->result.stats.thinking_tokens;
                     }
@@ -5951,6 +6073,10 @@ void LlamaEngine::scheduler_loop() const {
                 sl.suppress_think_open = true;
                 sl.in_think = false;
                 sl.think_closed = true;
+                if (req->params.live_control) {
+                    req->params.live_control->in_think.store(false, std::memory_order_release);
+                    req->params.live_control->think_closed.store(true, std::memory_order_release);
+                }
                 req->result.stats.thinking_budget_forced_close = true;
                 for (uint32_t wt : sl.wrapup_tokens_pretokenized) {
                     sl.forced_tokens.push_back(static_cast<int32_t>(wt));
@@ -6050,10 +6176,32 @@ void LlamaEngine::scheduler_loop() const {
         auto req = sl.req;
 
         const size_t min_pos = req->prompt.size();
-        const size_t clamped_gen = std::min(cmd.target_gen_idx, req->result.token_ids.size());
+        size_t clamped_gen = std::min(cmd.target_gen_idx, req->result.token_ids.size());
         size_t target_pos = std::max(min_pos, std::min(cmd.target_kv_pos, sl.n_pos));
         if (target_pos == min_pos + 0 && clamped_gen == 0) {
             target_pos = min_pos;
+        }
+        // Preserve the closing </think> token on post-think F6 rewinds so </think> is never
+        // re-emitted into the visible answer body.
+        if (sl.think_closed && !req->result.token_ids.empty()) {
+            const ThinkTagMatch old_cm = find_earliest_think_close(sl.raw_generated, sl.think_open_end_offset);
+            if (old_cm.pos != std::string::npos) {
+                const size_t close_end = old_cm.pos + old_cm.len;
+                std::string rebuilt;
+                size_t keep_idx = 0;
+                for (size_t gi = 0; gi < req->result.token_ids.size(); ++gi) {
+                    rebuilt += token_to_piece_str(vocab_, static_cast<llama_token>(req->result.token_ids[gi]));
+                    if (rebuilt.size() >= close_end) {
+                        keep_idx = gi + 1;
+                        break;
+                    }
+                }
+                if (keep_idx > clamped_gen && keep_idx <= req->result.token_ids.size()) {
+                    const size_t extra = keep_idx - clamped_gen;
+                    clamped_gen = keep_idx;
+                    target_pos = std::min(sl.n_pos, target_pos + extra);
+                }
+            }
         }
         const size_t discarded_toks = (req->result.token_ids.size() > clamped_gen)
                                           ? (req->result.token_ids.size() - clamped_gen)
@@ -6114,8 +6262,8 @@ void LlamaEngine::scheduler_loop() const {
             sl.filter_sampler = create_filter_only_chain(vocab_, req->params, smpl_err, sup_think_tid, &sl.suppress_think_open);
         }
         for (uint32_t tid : req->result.token_ids) {
-            if (sl.sampler) llama_sampler_accept(sl.sampler, static_cast<llama_token>(tid));
-            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, static_cast<llama_token>(tid));
+            safe_sampler_accept(sl.sampler, static_cast<llama_token>(tid));
+            safe_sampler_accept(sl.filter_sampler, static_cast<llama_token>(tid));
         }
 
         req->result.stats.code_rewinds += 1;
@@ -6271,6 +6419,10 @@ void LlamaEngine::scheduler_loop() const {
                 sl.budget_wrapup_injected = true;
                 sl.in_think = false;
                 sl.think_closed = true;
+                if (sl.req && sl.req->params.live_control) {
+                    sl.req->params.live_control->in_think.store(false, std::memory_order_release);
+                    sl.req->params.live_control->think_closed.store(true, std::memory_order_release);
+                }
                 return;
             }
             if (synthetic_force) {
@@ -7823,10 +7975,14 @@ void LlamaEngine::scheduler_loop() const {
                 sl.soft_diverged_pos = SIZE_MAX;
                 sl.soft_entropy_accum = 0.0;
                 sl.soft_steps = 0;
+                const bool lc_already_closed =
+                    req->params.live_control && req->params.live_control->think_closed.load(std::memory_order_acquire);
                 if (req->params.live_control) {
                     req->params.live_control->active.store(true, std::memory_order_release);
-                    req->params.live_control->in_think.store(req->params.prompt_opens_think, std::memory_order_release);
-                    req->params.live_control->think_closed.store(false, std::memory_order_release);
+                    req->params.live_control->in_think.store(!lc_already_closed && req->params.prompt_opens_think, std::memory_order_release);
+                    if (!lc_already_closed) {
+                        req->params.live_control->think_closed.store(false, std::memory_order_release);
+                    }
                 }
                 sl.pending_modular_compose =
                     opts_.enable_prefix_cache && opts_.enable_modular_kv && supports_partial_seq_rm_ &&
@@ -7881,8 +8037,8 @@ void LlamaEngine::scheduler_loop() const {
 
                 // Initialize Thinking Budget state
                 sl.saw_think_open = req->params.prompt_opens_think;
-                sl.in_think = req->params.prompt_opens_think;
-                sl.think_closed = false;
+                sl.in_think = !lc_already_closed && req->params.prompt_opens_think;
+                sl.think_closed = lc_already_closed;
                 sl.budget_wrapup_injected = false;
                 sl.suppress_think_open = (req->params.reasoning_budget_tokens == 0);
                 sl.think_open_end_offset = 0;
@@ -7921,6 +8077,10 @@ void LlamaEngine::scheduler_loop() const {
                         sl.suppress_think_open = true;
                         sl.in_think = false;
                         sl.think_closed = true;
+                        if (req->params.live_control) {
+                            req->params.live_control->in_think.store(false, std::memory_order_release);
+                            req->params.live_control->think_closed.store(true, std::memory_order_release);
+                        }
                         req->result.stats.thinking_budget_forced_close = true;
                         for (uint32_t wt : sl.wrapup_tokens_pretokenized) {
                             sl.forced_tokens.push_back(static_cast<int32_t>(wt));
@@ -8837,8 +8997,8 @@ void LlamaEngine::scheduler_loop() const {
                 if (!sl.forced_tokens.empty() && plan.output_batch_indices.empty()) {
                     int32_t first_forced = sl.forced_tokens.front();
                     sl.forced_tokens.pop_front();
-                    llama_sampler_accept(sl.sampler, first_forced);
-                    if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, first_forced);
+                    safe_sampler_accept(sl.sampler, first_forced);
+                    safe_sampler_accept(sl.filter_sampler, first_forced);
                     bool alive = false;
                     {
                         std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -9017,8 +9177,8 @@ void LlamaEngine::scheduler_loop() const {
                             ++sl.n_pos;
                             continue;
                         }
-                        llama_sampler_accept(sl.sampler, ftok);
-                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, ftok);
+                        safe_sampler_accept(sl.sampler, ftok);
+                        safe_sampler_accept(sl.filter_sampler, ftok);
                         alive = emit_and_track_token(sl, ftok, /*is_forced_wrapup=*/true);
                         ++sl.n_pos;
                         if (!alive) break;
@@ -9051,18 +9211,27 @@ void LlamaEngine::scheduler_loop() const {
                         sl.one_shot_banned_token = -1;
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                         if (raw_logits && n_vocab > 1) {
-                            std::vector<float> tmp_logits(raw_logits, raw_logits + n_vocab);
-                            if (ban >= 0 && ban < n_vocab) tmp_logits[ban] = -std::numeric_limits<float>::infinity();
-                            next_id = fast_greedy_argmax(tmp_logits.data(), n_vocab, LLAMA_TOKEN_NULL);
-                            llama_sampler_accept(sl.sampler, next_id);
-                            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
+                            std::vector<llama_token_data> cands(static_cast<size_t>(n_vocab));
+                            for (int32_t v = 0; v < n_vocab; ++v) {
+                                cands[static_cast<size_t>(v)] = {v, raw_logits[v], 0.0f};
+                            }
+                            if (ban >= 0 && ban < n_vocab) {
+                                cands[static_cast<size_t>(ban)].logit = -std::numeric_limits<float>::infinity();
+                            }
+                            llama_token_data_array cur_p{cands.data(), cands.size(), -1, false};
+                            llama_sampler_apply(sl.sampler, &cur_p);
+                            next_id = (cur_p.selected >= 0 && static_cast<size_t>(cur_p.selected) < cur_p.size)
+                                          ? cur_p.data[cur_p.selected].id
+                                          : fast_greedy_argmax(raw_logits, n_vocab, ban);
+                            safe_sampler_accept(sl.sampler, next_id);
+                            safe_sampler_accept(sl.filter_sampler, next_id);
                         } else {
                             next_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
-                            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
+                            safe_sampler_accept(sl.filter_sampler, next_id);
                         }
                     } else {
                         next_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
-                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
+                        safe_sampler_accept(sl.filter_sampler, next_id);
                     }
                     bool still_alive = false;
                     {
@@ -9086,8 +9255,8 @@ void LlamaEngine::scheduler_loop() const {
                         sl.next_token = next_forced;
                         sl.next_token_is_silent = true;
                     } else {
-                        llama_sampler_accept(sl.sampler, next_forced);
-                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_forced);
+                        safe_sampler_accept(sl.sampler, next_forced);
+                        safe_sampler_accept(sl.filter_sampler, next_forced);
                         bool still_alive = false;
                         {
                             std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -9825,7 +9994,6 @@ GenerationResult LlamaEngine::generate_multimodal(
             break;
         }
         llama_token tok = llama_sampler_sample(smpl, ctx_, -1);
-        llama_sampler_accept(smpl, tok);
         if (llama_vocab_is_eog(vocab_, tok)) {
             result.finish_reason = "stop";
             break;

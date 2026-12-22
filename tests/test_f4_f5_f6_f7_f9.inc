@@ -763,6 +763,22 @@ void test_f4_live_interjection(const std::string& tmp_dir) {
         CHECK(res.stats.interjections_applied == 1);
         CHECK(res.stats.interjected_tokens > 0);
         CHECK(res.text.find("Pivot to option B") != std::string::npos);
+
+        // Regression: active lazy <tool_call> GBNF grammar must stay gated inside <think>
+        // and ForcedWrapup interjection tokens containing <tool_call> must never abort.
+        phollama::SamplingParams spg;
+        spg.temperature = 0.7f;
+        spg.max_tokens = 32;
+        spg.prompt_opens_think = true;
+        spg.grammar = "root ::= \"<tool_call>\" \"{}\"\n";
+        spg.grammar_root = "root";
+        spg.grammar_trigger_patterns = {"<tool_call>"};
+        spg.live_control = std::make_shared<phollama::LiveRequestControl>();
+        spg.live_control->in_think.store(true, std::memory_order_release);
+        spg.live_control->enqueue({"Consider <tool_call> and <tag> inside reasoning", false, false, true});
+        auto resg = eng->generate(prompt, spg, nullptr);
+        CHECK(resg.stats.interjections_applied == 1);
+        CHECK(resg.text.find("<tool_call> and <tag>") != std::string::npos);
     }
 #endif
     std::cout << "  [F4] PASS\n";

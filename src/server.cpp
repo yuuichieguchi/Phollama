@@ -1543,10 +1543,18 @@ GenerationResult run_engine_with_budget_guard(
             (piece.find('/') == std::string::npos) &&
             (piece.find('[') == std::string::npos);
 
+        const size_t spliced_extra =
+            sp.live_control ? sp.live_control->spliced_tokens.load(std::memory_order_acquire) : 0;
+        const size_t step_eff_max_tokens =
+            (max_ctx > 0) ? std::min<size_t>(static_cast<size_t>(sp.max_tokens) + spliced_extra, ctx_gen_cap)
+                          : (static_cast<size_t>(sp.max_tokens) + spliced_extra);
+        const bool native_rewound =
+            sp.rewind_control && sp.rewind_control->rewind_count.load(std::memory_order_acquire) > 0;
+
         bool over_room =
-            next_in_think && !next_closed && !in_native_wrapup &&
-            (effective_reserve > 0 && eff_max_tokens > effective_reserve) &&
-            (next_total_cnt + effective_reserve > eff_max_tokens) &&
+            !native_rewound && next_in_think && !next_closed && !in_native_wrapup &&
+            (effective_reserve > 0 && step_eff_max_tokens > effective_reserve) &&
+            (next_total_cnt + effective_reserve > step_eff_max_tokens) &&
             (piece.find('<') == std::string::npos) &&
             (piece.find('/') == std::string::npos) &&
             (piece.find('[') == std::string::npos);
@@ -1579,6 +1587,11 @@ GenerationResult run_engine_with_budget_guard(
             gen1.stats.thinking_tokens = observed_think_toks;
         }
         return gen1;
+    }
+
+    if (sp.live_control) {
+        sp.live_control->in_think.store(false, std::memory_order_release);
+        sp.live_control->think_closed.store(true, std::memory_order_release);
     }
 
     // Fallback continuation path for custom/mock InferenceEngine subclasses
@@ -4326,9 +4339,27 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
             size_t to_token = cur_info.token_count;
             if (bj.contains("to_token")) {
-                to_token = static_cast<size_t>(std::max<int64_t>(0, bj.at_or_null("to_token").as_int(0)));
+                const int64_t raw_to = bj.at_or_null("to_token").as_int(-1);
+                if (raw_to < 0 || static_cast<size_t>(raw_to) > cur_info.token_count) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "to_token (" + std::to_string(raw_to) + ") is out of range [0, " +
+                                          std::to_string(cur_info.token_count) + "]",
+                                      "invalid_request_error", "kv_branch_rewind_out_of_range",
+                                      stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                to_token = static_cast<size_t>(raw_to);
             } else if (bj.contains("drop_tokens")) {
-                const size_t drop = static_cast<size_t>(std::max<int64_t>(0, bj.at_or_null("drop_tokens").as_int(0)));
+                const int64_t raw_drop = bj.at_or_null("drop_tokens").as_int(-1);
+                if (raw_drop < 0) {
+                    send_openai_error(out_fd, 400, "Bad Request", "drop_tokens must be >= 0",
+                                      "invalid_request_error", "kv_branch_rewind_out_of_range",
+                                      stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                const size_t drop = static_cast<size_t>(raw_drop);
                 to_token = (cur_info.token_count > drop) ? (cur_info.token_count - drop) : 0;
             } else if (bj.at_or_null("to_fork").as_bool(false)) {
                 to_token = cur_info.fork_cursor;
@@ -5717,6 +5748,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             auto close_open_block = [&]() -> bool {
                 if (open_block == AnthBlockKind::None) return true;
                 if (open_block == AnthBlockKind::Thinking) {
+                    if (sp.live_control) {
+                        sp.live_control->in_think.store(false, std::memory_order_release);
+                        sp.live_control->think_closed.store(true, std::memory_order_release);
+                    }
                     JsonObject sig_delta;
                     sig_delta["type"] = "signature_delta";
                     sig_delta["signature"] = "phollama-thinking-v1";
@@ -6331,7 +6366,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return send_resp_sse("response.output_item.done", std::move(diev));
             };
 
-            auto noop_think_end = []() { return true; };
+            auto mark_think_end = [&sp]() {
+                if (sp.live_control) {
+                    sp.live_control->in_think.store(false, std::memory_order_release);
+                    sp.live_control->think_closed.store(true, std::memory_order_release);
+                }
+                return true;
+            };
 
             bool req_cancelled = false;
             auto resp_stream_cb = [&](uint32_t, std::string_view piece) {
@@ -6340,7 +6381,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 stream_buf += piece;
                 return process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
-                    emit_resp_text, emit_resp_reasoning, noop_think_end, emit_resp_tool);
+                    emit_resp_text, emit_resp_reasoning, mark_think_end, emit_resp_tool);
             };
             GenerationResult gen;
             try {
@@ -6372,7 +6413,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!stream_buf.empty()) {
                 process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
-                    emit_resp_text, emit_resp_reasoning, noop_think_end, emit_resp_tool);
+                    emit_resp_text, emit_resp_reasoning, mark_think_end, emit_resp_tool);
             }
 
             if (rs_out_idx >= 0) {
@@ -6849,7 +6890,10 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     }
                 }
 
-                if (!has_media && prompt_ids.size() >= mmeta.max_context_tokens) {
+                const size_t max_logical_ctx =
+                    cfg_.enable_idle_daemon ? (static_cast<size_t>(mmeta.max_context_tokens) * 4u)
+                                            : static_cast<size_t>(mmeta.max_context_tokens);
+                if (!has_media && prompt_ids.size() >= max_logical_ctx) {
                     send_openai_error(out_fd, 400, "Bad Request",
                                       "This session's prompt length (" + std::to_string(prompt_ids.size()) +
                                           ") exceeds the model's maximum context window (" +
@@ -6991,7 +7035,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     emitted_any_tool_call = true;
                     return send_ollama_msg(std::move(msg));
                 };
-                auto noop_think_end = []() { return true; };
+                auto mark_think_end = [&sp]() {
+                    if (sp.live_control) {
+                        sp.live_control->in_think.store(false, std::memory_order_release);
+                        sp.live_control->think_closed.store(true, std::memory_order_release);
+                    }
+                    return true;
+                };
 
                 bool req_cancelled = false;
                 auto ollama_stream_cb = [&](uint32_t, std::string_view piece) {
@@ -6999,7 +7049,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     stream_buf += piece;
                     return process_stream_sections(
                         stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
-                        emit_ollama_text, emit_ollama_think, noop_think_end, emit_ollama_tool);
+                        emit_ollama_text, emit_ollama_think, mark_think_end, emit_ollama_tool);
                 };
                 GenerationResult gen;
                 try {
@@ -7027,7 +7077,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!stream_buf.empty()) {
                     process_stream_sections(
                         stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
-                        emit_ollama_text, emit_ollama_think, noop_think_end, emit_ollama_tool);
+                        emit_ollama_text, emit_ollama_think, mark_think_end, emit_ollama_tool);
                 }
                 if (emitted_any_tool_call) {
                     gen.finish_reason = "tool_calls";
@@ -7234,7 +7284,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return true;
             };
 
-            auto noop_think_end = []() { return true; };
+            auto mark_think_end = [&sp]() {
+                if (sp.live_control) {
+                    sp.live_control->in_think.store(false, std::memory_order_release);
+                    sp.live_control->think_closed.store(true, std::memory_order_release);
+                }
+                return true;
+            };
 
             bool req_cancelled = false;
             auto openai_stream_cb = [&](uint32_t, std::string_view piece) {
@@ -7243,7 +7299,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 stream_buf += piece;
                 return process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/false, just_exited_think,
-                    emit_text_delta, emit_reasoning_delta, noop_think_end, emit_openai_tool);
+                    emit_text_delta, emit_reasoning_delta, mark_think_end, emit_openai_tool);
             };
             GenerationResult gen;
             try {
@@ -7287,7 +7343,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             if (!stream_buf.empty()) {
                 process_stream_sections(
                     stream_buf, state, has_tools, /*flush_eof=*/true, just_exited_think,
-                    emit_text_delta, emit_reasoning_delta, noop_think_end, emit_openai_tool);
+                    emit_text_delta, emit_reasoning_delta, mark_think_end, emit_openai_tool);
             }
 
             if (emitted_any_tool_call) {

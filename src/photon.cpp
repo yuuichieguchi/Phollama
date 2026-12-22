@@ -754,6 +754,11 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
     size_t extra_token_allowance = 0;
 
     if (params.live_control) {
+        const bool already_closed = params.live_control->think_closed.load(std::memory_order_acquire);
+        if (already_closed) {
+            in_think = false;
+            think_closed = true;
+        }
         params.live_control->active.store(true, std::memory_order_release);
         params.live_control->in_think.store(in_think, std::memory_order_release);
         params.live_control->think_closed.store(think_closed, std::memory_order_release);
@@ -1024,6 +1029,10 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                 budget_wrapup_injected = true;
                                 in_think = false;
                                 think_closed = true;
+                                if (params.live_control) {
+                                    params.live_control->in_think.store(false, std::memory_order_release);
+                                    params.live_control->think_closed.store(true, std::memory_order_release);
+                                }
                                 result.stats.thinking_budget_forced_close = true;
                                 for (uint32_t wt : wrapup_tokens_pretokenized) {
                                     forced_wrapup_tokens.push_back(wt);

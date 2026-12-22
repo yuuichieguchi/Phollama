@@ -1062,6 +1062,11 @@ GenerationResult LogitFusionEngine::generate(
 
     size_t extra_token_allowance = 0;
     if (params.live_control) {
+        const bool already_closed = params.live_control->think_closed.load(std::memory_order_acquire);
+        if (already_closed) {
+            in_think = false;
+            think_closed = true;
+        }
         params.live_control->active.store(true, std::memory_order_release);
         params.live_control->in_think.store(in_think, std::memory_order_release);
         params.live_control->think_closed.store(think_closed, std::memory_order_release);
@@ -1279,6 +1284,9 @@ GenerationResult LogitFusionEngine::generate(
                     saw_think_open = true;
                     in_think = true;
                     think_open_end_offset = op + 7;
+                    if (params.live_control) {
+                        params.live_control->in_think.store(true, std::memory_order_release);
+                    }
                 }
             }
             if (in_think) {
@@ -1286,7 +1294,14 @@ GenerationResult LogitFusionEngine::generate(
                 if (cp != std::string::npos) {
                     in_think = false;
                     think_closed = true;
+                    if (params.live_control) {
+                        params.live_control->in_think.store(false, std::memory_order_release);
+                        params.live_control->think_closed.store(true, std::memory_order_release);
+                    }
                 } else if (raw_generated.size() > think_open_end_offset || params.prompt_opens_think) {
+                    if (params.live_control) {
+                        params.live_control->in_think.store(true, std::memory_order_release);
+                    }
                     ++thinking_tokens;
                     ++result.stats.thinking_tokens;
                 }
@@ -1339,6 +1354,10 @@ GenerationResult LogitFusionEngine::generate(
                 budget_wrapup_injected = true;
                 in_think = false;
                 think_closed = true;
+                if (params.live_control) {
+                    params.live_control->in_think.store(false, std::memory_order_release);
+                    params.live_control->think_closed.store(true, std::memory_order_release);
+                }
                 result.stats.thinking_budget_forced_close = true;
                 forced_tokens = wrapup_toks;
                 forced_cursor = 0;

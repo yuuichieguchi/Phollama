@@ -1702,6 +1702,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     hydrateServerSessions();
   }
+  function serializeSessionMessages(msgs) {
+    return (msgs || []).map(m => {
+      const out = {role: m.role, content: m.content || ''};
+      if (m.model) out.model = m.model;
+      if (m.reasoning) out.reasoning = m.reasoning;
+      if (m.meta) out.meta = m.meta;
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length) out.tool_calls = m.tool_calls;
+      if (m.tool_call_id) out.tool_call_id = m.tool_call_id;
+      if (m.name) out.name = m.name;
+      if (m.arguments !== undefined && m.arguments !== '') out.arguments = m.arguments;
+      if (m.status) out.status = m.status;
+      if (Array.isArray(m.interjections) && m.interjections.length) out.interjections = m.interjections;
+      return out;
+    });
+  }
   function saveThreads() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(threads));
@@ -1729,19 +1744,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           id: safeSessionId(cur.id),
           title: cur.title || 'Chat',
           model: $('modelSelect') ? $('modelSelect').value : '',
-          messages: (cur.messages || []).map(m => {
-            const out = {role: m.role, content: m.content || ''};
-            if (m.model) out.model = m.model;
-            if (m.reasoning) out.reasoning = m.reasoning;
-            if (m.meta) out.meta = m.meta;
-            if (Array.isArray(m.tool_calls) && m.tool_calls.length) out.tool_calls = m.tool_calls;
-            if (m.tool_call_id) out.tool_call_id = m.tool_call_id;
-            if (m.name) out.name = m.name;
-            if (m.arguments !== undefined && m.arguments !== '') out.arguments = m.arguments;
-            if (m.status) out.status = m.status;
-            if (Array.isArray(m.interjections) && m.interjections.length) out.interjections = m.interjections;
-            return out;
-          })
+          messages: serializeSessionMessages(cur.messages)
         })
       }).catch(() => {});
     }
@@ -2081,7 +2084,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     };
   }
 
-  function appendInterjectSegmentNodes(m, idx, seg, segIdx, totalSegs) {
+  function appendInterjectSegmentNodes(parent, m, idx, seg, segIdx, isStreamingMsg) {
 )HTML";
     s += R"HTML(    if (seg.think) {
       const aEl = document.createElement('div');
@@ -2097,9 +2100,31 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       aEl.appendChild(head);
       const body = document.createElement('div');
       body.className = 'msg-body';
-      renderRichContent(body, '', seg.think, '', false, false, null, m);
+      const det = document.createElement('details');
+      det.className = 'think';
+      const openMap = (m && m._ijOpen) ? m._ijOpen : null;
+      if (openMap && Object.prototype.hasOwnProperty.call(openMap, segIdx)) {
+        det.open = Boolean(openMap[segIdx]);
+      } else {
+        det.open = Boolean(isStreamingMsg);
+      }
+      det.addEventListener('toggle', () => {
+        if (!m) return;
+        if (!m._ijOpen) {
+          Object.defineProperty(m, '_ijOpen', {value: {}, writable: true, configurable: true, enumerable: false});
+        }
+        m._ijOpen[segIdx] = det.open;
+      });
+      const sum = document.createElement('summary');
+      sum.textContent = 'Thinking (' + seg.think.length + ' chars)';
+      const pre = document.createElement('pre');
+      pre.className = 'think-pre';
+      pre.textContent = seg.think;
+      det.appendChild(sum);
+      det.appendChild(pre);
+      body.appendChild(det);
       aEl.appendChild(body);
-      messagesEl.appendChild(aEl);
+      parent.appendChild(aEl);
     }
     const uEl = document.createElement('div');
     uEl.className = 'msg user msg-interject-note';
@@ -2126,12 +2151,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     };
     uActs.appendChild(uCopy);
     uEl.appendChild(uActs);
-    messagesEl.appendChild(uEl);
-    void totalSegs;
+    parent.appendChild(uEl);
   }
 
   function renderMessages(isStreamingUpdate) {
-    const th = activeThread();
+)HTML";
+    s += R"HTML(    const th = activeThread();
     const nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
     const prevScroll = messagesEl.scrollTop;
     if (isStreamingUpdate && th.messages.length) {
@@ -2157,18 +2182,22 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         if (m.role === 'arena') {
           const cols = lastEl.querySelectorAll(':scope > .arena-col');
           if (cols.length === 2) {
-            [m.a, m.b].forEach((side, sidx) => {
-              const col = cols[sidx];
-              const metaEl = col.querySelector('.arena-meta');
-              if (metaEl) metaEl.textContent = side.meta || '';
-              const bodyEl = col.querySelector(':scope > .msg-body');
-              if (bodyEl) {
-                renderRichContent(bodyEl, side.content || '', side.reasoning || '', side.finishReason || '', true, !!side.hitContextLimit, side.tool_calls, side);
-              }
-            });
-            if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-            else messagesEl.scrollTop = prevScroll;
-            return;
+            const splits = [splitAssistantInterjections(m.a), splitAssistantInterjections(m.b)];
+            const sameCounts = [0, 1].every(sidx => cols[sidx].dataset.ijCount === String(splits[sidx].prefixSegments.length));
+            if (sameCounts) {
+              [m.a, m.b].forEach((side, sidx) => {
+                const col = cols[sidx];
+                const metaEl = col.querySelector('.arena-meta');
+                if (metaEl) metaEl.textContent = side.meta || '';
+                const bodyEl = col.querySelector(':scope > .msg-body');
+                if (bodyEl) {
+                  renderRichContent(bodyEl, side.content || '', splits[sidx].tailThink, side.finishReason || '', true, !!side.hitContextLimit, side.tool_calls, side);
+                }
+              });
+              if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+              else messagesEl.scrollTop = prevScroll;
+              return;
+            }
           }
         }
       }
@@ -2210,14 +2239,24 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         [m.a, m.b].forEach(side => {
           const col = document.createElement('div');
           col.className = 'arena-col';
+          const sideSplit = splitAssistantInterjections(side);
+          col.dataset.ijCount = String(sideSplit.prefixSegments.length);
           const head = document.createElement('div');
           head.className = 'arena-col-head';
           head.innerHTML = `<span>${esc(side.model)}</span><span class="arena-meta">${esc(side.meta || '')}</span>`;
+          const streamingSide = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
+          col.appendChild(head);
+          if (sideSplit.prefixSegments.length) {
+            const ijWrap = document.createElement('div');
+            ijWrap.className = 'arena-ij-prefix';
+            sideSplit.prefixSegments.forEach((seg, segIdx) => {
+              appendInterjectSegmentNodes(ijWrap, side, idx, seg, segIdx, streamingSide);
+            });
+            col.appendChild(ijWrap);
+          }
           const body = document.createElement('div');
           body.className = 'msg-body';
-          const streamingSide = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
-          renderRichContent(body, side.content || '', side.reasoning || '', side.finishReason || '', streamingSide, !!side.hitContextLimit, side.tool_calls, side);
-          col.appendChild(head);
+          renderRichContent(body, side.content || '', sideSplit.tailThink, side.finishReason || '', streamingSide, !!side.hitContextLimit, side.tool_calls, side);
           col.appendChild(body);
           grid.appendChild(col);
         });
@@ -2356,9 +2395,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         return;
       }
       const ijSplit = (m.role === 'assistant') ? splitAssistantInterjections(m) : null;
+      const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
       if (ijSplit && ijSplit.prefixSegments.length) {
         ijSplit.prefixSegments.forEach((seg, segIdx) => {
-          appendInterjectSegmentNodes(m, idx, seg, segIdx, ijSplit.prefixSegments.length);
+          appendInterjectSegmentNodes(messagesEl, m, idx, seg, segIdx, streamingMsg);
         });
       }
       const el = document.createElement('div');
@@ -2366,7 +2406,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       el.dataset.msgIdx = String(idx);
       el.dataset.msgRole = m.role;
       if (ijSplit) el.dataset.ijCount = String(ijSplit.prefixSegments.length);
-      const streamingMsg = (isStreamingUpdate || aborters.length > 0) && idx === th.messages.length - 1;
       if (streamingMsg && m.role === 'assistant') el.classList.add('streaming');
       if (m.role !== 'user') {
         const head = document.createElement('div');
@@ -2451,7 +2490,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const newTitle = 'Branch of ' + (th.title || 'Chat');
         let newId = 'branch_' + Date.now();
         try {
-          await fetch('/v1/sessions', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({id: safeId, title: th.title || 'Chat', messages: th.messages.map(x => ({role: x.role, content: x.content || ''}))})});
+          await fetch('/v1/sessions', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({id: safeId, title: th.title || 'Chat', model: $('modelSelect') ? $('modelSelect').value : '', messages: serializeSessionMessages(th.messages)})});
           const br = await fetch('/v1/sessions/' + encodeURIComponent(safeId) + '/branch', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({at_index: idx, title: newTitle})});
           if (br.ok) { const bj = await br.json(); if (bj && bj.id) newId = bj.id; }
         } catch (_) {}
