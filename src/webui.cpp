@@ -2603,31 +2603,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     s += R"HTML(        setTimeout(() => { copyB.innerHTML = ACT_COPY_SVG; copyB.classList.remove('copied'); }, 1400);
       };
       actions.appendChild(copyB);
-      if (m.role === 'user') {
-        const editB = document.createElement('button');
-        editB.type = 'button';
-        editB.className = 'msg-act-btn';
-        editB.title = 'Rewind to this message';
-        editB.setAttribute('aria-label', 'Rewind to this message');
-        editB.innerHTML = ACT_REWIND_SVG;
-        editB.onclick = () => {
-          if (aborters.length || compactAborter) return;
-          const snap = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
-          promptEl.value = m.content || '';
-          if (Array.isArray(m.images) && m.images.length) {
-            m.images.forEach((u, ii) => attachments.push({name: 'image-' + (ii + 1) + '.png', isImage: true, dataUrl: u, content: ''}));
-            renderAttachments();
-          }
-          autoResizePrompt();
-          th.messages = th.messages.slice(0, idx);
-          stickToBottom = true;
-          saveThreads();
-          renderMessages();
-          showUndoBar('Conversation rewound.', snap);
-          promptEl.focus();
-        };
-        actions.appendChild(editB);
-      }
       const branchB = document.createElement('button');
       branchB.type = 'button';
       branchB.className = 'msg-act-btn';
@@ -2654,6 +2629,31 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         showToast('Branched conversation.', 'ok');
       };
       actions.appendChild(branchB);
+      if (m.role === 'user') {
+        const editB = document.createElement('button');
+        editB.type = 'button';
+        editB.className = 'msg-act-btn';
+        editB.title = 'Rewind to this message';
+        editB.setAttribute('aria-label', 'Rewind to this message');
+        editB.innerHTML = ACT_REWIND_SVG;
+        editB.onclick = () => {
+          if (aborters.length || compactAborter) return;
+          const snap = {threadId: th.id, messages: JSON.parse(JSON.stringify(th.messages))};
+          promptEl.value = m.content || '';
+          if (Array.isArray(m.images) && m.images.length) {
+            m.images.forEach((u, ii) => attachments.push({name: 'image-' + (ii + 1) + '.png', isImage: true, dataUrl: u, content: ''}));
+            renderAttachments();
+          }
+          autoResizePrompt();
+          th.messages = th.messages.slice(0, idx);
+          stickToBottom = true;
+          saveThreads();
+          renderMessages();
+          showUndoBar('Conversation rewound.', snap);
+          promptEl.focus();
+        };
+        actions.appendChild(editB);
+      }
       if (m.role !== 'user' && idx === th.messages.length - 1) {
         const regenB = document.createElement('button');
         regenB.type = 'button';
