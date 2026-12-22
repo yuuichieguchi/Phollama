@@ -87,6 +87,8 @@ MAC_DMG="Phollama-${TAG}-macos-arm64.dmg"
 MAC_DMG_SUMS="${MAC_DMG}.sha256"
 LINUX_APPIMAGE="Phollama-${TAG}-linux-x86_64.AppImage"
 LINUX_APPIMAGE_SUMS="${LINUX_APPIMAGE}.sha256"
+LINUX_ARM64_APPIMAGE="Phollama-${TAG}-linux-aarch64.AppImage"
+LINUX_ARM64_APPIMAGE_SUMS="${LINUX_ARM64_APPIMAGE}.sha256"
 WIN_SETUP_EXE="Phollama-${TAG}-windows-x64-setup.exe"
 WIN_SETUP_SUMS="${WIN_SETUP_EXE}.sha256"
 HAVE_LINUX_CUDA=0
@@ -596,6 +598,9 @@ fi
 if [ "${SKIP_DESKTOP}" -eq 0 ]; then
     EXPECTED_ASSETS+=("${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}")
     EXPECTED_ASSETS+=("${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}")
+    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+        EXPECTED_ASSETS+=("${LINUX_ARM64_APPIMAGE}" "${LINUX_ARM64_APPIMAGE_SUMS}")
+    fi
 fi
 
     if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
@@ -864,6 +869,9 @@ if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINU
 if [ "${SKIP_DESKTOP}" -eq 0 ]; then
     verify_ci_uploaded_pair "${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}"
     verify_ci_uploaded_pair "${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}"
+    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+        verify_ci_uploaded_pair "${LINUX_ARM64_APPIMAGE}" "${LINUX_ARM64_APPIMAGE_SUMS}"
+    fi
 fi
 
 echo "==> All ${#EXPECTED_ASSETS[@]} release artifacts verified:"

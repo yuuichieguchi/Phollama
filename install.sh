@@ -129,6 +129,20 @@ verify_checksum() {
     fi
 }
 
+if [ -n "${PHOLLAMA_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="$PHOLLAMA_INSTALL_DIR"
+elif [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
+    INSTALL_DIR="/usr/local/bin"
+elif [ -d "/opt/homebrew/bin" ] && [ -w "/opt/homebrew/bin" ]; then
+    INSTALL_DIR="/opt/homebrew/bin"
+else
+    INSTALL_DIR="${HOME}/.local/bin"
+fi
+
+while [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ]; do
+    INSTALL_DIR="${INSTALL_DIR%/}"
+done
+
 if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" = "Darwin:arm64" ]; then
     PKG="Phollama-${TAG}-macos-arm64.dmg"
     SUMS="${PKG}.sha256"
@@ -155,13 +169,31 @@ if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" = "Darwin:arm64" ]; then
     rm -rf "${APPS_DIR}/Phollama.app"
     ditto "${MNT_DIR}/Phollama.app" "${APPS_DIR}/Phollama.app"
     hdiutil detach "$MNT_DIR" >/dev/null 2>&1 || hdiutil detach -force "$MNT_DIR" >/dev/null 2>&1 || true
+
+    mkdir -p "$INSTALL_DIR"
+    ln -sf "${APPS_DIR}/Phollama.app/Contents/MacOS/Phollama" "${INSTALL_DIR}/Phollama"
     echo "Installed Phollama Desktop: ${APPS_DIR}/Phollama.app"
+    echo "Linked CLI: ${INSTALL_DIR}/Phollama -> ${APPS_DIR}/Phollama.app/Contents/MacOS/Phollama"
+    case ":${PATH}:" in
+        *":${INSTALL_DIR}:"*) ;;
+        *)
+            echo "Add ${INSTALL_DIR} to your PATH:"
+            echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+            ;;
+    esac
     exit 0
 fi
 
-if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" != "Linux:x86_64" ]; then
-    echo "Error: Desktop App installer not available for ${OS} ${ARCH}." >&2
-    exit 1
+APPIMG_ARCH=""
+if [ "$REQ_DESKTOP" = "1" ]; then
+    case "${OS}:${ARCH}" in
+        Linux:x86_64) APPIMG_ARCH="x86_64" ;;
+        Linux:aarch64|Linux:arm64) APPIMG_ARCH="aarch64" ;;
+        *)
+            echo "Error: Desktop App installer not available for ${OS} ${ARCH}." >&2
+            exit 1
+            ;;
+    esac
 fi
 
 PKG="Phollama-${TAG}-${PLATFORM}.tar.gz"
@@ -170,20 +202,6 @@ if [ "$PLATFORM" = "darwin-arm64" ]; then
 else
     SUMS="${PKG}.sha256"
 fi
-
-if [ -n "${PHOLLAMA_INSTALL_DIR:-}" ]; then
-    INSTALL_DIR="$PHOLLAMA_INSTALL_DIR"
-elif [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
-    INSTALL_DIR="/usr/local/bin"
-elif [ -d "/opt/homebrew/bin" ] && [ -w "/opt/homebrew/bin" ]; then
-    INSTALL_DIR="/opt/homebrew/bin"
-else
-    INSTALL_DIR="${HOME}/.local/bin"
-fi
-
-while [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ]; do
-    INSTALL_DIR="${INSTALL_DIR%/}"
-done
 
 echo "Installing Phollama ${TAG} (${OS} ${ARCH}, ${PLATFORM})..."
 curl -fsSL "${BASE_URL}/${PKG}" -o "${TMP_DIR}/${PKG}"
@@ -213,8 +231,8 @@ install -m 755 "${TMP_DIR}/Phollama" "${INSTALL_DIR}/Phollama"
 echo "Installed: ${INSTALL_DIR}/Phollama"
 "${INSTALL_DIR}/Phollama" --version
 
-if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" = "Linux:x86_64" ]; then
-    APPIMG="Phollama-${TAG}-linux-x86_64.AppImage"
+if [ "$REQ_DESKTOP" = "1" ] && [ -n "$APPIMG_ARCH" ]; then
+    APPIMG="Phollama-${TAG}-linux-${APPIMG_ARCH}.AppImage"
     APPIMG_SUMS="${APPIMG}.sha256"
     DEST="${PHOLLAMA_DESKTOP_OUT:-${INSTALL_DIR}/${APPIMG}}"
     echo "Downloading Phollama Desktop ${TAG} (${APPIMG})..."

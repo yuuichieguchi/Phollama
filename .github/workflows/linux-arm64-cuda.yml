@@ -62,7 +62,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file binutils ca-certificates python3
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build pkg-config libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev curl file binutils ca-certificates python3
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -73,9 +73,11 @@ jobs:
       - name: Configure git safe directory
         run: git config --global --add safe.directory '*'
       - name: Build Linux aarch64 CUDA binary
+        shell: bash
         env:
           PHOLLAMA_CUDA_ARCHITECTURES: ${{ inputs.cuda_archs }}
         run: |
+          set -euo pipefail
           cmake -B build/linux-arm64-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DPHOLLAMA_ENABLE_LLAMACPP=ON \
@@ -83,16 +85,42 @@ jobs:
             -DPHOLLAMA_ENABLE_MTMD=ON \
             -DPHOLLAMA_ENABLE_CUDA=ON \
             -DPHOLLAMA_PORTABLE_BUILD=ON \
+            -DPHOLLAMA_BUILD_DESKTOP=ON \
             ${PHOLLAMA_CUDA_ARCHITECTURES:+-DCMAKE_CUDA_ARCHITECTURES="${PHOLLAMA_CUDA_ARCHITECTURES}"}
-          cmake --build build/linux-arm64-cuda --target Phollama -j "$(nproc)"
-          chmod +x scripts/package-linux-arm64-cuda.sh
+          cmake --build build/linux-arm64-cuda --target Phollama PhollamaDesktop -j "$(nproc)"
+
+          CUDA_LIB_DIR=""
+          for cand in /usr/local/cuda/targets/sbsa-linux/lib /usr/local/cuda/lib64 /usr/local/cuda/lib; do
+            if [ -e "${cand}/libcudart.so.12" ] && [ -e "${cand}/libcublas.so.12" ] && [ -e "${cand}/libcublasLt.so.12" ]; then
+              CUDA_LIB_DIR="${cand}"
+              break
+            fi
+          done
+          if [ -z "${CUDA_LIB_DIR}" ]; then
+            echo "ERROR: Could not find CUDA 12 runtime libraries (libcudart.so.12, libcublas.so.12, libcublasLt.so.12)." >&2
+            exit 1
+          fi
+          rm -rf build/linux-arm64-cuda/lib
+          mkdir -p build/linux-arm64-cuda/lib
+          cp -L "${CUDA_LIB_DIR}/libcudart.so.12" build/linux-arm64-cuda/lib/libcudart.so.12
+          cp -L "${CUDA_LIB_DIR}/libcublas.so.12" build/linux-arm64-cuda/lib/libcublas.so.12
+          cp -L "${CUDA_LIB_DIR}/libcublasLt.so.12" build/linux-arm64-cuda/lib/libcublasLt.so.12
+          chmod 644 build/linux-arm64-cuda/lib/*.so*
+
+          env -u LD_LIBRARY_PATH build/linux-arm64-cuda/Phollama --version
+          env -u LD_LIBRARY_PATH build/linux-arm64-cuda/PhollamaDesktop --smoke-test
+
+          chmod +x scripts/package-linux-arm64-cuda.sh scripts/package-desktop-linux.sh
           ./scripts/package-linux-arm64-cuda.sh
+          PHOLLAMA_BUILD_DIR=build/linux-arm64-cuda ./scripts/package-desktop-linux.sh
           file build/linux-arm64-cuda/Phollama | grep -qE 'ELF 64-bit LSB.*aarch64'
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: phollama-linux-aarch64-cuda
-          path: dist/Phollama-*-linux-aarch64-cuda.tar.gz*
+          path: |
+            dist/Phollama-*-linux-aarch64-cuda.tar.gz*
+            dist/Phollama-*-linux-aarch64.AppImage*
           if-no-files-found: error
 
   publish:
@@ -122,19 +150,49 @@ jobs:
           VER="${TAG#v}"
           PKG="Phollama-${TAG}-linux-aarch64-cuda.tar.gz"
           SUMS="${PKG}.sha256"
+          APPIMG_PKG="Phollama-${TAG}-linux-aarch64.AppImage"
+          APPIMG_SUMS="${APPIMG_PKG}.sha256"
           (cd dist && sha256sum -c "${SUMS}")
+          (cd dist && sha256sum -c "${APPIMG_SUMS}")
+          if ! grep -qE "^[0-9a-f]{64}  ${PKG//./\\.}\$" "dist/${SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${SUMS}" >&2
+            exit 1
+          fi
+          if ! grep -qE "^[0-9a-f]{64}  ${APPIMG_PKG//./\\.}\$" "dist/${APPIMG_SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${APPIMG_SUMS}" >&2
+            exit 1
+          fi
           VERIFY_DIR="$(mktemp -d)"
           trap 'rm -rf "${VERIFY_DIR}"' EXIT
           tar -xzf "dist/${PKG}" -C "${VERIFY_DIR}" Phollama
           file "${VERIFY_DIR}/Phollama" | grep -qE 'ELF 64-bit LSB.*aarch64'
           LC_ALL=C grep -aFq "${VER}" "${VERIFY_DIR}/Phollama"
           if [ -n "${INPUT_RELEASE_ID}" ]; then
-            for asset in "${PKG}" "${SUMS}"; do
-              gh api -X POST \
-                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
-                -H "Content-Type: application/octet-stream" \
-                --input "dist/${asset}" >/dev/null
+            for asset in "${PKG}" "${SUMS}" "${APPIMG_PKG}" "${APPIMG_SUMS}"; do
+              LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
+              UPLOAD_OK=0
+              for attempt in 1 2 3; do
+                EXISTING_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets" \
+                  --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
+                for eid in ${EXISTING_IDS}; do
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${eid}" || true
+                done
+                REMOTE_INFO="$(gh api -X POST \
+                  "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --input "dist/${asset}" \
+                  --jq '"\(.state):\(.size)"' || true)"
+                if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
+                  UPLOAD_OK=1
+                  break
+                fi
+                sleep 3
+              done
+              if [ "${UPLOAD_OK}" -ne 1 ]; then
+                echo "ERROR: Failed to upload '${asset}' to release ${INPUT_RELEASE_ID} after 3 attempts." >&2
+                exit 1
+              fi
             done
           else
-            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" "dist/${APPIMG_PKG}" "dist/${APPIMG_SUMS}" --repo "${GITHUB_REPOSITORY}" --clobber
           fi

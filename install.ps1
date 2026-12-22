@@ -45,6 +45,23 @@
             }
             Write-Host "Downloaded and verified $setupArtifact. Launching installer..."
             Start-Process -FilePath $exePath -Wait
+            $desktopDir = $null
+            try {
+                $regVal = Get-ItemPropertyValue -Path 'HKCU:\Software\Phollama' -Name 'InstallDir' -ErrorAction SilentlyContinue
+                if ($regVal) { $desktopDir = $regVal }
+            } catch {}
+            if (-not $desktopDir) {
+                $desktopDir = Join-Path $env:LOCALAPPDATA 'Programs\Phollama'
+            }
+            if (Test-Path -LiteralPath (Join-Path $desktopDir 'Phollama.exe')) {
+                $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+                if (($userPath -split ';') -notcontains $desktopDir) {
+                    $newPath = if ($userPath) { "$desktopDir;$userPath" } else { $desktopDir }
+                    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+                }
+                if (($env:Path -split ';') -notcontains $desktopDir) { $env:Path = "$desktopDir;$env:Path" }
+                Write-Host "Added $desktopDir to user PATH (Phollama CLI is available in terminals)."
+            }
             return
         } finally {
             Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

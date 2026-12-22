@@ -10,12 +10,23 @@ TAG="v${VER}"
 BUILD_DIR="${PHOLLAMA_BUILD_DIR:-build/desktop-linux}"
 OUT_DIR="dist"
 APPDIR="${OUT_DIR}/Phollama.AppDir"
-APPIMAGE_NAME="Phollama-${TAG}-linux-x86_64.AppImage"
-APPIMAGE_PATH="${OUT_DIR}/${APPIMAGE_NAME}"
-SUMS_PATH="${APPIMAGE_PATH}.sha256"
 
 test -x "${BUILD_DIR}/Phollama" || { echo "ERROR: ${BUILD_DIR}/Phollama missing (build first)." >&2; exit 1; }
 test -x "${BUILD_DIR}/PhollamaDesktop" || { echo "ERROR: ${BUILD_DIR}/PhollamaDesktop missing (build with GTK3+WebKitGTK)." >&2; exit 1; }
+
+APPIMG_ARCH="${PHOLLAMA_APPIMAGE_ARCH:-}"
+if [ -z "${APPIMG_ARCH}" ]; then
+    BIN_INFO="$(file "${BUILD_DIR}/Phollama" 2>/dev/null || true)"
+    if printf '%s\n' "${BIN_INFO}" | grep -qE 'ARM aarch64|aarch64'; then
+        APPIMG_ARCH="aarch64"
+    else
+        APPIMG_ARCH="x86_64"
+    fi
+fi
+
+APPIMAGE_NAME="Phollama-${TAG}-linux-${APPIMG_ARCH}.AppImage"
+APPIMAGE_PATH="${OUT_DIR}/${APPIMAGE_NAME}"
+SUMS_PATH="${APPIMAGE_PATH}.sha256"
 
 python3 desktop/assets/generate_icons.py desktop/assets
 
@@ -57,16 +68,16 @@ if [ -z "${APPIMAGETOOL}" ]; then
     if command -v appimagetool >/dev/null 2>&1; then
         APPIMAGETOOL="$(command -v appimagetool)"
     else
-        APPIMAGETOOL="${OUT_DIR}/appimagetool-x86_64.AppImage"
+        APPIMAGETOOL="${OUT_DIR}/appimagetool-${APPIMG_ARCH}.AppImage"
         if [ ! -x "${APPIMAGETOOL}" ]; then
-            echo "==> Downloading appimagetool..."
-            curl -fsSL "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage" -o "${APPIMAGETOOL}"
+            echo "==> Downloading appimagetool (${APPIMG_ARCH})..."
+            curl -fsSL "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${APPIMG_ARCH}.AppImage" -o "${APPIMAGETOOL}"
             chmod 755 "${APPIMAGETOOL}"
         fi
     fi
 fi
 
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL}" "${APPDIR}" "${APPIMAGE_PATH}"
+ARCH="${APPIMG_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL}" "${APPDIR}" "${APPIMAGE_PATH}"
 rm -rf "${APPDIR}"
 chmod 755 "${APPIMAGE_PATH}"
 
