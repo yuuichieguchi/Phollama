@@ -156,7 +156,18 @@ static NSString* bridge_js_source() {
         panel.allowsMultipleSelection = NO;
         panel.prompt = @"Select Folder";
         if ([initialPath isKindOfClass:[NSString class]] && initialPath.length > 0) {
-            panel.directoryURL = [NSURL fileURLWithPath:initialPath isDirectory:YES];
+            NSFileManager* fm = [NSFileManager defaultManager];
+            NSString* probe = initialPath;
+            while (probe.length > 1) {
+                BOOL isDir = NO;
+                if ([fm fileExistsAtPath:probe isDirectory:&isDir] && isDir) {
+                    panel.directoryURL = [NSURL fileURLWithPath:probe isDirectory:YES];
+                    break;
+                }
+                NSString* parent = [probe stringByDeletingLastPathComponent];
+                if ([parent isEqualToString:probe] || parent.length == 0) break;
+                probe = parent;
+            }
         }
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
             if (result == NSModalResponseOK && panel.URL.path.length > 0) {
@@ -181,8 +192,34 @@ static NSString* bridge_js_source() {
     }
 }
 
+- (WKWebView*)webView:(WKWebView*)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
+    forNavigationAction:(WKNavigationAction*)navigationAction
+        windowFeatures:(WKWindowFeatures*)windowFeatures {
+    (void)webView;
+    (void)configuration;
+    (void)windowFeatures;
+    NSURL* url = navigationAction.request.URL;
+    if (url && ([url.scheme isEqualToString:@"https"] || [url.scheme isEqualToString:@"http"])) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+    return nil;
+}
+
 - (void)showErrorPage:(const std::string&)errMsg {
-    NSString* msg = [NSString stringWithUTF8String:errMsg.c_str()] ?: @"Failed to start local Phollama server.";
+    std::string escaped;
+    escaped.reserve(errMsg.size());
+    for (char c : errMsg) {
+        switch (c) {
+            case '&':  escaped += "&amp;";  break;
+            case '<':  escaped += "&lt;";   break;
+            case '>':  escaped += "&gt;";   break;
+            case '"':  escaped += "&quot;"; break;
+            case '\'': escaped += "&#39;";  break;
+            default:   escaped += c;        break;
+        }
+    }
+    NSString* msg = [NSString stringWithUTF8String:escaped.c_str()] ?: @"Failed to start local Phollama server.";
     NSString* html = [NSString stringWithFormat:
         @"<!doctype html><html><body style='margin:0;height:100vh;display:flex;align-items:center;"
          "justify-content:center;background:#121214;color:#f5f5f7;font-family:-apple-system,system-ui,sans-serif'>"

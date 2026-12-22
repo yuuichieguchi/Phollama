@@ -49,7 +49,8 @@ const std::string& webui_index_html() {
   --panel-solid:#1c1c1f;
   --panel2:rgba(255,255,255,.055);
   --panel2-hover:rgba(255,255,255,.09);
-  --surface-elev:rgba(44,44,48,.82);
+  --surface-elev:rgba(38,38,42,.95);
+  --modal-bg:#1e1f23;
   --border:rgba(255,255,255,.085);
   --border-strong:rgba(255,255,255,.14);
   --inset-hi:inset 0 1px 0 rgba(255,255,255,.07);
@@ -74,7 +75,7 @@ const std::string& webui_index_html() {
   --shadow-sm:0 1px 2px rgba(0,0,0,.35);
   --shadow-md:0 8px 28px rgba(0,0,0,.38),0 2px 6px rgba(0,0,0,.28);
   --shadow-lg:0 24px 64px rgba(0,0,0,.62),0 4px 16px rgba(0,0,0,.35);
-  --overlay-bg:rgba(10,10,12,.58);
+  --overlay-bg:rgba(0,0,0,.62);
   --spark-fill:rgba(10,132,255,.22);
 }
 :root[data-theme="light"]{
@@ -88,7 +89,8 @@ const std::string& webui_index_html() {
   --panel-solid:#ffffff;
   --panel2:rgba(0,0,0,.04);
   --panel2-hover:rgba(0,0,0,.07);
-  --surface-elev:rgba(255,255,255,.94);
+  --surface-elev:rgba(255,255,255,.97);
+  --modal-bg:#ffffff;
   --border:rgba(0,0,0,.08);
   --border-strong:rgba(0,0,0,.14);
   --inset-hi:inset 0 1px 0 rgba(255,255,255,.9);
@@ -113,7 +115,7 @@ const std::string& webui_index_html() {
   --shadow-sm:0 1px 2px rgba(0,0,0,.06);
   --shadow-md:0 10px 30px rgba(0,0,0,.08),0 1px 4px rgba(0,0,0,.05);
   --shadow-lg:0 24px 60px rgba(0,0,0,.16),0 4px 16px rgba(0,0,0,.08);
-  --overlay-bg:rgba(235,235,240,.52);
+  --overlay-bg:rgba(15,23,42,.38);
   --spark-fill:rgba(0,122,255,.18);
 }
 
@@ -135,12 +137,12 @@ body{background-image:var(--bg-glow);background-attachment:fixed}
 ::-webkit-scrollbar-thumb{background:rgba(142,142,147,.26);border-radius:999px;border:2px solid transparent;background-clip:content-box}
 ::-webkit-scrollbar-thumb:hover{background:rgba(142,142,147,.46);background-clip:content-box}
 
-.app{display:grid;grid-template-rows:52px 1fr;height:100vh;overflow:hidden}
+.app{display:grid;grid-template-rows:52px 1fr;grid-template-columns:minmax(0,1fr);height:100vh;overflow:hidden}
 
 /* Unified macOS Toolbar */
 header{
   display:flex;align-items:center;justify-content:space-between;
-  padding:0 14px;
+  padding:0 14px;min-width:0;max-width:100%;overflow:hidden;
   background:var(--topbar-bg);
   backdrop-filter:blur(28px) saturate(180%);
   -webkit-backdrop-filter:blur(28px) saturate(180%);
@@ -149,7 +151,7 @@ header{
   z-index:10;
   position:relative;
 }
-.brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:13.5px;letter-spacing:-0.015em;min-width:0}
+.brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:13.5px;letter-spacing:-0.015em;flex-shrink:0}
 .brand img{border-radius:6px;box-shadow:var(--shadow-sm)}
 .brand-logo-dark{display:inline-block}
 .brand-logo-light{display:none}
@@ -161,7 +163,7 @@ header{
   font-size:11px;font-weight:500;padding:2px 8px;border-radius:999px;
   background:var(--panel2);color:var(--muted);
   border:1px solid var(--border);
-  letter-spacing:0;
+  letter-spacing:0;white-space:nowrap;flex-shrink:0;
 }
 .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.85}
 .badge.online{background:var(--ok-soft);color:var(--ok);border-color:rgba(48,209,88,.24)}
@@ -180,6 +182,7 @@ button,select,input,textarea{
   padding:5px 10px;
   transition:background .16s ease,border-color .16s ease,box-shadow .16s ease,color .16s ease,transform .1s ease;
 }
+input[type="checkbox"]{padding:0;width:15px;height:15px;border-radius:4px;accent-color:var(--accent);flex-shrink:0;cursor:pointer;vertical-align:middle}
 button{cursor:pointer;white-space:nowrap;font-weight:500;font-size:12.5px}
 button:hover{background:var(--panel2-hover);border-color:var(--border-strong)}
 button:active{transform:scale(.98)}
@@ -321,9 +324,11 @@ select:focus,input:focus,textarea:focus{
 .arena-bar{
   display:none;align-items:center;gap:8px;padding:8px 18px;
   background:var(--topbar-bg);backdrop-filter:blur(20px);
-  border-bottom:1px solid var(--border);font-size:12px;flex-wrap:wrap;
+  border-bottom:1px solid var(--border);font-size:12px;flex-wrap:nowrap;
   min-width:0;max-width:100%;overflow:hidden;
 }
+.arena-bar b,.arena-bar span{white-space:nowrap;flex-shrink:0}
+.arena-bar select{min-width:0;max-width:200px;flex:0 1 160px;height:30px;padding:0 26px 0 10px;font-size:12px}
 #fusionBar{flex-wrap:nowrap}
 .arena-bar.show{display:flex}
 
@@ -392,6 +397,7 @@ select:focus,input:focus,textarea:focus{
   width:100%;
 }
 .msg-role > span:first-child{font-weight:600;color:var(--muted)}
+.msg.user .msg-role{justify-content:flex-end;padding-right:2px}
 .msg-actions{
   display:flex;align-items:center;gap:2px;margin-top:4px;
   opacity:0;pointer-events:none;transition:opacity .15s ease;
@@ -683,7 +689,8 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
 .ws-file-btn:hover{background:var(--panel2-hover);color:var(--text);border-color:transparent}
 .ws-file-btn.active{background:var(--accent-soft);color:var(--accent);border-color:rgba(10,132,255,.28)}
 .ws-kind-tag{
-  font-size:9.5px;font-weight:600;padding:1px 5px;border-radius:5px;
+  width:38px;height:18px;padding:0;display:inline-flex;align-items:center;justify-content:center;
+  font-size:9.5px;font-weight:600;border-radius:5px;line-height:1;
   background:var(--panel2);border:1px solid var(--border);color:var(--muted);flex-shrink:0;text-transform:uppercase;
 }
 .ws-empty{font-size:11.5px;color:var(--muted);line-height:1.5;padding:10px 8px}
@@ -724,7 +731,7 @@ iframe#previewFrame{flex:1;width:100%;border:0;background:#fff}
   background:var(--sidebar-bg);
   backdrop-filter:blur(28px) saturate(180%);
   -webkit-backdrop-filter:blur(28px) saturate(180%);
-  padding:14px 12px;
+  padding:14px 12px 18px;
   min-width:0;min-height:0;
   overflow-y:auto;scrollbar-gutter:stable;
   display:flex;flex-direction:column;gap:14px;
@@ -775,23 +782,79 @@ svg.spark{
 }
 .modal-bg.open{display:flex}
 .modal{
-  background:var(--surface-elev);
+  background:var(--modal-bg);
   border:1px solid var(--border-strong);
   border-radius:18px;
-  max-width:780px;width:100%;max-height:85vh;overflow-y:auto;scrollbar-gutter:stable;
-  padding:20px 22px;
+  max-width:780px;width:100%;max-height:88vh;
+  display:flex;flex-direction:column;overflow:hidden;
+  padding:20px 24px;
   box-shadow:var(--shadow-lg),var(--inset-hi);
 }
-.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
-.modal-head h2{letter-spacing:-0.02em;font-weight:600}
-.modal-sub{font-size:12.5px;color:var(--muted);margin:0 0 14px;line-height:1.55}
+.modal-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;min-width:0;flex-shrink:0}
+.modal-head h2{letter-spacing:-0.02em;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.modal-head > button{flex-shrink:0;height:30px;padding:0 12px;border-radius:8px;font-size:12px}
+.modal-sub{font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.5;overflow-wrap:anywhere;flex-shrink:0}
+.modal-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;padding-bottom:2px}
+.modal-scroll::-webkit-scrollbar{width:0;height:0;display:none}
+.input-row{display:flex;align-items:stretch;gap:8px;min-width:0;width:100%;margin-bottom:12px;flex-shrink:0}
+.input-row > input{flex:1;min-width:0;height:36px;padding:0 12px;font-size:13px;border-radius:9px}
+.input-row > button{flex-shrink:0;height:36px;padding:0 14px;min-width:98px;font-size:12.5px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center}
+.model-input-bar{display:flex;align-items:center;gap:10px;height:50px;padding:0 14px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);width:100%;min-width:0;margin-bottom:12px;transition:border-color .15s,box-shadow .15s}
+.model-input-bar:focus-within{border-color:var(--accent);box-shadow:0 0 0 2.5px var(--accent-ring)}
+.model-input-bar > input{flex:1;min-width:0;height:32px;padding:0 2px;border:none;background:transparent;box-shadow:none;font-size:13px;border-radius:0}
+.model-input-bar > input:focus{border:none;box-shadow:none;outline:none}
+.model-search-bar{display:flex;align-items:center;gap:8px;height:38px;padding:0 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);width:100%;min-width:0;margin-bottom:10px;flex-shrink:0;transition:border-color .15s,box-shadow .15s}
+.model-search-bar:focus-within{border-color:var(--accent);box-shadow:0 0 0 2.5px var(--accent-ring)}
+.model-search-bar svg{width:15px;height:15px;color:var(--muted);flex-shrink:0}
+.model-search-bar > input{flex:1;min-width:0;height:34px;padding:0;border:none;background:transparent;box-shadow:none;font-size:13px;border-radius:0}
+.model-search-bar > input:focus{border:none;box-shadow:none;outline:none}
+.model-list-box{border:1px solid var(--border);border-radius:12px;background:var(--panel2);overflow-y:auto;overflow-x:hidden;scrollbar-width:none;width:100%}
+.model-list-box::-webkit-scrollbar{width:0;height:0;display:none}
+#wizRecList.model-list-box{max-height:250px}
+#wizPane2.has-local #wizRecList.model-list-box{max-height:188px}
+@media(max-height:740px){#wizRecList.model-list-box{max-height:188px}}
+#wizLocalModelsList.model-list-box{max-height:94px}
+#localModelsList{max-height:138px;overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+#localModelsList::-webkit-scrollbar{width:0;height:0;display:none}
+.model-row{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:46px;padding:0 14px;border-bottom:1px solid var(--border);min-width:0;width:100%;transition:background .12s}
+#wizRecList .model-row,#catalogList .model-row{height:62px;padding:0 14px}
+#wizLocalModelsList .model-row,#localModelsList .model-row{height:46px;padding:0 14px}
+.model-row:last-child{border-bottom:none}
+.model-row:hover{background:var(--panel2-hover)}
+.model-row.selected{background:var(--accent-soft)}
+.model-row-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.model-row-title{font-size:13px;font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.model-row-desc{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.model-row-meta{flex-shrink:0;display:flex;align-items:center;gap:10px}
+.model-row-size{min-width:58px;text-align:right;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.model-row-fit{min-width:68px;text-align:center;font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel2);white-space:nowrap}
+.model-row-cat{min-width:80px;text-align:center;font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel2);white-space:nowrap}
+.model-row-act{min-width:98px;height:32px;padding:0 12px;border-radius:8px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+#connectList .tool-head > button{min-width:66px;height:28px;padding:0 10px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center}
+#connectList .tool-item pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+.field-label{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--muted);min-width:0}
+.field-label > input,.field-label > select{width:100%}
+.fusion-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted);margin-top:2px}
+.fusion-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px;padding-top:12px;border-top:1px solid var(--border)}
+#fusionModal .form-grid select,#fusionModal .form-grid input[type="text"],#fusionModal .form-grid input:not([type]),#fusionModal .form-grid input[type="number"],#toolsModal .form-grid select,#toolsModal .form-grid input{height:34px}
+#fusionModal .form-grid button{height:34px;padding:0 12px;border-radius:8px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+#fusionModal .form-grid .fusion-sec-head button{height:28px;padding:0 10px;font-size:11.5px;border-radius:7px}
+#fusionModal .form-grid .fusion-rm-btn{width:34px;height:34px;padding:0;font-size:14px;flex-shrink:0}
+#toolsModal .form-grid button{height:34px;padding:0 14px;border-radius:8px;font-size:12.5px;display:inline-flex;align-items:center;justify-content:center}
+#toolsModal .tool-row-ctrl{align-items:center}
+#toolsModal .tool-row-ctrl select{height:30px;min-width:82px;padding:0 26px 0 10px;font-size:12px;border-radius:8px}
+#defaultApprovalSelect{height:34px;padding:0 28px 0 10px;font-size:12.5px;border-radius:8px}
+#tabPanel-safety > div > button{height:32px;padding:0 12px;border-radius:8px;font-size:12px}
 .tool-item{
   border:1px solid var(--border);border-radius:12px;
   padding:11px 12px;margin-bottom:8px;background:var(--panel2);
+  min-width:0;overflow:hidden;flex-shrink:0;
 }
-.tool-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.tool-where{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel2)}
-.tool-item pre{margin:8px 0 0;padding:9px 11px;border-radius:9px;background:var(--code);overflow-x:auto;font-size:12px;user-select:all;font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
+.tool-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0}
+.tool-head > div:first-child{min-width:0;flex:1 1 auto}
+.tool-head > button{flex-shrink:0}
+.tool-where{font-size:11px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel2);max-width:100%}
+.tool-item pre{margin:8px 0 0;padding:9px 11px;border-radius:9px;background:var(--code);max-width:100%;overflow-x:auto;font-size:12px;user-select:all;font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
 .fit-Optimal{color:var(--ok);border-color:rgba(48,209,88,.35);background:var(--ok-soft)}
 .fit-Tight{color:var(--warn);border-color:rgba(255,214,10,.35);background:var(--warn-soft)}
 .fit-TooLarge{color:var(--danger);border-color:rgba(255,69,58,.35);background:var(--danger-soft)}
@@ -820,7 +883,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 .tab-bar{
   display:inline-flex;gap:3px;padding:3px;border-radius:10px;
   background:var(--panel2);border:1px solid var(--border);
-  margin-bottom:14px;flex-wrap:wrap;
+  margin-bottom:14px;flex-wrap:wrap;flex-shrink:0;align-self:flex-start;
 }
 .tab-btn{font-size:12px;padding:5px 12px;border:none;background:transparent;border-radius:7px;color:var(--muted)}
 .tab-btn:hover{color:var(--text);background:transparent}
@@ -828,10 +891,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 .tab-panel{display:none}
 .tab-panel.active{display:block}
 .tool-row{
-  display:flex;align-items:flex-start;justify-content:space-between;gap:10px;
-  padding:10px 12px;border:1px solid var(--border);border-radius:12px;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:10px 14px;border:1px solid var(--border);border-radius:12px;
   background:var(--panel2);margin-bottom:7px;
 }
+.tool-row.tool-off .tool-row-main{opacity:.55}
 .tool-row-main{flex:1;min-width:0}
 .tool-row-ctrl{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .tool-meta-line{font-size:11.5px;color:var(--muted);margin-top:3px;word-break:break-word}
@@ -842,11 +906,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 }
 .form-grid{display:grid;gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);margin-bottom:12px}
 
+@media(max-width:1120px){
+  header{padding:0 10px;gap:6px}
+  .brand{gap:6px;font-size:13px}
+  .badge{padding:2px 6px;font-size:10.5px}
+  .controls{gap:2px}
+  header .controls button{padding:4px 6px;font-size:11.5px}
+  #modelSelect{min-width:96px;max-width:130px;padding:4px 22px 4px 8px;font-size:11.5px}
+}
 @media(max-width:1080px){
   .shell,.shell.has-preview,.shell.has-workspace,.shell.has-preview.has-workspace{grid-template-columns:minmax(0,1fr)}
   .sidebar,.hud,.preview-pane,.workspace-pane{display:none}
   .messages{padding:18px 8px}
-  .composer{padding:8px 16px 14px}
+  .composer{padding:8px 16px 14px;min-width:0;max-width:100%}
 }
 </style>
 </head>
@@ -1066,7 +1138,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <button id="closeConnectBtn">Close</button>
     </div>
     <p class="modal-sub">Keep this Phollama server running. For <b>CLI tools</b>, click <b>Copy</b> and paste into a <b>new terminal tab</b>. For <b>IDEs</b>, paste the Base URL into app/extension settings.</p>
-    <div id="connectList"></div>
+    <div class="modal-scroll">
+      <div id="connectList"></div>
+    </div>
   </div>
 </div>
 
@@ -1077,105 +1151,100 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <button id="closeModelsBtn">Close</button>
     </div>
     <p class="modal-sub" id="hwSummary">Inspecting local hardware…</p>
-    <div style="display:flex;gap:8px;margin-bottom:12px">
-      <input id="customPullInput" placeholder="Alias or HF repo (e.g. qwen2.5-coder:7b or org/repo:Q4_K_M)" style="flex:1">
-      <button id="customPullBtn" class="primary">Pull Model</button>
+    <div class="model-search-bar" id="modelsSearchBar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="customPullInput" type="search" placeholder="Search catalog or enter HuggingFace repo (e.g. qwen2.5-coder:7b, org/repo:Q4_K_M)">
     </div>
-    <div id="pullStatusBox" style="display:none;margin-bottom:12px" class="tool-item">
+    <div class="modal-scroll">
+      <div id="pullStatusBox" style="display:none;margin-bottom:12px" class="tool-item">
 )HTML";
-    s += R"HTML(      <div class="tool-head"><b id="pullStatusLabel">Pulling…</b><span id="pullStatusPct" class="tool-where">0%</span></div>
-      <div class="prog-bar"><div class="prog-fill" id="pullProgFill"></div></div>
-    </div>
-    <div id="storageManagerBox" class="tool-item" style="margin-bottom:12px">
-      <div class="tool-head">
-        <div><b>Model Storage</b> <span id="modelsDirDisplay" class="tool-where" style="margin-left:6px">Loading…</span></div>
-        <button id="changeDiskBtn" class="sm">Change Disk</button>
+    s += R"HTML(        <div class="tool-head"><b id="pullStatusLabel" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Pulling…</b><span id="pullStatusPct" class="tool-where" style="flex-shrink:0">0%</span></div>
+        <div class="prog-bar"><div class="prog-fill" id="pullProgFill"></div></div>
       </div>
-      <div id="localModelsList" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
+      <div id="storageManagerBox" class="tool-item" style="margin-bottom:12px;padding:0">
+        <div class="tool-head" style="flex-wrap:nowrap;padding:11px 14px;border-bottom:1px solid var(--border)">
+          <div style="min-width:0;flex:1;display:flex;align-items:center;gap:8px;overflow:hidden"><b style="flex-shrink:0;font-size:13px">Model Storage</b><span id="modelsDirDisplay" class="tool-where" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%">Loading…</span></div>
+          <button id="changeDiskBtn" class="model-row-act">Change Disk</button>
+        </div>
+        <div id="localModelsList"></div>
+      </div>
+      <div id="catalogList" class="model-list-box"></div>
     </div>
-    <div id="catalogList"></div>
   </div>
 </div>
 
 <style>
-.wiz-steps{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0 16px}
-.wiz-step{padding:7px 8px;border-radius:10px;border:1px solid var(--border);background:var(--panel2);font-size:11.5px;color:var(--muted);text-align:center;font-weight:500}
-.wiz-step.active{color:var(--text);border-color:var(--accent);background:var(--accent-soft)}
-.wiz-step.done{color:var(--ok);border-color:rgba(48,209,88,.28);background:var(--ok-soft)}
-.hw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:10px 0}
-.hw-card{padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--panel2)}
-.hw-card .k{font-size:11px;color:var(--muted);margin-bottom:3px}
-.hw-card .v{font-size:13.5px;font-weight:600;color:var(--text)}
-.vol-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin:10px 0}
-.vol-card{padding:11px 12px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);cursor:pointer;text-align:left;transition:border-color .15s,background .15s}
+.wiz-steps{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:11px;background:var(--panel2);border:1px solid var(--border);margin:10px 0 14px;width:100%;flex-shrink:0}
+.wiz-step{height:32px;padding:0 12px;border-radius:8px;border:1px solid transparent;background:transparent;font-size:12.5px;color:var(--muted);font-weight:500;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;transition:border-color .15s,background .15s,color .15s}
+.wiz-step:hover{color:var(--text-soft);background:transparent;border-color:transparent}
+.wiz-step.active{background:var(--surface-elev);color:var(--text);border-color:var(--border-strong);box-shadow:var(--shadow-sm);font-weight:600}
+.wiz-step.done{color:var(--text-soft)}
+.hw-strip{font-size:12px;color:var(--muted);margin:0 0 10px;line-height:1.4;overflow-wrap:anywhere;flex-shrink:0}
+.vol-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:0 0 12px;align-items:stretch;width:100%}
+.vol-card{padding:11px 12px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);cursor:pointer;text-align:left;white-space:normal;min-width:0;width:100%;overflow:hidden;display:flex;flex-direction:column;gap:4px;transition:border-color .15s,background .15s}
 .vol-card:hover{border-color:var(--border-strong);background:var(--panel2-hover)}
 .vol-card.selected{border-color:var(--accent);background:var(--accent-soft)}
-.vol-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;font-weight:600;font-size:13px;color:var(--text)}
-.vol-meta{font-size:11.5px;color:var(--muted);line-height:1.45}
-.wiz-foot{display:flex;align-items:center;justify-content:space-between;margin-top:16px;padding-top:12px;border-top:1px solid var(--border);gap:8px}
+.vol-head{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;min-width:0;font-weight:600;font-size:13px;color:var(--text)}
+.vol-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vol-head .tool-where{flex-shrink:0;min-width:62px;text-align:center}
+.vol-meta{width:100%;min-width:0;font-size:11.5px;color:var(--muted);line-height:1.45;display:flex;flex-direction:column;gap:2px;overflow:hidden}
+.vol-path{display:block;width:100%;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;font-size:11px;opacity:.9}
+.wiz-foot{display:flex;align-items:center;justify-content:space-between;margin-top:14px;padding-top:14px;border-top:1px solid var(--border);gap:8px;width:100%;flex-shrink:0}
+.wiz-foot button{height:36px;padding:0 16px;border-radius:9px;font-size:12.5px;min-width:96px;display:inline-flex;align-items:center;justify-content:center}
 </style>
 
 <div class="modal-bg" id="setupWizardModal">
   <div class="modal" style="max-width:740px">
     <div class="modal-head">
-      <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px"><img class="brand-logo-dark" src="/favicon.svg" width="24" height="24" alt="Phollama" style="border-radius:6px"><img class="brand-logo-light" src="/logo-light.svg" width="24" height="24" alt="Phollama" style="border-radius:6px">Phollama Setup Wizard</h2>
+      <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px"><img class="brand-logo-dark" src="/favicon.svg" width="24" height="24" alt="Phollama" style="border-radius:6px"><img class="brand-logo-light" src="/logo-light.svg" width="24" height="24" alt="Phollama" style="border-radius:6px">Phollama Setup</h2>
       <button id="closeWizardBtn">Close</button>
     </div>
+    <div class="hw-strip" id="wizHwGrid">Detecting hardware…</div>
     <div class="wiz-steps" id="wizStepBar">
-      <div class="wiz-step active" data-step="1">1. Hardware</div>
-      <div class="wiz-step" data-step="2">2. Storage Disk</div>
-      <div class="wiz-step" data-step="3">3. Download Model</div>
-      <div class="wiz-step" data-step="4">4. Start Chatting</div>
+      <button type="button" class="wiz-step active" data-step="1">1. Storage Disk</button>
+      <button type="button" class="wiz-step" data-step="2">2. Choose Model</button>
     </div>
 
-    <div id="wizPane1">
-      <p class="modal-sub">Phollama diagnosed your system to recommend models that run smoothly.</p>
-      <div class="hw-grid" id="wizHwGrid"></div>
-      <div class="tool-item" id="wizHwNote" style="font-size:12.5px;color:var(--text-soft)">Checking hardware acceleration…</div>
-    </div>
+    <div class="modal-scroll">
+      <div id="wizPane1">
+        <p class="modal-sub">Choose where models are stored. External SSDs or secondary drives work great.</p>
+        <div class="vol-grid" id="wizVolGrid"></div>
+        <div class="model-input-bar" style="margin-bottom:0">
+          <input id="wizModelsDirInput" placeholder="/path/to/models">
+          <button id="wizPickFolderBtn" class="model-row-act" style="display:none">Browse…</button>
+        </div>
+        <label id="wizMoveExistingWrap" style="display:none;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-soft);cursor:pointer">
+          <input type="checkbox" id="wizMoveExistingChk">
+          <span>Move existing local models to this directory (verified copy before cleanup)</span>
+        </label>
+        <div id="wizMoveStatusBox" class="tool-item" style="display:none;margin-top:10px;margin-bottom:0">
+          <div class="tool-head"><b id="wizMoveLabel" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Moving models…</b><span id="wizMovePct" class="tool-where" style="flex-shrink:0">0%</span></div>
+          <div class="prog-bar"><div class="prog-fill" id="wizMoveFill"></div></div>
+        </div>
+        <div id="wizStorageMsg" style="font-size:12px;color:var(--muted);margin-top:8px;overflow-wrap:anywhere"></div>
+      </div>
 
-    <div id="wizPane2" style="display:none">
-      <p class="modal-sub">Choose which disk stores downloaded models. External SSDs or secondary drives work great.</p>
-      <div class="vol-grid" id="wizVolGrid"></div>
-      <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
-        <input id="wizModelsDirInput" placeholder="/path/to/models" style="flex:1">
-        <button id="wizPickFolderBtn" class="sm" style="display:none">Browse…</button>
+      <div id="wizPane2" style="display:none">
+        <div id="wizLocalModelsBox" style="display:none;margin-bottom:14px">
+          <div style="font-size:12px;font-weight:600;color:var(--text-soft);margin-bottom:6px">Already in your models folder</div>
+          <div id="wizLocalModelsList" class="model-list-box"></div>
+        </div>
+        <p class="modal-sub">Search recommended models for your hardware, or type any HuggingFace GGUF/SafeTensors repo.</p>
+        <div class="model-search-bar" id="wizSearchBar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="wizPullInput" type="search" placeholder="Search models or enter HuggingFace repo (e.g. qwen3:8b, org/repo:Q4_K_M)">
+        </div>
+        <div id="wizPullStatusBox" class="tool-item" style="display:none;margin-bottom:10px">
+          <div class="tool-head"><b id="wizPullLabel" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Downloading…</b><span id="wizPullPct" class="tool-where" style="flex-shrink:0">0%</span></div>
+          <div class="prog-bar"><div class="prog-fill" id="wizPullFill"></div></div>
+        </div>
+        <div id="wizRecList" class="model-list-box"></div>
       </div>
-      <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-soft);cursor:pointer">
-        <input type="checkbox" id="wizMoveExistingChk">
-        <span>Move existing local models to this directory (verified copy before cleanup)</span>
-      </label>
-      <div id="wizMoveStatusBox" class="tool-item" style="display:none;margin-top:10px">
-        <div class="tool-head"><b id="wizMoveLabel">Moving models…</b><span id="wizMovePct" class="tool-where">0%</span></div>
-        <div class="prog-bar"><div class="prog-fill" id="wizMoveFill"></div></div>
-      </div>
-      <div id="wizStorageMsg" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
-    </div>
-
-    <div id="wizPane3" style="display:none">
-      <p class="modal-sub">Pick a recommended model for your hardware, or enter any HuggingFace GGUF/SafeTensors spec.</p>
-      <div style="display:flex;gap:8px;margin-bottom:10px">
-        <input id="wizPullInput" placeholder="e.g. qwen3:8b or org/repo:Q4_K_M" style="flex:1">
-        <button id="wizPullBtn" class="primary">Download</button>
-      </div>
-      <div id="wizPullStatusBox" class="tool-item" style="display:none;margin-bottom:10px">
-        <div class="tool-head"><b id="wizPullLabel">Downloading…</b><span id="wizPullPct" class="tool-where">0%</span></div>
-        <div class="prog-bar"><div class="prog-fill" id="wizPullFill"></div></div>
-      </div>
-      <div id="wizRecList" style="display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto"></div>
-    </div>
-
-    <div id="wizPane4" style="display:none">
-      <p class="modal-sub">Setup is complete. Your hardware, storage disk, and model configuration are saved locally.</p>
-      <div class="tool-item" id="wizFinishSummary" style="font-size:12.5px;line-height:1.65;color:var(--text-soft)"></div>
     </div>
 
     <div class="wiz-foot">
       <button id="wizBackBtn" style="visibility:hidden">Back</button>
-      <div style="display:flex;gap:8px">
-        <button id="wizSkipBtn" style="display:none">Skip Download</button>
-        <button id="wizNextBtn" class="primary">Next</button>
-      </div>
+      <button id="wizNextBtn" class="primary">Save &amp; Continue</button>
     </div>
   </div>
 </div>
@@ -1192,7 +1261,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <button class="tab-btn" data-tab="safety">Safety &amp; Policies</button>
     </div>
 
-    <div class="tab-panel active" id="tabPanel-builtin">
+    <div class="modal-scroll">
+      <div class="tab-panel active" id="tabPanel-builtin">
       <div class="cap-banner">
         <span id="serverToolsCapBanner">Checking server tool capabilities…</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1213,7 +1283,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     <div class="tab-panel" id="tabPanel-mcp">
       <div class="form-grid">
         <div style="font-weight:600;font-size:13px">Connect an MCP Server</div>
-        <div style="display:grid;grid-template-columns:1fr 140px;gap:8px">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) 140px;gap:8px">
           <input id="mcpNameInput" placeholder="Server name (e.g. filesystem, docs)">
           <select id="mcpTransportSelect">
             <option value="http">HTTP / SSE</option>
@@ -1226,7 +1296,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         </div>
         <div id="mcpStdioFields" style="display:none;gap:6px">
           <div id="mcpStdioHint" style="font-size:11.5px;color:var(--muted)"></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px">
             <input id="mcpCommandInput" placeholder="Command (e.g. npx, python3, uvx)">
             <input id="mcpArgsInput" placeholder='Args JSON or space-sep (e.g. ["-y","@modelcontextprotocol/server-memory"])'>
           </div>
@@ -1234,7 +1304,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <span id="mcpAddStatus" style="font-size:12px;color:var(--muted)"></span>
-          <button id="mcpConnectBtn" class="primary sm">Connect MCP Server</button>
+          <button id="mcpConnectBtn" class="primary">Connect MCP Server</button>
         </div>
       </div>
       <div id="mcpServerList"></div>
@@ -1256,6 +1326,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         <button id="resetToolsCfgBtn" class="sm danger">Reset Tool Settings</button>
       </div>
     </div>
+    </div>
   </div>
 </div>
 
@@ -1273,37 +1344,43 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <button class="tab-btn" data-ftab="moa">Mixture-of-Agents</button>
     </div>
 
+    <div class="modal-scroll">
     <div class="tab-panel active" id="ftabPanel-weight">
       <div class="form-grid">
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
-          <label style="font-size:11.5px;color:var(--muted)">Method
-            <select id="wmMethod" style="width:100%;margin-top:4px">
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+          <label class="field-label">Method
+            <select id="wmMethod">
               <option value="linear">Linear / Task Arithmetic</option>
               <option value="slerp">SLERP (2 models)</option>
             </select>
           </label>
-          <label style="font-size:11.5px;color:var(--muted)">Dense Quant
-            <select id="wmDenseQuant" style="width:100%;margin-top:4px">
+          <label class="field-label">Dense Quant
+            <select id="wmDenseQuant">
               <option value="none">Preserve / Default</option>
               <option value="q4_0">Q4_0</option>
               <option value="q4_k">Q4_K</option>
               <option value="q8_0">Q8_0</option>
             </select>
           </label>
-          <label style="font-size:11.5px;color:var(--muted)">Alias (Optional)
-            <input id="wmAlias" placeholder="e.g. my-merged-model" style="width:100%;margin-top:4px">
-          </label>
+        </div>
+        <div class="fusion-sec-head">
+          <span>Models</span>
+          <button type="button" id="wmAddModelBtn">+ Add Model</button>
         </div>
         <div id="wmModelsList" style="display:grid;gap:6px"></div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button id="wmAddModelBtn" class="sm">+ Add Model</button>
-          <label id="wmSlerpWrap" style="display:none;font-size:11.5px;color:var(--muted);align-items:center;gap:6px">SLERP t
-            <input id="wmSlerpT" type="number" min="0" max="1" step="0.05" value="0.5" style="width:74px">
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+          <label class="field-label" id="wmSlerpWrap" style="display:none">SLERP t
+            <input id="wmSlerpT" type="number" min="0" max="1" step="0.05" value="0.5">
           </label>
-          <label id="wmWeightsWrap" style="display:flex;font-size:11.5px;color:var(--muted);align-items:center;gap:6px">Weights
-            <input id="wmWeights" placeholder="0.5,0.5" style="width:130px">
+          <label class="field-label" id="wmWeightsWrap">Weights
+            <input id="wmWeights" placeholder="0.5,0.5">
           </label>
-          <button id="wmBuildBtn" class="primary sm" style="margin-left:auto">Build &amp; Activate Merged Model</button>
+          <label class="field-label">Alias (Optional)
+            <input id="wmAlias" placeholder="e.g. my-merged-model">
+          </label>
+        </div>
+        <div class="fusion-actions">
+          <button type="button" id="wmBuildBtn" class="primary">Build &amp; Activate Merged Model</button>
         </div>
         <div id="wmStatus" style="font-size:12px;color:var(--muted)"></div>
       </div>
@@ -1311,34 +1388,43 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
     <div class="tab-panel" id="ftabPanel-logit">
       <div class="form-grid">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:end">
-          <label style="font-size:11.5px;color:var(--muted)">Mode
-            <select id="lgMode" style="width:100%;margin-top:4px">
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:end">
+          <label class="field-label">Mode
+            <select id="lgMode">
               <option value="logit_ensemble">Weighted Logit Ensemble (2+ models)</option>
               <option value="proxy_tuning">Proxy Tuning: Base + &alpha;&middot;(Expert &minus; SmallBase)</option>
             </select>
           </label>
-          <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;padding-bottom:6px">
+          <label style="font-size:12px;color:var(--text-soft);display:flex;align-items:center;gap:8px;height:34px;cursor:pointer">
             <input id="lgNormLogprobs" type="checkbox" checked> Normalize via Log-Softmax
           </label>
         </div>
-        <div id="lgEnsembleBox" style="display:grid;gap:6px">
-          <div id="lgModelsList" style="display:grid;gap:6px"></div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <button id="lgAddModelBtn" class="sm">+ Add Model</button>
-            <label style="font-size:11.5px;color:var(--muted)">Weights <input id="lgWeights" placeholder="0.5,0.5" style="width:130px"></label>
+        <div id="lgEnsembleBox" style="display:grid;gap:8px">
+          <div class="fusion-sec-head">
+            <span>Models</span>
+            <button type="button" id="lgAddModelBtn">+ Add Model</button>
           </div>
+          <div id="lgModelsList" style="display:grid;gap:6px"></div>
         </div>
-        <div id="lgProxyBox" style="display:none;gap:6px">
-          <label style="font-size:11.5px;color:var(--muted)">Base Model (Large Target)<select id="pxBase" style="width:100%;margin-top:4px"></select></label>
-          <label style="font-size:11.5px;color:var(--muted)">Expert Model (Small Tuned)<select id="pxExpert" style="width:100%;margin-top:4px"></select></label>
-          <label style="font-size:11.5px;color:var(--muted)">Anti-Expert Model (Small Base)<select id="pxAnti" style="width:100%;margin-top:4px"></select></label>
-          <label style="font-size:11.5px;color:var(--muted)">Alpha (&alpha;)<input id="pxAlpha" type="number" step="0.1" value="1.0" style="width:90px;margin-left:8px"></label>
+        <div id="lgProxyBox" style="display:none;gap:8px">
+          <label class="field-label">Base Model (Large Target)<select id="pxBase"></select></label>
+          <label class="field-label">Expert Model (Small Tuned)<select id="pxExpert"></select></label>
+          <label class="field-label">Anti-Expert Model (Small Base)<select id="pxAnti"></select></label>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input id="lgAlias" placeholder="Alias (optional)" style="width:170px">
-          <button id="lgUseLiveBtn" class="sm" style="margin-left:auto">Use Live in Chat</button>
-          <button id="lgSaveBtn" class="primary sm">Save Virtual Model</button>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+          <label class="field-label" id="lgWeightsWrap">Weights
+            <input id="lgWeights" placeholder="0.5,0.5">
+          </label>
+          <label class="field-label" id="pxAlphaWrap" style="display:none">Alpha (&alpha;)
+            <input id="pxAlpha" type="number" step="0.1" value="1.0">
+          </label>
+          <label class="field-label">Alias (Optional)
+            <input id="lgAlias" placeholder="e.g. my-fused-model">
+          </label>
+        </div>
+        <div class="fusion-actions">
+          <button type="button" id="lgUseLiveBtn">Use Live in Chat</button>
+          <button type="button" id="lgSaveBtn" class="primary">Save Virtual Model</button>
         </div>
         <div id="lgStatus" style="font-size:12px;color:var(--muted)"></div>
       </div>
@@ -1346,12 +1432,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
     <div class="tab-panel" id="ftabPanel-relay">
       <div class="form-grid">
-        <label style="font-size:11.5px;color:var(--muted)">Stage 1: Reasoner (&lt;think&gt;)<select id="trReasoner" style="width:100%;margin-top:4px"></select></label>
-        <label style="font-size:11.5px;color:var(--muted)">Stage 2: Writer (Final Answer)<select id="trWriter" style="width:100%;margin-top:4px"></select></label>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input id="trAlias" placeholder="Alias (optional)" style="width:170px">
-          <button id="trUseLiveBtn" class="sm" style="margin-left:auto">Use Live in Chat</button>
-          <button id="trSaveBtn" class="primary sm">Save Virtual Model</button>
+        <label class="field-label">Stage 1: Reasoner (&lt;think&gt;)<select id="trReasoner"></select></label>
+        <label class="field-label">Stage 2: Writer (Final Answer)<select id="trWriter"></select></label>
+        <label class="field-label">Alias (Optional)
+          <input id="trAlias" placeholder="e.g. my-think-relay">
+        </label>
+        <div class="fusion-actions">
+          <button type="button" id="trUseLiveBtn">Use Live in Chat</button>
+          <button type="button" id="trSaveBtn" class="primary">Save Virtual Model</button>
         </div>
         <div id="trStatus" style="font-size:12px;color:var(--muted)"></div>
       </div>
@@ -1359,18 +1447,23 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
     <div class="tab-panel" id="ftabPanel-moa">
       <div class="form-grid">
+        <div class="fusion-sec-head">
+          <span>Proposer Models</span>
+          <button type="button" id="moaAddProposerBtn">+ Add Proposer</button>
+        </div>
         <div id="moaProposersList" style="display:grid;gap:6px"></div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button id="moaAddProposerBtn" class="sm">+ Add Proposer</button>
-          <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px">Proposer Max Tok
-            <input id="moaPropTokens" type="number" min="32" max="4096" step="32" value="192" style="width:82px">
+        <label class="field-label">Aggregator Model<select id="moaAggregator"></select></label>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+          <label class="field-label">Proposer Max Tok
+            <input id="moaPropTokens" type="number" min="32" max="4096" step="32" value="192">
+          </label>
+          <label class="field-label">Alias (Optional)
+            <input id="moaAlias" placeholder="e.g. my-moa-model">
           </label>
         </div>
-        <label style="font-size:11.5px;color:var(--muted)">Aggregator Model<select id="moaAggregator" style="width:100%;margin-top:4px"></select></label>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input id="moaAlias" placeholder="Alias (optional)" style="width:170px">
-          <button id="moaUseLiveBtn" class="sm" style="margin-left:auto">Use Live in Chat</button>
-          <button id="moaSaveBtn" class="primary sm">Save Virtual Model</button>
+        <div class="fusion-actions">
+          <button type="button" id="moaUseLiveBtn">Use Live in Chat</button>
+          <button type="button" id="moaSaveBtn" class="primary">Save Virtual Model</button>
         </div>
         <div id="moaStatus" style="font-size:12px;color:var(--muted)"></div>
       </div>
@@ -1378,6 +1471,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
     <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Registered Fused Models</div>
     <div id="registeredFusedList" style="display:grid;gap:6px"></div>
+    </div>
   </div>
 </div>
 
@@ -3568,16 +3662,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   function buildFusionModelRow(containerId, defaultIdx) {
     const cont = $(containerId);
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;gap:6px;align-items:center';
+    row.style.cssText = 'display:flex;gap:8px;align-items:center;min-width:0';
     const sel = document.createElement('select');
-    sel.style.flex = '1';
+    sel.style.cssText = 'flex:1;min-width:0';
     const baseModels = loadedModels.filter(id => !(modelMetaMap[id] && modelMetaMap[id].fusion));
     const pool = baseModels.length ? baseModels : loadedModels;
-    sel.innerHTML = pool.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+    sel.innerHTML = pool.length
+      ? pool.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('')
+      : '<option value="">No models loaded</option>';
     if (pool.length > defaultIdx) sel.selectedIndex = defaultIdx;
     const rm = document.createElement('button');
-    rm.className = 'sm';
-    rm.textContent = 'x';
+    rm.type = 'button';
+    rm.className = 'fusion-rm-btn';
+    rm.textContent = '×';
+    rm.setAttribute('aria-label', 'Remove model');
     rm.onclick = () => { if (cont.children.length > 2) row.remove(); };
     row.appendChild(sel);
     row.appendChild(rm);
@@ -3596,7 +3694,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   function populateFusionSelects() {
     const baseModels = loadedModels.filter(id => !(modelMetaMap[id] && modelMetaMap[id].fusion));
     const pool = baseModels.length ? baseModels : loadedModels;
-    const opts = pool.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+    const opts = pool.length
+      ? pool.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('')
+      : '<option value="">No models loaded</option>';
     ['pxBase','pxExpert','pxAnti','trReasoner','trWriter','moaAggregator'].forEach(id => {
       const el = $(id);
       if (!el) return;
@@ -3775,6 +3875,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const isProxy = $('lgMode').value === 'proxy_tuning';
     $('lgEnsembleBox').style.display = isProxy ? 'none' : 'grid';
     $('lgProxyBox').style.display = isProxy ? 'grid' : 'none';
+    $('lgWeightsWrap').style.display = isProxy ? 'none' : 'flex';
+    $('pxAlphaWrap').style.display = isProxy ? 'flex' : 'none';
   };
   $('lgAddModelBtn').onclick = () => buildFusionModelRow('lgModelsList', 0);
   function collectLogitCfg() {
@@ -4379,7 +4481,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  let wizState = { step: 1, status: null, selectedDir: '', selectedModel: '' };
+  let wizState = { step: 1, status: null, selectedDir: '', selectedModel: '', recommendations: [] };
+  let catalogRecs = [];
 
   function fmtBytes(b) {
     const n = Number(b || 0);
@@ -4390,34 +4493,84 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
 
   function renderWizardStep() {
-    const step = wizState.step;
-    for (let i = 1; i <= 4; i++) {
+    const step = wizState.step === 2 ? 2 : 1;
+    wizState.step = step;
+    for (let i = 1; i <= 2; i++) {
       const pane = $('wizPane' + i);
       if (pane) pane.style.display = (i === step) ? '' : 'none';
       const pill = document.querySelector('#wizStepBar .wiz-step[data-step="' + i + '"]');
       if (pill) {
         pill.className = 'wiz-step' + (i === step ? ' active' : (i < step ? ' done' : ''));
+        pill.textContent = (i === 1) ? ((step > 1 ? '✓ ' : '') + '1. Storage Disk') : '2. Choose Model';
       }
     }
     $('wizBackBtn').style.visibility = (step > 1) ? 'visible' : 'hidden';
-    const hasModels = (wizState.status && Number(wizState.status.model_count || 0) > 0) || !!wizState.selectedModel;
-    $('wizSkipBtn').style.display = (step === 3) ? '' : 'none';
-    if (step === 2) $('wizNextBtn').textContent = 'Save Storage & Next';
-    else if (step === 4) $('wizNextBtn').textContent = 'Start Chatting';
-    else $('wizNextBtn').textContent = 'Next';
-    if (step === 3 && !hasModels) {
-      $('wizSkipBtn').textContent = 'Skip for Now';
-    } else if (step === 3) {
-      $('wizSkipBtn').textContent = 'Keep Existing';
+    const hasModels = (wizState.status && (Number(wizState.status.model_count || 0) > 0 || (wizState.status.local_models || []).length > 0)) || !!wizState.selectedModel;
+    const nextBtn = $('wizNextBtn');
+    if (step === 1) {
+      nextBtn.textContent = 'Save & Continue';
+      nextBtn.className = 'primary';
+    } else if (hasModels) {
+      nextBtn.textContent = 'Start Chatting';
+      nextBtn.className = 'primary';
+    } else {
+      nextBtn.textContent = 'Skip for Now';
+      nextBtn.className = '';
     }
-    if (step === 4) {
-      const st = wizState.status || {};
-      const m = wizState.selectedModel || st.default_model || '(none selected yet)';
-      $('wizFinishSummary').innerHTML =
-        `<div><b>Models directory:</b> <code>${esc(st.models_dir || wizState.selectedDir || '')}</code></div>` +
-        `<div><b>Active model:</b> <code>${esc(m)}</code></div>` +
-        `<div><b>Local models detected:</b> ${Number(st.model_count || 0)}</div>`;
+  }
+
+  function renderWizLocalModels(lmodels) {
+    const box = $('wizLocalModelsBox');
+    const list = $('wizLocalModelsList');
+    if (!box || !list) return;
+    list.innerHTML = '';
+    const p2 = $('wizPane2');
+    if (p2) p2.classList.toggle('has-local', !!(lmodels && lmodels.length));
+    if (!lmodels || !lmodels.length) {
+      box.style.display = 'none';
+      return;
     }
+    box.style.display = '';
+    lmodels.forEach(lm => {
+      const id = lm.id || lm.name || lm.path || '';
+      const active = !!(wizState.selectedModel && (wizState.selectedModel === id || wizState.selectedModel === lm.name || wizState.selectedModel === lm.path));
+      const row = document.createElement('div');
+      row.className = 'model-row' + (active ? ' selected' : '');
+      const info = document.createElement('div');
+      info.className = 'model-row-info';
+      const title = document.createElement('div');
+      title.className = 'model-row-title';
+      title.textContent = lm.name || id;
+      title.title = lm.path || lm.name || id;
+      info.appendChild(title);
+      const meta = document.createElement('div');
+      meta.className = 'model-row-meta';
+      const sz = document.createElement('span');
+      sz.className = 'model-row-size';
+      sz.textContent = fmtBytes(lm.size_bytes);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'model-row-act' + (active ? ' primary' : '');
+      btn.textContent = active ? 'Selected' : 'Use';
+      btn.onclick = () => {
+        wizState.selectedModel = id;
+        renderWizLocalModels(lmodels);
+        renderWizardStep();
+      };
+      meta.appendChild(sz);
+      meta.appendChild(btn);
+      row.appendChild(info);
+      row.appendChild(meta);
+      list.appendChild(row);
+    });
+  }
+
+  function syncVolSelection(dir) {
+    const target = String(dir || '').trim().replace(/\/+$/, '');
+    document.querySelectorAll('#wizVolGrid .vol-card').forEach(el => {
+      const p = String(el.dataset.dir || '').trim().replace(/\/+$/, '');
+      el.classList.toggle('selected', !!target && p === target);
+    });
   }
 
   async function refreshWizardStatus() {
@@ -4430,13 +4583,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
     const hw = st.hardware || {};
     const accel = hw.has_metal ? 'Apple Metal' : (hw.has_cuda ? 'NVIDIA CUDA' : (hw.has_hip ? 'AMD ROCm/HIP' : (hw.has_sycl ? 'Intel SYCL' : (hw.has_vulkan ? 'Vulkan' : 'CPU'))));
-    $('wizHwGrid').innerHTML =
-      `<div class="hw-card"><div class="k">System</div><div class="v">${esc((hw.os || 'Local') + ' / ' + (hw.arch || ''))}</div></div>` +
-      `<div class="hw-card"><div class="k">Memory</div><div class="v">${fmtBytes(hw.total_ram_bytes)}</div></div>` +
-      `<div class="hw-card"><div class="k">Accelerator</div><div class="v">${esc(accel)}</div></div>` +
-      `<div class="hw-card"><div class="k">Free Disk</div><div class="v">${fmtBytes(hw.free_disk_bytes)}</div></div>`;
-    $('wizHwNote').textContent = (hw.cpu_brand || 'CPU') + ' (' + (hw.cpu_cores || 1) + ' cores) · GPU: ' + (hw.gpu_name || accel) +
-      (hw.gpu_vram_bytes > 0 ? ' (' + fmtBytes(hw.gpu_vram_bytes) + ' VRAM)' : (hw.is_unified_memory ? ' (Unified Memory)' : ''));
+    const cores = hw.cpu_cores ? ' (' + hw.cpu_cores + ' cores)' : '';
+    const vram = hw.gpu_vram_bytes > 0 ? ' · ' + fmtBytes(hw.gpu_vram_bytes) + ' VRAM' : '';
+    $('wizHwGrid').textContent = (hw.cpu_brand || ((hw.os || 'Local') + ' / ' + (hw.arch || ''))) + cores +
+      ' · ' + fmtBytes(hw.total_ram_bytes) + ' RAM · ' + accel + vram + ' · ' + fmtBytes(hw.free_disk_bytes) + ' free';
 
     const vg = $('wizVolGrid');
     vg.innerHTML = '';
@@ -4444,51 +4594,138 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     vols.forEach(v => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      const active = (wizState.selectedDir && wizState.selectedDir === v.suggested_models_dir);
-      btn.className = 'vol-card' + (active ? ' selected' : '');
+      btn.dataset.dir = v.suggested_models_dir || '';
+      btn.className = 'vol-card';
       btn.innerHTML =
-        `<div class="vol-head"><span>${esc(v.name)}</span><span class="tool-where">${v.is_external ? 'External' : 'Internal'}</span></div>` +
-        `<div class="vol-meta">${fmtBytes(v.free_bytes)} free of ${fmtBytes(v.total_bytes)}<br><code>${esc(v.suggested_models_dir)}</code></div>`;
+        `<div class="vol-head"><span class="vol-name" title="${esc(v.name)}">${esc(v.name)}</span><span class="tool-where">${v.is_external ? 'External' : 'Internal'}</span></div>` +
+        `<div class="vol-meta"><span>${fmtBytes(v.free_bytes)} free of ${fmtBytes(v.total_bytes)}</span><code class="vol-path" title="${esc(v.suggested_models_dir)}">${esc(v.suggested_models_dir)}</code></div>`;
       btn.onclick = () => {
         wizState.selectedDir = v.suggested_models_dir;
         $('wizModelsDirInput').value = wizState.selectedDir;
-        vg.querySelectorAll('.vol-card').forEach(el => el.classList.remove('selected'));
-        btn.classList.add('selected');
+        syncVolSelection(wizState.selectedDir);
       };
       vg.appendChild(btn);
     });
     $('wizModelsDirInput').value = wizState.selectedDir || st.models_dir || '';
+    syncVolSelection($('wizModelsDirInput').value);
     const hasNativePicker = !!(window.phollamaDesktop && typeof window.phollamaDesktop.pickFolder === 'function');
     $('wizPickFolderBtn').style.display = hasNativePicker ? '' : 'none';
-    $('wizMoveExistingChk').disabled = !((st.local_models || []).length > 0);
+    const hasLocal = (st.local_models || []).length > 0;
+    const moveWrap = $('wizMoveExistingWrap');
+    if (moveWrap) moveWrap.style.display = hasLocal ? 'flex' : 'none';
+    $('wizMoveExistingChk').disabled = !hasLocal;
+    renderWizLocalModels(st.local_models || []);
 
+    wizState.recommendations = st.recommendations || [];
+    renderWizRecList();
+    return st;
+  }
+
+  function makeCustomSpecRow(spec, actionLabel, onAction) {
+    const row = document.createElement('div');
+    row.className = 'model-row';
+    const info = document.createElement('div');
+    info.className = 'model-row-info';
+    const title = document.createElement('div');
+    title.className = 'model-row-title';
+    title.textContent = spec;
+    const desc = document.createElement('div');
+    desc.className = 'model-row-desc';
+    desc.textContent = 'Custom HuggingFace GGUF / SafeTensors spec';
+    info.appendChild(title);
+    info.appendChild(desc);
+    const meta = document.createElement('div');
+    meta.className = 'model-row-meta';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'model-row-act primary';
+    b.textContent = actionLabel;
+    b.onclick = () => onAction(spec);
+    meta.appendChild(b);
+    row.appendChild(info);
+    row.appendChild(meta);
+    return row;
+  }
+
+  function renderWizRecList() {
     const rl = $('wizRecList');
+    if (!rl) return;
     rl.innerHTML = '';
-    (st.recommendations || []).forEach(rec => {
-      const item = document.createElement('div');
-      item.className = 'tool-item';
-      const head = document.createElement('div');
-      head.className = 'tool-head';
-      head.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <b>${esc(rec.alias)}</b>
-        <span class="tool-where fit-${esc(rec.fit)}">${esc(rec.fit)}</span>
-        <span class="tool-where">${Number(rec.disk_gib || 0).toFixed(1)} GiB</span>
-      </div>`;
-      const b = document.createElement('button');
-      b.className = 'sm primary';
-      b.textContent = 'Download';
-      b.onclick = () => downloadModelInWizard(rec.alias);
-      head.appendChild(b);
-      item.appendChild(head);
+    const qRaw = ($('wizPullInput') ? $('wizPullInput').value : '').trim();
+    const q = qRaw.toLowerCase();
+    const all = wizState.recommendations || [];
+    const filtered = !q ? all : all.filter(rec =>
+      String(rec.alias || '').toLowerCase().includes(q) ||
+      String(rec.description || '').toLowerCase().includes(q) ||
+      String(rec.category || '').toLowerCase().includes(q)
+    );
+    const exactMatch = !!q && all.some(rec => String(rec.alias || '').toLowerCase() === q);
+    const showCustom = !!qRaw && !exactMatch;
+    if (showCustom && (qRaw.includes('/') || !filtered.length)) {
+      rl.appendChild(makeCustomSpecRow(qRaw, 'Download', downloadModelInWizard));
+    }
+    filtered.forEach(rec => {
+      const row = document.createElement('div');
+      row.className = 'model-row';
+      const info = document.createElement('div');
+      info.className = 'model-row-info';
+      const title = document.createElement('div');
+      title.className = 'model-row-title';
+      title.textContent = rec.alias || '';
+      info.appendChild(title);
       if (rec.description) {
         const d = document.createElement('div');
-        d.style.cssText = 'font-size:11.5px;color:var(--muted);margin-top:4px';
+        d.className = 'model-row-desc';
         d.textContent = rec.description;
-        item.appendChild(d);
+        d.title = rec.description;
+        info.appendChild(d);
       }
-      rl.appendChild(item);
+      const meta = document.createElement('div');
+      meta.className = 'model-row-meta';
+      const fit = document.createElement('span');
+      fit.className = 'model-row-fit fit-' + (rec.fit || '');
+      fit.textContent = rec.fit || '';
+      const sz = document.createElement('span');
+      sz.className = 'model-row-size';
+      sz.textContent = Number(rec.disk_gib || 0).toFixed(1) + ' GiB';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'model-row-act primary';
+      b.textContent = 'Download';
+      b.onclick = () => downloadModelInWizard(rec.alias);
+      meta.appendChild(fit);
+      meta.appendChild(sz);
+      meta.appendChild(b);
+      row.appendChild(info);
+      row.appendChild(meta);
+      rl.appendChild(row);
     });
-    return st;
+    if (showCustom && !qRaw.includes('/') && filtered.length) {
+      rl.appendChild(makeCustomSpecRow(qRaw, 'Download', downloadModelInWizard));
+    }
+  }
+
+  async function finishSetupWizard() {
+    try {
+      await fetch('/v1/storage/config', {
+        method: 'POST', headers: apiHeaders(),
+        body: JSON.stringify({setup_completed: true, default_model: wizState.selectedModel || ''})
+      });
+      if (wizState.selectedModel) {
+        await fetch('/v1/models/select', {
+          method: 'POST', headers: apiHeaders(),
+          body: JSON.stringify({model: wizState.selectedModel, preload: false})
+        }).catch(() => {});
+      }
+    } catch (_) {}
+    $('setupWizardModal').classList.remove('open');
+    await refreshModels();
+    if (wizState.selectedModel && loadedModels.includes(wizState.selectedModel)) {
+      modelSelect.value = wizState.selectedModel;
+      updateCtxHint();
+      syncModelSamplingDefaults();
+    }
+    if (promptEl) promptEl.focus();
   }
 
   async function moveModelsStream(payload, boxId, labelId, pctId, fillId) {
@@ -4576,80 +4813,102 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
 
   async function openSetupWizard(startStep) {
-    wizState.step = startStep || 1;
+    wizState.step = (startStep === 2) ? 2 : 1;
     $('setupWizardModal').classList.add('open');
     $('wizStorageMsg').textContent = '';
     try {
       await refreshWizardStatus();
     } catch (e) {
-      $('wizHwNote').textContent = 'Failed to load setup status: ' + e.message;
+      $('wizHwGrid').textContent = 'Failed to load setup status: ' + e.message;
     }
     renderWizardStep();
   }
   window.phollamaOpenWizard = () => openSetupWizard(1);
 
+  document.querySelectorAll('#wizStepBar .wiz-step').forEach(btn => {
+    btn.onclick = async () => {
+      const s = Number(btn.dataset.step || 1);
+      if (s === 2 && wizState.step === 1) {
+        await saveStep1AndGoToStep2();
+        return;
+      }
+      wizState.step = (s === 2) ? 2 : 1;
+      renderWizardStep();
+    };
+  });
   $('closeWizardBtn').onclick = () => $('setupWizardModal').classList.remove('open');
+  $('setupWizardModal').onclick = e => { if (e.target === $('setupWizardModal')) $('setupWizardModal').classList.remove('open'); };
   $('setupBtn').onclick = () => openSetupWizard(1);
-  $('changeDiskBtn').onclick = () => { $('modelsModal').classList.remove('open'); openSetupWizard(2); };
-  $('wizBackBtn').onclick = () => { if (wizState.step > 1) { wizState.step--; renderWizardStep(); } };
-  $('wizSkipBtn').onclick = () => { if (wizState.step === 3) { wizState.step = 4; renderWizardStep(); } };
-  $('wizPullBtn').onclick = () => downloadModelInWizard($('wizPullInput').value.trim());
+  $('changeDiskBtn').onclick = () => { $('modelsModal').classList.remove('open'); openSetupWizard(1); };
+  $('wizBackBtn').onclick = () => { if (wizState.step > 1) { wizState.step = 1; renderWizardStep(); } };
+  $('wizPullInput').addEventListener('input', renderWizRecList);
+  $('wizPullInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      const q = $('wizPullInput').value.trim();
+      if (q) { e.preventDefault(); downloadModelInWizard(q); }
+    }
+  });
+  $('wizModelsDirInput').addEventListener('input', () => {
+    wizState.selectedDir = $('wizModelsDirInput').value.trim();
+    syncVolSelection(wizState.selectedDir);
+  });
   $('wizPickFolderBtn').onclick = async () => {
     if (!window.phollamaDesktop || !window.phollamaDesktop.pickFolder) return;
     const p = await window.phollamaDesktop.pickFolder(wizState.selectedDir || '');
     if (p) {
       wizState.selectedDir = p;
       $('wizModelsDirInput').value = p;
+      syncVolSelection(p);
     }
   };
-  $('wizNextBtn').onclick = async () => {
-    if (wizState.step === 2) {
-      const targetDir = $('wizModelsDirInput').value.trim();
-      if (!targetDir) { $('wizStorageMsg').textContent = 'Please select or enter a models directory.'; return; }
-      $('wizStorageMsg').textContent = 'Saving storage path…';
-      try {
-        const curDir = (wizState.status && wizState.status.models_dir) || '';
-        const wantMove = $('wizMoveExistingChk').checked && curDir && targetDir !== curDir;
-        if (wantMove) {
-          await moveModelsStream({src_dir: curDir, dst_dir: targetDir, all: true, set_default: true},
-            'wizMoveStatusBox', 'wizMoveLabel', 'wizMovePct', 'wizMoveFill');
-        }
+  let wizBusy = false;
+  async function saveStep1AndGoToStep2() {
+    if (wizBusy) return;
+    const targetDir = $('wizModelsDirInput').value.trim();
+    if (!targetDir) { $('wizStorageMsg').textContent = 'Please select or enter a models directory.'; return; }
+    wizBusy = true;
+    $('wizNextBtn').disabled = true;
+    $('wizStorageMsg').textContent = 'Scanning models in ' + targetDir + '…';
+    try {
+      const curDir = (wizState.status && wizState.status.models_dir) || '';
+      const wantMove = $('wizMoveExistingChk').checked && curDir && targetDir !== curDir;
+      if (wantMove) {
+        await moveModelsStream({src_dir: curDir, dst_dir: targetDir, all: true, set_default: true},
+          'wizMoveStatusBox', 'wizMoveLabel', 'wizMovePct', 'wizMoveFill');
+      }
+      if (wantMove || !wizState.status || targetDir !== curDir) {
         const r = await fetch('/v1/storage/config', {
           method: 'POST', headers: apiHeaders(), body: JSON.stringify({models_dir: targetDir})
         });
         if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + await r.text());
-        wizState.selectedDir = targetDir;
-        await refreshModels();
-        await refreshWizardStatus();
-        $('wizStorageMsg').textContent = 'Saved: ' + targetDir;
-        wizState.step = 3;
-        renderWizardStep();
-      } catch (e) {
-        $('wizStorageMsg').textContent = 'Error: ' + e.message;
       }
-      return;
-    }
-    if (wizState.step === 4) {
-      try {
-        await fetch('/v1/storage/config', {
-          method: 'POST', headers: apiHeaders(),
-          body: JSON.stringify({setup_completed: true, default_model: wizState.selectedModel || ''})
-        });
-        if (wizState.selectedModel) {
-          await fetch('/v1/models/select', {
-            method: 'POST', headers: apiHeaders(),
-            body: JSON.stringify({model: wizState.selectedModel})
-          }).catch(() => {});
-        }
-      } catch (_) {}
-      $('setupWizardModal').classList.remove('open');
+      wizState.selectedDir = targetDir;
       await refreshModels();
-      const inp = $('promptInput');
-      if (inp) inp.focus();
+      await refreshWizardStatus();
+      $('wizStorageMsg').textContent = 'Saved: ' + targetDir;
+      wizState.step = 2;
+      renderWizardStep();
+    } catch (e) {
+      $('wizStorageMsg').textContent = 'Error: ' + e.message;
+    } finally {
+      wizBusy = false;
+      $('wizNextBtn').disabled = false;
+    }
+  }
+  $('wizNextBtn').onclick = async () => {
+    if (wizBusy) return;
+    if (wizState.step === 1) {
+      await saveStep1AndGoToStep2();
       return;
     }
-    wizState.step++;
-    renderWizardStep();
+    wizBusy = true;
+    $('wizNextBtn').disabled = true;
+    try {
+      await finishSetupWizard();
+    } finally {
+      wizBusy = false;
+      $('wizNextBtn').disabled = false;
+    }
   };
 
   async function openModelsModal() {
@@ -4662,38 +4921,32 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const sr = await fetch('/v1/setup/status', {headers: apiHeaders()});
       if (sr.ok) {
         const st = await sr.json();
-        $('modelsDirDisplay').textContent = st.models_dir || '';
+        const dirEl = $('modelsDirDisplay');
+        dirEl.textContent = st.models_dir || '';
+        dirEl.title = st.models_dir || '';
         const lmodels = st.local_models || [];
         if (localEl) {
           if (!lmodels.length) {
-            localEl.innerHTML = '<div style="font-size:12px;color:var(--muted)">No local models in this directory yet.</div>';
+            localEl.innerHTML = '<div style="padding:10px 14px;font-size:12px;color:var(--muted)">No local models in this directory yet.</div>';
           } else {
             lmodels.forEach(lm => {
               const row = document.createElement('div');
-              row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px';
-              row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(lm.name)}</b> <span class="tool-where">${fmtBytes(lm.size_bytes)}</span></span>`;
-              const mv = document.createElement('button');
-              mv.className = 'sm';
-              mv.textContent = 'Move';
-              mv.onclick = async () => {
-                let dst = '';
-                if (window.phollamaDesktop && window.phollamaDesktop.pickFolder) {
-                  dst = await window.phollamaDesktop.pickFolder(st.models_dir || '');
-                } else {
-                  dst = window.prompt('Move ' + lm.name + ' to directory:', st.models_dir || '') || '';
-                }
-                if (!dst) return;
-                try {
-                  await moveModelsStream({src_dir: st.models_dir, dst_dir: dst, model: lm.path},
-                    'pullStatusBox', 'pullStatusLabel', 'pullStatusPct', 'pullProgFill');
-                  await refreshModels();
-                  openModelsModal();
-                } catch (err) {
-                  $('pullStatusBox').style.display = '';
-                  $('pullStatusLabel').textContent = 'Move failed: ' + err.message;
-                }
-              };
-              row.appendChild(mv);
+              row.className = 'model-row';
+              const info = document.createElement('div');
+              info.className = 'model-row-info';
+              const title = document.createElement('div');
+              title.className = 'model-row-title';
+              title.textContent = lm.name || '';
+              title.title = lm.path || lm.name || '';
+              info.appendChild(title);
+              const meta = document.createElement('div');
+              meta.className = 'model-row-meta';
+              const sz = document.createElement('span');
+              sz.className = 'model-row-size';
+              sz.textContent = fmtBytes(lm.size_bytes);
+              meta.appendChild(sz);
+              row.appendChild(info);
+              row.appendChild(meta);
               localEl.appendChild(row);
             });
           }
@@ -4705,33 +4958,74 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const hw = j.hardware || {};
       const ramGib = ((hw.total_ram_bytes || 0) / (1024**3)).toFixed(1);
       $('hwSummary').textContent = `${hw.cpu_brand || hw.os || 'Local'} · ${ramGib} GiB RAM · ${hw.gpu_name || 'CPU'}`;
-      list.innerHTML = '';
-      (j.recommendations || []).forEach(rec => {
-        const item = document.createElement('div');
-        item.className = 'tool-item';
-        const head = document.createElement('div');
-        head.className = 'tool-head';
-        head.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <b>${esc(rec.alias)}</b>
-          <span class="tool-where fit-${esc(rec.fit)}">${esc(rec.fit)}</span>
-          <span class="tool-where">${esc(rec.category || '')} · ${Number(rec.disk_gib || 0).toFixed(1)} GiB</span>
-        </div>`;
-        const pullB = document.createElement('button');
-        pullB.className = 'sm primary';
-        pullB.textContent = 'Pull';
-        pullB.onclick = () => pullModelFromUi(rec.alias);
-        head.appendChild(pullB);
-        item.appendChild(head);
-        if (rec.description) {
-          const desc = document.createElement('div');
-          desc.style.cssText = 'font-size:12px;color:var(--muted);margin-top:6px';
-          desc.textContent = rec.description;
-          item.appendChild(desc);
-        }
-        list.appendChild(item);
-      });
+      catalogRecs = j.recommendations || [];
+      renderCatalogList();
     } catch (e) {
       list.innerHTML = '<div style="color:var(--danger)">Failed to load catalog: ' + esc(e.message) + '</div>';
+    }
+  }
+
+  function renderCatalogList() {
+    const list = $('catalogList');
+    if (!list) return;
+    list.innerHTML = '';
+    const qRaw = ($('customPullInput') ? $('customPullInput').value : '').trim();
+    const q = qRaw.toLowerCase();
+    const all = catalogRecs || [];
+    const filtered = !q ? all : all.filter(rec =>
+      String(rec.alias || '').toLowerCase().includes(q) ||
+      String(rec.description || '').toLowerCase().includes(q) ||
+      String(rec.category || '').toLowerCase().includes(q)
+    );
+    const exactMatch = !!q && all.some(rec => String(rec.alias || '').toLowerCase() === q);
+    const showCustom = !!qRaw && !exactMatch;
+    if (showCustom && (qRaw.includes('/') || !filtered.length)) {
+      list.appendChild(makeCustomSpecRow(qRaw, 'Pull', pullModelFromUi));
+    }
+    filtered.forEach(rec => {
+      const row = document.createElement('div');
+      row.className = 'model-row';
+      const info = document.createElement('div');
+      info.className = 'model-row-info';
+      const title = document.createElement('div');
+      title.className = 'model-row-title';
+      title.textContent = rec.alias || '';
+      info.appendChild(title);
+      if (rec.description) {
+        const desc = document.createElement('div');
+        desc.className = 'model-row-desc';
+        desc.textContent = rec.description;
+        desc.title = rec.description;
+        info.appendChild(desc);
+      }
+      const meta = document.createElement('div');
+      meta.className = 'model-row-meta';
+      if (rec.category) {
+        const cat = document.createElement('span');
+        cat.className = 'model-row-cat';
+        cat.textContent = rec.category;
+        meta.appendChild(cat);
+      }
+      const fit = document.createElement('span');
+      fit.className = 'model-row-fit fit-' + (rec.fit || '');
+      fit.textContent = rec.fit || '';
+      const sz = document.createElement('span');
+      sz.className = 'model-row-size';
+      sz.textContent = Number(rec.disk_gib || 0).toFixed(1) + ' GiB';
+      const pullB = document.createElement('button');
+      pullB.type = 'button';
+      pullB.className = 'model-row-act primary';
+      pullB.textContent = 'Pull';
+      pullB.onclick = () => pullModelFromUi(rec.alias);
+      meta.appendChild(fit);
+      meta.appendChild(sz);
+      meta.appendChild(pullB);
+      row.appendChild(info);
+      row.appendChild(meta);
+      list.appendChild(row);
+    });
+    if (showCustom && !qRaw.includes('/') && filtered.length) {
+      list.appendChild(makeCustomSpecRow(qRaw, 'Pull', pullModelFromUi));
     }
   }
 
@@ -4763,20 +5057,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const ctrl = document.createElement('div');
     ctrl.className = 'tool-row-ctrl';
     const sel = document.createElement('select');
-    sel.style.cssText = 'font-size:11.5px;padding:3px 6px';
-    sel.innerHTML = '<option value="auto">Auto</option><option value="ask">Ask</option>';
-    sel.value = opts.policy;
+    sel.innerHTML = '<option value="auto">Auto</option><option value="ask">Ask</option><option value="off">Off</option>';
+    const isEnabled = !!opts.enabled && !opts.disabled;
+    sel.value = isEnabled ? (opts.policy === 'ask' ? 'ask' : 'auto') : 'off';
+    sel.title = 'Auto: run automatically | Ask: ask before running | Off: disable tool';
     sel.disabled = !!opts.disabled;
-    sel.onchange = () => opts.onPolicy(sel.value);
-
-    const chk = document.createElement('input');
-    chk.type = 'checkbox';
-    chk.checked = !!opts.enabled && !opts.disabled;
-    chk.disabled = !!opts.disabled;
-    chk.onchange = () => opts.onToggle(chk.checked);
+    row.classList.toggle('tool-off', sel.value === 'off');
+    sel.onchange = () => {
+      const val = sel.value;
+      row.classList.toggle('tool-off', val === 'off');
+      opts.onChange(val === 'off' ? {enabled: false} : {enabled: true, policy: val});
+    };
 
     ctrl.appendChild(sel);
-    ctrl.appendChild(chk);
     if (opts.extraBtn) ctrl.appendChild(opts.extraBtn);
 )HTML";
     s += R"HTML(    row.appendChild(main);
@@ -4808,8 +5101,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         bList.appendChild(makeToolRow({
           name: t.name, category: 'browser', description: t.description,
           enabled: pref.enabled, policy: pref.policy, disabled: false,
-          onToggle: v => setToolPref(t.name, {enabled: v}),
-          onPolicy: v => setToolPref(t.name, {policy: v})
+          onChange: patch => setToolPref(t.name, patch)
         }));
       });
     }
@@ -4825,8 +5117,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           name: t.name, category: t.category, description: t.description,
           enabled: pref.enabled, policy: pref.policy, disabled: !t.enabled,
           disabledReason: t.enabled ? '' : t.disabled_reason,
-          onToggle: v => setToolPref(t.name, {enabled: v}),
-          onPolicy: v => setToolPref(t.name, {policy: v})
+          onChange: patch => setToolPref(t.name, patch)
         }));
       });
     }
@@ -4884,8 +5175,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
               name: mt.exposed_name, category: 'mcp', badge: mt.original_name,
               description: mt.description || '',
               enabled: pref.enabled, policy: pref.policy, disabled: false,
-              onToggle: v => setToolPref(mt.exposed_name, {enabled: v}),
-              onPolicy: v => setToolPref(mt.exposed_name, {policy: v})
+              onChange: patch => setToolPref(mt.exposed_name, patch)
             }));
           });
           card.appendChild(toolsBox);
@@ -5000,13 +5290,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('modelsBtn').onclick = openModelsModal;
   $('closeModelsBtn').onclick = () => $('modelsModal').classList.remove('open');
   $('modelsModal').onclick = e => { if (e.target === $('modelsModal')) $('modelsModal').classList.remove('open'); };
-  $('customPullBtn').onclick = () => pullModelFromUi($('customPullInput').value.trim());
+  $('customPullInput').addEventListener('input', renderCatalogList);
+  $('customPullInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      const q = $('customPullInput').value.trim();
+      if (q) { e.preventDefault(); pullModelFromUi(q); }
+    }
+  });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       $('connectModal').classList.remove('open');
       $('modelsModal').classList.remove('open');
       $('toolsModal').classList.remove('open');
       $('fusionModal').classList.remove('open');
+      $('setupWizardModal').classList.remove('open');
     }
   });
 
@@ -5049,6 +5346,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         else if (loadedModels.length > 1) $('arenaModelB').selectedIndex = 1;
       } else {
         modelSelect.innerHTML = '<option value="">No models loaded</option>';
+        $('arenaModelA').innerHTML = '<option value="">No models loaded</option>';
+        $('arenaModelB').innerHTML = '<option value="">No models loaded</option>';
       }
       updateFusionBar();
       updateCtxHint();

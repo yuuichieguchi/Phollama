@@ -4,7 +4,9 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 #if defined(PHOLLAMA_HAS_WEBVIEW2)
@@ -34,7 +36,61 @@ std::string wide_to_utf8(const std::wstring& w) {
     return s;
 }
 
-std::string pick_folder_win32(HWND owner) {
+std::string json_escape_win(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    out += "\"";
+    return out;
+}
+
+std::string extract_json_string_field(const std::string& json, const char* key) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    pos = json.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '\\' && pos < json.size()) {
+            char e = json[pos++];
+            if (e == '"' || e == '\\' || e == '/') out += e;
+            else if (e == 'n') out += '\n';
+            else if (e == 'r') out += '\r';
+            else if (e == 't') out += '\t';
+            else out += e;
+        } else if (c == '"') {
+            break;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string pick_folder_win32(HWND owner, const std::string& initial_path = {}) {
     std::string result;
     IFileOpenDialog* dlg = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
@@ -42,6 +98,25 @@ std::string pick_folder_win32(HWND owner) {
         DWORD opts = 0;
         dlg->GetOptions(&opts);
         dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        if (!initial_path.empty()) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::path probe(initial_path);
+            while (!probe.empty()) {
+                if (fs::exists(probe, ec) && fs::is_directory(probe, ec)) {
+                    IShellItem* init_item = nullptr;
+                    std::wstring wp = utf8_to_wide(probe.string());
+                    if (SUCCEEDED(SHCreateItemFromParsingName(wp.c_str(), nullptr, IID_PPV_ARGS(&init_item))) && init_item) {
+                        dlg->SetFolder(init_item);
+                        init_item->Release();
+                    }
+                    break;
+                }
+                fs::path parent = probe.parent_path();
+                if (parent == probe) break;
+                probe = parent;
+            }
+        }
         if (SUCCEEDED(dlg->Show(owner))) {
             IShellItem* item = nullptr;
             if (SUCCEEDED(dlg->GetResult(&item))) {
@@ -137,10 +212,58 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
                             GetClientRect(hwnd, &bounds);
                             g_controller->put_Bounds(bounds);
                             if (g_webview) {
+                                EventRegistrationToken token{};
+                                g_webview->add_WebMessageReceived(
+                                    Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                        [hwnd](ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                            LPWSTR raw = nullptr;
+                                            if (FAILED(args->TryGetWebMessageAsString(&raw)) || !raw) {
+                                                return S_OK;
+                                            }
+                                            std::string msg = wide_to_utf8(raw);
+                                            CoTaskMemFree(raw);
+                                            std::string action = extract_json_string_field(msg, "action");
+                                            if (action == "pickFolder") {
+                                                std::string id = extract_json_string_field(msg, "id");
+                                                std::string init_path = extract_json_string_field(msg, "initialPath");
+                                                std::string picked = pick_folder_win32(hwnd, init_path);
+                                                std::string reply = std::string("{\"id\":") + json_escape_win(id) +
+                                                                    ",\"value\":" + (picked.empty() ? "null" : json_escape_win(picked)) + "}";
+                                                std::wstring wreply = utf8_to_wide(reply);
+                                                sender->PostWebMessageAsString(wreply.c_str());
+                                            } else if (action == "openExternal") {
+                                                std::string u = extract_json_string_field(msg, "url");
+                                                if (u.rfind("https://", 0) == 0 || u.rfind("http://", 0) == 0) {
+                                                    std::wstring wu = utf8_to_wide(u);
+                                                    ShellExecuteW(hwnd, L"open", wu.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                                                }
+                                            }
+                                            return S_OK;
+                                        }).Get(), &token);
                                 g_webview->AddScriptToExecuteOnDocumentCreated(
-                                    L"(function(){if(window.phollamaDesktop)return;"
-                                    L"window.phollamaDesktop={isDesktop:true,"
-                                    L"pickFolder:function(){return Promise.resolve('');}};"
+                                    L"(function(){"
+                                    L"if(window.phollamaDesktop)return;"
+                                    L"var pending={};var seq=1;"
+                                    L"if(window.chrome&&window.chrome.webview){"
+                                    L"  window.chrome.webview.addEventListener('message',function(ev){"
+                                    L"    try{var d=JSON.parse(ev.data);var fn=pending[d.id];if(fn){delete pending[d.id];fn(d.value);}}catch(_){}"
+                                    L"  });"
+                                    L"}"
+                                    L"window.phollamaDesktop={"
+                                    L"  isDesktop:true,"
+                                    L"  pickFolder:function(initialPath){"
+                                    L"    return new Promise(function(resolve){"
+                                    L"      if(!(window.chrome&&window.chrome.webview)){resolve('');return;}"
+                                    L"      var id=String(seq++);pending[id]=resolve;"
+                                    L"      window.chrome.webview.postMessage(JSON.stringify({action:'pickFolder',id:id,initialPath:initialPath||''}));"
+                                    L"    });"
+                                    L"  },"
+                                    L"  openExternal:function(url){"
+                                    L"    if(window.chrome&&window.chrome.webview){"
+                                    L"      window.chrome.webview.postMessage(JSON.stringify({action:'openExternal',url:url||''}));"
+                                    L"    }"
+                                    L"  }"
+                                    L"};"
                                     L"})();", nullptr);
                                 g_webview->Navigate(url_w.c_str());
                             }

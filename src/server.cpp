@@ -2765,13 +2765,98 @@ JsonValue HttpServer::build_setup_status_json() const {
         vol_arr.emplace_back(storage_volume_to_json(v));
     }
 
+    std::vector<LocalModelInfo> combined_local = local;
+    struct LocalEntryItem {
+        std::string id;
+        std::string name;
+        std::string path;
+        uint64_t size_bytes = 0;
+        std::string format;
+    };
+    std::vector<LocalEntryItem> local_items;
+    std::set<std::string> seen_canon_paths;
+    std::set<std::string> seen_ids;
+    for (const auto& m : combined_local) {
+        std::string resolved_id;
+        std::error_code ec;
+        const auto m_canon = std::filesystem::weakly_canonical(m.path, ec);
+        const std::string m_canon_str = (!ec && !m_canon.empty()) ? m_canon.string() : m.path;
+        for (const auto& rm : reg_models) {
+            std::error_code rec;
+            const auto r_canon = std::filesystem::weakly_canonical(rm.path, rec);
+            if (rm.path == m.path || (!ec && !rec && m_canon == r_canon)) {
+                resolved_id = rm.id;
+                break;
+            }
+        }
+        if (resolved_id.empty()) {
+            const std::string m_stem = std::filesystem::path(m.path).stem().string();
+            for (const auto& rm : reg_models) {
+                if (rm.id == m.name || (!m_stem.empty() && rm.id == m_stem)) {
+                    resolved_id = rm.id;
+                    break;
+                }
+            }
+        }
+        LocalEntryItem item;
+        item.id = resolved_id.empty() ? m.name : resolved_id;
+        item.name = m.name;
+        item.path = m.path;
+        item.size_bytes = m.size_bytes;
+        item.format = m.format;
+        seen_canon_paths.insert(m_canon_str);
+        seen_ids.insert(item.id);
+        local_items.push_back(std::move(item));
+    }
+
+    // Include registered models inside active models_dir that discover_local_models()
+    // does not enumerate directly (for example Ollama manifest models).
+    {
+        std::error_code dec;
+        const auto mdir_canon_p = std::filesystem::weakly_canonical(mdir, dec);
+        std::string mdir_canon_str = (!dec && !mdir_canon_p.empty()) ? mdir_canon_p.string() : mdir;
+        while (mdir_canon_str.size() > 1 &&
+               (mdir_canon_str.back() == '/' || mdir_canon_str.back() == '\\')) {
+            mdir_canon_str.pop_back();
+        }
+        for (const auto& rm : reg_models) {
+            if (rm.path.empty()) continue;
+            std::error_code rec;
+            const auto r_canon_p = std::filesystem::weakly_canonical(rm.path, rec);
+            const std::string r_canon_str = (!rec && !r_canon_p.empty()) ? r_canon_p.string() : rm.path;
+            if (seen_canon_paths.count(r_canon_str) || seen_ids.count(rm.id)) continue;
+            const bool inside_mdir =
+                !mdir_canon_str.empty() &&
+                (r_canon_str == mdir_canon_str ||
+                 (r_canon_str.size() > mdir_canon_str.size() &&
+                  r_canon_str.compare(0, mdir_canon_str.size(), mdir_canon_str) == 0 &&
+                  (r_canon_str[mdir_canon_str.size()] == '/' || r_canon_str[mdir_canon_str.size()] == '\\')));
+            if (!inside_mdir) continue;
+            LocalEntryItem item;
+            item.id = rm.id;
+            item.name = rm.id;
+            item.path = rm.path;
+            item.size_bytes = rm.meta.weight_bytes;
+            item.format = rm.meta.format;
+            seen_canon_paths.insert(r_canon_str);
+            seen_ids.insert(item.id);
+            local_items.push_back(std::move(item));
+        }
+    }
+
+    std::sort(local_items.begin(), local_items.end(),
+              [](const LocalEntryItem& a, const LocalEntryItem& b) {
+                  return a.size_bytes > b.size_bytes;
+              });
+
     JsonArray local_arr;
-    for (const auto& m : local) {
+    for (const auto& item : local_items) {
         JsonObject o;
-        o["name"] = m.name;
-        o["path"] = m.path;
-        o["size_bytes"] = static_cast<int64_t>(m.size_bytes);
-        o["format"] = m.format;
+        o["id"] = item.id;
+        o["name"] = item.name;
+        o["path"] = item.path;
+        o["size_bytes"] = static_cast<int64_t>(item.size_bytes);
+        o["format"] = item.format;
         local_arr.emplace_back(std::move(o));
     }
 
@@ -2797,7 +2882,7 @@ JsonValue HttpServer::build_setup_status_json() const {
     root["models_dir"] = mdir;
     root["cache_dir"] = sc.cache_dir;
     root["default_model"] = sc.default_model.empty() ? registry_.default_model_id() : sc.default_model;
-    root["model_count"] = static_cast<int64_t>(std::max(local.size(), reg_models.size()));
+    root["model_count"] = static_cast<int64_t>(local_arr.size());
     root["hardware"] = std::move(hw_obj);
     root["volumes"] = std::move(vol_arr);
     root["local_models"] = std::move(local_arr);
@@ -4270,6 +4355,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 continue;
             }
             const std::string model_id = body_json.at_or_null("model").as_string();
+            const bool preload = body_json.at_or_null("preload").as_bool(false);
             if (model_id.empty()) {
                 send_openai_error(out_fd, 400, "Bad Request", "Missing 'model'",
                                   "invalid_request_error", "invalid_request", stay_alive, allowed_cors);
@@ -4277,14 +4363,46 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 continue;
             }
             try {
-                auto eng = registry_.acquire(model_id);
+                RegisteredModelInfo rinfo;
+                std::string resolved_id = model_id;
+                bool found = registry_.get_model_info(resolved_id, rinfo);
+                if (!found) {
+                    std::error_code ec;
+                    const auto req_canon = std::filesystem::weakly_canonical(model_id, ec);
+                    for (const auto& rm : registry_.list_models()) {
+                        std::error_code rec;
+                        const auto r_canon = std::filesystem::weakly_canonical(rm.path, rec);
+                        if (rm.path == model_id || (!ec && !rec && req_canon == r_canon)) {
+                            resolved_id = rm.id;
+                            rinfo = rm;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found) {
+                    std::error_code ec;
+                    if (std::filesystem::exists(model_id, ec)) {
+                        resolved_id = registry_.register_model(model_id, "", false);
+                        found = registry_.get_model_info(resolved_id, rinfo);
+                    }
+                }
+                if (!found) {
+                    throw ModelNotFoundError("Model not found: " + model_id);
+                }
+                std::string arch = rinfo.meta.architecture;
+                if (preload) {
+                    auto eng = registry_.acquire(resolved_id);
+                    arch = eng->metadata().architecture;
+                }
                 AppStorageConfig sc = load_app_storage_config();
-                sc.default_model = model_id;
+                sc.default_model = resolved_id;
                 save_app_storage_config(sc, nullptr);
                 JsonObject resp;
                 resp["status"] = "ok";
-                resp["model"] = model_id;
-                resp["architecture"] = eng->metadata().architecture;
+                resp["model"] = resolved_id;
+                resp["architecture"] = arch;
+                resp["preloaded"] = preload;
                 send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
             } catch (const ModelNotFoundError& e) {
                 send_openai_error(out_fd, 404, "Not Found", e.what(),

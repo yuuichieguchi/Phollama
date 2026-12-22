@@ -3,7 +3,9 @@
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
 
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -15,17 +17,44 @@ WebKitWebView* g_webview = nullptr;
 
 std::string json_escape(const std::string& s) {
     std::string out = "\"";
-    for (char c : s) {
+    for (unsigned char c : s) {
         switch (c) {
             case '\\': out += "\\\\"; break;
             case '"':  out += "\\\""; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
             case '\n': out += "\\n";  break;
             case '\r': out += "\\r";  break;
-            default:   out += c;      break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
         }
     }
     out += "\"";
     return out;
+}
+
+std::string nearest_existing_dir(const std::string& path_str) {
+    if (path_str.empty()) return {};
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path probe(path_str);
+    while (!probe.empty()) {
+        if (fs::exists(probe, ec) && fs::is_directory(probe, ec)) {
+            return probe.string();
+        }
+        fs::path parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+    }
+    return {};
 }
 
 void on_bridge_message(WebKitUserContentManager*, WebKitJavascriptResult* js_res, gpointer) {
@@ -43,6 +72,12 @@ void on_bridge_message(WebKitUserContentManager*, WebKitJavascriptResult* js_res
         gchar* id_s = id_v ? jsc_value_to_string(id_v) : g_strdup("0");
         if (id_v) g_object_unref(id_v);
 
+        JSCValue* init_v = jsc_value_object_get_property(val, "initialPath");
+        gchar* init_s = (init_v && jsc_value_is_string(init_v)) ? jsc_value_to_string(init_v) : nullptr;
+        const std::string init_dir = nearest_existing_dir(init_s ? init_s : "");
+        g_free(init_s);
+        if (init_v) g_object_unref(init_v);
+
         GtkWidget* dlg = gtk_file_chooser_dialog_new(
             "Select Models Folder",
             GTK_WINDOW(g_window),
@@ -50,6 +85,9 @@ void on_bridge_message(WebKitUserContentManager*, WebKitJavascriptResult* js_res
             "_Cancel", GTK_RESPONSE_CANCEL,
             "_Select", GTK_RESPONSE_ACCEPT,
             nullptr);
+        if (!init_dir.empty()) {
+            gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), init_dir.c_str());
+        }
         std::string js;
         if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
             gchar* folder = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));

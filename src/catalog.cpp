@@ -800,6 +800,7 @@ std::string format_doctor_report(
           << "\", \"disk_gib\": " << std::fixed << std::setprecision(1) << r.entry.disk_gib
           << ", \"fit\": \"" << fit_level_to_string(r.fit)
           << "\", \"reason\": \"" << json_escape(r.reason)
+          << "\", \"description\": \"" << json_escape(r.entry.notes)
           << "\", \"suggested_flags\": \"" << json_escape(r.suggested_flags) << "\"}"
           << (i + 1 < recs.size() ? "," : "") << "\n";
     }

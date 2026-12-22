@@ -264,6 +264,15 @@ bool should_skip_macos_volume(const std::string& name) {
            name.rfind(".", 0) == 0;
 }
 
+fs::path suggested_dir_for_volume(const fs::path& mount_path) {
+    std::error_code ec;
+    const fs::path ph_dir = mount_path / "Phollama" / "models";
+    if (fs::is_directory(ph_dir, ec)) return ph_dir;
+    const fs::path plain_dir = mount_path / "models";
+    if (fs::is_directory(plain_dir, ec)) return plain_dir;
+    return ph_dir;
+}
+
 void maybe_add_volume(std::vector<StorageVolumeInfo>& out,
                       std::set<uint64_t>& seen_devs,
                       const std::string& name,
@@ -407,7 +416,7 @@ std::vector<StorageVolumeInfo> list_storage_volumes(const std::string& extra_dir
         fs::path mp(root);
         const bool is_sys = !home.empty() &&
                             mp.root_name().string() == fs::path(home).root_name().string();
-        fs::path suggested = is_sys ? default_dir : (mp / "Phollama" / "models");
+        fs::path suggested = is_sys ? default_dir : suggested_dir_for_volume(mp);
         std::string label = mp.string();
         if (is_sys) label += " (Internal)";
         maybe_add_volume(vols, seen_devs, label, mp, suggested, !is_sys);
@@ -424,7 +433,7 @@ std::vector<StorageVolumeInfo> list_storage_volumes(const std::string& extra_dir
             const std::string name = de.path().filename().string();
             if (should_skip_macos_volume(name)) continue;
             if (!de.is_directory(ec)) continue;
-            maybe_add_volume(vols, seen_devs, name, de.path(), de.path() / "Phollama" / "models", true);
+            maybe_add_volume(vols, seen_devs, name, de.path(), suggested_dir_for_volume(de.path()), true);
         }
     }
 #else
@@ -439,12 +448,12 @@ std::vector<StorageVolumeInfo> list_storage_volumes(const std::string& extra_dir
             if (ec || !de.is_directory(ec)) continue;
             const std::string n1 = de.path().filename().string();
             if (std::string(base) == "/mnt") {
-                maybe_add_volume(vols, seen_devs, n1, de.path(), de.path() / "Phollama" / "models", true);
+                maybe_add_volume(vols, seen_devs, n1, de.path(), suggested_dir_for_volume(de.path()), true);
             } else {
                 for (const auto& sub : fs::directory_iterator(de.path(), ec)) {
                     if (ec || !sub.is_directory(ec)) continue;
                     const std::string n2 = sub.path().filename().string();
-                    maybe_add_volume(vols, seen_devs, n2, sub.path(), sub.path() / "Phollama" / "models", true);
+                    maybe_add_volume(vols, seen_devs, n2, sub.path(), suggested_dir_for_volume(sub.path()), true);
                 }
             }
         }
