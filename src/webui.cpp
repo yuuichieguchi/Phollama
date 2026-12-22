@@ -307,6 +307,7 @@ select:focus,input:focus,textarea:focus{
 
 .messages{
   flex:1;overflow-y:auto;
+  overflow-anchor:none;
   padding:28px 28px 18px;
   display:flex;flex-direction:column;gap:20px;
 }
@@ -433,15 +434,16 @@ details.think{
   background:var(--panel2);border:1px solid var(--border);
 }
 .think-card > details.think{margin:0;padding:0;border:0;background:transparent}
-details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none;list-style:none}
+details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none;list-style:none;outline:none}
 details.think summary::-webkit-details-marker{display:none}
 details.think summary:hover{color:var(--text)}
+details.think summary:focus-visible{outline:2px solid var(--accent-ring);outline-offset:2px;border-radius:4px}
 .think-sum-head{display:flex;align-items:center;gap:6px}
 .think-sum-head::before{content:"\25B8";display:inline-block;font-size:11px;width:10px;transition:transform .14s ease}
 details.think[open] .think-sum-head::before{transform:rotate(90deg)}
-details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-height:1.55;color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
+details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
 .think-live-tail{
-  display:none;margin:6px 0 2px;max-height:calc(12px * 1.55 * 4);overflow:hidden;
+  display:none;margin:8px 0 2px;max-height:calc(12px * 1.55 * 4);overflow:hidden;
   cursor:pointer;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;
   color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
 }
@@ -449,7 +451,7 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-heig
   -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.28),#000 36%);
   mask-image:linear-gradient(to bottom,rgba(0,0,0,.28),#000 36%);
 }
-.think-card.is-thinking:not(.is-open) > .think-live-tail{display:block}
+.think-card.is-thinking > details.think:not([open]) + .think-live-tail{display:block}
 
 /* Progress / Typing */
 .typing-indicator{display:inline-flex;align-items:center;gap:8px;padding:6px 2px;color:var(--muted);font-size:12.5px}
@@ -1716,6 +1718,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       createThread();
     } else {
       activeThreadId = threads[0].id;
+      stickToBottom = true;
       renderThreads();
       renderMessages();
     }
@@ -1788,6 +1791,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const t = {id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), title: 'New Chat', messages: []};
     threads.unshift(t);
     activeThreadId = t.id;
+    stickToBottom = true;
     saveThreads();
     renderThreads();
     renderMessages();
@@ -1805,6 +1809,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       title.textContent = t.title;
       title.onclick = () => {
         activeThreadId = t.id;
+        stickToBottom = true;
         renderThreads();
         renderMessages();
         if (t._lazy) ensureThreadLoaded(t);
@@ -1834,6 +1839,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
 
   const thinkOpenState = new WeakMap();
+  let stickToBottom = true;
+  let programmaticScrollDepth = 0;
+  function setMessagesScrollTop(val) {
+    programmaticScrollDepth++;
+    messagesEl.scrollTop = val;
+    Promise.resolve().then(() => { if (programmaticScrollDepth > 0) programmaticScrollDepth--; });
+  }
+  messagesEl.addEventListener('scroll', () => {
+    if (programmaticScrollDepth > 0) return;
+    stickToBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) <= 24;
+  }, {passive: true});
   let liveWaitStatus = null;
   let waitPollTimer = null;
 
@@ -1879,6 +1895,38 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     return thinkText.slice(start);
   }
 
+  function syncThinkTextNode(el, nextText) {
+    if (!el) return;
+    const cur = el._rawText;
+    if (cur === nextText) return;
+    if (typeof cur === 'string' && cur.length > 0 && nextText.startsWith(cur) &&
+        el.firstChild && el.firstChild.nodeType === 3 && !el.firstChild.nextSibling) {
+      el.firstChild.appendData(nextText.slice(cur.length));
+    } else {
+      el.textContent = nextText;
+    }
+    el._rawText = nextText;
+  }
+
+  function toggleThinkDetails(card, det, sum, preEl, tailEl, onPersist) {
+    const beforeTop = sum.getBoundingClientRect().top;
+    const nextOpen = !det.open;
+    det.open = nextOpen;
+    card.classList.toggle('is-open', nextOpen);
+    if (onPersist) onPersist(nextOpen);
+    if (!nextOpen && tailEl && card.classList.contains('is-thinking')) {
+      const fullTxt = (preEl && (typeof preEl._rawText === 'string' ? preEl._rawText : preEl.textContent)) || '';
+      syncThinkTextNode(tailEl, sliceThinkTailBuffer(fullTxt));
+      tailEl.scrollTop = tailEl.scrollHeight;
+      tailEl.classList.toggle('has-overflow', tailEl.scrollHeight > tailEl.clientHeight + 2);
+    }
+    const afterTop = sum.getBoundingClientRect().top;
+    if (Math.abs(afterTop - beforeTop) > 0.5) {
+      setMessagesScrollTop(messagesEl.scrollTop + (afterTop - beforeTop));
+    }
+    stickToBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) <= 8;
+  }
+
   function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit, toolCalls, stateObj) {
     const parsed = splitThink(text);
     const thinkText = (reasoning ? reasoning + (parsed.think ? '\n' + parsed.think : '') : parsed.think).trim();
@@ -1906,9 +1954,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         det.appendChild(pre);
         const tail = document.createElement('div');
         tail.className = 'think-live-tail';
+        const persistOpen = open => { if (stateObj) thinkOpenState.set(stateObj, open); };
+        sum.addEventListener('click', ev => {
+          ev.preventDefault();
+          toggleThinkDetails(card, det, sum, pre, tail, persistOpen);
+        });
         tail.addEventListener('click', () => {
           const sel = window.getSelection ? String(window.getSelection()) : '';
-          if (!sel) det.open = true;
+          if (!sel && !det.open) toggleThinkDetails(card, det, sum, pre, tail, persistOpen);
         });
         card.appendChild(det);
         card.appendChild(tail);
@@ -1922,11 +1975,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       card.classList.toggle('is-thinking', isActivelyThinking);
       card.classList.toggle('is-open', isOpen);
       if (sumHead) sumHead.textContent = (isActivelyThinking ? 'Thinking\u2026 (' : 'Thinking (') + thinkText.length + ' chars)';
-      if (preEl) preEl.textContent = thinkText;
-      if (tailEl && isActivelyThinking && !isOpen) {
-        tailEl.textContent = sliceThinkTailBuffer(thinkText);
-        tailEl.scrollTop = tailEl.scrollHeight;
-        tailEl.classList.toggle('has-overflow', tailEl.scrollHeight > tailEl.clientHeight + 2);
+      if (preEl) syncThinkTextNode(preEl, thinkText);
+      if (tailEl && isActivelyThinking) {
+        syncThinkTextNode(tailEl, sliceThinkTailBuffer(thinkText));
+        if (!isOpen) {
+          tailEl.scrollTop = tailEl.scrollHeight;
+          tailEl.classList.toggle('has-overflow', tailEl.scrollHeight > tailEl.clientHeight + 2);
+        }
       }
     } else if (card) {
       card.remove();
@@ -2170,12 +2225,15 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const openMap = (m && m._ijOpen) ? m._ijOpen : null;
       det.open = Boolean(openMap && openMap[segIdx] === true);
       card.classList.toggle('is-open', det.open);
-      det.addEventListener('toggle', () => {
+      const persistIjOpen = open => {
         if (!m) return;
         if (!m._ijOpen) {
           Object.defineProperty(m, '_ijOpen', {value: {}, writable: true, configurable: true, enumerable: false});
         }
-        m._ijOpen[segIdx] = det.open;
+        m._ijOpen[segIdx] = open;
+      };
+      det.addEventListener('toggle', () => {
+        persistIjOpen(det.open);
         card.classList.toggle('is-open', det.open);
       });
       const sum = document.createElement('summary');
@@ -2186,6 +2244,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const pre = document.createElement('pre');
       pre.className = 'think-pre';
       pre.textContent = seg.think;
+      sum.addEventListener('click', ev => {
+        ev.preventDefault();
+        toggleThinkDetails(card, det, sum, pre, null, persistIjOpen);
+      });
       det.appendChild(sum);
       det.appendChild(pre);
       card.appendChild(det);
@@ -2224,7 +2286,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   function renderMessages(isStreamingUpdate) {
 )HTML";
     s += R"HTML(    const th = activeThread();
-    const nearBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
     const prevScroll = messagesEl.scrollTop;
     if (isStreamingUpdate && th.messages.length) {
       const lastIdx = th.messages.length - 1;
@@ -2241,8 +2302,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             if (bodyEl) {
               renderRichContent(bodyEl, m.content || '', ijSplit.tailThink, m.finishReason || '', true, !!m.hitContextLimit, m.tool_calls, m);
             }
-            if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-            else messagesEl.scrollTop = prevScroll;
+            if (stickToBottom) setMessagesScrollTop(messagesEl.scrollHeight);
+            else if (messagesEl.scrollTop !== prevScroll) setMessagesScrollTop(prevScroll);
             return;
           }
         }
@@ -2261,8 +2322,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                   renderRichContent(bodyEl, side.content || '', splits[sidx].tailThink, side.finishReason || '', true, !!side.hitContextLimit, side.tool_calls, side);
                 }
               });
-              if (nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-              else messagesEl.scrollTop = prevScroll;
+              if (stickToBottom) setMessagesScrollTop(messagesEl.scrollHeight);
+              else if (messagesEl.scrollTop !== prevScroll) setMessagesScrollTop(prevScroll);
               return;
             }
           }
@@ -2537,6 +2598,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           }
           autoResizePrompt();
           th.messages = th.messages.slice(0, idx);
+          stickToBottom = true;
           saveThreads();
           renderMessages();
           showUndoBar('Conversation rewound.', snap);
@@ -2563,6 +2625,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         } catch (_) {}
         threads.unshift({id: newId, title: newTitle, messages: branchedMsgs});
         activeThreadId = newId;
+        stickToBottom = true;
         saveThreads();
         renderThreads();
         renderMessages();
@@ -2600,8 +2663,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         });
       });
     }
-    if (!isStreamingUpdate || nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-    else messagesEl.scrollTop = prevScroll;
+    if (stickToBottom) setMessagesScrollTop(messagesEl.scrollHeight);
+    else setMessagesScrollTop(prevScroll);
   }
 
   function renderAttachments() {
@@ -2784,6 +2847,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       buf += dec.decode(value, {stream: true});
       const lines = buf.split('\n');
       buf = lines.pop() || '';
+      let chunkUpdated = false;
+      let chunkLiveMeta = null;
       for (const line of lines) {
         const s = line.trim();
         if (!s.startsWith('data:')) continue;
@@ -2826,15 +2891,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                 chunkCount++;
               });
             }
-            const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
             const parsedLive = accText ? splitThink(accText) : {think: '', body: ''};
             const inlineThinkClosed = /<\/think>|\[\/THINK\]|<channel\|>/i.test(accText);
             const thinkClosed = Boolean(toolMap.size > 0 || (accReason.length > 0 ? accText.length > 0 : (inlineThinkClosed || parsedLive.body.length > 0)));
             const inThink = !thinkClosed;
-            const liveMeta = {requestId, inThink, thinkClosed};
-            onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList(), liveMeta);
+            chunkLiveMeta = {requestId, inThink, thinkClosed};
+            chunkUpdated = true;
           }
         } catch (_) {}
+      }
+      if (chunkUpdated) {
+        const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
+        onUpdate(accText, accReason, sec.toFixed(2) + 's · ~' + (chunkCount / sec).toFixed(1) + ' tok/s', getToolList(), chunkLiveMeta);
       }
     }
     const sec = Math.max(0.01, (performance.now() - (firstTokenAt || t0)) / 1000);
@@ -3035,6 +3103,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       });
       if (anyOk) {
         clearPromptInput();
+        stickToBottom = true;
         saveThreads();
         renderMessages(false);
       } else if (saw409) {
@@ -3175,6 +3244,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const umsg = {role: 'user', content: text};
     if (imgAtts.length) umsg.images = imgAtts;
     th.messages.push(umsg);
+    stickToBottom = true;
     saveThreads();
     renderMessages();
     await runCompletion();
@@ -3596,7 +3666,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const snap = window._rewindSnapshot;
       if (snap) {
         const th = threads.find(t => t.id === snap.threadId);
-        if (th) { th.messages = snap.messages; saveThreads(); renderMessages(); showToast('Restored previous messages.', 'ok'); }
+        if (th) { th.messages = snap.messages; stickToBottom = true; saveThreads(); renderMessages(); showToast('Restored previous messages.', 'ok'); }
       }
       hideUndoBar();
     };
