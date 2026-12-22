@@ -1,6 +1,14 @@
-# Phollama
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/phollama-banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/phollama-banner-light.png">
+    <img alt="Phollama" src="assets/phollama-banner-light.png" width="460">
+  </picture>
+</p>
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 Phollama runs language models locally from a single C++20 executable. Chat in a browser or terminal, or connect a coding agent to the local HTTP server. The Web UI is embedded in the executable. Once you have the model, you can chat offline.
 

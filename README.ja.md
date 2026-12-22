@@ -1,6 +1,14 @@
-# Phollama
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/phollama-banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/phollama-banner-light.png">
+    <img alt="Phollama" src="assets/phollama-banner-light.png" width="460">
+  </picture>
+</p>
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 Phollama は、手元の言語モデルをブラウザやターミナルから使える C++20 製の推論サーバーです。
 Web UI は実行ファイルに組み込まれており、モデルを取得した後はオフラインで会話できます。

@@ -1,6 +1,14 @@
-# Phollama
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/phollama-banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/phollama-banner-light.png">
+    <img alt="Phollama" src="assets/phollama-banner-light.png" width="460">
+  </picture>
+</p>
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 Phollama 是用 C++20 编写的本地语言模型推理服务器。你可以在浏览器或终端中对话，也可以将编程工具接入本地 HTTP 服务。Web UI 内置于可执行文件中，下载模型后即可离线对话。
 

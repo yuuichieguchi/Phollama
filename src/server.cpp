@@ -3951,6 +3951,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             continue;
         }
 
+        if (cfg_.enable_webui && req.method == "GET" && req.path == "/logo-light.svg") {
+            send_raw_response(out_fd, 200, "OK", "image/svg+xml",
+                              webui_logo_light_svg(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
         if (req.method == "GET" && (req.path == "/health" || req.path == "/ready")) {
             JsonArray backends;
             for (const auto& b : supported_backends()) backends.emplace_back(b);
