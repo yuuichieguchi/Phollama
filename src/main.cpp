@@ -814,6 +814,8 @@ Usage:
                [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--no-persist-kv]
                [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--cache-yes | --cache-no]
                [--ctx-size <n>] [--gpu-layers <n>]
+               [--tools-root <dir>] [--no-entity-grounding]
+               [--soft-thinking] [--soft-thinking-topk <1..64>] [--soft-thinking-entropy <f>]
   Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>] [--fast] [--hyper-fast]
   Phollama models [--models-dir <dir>] [<dir>]
@@ -833,7 +835,12 @@ Endpoints served by `Phollama serve`:
   GET  /metrics                    Prometheus OpenMetrics text exposition (tok/s, KV, MoE, MTP, RSS)
   GET  /v1/telemetry               Live runtime telemetry (slots, KV/Radix/Disk/MoE/MTP, memory, requests)
   POST /v1/cache/clear             Clear in-memory Radix prefix KV cache
-  POST /v1/cancel                  Cancel active inference requests
+  POST /v1/cancel                  Cancel active inference requests (all or targeted request_id)
+  GET  /v1/requests/active         List active streaming requests, X-Request-Id, and phase state
+  POST /v1/interject               Hot-splice live user update into an active <think> KV stream
+  GET  /v1/kv/daemon               Inspect idle KVzip compression & workspace watcher daemon state
+  POST /v1/kv/compress             Trigger query-agnostic KVzip sequence compression on demand
+  GET/POST /v1/kv/branches         Zero-copy Git-style KV context branches (/fork, /rewind, /squash-merge)
   GET  /v1/models                  OpenAI-compatible model list (PHUF & GGUF)
   POST /v1/models/pull             Download & live-register a model into the running server
   POST /v1/models/fusion           Create & register a fused model (weight_merge, logit_ensemble, proxy_tuning, moa, think_relay)

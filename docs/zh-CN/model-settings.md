@@ -24,7 +24,7 @@
 | 活跃 KV 溢出与 MoE 共激活跟踪 | `--kv-spill-dir <dir> --kv-spill-max-mib 4096`、`--moe-adapt-mid`、`--moe-arena-pin-gib <gib>`、`--moe-coactivation-path <file.phca>`、`--no-moe-coactivation`、`--prefill-skip-tail-layers <n>`。 |
 | 配置文件、守护进程与试运行规划 | `--profile <name|path>`、`--save-profile <name>`、可重复传入的 `--set KEY=VALUE`、`--plan`（`--json`）、`--daemon` 与 `--log-file <path>`。 |
 | 会话、压缩、技能与安全门禁 | `--sessions-dir <dir>`、`--auto-compact`、`--compact-threshold 0.85`、`--compact-reasoning-effort off|low|medium|high`、`--skills-dir <dir>`、`--auto-skills`、`--no-skills`、`--safety-gate <script_or_bin>`、`--safety-gate-timeout-ms <ms>`。 |
-| 空闲 KVzip 压缩与工作区 KV 预热 (F5) | GPU 空闲期自动运行（`--idle-grace-ms <ms>`，默认 `400`）。可用 `--kvzip-ratio <0.1..1.0>`（默认 `0.28`）和 `--kvzip-min-tokens <n>`（默认 `256`）调整，或用 `--no-idle-daemon` 关闭。 |
+| 空闲 KVzip 压缩与工作区 KV 预热 (F5) | GPU 空闲期自动运行（`--idle-grace-ms <ms>`，默认 `400`）。可用 `--kvzip-ratio <0.1..1.0>`（默认 `0.28`）和 `--kvzip-min-tokens <n>`（默认 `256`）调整。当压缩后的物理 KV 可容纳于槽位内时，逻辑提示词准入长度可扩展至 `--ctx-size` 的 `4x`。`--tools-root` 下的文件编辑会通过 macOS `FSEvents` / Linux `inotify` 预热。禁用请指定 `--no-idle-daemon`。 |
 | 同回合编译器/LSP 校验回滚 (F6) | `--verify-code` 在同一生成回合内检测代码错误并回滚 KV 重新生成（支持 `--code-verifier-cmd <cmd>`、`--lsp-cmd <cmd>`、`--max-code-rewinds <n>`）。 |
 | Soft Thinking 连续概念空间推理 (F9) | `--soft-thinking` 在 `<think>` 阶段将高概率嵌入混合向量直接反馈至输入层（支持 `--soft-thinking-topk <1..64>`、`--soft-thinking-entropy <f>`）。 |
 

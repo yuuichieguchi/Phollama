@@ -24,7 +24,7 @@
 | アクティブ KV スピルと MoE 共起追跡 | `--kv-spill-dir <dir> --kv-spill-max-mib 4096`、`--moe-adapt-mid`、`--moe-arena-pin-gib <gib>`、`--moe-coactivation-path <file.phca>`、`--no-moe-coactivation`、`--prefill-skip-tail-layers <n>`。 |
 | プロファイル・デーモン・ドライラン計画 | `--profile <name|path>`、`--save-profile <name>`、繰り返し指定可能な `--set KEY=VALUE`、`--plan`（`--json`）、`--daemon`、`--log-file <path>`。 |
 | セッション・圧縮・スキル・安全ゲート | `--sessions-dir <dir>`、`--auto-compact`、`--compact-threshold 0.85`、`--compact-reasoning-effort off|low|medium|high`、`--skills-dir <dir>`、`--auto-skills`、`--no-skills`、`--safety-gate <script_or_bin>`、`--safety-gate-timeout-ms <ms>`。 |
-| アイドル KVzip 圧縮とワークスペース先行 KV 準備 (F5) | GPU アイドル中に自動実行されます（`--idle-grace-ms <ms>`、既定 `400`）。保持率は `--kvzip-ratio <0.1..1.0>`（既定 `0.28`）、最小トークン数は `--kvzip-min-tokens <n>`（既定 `256`）で調整できます。無効化は `--no-idle-daemon`。 |
+| アイドル KVzip 圧縮とワークスペース先行 KV 準備 (F5) | GPU アイドル中に自動実行されます（`--idle-grace-ms <ms>`、既定 `400`）。保持率は `--kvzip-ratio <0.1..1.0>`（既定 `0.28`）、最小トークン数は `--kvzip-min-tokens <n>`（既定 `256`）で調整できます。圧縮後の実 KV がスロット内に収まる場合、受け入れ可能な論理プロンプト長は `--ctx-size` の最大 `4x` まで拡張されます。`--tools-root` 配下の編集ファイルは macOS `FSEvents` / Linux `inotify` で先行準備されます。無効化は `--no-idle-daemon`。 |
 | 同一ターン内コンパイラ/LSP 検証巻き戻し (F6) | `--verify-code` で生成コードの構文/型エラーを検出し、KV キャッシュを同一ターン内で巻き戻して再生成します（`--code-verifier-cmd <cmd>`、`--lsp-cmd <cmd>`、`--max-code-rewinds <n>`）。 |
 | Soft Thinking 連続概念空間推論 (F9) | `--soft-thinking` で `<think>` 中に上位確率の埋め込み混合ベクトルを次ステップ入力へ戻します（`--soft-thinking-topk <1..64>`、`--soft-thinking-entropy <f>`）。 |
 

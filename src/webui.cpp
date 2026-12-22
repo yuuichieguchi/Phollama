@@ -424,13 +424,32 @@ select:focus,input:focus,textarea:focus{
 }
 
 /* Thinking Disclosure */
+.think-card{
+  margin:4px 0 12px;padding:7px 12px;border-radius:11px;
+  background:var(--panel2);border:1px solid var(--border);
+}
 details.think{
   margin:4px 0 12px;padding:7px 12px;border-radius:11px;
   background:var(--panel2);border:1px solid var(--border);
 }
-details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none}
+.think-card > details.think{margin:0;padding:0;border:0;background:transparent}
+details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none;list-style:none}
+details.think summary::-webkit-details-marker{display:none}
 details.think summary:hover{color:var(--text)}
+.think-sum-head{display:flex;align-items:center;gap:6px}
+.think-sum-head::before{content:"\25B8";display:inline-block;font-size:11px;width:10px;transition:transform .14s ease}
+details.think[open] .think-sum-head::before{transform:rotate(90deg)}
 details.think pre{margin:8px 0 2px;white-space:pre-wrap;font-size:12px;line-height:1.55;color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace}
+.think-live-tail{
+  display:none;margin:6px 0 2px;max-height:calc(12px * 1.55 * 4);overflow:hidden;
+  cursor:pointer;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;
+  color:var(--muted);font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+}
+.think-live-tail.has-overflow{
+  -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.28),#000 36%);
+  mask-image:linear-gradient(to bottom,rgba(0,0,0,.28),#000 36%);
+}
+.think-card.is-thinking:not(.is-open) > .think-live-tail{display:block}
 
 /* Progress / Typing */
 .typing-indicator{display:inline-flex;align-items:center;gap:8px;padding:6px 2px;color:var(--muted);font-size:12.5px}
@@ -1833,7 +1852,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     liveWaitStatus = null;
   }
-
+)HTML";
+    s += R"HTML(
   function splitThink(raw) {
     const thinks = [];
     const body = String(raw || '').replace(
@@ -1847,35 +1867,69 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     return {think: thinks.join('\n'), body};
   }
 
+  function sliceThinkTailBuffer(thinkText) {
+    if (thinkText.length <= 4096) return thinkText;
+    const nl = thinkText.lastIndexOf('\n', thinkText.length - 1200);
+    if (nl !== -1 && thinkText.length - nl <= 4096) {
+      return thinkText.slice(nl + 1);
+    }
+    let start = Math.floor((thinkText.length - 2048) / 1024) * 1024;
+    const code = thinkText.charCodeAt(start);
+    if (code >= 0xDC00 && code <= 0xDFFF) start += 1;
+    return thinkText.slice(start);
+  }
+
   function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit, toolCalls, stateObj) {
     const parsed = splitThink(text);
     const thinkText = (reasoning ? reasoning + (parsed.think ? '\n' + parsed.think : '') : parsed.think).trim();
-    let det = container.querySelector(':scope > details.think');
+    const hasTools = Array.isArray(toolCalls) && toolCalls.length > 0;
+    const isActivelyThinking = Boolean(isStreaming && !finishReason && !hasTools && !parsed.body.trim() && !(stateObj && stateObj.thinkClosed));
+    let card = container.querySelector(':scope > .think-card');
     if (thinkText) {
-      if (!det) {
-        det = document.createElement('details');
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'think-card';
+        const det = document.createElement('details');
         det.className = 'think';
-        if (stateObj && thinkOpenState.has(stateObj)) {
-          det.open = thinkOpenState.get(stateObj);
-        } else if (isStreaming && !(stateObj && stateObj.thinkClosed)) {
-          det.open = true;
-        }
+        det.open = Boolean(stateObj && thinkOpenState.get(stateObj) === true);
         det.addEventListener('toggle', () => {
           if (stateObj) thinkOpenState.set(stateObj, det.open);
+          card.classList.toggle('is-open', det.open);
         });
         const sum = document.createElement('summary');
+        const sumHead = document.createElement('span');
+        sumHead.className = 'think-sum-head';
+        sum.appendChild(sumHead);
         const pre = document.createElement('pre');
         pre.className = 'think-pre';
         det.appendChild(sum);
         det.appendChild(pre);
-        container.insertBefore(det, container.firstChild);
+        const tail = document.createElement('div');
+        tail.className = 'think-live-tail';
+        tail.addEventListener('click', () => {
+          const sel = window.getSelection ? String(window.getSelection()) : '';
+          if (!sel) det.open = true;
+        });
+        card.appendChild(det);
+        card.appendChild(tail);
+        container.insertBefore(card, container.firstChild);
       }
-      const sumEl = det.querySelector('summary');
-      const preEl = det.querySelector('pre.think-pre');
-      if (sumEl) sumEl.textContent = 'Thinking (' + thinkText.length + ' chars)';
+      const det = card.querySelector(':scope > details.think');
+      const sumHead = det ? det.querySelector('.think-sum-head') : null;
+      const preEl = det ? det.querySelector('pre.think-pre') : null;
+      const tailEl = card.querySelector(':scope > .think-live-tail');
+      const isOpen = Boolean(det && det.open);
+      card.classList.toggle('is-thinking', isActivelyThinking);
+      card.classList.toggle('is-open', isOpen);
+      if (sumHead) sumHead.textContent = (isActivelyThinking ? 'Thinking\u2026 (' : 'Thinking (') + thinkText.length + ' chars)';
       if (preEl) preEl.textContent = thinkText;
-    } else if (det) {
-      det.remove();
+      if (tailEl && isActivelyThinking && !isOpen) {
+        tailEl.textContent = sliceThinkTailBuffer(thinkText);
+        tailEl.scrollTop = tailEl.scrollHeight;
+        tailEl.classList.toggle('has-overflow', tailEl.scrollHeight > tailEl.clientHeight + 2);
+      }
+    } else if (card) {
+      card.remove();
     }
 
     let rest = container.querySelector(':scope > .rich-body');
@@ -1885,7 +1939,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       container.appendChild(rest);
     }
     const body = parsed.body;
-    const hasTools = Array.isArray(toolCalls) && toolCalls.length > 0;
     const tcKey = hasTools ? JSON.stringify(toolCalls) : '';
     const waitKey = (isStreaming && !thinkText && !body.trim() && !hasTools && liveWaitStatus)
       ? (liveWaitStatus.label + '|' + String(liveWaitStatus.pct))
@@ -2110,29 +2163,33 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       aEl.appendChild(head);
       const body = document.createElement('div');
       body.className = 'msg-body';
+      const card = document.createElement('div');
+      card.className = 'think-card';
       const det = document.createElement('details');
       det.className = 'think';
       const openMap = (m && m._ijOpen) ? m._ijOpen : null;
-      if (openMap && Object.prototype.hasOwnProperty.call(openMap, segIdx)) {
-        det.open = Boolean(openMap[segIdx]);
-      } else {
-        det.open = Boolean(isStreamingMsg);
-      }
+      det.open = Boolean(openMap && openMap[segIdx] === true);
+      card.classList.toggle('is-open', det.open);
       det.addEventListener('toggle', () => {
         if (!m) return;
         if (!m._ijOpen) {
           Object.defineProperty(m, '_ijOpen', {value: {}, writable: true, configurable: true, enumerable: false});
         }
         m._ijOpen[segIdx] = det.open;
+        card.classList.toggle('is-open', det.open);
       });
       const sum = document.createElement('summary');
-      sum.textContent = 'Thinking (' + seg.think.length + ' chars)';
+      const sumHead = document.createElement('span');
+      sumHead.className = 'think-sum-head';
+      sumHead.textContent = 'Thinking (' + seg.think.length + ' chars)';
+      sum.appendChild(sumHead);
       const pre = document.createElement('pre');
       pre.className = 'think-pre';
       pre.textContent = seg.think;
       det.appendChild(sum);
       det.appendChild(pre);
-      body.appendChild(det);
+      card.appendChild(det);
+      body.appendChild(card);
       aEl.appendChild(body);
       parent.appendChild(aEl);
     }
@@ -2214,7 +2271,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     const openDetails = new Set();
     messagesEl.querySelectorAll('.msg, .arena-col').forEach((node, i) => {
-      node.querySelectorAll('details').forEach((d, j) => {
+      node.querySelectorAll('details:not(.think)').forEach((d, j) => {
         if (d.open) openDetails.add(i + ':' + j);
       });
     });
@@ -2538,7 +2595,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     if (openDetails.size) {
       messagesEl.querySelectorAll('.msg, .arena-col').forEach((node, i) => {
-        node.querySelectorAll('details').forEach((d, j) => {
+        node.querySelectorAll('details:not(.think)').forEach((d, j) => {
           if (openDetails.has(i + ':' + j)) d.open = true;
         });
       });
