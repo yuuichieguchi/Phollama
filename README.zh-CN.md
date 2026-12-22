@@ -29,33 +29,29 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 ## 安装
 
-### Desktop App（GUI 安装包）
+### Desktop App
 
-前往 [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) 下载最新版本安装包：
+前往 [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) 下载对应平台的安装包：
 
-- **macOS（Apple Silicon）**：下载 `Phollama-v<VER>-macos-arm64.dmg`（Apple Metal，已使用 Developer ID 签名并通过 Apple 公证），打开后将 `Phollama.app` 拖入 `Applications` 并启动。
-- **Windows（x86-64）**：下载并运行 `Phollama-v<VER>-windows-x64-setup.exe`（内置 NVIDIA CUDA 12 并自动回退到 CPU，仅需驱动）。
-- **Linux（x86-64）**：下载 `Phollama-v<VER>-linux-x86_64.AppImage`（内置 NVIDIA CUDA 12 并自动回退到 CPU），赋予可执行权限（`chmod +x`）后运行。**AMD ROCm HIP** 或 **Intel Arc SYCL** 用户可运行 `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` 自动识别 GPU 后端并一并安装原生 GPU 引擎与 Desktop App（AppImage 会自动调用同版本的宿主机 `Phollama`）。
+- **macOS（Apple Silicon）**：`.dmg`（打开后将 `Phollama.app` 拖入 `Applications`）
+- **Windows（x86-64）**：`.exe` 安装包（CUDA 12 / CPU）
+- **Linux（x86-64）**：`.AppImage`（CUDA 12 / CPU）
 
-首次启动且尚无模型时，2 步向导会在顶部以单行显示检测到的硬件信息，并直接进入 **1. Storage Disk**（原生目录选择器与带校验的 `Phollama models move`），随后进入 **2. Choose Model** 选择本地模型或下载推荐模型。
+### CLI
 
-### CLI / 服务端（终端）
-
-**macOS（Apple Silicon）/ Linux（x86-64 CUDA / AMD HIP / Intel SYCL，aarch64 CUDA）**（支持 `PHOLLAMA_BACKEND=auto|cuda|hip|sycl` 覆盖后端，`PHOLLAMA_INSTALL_DESKTOP=1` 安装 Desktop App）：
+**macOS（Apple Silicon）/ Linux（NVIDIA CUDA / AMD HIP / Intel SYCL）：**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
 
-**Windows x86-64**（PowerShell，自动检测 NVIDIA CUDA 12 驱动，未检测到时回退到 CPU 版；设置 `$env:PHOLLAMA_INSTALL_DESKTOP='1'` 可获取 `.exe` 安装包）：
+**Windows（x86-64，CUDA / CPU）：**
 
 ```powershell
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-CLI 支持 `Phollama models dir [<new_dir>]`、`Phollama models move <model|--all> --to <dst_dir> [--set-default]` 和 `Phollama serve --desktop`。
-
-如果安装程序提示需要配置 `PATH`，请先执行它给出的命令。Docker、从源码构建、各平台详情及更新说明请参见[更新与其他平台](docs/zh-CN/platforms.md)。
+关于 Desktop App 安装参数、后端指定、Docker、源码构建及更新说明，请参见[更新与其他平台](docs/zh-CN/platforms.md)。
 
 ## 快速上手
 

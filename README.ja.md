@@ -31,33 +31,29 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 ## インストール
 
-### Desktop App（GUI インストーラー）
+### Desktop App
 
-最新のリリースから [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) でインストーラーを取得してください:
+[GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) から環境に合ったインストーラーをダウンロードしてください:
 
-- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（Apple Metal、Developer ID 署名・Apple 公証済み）をダウンロードして開き、`Phollama.app` を `Applications` にドラッグして起動します。
-- **Windows（x86-64）**: `Phollama-v<VER>-windows-x64-setup.exe`（NVIDIA CUDA 12 同梱・自動 CPU フォールバック、ドライバのみ）をダウンロードして実行します。
-- **Linux（x86-64）**: `Phollama-v<VER>-linux-x86_64.AppImage`（NVIDIA CUDA 12 同梱・自動 CPU フォールバック）をダウンロードし、`chmod +x` で実行権限を付与して起動します。**AMD ROCm HIP** / **Intel Arc SYCL** 環境では `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` を実行すると GPU バックエンドを自動判別し、対応エンジンと Desktop App を一括で導入できます（AppImage が同一バージョンのホスト `Phollama` を自動利用します）。
+- **macOS（Apple Silicon）**: `.dmg`（開いて `Phollama.app` を `Applications` へドラッグ）
+- **Windows（x86-64）**: `.exe` インストーラー（CUDA 12 / CPU）
+- **Linux（x86-64）**: `.AppImage`（CUDA 12 / CPU）
 
-初回起動時にモデル未設定の場合は、検出ハードウェアの 1 行表示付きで **1. Storage Disk**（ネイティブフォルダ選択と検証付き `Phollama models move` 対応）、続いて **2. Choose Model**（既存モデル選択または推奨モデルのダウンロード）の 2 ステップウィザードが開きます。
+### CLI
 
-### CLI / サーバー（ターミナル）
-
-**macOS（Apple Silicon）・Linux（x86-64 CUDA / AMD HIP / Intel SYCL、aarch64 CUDA）**（ドライバのみで動作、`PHOLLAMA_BACKEND=auto|cuda|hip|sycl` でバックエンド指定、`PHOLLAMA_INSTALL_DESKTOP=1` で Desktop App をインストール）：
+**macOS（Apple Silicon）・Linux（NVIDIA CUDA / AMD HIP / Intel SYCL）:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
 
-**Windows x86-64**（PowerShell、NVIDIA CUDA 12ドライバを自動検出、未検出時はCPU版をインストール。`$env:PHOLLAMA_INSTALL_DESKTOP='1'` で `.exe` セットアップを取得）：
+**Windows（x86-64、CUDA / CPU）:**
 
 ```powershell
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-CLI からは `Phollama models dir [<new_dir>]`、`Phollama models move <model|--all> --to <dst_dir> [--set-default]`、`Phollama serve --desktop` を利用できます。
-
-インストーラーが`PATH`の設定方法を表示した場合は、そのコマンドも実行してください。Docker、ソースビルド、各環境の詳細、更新については[その他の環境と更新](docs/ja/platforms.md)を参照してください。
+Desktop App のインストールフラグ、バックエンド指定、Docker、ソースビルド、更新については[その他の環境と更新](docs/ja/platforms.md)を参照してください。
 
 ## クイックスタート
 

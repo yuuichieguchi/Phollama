@@ -29,33 +29,29 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ## Installation
 
-### Desktop App (GUI Installer)
+### Desktop App
 
-Download the latest release installer from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest):
+Download the installer for your platform from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest):
 
-- **macOS (Apple Silicon)**: Download `Phollama-v<VER>-macos-arm64.dmg` (Apple Metal, Developer ID signed and Apple notarized), open it, drag `Phollama.app` into `Applications`, and launch.
-- **Windows (x86-64)**: Download and run `Phollama-v<VER>-windows-x64-setup.exe` (NVIDIA CUDA 12 built-in with automatic CPU fallback, driver-only).
-- **Linux (x86-64)**: Download `Phollama-v<VER>-linux-x86_64.AppImage` (NVIDIA CUDA 12 built-in with automatic CPU fallback), make it executable (`chmod +x`), and run. For **AMD ROCm HIP** or **Intel Arc SYCL**, run `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` to auto-detect your GPU backend and install both the native GPU engine and Desktop App together (the AppImage automatically uses your matching host `Phollama` binary).
+- **macOS (Apple Silicon)**: `.dmg` (open and drag `Phollama.app` to `Applications`)
+- **Windows (x86-64)**: `.exe` Setup installer (CUDA 12 + CPU)
+- **Linux (x86-64)**: `.AppImage` (CUDA 12 + CPU)
 
-On first launch with no models configured, the 2-step Setup Wizard shows a compact detected hardware line and opens directly to **1. Storage Disk** (with native folder picker and verified `Phollama models move`), followed by **2. Choose Model** to pick a local model or download a recommended model.
+### CLI
 
-### CLI / Server (Terminal)
-
-**macOS (Apple Silicon) & Linux (x86-64 CUDA / AMD HIP / Intel SYCL, aarch64 CUDA)** (driver-only where applicable; optional backend override with `PHOLLAMA_BACKEND=auto|cuda|hip|sycl`, or add `PHOLLAMA_INSTALL_DESKTOP=1` to install the Desktop App):
+**macOS (Apple Silicon) & Linux (NVIDIA CUDA / AMD HIP / Intel SYCL):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh
 ```
 
-**Windows x86-64** (PowerShell, auto-detects NVIDIA CUDA 12 driver or falls back to CPU; set `$env:PHOLLAMA_INSTALL_DESKTOP='1'` to fetch the `.exe` Setup installer):
+**Windows (x86-64, CUDA / CPU):**
 
 ```powershell
 irm https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.ps1 | iex
 ```
 
-From the CLI, manage storage with `Phollama models dir [<new_dir>]` and `Phollama models move <model|--all> --to <dst_dir> [--set-default]`, or start the server in desktop mode via `Phollama serve --desktop`.
-
-For Docker, source builds, platform details and updates, see [Updating and other platforms](docs/en/platforms.md).
+For Desktop App install flags, backend overrides, Docker, source builds, and updates, see [Updating and other platforms](docs/en/platforms.md).
 
 ## Quick Start
 

@@ -8,7 +8,7 @@ Download native installers from [GitHub Releases](https://github.com/yuuichieguc
 
 - **macOS (Apple Silicon)**: `Phollama-v<VER>-macos-arm64.dmg` (`WKWebView`). Official releases are signed with an Apple Developer ID Application certificate (hardened runtime) and notarized/stapled by Apple Notary Service. Open the DMG and drag `Phollama.app` to `Applications`. Use `Phollama -> Check for Updates...` in the menu bar to check for newer releases, and `Phollama -> About Phollama` for the GitHub link.
 - **Windows (x86-64)**: `Phollama-v<VER>-windows-x64-setup.exe` (`WebView2` with browser fallback). Built with NVIDIA CUDA 12 runtime DLLs (driver-only) and automatic CPU fallback.
-- **Linux (x86-64)**: `Phollama-v<VER>-linux-x86_64.AppImage` (`GTK3` + `WebKitGTK`). Built with NVIDIA CUDA 12 runtime libraries (driver-only) and automatic CPU fallback. Running `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` auto-detects NVIDIA CUDA / AMD ROCm HIP / Intel Arc SYCL, installs the matching host engine, and installs the AppImage (whose `AppRun` automatically prefers a matching host `Phollama` binary on `PATH`).
+- **Linux (x86-64)**: `Phollama-v<VER>-linux-x86_64.AppImage` (`GTK3` + `WebKitGTK`). Built with NVIDIA CUDA 12 runtime libraries (driver-only) and automatic CPU fallback. Running `curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | PHOLLAMA_INSTALL_DESKTOP=1 sh` auto-detects NVIDIA CUDA / AMD ROCm HIP / Intel Arc SYCL, installs the matching host engine, and installs the AppImage (whose `AppRun` automatically prefers a matching host `Phollama` binary on `PATH`).
 
 For maintainers packaging macOS releases:
 
