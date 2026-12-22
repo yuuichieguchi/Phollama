@@ -1180,7 +1180,9 @@ IncrementalCodeStreamVerifier::IncrementalCodeStreamVerifier(
     : opts_(opts),
       verifier_(std::move(opts)),
       rewind_ctrl_(std::move(rewind_ctrl)),
-      downstream_(std::move(downstream)) {}
+      downstream_(std::move(downstream)) {
+    in_think_ = !opts_.verify_in_think && opts_.prompt_opens_think;
+}
 
 IncrementalCodeStreamVerifier::~IncrementalCodeStreamVerifier() = default;
 
@@ -1264,8 +1266,11 @@ bool IncrementalCodeStreamVerifier::trigger_rewind(const CodeDiagnostic& diag,
         const char* cmt = (norm_l == "python") ? "# " : "// ";
         hint << cmt << "Fix compiler error: " << format_actionable_diagnostic(diag.summary) << ":\n";
     } else if (pre_fence_rewind) {
-        hint << "[Compiler verification error against workspace header: " << diag.summary
-             << " -> Apply this exact fix and output ONLY the corrected fenced code block:]\n";
+        hint << "[Compiler verification error against real workspace header (attempt "
+             << (rewinds_requested_ + 1) << "): "
+             << format_actionable_diagnostic(diag.summary)
+             << ". Override any misspelled symbol from the prompt or earlier thoughts, "
+                "apply this exact fix, and output ONLY the corrected fenced code block:]\n";
     } else if (is_tool_call) {
         hint << "[Compiler error in workspace header check: "
              << format_actionable_diagnostic(diag.summary)
@@ -1404,18 +1409,31 @@ bool IncrementalCodeStreamVerifier::on_token(uint32_t tok_id, std::string_view p
     if (!opts_.verify_in_think && !in_fence_ && !in_tool_hold_) {
         scan_buf_.append(piece);
         if (in_think_) {
-            if (find_earliest_think_close(scan_buf_).pos != std::string::npos) {
+            const ThinkTagMatch cm = find_earliest_think_close(scan_buf_);
+            if (cm.pos != std::string::npos) {
                 in_think_ = false;
+                const std::string after_close = scan_buf_.substr(cm.pos + cm.len);
+                scan_buf_.clear();
+                const size_t pre_len =
+                    (piece.size() >= after_close.size()) ? (piece.size() - after_close.size()) : piece.size();
+                if (pre_len > 0 && downstream_) {
+                    if (!downstream_(tok_id, piece.substr(0, pre_len))) return false;
+                }
+                if (after_close.empty()) return true;
+                scan_buf_ = after_close;
+            } else {
+                if (downstream_ && !downstream_(tok_id, piece)) return false;
+                if (scan_buf_.size() > 256) scan_buf_.erase(0, scan_buf_.size() - 64);
+                return true;
             }
-            if (downstream_ && !downstream_(tok_id, piece)) return false;
-            if (scan_buf_.size() > 256) scan_buf_.erase(0, scan_buf_.size() - 64);
-            return true;
-        }
-        if (find_earliest_think_open(scan_buf_).pos != std::string::npos) {
-            in_think_ = true;
-            if (downstream_ && !downstream_(tok_id, piece)) return false;
-            scan_buf_.clear();
-            return true;
+        } else {
+            const ThinkTagMatch om = find_earliest_think_open(scan_buf_);
+            if (om.pos != std::string::npos) {
+                in_think_ = true;
+                if (downstream_ && !downstream_(tok_id, scan_buf_)) return false;
+                scan_buf_.clear();
+                return true;
+            }
         }
     } else if (!in_fence_ && !in_tool_hold_) {
         scan_buf_.append(piece);

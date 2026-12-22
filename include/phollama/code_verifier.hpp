@@ -80,6 +80,7 @@ struct CodeVerifierOptions {
     std::vector<std::string> custom_verifier_argv; // optional custom checker argv (temp file appended)
     std::vector<std::string> lsp_argv;             // optional persistent stdio LSP server command
     bool verify_in_think = false;
+    bool prompt_opens_think = false;
 };
 
 // Persistent JSON-RPC 2.0 stdio LSP client (initialize -> didOpen/didChange -> publishDiagnostics).

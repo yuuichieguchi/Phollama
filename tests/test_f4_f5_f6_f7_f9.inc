@@ -627,7 +627,7 @@ void test_f4_live_interjection(const std::string& tmp_dir) {
                 std::vector<phollama::InterjectionItem> items;
                 sp.live_control->drain(items);
                 for (const auto& it : items) {
-                    emit("\n[User note: " + it.text + "]\n");
+                    emit(phollama::format_live_interjection(it.text));
                     sp.live_control->applied_count.fetch_add(1u, std::memory_order_release);
                     sp.live_control->spliced_tokens.fetch_add(it.text.size(), std::memory_order_release);
                     res.stats.interjections_applied += 1;
@@ -1163,6 +1163,37 @@ while True:
         CHECK(res.stats.code_rewind_tokens_discarded >= 3);
     }
 #endif
+    // Regression: prompt_opens_think=true must keep code verifier muted until </think>
+    // and never re-scan or duplicate pre-</think> bytes.
+    {
+        phollama::CodeVerifierOptions opts;
+        opts.enabled = true;
+        opts.language = "cpp";
+        opts.prompt_opens_think = true;
+        opts.max_rewinds = 2;
+        opts.timeout_ms = 3000;
+        auto rc = std::make_shared<phollama::InTurnRewindController>();
+        std::string emitted;
+        phollama::IncrementalCodeStreamVerifier cv(opts, rc, [&](uint32_t, std::string_view p) {
+            emitted.append(p);
+            return true;
+        });
+        const std::vector<std::string> pieces = {
+            "Let me draft:\n```cpp\nint x = bogus;\n```\n</think>\n",
+            "```cpp\n",
+            "int ok() { return 1; }\n",
+            "```\n",
+        };
+        std::string expected;
+        uint32_t tid = 1;
+        for (const auto& p : pieces) {
+            expected += p;
+            CHECK(cv.on_token(tid++, p));
+        }
+        CHECK(cv.finish());
+        CHECK(cv.rewinds_requested() == 0);
+        CHECK(emitted == expected);
+    }
     std::cout << "  [F6] PASS\n";
 }
 

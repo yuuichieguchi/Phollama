@@ -33,6 +33,23 @@ struct InterjectionItem {
     bool allow_outside_think = false;
 };
 
+inline constexpr std::string_view kLiveInterjectPrefix =
+    "[LIVE USER MESSAGE UPDATE - The user sent a new message while you were thinking. "
+    "This is now the user's active request and overrides the original user message "
+    "wherever it changes, corrects, or replaces the question: ";
+inline constexpr std::string_view kLiveInterjectSuffix = "]";
+
+inline std::string format_live_interjection(std::string_view text) {
+    std::string out;
+    out.reserve(kLiveInterjectPrefix.size() + text.size() + kLiveInterjectSuffix.size() + 2);
+    out.push_back('\n');
+    out.append(kLiveInterjectPrefix);
+    out.append(text);
+    out.append(kLiveInterjectSuffix);
+    out.push_back('\n');
+    return out;
+}
+
 struct LiveRequestControl {
     std::atomic<bool> active{true};
     std::atomic<bool> in_think{false};
@@ -94,10 +111,17 @@ struct InTurnRewindController {
 
     void record_step(size_t gen_idx, size_t kv_pos, uint32_t token_id, size_t end_raw_bytes = 0) {
         std::lock_guard<std::mutex> lk(mtx);
-        if (!records.empty() && gen_idx < records.back().gen_idx) {
-            records.resize(std::min(records.size(), gen_idx));
+        while (!records.empty() && records.back().gen_idx >= gen_idx) {
+            records.pop_back();
         }
         records.push_back({gen_idx, kv_pos, token_id, end_raw_bytes});
+    }
+
+    void truncate_to(size_t gen_count) {
+        std::lock_guard<std::mutex> lk(mtx);
+        while (!records.empty() && records.back().gen_idx >= gen_count) {
+            records.pop_back();
+        }
     }
 
     bool lookup_kv_pos(size_t gen_idx, size_t& out_kv_pos, int32_t* out_token_at = nullptr) const {

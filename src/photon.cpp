@@ -826,7 +826,7 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                         params.live_control->drain(items);
                         for (const auto& it : items) {
                             if (think_closed && !it.allow_outside_think) continue;
-                            std::string f = it.raw ? it.text : ("\n[User note: " + it.text + "]\n");
+                            std::string f = it.raw ? it.text : format_live_interjection(it.text);
                             if (it.close_think) f += "\n</think>\n\n";
                             auto toks = tokenize(f, false);
                             for (uint32_t t : toks) forced_wrapup_tokens.push_back(t);

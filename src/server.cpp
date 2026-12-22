@@ -2109,8 +2109,10 @@ GenerationResult run_engine_watched(
             verified_out.append(piece);
             return downstream_cb ? downstream_cb(id, piece) : true;
         };
+        CodeVerifierOptions cv_opts = *t_code_verifier_opts;
+        cv_opts.prompt_opens_think = sp.prompt_opens_think;
         cv_ptr = std::make_unique<IncrementalCodeStreamVerifier>(
-            *t_code_verifier_opts, sp.rewind_control, cv_downstream);
+            std::move(cv_opts), sp.rewind_control, cv_downstream);
     }
     SpeculativeToolTap* tap = t_spec_tap;
     std::function<bool(uint32_t, std::string_view)> tapped_cb;
@@ -2177,8 +2179,10 @@ GenerationResult run_chat_engine_watched(
             verified_out.append(piece);
             return downstream_cb ? downstream_cb(id, piece) : true;
         };
+        CodeVerifierOptions cv_opts = *t_code_verifier_opts;
+        cv_opts.prompt_opens_think = sp.prompt_opens_think;
         cv_ptr = std::make_unique<IncrementalCodeStreamVerifier>(
-            *t_code_verifier_opts, sp.rewind_control, cv_downstream);
+            std::move(cv_opts), sp.rewind_control, cv_downstream);
     }
     SpeculativeToolTap* tap = t_spec_tap;
     std::function<bool(uint32_t, std::string_view)> tapped_cb;

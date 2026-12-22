@@ -6133,7 +6133,7 @@ void LlamaEngine::scheduler_loop() const {
         const std::string close_think_suffix(chat_prof.post_think_close_suffix());
         for (const auto& item : items) {
             if (sl.think_closed && !item.allow_outside_think) continue;
-            std::string formatted = item.raw ? item.text : ("\n[User note: " + item.text + "]\n");
+            std::string formatted = item.raw ? item.text : format_live_interjection(item.text);
             if (item.close_think) {
                 formatted += "\n" + close_think_tag + close_think_suffix;
             }
@@ -6236,6 +6236,7 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         req->result.token_ids.resize(clamped_gen);
+        req->params.rewind_control->truncate_to(clamped_gen);
         sl.generated_count = static_cast<uint32_t>(clamped_gen);
         sl.pending.clear();
         sl.raw_generated.clear();
@@ -9397,6 +9398,8 @@ void LlamaEngine::scheduler_loop() const {
                             alive = emit_and_track_token(sl, target_tok, /*is_forced_wrapup=*/false);
                             interrupt_drafts =
                                 !sl.forced_tokens.empty() ||
+                                (!sl.think_closed && req->params.live_control &&
+                                 req->params.live_control->has_pending()) ||
                                 (req->params.rewind_control &&
                                  req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire));
                             if (alive && !interrupt_drafts) {
@@ -9467,6 +9470,8 @@ void LlamaEngine::scheduler_loop() const {
                             alive = emit_and_track_token(sl, draft_tok, /*is_forced_wrapup=*/false);
                             interrupt_drafts =
                                 !sl.forced_tokens.empty() ||
+                                (!sl.think_closed && req->params.live_control &&
+                                 req->params.live_control->has_pending()) ||
                                 (req->params.rewind_control &&
                                  req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire));
                             if (alive && !interrupt_drafts) {

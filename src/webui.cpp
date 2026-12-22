@@ -2027,52 +2027,62 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   const ACT_BRANCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 9v12"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
   const ACT_REGEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
 
+  const LIVE_INTERJECT_PREFIX = '[LIVE USER MESSAGE UPDATE - The user sent a new message while you were thinking. This is now the user\'s active request and overrides the original user message wherever it changes, corrects, or replaces the question: ';
+  const INTERJECT_PREFIXES = [LIVE_INTERJECT_PREFIX, '[User note: '];
+
+  function stripRawInterjectMarkers(s) {
+    return String(s || '').replace(/\[LIVE USER MESSAGE UPDATE - [^\]\r\n]*\]\r?\n?/g, '').trim();
+  }
+
   function splitAssistantInterjections(m) {
     const raw = String((m && m.reasoning) || '');
-    const recorded = (m && Array.isArray(m.interjections))
+    const hasExplicit = Boolean(m && Array.isArray(m.interjections));
+    const recorded = hasExplicit
       ? m.interjections.map(x => String(x || '').trim()).filter(Boolean)
       : [];
     const prefixSegments = [];
     let pos = 0;
     let recIdx = 0;
-    while (pos < raw.length) {
-      let bestIdx = -1;
-      let bestEnd = -1;
-      let bestText = '';
-      if (recIdx < recorded.length) {
+    if (hasExplicit) {
+      while (pos < raw.length && recIdx < recorded.length) {
+        let bestIdx = -1;
+        let bestEnd = -1;
         const expected = recorded[recIdx];
-        const marker = '[User note: ' + expected + ']';
-        const litPos = raw.indexOf(marker, pos);
-        if (litPos !== -1) {
-          bestIdx = litPos;
-          bestEnd = litPos + marker.length;
-          if (raw[bestEnd] === '\r' && raw[bestEnd + 1] === '\n') bestEnd += 2;
-          else if (raw[bestEnd] === '\n') bestEnd += 1;
-          bestText = expected;
-          recIdx += 1;
-        }
-      }
-      if (bestIdx === -1) {
-        const re = /\[User note: ([^\r\n]*)\](?:\r?\n|$)/g;
-        re.lastIndex = pos;
-        const match = re.exec(raw);
-        if (match) {
-          bestIdx = match.index;
-          bestEnd = match.index + match[0].length;
-          bestText = (match[1] || '').trim();
-          if (recIdx < recorded.length && recorded[recIdx] === bestText) {
-            recIdx += 1;
+        for (let pi = 0; pi < INTERJECT_PREFIXES.length; pi++) {
+          const marker = INTERJECT_PREFIXES[pi] + expected + ']';
+          const litPos = raw.indexOf(marker, pos);
+          if (litPos !== -1 && (bestIdx === -1 || litPos < bestIdx)) {
+            bestIdx = litPos;
+            bestEnd = litPos + marker.length;
+            if (raw[bestEnd] === '\r' && raw[bestEnd + 1] === '\n') bestEnd += 2;
+            else if (raw[bestEnd] === '\n') bestEnd += 1;
           }
         }
+        if (bestIdx === -1) break;
+        const before = stripRawInterjectMarkers(raw.slice(pos, bestIdx));
+        prefixSegments.push({think: before, note: expected});
+        recIdx += 1;
+        pos = bestEnd;
       }
-      if (bestIdx === -1) break;
-      const before = raw.slice(pos, bestIdx).trim();
-      if (bestText) {
-        prefixSegments.push({think: before, note: bestText});
+    } else {
+      // Legacy pre-bc43d56 saved sessions without explicit interjections array.
+      const re = /(?:^|\r?\n)\[User note: ([^\r\n]*)\](?:\r?\n|$)/g;
+      let match;
+      while ((match = re.exec(raw)) !== null) {
+        let bestIdx = match.index;
+        while (bestIdx < match.index + match[0].length && (raw[bestIdx] === '\r' || raw[bestIdx] === '\n')) {
+          bestIdx += 1;
+        }
+        const bestEnd = match.index + match[0].length;
+        const bestText = (match[1] || '').trim();
+        if (bestText) {
+          const before = stripRawInterjectMarkers(raw.slice(pos, bestIdx));
+          prefixSegments.push({think: before, note: bestText});
+        }
+        pos = bestEnd;
       }
-      pos = bestEnd;
     }
-    const tailThink = raw.slice(pos).trim();
+    const tailThink = stripRawInterjectMarkers(raw.slice(pos));
     const pendingNotes = recorded.slice(recIdx);
     for (let i = 0; i < pendingNotes.length; i++) {
       prefixSegments.push({think: i === 0 ? tailThink : '', note: pendingNotes[i]});
@@ -2592,8 +2602,23 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     for (let i = th.messages.length - 1; i >= 0; i--) {
       if (th.messages[i] && th.messages[i].role === 'user') { lastUserIdx = i; break; }
     }
+    const fmtInterject = n => '(User follow-up update that overrides conflicting parts of the earlier prompt: ' + n + ')';
+    const appendToLast = (roles, block) => {
+      for (let k = msgs.length - 1; k >= 0; k--) {
+        if (roles.includes(msgs[k].role)) {
+          if (typeof msgs[k].content === 'string') {
+            msgs[k].content = msgs[k].content ? (msgs[k].content + '\n\n' + block) : block;
+          } else if (Array.isArray(msgs[k].content)) {
+            msgs[k].content = msgs[k].content.concat([{type: 'text', text: block}]);
+          }
+          break;
+        }
+      }
+    };
+    let stepInterjectNotes = [];
     th.messages.forEach((m, idx) => {
       if (m.role === 'user') {
+        stepInterjectNotes = [];
         if (Array.isArray(m.images) && m.images.length) {
           const parts = [];
           if (m.content) parts.push({type: 'text', text: m.content});
@@ -2603,23 +2628,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           msgs.push({role: 'user', content: m.content || ''});
         }
       } else if (m.role === 'assistant') {
+        if (stepInterjectNotes.length) {
+          appendToLast(['tool'], stepInterjectNotes.map(fmtInterject).join('\n'));
+          stepInterjectNotes = [];
+        }
         const out = {role: 'assistant', content: m.content || ''};
-        if (idx > lastUserIdx && m.reasoning) {
-          out.reasoning_content = m.reasoning;
+        const ij = splitAssistantInterjections(m);
+        if (idx > lastUserIdx) {
+          if (m.reasoning) out.reasoning_content = m.reasoning;
+          if (ij.allNotes.length) stepInterjectNotes = ij.allNotes.slice();
         } else if (idx < lastUserIdx) {
-          const ij = splitAssistantInterjections(m);
           if (ij.allNotes.length) {
-            const noteText = ij.allNotes.map(n => '[User note: ' + n + ']').join('\n');
-            for (let k = msgs.length - 1; k >= 0; k--) {
-              if (msgs[k].role === 'user' || msgs[k].role === 'tool') {
-                if (typeof msgs[k].content === 'string') {
-                  msgs[k].content = msgs[k].content ? (msgs[k].content + '\n' + noteText) : noteText;
-                } else if (Array.isArray(msgs[k].content)) {
-                  msgs[k].content = msgs[k].content.concat([{type: 'text', text: noteText}]);
-                }
-                break;
-              }
-            }
+            appendToLast(['user', 'tool'], ij.allNotes.map(fmtInterject).join('\n'));
           }
         }
         if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
@@ -2640,6 +2660,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         msgs.push({role: 'assistant', content: m.a.content});
       }
     });
+    if (stepInterjectNotes.length) {
+      appendToLast(['tool'], stepInterjectNotes.map(fmtInterject).join('\n'));
+    }
     return msgs;
   }
 
@@ -2938,11 +2961,15 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           method: 'POST',
           headers: apiHeaders(),
           body: JSON.stringify({request_id: t.requestId || '', text})
-        }).then(r => ({ok: r.ok, target: t})).catch(() => ({ok: false, target: t}))
+        }).then(r => ({ok: r.ok, status: r.status, target: t})).catch(() => ({ok: false, status: 0, target: t}))
       ));
       let anyOk = false;
+      let saw409 = false;
       results.forEach(res => {
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status === 409) saw409 = true;
+          return;
+        }
         anyOk = true;
         if (res.target && res.target.entry) {
           if (!Array.isArray(res.target.entry.interjections)) res.target.entry.interjections = [];
@@ -2953,6 +2980,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         clearPromptInput();
         saveThreads();
         renderMessages(false);
+      } else if (saw409) {
+        showToast('Thinking already finished; wait for the reply to complete.', 'warn');
       }
     } finally {
       interjectInFlight = false;
@@ -2972,7 +3001,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const apiMsgs = buildApiMessages(th);
         const mA = $('arenaModelA').value || modelSelect.value || 'default';
         const mB = $('arenaModelB').value || modelSelect.value || 'default';
-        const entry = {role: 'arena', a: {model: mA, content: '', reasoning: '', meta: 'Streaming…'}, b: {model: mB, content: '', reasoning: '', meta: 'Streaming…'}};
+        const entry = {role: 'arena', a: {model: mA, content: '', reasoning: '', interjections: [], meta: 'Streaming…'}, b: {model: mB, content: '', reasoning: '', interjections: [], meta: 'Streaming…'}};
         th.messages.push(entry);
         renderMessages();
         const a1 = new AbortController(), a2 = new AbortController();
@@ -2999,7 +3028,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           const displayModel = activeLiveFusion
             ? (activeLiveFusion.alias || ('fusion:' + activeLiveFusion.mode))
             : model;
-          const entry = {role: 'assistant', model: displayModel, content: '', reasoning: '', tool_calls: [], meta: 'Streaming…'};
+          const entry = {role: 'assistant', model: displayModel, content: '', reasoning: '', interjections: [], tool_calls: [], meta: 'Streaming…'};
           th.messages.push(entry);
           const ac = new AbortController();
           aborters = [ac];
