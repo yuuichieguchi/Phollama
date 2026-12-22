@@ -630,6 +630,26 @@ bool apply_tier_preset(const std::string& tier,
                        bool moe_cache_aware_explicit,
                        std::string& err_out);
 
+// Disaggregated prefill/decode GPU role assignment plan.
+struct GpuRolePlan {
+    bool disaggregated = false;
+    int32_t prefill_gpu = -1;
+    int32_t decode_gpu = -1;
+    int32_t effective_main_gpu = 0;
+    std::string note;
+};
+
+GpuRolePlan resolve_gpu_role_assignment(int32_t prefill_gpu,
+                                        int32_t decode_gpu,
+                                        int32_t main_gpu,
+                                        const std::vector<int32_t>& gpu_indices,
+                                        int32_t total_gpus);
+
+// Pure invariant helpers for MoE/prefill tuning flags (shared by engine and verification tests).
+int32_t effective_prefill_skip_tail_layers(int32_t requested, int32_t n_layers);
+size_t compute_pinned_arena_budget_bytes(float requested_gib, size_t total_ram_bytes, size_t avail_ram_bytes);
+float compute_adapt_mid_share(float base_share, double occupancy, double hit_rate_ema);
+
 // True for aggressive 2-bit / 1-bit MoE quantization modes that are prone to
 // repetition loops when sampling penalties and min_p are left completely disabled.
 bool is_low_bit_moe_quant(std::string_view moe_quant);

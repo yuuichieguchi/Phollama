@@ -1258,6 +1258,36 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             throw std::runtime_error("Draft model path does not exist: " + opts_.draft_model_path);
         }
     }
+    // Propagate env flags BEFORE ensure_llama_backend() so static CUDA flags observe them.
+    auto set_env_default = [](const char* key, const char* val) {
+        if (std::getenv(key) == nullptr) {
+#ifdef _WIN32
+            _putenv_s(key, val);
+#else
+            ::setenv(key, val, 0);
+#endif
+        }
+    };
+    if (opts_.enable_peer_device) {
+        set_env_default("PHOLLAMA_PEER_DEVICE", "1");
+        set_env_default("GGML_CUDA_P2P", "1");
+    }
+    if (opts_.pipeline_windows > 1) {
+        std::string pw = std::to_string(opts_.pipeline_windows);
+        set_env_default("PHOLLAMA_PIPELINE_WINDOWS", pw.c_str());
+    }
+    if (opts_.moe_adapt_mid) {
+        set_env_default("PHOLLAMA_MOE_ADAPT_MID", "1");
+    }
+    if (opts_.moe_arena_pin_gib > 0.0f) {
+        char pbuf[32];
+        std::snprintf(pbuf, sizeof(pbuf), "%.2f", opts_.moe_arena_pin_gib);
+        set_env_default("PHOLLAMA_MOE_ARENA_PIN_GIB", pbuf);
+    }
+    if (opts_.prefill_skip_tail_layers > 0) {
+        std::string st = std::to_string(opts_.prefill_skip_tail_layers);
+        set_env_default("PHOLLAMA_PREFILL_SKIP_TAIL_LAYERS", st.c_str());
+    }
     ensure_llama_backend(opts_.verbose);
 
     auto is_dflash_draft_model_path = [](const std::string& draft_path) -> bool {
@@ -1316,14 +1346,44 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     llama_lazy_mode resolved_lazy_mode = parse_llama_lazy_mode(opts_.lazy_mode);
 
     // Build Strata-style MoE & custom tensor buffer overrides
+    // On non-Apple discrete GPUs, prefer pinned host RAM (CUDA_Host) up to the pinned arena budget
+    // so MoE expert transfers use async PCIe DMA instead of pageable driver staging.
+    ggml_backend_buffer_type_t moe_offload_buft = ggml_backend_cpu_buffer_type();
+    size_t moe_pinned_layers_budget = 0;
+    ggml_backend_dev_t primary_gpu_dev_early = nullptr;
+    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            primary_gpu_dev_early = dev;
+            break;
+        }
+    }
+#if !defined(__APPLE__)
+    if (primary_gpu_dev_early != nullptr && (opts_.cpu_moe || opts_.n_cpu_moe > 0)) {
+        ggml_backend_buffer_type_t gpu_host_buft = ggml_backend_dev_host_buffer_type(primary_gpu_dev_early);
+        if (gpu_host_buft != nullptr) {
+            uint64_t avail_ram = 0, total_ram = 0;
+            query_system_ram_bytes(avail_ram, total_ram);
+            const size_t pin_budget = compute_pinned_arena_budget_bytes(
+                opts_.moe_arena_pin_gib, static_cast<size_t>(total_ram), static_cast<size_t>(avail_ram));
+            if (pin_budget > 0) {
+                moe_offload_buft = gpu_host_buft;
+                moe_pinned_host_active_ = true;
+                moe_pinned_layers_budget = pin_budget;
+            }
+        }
+    }
+#endif
+    (void) primary_gpu_dev_early;
+    (void) moe_pinned_layers_budget;
     std::vector<std::pair<size_t, ggml_backend_buffer_type_t>> override_specs;
     if (opts_.cpu_moe) {
         owned_override_patterns_.emplace_back(kMoeExpsRegex);
-        override_specs.emplace_back(owned_override_patterns_.size() - 1, ggml_backend_cpu_buffer_type());
+        override_specs.emplace_back(owned_override_patterns_.size() - 1, moe_offload_buft);
     } else if (opts_.n_cpu_moe > 0) {
         for (int32_t il = 0; il < opts_.n_cpu_moe; ++il) {
             owned_override_patterns_.push_back("blk\\." + std::to_string(il) + kMoeExpsRegex);
-            override_specs.emplace_back(owned_override_patterns_.size() - 1, ggml_backend_cpu_buffer_type());
+            override_specs.emplace_back(owned_override_patterns_.size() - 1, moe_offload_buft);
         }
     }
     for (const auto& ov_str : opts_.tensor_buft_overrides) {
@@ -1352,6 +1412,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_backend_dev_t no_gpu_devs[2] = {cpu_dev, nullptr};
 
     const bool is_weight_merge = (opts_.weight_merge_sources.size() >= 2);
+    is_weight_merge_model_ = is_weight_merge;
     const ModelFormat input_fmt = is_weight_merge ? ModelFormat::Unknown : detect_model_format(model_path);
     std::string actual_gguf_path = model_path;
     std::string resolved_ollama_id;
@@ -1539,32 +1600,42 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
     }
 
-    auto set_env_default = [](const char* key, const char* val) {
-        if (std::getenv(key) == nullptr) {
-#ifdef _WIN32
-            _putenv_s(key, val);
-#else
-            ::setenv(key, val, 0);
-#endif
-        }
-    };
     mparams.n_gpu_layers = req_gpu_layers;
+    std::vector<ggml_backend_dev_t> all_gpus_found;
+    GpuRolePlan gpu_role_plan;
     if (req_gpu_layers == 0 && cpu_dev != nullptr) {
         mparams.devices = no_gpu_devs;
     } else if (req_gpu_layers > 0) {
         // Multi-GPU selection and splitting configuration.
-        std::vector<ggml_backend_dev_t> all_gpus;
         for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(di);
             if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                all_gpus.push_back(dev);
+                all_gpus_found.push_back(dev);
             }
         }
-        if (!opts_.gpu_indices.empty()) {
+        gpu_role_plan = resolve_gpu_role_assignment(
+            opts_.prefill_gpu, opts_.decode_gpu, opts_.main_gpu,
+            opts_.gpu_indices, static_cast<int32_t>(all_gpus_found.size()));
+        if (!gpu_role_plan.note.empty() && !is_quiet_log()) {
+            std::fprintf(stderr, "[phollama] %s\n", gpu_role_plan.note.c_str());
+        }
+        effective_prefill_gpu_ = gpu_role_plan.prefill_gpu;
+        effective_decode_gpu_ = gpu_role_plan.decode_gpu;
+
+        if (gpu_role_plan.disaggregated && !is_weight_merge) {
+            gpu_devices_storage_.clear();
+            gpu_devices_storage_.push_back(all_gpus_found[static_cast<size_t>(gpu_role_plan.decode_gpu)]);
+            gpu_devices_storage_.push_back(nullptr);
+            mparams.devices = gpu_devices_storage_.data();
+            prefill_devices_storage_.clear();
+            prefill_devices_storage_.push_back(all_gpus_found[static_cast<size_t>(gpu_role_plan.prefill_gpu)]);
+            prefill_devices_storage_.push_back(nullptr);
+            active_gpu_count_ = 2;
+        } else if (!opts_.gpu_indices.empty()) {
             gpu_devices_storage_.clear();
             for (int32_t idx : opts_.gpu_indices) {
-                if (idx >= 0 && static_cast<size_t>(idx) < all_gpus.size()) {
-                    gpu_devices_storage_.push_back(all_gpus[static_cast<size_t>(idx)]);
+                if (idx >= 0 && static_cast<size_t>(idx) < all_gpus_found.size()) {
+                    gpu_devices_storage_.push_back(all_gpus_found[static_cast<size_t>(idx)]);
                 }
             }
             if (!gpu_devices_storage_.empty()) {
@@ -1573,20 +1644,22 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 mparams.devices = gpu_devices_storage_.data();
             }
         } else {
-            active_gpu_count_ = static_cast<int32_t>(all_gpus.size());
+            active_gpu_count_ = static_cast<int32_t>(all_gpus_found.size());
         }
 
-        if (opts_.split_mode == "none") mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+        if (opts_.split_mode == "none" || gpu_role_plan.disaggregated) mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
         else if (opts_.split_mode == "row") mparams.split_mode = LLAMA_SPLIT_MODE_ROW;
         else mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
 
-        if (opts_.main_gpu >= 0) mparams.main_gpu = opts_.main_gpu;
+        if (gpu_role_plan.effective_main_gpu >= 0) {
+            mparams.main_gpu = gpu_role_plan.disaggregated ? 0 : gpu_role_plan.effective_main_gpu;
+        }
 
         const size_t n_active_gpus = static_cast<size_t>(std::max<int32_t>(1, active_gpu_count_));
-        if (!opts_.tensor_split.empty()) {
+        if (!gpu_role_plan.disaggregated && !opts_.tensor_split.empty()) {
             tensor_split_storage_ = opts_.tensor_split;
             mparams.tensor_split = tensor_split_storage_.data();
-        } else if (!opts_.layer_split_spec.empty() && n_active_gpus > 1) {
+        } else if (!gpu_role_plan.disaggregated && !opts_.layer_split_spec.empty() && n_active_gpus > 1) {
             std::vector<float> fracs;
             std::string lerr;
             int32_t est_layers = 0;
@@ -1604,25 +1677,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 std::fprintf(stderr, "[phollama] Warning: %s\n", lerr.c_str());
             }
         }
-        if (opts_.enable_peer_device) {
-            set_env_default("PHOLLAMA_PEER_DEVICE", "1");
-        }
-        if (opts_.pipeline_windows > 1) {
-            std::string pw = std::to_string(opts_.pipeline_windows);
-            set_env_default("PHOLLAMA_PIPELINE_WINDOWS", pw.c_str());
-        }
-    }
-    if (opts_.moe_adapt_mid) {
-        set_env_default("PHOLLAMA_MOE_ADAPT_MID", "1");
-    }
-    if (opts_.moe_arena_pin_gib > 0.0f) {
-        char pbuf[32];
-        std::snprintf(pbuf, sizeof(pbuf), "%.2f", opts_.moe_arena_pin_gib);
-        set_env_default("PHOLLAMA_MOE_ARENA_PIN_GIB", pbuf);
-    }
-    if (opts_.prefill_skip_tail_layers > 0) {
-        std::string st = std::to_string(opts_.prefill_skip_tail_layers);
-        set_env_default("PHOLLAMA_PREFILL_SKIP_TAIL_LAYERS", st.c_str());
     }
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
@@ -1664,6 +1718,19 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     model_ = load_model_with_params(mparams);
+    if (!model_ && moe_pinned_host_active_) {
+        // Fallback to pageable CPU buffer if CUDA_Host registration failed or exceeded host limits
+        moe_pinned_host_active_ = false;
+        for (auto& ov : tbo_list) {
+            if (ov.buft == moe_offload_buft) {
+                ov.buft = ggml_backend_cpu_buffer_type();
+            }
+        }
+        if (!is_quiet_log()) {
+            std::fprintf(stderr, "[phollama] Warning: pinned host MoE allocation failed; retrying with pageable CPU RAM.\n");
+        }
+        model_ = load_model_with_params(mparams);
+    }
     if (!model_ && resolved_load_mode != LLAMA_LOAD_MODE_NONE) {
         // Fallback if Direct I/O or mlock was denied by OS limits
         mparams.load_mode = opts_.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
@@ -2780,11 +2847,86 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             extra["kv_spill_dir"] = opts_.kv_spill_dir;
         }
 
-        // MoE co-activation tracker (.phca persistence)
-        if (opts_.moe_coactivation_prefetch && moe_offload_active_) {
+        // MoE co-activation tracker (.phca persistence + hot-path callback wiring + cold-start seeding)
+        if (opts_.moe_coactivation_prefetch &&
+            (moe_offload_active_ || effective_moe_cache_bytes_ > 0 || llama_has_ext_moe_cache(ctx_))) {
             coactivation_tracker_ = std::make_unique<MoeCoactivationTracker>();
             if (!opts_.moe_coactivation_path.empty()) {
                 coactivation_tracker_->load_from_file(opts_.moe_coactivation_path);
+            }
+            llama_moe_coactivation_callbacks cbs{};
+            cbs.on_layer_selection = [](int32_t layer, const int32_t* ids, size_t n_ids, int32_t n_used, void* ud) {
+                if (layer < 0 || !ud) return;
+                static_cast<MoeCoactivationTracker*>(ud)->record_layer_selection_batch(
+                    static_cast<uint32_t>(layer), ids, n_ids, n_used);
+            };
+            cbs.predict_experts = [](int32_t /*prev_layer*/, int32_t next_layer,
+                                     const int32_t* prev_ids, size_t n_prev_ids,
+                                     int32_t* out_experts, size_t max_out, void* ud) -> size_t {
+                if (next_layer < 0 || !prev_ids || !out_experts || max_out == 0 || !ud) return 0;
+                std::vector<uint32_t> prev;
+                prev.reserve(std::min<size_t>(n_prev_ids, 64u));
+                for (size_t i = 0; i < n_prev_ids && prev.size() < 64u; ++i) {
+                    if (prev_ids[i] >= 0) prev.push_back(static_cast<uint32_t>(prev_ids[i]));
+                }
+                auto preds = static_cast<MoeCoactivationTracker*>(ud)->predict_next_layer(
+                    static_cast<uint32_t>(next_layer), prev, max_out);
+                for (size_t i = 0; i < preds.size() && i < max_out; ++i) {
+                    out_experts[i] = static_cast<int32_t>(preds[i]);
+                }
+                return std::min(preds.size(), max_out);
+            };
+            cbs.seed_hot_experts = [](int32_t layer, int32_t* out_experts, size_t max_out, void* ud) -> size_t {
+                if (layer < 0 || !out_experts || max_out == 0 || !ud) return 0;
+                auto hot = static_cast<MoeCoactivationTracker*>(ud)->seed_hot_experts(
+                    static_cast<uint32_t>(layer), max_out);
+                for (size_t i = 0; i < hot.size() && i < max_out; ++i) {
+                    out_experts[i] = static_cast<int32_t>(hot[i]);
+                }
+                return std::min(hot.size(), max_out);
+            };
+            cbs.user_data = coactivation_tracker_.get();
+            llama_set_moe_coactivation_callbacks(ctx_, &cbs);
+            if (coactivation_tracker_->total_observations() > 0) {
+                moe_coactivation_seeded_ = llama_moe_cache_seed_from_coactivation(ctx_);
+            }
+        }
+
+        // Disaggregated prefill GPU context (--prefill-gpu <p> --decode-gpu <d>, p != d)
+        if (gpu_role_plan.disaggregated && !prefill_devices_storage_.empty() &&
+            !is_weight_merge && !mtp_ctx_ && !draft_is_dflash_family_ && req_gpu_layers > 0) {
+            llama_model_params pm = mparams;
+            pm.devices = prefill_devices_storage_.data();
+            pm.split_mode = LLAMA_SPLIT_MODE_NONE;
+            pm.main_gpu = 0;
+            pm.tensor_split = nullptr;
+            pm.load_mtp = false;
+            prefill_model_ = load_model_with_params(pm);
+            if (prefill_model_) {
+                llama_context_params pcp = make_ctx_params(
+                    per_slot_ctx, target_batch,
+                    std::max<uint32_t>(target_batch, std::min<uint32_t>(per_slot_ctx, 32768u)),
+                    opts_.flash_attn, true, active_tk, active_tv, active_moe_bytes, 0);
+                pcp.n_seq_max = 1;
+                prefill_ctx_ = llama_init_from_model(prefill_model_, pcp);
+            }
+            if (prefill_ctx_) {
+                prefill_decode_disaggregated_ = true;
+                if (!is_quiet_log()) {
+                    std::fprintf(stderr,
+                        "[phollama] Disaggregated prefill/decode enabled: prefill=GPU%d, decode=GPU%d\n",
+                        gpu_role_plan.prefill_gpu, gpu_role_plan.decode_gpu);
+                }
+            } else {
+                if (prefill_model_) {
+                    llama_model_free(prefill_model_);
+                    prefill_model_ = nullptr;
+                }
+                if (!is_quiet_log()) {
+                    std::fprintf(stderr,
+                        "[phollama] Warning: failed to allocate disaggregated prefill context on GPU%d; using unified context on GPU%d.\n",
+                        gpu_role_plan.prefill_gpu, gpu_role_plan.decode_gpu);
+                }
             }
         }
 
@@ -2837,8 +2979,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 #endif
         extra["active_gpu_count"] = static_cast<int64_t>(std::max<int32_t>(1, active_gpu_count_));
         extra["split_mode"] = opts_.split_mode;
+        extra["peer_device"] = opts_.enable_peer_device;
+        extra["pipeline_windows"] = static_cast<int64_t>(opts_.pipeline_windows);
+        extra["prefill_gpu"] = static_cast<int64_t>(effective_prefill_gpu_);
+        extra["decode_gpu"] = static_cast<int64_t>(effective_decode_gpu_);
+        extra["prefill_decode_disaggregated"] = prefill_decode_disaggregated_;
         extra["moe_adapt_mid"] = opts_.moe_adapt_mid;
-        extra["prefill_skip_tail_layers"] = static_cast<int64_t>(opts_.prefill_skip_tail_layers);
+        extra["moe_arena_pin_gib"] = static_cast<double>(opts_.moe_arena_pin_gib);
+        extra["moe_pinned_host_active"] = moe_pinned_host_active_;
+        extra["moe_coactivation_active"] = (coactivation_tracker_ != nullptr);
+        extra["moe_coactivation_seeded"] = static_cast<int64_t>(moe_coactivation_seeded_);
+        extra["prefill_skip_tail_layers"] = static_cast<int64_t>(effective_prefill_skip_tail_layers(static_cast<int32_t>(opts_.prefill_skip_tail_layers), n_layer_));
     }
 
     metadata_.extra_details = std::move(extra);
@@ -2878,9 +3029,24 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         std::lock_guard<std::mutex> tl(telemetry_mutex_);
         live_telemetry_.model_name = metadata_.model_name;
         live_telemetry_.architecture = metadata_.architecture;
-        live_telemetry_.backend = (effective_gpu_layers_ > 0 && llama_supports_gpu_offload())
-                                      ? "Metal + llama.cpp"
-                                      : "CPU + llama.cpp";
+        live_telemetry_.backend = [&]() -> const char* {
+            if (!(effective_gpu_layers_ > 0 && llama_supports_gpu_offload())) {
+                return "CPU + llama.cpp";
+            }
+#if defined(PHOLLAMA_HAS_CUDA)
+            return "CUDA + llama.cpp";
+#elif defined(__APPLE__)
+            return "Metal + llama.cpp";
+#elif defined(PHOLLAMA_HAS_HIP)
+            return "ROCm + llama.cpp";
+#elif defined(PHOLLAMA_HAS_SYCL)
+            return "SYCL + llama.cpp";
+#elif defined(PHOLLAMA_HAS_VULKAN)
+            return "Vulkan + llama.cpp";
+#else
+            return "GPU + llama.cpp";
+#endif
+        }();
         live_telemetry_.quantization = metadata_.quantization;
         live_telemetry_.is_photon = false;
         live_telemetry_.n_slots = n_slots_;
@@ -2956,6 +3122,17 @@ LlamaEngine::~LlamaEngine() {
     if (draft_model_) {
         llama_model_free(draft_model_);
         draft_model_ = nullptr;
+    }
+    if (ctx_) {
+        llama_set_moe_coactivation_callbacks(ctx_, nullptr);
+    }
+    if (prefill_ctx_) {
+        llama_free(prefill_ctx_);
+        prefill_ctx_ = nullptr;
+    }
+    if (prefill_model_) {
+        llama_model_free(prefill_model_);
+        prefill_model_ = nullptr;
     }
     if (coactivation_tracker_ && !opts_.moe_coactivation_path.empty()) {
         coactivation_tracker_->save_to_file(opts_.moe_coactivation_path);
@@ -8459,6 +8636,123 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         // 2. Fill remaining batch budget with prefill tokens from prefilling slots
+        // When disaggregated --prefill-gpu / --decode-gpu is active, execute prompt prefill on prefill_ctx_
+        // and transfer sequence KV/recurrent state into ctx_ (decode GPU).
+        const size_t disagg_min_tokens = []() -> size_t {
+            const char* e = std::getenv("PHOLLAMA_PREFILL_DISAGG_MIN_TOKENS");
+            return (e && *e) ? static_cast<size_t>(std::max(1, std::atoi(e))) : 32u;
+        }();
+        for (size_t i = 0; !ran_soft_batch && i < slots_.size() && batch_count == 0; ++i) {
+            Slot& sl = slots_[i];
+            if (!sl.req || sl.prefill_done) continue;
+            if (!prefill_decode_disaggregated_ || !prefill_ctx_ || is_weight_merge_model_ ||
+                mtp_ctx_ || draft_is_dflash_family_ || sl.req->capture_logits_only ||
+                !sl.forced_tokens.empty()) {
+                continue;
+            }
+            const size_t rem_prompt = sl.req->prompt.size() - sl.prompt_cursor;
+            if (rem_prompt < disagg_min_tokens) continue;
+
+            const auto t_pf0 = std::chrono::steady_clock::now();
+            llama_memory_t pmem = llama_get_memory(prefill_ctx_);
+            if (pmem) {
+                llama_memory_seq_rm(pmem, 0, -1, -1);
+            }
+            bool xfer_ok = true;
+            if (sl.prompt_cursor > 0) {
+                const size_t src_sz = llama_state_seq_get_size(ctx_, sl.seq_id);
+                if (src_sz > 0) {
+                    std::vector<uint8_t> buf(src_sz);
+                    if (llama_state_seq_get_data(ctx_, buf.data(), src_sz, sl.seq_id) == src_sz) {
+                        xfer_ok = (llama_state_seq_set_data(prefill_ctx_, buf.data(), src_sz, 0) > 0);
+                    } else {
+                        xfer_ok = false;
+                    }
+                } else {
+                    xfer_ok = false;
+                }
+            }
+            if (!xfer_ok) continue;
+
+            // Prefill remaining prompt on prefill GPU (seq_id = 0)
+            size_t cursor = sl.prompt_cursor;
+            bool pf_ok = true;
+            int32_t last_bidx = -1;
+            llama_batch_ext* pbatch = llama_batch_ext_init(prefill_ctx_);
+            while (cursor < sl.req->prompt.size() && pf_ok && !abort_requested_.load(std::memory_order_acquire)) {
+                const size_t chunk = std::min(sl.req->prompt.size() - cursor, static_cast<size_t>(n_batch_));
+                llama_batch_ext_clear(pbatch);
+                for (size_t j = 0; j < chunk; ++j) {
+                    const size_t p_idx = cursor + j;
+                    const int32_t bidx = llama_batch_ext_add_token(pbatch, 0, static_cast<llama_token>(sl.req->prompt[p_idx]));
+                    if (bidx < 0) { pf_ok = false; break; }
+                    llama_pos pos_arr[4] = {static_cast<llama_pos>(p_idx), static_cast<llama_pos>(p_idx), static_cast<llama_pos>(p_idx), 0};
+                    llama_batch_ext_set_pos(pbatch, bidx, pos_arr);
+                    const bool is_last = (p_idx + 1 == sl.req->prompt.size());
+                    llama_batch_ext_set_output_logits(pbatch, bidx, is_last);
+                    if (is_last) last_bidx = bidx;
+                }
+                if (!pf_ok) break;
+                if (llama_process(prefill_ctx_, LLAMA_PROCESS_TYPE_DECODE, pbatch) != 0) {
+                    pf_ok = false;
+                    break;
+                }
+                cursor += chunk;
+            }
+            if (pf_ok) {
+                llama_synchronize(prefill_ctx_);
+                const int32_t n_vocab_p = llama_vocab_n_tokens(vocab_);
+                const float* raw_logits = (last_bidx >= 0) ? llama_get_logits_ith(prefill_ctx_, last_bidx) : nullptr;
+                llama_token next_id = 0;
+                if (raw_logits && n_vocab_p > 0) {
+                    const llama_token slot_sup_tid =
+                        (has_think_tid && sl.suppress_think_open) ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
+                    if (sl.req->params.temperature <= 0.0f && !has_stateful_filters(sl.req->params)) {
+                        next_id = fast_greedy_argmax(raw_logits, n_vocab_p, slot_sup_tid);
+                        llama_sampler_accept(sl.sampler, next_id);
+                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
+                    } else {
+                        next_id = llama_sampler_sample(sl.sampler, prefill_ctx_, last_bidx);
+                        if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
+                    }
+                } else {
+                    pf_ok = false;
+                }
+                if (pf_ok) {
+                    const size_t st_sz = llama_state_seq_get_size(prefill_ctx_, 0);
+                    std::vector<uint8_t> st_buf(st_sz);
+                    const bool got_state = (st_sz > 0 && llama_state_seq_get_data(prefill_ctx_, st_buf.data(), st_sz, 0) == st_sz);
+                    if (got_state) {
+                        llama_memory_t dmem = llama_get_memory(ctx_);
+                        if (dmem) llama_memory_seq_rm(dmem, sl.seq_id, -1, -1);
+                        pf_ok = (llama_state_seq_set_data(ctx_, st_buf.data(), st_sz, sl.seq_id) > 0);
+                    } else {
+                        pf_ok = false;
+                    }
+                }
+                if (pf_ok) {
+                    prefill_disagg_transfers_++;
+                    prefill_disagg_tokens_ += rem_prompt;
+                    std::lock_guard<std::mutex> lock(sched_mutex_);
+                    sl.prompt_cursor = sl.req->prompt.size();
+                    sl.n_pos = sl.req->prompt.size();
+                    if (opts_.enable_prefix_cache) {
+                        sl.cached_tokens = sl.req->prompt;
+                    }
+                    sl.prefill_done = true;
+                    sl.req->result.stats.prefill_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+                    const bool alive = emit_and_track_token(sl, next_id, /*is_forced_wrapup=*/false, /*from_prefill=*/true);
+                    if (alive) {
+                        sl.t_after_prefill = std::chrono::steady_clock::now();
+                        sl.has_next_token = true;
+                        sl.next_token = next_id;
+                    }
+                }
+            }
+            llama_batch_ext_free(pbatch);
+        }
+
         for (size_t i = 0; !ran_soft_batch && i < slots_.size() && batch_count < n_batch_; ++i) {
             Slot& sl = slots_[i];
             if (!sl.req || sl.prefill_done) continue;
@@ -9846,6 +10140,19 @@ std::string LlamaEngine::inspect_report() const {
         << "Multi-GPU Layout   : gpus=" << std::max<int32_t>(1, active_gpu_count_)
         << ", split_mode=" << opts_.split_mode
         << (opts_.layer_split_spec.empty() ? "" : (", layer_split=" + opts_.layer_split_spec))
+        << (opts_.enable_peer_device ? ", peer_device=on" : "")
+        << (opts_.pipeline_windows > 1 ? (", pipeline_windows=" + std::to_string(opts_.pipeline_windows)) : "")
+        << (prefill_decode_disaggregated_
+                ? (", disaggregated=prefill:GPU" + std::to_string(effective_prefill_gpu_) +
+                   "/decode:GPU" + std::to_string(effective_decode_gpu_) +
+                   " (xfers=" + std::to_string(prefill_disagg_transfers_) + ")")
+                : "")
+        << "\n"
+        << "MoE Host / Coact   : pinned_host=" << (moe_pinned_host_active_ ? "on" : "off")
+        << ", adapt_mid=" << (opts_.moe_adapt_mid ? "on" : "off")
+        << ", arena_pin_gib=" << opts_.moe_arena_pin_gib
+        << ", prefill_skip_tail=" << effective_prefill_skip_tail_layers(static_cast<int32_t>(opts_.prefill_skip_tail_layers), n_layer_)
+        << ", coactivation=" << (coactivation_tracker_ ? ("on (seeded=" + std::to_string(moe_coactivation_seeded_) + ")") : "off")
         << "\n"
         << "KV Spill Store     : " << (kv_spill_store_ ? kv_spill_store_->spill_dir() : "disabled")
         << "\n\n";

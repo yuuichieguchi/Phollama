@@ -324,10 +324,21 @@ private:
     // Persistent storage for tensor_buft_overrides regex patterns (must outlive model load)
     std::vector<std::string> owned_override_patterns_;
     std::vector<ggml_backend_dev_t> gpu_devices_storage_;
+    std::vector<ggml_backend_dev_t> prefill_devices_storage_;
     std::vector<float> tensor_split_storage_;
     std::string resolved_mmproj_path_;
     bool vision_use_gpu_ = true;
     int32_t active_gpu_count_ = 0;
+    llama_model* prefill_model_ = nullptr;
+    mutable llama_context* prefill_ctx_ = nullptr;
+    bool prefill_decode_disaggregated_ = false;
+    int32_t effective_prefill_gpu_ = -1;
+    int32_t effective_decode_gpu_ = -1;
+    mutable uint64_t prefill_disagg_transfers_ = 0;
+    mutable uint64_t prefill_disagg_tokens_ = 0;
+    bool moe_pinned_host_active_ = false;
+    bool is_weight_merge_model_ = false;
+    size_t moe_coactivation_seeded_ = 0;
 
 #if defined(PHOLLAMA_HAS_MTMD)
     mutable mtmd_context* mtmd_ctx_ = nullptr;

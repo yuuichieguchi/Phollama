@@ -125,6 +125,92 @@ void MoeCoactivationTracker::record_layer_selection(uint32_t layer,
     last_experts_ = active_experts;
 }
 
+void MoeCoactivationTracker::record_layer_selection_batch(uint32_t layer,
+                                                          const int32_t* ids,
+                                                          size_t n_ids,
+                                                          int32_t n_used) {
+    if (!ids || n_ids == 0 || n_used <= 0) return;
+    const size_t k = static_cast<size_t>(n_used);
+    const size_t n_tok = n_ids / k;
+    if (n_tok == 0) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    LayerState& st = layers_[layer];
+    for (size_t t = 0; t < n_tok; ++t) {
+        const int32_t* row = ids + t * k;
+        ++total_obs_;
+        if ((total_obs_ % 256u) == 0u) {
+            decay_and_prune_locked(st);
+        }
+        for (size_t i = 0; i < k; ++i) {
+            if (row[i] < 0) continue;
+            const uint32_t e = static_cast<uint32_t>(row[i]);
+            st.freq[e] += 1.0f;
+            for (size_t j = i + 1; j < k; ++j) {
+                if (row[j] < 0 || row[i] == row[j]) continue;
+                st.intra_edges[make_pair_key_unordered(e, static_cast<uint32_t>(row[j]))] += 1.0f;
+            }
+        }
+        if (last_layer_ + 1 == layer && !last_experts_.empty()) {
+            for (uint32_t pe : last_experts_) {
+                for (size_t i = 0; i < k; ++i) {
+                    if (row[i] < 0) continue;
+                    st.cross_edges[make_pair_key_ordered(pe, static_cast<uint32_t>(row[i]))] += 1.0f;
+                }
+            }
+        }
+        last_experts_.clear();
+        last_experts_.reserve(k);
+        for (size_t i = 0; i < k; ++i) {
+            if (row[i] >= 0) last_experts_.push_back(static_cast<uint32_t>(row[i]));
+        }
+        last_layer_ = layer;
+    }
+}
+
+std::vector<uint32_t> MoeCoactivationTracker::predict_next_layer(
+    uint32_t next_layer,
+    const std::vector<uint32_t>& prev_layer_active_experts,
+    size_t budget) const {
+    if (budget == 0) return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = layers_.find(next_layer);
+    if (it == layers_.end()) return {};
+    const LayerState& st = it->second;
+
+    std::unordered_set<uint32_t> prev_set(prev_layer_active_experts.begin(), prev_layer_active_experts.end());
+    std::unordered_map<uint32_t, float> scores;
+    if (!prev_set.empty()) {
+        for (const auto& [key, w] : st.cross_edges) {
+            uint32_t pe = static_cast<uint32_t>(key >> 32);
+            uint32_t ne = static_cast<uint32_t>(key & 0xFFFFFFFFu);
+            if (prev_set.count(pe) > 0) {
+                scores[ne] += w;
+            }
+        }
+    }
+    if (scores.size() < budget) {
+        for (const auto& [e, f] : st.freq) {
+            if (scores.count(e) == 0) {
+                scores[e] = f * 0.01f;
+            }
+        }
+    }
+
+    std::vector<std::pair<uint32_t, float>> ranked(scores.begin(), scores.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+
+    std::vector<uint32_t> out;
+    out.reserve(std::min(budget, ranked.size()));
+    for (size_t i = 0; i < std::min(budget, ranked.size()); ++i) {
+        out.push_back(ranked[i].first);
+    }
+    return out;
+}
+
 std::vector<uint32_t> MoeCoactivationTracker::predict_coactivated(
     uint32_t layer,
     const std::vector<uint32_t>& active_experts,
@@ -337,34 +423,81 @@ bool read_file_batch_async_or_pread(const std::string& path,
         return false;
     }
 #if defined(__linux__) && defined(PHOLLAMA_HAS_IO_URING)
+    constexpr unsigned kRingDepth = 64u;
     struct io_uring ring{};
-    if (io_uring_queue_init(std::max<unsigned>(8, static_cast<unsigned>(items.size())), &ring, 0) == 0) {
-        for (size_t i = 0; i < items.size(); ++i) {
-            struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-            if (!sqe) break;
-            io_uring_prep_read(sqe, fd, items[i].dst, static_cast<unsigned>(items[i].length),
-                               static_cast<__u64>(items[i].offset));
-            io_uring_sqe_set_data64(sqe, static_cast<__u64>(i));
-        }
-        io_uring_submit(&ring);
-        for (size_t completed = 0; completed < items.size(); ++completed) {
-            struct io_uring_cqe* cqe = nullptr;
-            if (io_uring_wait_cqe(&ring, &cqe) == 0 && cqe) {
-                size_t idx = static_cast<size_t>(io_uring_cqe_get_data64(cqe));
-                if (idx < items.size()) items[idx].bytes_read = static_cast<int64_t>(cqe->res);
-                io_uring_cqe_seen(&ring, cqe);
+    if (io_uring_queue_init(kRingDepth, &ring, 0) == 0) {
+        bool ok = true;
+        size_t base = 0;
+        while (base < items.size()) {
+            const size_t cnt = std::min<size_t>(kRingDepth, items.size() - base);
+            size_t submitted = 0;
+            for (size_t k = 0; k < cnt; ++k) {
+                struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                if (!sqe) break;
+                const size_t idx = base + k;
+                io_uring_prep_read(sqe, fd, items[idx].dst, static_cast<unsigned>(items[idx].length),
+                                   static_cast<__u64>(items[idx].offset));
+                io_uring_sqe_set_data64(sqe, static_cast<__u64>(idx));
+                ++submitted;
             }
+            if (submitted == 0) {
+                ok = false;
+                break;
+            }
+            io_uring_submit(&ring);
+            for (size_t completed = 0; completed < submitted; ++completed) {
+                struct io_uring_cqe* cqe = nullptr;
+                if (io_uring_wait_cqe(&ring, &cqe) == 0 && cqe) {
+                    size_t idx = static_cast<size_t>(io_uring_cqe_get_data64(cqe));
+                    int32_t res = cqe->res;
+                    io_uring_cqe_seen(&ring, cqe);
+                    if (idx < items.size()) {
+                        if (res == static_cast<int32_t>(items[idx].length)) {
+                            items[idx].bytes_read = static_cast<int64_t>(res);
+                        } else if (res >= 0 && static_cast<size_t>(res) < items[idx].length) {
+                            // Complete any short read cleanly via pread loop
+                            size_t done = static_cast<size_t>(res);
+                            uint8_t* dst = static_cast<uint8_t*>(items[idx].dst);
+                            while (done < items[idx].length) {
+                                ssize_t nr = ::pread(fd, dst + done, items[idx].length - done,
+                                                     static_cast<off_t>(items[idx].offset + done));
+                                if (nr < 0 && errno == EINTR) continue;
+                                if (nr <= 0) break;
+                                done += static_cast<size_t>(nr);
+                            }
+                            items[idx].bytes_read = static_cast<int64_t>(done);
+                        } else {
+                            items[idx].bytes_read = static_cast<int64_t>(res);
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            base += submitted;
         }
         io_uring_queue_exit(&ring);
         ::close(fd);
-        return true;
+        if (!ok && err_out) *err_out = "io_uring read failed on: " + path;
+        return ok;
     }
 #endif
     bool ok = true;
     for (auto& it : items) {
-        ssize_t nr = ::pread(fd, it.dst, it.length, static_cast<off_t>(it.offset));
-        it.bytes_read = static_cast<int64_t>(nr);
-        if (nr < 0) ok = false;
+        size_t done = 0;
+        uint8_t* dst = static_cast<uint8_t*>(it.dst);
+        bool item_err = false;
+        while (done < it.length) {
+            ssize_t nr = ::pread(fd, dst + done, it.length - done, static_cast<off_t>(it.offset + done));
+            if (nr < 0 && errno == EINTR) continue;
+            if (nr < 0) {
+                item_err = true;
+                break;
+            }
+            if (nr == 0) break;
+            done += static_cast<size_t>(nr);
+        }
+        it.bytes_read = item_err ? -1 : static_cast<int64_t>(done);
+        if (item_err) ok = false;
     }
     ::close(fd);
     if (!ok && err_out) *err_out = "pread failed on: " + path;

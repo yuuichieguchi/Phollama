@@ -19,11 +19,20 @@ public:
     // Record the active top-K experts selected for one token at `layer`.
     void record_layer_selection(uint32_t layer, const std::vector<uint32_t>& active_experts);
 
+    // Record a batch of token selections (flattened [n_tokens, n_used]) from the MoE cache hot path.
+    void record_layer_selection_batch(uint32_t layer, const int32_t* ids, size_t n_ids, int32_t n_used);
+
     // Predict co-activated experts for `layer` given currently selected experts (intra-layer)
     // and optional transitions from `layer - 1` (cross-layer).
     std::vector<uint32_t> predict_coactivated(uint32_t layer,
                                               const std::vector<uint32_t>& active_experts,
                                               size_t budget) const;
+
+    // Predict experts likely to activate in `next_layer` given `prev_layer_active_experts`
+    // using decayed cross-layer transition edges plus frequency tie-breaking.
+    std::vector<uint32_t> predict_next_layer(uint32_t next_layer,
+                                             const std::vector<uint32_t>& prev_layer_active_experts,
+                                             size_t budget) const;
 
     // Return globally hottest experts for `layer` ordered by decayed activation score.
     std::vector<uint32_t> seed_hot_experts(uint32_t layer, size_t budget) const;

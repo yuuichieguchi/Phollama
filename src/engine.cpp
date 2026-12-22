@@ -686,6 +686,100 @@ bool apply_tier_preset(const std::string& tier,
     return false;
 }
 
+GpuRolePlan resolve_gpu_role_assignment(int32_t prefill_gpu,
+                                        int32_t decode_gpu,
+                                        int32_t main_gpu,
+                                        const std::vector<int32_t>& gpu_indices,
+                                        int32_t total_gpus) {
+    GpuRolePlan plan;
+    plan.effective_main_gpu = (main_gpu >= 0) ? main_gpu : 0;
+    if (total_gpus <= 0) {
+        if (prefill_gpu >= 0 || decode_gpu >= 0) {
+            plan.note = "No GPUs detected; ignoring --prefill-gpu/--decode-gpu.";
+        }
+        return plan;
+    }
+
+    auto valid_idx = [&](int32_t idx) -> bool {
+        if (idx < 0 || idx >= total_gpus) return false;
+        if (!gpu_indices.empty()) {
+            return std::find(gpu_indices.begin(), gpu_indices.end(), idx) != gpu_indices.end();
+        }
+        return true;
+    };
+
+    const bool has_p = (prefill_gpu >= 0);
+    const bool has_d = (decode_gpu >= 0);
+    if (!has_p && !has_d) {
+        return plan;
+    }
+    if (has_p && !valid_idx(prefill_gpu)) {
+        plan.note = "Invalid --prefill-gpu index " + std::to_string(prefill_gpu) + "; falling back to default GPU.";
+        prefill_gpu = -1;
+    }
+    if (has_d && !valid_idx(decode_gpu)) {
+        plan.note = "Invalid --decode-gpu index " + std::to_string(decode_gpu) + "; falling back to default GPU.";
+        decode_gpu = -1;
+    }
+    if (prefill_gpu >= 0 && decode_gpu >= 0 && prefill_gpu != decode_gpu) {
+        plan.disaggregated = true;
+        plan.prefill_gpu = prefill_gpu;
+        plan.decode_gpu = decode_gpu;
+        plan.effective_main_gpu = decode_gpu;
+        return plan;
+    }
+    if (decode_gpu >= 0) {
+        plan.prefill_gpu = decode_gpu;
+        plan.decode_gpu = decode_gpu;
+        plan.effective_main_gpu = decode_gpu;
+        if (prefill_gpu == decode_gpu) {
+            plan.note = "prefill-gpu and decode-gpu are identical; running unified context on GPU " +
+                        std::to_string(decode_gpu) + ".";
+        }
+        return plan;
+    }
+    if (prefill_gpu >= 0) {
+        plan.prefill_gpu = prefill_gpu;
+        plan.decode_gpu = prefill_gpu;
+        plan.effective_main_gpu = prefill_gpu;
+        return plan;
+    }
+    return plan;
+}
+
+int32_t effective_prefill_skip_tail_layers(int32_t requested, int32_t n_layers) {
+    if (requested <= 0 || n_layers < 4) return 0;
+    return std::min<int32_t>(requested, n_layers / 4);
+}
+
+size_t compute_pinned_arena_budget_bytes(float requested_gib, size_t total_ram_bytes, size_t avail_ram_bytes) {
+    constexpr size_t kMarginBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    const size_t max_total = (total_ram_bytes > kMarginBytes) ? (total_ram_bytes - kMarginBytes) : 0;
+    const size_t max_avail = (avail_ram_bytes > kMarginBytes) ? (avail_ram_bytes - kMarginBytes) : 0;
+    if (requested_gib > 0.0f) {
+        const size_t req_bytes = static_cast<size_t>(static_cast<double>(requested_gib) * 1024.0 * 1024.0 * 1024.0);
+        return std::min(req_bytes, std::min(max_total, max_avail));
+    }
+    const size_t half_total = (total_ram_bytes / 2ULL > kMarginBytes) ? (total_ram_bytes / 2ULL - kMarginBytes) : 0;
+    return std::min(half_total, max_avail);
+}
+
+float compute_adapt_mid_share(float base_share, double occupancy, double hit_rate_ema) {
+    const float clamped_base = std::clamp(base_share, 0.0f, 1.0f);
+    if (occupancy < 0.15 || occupancy > 0.65) {
+        return clamped_base;
+    }
+    double eff = static_cast<double>(clamped_base);
+    if (hit_rate_ema < 0.55) {
+        const double boost = std::min(0.20, (0.55 - hit_rate_ema) * 0.8);
+        eff = std::clamp(eff + boost, 0.15, 0.85);
+    } else if (hit_rate_ema > 0.82) {
+        const double drop = std::min(0.15, (hit_rate_ema - 0.82) * 0.8);
+        eff = std::clamp(eff - drop, 0.15, 0.85);
+    }
+    return static_cast<float>(eff);
+}
+
 bool is_low_bit_moe_quant(std::string_view moe_quant) {
     size_t b = 0;
     size_t e = moe_quant.size();

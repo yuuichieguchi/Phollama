@@ -6224,7 +6224,13 @@ void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
     }
 
     // 6. Metal vs CPU Q2_K MUL_MAT & MUL_MAT_ID (nb == 2 specialized + nb == 8 paths)
-    if (gpu_dev != nullptr) {
+    const char* metal_test_gpu_name = (gpu_dev != nullptr) ? ggml_backend_dev_name(gpu_dev) : nullptr;
+    const bool metal_test_is_metal = metal_test_gpu_name != nullptr && std::strstr(metal_test_gpu_name, "MTL") != nullptr;
+    if (gpu_dev != nullptr && !metal_test_is_metal) {
+        std::printf("  (GPU backend '%s' is not Metal; skipping Metal-specific custom kernel checks)\n",
+                    metal_test_gpu_name ? metal_test_gpu_name : "unknown");
+    }
+    if (metal_test_is_metal) {
         ggml_backend_t cpu_be = ggml_backend_dev_init(cpu_dev, nullptr);
         ggml_backend_t gpu_be = ggml_backend_dev_init(gpu_dev, nullptr);
         CHECK(cpu_be != nullptr && gpu_be != nullptr);
@@ -11521,6 +11527,7 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 
 #include "test_f2_f3_f8.inc"
 #include "test_f4_f5_f6_f7_f9.inc"
+#include "test_cuda_moe_and_flags.inc"
 
 } // namespace
 
@@ -13078,6 +13085,7 @@ int main(int argc, char** argv) {
 
     test_decode_tps_excludes_prefill_first_token(tmp_dir);
     run_all_f4_f5_f6_f7_f9_tests(tmp_dir);
+    run_all_cuda_moe_and_flags_tests(tmp_dir, argc >= 2 ? argv[1] : "");
 
     // Comprehensive verification of the new clean-room feature suite
     {
