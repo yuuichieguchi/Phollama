@@ -50,6 +50,7 @@ struct ServerConfig {
     std::string api_key;                   // Optional Bearer / x-api-key authentication token (empty = disabled)
     std::string cors_origin;               // Optional explicit CORS origin (empty = CORS headers disabled)
     bool enable_webui = true;              // Serve embedded Phollama Web UI at GET / and GET /ui
+    bool desktop_mode = false;             // True when launched by the native PhollamaDesktop shell
 
     // WebUI / Server Tool Calling & MCP Client
     bool enable_web_tools = true;          // Built-in web_search & web_fetch (SSRF-guarded)
@@ -205,9 +206,15 @@ private:
     void shutdown_active_clients();
     void join_all_workers();
 
+    std::string get_active_models_dir() const;
+    void set_active_models_dir(const std::string& dir) const;
+    JsonValue build_setup_status_json() const;
+
     std::unique_ptr<ModelRegistry> owned_registry_;
     ModelRegistry& registry_;
     ServerConfig cfg_;
+    mutable std::mutex models_dir_mutex_;
+    mutable std::string active_models_dir_;
     std::mutex listener_mutex_;
     StreamHandle listen_fd_ = -1;
     bool unix_socket_bound_ = false;

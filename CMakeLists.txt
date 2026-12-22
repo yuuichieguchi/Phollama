@@ -34,6 +34,7 @@ endif()
 option(PHOLLAMA_ENABLE_LLAMACPP "Enable standard GGUF models via statically linked llama.cpp" ON)
 option(PHOLLAMA_ENABLE_CURL "Enable native HuggingFace/HTTP model pull via system libcurl" ON)
 option(PHOLLAMA_PORTABLE_BUILD "Disable host-specific native SIMD flags (-march=native / GGML_NATIVE) for portable binary distribution" OFF)
+option(PHOLLAMA_BUILD_DESKTOP "Build native PhollamaDesktop WebView shell (WKWebView / WebKitGTK / WebView2)" ON)
 
 find_package(Threads REQUIRED)
 
@@ -82,6 +83,7 @@ add_library(phollama_core STATIC
     src/updater.cpp
     src/security.cpp
     src/catalog.cpp
+    src/storage_config.cpp
     src/connect.cpp
     src/mcp.cpp
     src/tools.cpp
@@ -284,3 +286,73 @@ if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_CUDA AND PHOLLAMA_PORTABLE_BUILD)
     target_link_options(phollama_tests PRIVATE -Wl,--disable-new-dtags)
 endif()
 add_test(NAME phollama_tests COMMAND phollama_tests $<TARGET_FILE:Phollama>)
+
+if(PHOLLAMA_BUILD_DESKTOP)
+    set(PHOLLAMA_DESKTOP_COMMON
+        desktop/src/server_launcher.cpp
+        src/storage_config.cpp
+        src/disk_cache_guard.cpp
+        src/json.cpp
+    )
+    if(APPLE)
+        add_executable(PhollamaDesktop MACOSX_BUNDLE
+            desktop/src/desktop_macos.mm
+            ${PHOLLAMA_DESKTOP_COMMON}
+        )
+        target_include_directories(PhollamaDesktop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src)
+        target_compile_options(PhollamaDesktop PRIVATE -fobjc-arc)
+        target_link_libraries(PhollamaDesktop PRIVATE
+            Threads::Threads
+            "-framework Cocoa"
+            "-framework WebKit"
+            "-framework CoreFoundation"
+            "-framework CoreServices"
+        )
+        set_target_properties(PhollamaDesktop PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+            MACOSX_BUNDLE_BUNDLE_NAME "Phollama"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "io.phollama.desktop"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "${PHOLLAMA_VERSION_STR}"
+            MACOSX_BUNDLE_BUNDLE_VERSION "${PHOLLAMA_VERSION_STR}"
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/desktop/packaging/macos/Info.plist.in"
+        )
+    elseif(WIN32)
+        add_executable(PhollamaDesktop WIN32
+            desktop/src/desktop_windows.cpp
+            ${PHOLLAMA_DESKTOP_COMMON}
+        )
+        target_include_directories(PhollamaDesktop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src)
+        target_compile_definitions(PhollamaDesktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+        target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads ws2_32 shell32 ole32)
+        if(PHOLLAMA_WEBVIEW2_INCLUDE_DIR AND PHOLLAMA_WEBVIEW2_LIB)
+            target_include_directories(PhollamaDesktop PRIVATE "${PHOLLAMA_WEBVIEW2_INCLUDE_DIR}")
+            target_link_libraries(PhollamaDesktop PRIVATE "${PHOLLAMA_WEBVIEW2_LIB}")
+            target_compile_definitions(PhollamaDesktop PRIVATE PHOLLAMA_HAS_WEBVIEW2=1)
+        endif()
+        set_target_properties(PhollamaDesktop PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    elseif(UNIX)
+        find_package(PkgConfig QUIET)
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(PHOLLAMA_WEBKIT QUIET gtk+-3.0 webkit2gtk-4.1)
+            if(NOT PHOLLAMA_WEBKIT_FOUND)
+                pkg_check_modules(PHOLLAMA_WEBKIT QUIET gtk+-3.0 webkit2gtk-4.0)
+            endif()
+        endif()
+        if(PHOLLAMA_WEBKIT_FOUND)
+            add_executable(PhollamaDesktop
+                desktop/src/desktop_linux.cpp
+                ${PHOLLAMA_DESKTOP_COMMON}
+            )
+            target_include_directories(PhollamaDesktop PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src
+                ${PHOLLAMA_WEBKIT_INCLUDE_DIRS}
+            )
+            target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads ${PHOLLAMA_WEBKIT_LIBRARIES})
+            target_compile_options(PhollamaDesktop PRIVATE ${PHOLLAMA_WEBKIT_CFLAGS_OTHER})
+            set_target_properties(PhollamaDesktop PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+        else()
+            message(STATUS "Phollama: GTK3/WebKitGTK not found; skipping PhollamaDesktop target")
+        endif()
+    endif()
+endif()

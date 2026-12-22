@@ -1,0 +1,100 @@
+name: Desktop Windows Setup Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: "Optional GitHub Release ID (including draft) to upload assets directly to"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Optional release tag (e.g. v0.16.0)"
+        required: false
+        default: ""
+        type: string
+      expected_sha:
+        description: "Optional exact git commit SHA to checkout and verify"
+        required: false
+        default: ""
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+      - name: Build Phollama and PhollamaDesktop
+        shell: pwsh
+        run: |
+          cmake -B build/desktop-win -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DPHOLLAMA_ENABLE_LLAMACPP=ON `
+            -DPHOLLAMA_ENABLE_CURL=OFF `
+            -DPHOLLAMA_ENABLE_MTMD=ON `
+            -DPHOLLAMA_PORTABLE_BUILD=ON `
+            -DPHOLLAMA_BUILD_DESKTOP=ON
+          cmake --build build/desktop-win --target Phollama PhollamaDesktop -j
+          & build/desktop-win/PhollamaDesktop.exe --smoke-test
+      - name: Package NSIS installer
+        shell: pwsh
+        run: ./scripts/package-desktop-windows.ps1 -BuildDir build/desktop-win -OutDir dist
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64-setup
+          path: |
+            dist/Phollama-*-windows-x64-setup.exe
+            dist/Phollama-*-windows-x64-setup.exe.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows-x64-setup
+          path: dist
+      - name: Verify and upload Windows setup installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_RELEASE_TAG}}"
+          [ -n "${TAG}" ] || { echo "ERROR: Release tag is empty." >&2; exit 1; }
+          PKG="Phollama-${TAG}-windows-x64-setup.exe"
+          SUMS="${PKG}.sha256"
+          (cd dist && sha256sum -c "${SUMS}")
+          if [ -n "${INPUT_RELEASE_ID}" ]; then
+            for asset in "${PKG}" "${SUMS}"; do
+              gh api -X POST \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
+                -H "Content-Type: application/octet-stream" \
+                --input "dist/${asset}" >/dev/null
+            done
+          else
+            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}" --clobber
+          fi

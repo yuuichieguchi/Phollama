@@ -26,6 +26,7 @@
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/safetensors_vision.hpp"
 #include "phollama/security.hpp"
+#include "phollama/storage_config.hpp"
 #include "phollama/server.hpp"
 #include "phollama/sessions.hpp"
 #include "phollama/skills.hpp"
@@ -11537,6 +11538,7 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 #include "test_kv_streaming_grow_hadamard.inc"
 #include "test_imatrix_mixed_quant.inc"
 #include "test_vision_scheduler_safetensors.inc"
+#include "test_desktop_storage_dist.inc"
 
 } // namespace
 
@@ -13098,6 +13100,7 @@ int main(int argc, char** argv) {
     run_all_kv_streaming_grow_hadamard_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_imatrix_mixed_quant_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_vision_scheduler_safetensors_tests(tmp_dir, argc >= 2 ? argv[1] : "");
+    run_all_desktop_storage_dist_tests(tmp_dir, argc >= 2 ? argv[1] : "");
 
     // Comprehensive verification of the new clean-room feature suite
     {

@@ -8,12 +8,54 @@ on:
         required: false
         default: ""
         type: string
+      release_id:
+        description: "Optional GitHub Release ID (including draft) to upload assets directly to"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Optional release tag (e.g. v0.16.0)"
+        required: false
+        default: ""
+        type: string
+      expected_sha:
+        description: "Optional exact git commit SHA to checkout and verify"
+        required: false
+        default: ""
+        type: string
+  release:
+    types: [published]
 
 permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.probe.outputs.should_build }}
+    steps:
+      - name: Check whether release asset already exists
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "release" ] && [ -n "${TAG}" ]; then
+            PKG="Phollama-${TAG}-linux-aarch64-cuda.tar.gz"
+            EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' || true)"
+            if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
+              echo "should_build=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "should_build=true" >> "${GITHUB_OUTPUT}"
+
   build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04-arm
     container: nvidia/cuda:12.8.1-devel-ubuntu24.04
     steps:
@@ -24,7 +66,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.expected_sha }}
           submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory '*'
       - name: Build Linux aarch64 CUDA binary
         env:
           PHOLLAMA_CUDA_ARCHITECTURES: ${{ inputs.cuda_archs }}
@@ -37,15 +84,57 @@ jobs:
             -DPHOLLAMA_ENABLE_CUDA=ON \
             -DPHOLLAMA_PORTABLE_BUILD=ON \
             ${PHOLLAMA_CUDA_ARCHITECTURES:+-DCMAKE_CUDA_ARCHITECTURES="${PHOLLAMA_CUDA_ARCHITECTURES}"}
-          cmake --build build/linux-arm64-cuda -j "$(nproc)"
-          VER="$(tr -d '[:space:]' < VERSION)"
-          mkdir -p "dist/Phollama-v${VER}-linux-aarch64-cuda/bin"
-          cp build/linux-arm64-cuda/Phollama "dist/Phollama-v${VER}-linux-aarch64-cuda/bin/"
-          tar -C dist -czf "dist/Phollama-v${VER}-linux-aarch64-cuda.tar.gz" "Phollama-v${VER}-linux-aarch64-cuda"
-          rm -rf "dist/Phollama-v${VER}-linux-aarch64-cuda"
-          sha256sum "dist/Phollama-v${VER}-linux-aarch64-cuda.tar.gz" > "dist/Phollama-v${VER}-linux-aarch64-cuda.tar.gz.sha256"
+          cmake --build build/linux-arm64-cuda --target Phollama -j "$(nproc)"
+          chmod +x scripts/package-linux-arm64-cuda.sh
+          ./scripts/package-linux-arm64-cuda.sh
+          file build/linux-arm64-cuda/Phollama | grep -qE 'ELF 64-bit LSB.*aarch64'
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: phollama-linux-aarch64-cuda
           path: dist/Phollama-*-linux-aarch64-cuda.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: phollama-linux-aarch64-cuda
+          path: dist
+      - name: Verify and upload Linux aarch64 CUDA assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_RELEASE_TAG}}"
+          [ -n "${TAG}" ] || { echo "ERROR: Release tag is empty." >&2; exit 1; }
+          VER="${TAG#v}"
+          PKG="Phollama-${TAG}-linux-aarch64-cuda.tar.gz"
+          SUMS="${PKG}.sha256"
+          (cd dist && sha256sum -c "${SUMS}")
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          tar -xzf "dist/${PKG}" -C "${VERIFY_DIR}" Phollama
+          file "${VERIFY_DIR}/Phollama" | grep -qE 'ELF 64-bit LSB.*aarch64'
+          LC_ALL=C grep -aFq "${VER}" "${VERIFY_DIR}/Phollama"
+          if [ -n "${INPUT_RELEASE_ID}" ]; then
+            for asset in "${PKG}" "${SUMS}"; do
+              gh api -X POST \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
+                -H "Content-Type: application/octet-stream" \
+                --input "dist/${asset}" >/dev/null
+            done
+          else
+            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}" --clobber
+          fi

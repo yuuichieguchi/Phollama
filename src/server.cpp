@@ -11,6 +11,7 @@
 #include "phollama/security.hpp"
 #include "phollama/sessions.hpp"
 #include "phollama/skills.hpp"
+#include "phollama/storage_config.hpp"
 #include "phollama/tools.hpp"
 #include "phollama/updater.hpp"
 #include "phollama/version.hpp"
@@ -2687,6 +2688,7 @@ bool process_stream_sections(std::string& buf,
 HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
     : registry_(registry),
       cfg_(normalize_server_config(std::move(cfg))),
+      active_models_dir_(cfg_.models_dir.empty() ? default_models_dir() : cfg_.models_dir),
       start_time_(std::chrono::steady_clock::now()),
       tool_runtime_(std::make_unique<ToolRuntime>(cfg_)),
       session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)) {
@@ -2704,6 +2706,7 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
     : owned_registry_(std::make_unique<ModelRegistry>()),
       registry_(*owned_registry_),
       cfg_(normalize_server_config(std::move(cfg))),
+      active_models_dir_(cfg_.models_dir.empty() ? default_models_dir() : cfg_.models_dir),
       start_time_(std::chrono::steady_clock::now()),
       tool_runtime_(std::make_unique<ToolRuntime>(cfg_)),
       session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)) {
@@ -2719,6 +2722,87 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
         [](InferenceEngine*) {});
     registry_.register_external_engine(std::move(non_owning));
     start_idle_daemon();
+}
+
+std::string HttpServer::get_active_models_dir() const {
+    std::lock_guard<std::mutex> lk(models_dir_mutex_);
+    if (!active_models_dir_.empty()) return active_models_dir_;
+    return default_models_dir();
+}
+
+void HttpServer::set_active_models_dir(const std::string& dir) const {
+    std::lock_guard<std::mutex> lk(models_dir_mutex_);
+    active_models_dir_ = dir;
+}
+
+JsonValue HttpServer::build_setup_status_json() const {
+    const std::string mdir = get_active_models_dir();
+    const AppStorageConfig sc = load_app_storage_config();
+    const auto hw = detect_hardware(mdir);
+    const auto recs = recommend_models(hw);
+    const auto local = discover_local_models(mdir);
+    const auto reg_models = registry_.list_models();
+
+    JsonObject hw_obj;
+    hw_obj["os"] = hw.os_name;
+    hw_obj["arch"] = hw.arch;
+    hw_obj["cpu_brand"] = hw.cpu_brand;
+    hw_obj["cpu_cores"] = static_cast<int64_t>(hw.cpu_cores);
+    hw_obj["total_ram_bytes"] = static_cast<int64_t>(hw.total_ram_bytes);
+    hw_obj["available_ram_bytes"] = static_cast<int64_t>(hw.available_ram_bytes);
+    hw_obj["has_metal"] = hw.has_metal;
+    hw_obj["has_cuda"] = hw.has_cuda;
+    hw_obj["has_hip"] = hw.has_hip;
+    hw_obj["has_sycl"] = hw.has_sycl;
+    hw_obj["has_vulkan"] = hw.has_vulkan;
+    hw_obj["is_unified_memory"] = hw.is_unified_memory;
+    hw_obj["gpu_name"] = hw.gpu_name;
+    hw_obj["gpu_vram_bytes"] = static_cast<int64_t>(hw.gpu_vram_bytes);
+    hw_obj["free_disk_bytes"] = static_cast<int64_t>(hw.free_disk_bytes);
+
+    JsonArray vol_arr;
+    for (const auto& v : list_storage_volumes(mdir)) {
+        vol_arr.emplace_back(storage_volume_to_json(v));
+    }
+
+    JsonArray local_arr;
+    for (const auto& m : local) {
+        JsonObject o;
+        o["name"] = m.name;
+        o["path"] = m.path;
+        o["size_bytes"] = static_cast<int64_t>(m.size_bytes);
+        o["format"] = m.format;
+        local_arr.emplace_back(std::move(o));
+    }
+
+    JsonArray rec_arr;
+    for (const auto& r : recs) {
+        JsonObject o;
+        o["alias"] = r.entry.alias;
+        o["display_name"] = r.entry.display_name;
+        o["category"] = r.entry.category;
+        o["disk_gib"] = r.entry.disk_gib;
+        o["min_ram_gib"] = r.entry.min_ram_gib;
+        o["fit"] = fit_level_to_string(r.fit);
+        o["reason"] = r.reason;
+        o["description"] = r.entry.notes;
+        o["is_moe"] = r.entry.is_moe;
+        o["supports_mtp"] = r.entry.supports_mtp;
+        rec_arr.emplace_back(std::move(o));
+    }
+
+    JsonObject root;
+    root["setup_completed"] = sc.setup_completed;
+    root["is_desktop"] = cfg_.desktop_mode;
+    root["models_dir"] = mdir;
+    root["cache_dir"] = sc.cache_dir;
+    root["default_model"] = sc.default_model.empty() ? registry_.default_model_id() : sc.default_model;
+    root["model_count"] = static_cast<int64_t>(std::max(local.size(), reg_models.size()));
+    root["hardware"] = std::move(hw_obj);
+    root["volumes"] = std::move(vol_arr);
+    root["local_models"] = std::move(local_arr);
+    root["recommendations"] = std::move(rec_arr);
+    return JsonValue(std::move(root));
 }
 
 void HttpServer::register_active_stream(const std::string& req_id,
@@ -3903,6 +3987,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             h["models_loaded"] = static_cast<int64_t>(registry_.loaded_count());
             h["pull_supported"] = has_pull_support();
             h["webui_enabled"] = cfg_.enable_webui;
+            h["desktop_mode"] = cfg_.desktop_mode;
             h["auth_required"] = !cfg_.api_key.empty();
             h["web_tools_enabled"] = cfg_.enable_web_tools;
             h["local_tools_enabled"] = cfg_.enable_local_tools;
@@ -3948,10 +4033,259 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
         }
 
         if (req.method == "GET" && req.path == "/v1/catalog") {
-            const auto hw = detect_hardware(cfg_.models_dir);
+            const std::string mdir = get_active_models_dir();
+            const auto hw = detect_hardware(mdir);
             const auto recs = recommend_models(hw);
             const std::string body = format_doctor_report(hw, recs, {}, true);
             send_raw_response(out_fd, 200, "OK", "application/json; charset=utf-8", body, stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/setup/status") {
+            send_json_response(out_fd, 200, "OK", build_setup_status_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/storage/volumes") {
+            const std::string mdir = get_active_models_dir();
+            const AppStorageConfig sc = load_app_storage_config();
+            JsonArray varr;
+            for (const auto& v : list_storage_volumes(mdir)) {
+                varr.emplace_back(storage_volume_to_json(v));
+            }
+            JsonObject resp;
+            resp["models_dir"] = mdir;
+            resp["cache_dir"] = sc.cache_dir;
+            resp["volumes"] = std::move(varr);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/storage/config") {
+            JsonValue body_json;
+            try {
+                body_json = req.body.empty() ? JsonValue(JsonObject{}) : JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            AppStorageConfig sc = load_app_storage_config();
+            std::string requested_dir;
+            if (body_json.contains("models_dir")) {
+                requested_dir = body_json.at_or_null("models_dir").as_string();
+                if (!requested_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::path dp(requested_dir);
+                    std::filesystem::create_directories(dp, ec);
+                    if (ec) {
+                        send_openai_error(out_fd, 400, "Bad Request",
+                                          "Failed to create models_dir '" + requested_dir + "': " + ec.message(),
+                                          "invalid_request_error", "invalid_models_dir", stay_alive, allowed_cors);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                    std::filesystem::path canon = std::filesystem::weakly_canonical(dp, ec);
+                    sc.models_dir = (!ec && !canon.empty()) ? canon.string() : requested_dir;
+                }
+            }
+            if (body_json.contains("cache_dir")) {
+                const std::string cd = body_json.at_or_null("cache_dir").as_string();
+                if (!cd.empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(cd, ec);
+                    if (ec) {
+                        send_openai_error(out_fd, 400, "Bad Request",
+                                          "Failed to create cache_dir '" + cd + "': " + ec.message(),
+                                          "invalid_request_error", "invalid_cache_dir", stay_alive, allowed_cors);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                    sc.cache_dir = cd;
+                }
+            }
+            if (body_json.contains("setup_completed")) {
+                sc.setup_completed = body_json.at_or_null("setup_completed").as_bool(sc.setup_completed);
+            }
+            if (body_json.contains("default_model")) {
+                sc.default_model = body_json.at_or_null("default_model").as_string();
+            }
+            std::string serr;
+            if (!save_app_storage_config(sc, &serr)) {
+                send_openai_error(out_fd, 500, "Internal Server Error", serr,
+                                  "server_error", "config_save_failed", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!sc.models_dir.empty()) {
+                set_active_models_dir(sc.models_dir);
+                registry_.scan_directory(sc.models_dir, true);
+            }
+            send_json_response(out_fd, 200, "OK", build_setup_status_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/models/move") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            MoveModelsOptions mopts;
+            mopts.src_dir = body_json.at_or_null("src_dir").as_string();
+            if (mopts.src_dir.empty()) mopts.src_dir = get_active_models_dir();
+            mopts.dst_dir = body_json.at_or_null("dst_dir").as_string();
+            if (mopts.dst_dir.empty()) mopts.dst_dir = body_json.at_or_null("to").as_string();
+            mopts.model_target = body_json.at_or_null("model").as_string();
+            if (mopts.model_target.empty()) mopts.model_target = body_json.at_or_null("name").as_string();
+            mopts.move_all = body_json.at_or_null("all").as_bool(false) || (mopts.model_target == "--all");
+            if (mopts.model_target == "--all") mopts.model_target.clear();
+            mopts.overwrite = body_json.at_or_null("overwrite").as_bool(false);
+            mopts.set_default_dir = body_json.at_or_null("set_default").as_bool(false);
+            if (body_json.contains("reserve_bytes")) {
+                const int64_t rb = body_json.at_or_null("reserve_bytes").as_int(-1);
+                if (rb >= 0) mopts.reserve_bytes = static_cast<uint64_t>(rb);
+            }
+            if (mopts.dst_dir.empty() || (!mopts.move_all && mopts.model_target.empty())) {
+                send_openai_error(out_fd, 400, "Bad Request",
+                                  "Expected 'dst_dir' and either 'model' or 'all': true",
+                                  "invalid_request_error", "invalid_request", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!mopts.move_all && !mopts.model_target.empty()) {
+                RegisteredModelInfo rinfo;
+                if (registry_.get_model_info(mopts.model_target, rinfo) && !rinfo.path.empty()) {
+                    mopts.model_target = rinfo.path;
+                }
+            }
+
+            const bool stream = body_json.at_or_null("stream").as_bool(false);
+            auto sync_registry_after_move = [&](const MoveModelsResult& mr) {
+                const auto existing = registry_.list_models();
+                for (const auto& entry : mr.moved) {
+                    for (const auto& ex : existing) {
+                        std::error_code ec;
+                        const auto p_ex = std::filesystem::weakly_canonical(ex.path, ec);
+                        const auto p_old = std::filesystem::weakly_canonical(entry.old_path, ec);
+                        if (ex.path == entry.old_path || (!ec && p_ex == p_old)) {
+                            registry_.unregister_model(ex.id);
+                        }
+                    }
+                    try {
+                        registry_.register_model(entry.new_path, "", false);
+                    } catch (...) {
+                    }
+                }
+                if (mopts.set_default_dir) {
+                    set_active_models_dir(mopts.dst_dir);
+                    registry_.scan_directory(mopts.dst_dir, true);
+                }
+            };
+
+            if (!stream) {
+                const MoveModelsResult mr = move_models(mopts);
+                if (!mr.ok) {
+                    send_openai_error(out_fd, 400, "Bad Request", mr.error,
+                                      "invalid_request_error", "move_failed", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                sync_registry_after_move(mr);
+                JsonArray marr;
+                for (const auto& e : mr.moved) {
+                    JsonObject o;
+                    o["name"] = e.name;
+                    o["old_path"] = e.old_path;
+                    o["new_path"] = e.new_path;
+                    o["bytes"] = static_cast<int64_t>(e.bytes);
+                    o["cross_device"] = e.cross_device;
+                    marr.emplace_back(std::move(o));
+                }
+                JsonObject resp;
+                resp["status"] = "ok";
+                resp["moved"] = std::move(marr);
+                resp["total_bytes"] = static_cast<int64_t>(mr.total_bytes);
+                resp["models_dir"] = get_active_models_dir();
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            std::string hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/x-ndjson\r\n"
+                "Connection: close\r\n\r\n";
+            if (!write_all(out_fd, hdr)) break;
+            const MoveModelsResult mr = move_models(mopts, [&](const MoveModelsProgress& p) {
+                JsonObject ev;
+                ev["status"] = p.status;
+                ev["model"] = p.model_name;
+                ev["model_index"] = static_cast<int64_t>(p.model_index);
+                ev["model_count"] = static_cast<int64_t>(p.model_count);
+                ev["completed"] = static_cast<int64_t>(p.completed_bytes);
+                ev["total"] = static_cast<int64_t>(p.total_bytes);
+                return write_all(out_fd, JsonValue(std::move(ev)).dump() + "\n");
+            });
+            if (!mr.ok) {
+                JsonObject err;
+                err["error"] = mr.error;
+                write_all(out_fd, JsonValue(std::move(err)).dump() + "\n");
+            } else {
+                sync_registry_after_move(mr);
+                JsonObject done;
+                done["status"] = "done";
+                done["moved_count"] = static_cast<int64_t>(mr.moved.size());
+                done["total_bytes"] = static_cast<int64_t>(mr.total_bytes);
+                done["models_dir"] = get_active_models_dir();
+                write_all(out_fd, JsonValue(std::move(done)).dump() + "\n");
+            }
+            break;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/models/select") {
+            JsonValue body_json;
+            try {
+                body_json = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string model_id = body_json.at_or_null("model").as_string();
+            if (model_id.empty()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Missing 'model'",
+                                  "invalid_request_error", "invalid_request", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            try {
+                auto eng = registry_.acquire(model_id);
+                AppStorageConfig sc = load_app_storage_config();
+                sc.default_model = model_id;
+                save_app_storage_config(sc, nullptr);
+                JsonObject resp;
+                resp["status"] = "ok";
+                resp["model"] = model_id;
+                resp["architecture"] = eng->metadata().architecture;
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+            } catch (const ModelNotFoundError& e) {
+                send_openai_error(out_fd, 404, "Not Found", e.what(),
+                                  "invalid_request_error", "model_not_found", stay_alive, allowed_cors);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 500, "Internal Server Error", e.what(),
+                                  "server_error", "model_load_failed", stay_alive, allowed_cors);
+            }
             if (!stay_alive) break;
             continue;
         }
@@ -5246,7 +5580,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             spec = resolve_model_alias(spec);
 
             PullOptions popts;
-            popts.models_dir = cfg_.models_dir.empty() ? default_models_dir() : cfg_.models_dir;
+            popts.models_dir = get_active_models_dir();
             if (body_json.contains("token")) popts.hf_token = body_json.at_or_null("token").as_string();
             if (body_json.contains("resume")) popts.allow_resume = body_json.at_or_null("resume").as_bool(true);
             bool stream = body_json.at_or_null("stream").as_bool(req.path == "/api/pull");

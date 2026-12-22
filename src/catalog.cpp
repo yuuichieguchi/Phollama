@@ -1,4 +1,5 @@
 #include "phollama/catalog.hpp"
+#include "phollama/storage_config.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -98,8 +99,15 @@ uint64_t sysctl_u64(const char* name) {
 }  // namespace
 
 std::string default_models_dir() {
+  if (const char* env_dir = std::getenv("PHOLLAMA_MODELS_DIR")) {
+    if (*env_dir != '\0') return std::string(env_dir);
+  }
   if (const char* env_dir = std::getenv("PHOLLAMA_MODELS")) {
     if (*env_dir != '\0') return std::string(env_dir);
+  }
+  {
+    const AppStorageConfig cfg = load_app_storage_config();
+    if (!cfg.models_dir.empty()) return cfg.models_dir;
   }
 #if defined(_WIN32)
   const char* home = std::getenv("USERPROFILE");

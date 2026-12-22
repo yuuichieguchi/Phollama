@@ -17,6 +17,7 @@
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/security.hpp"
 #include "phollama/server.hpp"
+#include "phollama/storage_config.hpp"
 #include "phollama/tui.hpp"
 #include "phollama/updater.hpp"
 #include "phollama/version.hpp"
@@ -814,7 +815,7 @@ Usage:
   Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--model <id>] [--api-key <token>]
   Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
                  [--host 127.0.0.1] [--port 11435] [--access local|lan] [--cors-origin <origin>] [--no-ui]
-                 [--socket <uds.sock>] [--stdio] [--tui] [--ollama-compat]
+                 [--socket <uds.sock>] [--stdio] [--tui] [--desktop] [--ollama-compat]
                  [--api-key <token>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
@@ -879,6 +880,8 @@ Usage:
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>] [--fast] [--hyper-fast]
                    [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
   Phollama models [--models-dir <dir>] [<dir>]
+  Phollama models dir [<new_dir>]
+  Phollama models move <model|--all> --to <dst_dir> [--from <src_dir>] [--set-default] [--overwrite]
   Phollama count-tokens --model <model> [-q]
   Phollama bench --model <model> [--prompt-tokens <n>] [--gen-tokens <n>] [--json] [--save <path.json>] ...
   Phollama bench compare <baseline.json> <candidate.json> [--json]
@@ -1315,6 +1318,63 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "models") {
+            if (argc >= 3 && std::string(argv[2]) == "dir") {
+                if (argc == 3) {
+                    std::cout << phollama::default_models_dir() << "\n";
+                    return 0;
+                }
+                if (argc == 4) {
+                    std::filesystem::path dp(argv[3]);
+                    std::error_code ec;
+                    std::filesystem::create_directories(dp, ec);
+                    if (ec) {
+                        throw std::runtime_error("Failed to create models directory '" + std::string(argv[3]) + "': " + ec.message());
+                    }
+                    std::filesystem::path canon = std::filesystem::weakly_canonical(dp, ec);
+                    phollama::AppStorageConfig sc = phollama::load_app_storage_config();
+                    sc.models_dir = (!ec && !canon.empty()) ? canon.string() : std::string(argv[3]);
+                    std::string serr;
+                    if (!phollama::save_app_storage_config(sc, &serr)) throw std::runtime_error(serr);
+                    std::cout << "Updated default models directory: " << sc.models_dir << "\n";
+                    return 0;
+                }
+                throw std::runtime_error("Usage: Phollama models dir [<new_dir>]");
+            }
+            if (argc >= 3 && std::string(argv[2]) == "move") {
+                phollama::MoveModelsOptions mopts;
+                mopts.src_dir = phollama::default_models_dir();
+                for (int i = 3; i < argc; ++i) {
+                    std::string arg = argv[i];
+                    if (arg == "--all") mopts.move_all = true;
+                    else if (arg == "--to" && i + 1 < argc) mopts.dst_dir = argv[++i];
+                    else if (arg == "--from" && i + 1 < argc) mopts.src_dir = argv[++i];
+                    else if (arg == "--set-default") mopts.set_default_dir = true;
+                    else if (arg == "--overwrite") mopts.overwrite = true;
+                    else if (arg[0] != '-' && mopts.model_target.empty()) mopts.model_target = arg;
+                    else throw std::runtime_error("Unknown argument for models move: " + arg);
+                }
+                if (mopts.dst_dir.empty() || (!mopts.move_all && mopts.model_target.empty())) {
+                    throw std::runtime_error("Usage: Phollama models move <model|--all> --to <dst_dir> [--from <src_dir>] [--set-default] [--overwrite]");
+                }
+                const auto mr = phollama::move_models(mopts, [](const phollama::MoveModelsProgress& p) {
+                    if (p.status == "moving" && p.total_bytes > 0) {
+                        const double pct = std::min(100.0, 100.0 * static_cast<double>(p.completed_bytes) / static_cast<double>(p.total_bytes));
+                        std::cerr << "\rMoving " << p.model_name << " (" << static_cast<int>(pct) << "%)..." << std::flush;
+                    } else if (p.status == "verifying") {
+                        std::cerr << "\rVerifying " << p.model_name << "...      " << std::flush;
+                    } else if (p.status == "done") {
+                        std::cerr << "\rMove complete.                    \n";
+                    }
+                    return true;
+                });
+                if (!mr.ok) throw std::runtime_error(mr.error);
+                std::cout << "Moved " << mr.moved.size() << " model(s) ("
+                          << phollama::format_bytes_human(mr.total_bytes) << ") -> " << mopts.dst_dir << "\n";
+                for (const auto& e : mr.moved) {
+                    std::cout << "  " << e.name << " (" << (e.cross_device ? "copied+verified" : "renamed") << ")\n";
+                }
+                return 0;
+            }
             std::string dir_path = phollama::default_models_dir();
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
@@ -1446,6 +1506,10 @@ int main(int argc, char** argv) {
                 }
                 else if (arg == "--cors-origin" && i + 1 < argc) scfg.cors_origin = argv[++i];
                 else if (arg == "--no-ui") scfg.enable_webui = false;
+                else if (arg == "--desktop") {
+                    scfg.desktop_mode = true;
+                    scfg.enable_webui = true;
+                }
                 else if (arg == "--socket" && i + 1 < argc) scfg.unix_socket_path = argv[++i];
                 else if (arg == "--stdio") {
                     scfg.stdio_mode = true;

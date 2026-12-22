@@ -1,5 +1,6 @@
 # Install the native x86-64 build (CUDA 12 auto-selected on NVIDIA GPUs, or CPU) in the current user's profile.
 # Set $env:PHOLLAMA_BACKEND to 'auto' (default), 'cuda', or 'cpu'.
+# Set $env:PHOLLAMA_INSTALL_DESKTOP='1' to download and run the native Windows Desktop Setup installer.
 & {
     $ErrorActionPreference = 'Stop'
     $repo = 'yuuichieguchi/Phollama'
@@ -21,6 +22,35 @@
     }
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$selector"
     $names = @($release.assets.name)
+    $base = "https://github.com/$repo/releases/download/$($release.tag_name)"
+
+    if ($env:PHOLLAMA_INSTALL_DESKTOP -eq '1') {
+        $setupArtifact = "Phollama-$($release.tag_name)-windows-x64-setup.exe"
+        if (-not (($names -contains $setupArtifact) -and ($names -contains "$setupArtifact.sha256"))) {
+            throw "Release $($release.tag_name) has no complete Desktop Setup installer ($setupArtifact)."
+        }
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmp | Out-Null
+        try {
+            $exePath = Join-Path $tmp $setupArtifact
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$setupArtifact.sha256" -OutFile "$exePath.sha256"
+            $line = (Get-Content -Raw -LiteralPath "$exePath.sha256").Trim()
+            if ($line -notmatch ('^([0-9a-f]{64})  ' + [regex]::Escape($setupArtifact) + '$')) {
+                throw 'Invalid Desktop Setup checksum file.'
+            }
+            $expected = $Matches[1]
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$setupArtifact" -OutFile $exePath
+            if ((Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash -ne $expected) {
+                throw 'Desktop Setup SHA-256 mismatch.'
+            }
+            Write-Host "Downloaded and verified $setupArtifact. Launching installer..."
+            Start-Process -FilePath $exePath -Wait
+            return
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     $hasCpu = ($names -contains $cpuArtifact) -and ($names -contains "$cpuArtifact.sha256")
     $hasCuda = ($names -contains $cudaArtifact) -and ($names -contains "$cudaArtifact.sha256")
     $hasNvidia = $false
@@ -29,6 +59,7 @@
     } elseif ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\nvcuda.dll'))) {
         $hasNvidia = $true
     }
+    $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
     if ($backend -eq 'cuda') {
         if (-not $hasCuda) {
             throw "Release $($release.tag_name) has no complete Windows CUDA package ($cudaArtifact). Check https://github.com/$repo/releases or set `$env:PHOLLAMA_BACKEND='cpu'."
@@ -48,7 +79,6 @@
             throw "Release $($release.tag_name) has no complete Windows package. Check https://github.com/$repo/releases."
         }
     }
-    $base = "https://github.com/$repo/releases/download/$($release.tag_name)"
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
@@ -90,7 +120,11 @@
         if (($env:Path -split ';') -notcontains $installDir) { $env:Path = "$installDir;$env:Path" }
         $kind = if ($artifact -eq $cudaArtifact) { 'CUDA 12' } else { 'CPU' }
         Write-Host "Installed $reported ($kind) in $installDir"
-        if ($artifact -eq $cudaArtifact -and -not $hasNvidia) {
+        if ($artifact -eq $cpuArtifact -and ($gpus -match 'AMD|Radeon')) {
+            Write-Host 'Note: AMD GPU detected. On Windows, native CPU build was installed; for ROCm HIP GPU builds use Linux x86_64.'
+        } elseif ($artifact -eq $cpuArtifact -and ($gpus -match 'Intel.*Arc')) {
+            Write-Host 'Note: Intel Arc GPU detected. On Windows, native CPU build was installed; for SYCL GPU builds use Linux x86_64.'
+        } elseif ($artifact -eq $cudaArtifact -and -not $hasNvidia) {
             Write-Host 'Note: NVIDIA driver not detected. Install a CUDA 12 compatible driver for GPU acceleration.'
         }
     } finally {

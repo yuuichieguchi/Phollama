@@ -5,8 +5,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-if [ $# -lt 1 ] || [ $# -gt 4 ]; then
-    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda]" >&2
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda] [--skip-linux-hip] [--skip-linux-sycl] [--skip-linux-arm64-cuda] [--skip-desktop]" >&2
     echo "Example: $0 0.7.2 --publish" >&2
     exit 1
 fi
@@ -17,6 +17,10 @@ TAG="v${VER}"
 MODE="--package-only"
 SKIP_LINUX_CUDA=0
 SKIP_WINDOWS_CUDA=0
+SKIP_LINUX_HIP=0
+SKIP_LINUX_SYCL=0
+SKIP_LINUX_ARM64_CUDA=0
+SKIP_DESKTOP=0
 shift
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -32,8 +36,24 @@ while [ $# -gt 0 ]; do
             SKIP_WINDOWS_CUDA=1
             shift
             ;;
+        --skip-linux-hip)
+            SKIP_LINUX_HIP=1
+            shift
+            ;;
+        --skip-linux-sycl)
+            SKIP_LINUX_SYCL=1
+            shift
+            ;;
+        --skip-linux-arm64-cuda)
+            SKIP_LINUX_ARM64_CUDA=1
+            shift
+            ;;
+        --skip-desktop)
+            SKIP_DESKTOP=1
+            shift
+            ;;
         *)
-            echo "ERROR: Unknown option '$1' (expected --package-only, --publish, --skip-linux-cuda, or --skip-windows-cuda)" >&2
+            echo "ERROR: Unknown option '$1'" >&2
             exit 1
             ;;
     esac
@@ -52,8 +72,21 @@ WIN_CUDA_PKG="phollama-windows-x86_64-cuda.zip"
 WIN_CUDA_SUMS="${WIN_CUDA_PKG}.sha256"
 LINUX_PKG="Phollama-${TAG}-linux-x86_64-cuda.tar.gz"
 LINUX_SUMS="${LINUX_PKG}.sha256"
+LINUX_ARM64_CUDA_PKG="Phollama-${TAG}-linux-aarch64-cuda.tar.gz"
+LINUX_ARM64_CUDA_SUMS="${LINUX_ARM64_CUDA_PKG}.sha256"
+LINUX_HIP_PKG="Phollama-${TAG}-linux-x86_64-hip.tar.gz"
+LINUX_HIP_SUMS="${LINUX_HIP_PKG}.sha256"
+LINUX_SYCL_PKG="Phollama-${TAG}-linux-x86_64-sycl.tar.gz"
+LINUX_SYCL_SUMS="${LINUX_SYCL_PKG}.sha256"
+MAC_DMG="Phollama-${TAG}-macos-arm64.dmg"
+MAC_DMG_SUMS="${MAC_DMG}.sha256"
+LINUX_APPIMAGE="Phollama-${TAG}-linux-x86_64.AppImage"
+LINUX_APPIMAGE_SUMS="${LINUX_APPIMAGE}.sha256"
+WIN_SETUP_EXE="Phollama-${TAG}-windows-x64-setup.exe"
+WIN_SETUP_SUMS="${WIN_SETUP_EXE}.sha256"
 HAVE_LINUX_CUDA=0
 HAVE_WINDOWS_CUDA=0
+HAVE_MAC_DMG=0
 
 PUBLISHED=0
 BUMPED=0
@@ -253,6 +286,13 @@ rm -rf dist/stage
 (cd dist && shasum -a 256 "${MAC_PKG}" > "${MAC_SUMS}")
 (cd dist && shasum -a 256 -c "${MAC_SUMS}")
 
+if [ "${SKIP_DESKTOP}" -eq 0 ] && [ -d build/PhollamaDesktop.app ]; then
+    echo "==> Packaging macOS Desktop app dist/${MAC_DMG}..."
+    chmod +x scripts/package-desktop-macos.sh
+    ./scripts/package-desktop-macos.sh
+    HAVE_MAC_DMG=1
+fi
+
 echo "==> Cross-compiling Windows x86-64 Phollama ${TAG} (${COMMIT_SHA})..."
 ./scripts/build-windows.sh
 
@@ -451,11 +491,27 @@ fi
 
 NEED_LINUX_CI=0
 NEED_WIN_CUDA_CI=0
+NEED_LINUX_HIP_CI=0
+NEED_LINUX_SYCL_CI=0
+NEED_LINUX_ARM64_CUDA_CI=0
+NEED_DESKTOP_LINUX_CI=0
+NEED_DESKTOP_WIN_CI=0
 if [ "${SKIP_LINUX_CUDA}" -eq 0 ] && [ "${HAVE_LINUX_CUDA}" -eq 0 ]; then NEED_LINUX_CI=1; fi
 if [ "${SKIP_WINDOWS_CUDA}" -eq 0 ] && [ "${HAVE_WINDOWS_CUDA}" -eq 0 ]; then NEED_WIN_CUDA_CI=1; fi
+if [ "${SKIP_LINUX_HIP}" -eq 0 ]; then NEED_LINUX_HIP_CI=1; fi
+if [ "${SKIP_LINUX_SYCL}" -eq 0 ]; then NEED_LINUX_SYCL_CI=1; fi
+if [ "${SKIP_LINUX_ARM64_CUDA}" -eq 0 ]; then NEED_LINUX_ARM64_CUDA_CI=1; fi
+if [ "${SKIP_DESKTOP}" -eq 0 ]; then
+    NEED_DESKTOP_LINUX_CI=1
+    NEED_DESKTOP_WIN_CI=1
+fi
 
 LOCAL_ASSETS=("${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}")
 EXPECTED_ASSETS=("${MAC_PKG}" "${MAC_SUMS}" "${WIN_PKG}" "${WIN_SUMS}")
+if [ "${HAVE_MAC_DMG}" -eq 1 ]; then
+    LOCAL_ASSETS+=("${MAC_DMG}" "${MAC_DMG_SUMS}")
+    EXPECTED_ASSETS+=("${MAC_DMG}" "${MAC_DMG_SUMS}")
+fi
 if [ "${HAVE_LINUX_CUDA}" -eq 1 ]; then
     LOCAL_ASSETS+=("${LINUX_PKG}" "${LINUX_SUMS}")
 fi
@@ -468,9 +524,24 @@ fi
 if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     EXPECTED_ASSETS+=("${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}")
 fi
+if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${LINUX_HIP_PKG}" "${LINUX_HIP_SUMS}")
+fi
+if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${LINUX_SYCL_PKG}" "${LINUX_SYCL_SUMS}")
+fi
+if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${LINUX_ARM64_CUDA_PKG}" "${LINUX_ARM64_CUDA_SUMS}")
+fi
+if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}")
+fi
+if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+    EXPECTED_ASSETS+=("${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}")
+fi
 
-if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
-    echo "==> Pushing main (without tag) so GitHub Actions can build CUDA artifacts for ${COMMIT_SHA}..."
+    if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+    echo "==> Pushing main (without tag) so GitHub Actions can build release artifacts for ${COMMIT_SHA}..."
     git push origin main
     PUSHED_MAIN=1
 fi
@@ -491,7 +562,12 @@ fi
 
 LINUX_RUN_ID=""
 WIN_CUDA_RUN_ID=""
-if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+LINUX_HIP_RUN_ID=""
+LINUX_SYCL_RUN_ID=""
+LINUX_ARM64_CUDA_RUN_ID=""
+DESKTOP_LINUX_RUN_ID=""
+DESKTOP_WIN_RUN_ID=""
+if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
     DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     if [ "${NEED_LINUX_CI}" -eq 1 ]; then
@@ -507,6 +583,26 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
             -f release_id="${DRAFT_RELEASE_ID}" \
             -f release_tag="${TAG}" \
             -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
+        gh workflow run linux-hip.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
+        gh workflow run linux-sycl.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+        gh workflow run linux-arm64-cuda.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
+        gh workflow run desktop-linux.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+        gh workflow run desktop-windows.yml --ref main \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
 
     find_workflow_run() {
@@ -536,6 +632,21 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
             echo "ERROR: Could not locate dispatched windows-cuda.yml run for ${FULL_SHA}." >&2
             exit 1
         }
+    fi
+    if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
+        LINUX_HIP_RUN_ID="$(find_workflow_run linux-hip.yml)" || { echo "ERROR: Could not locate linux-hip.yml run." >&2; exit 1; }
+    fi
+    if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
+        LINUX_SYCL_RUN_ID="$(find_workflow_run linux-sycl.yml)" || { echo "ERROR: Could not locate linux-sycl.yml run." >&2; exit 1; }
+    fi
+    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+        LINUX_ARM64_CUDA_RUN_ID="$(find_workflow_run linux-arm64-cuda.yml)" || { echo "ERROR: Could not locate linux-arm64-cuda.yml run." >&2; exit 1; }
+    fi
+    if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
+        DESKTOP_LINUX_RUN_ID="$(find_workflow_run desktop-linux.yml)" || { echo "ERROR: Could not locate desktop-linux.yml run." >&2; exit 1; }
+    fi
+    if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+        DESKTOP_WIN_RUN_ID="$(find_workflow_run desktop-windows.yml)" || { echo "ERROR: Could not locate desktop-windows.yml run." >&2; exit 1; }
     fi
 fi
 
@@ -589,6 +700,11 @@ fi
 if [ -n "${WIN_CUDA_RUN_ID}" ]; then
     watch_workflow_run "${WIN_CUDA_RUN_ID}" "windows-cuda.yml"
 fi
+if [ -n "${LINUX_HIP_RUN_ID}" ]; then watch_workflow_run "${LINUX_HIP_RUN_ID}" "linux-hip.yml"; fi
+if [ -n "${LINUX_SYCL_RUN_ID}" ]; then watch_workflow_run "${LINUX_SYCL_RUN_ID}" "linux-sycl.yml"; fi
+if [ -n "${LINUX_ARM64_CUDA_RUN_ID}" ]; then watch_workflow_run "${LINUX_ARM64_CUDA_RUN_ID}" "linux-arm64-cuda.yml"; fi
+if [ -n "${DESKTOP_LINUX_RUN_ID}" ]; then watch_workflow_run "${DESKTOP_LINUX_RUN_ID}" "desktop-linux.yml"; fi
+if [ -n "${DESKTOP_WIN_RUN_ID}" ]; then watch_workflow_run "${DESKTOP_WIN_RUN_ID}" "desktop-windows.yml"; fi
 
 echo "==> Verifying all ${#EXPECTED_ASSETS[@]} uploaded draft release assets..."
 ASSETS_JSON="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets")"
@@ -647,6 +763,11 @@ fi
 if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     verify_ci_uploaded_pair "${WIN_CUDA_PKG}" "${WIN_CUDA_SUMS}"
 fi
+if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_HIP_PKG}" "${LINUX_HIP_SUMS}"; fi
+if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_SYCL_PKG}" "${LINUX_SYCL_SUMS}"; fi
+if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_ARM64_CUDA_PKG}" "${LINUX_ARM64_CUDA_SUMS}"; fi
+if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}"; fi
+if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}"; fi
 
 echo "==> All ${#EXPECTED_ASSETS[@]} release artifacts verified:"
 cat "dist/${MAC_SUMS}"

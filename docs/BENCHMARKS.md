@@ -57,6 +57,27 @@ Workload: 12-tool MomongaAI GBNF agentic prompt (`temp=0`, `max_tokens=128`), co
 | Restart Disk KV Resume (`CASE_C`) | `192.45 s` prefill (`0` cached, `199.78 s` wall) | **`18.38 s`** prefill (`4,506/4,534` hit, **`60.26 s`** wall) | **10.5x prefill / 3.32x wall** |
 | System VM Swapouts | `13,436,590` | **`238,296`** | **> 56x lower** |
 
+## 1c. Linux NVIDIA L4 24 GiB CUDA Diagnostic (`Qwen4-35B-A3B`, Single-Turn CLI)
+
+Hardware & storage: GCE `g2-standard-8` (NVIDIA L4 `23,034 MiB` VRAM, compute capability `8.9`, driver `580.196.07`, CUDA `12.9.41`, `8` vCPU Cascade Lake Xeon lacking `avx512_vbmi`, `31 GiB` RAM, `150G` PD-SSD `nvme_card-pd`). This single-turn CLI measurement is separate from the official Apple M1 Pro 32 GiB cold 3-turn `serve --tui` + `chat` release gate protocol.
+
+Fix verified in this run: `patches/llama.cpp-mlx-native.patch` previously ignored `ggml_dsv4_hc_post_gated` (`op_params[0] != 0`) inside `ggml/src/ggml-cuda/dsv4-hc.cu` (CUDA/HIP) and `ggml/src/ggml-sycl/dsv4-hc.cpp` (SYCL), producing garbled `qwen4exp` tokens on CUDA. After applying `2.0f * sigmoid(inject)` when `op_params[0] != 0`, output became coherent, technically accurate English.
+
+| Arm / Configuration | Model / Pack | Prefill | Decode | Spec / KV / Memory | Output Quality |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| **Phollama CUDA** (default auto) | `Qwen4-35B-A3B-UD-Q2_K_XL` (`25.77 GiB`, 2 shards) | `464.70 ms` (`0/23` tok) | **`63.17 tok/s`** | `KV(q8_0/q8_0) 3.11 MiB`, `spec 66/127 (52.0%)`, Max RSS `16,157,064 KiB`, `Swaps: 0`, wall `10.01 s` | Coherent English (`<think>` truncated at `127` tok) |
+| **Phollama CUDA** (`--cache-type-k f16 --cache-type-v f16 --no-mtp --no-spec-ngram`) | `Qwen4-35B-A3B-UD-Q2_K_XL` (`25.77 GiB`, 2 shards) | `401.50 ms` (`0/23` tok) | **`64.83 tok/s`** | `KV(f16/f16) 5.86 MiB` | Coherent English (`<think>` truncated at `127` tok) |
+| **Strata `v0.2.37`** (engine `0.1.89`, `sm_89`) | `Qwen4-35B-A3B-Compact.strata` (`11 GiB` + `11 GiB PLE-Q4.gguf` + `358 MiB MTP`) | N/A | N/A | Exit code `1` (PCIe probe `12.3 GB/s`) | Blocked: canonical `Q2_0` pack requires `AVX512-VBMI`, absent on GCE Cascade Lake Xeon (`avx avx2 avx512_vnni avx512bw avx512cd avx512dq avx512f avx512vl`) |
+
+Commands:
+
+```sh
+./build/desktop-linux/Phollama run \
+  ~/models/qwen4-phollama/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf \
+  --chat --temp 0 --max-tokens 128 --ctx-size 4096 \
+  -p "Explain how flash attention reduces GPU memory bandwidth usage in three clear paragraphs."
+```
+
 ## 2. `v0.6.3` Cold 3-Turn Multilingual Live Chat (`qwen4:35b-a3b`)
 
 Hardware: Apple M1 Pro 32 GiB, external USB SSD.

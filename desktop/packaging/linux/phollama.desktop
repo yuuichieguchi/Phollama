@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Phollama
+Comment=Local AI Studio and MoE Inference Engine
+Exec=PhollamaDesktop
+Icon=phollama
+Terminal=false
+Categories=Development;Science;Utility;
+StartupWMClass=PhollamaDesktop

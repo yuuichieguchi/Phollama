@@ -845,6 +845,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <button id="arenaBtn" title="Compare 2 models side-by-side on the same prompt">Arena</button>
       <button id="fusionBtn" title="Combine multiple models (Weight Merge, Logit/Proxy Tuning, Think Relay, MoA)">Fusion</button>
       <button id="modelsBtn" title="Browse curated models, check RAM fit, and pull directly">Models</button>
+      <button id="setupBtn" title="Open first-run setup wizard and storage disk selector">Setup</button>
       <button id="connectBtn" title="Copy commands to connect Claude Code, Codex, Cursor, etc.">Connect Agents</button>
       <button id="keyBtn" title="Set Bearer API key" style="display:none">API Key</button>
       <button id="themeBtn" title="Toggle Dark/Light theme">Theme</button>
@@ -1063,7 +1064,97 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     s += R"HTML(      <div class="tool-head"><b id="pullStatusLabel">Pulling…</b><span id="pullStatusPct" class="tool-where">0%</span></div>
       <div class="prog-bar"><div class="prog-fill" id="pullProgFill"></div></div>
     </div>
+    <div id="storageManagerBox" class="tool-item" style="margin-bottom:12px">
+      <div class="tool-head">
+        <div><b>Model Storage</b> <span id="modelsDirDisplay" class="tool-where" style="margin-left:6px">Loading…</span></div>
+        <button id="changeDiskBtn" class="sm">Change Disk</button>
+      </div>
+      <div id="localModelsList" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
+    </div>
     <div id="catalogList"></div>
+  </div>
+</div>
+
+<style>
+.wiz-steps{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0 16px}
+.wiz-step{padding:7px 8px;border-radius:10px;border:1px solid var(--border);background:var(--panel2);font-size:11.5px;color:var(--muted);text-align:center;font-weight:500}
+.wiz-step.active{color:var(--text);border-color:var(--accent);background:var(--accent-soft)}
+.wiz-step.done{color:var(--ok);border-color:rgba(48,209,88,.28);background:var(--ok-soft)}
+.hw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:10px 0}
+.hw-card{padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--panel2)}
+.hw-card .k{font-size:11px;color:var(--muted);margin-bottom:3px}
+.hw-card .v{font-size:13.5px;font-weight:600;color:var(--text)}
+.vol-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin:10px 0}
+.vol-card{padding:11px 12px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);cursor:pointer;text-align:left;transition:border-color .15s,background .15s}
+.vol-card:hover{border-color:var(--border-strong);background:var(--panel2-hover)}
+.vol-card.selected{border-color:var(--accent);background:var(--accent-soft)}
+.vol-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;font-weight:600;font-size:13px;color:var(--text)}
+.vol-meta{font-size:11.5px;color:var(--muted);line-height:1.45}
+.wiz-foot{display:flex;align-items:center;justify-content:space-between;margin-top:16px;padding-top:12px;border-top:1px solid var(--border);gap:8px}
+</style>
+
+<div class="modal-bg" id="setupWizardModal">
+  <div class="modal" style="max-width:740px">
+    <div class="modal-head">
+      <h2 style="margin:0;font-size:16px">Phollama Setup Wizard</h2>
+      <button id="closeWizardBtn">Close</button>
+    </div>
+    <div class="wiz-steps" id="wizStepBar">
+      <div class="wiz-step active" data-step="1">1. Hardware</div>
+      <div class="wiz-step" data-step="2">2. Storage Disk</div>
+      <div class="wiz-step" data-step="3">3. Download Model</div>
+      <div class="wiz-step" data-step="4">4. Start Chatting</div>
+    </div>
+
+    <div id="wizPane1">
+      <p class="modal-sub">Phollama diagnosed your system to recommend models that run smoothly.</p>
+      <div class="hw-grid" id="wizHwGrid"></div>
+      <div class="tool-item" id="wizHwNote" style="font-size:12.5px;color:var(--text-soft)">Checking hardware acceleration…</div>
+    </div>
+
+    <div id="wizPane2" style="display:none">
+      <p class="modal-sub">Choose which disk stores downloaded models. External SSDs or secondary drives work great.</p>
+      <div class="vol-grid" id="wizVolGrid"></div>
+      <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
+        <input id="wizModelsDirInput" placeholder="/path/to/models" style="flex:1">
+        <button id="wizPickFolderBtn" class="sm" style="display:none">Browse…</button>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-soft);cursor:pointer">
+        <input type="checkbox" id="wizMoveExistingChk">
+        <span>Move existing local models to this directory (verified copy before cleanup)</span>
+      </label>
+      <div id="wizMoveStatusBox" class="tool-item" style="display:none;margin-top:10px">
+        <div class="tool-head"><b id="wizMoveLabel">Moving models…</b><span id="wizMovePct" class="tool-where">0%</span></div>
+        <div class="prog-bar"><div class="prog-fill" id="wizMoveFill"></div></div>
+      </div>
+      <div id="wizStorageMsg" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
+    </div>
+
+    <div id="wizPane3" style="display:none">
+      <p class="modal-sub">Pick a recommended model for your hardware, or enter any HuggingFace GGUF/SafeTensors spec.</p>
+      <div style="display:flex;gap:8px;margin-bottom:10px">
+        <input id="wizPullInput" placeholder="e.g. qwen3:8b or org/repo:Q4_K_M" style="flex:1">
+        <button id="wizPullBtn" class="primary">Download</button>
+      </div>
+      <div id="wizPullStatusBox" class="tool-item" style="display:none;margin-bottom:10px">
+        <div class="tool-head"><b id="wizPullLabel">Downloading…</b><span id="wizPullPct" class="tool-where">0%</span></div>
+        <div class="prog-bar"><div class="prog-fill" id="wizPullFill"></div></div>
+      </div>
+      <div id="wizRecList" style="display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto"></div>
+    </div>
+
+    <div id="wizPane4" style="display:none">
+      <p class="modal-sub">Setup is complete. Your hardware, storage disk, and model configuration are saved locally.</p>
+      <div class="tool-item" id="wizFinishSummary" style="font-size:12.5px;line-height:1.65;color:var(--text-soft)"></div>
+    </div>
+
+    <div class="wiz-foot">
+      <button id="wizBackBtn" style="visibility:hidden">Back</button>
+      <div style="display:flex;gap:8px">
+        <button id="wizSkipBtn" style="display:none">Skip Download</button>
+        <button id="wizNextBtn" class="primary">Next</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -4266,11 +4357,326 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+  let wizState = { step: 1, status: null, selectedDir: '', selectedModel: '' };
+
+  function fmtBytes(b) {
+    const n = Number(b || 0);
+    if (n >= 1024**3) return (n / (1024**3)).toFixed(1) + ' GiB';
+    if (n >= 1024**2) return (n / (1024**2)).toFixed(1) + ' MiB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return n + ' B';
+  }
+
+  function renderWizardStep() {
+    const step = wizState.step;
+    for (let i = 1; i <= 4; i++) {
+      const pane = $('wizPane' + i);
+      if (pane) pane.style.display = (i === step) ? '' : 'none';
+      const pill = document.querySelector('#wizStepBar .wiz-step[data-step="' + i + '"]');
+      if (pill) {
+        pill.className = 'wiz-step' + (i === step ? ' active' : (i < step ? ' done' : ''));
+      }
+    }
+    $('wizBackBtn').style.visibility = (step > 1) ? 'visible' : 'hidden';
+    const hasModels = (wizState.status && Number(wizState.status.model_count || 0) > 0) || !!wizState.selectedModel;
+    $('wizSkipBtn').style.display = (step === 3) ? '' : 'none';
+    if (step === 2) $('wizNextBtn').textContent = 'Save Storage & Next';
+    else if (step === 4) $('wizNextBtn').textContent = 'Start Chatting';
+    else $('wizNextBtn').textContent = 'Next';
+    if (step === 3 && !hasModels) {
+      $('wizSkipBtn').textContent = 'Skip for Now';
+    } else if (step === 3) {
+      $('wizSkipBtn').textContent = 'Keep Existing';
+    }
+    if (step === 4) {
+      const st = wizState.status || {};
+      const m = wizState.selectedModel || st.default_model || '(none selected yet)';
+      $('wizFinishSummary').innerHTML =
+        `<div><b>Models directory:</b> <code>${esc(st.models_dir || wizState.selectedDir || '')}</code></div>` +
+        `<div><b>Active model:</b> <code>${esc(m)}</code></div>` +
+        `<div><b>Local models detected:</b> ${Number(st.model_count || 0)}</div>`;
+    }
+  }
+
+  async function refreshWizardStatus() {
+    const r = await fetch('/v1/setup/status', {headers: apiHeaders()});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const st = await r.json();
+    wizState.status = st;
+    if (!wizState.selectedDir) wizState.selectedDir = st.models_dir || '';
+    if (!wizState.selectedModel && st.default_model) wizState.selectedModel = st.default_model;
+
+    const hw = st.hardware || {};
+    const accel = hw.has_metal ? 'Apple Metal' : (hw.has_cuda ? 'NVIDIA CUDA' : (hw.has_hip ? 'AMD ROCm/HIP' : (hw.has_sycl ? 'Intel SYCL' : (hw.has_vulkan ? 'Vulkan' : 'CPU'))));
+    $('wizHwGrid').innerHTML =
+      `<div class="hw-card"><div class="k">System</div><div class="v">${esc((hw.os || 'Local') + ' / ' + (hw.arch || ''))}</div></div>` +
+      `<div class="hw-card"><div class="k">Memory</div><div class="v">${fmtBytes(hw.total_ram_bytes)}</div></div>` +
+      `<div class="hw-card"><div class="k">Accelerator</div><div class="v">${esc(accel)}</div></div>` +
+      `<div class="hw-card"><div class="k">Free Disk</div><div class="v">${fmtBytes(hw.free_disk_bytes)}</div></div>`;
+    $('wizHwNote').textContent = (hw.cpu_brand || 'CPU') + ' (' + (hw.cpu_cores || 1) + ' cores) · GPU: ' + (hw.gpu_name || accel) +
+      (hw.gpu_vram_bytes > 0 ? ' (' + fmtBytes(hw.gpu_vram_bytes) + ' VRAM)' : (hw.is_unified_memory ? ' (Unified Memory)' : ''));
+
+    const vg = $('wizVolGrid');
+    vg.innerHTML = '';
+    const vols = st.volumes || [];
+    vols.forEach(v => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const active = (wizState.selectedDir && wizState.selectedDir === v.suggested_models_dir);
+      btn.className = 'vol-card' + (active ? ' selected' : '');
+      btn.innerHTML =
+        `<div class="vol-head"><span>${esc(v.name)}</span><span class="tool-where">${v.is_external ? 'External' : 'Internal'}</span></div>` +
+        `<div class="vol-meta">${fmtBytes(v.free_bytes)} free of ${fmtBytes(v.total_bytes)}<br><code>${esc(v.suggested_models_dir)}</code></div>`;
+      btn.onclick = () => {
+        wizState.selectedDir = v.suggested_models_dir;
+        $('wizModelsDirInput').value = wizState.selectedDir;
+        vg.querySelectorAll('.vol-card').forEach(el => el.classList.remove('selected'));
+        btn.classList.add('selected');
+      };
+      vg.appendChild(btn);
+    });
+    $('wizModelsDirInput').value = wizState.selectedDir || st.models_dir || '';
+    const hasNativePicker = !!(window.phollamaDesktop && typeof window.phollamaDesktop.pickFolder === 'function');
+    $('wizPickFolderBtn').style.display = hasNativePicker ? '' : 'none';
+    $('wizMoveExistingChk').disabled = !((st.local_models || []).length > 0);
+
+    const rl = $('wizRecList');
+    rl.innerHTML = '';
+    (st.recommendations || []).forEach(rec => {
+      const item = document.createElement('div');
+      item.className = 'tool-item';
+      const head = document.createElement('div');
+      head.className = 'tool-head';
+      head.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <b>${esc(rec.alias)}</b>
+        <span class="tool-where fit-${esc(rec.fit)}">${esc(rec.fit)}</span>
+        <span class="tool-where">${Number(rec.disk_gib || 0).toFixed(1)} GiB</span>
+      </div>`;
+      const b = document.createElement('button');
+      b.className = 'sm primary';
+      b.textContent = 'Download';
+      b.onclick = () => downloadModelInWizard(rec.alias);
+      head.appendChild(b);
+      item.appendChild(head);
+      if (rec.description) {
+        const d = document.createElement('div');
+        d.style.cssText = 'font-size:11.5px;color:var(--muted);margin-top:4px';
+        d.textContent = rec.description;
+        item.appendChild(d);
+      }
+      rl.appendChild(item);
+    });
+    return st;
+  }
+
+  async function moveModelsStream(payload, boxId, labelId, pctId, fillId) {
+    const box = $(boxId);
+    box.style.display = '';
+    $(labelId).textContent = 'Preparing move…';
+    $(pctId).textContent = '0%';
+    $(fillId).style.width = '2%';
+    const res = await fetch('/v1/models/move', {
+      method: 'POST', headers: apiHeaders(), body: JSON.stringify(Object.assign({}, payload, {stream: true}))
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + await res.text());
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const l of lines) {
+        if (!l.trim()) continue;
+        let j = null;
+        try { j = JSON.parse(l); } catch (_) { continue; }
+        if (j.error) throw new Error(j.error);
+        if (j.total > 0) {
+          const pct = Math.min(100, Math.round((j.completed / j.total) * 100));
+          $(pctId).textContent = pct + '%';
+          $(fillId).style.width = pct + '%';
+        }
+        if (j.status) $(labelId).textContent = (j.model ? j.model + ': ' : '') + j.status;
+      }
+    }
+    $(labelId).textContent = 'Move complete';
+    $(pctId).textContent = '100%';
+    $(fillId).style.width = '100%';
+  }
+
+  async function downloadModelInWizard(spec) {
+    if (!spec) return;
+    const box = $('wizPullStatusBox');
+    box.style.display = '';
+    $('wizPullLabel').textContent = 'Downloading ' + spec + '…';
+    $('wizPullPct').textContent = '0%';
+    $('wizPullFill').style.width = '2%';
+    try {
+      const res = await fetch('/v1/models/pull', {
+        method: 'POST', headers: apiHeaders(), body: JSON.stringify({name: spec, stream: true})
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + await res.text());
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let pulledId = '';
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          let j = null;
+          try { j = JSON.parse(l); } catch (_) { continue; }
+          if (j.error) throw new Error(j.error);
+          if (j.model) pulledId = j.model;
+          if (j.total > 0) {
+            const pct = Math.min(100, Math.round((j.completed / j.total) * 100));
+            $('wizPullPct').textContent = pct + '%';
+            $('wizPullFill').style.width = pct + '%';
+          }
+          if (j.status) $('wizPullLabel').textContent = spec + ' (' + j.status + ')';
+        }
+      }
+      $('wizPullLabel').textContent = 'Ready: ' + (pulledId || spec);
+      $('wizPullPct').textContent = '100%';
+      $('wizPullFill').style.width = '100%';
+      if (pulledId) wizState.selectedModel = pulledId;
+      await refreshModels();
+      await refreshWizardStatus();
+    } catch (e) {
+      $('wizPullLabel').textContent = 'Download failed: ' + e.message;
+    }
+  }
+
+  async function openSetupWizard(startStep) {
+    wizState.step = startStep || 1;
+    $('setupWizardModal').classList.add('open');
+    $('wizStorageMsg').textContent = '';
+    try {
+      await refreshWizardStatus();
+    } catch (e) {
+      $('wizHwNote').textContent = 'Failed to load setup status: ' + e.message;
+    }
+    renderWizardStep();
+  }
+  window.phollamaOpenWizard = () => openSetupWizard(1);
+
+  $('closeWizardBtn').onclick = () => $('setupWizardModal').classList.remove('open');
+  $('setupBtn').onclick = () => openSetupWizard(1);
+  $('changeDiskBtn').onclick = () => { $('modelsModal').classList.remove('open'); openSetupWizard(2); };
+  $('wizBackBtn').onclick = () => { if (wizState.step > 1) { wizState.step--; renderWizardStep(); } };
+  $('wizSkipBtn').onclick = () => { if (wizState.step === 3) { wizState.step = 4; renderWizardStep(); } };
+  $('wizPullBtn').onclick = () => downloadModelInWizard($('wizPullInput').value.trim());
+  $('wizPickFolderBtn').onclick = async () => {
+    if (!window.phollamaDesktop || !window.phollamaDesktop.pickFolder) return;
+    const p = await window.phollamaDesktop.pickFolder(wizState.selectedDir || '');
+    if (p) {
+      wizState.selectedDir = p;
+      $('wizModelsDirInput').value = p;
+    }
+  };
+  $('wizNextBtn').onclick = async () => {
+    if (wizState.step === 2) {
+      const targetDir = $('wizModelsDirInput').value.trim();
+      if (!targetDir) { $('wizStorageMsg').textContent = 'Please select or enter a models directory.'; return; }
+      $('wizStorageMsg').textContent = 'Saving storage path…';
+      try {
+        const curDir = (wizState.status && wizState.status.models_dir) || '';
+        const wantMove = $('wizMoveExistingChk').checked && curDir && targetDir !== curDir;
+        if (wantMove) {
+          await moveModelsStream({src_dir: curDir, dst_dir: targetDir, all: true, set_default: true},
+            'wizMoveStatusBox', 'wizMoveLabel', 'wizMovePct', 'wizMoveFill');
+        }
+        const r = await fetch('/v1/storage/config', {
+          method: 'POST', headers: apiHeaders(), body: JSON.stringify({models_dir: targetDir})
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + await r.text());
+        wizState.selectedDir = targetDir;
+        await refreshModels();
+        await refreshWizardStatus();
+        $('wizStorageMsg').textContent = 'Saved: ' + targetDir;
+        wizState.step = 3;
+        renderWizardStep();
+      } catch (e) {
+        $('wizStorageMsg').textContent = 'Error: ' + e.message;
+      }
+      return;
+    }
+    if (wizState.step === 4) {
+      try {
+        await fetch('/v1/storage/config', {
+          method: 'POST', headers: apiHeaders(),
+          body: JSON.stringify({setup_completed: true, default_model: wizState.selectedModel || ''})
+        });
+        if (wizState.selectedModel) {
+          await fetch('/v1/models/select', {
+            method: 'POST', headers: apiHeaders(),
+            body: JSON.stringify({model: wizState.selectedModel})
+          }).catch(() => {});
+        }
+      } catch (_) {}
+      $('setupWizardModal').classList.remove('open');
+      await refreshModels();
+      const inp = $('promptInput');
+      if (inp) inp.focus();
+      return;
+    }
+    wizState.step++;
+    renderWizardStep();
+  };
+
   async function openModelsModal() {
     $('modelsModal').classList.add('open');
     const list = $('catalogList');
+    const localEl = $('localModelsList');
     list.innerHTML = '<div style="color:var(--muted)">Loading catalog…</div>';
+    if (localEl) localEl.innerHTML = '';
     try {
+      const sr = await fetch('/v1/setup/status', {headers: apiHeaders()});
+      if (sr.ok) {
+        const st = await sr.json();
+        $('modelsDirDisplay').textContent = st.models_dir || '';
+        const lmodels = st.local_models || [];
+        if (localEl) {
+          if (!lmodels.length) {
+            localEl.innerHTML = '<div style="font-size:12px;color:var(--muted)">No local models in this directory yet.</div>';
+          } else {
+            lmodels.forEach(lm => {
+              const row = document.createElement('div');
+              row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px';
+              row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>${esc(lm.name)}</b> <span class="tool-where">${fmtBytes(lm.size_bytes)}</span></span>`;
+              const mv = document.createElement('button');
+              mv.className = 'sm';
+              mv.textContent = 'Move';
+              mv.onclick = async () => {
+                let dst = '';
+                if (window.phollamaDesktop && window.phollamaDesktop.pickFolder) {
+                  dst = await window.phollamaDesktop.pickFolder(st.models_dir || '');
+                } else {
+                  dst = window.prompt('Move ' + lm.name + ' to directory:', st.models_dir || '') || '';
+                }
+                if (!dst) return;
+                try {
+                  await moveModelsStream({src_dir: st.models_dir, dst_dir: dst, model: lm.path},
+                    'pullStatusBox', 'pullStatusLabel', 'pullStatusPct', 'pullProgFill');
+                  await refreshModels();
+                  openModelsModal();
+                } catch (err) {
+                  $('pullStatusBox').style.display = '';
+                  $('pullStatusLabel').textContent = 'Move failed: ' + err.message;
+                }
+              };
+              row.appendChild(mv);
+              localEl.appendChild(row);
+            });
+          }
+        }
+      }
       const r = await fetch('/v1/catalog', {headers: apiHeaders()});
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const j = await r.json();
@@ -4747,6 +5153,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   loadThreads();
   updateToolsHud();
   refreshModels();
+  fetch('/v1/setup/status', {headers: apiHeaders()})
+    .then(r => r.ok ? r.json() : null)
+    .then(st => { if (st && !st.setup_completed && Number(st.model_count || 0) === 0) openSetupWizard(1); })
+    .catch(() => {});
   refreshUpdateStatus();
   serverToolsReady = refreshServerTools();
   pollTelemetry();
