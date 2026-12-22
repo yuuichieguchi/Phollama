@@ -16,7 +16,8 @@ cmake -B "${BUILD_DIR}" -G Ninja \
   -DPHOLLAMA_ENABLE_MTMD=ON \
   -DPHOLLAMA_ENABLE_HIP=ON \
   -DPHOLLAMA_PORTABLE_BUILD=ON \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DAMDGPU_TARGETS="${AMDGPU_TARGETS}"
 
-cmake --build "${BUILD_DIR}" -j "${JOBS}"
+cmake --build "${BUILD_DIR}" --target Phollama -j "${JOBS}"
 echo "Built Linux HIP binary at ${BUILD_DIR}/Phollama (targets: ${AMDGPU_TARGETS})"

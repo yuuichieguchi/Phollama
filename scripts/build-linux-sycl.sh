@@ -25,5 +25,5 @@ cmake -B "${BUILD_DIR}" -G Ninja \
   -DPHOLLAMA_PORTABLE_BUILD=ON \
   "${EXTRA[@]}"
 
-cmake --build "${BUILD_DIR}" -j "${JOBS}"
+cmake --build "${BUILD_DIR}" --target Phollama -j "${JOBS}"
 echo "Built Linux SYCL binary at ${BUILD_DIR}/Phollama"

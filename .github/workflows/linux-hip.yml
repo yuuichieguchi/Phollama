@@ -62,7 +62,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3 hipblas-dev rocblas-dev
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -73,6 +73,7 @@ jobs:
       - name: Configure git safe directory
         run: git config --global --add safe.directory '*'
       - name: Build HIP binary
+        shell: bash
         env:
           AMDGPU_TARGETS: ${{ inputs.amdgpu_targets }}
         run: |

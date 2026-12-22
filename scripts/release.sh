@@ -717,52 +717,89 @@ for asset in "${LOCAL_ASSETS[@]}"; do
         --jq '.id' >/dev/null
 done
 
-watch_workflow_run() {
-    local run_id="$1"
-    local label="$2"
-    local failures=0
+watch_all_workflow_runs() {
+    local entries=("$@")
+    local count="${#entries[@]}"
+    if [ "${count}" -eq 0 ]; then
+        return 0
+    fi
+
+    local ids=()
+    local labels=()
+    local done_flags=()
+    local fail_counts=()
     local max_failures=10
-    local info=""
-    local status=""
-    local conclusion=""
-    echo "==> Watching GitHub Actions run ${run_id} (${label})..."
+    local entry rid label info status conclusion i remaining
+
+    for entry in "${entries[@]}"; do
+        ids+=("${entry%%:*}")
+        labels+=("${entry#*:}")
+        done_flags+=(0)
+        fail_counts+=(0)
+    done
+
+    echo "==> Watching ${count} GitHub Actions runs in parallel (fail-fast)..."
+    for ((i = 0; i < count; i++)); do
+        echo "    [${labels[$i]}] run ${ids[$i]}: https://github.com/${REPO}/actions/runs/${ids[$i]}"
+    done
+
     while true; do
-        if info="$(gh run view "${run_id}" --json status,conclusion 2>&1)"; then
-            failures=0
-            status="$(printf '%s\n' "${info}" | jq -r '.status // ""')"
-            conclusion="$(printf '%s\n' "${info}" | jq -r '.conclusion // ""')"
-            if [ "${status}" = "completed" ]; then
-                if [ "${conclusion}" = "success" ]; then
-                    echo "==> GitHub Actions run ${run_id} (${label}) completed successfully."
-                    return 0
+        remaining=0
+        for ((i = 0; i < count; i++)); do
+            if [ "${done_flags[$i]}" -eq 1 ]; then
+                continue
+            fi
+            rid="${ids[$i]}"
+            label="${labels[$i]}"
+            if info="$(gh run view "${rid}" --json status,conclusion 2>&1)"; then
+                fail_counts[$i]=0
+                status="$(printf '%s\n' "${info}" | jq -r '.status // ""')"
+                conclusion="$(printf '%s\n' "${info}" | jq -r '.conclusion // ""')"
+                if [ "${status}" = "completed" ]; then
+                    done_flags[$i]=1
+                    if [ "${conclusion}" = "success" ]; then
+                        echo "==> [${label}] run ${rid} completed successfully."
+                    else
+                        echo "ERROR: [${label}] run ${rid} finished with conclusion='${conclusion}': https://github.com/${REPO}/actions/runs/${rid}" >&2
+                        for ((j = 0; j < count; j++)); do
+                            if [ "${done_flags[$j]}" -eq 0 ]; then
+                                echo "    Cancelling sibling run ${ids[$j]} (${labels[$j]})..." >&2
+                                gh run cancel "${ids[$j]}" >/dev/null 2>&1 || true
+                            fi
+                        done
+                        return 1
+                    fi
+                else
+                    remaining=$((remaining + 1))
+                    echo "    [${label}] run ${rid} status=${status}..."
                 fi
-                echo "ERROR: GitHub Actions run ${run_id} (${label}) finished with conclusion='${conclusion}'." >&2
-                return 1
+            else
+                fail_counts[$i]=$((fail_counts[$i] + 1))
+                echo "WARNING: Transient error polling ${label} run ${rid} (${fail_counts[$i]}/${max_failures}): ${info}" >&2
+                if [ "${fail_counts[$i]}" -ge "${max_failures}" ]; then
+                    echo "ERROR: Giving up polling ${label} run ${rid} after ${max_failures} consecutive errors." >&2
+                    return 1
+                fi
+                remaining=$((remaining + 1))
             fi
-            echo "    [${label}] run ${run_id} status=${status}..."
-        else
-            failures=$((failures + 1))
-            echo "WARNING: Transient error polling ${label} run ${run_id} (${failures}/${max_failures}): ${info}" >&2
-            if [ "${failures}" -ge "${max_failures}" ]; then
-                echo "ERROR: Giving up polling ${label} run ${run_id} after ${max_failures} consecutive errors." >&2
-                return 1
-            fi
+        done
+        if [ "${remaining}" -eq 0 ]; then
+            echo "==> All ${count} GitHub Actions runs completed successfully."
+            return 0
         fi
-        sleep 30
+        sleep 20
     done
 }
 
-if [ -n "${LINUX_RUN_ID}" ]; then
-    watch_workflow_run "${LINUX_RUN_ID}" "linux-cuda.yml"
-fi
-if [ -n "${WIN_CUDA_RUN_ID}" ]; then
-    watch_workflow_run "${WIN_CUDA_RUN_ID}" "windows-cuda.yml"
-fi
-if [ -n "${LINUX_HIP_RUN_ID}" ]; then watch_workflow_run "${LINUX_HIP_RUN_ID}" "linux-hip.yml"; fi
-if [ -n "${LINUX_SYCL_RUN_ID}" ]; then watch_workflow_run "${LINUX_SYCL_RUN_ID}" "linux-sycl.yml"; fi
-if [ -n "${LINUX_ARM64_CUDA_RUN_ID}" ]; then watch_workflow_run "${LINUX_ARM64_CUDA_RUN_ID}" "linux-arm64-cuda.yml"; fi
-if [ -n "${DESKTOP_LINUX_RUN_ID}" ]; then watch_workflow_run "${DESKTOP_LINUX_RUN_ID}" "desktop-linux.yml"; fi
-if [ -n "${DESKTOP_WIN_RUN_ID}" ]; then watch_workflow_run "${DESKTOP_WIN_RUN_ID}" "desktop-windows.yml"; fi
+ACTIVE_CI_RUNS=()
+if [ -n "${LINUX_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_RUN_ID}:linux-cuda.yml"); fi
+if [ -n "${WIN_CUDA_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${WIN_CUDA_RUN_ID}:windows-cuda.yml"); fi
+if [ -n "${LINUX_HIP_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_HIP_RUN_ID}:linux-hip.yml"); fi
+if [ -n "${LINUX_SYCL_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_SYCL_RUN_ID}:linux-sycl.yml"); fi
+if [ -n "${LINUX_ARM64_CUDA_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${LINUX_ARM64_CUDA_RUN_ID}:linux-arm64-cuda.yml"); fi
+if [ -n "${DESKTOP_LINUX_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${DESKTOP_LINUX_RUN_ID}:desktop-linux.yml"); fi
+if [ -n "${DESKTOP_WIN_RUN_ID}" ]; then ACTIVE_CI_RUNS+=("${DESKTOP_WIN_RUN_ID}:desktop-windows.yml"); fi
+watch_all_workflow_runs "${ACTIVE_CI_RUNS[@]}"
 
 echo "==> Verifying all ${#EXPECTED_ASSETS[@]} uploaded draft release assets..."
 ASSETS_JSON="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets")"
