@@ -1,6 +1,7 @@
 #include "phollama/planner.hpp"
 
 #include "phollama/moe_coactivation.hpp"
+#include "phollama/safetensors_vision.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -191,7 +192,17 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
         plan.compatibility_notes.push_back("Multi-GPU layer split requested: " + opts.layer_split_spec);
     }
     if (opts.vision_mode != "off") {
-        plan.compatibility_notes.push_back("Vision mode: " + opts.vision_mode);
+        std::string note = "Vision mode: " + opts.vision_mode;
+        if (plan.is_local && (plan.model_format == "safetensors" || plan.model_format == "ollama")) {
+            const auto vprobe = probe_embedded_safetensors_vision(plan.resolved_path_or_spec);
+            if (vprobe.has_vision) {
+                note += " (embedded SafeTensors: " + vprobe.projector_type +
+                        ", " + std::to_string(vprobe.vision_tensor_count) + " tensors)";
+            } else if (!vprobe.reason_if_unsupported.empty()) {
+                note += " (embedded vision unsupported: " + vprobe.reason_if_unsupported + ")";
+            }
+        }
+        plan.compatibility_notes.push_back(std::move(note));
     }
     return plan;
 }

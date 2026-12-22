@@ -840,7 +840,7 @@ Usage:
                  [--verify-code] [--max-code-rewinds <n>] [--code-verifier-cmd <cmd>] [--lsp-cmd <cmd>]
                  [--soft-thinking] [--soft-thinking-topk <1..64>] [--soft-thinking-entropy <f>]
                  [--enable-mcp-stdio] [--no-mcp] [--mcp-config <path>] [--tool-timeout-ms <ms>]
-                 [--mmproj <path>] [--vision <auto|on|off|gpu|cpu>] [--image-min-tokens <n>] [--image-max-tokens <n>]
+                 [--mmproj <path>] [--vision <auto|on|off|gpu|cpu>] [--image <path>] [--image-min-tokens <n>] [--image-max-tokens <n>]
                  [--image-gen-bin <path>] [--image-gen-model <path>] [--image-gen-dir <dir>] [--image-gen-steps <n>] [--image-gen-cfg <f>]
                  [--gpus <ids>] [--split-mode <layer|row|none>] [--main-gpu <id>] [--layer-split <auto|cuts>]
                  [--tensor-split <f1,f2,...>] [--peer-device] [--pipeline-windows <n>] [--prefill-gpu <id>] [--decode-gpu <id>]
@@ -1753,6 +1753,7 @@ int main(int argc, char** argv) {
 
         if (cmd == "run") {
             std::vector<std::string> model_paths;
+            std::vector<std::string> image_paths;
             std::string prompt = "Hello Phollama!";
             bool has_prompt = false;
             bool chat_mode = false;
@@ -1774,6 +1775,8 @@ int main(int argc, char** argv) {
                 if ((arg == "-p" || arg == "--prompt") && i + 1 < argc) {
                     prompt = argv[++i];
                     has_prompt = true;
+                } else if (arg == "--image" && i + 1 < argc) {
+                    image_paths.push_back(argv[++i]);
                 } else if (arg == "--model" && i + 1 < argc) {
                     model_paths.push_back(argv[++i]);
                 } else if (arg == "--chat") chat_mode = true;
@@ -1839,7 +1842,74 @@ int main(int argc, char** argv) {
             phollama::SamplingParams sp = copts.sampling;
             const std::string& system_prompt = copts.system_prompt;
             phollama::GenerationResult res;
-            if (eng->uses_chat_orchestration() && (chat_mode || !system_prompt.empty())) {
+            if (!image_paths.empty()) {
+                std::vector<phollama::MediaAttachment> media;
+                media.reserve(image_paths.size());
+                for (const auto& ip : image_paths) {
+                    std::ifstream imf(ip, std::ios::binary);
+                    if (!imf) {
+                        throw std::runtime_error("Failed to open image file: " + ip);
+                    }
+                    phollama::MediaAttachment ma;
+                    ma.bytes.assign((std::istreambuf_iterator<char>(imf)), std::istreambuf_iterator<char>());
+                    if (ma.bytes.empty()) {
+                        throw std::runtime_error("Image file is empty: " + ip);
+                    }
+                    media.push_back(std::move(ma));
+                }
+                std::string user_text = prompt;
+                size_t marker_count = 0;
+                size_t mpos = 0;
+                const std::string marker = "<__media__>";
+                while ((mpos = user_text.find(marker, mpos)) != std::string::npos) {
+                    ++marker_count;
+                    mpos += marker.size();
+                }
+                if (marker_count < media.size()) {
+                    std::string prefix;
+                    for (size_t k = marker_count; k < media.size(); ++k) {
+                        prefix += marker + "\n";
+                    }
+                    user_text = prefix + user_text;
+                }
+                std::string formatted = user_text;
+                if (chat_mode || !system_prompt.empty()) {
+                    std::vector<phollama::ChatMessage> msgs;
+                    if (!system_prompt.empty()) msgs.push_back({"system", system_prompt, "", {}});
+                    msgs.push_back({"user", user_text, "", {}});
+                    formatted = eng->format_chat(msgs, {}, true);
+                    for (const auto& ds : eng->default_stop_sequences()) {
+                        sp.stop_sequences.push_back(ds);
+                    }
+                }
+                size_t last_open = formatted.rfind("<think>");
+                size_t last_close = formatted.rfind("</think>");
+                if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
+                    if (sp.reasoning_budget_tokens == 0) {
+                        formatted += "</think>\n\n";
+                        sp.prompt_opens_think = false;
+                    } else {
+                        sp.prompt_opens_think = true;
+                    }
+                }
+                ActiveRunGuard run_guard(eng.get());
+                try {
+                    res = eng->generate_multimodal(formatted, media, sp, [](uint32_t, std::string_view piece) {
+                        if (g_received_signal.load(std::memory_order_relaxed) != 0) {
+                            return false;
+                        }
+                        std::cout << piece << std::flush;
+                        return true;
+                    });
+                } catch (const std::exception&) {
+                    int sig = g_received_signal.load(std::memory_order_relaxed);
+                    if (sig != 0) {
+                        std::cout << "\n";
+                        return 128 + sig;
+                    }
+                    throw;
+                }
+            } else if (eng->uses_chat_orchestration() && (chat_mode || !system_prompt.empty())) {
                 std::vector<phollama::ChatMessage> msgs;
                 if (!system_prompt.empty()) msgs.push_back({"system", system_prompt, "", {}});
                 msgs.push_back({"user", prompt, "", {}});

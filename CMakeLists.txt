@@ -45,6 +45,7 @@ add_library(phollama_core STATIC
     src/photon.cpp
     src/grammar.cpp
     src/safetensors_gguf.cpp
+    src/safetensors_vision.cpp
     src/disk_cache_guard.cpp
     src/engine.cpp
     src/fusion.cpp

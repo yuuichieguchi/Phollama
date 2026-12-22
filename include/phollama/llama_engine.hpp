@@ -3,6 +3,7 @@
 #include "phollama/engine.hpp"
 #include "phollama/kv_disk_cache.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -174,9 +175,21 @@ private:
         std::vector<TokenProb> q_probs; // Populated for stochastic speculative sampling (sorted ascending by id)
     };
 
+    struct MultimodalSegment {
+        bool is_media = false;
+        bool use_non_causal = false;
+        size_t cell_start = 0;         // start index in req->prompt (cell/token space)
+        size_t cell_count = 0;         // number of cells (text tokens or media embedding rows)
+        int32_t pos_start = 0;         // RoPE temporal position at segment start
+        int32_t pos_count = 0;         // RoPE temporal positions consumed (P <= N for M-RoPE, P == N for text)
+        std::vector<float> embd;       // media only: cell_count * n_embd_inp_ floats
+        std::vector<std::array<int32_t, 4>> pos4; // media only: exact 4D M-RoPE or 1D positions per row
+    };
+
     struct RadixEntry {
         int32_t seq_id = -1;
         std::vector<uint32_t> tokens;
+        std::vector<int32_t> cell_next_pos; // empty for pure-text entries
         uint64_t last_used_tick = 0;
         size_t physical_cells = 0;       // 0 means uncompressed (tokens.size())
         bool is_kvzip_compressed = false;
@@ -193,6 +206,7 @@ private:
 
     struct HybridRadixEntry {
         std::vector<uint32_t> tokens;
+        std::vector<int32_t> cell_next_pos; // empty for pure-text entries
         std::vector<uint8_t> ctx_blob;
         std::vector<float> mtp_pending_h;
         std::vector<uint8_t> mtp_blob;
@@ -202,6 +216,7 @@ private:
     struct Slot {
         int32_t seq_id = 0;
         std::vector<uint32_t> cached_tokens;
+        std::vector<int32_t> cached_cell_next_pos; // empty for pure-text slots
         std::vector<uint32_t> draft_cached_tokens;
         std::shared_ptr<ActiveRequest> req;
         size_t prompt_cursor = 0;
@@ -359,6 +374,9 @@ private:
     std::vector<ggml_backend_dev_t> prefill_devices_storage_;
     std::vector<float> tensor_split_storage_;
     std::string resolved_mmproj_path_;
+    std::string ephemeral_mmproj_path_;
+    std::string vision_source_ = "none"; // "external_mmproj", "embedded_safetensors", "none"
+    std::string vision_projector_type_;
     bool vision_use_gpu_ = true;
     int32_t active_gpu_count_ = 0;
     llama_model* prefill_model_ = nullptr;
@@ -376,9 +394,6 @@ private:
     mutable mtmd_context* mtmd_ctx_ = nullptr;
 #endif
     mutable std::mutex mtmd_mutex_;
-    mutable bool pause_scheduler_requested_ = false;
-    mutable bool scheduler_paused_ = false;
-    mutable std::condition_variable pause_cv_;
     mutable std::unique_ptr<KvSpillStore> kv_spill_store_;
     mutable std::unique_ptr<MoeCoactivationTracker> coactivation_tracker_;
     mutable uint64_t kv_spill_writes_ = 0;
@@ -539,6 +554,13 @@ private:
                             const float* h_rows,
                             bool fuse_next_step0 = false,
                             int32_t next_tok_for_step0 = 0) const;
+    bool mtp_catchup_embds(Slot& sl,
+                           llama_batch_ext* mtp_batch,
+                           const float* embd_rows,
+                           const std::array<int32_t, 4>* pos4,
+                           size_t n_rows,
+                           const float* h_rows,
+                           int32_t end_pos) const;
     std::vector<DraftProposal> propose_mtp_tokens(Slot& sl,
                                                   llama_batch_ext* mtp_batch,
                                                   uint32_t max_draft) const;

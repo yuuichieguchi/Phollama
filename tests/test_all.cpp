@@ -24,6 +24,7 @@
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
 #include "phollama/safetensors_gguf.hpp"
+#include "phollama/safetensors_vision.hpp"
 #include "phollama/security.hpp"
 #include "phollama/server.hpp"
 #include "phollama/sessions.hpp"
@@ -41,6 +42,10 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#if defined(PHOLLAMA_HAS_MTMD)
+#include "mtmd.h"
+#include "mtmd-helper.h"
+#endif
 #include <dirent.h>
 #include <fcntl.h>
 #endif
@@ -11531,6 +11536,7 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 #include "test_cuda_moe_and_flags.inc"
 #include "test_kv_streaming_grow_hadamard.inc"
 #include "test_imatrix_mixed_quant.inc"
+#include "test_vision_scheduler_safetensors.inc"
 
 } // namespace
 
@@ -13091,6 +13097,7 @@ int main(int argc, char** argv) {
     run_all_cuda_moe_and_flags_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_kv_streaming_grow_hadamard_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_imatrix_mixed_quant_tests(tmp_dir, argc >= 2 ? argv[1] : "");
+    run_all_vision_scheduler_safetensors_tests(tmp_dir, argc >= 2 ? argv[1] : "");
 
     // Comprehensive verification of the new clean-room feature suite
     {
