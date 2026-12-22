@@ -35,9 +35,9 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 最新のリリースから [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) でインストーラーを取得してください:
 
-- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（Developer ID 署名・Apple 公証済み）をダウンロードして開き、`Phollama.app` を `Applications` にドラッグして起動します。
-- **Windows（x86-64）**: `Phollama-v<VER>-windows-x64-setup.exe` をダウンロードして実行します。
-- **Linux（x86-64）**: `Phollama-v<VER>-linux-x86_64.AppImage` をダウンロードし、`chmod +x` で実行権限を付与して起動します。
+- **macOS（Apple Silicon）**: `Phollama-v<VER>-macos-arm64.dmg`（Apple Metal、Developer ID 署名・Apple 公証済み）をダウンロードして開き、`Phollama.app` を `Applications` にドラッグして起動します。
+- **Windows（x86-64）**: `Phollama-v<VER>-windows-x64-setup.exe`（NVIDIA CUDA 12 同梱・自動 CPU フォールバック、ドライバのみ）をダウンロードして実行します。
+- **Linux（x86-64）**: `Phollama-v<VER>-linux-x86_64.AppImage`（NVIDIA CUDA 12 同梱・自動 CPU フォールバック）をダウンロードし、`chmod +x` で実行権限を付与して起動します。**AMD ROCm HIP** / **Intel Arc SYCL** 環境では `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` を実行すると GPU バックエンドを自動判別し、対応エンジンと Desktop App を一括で導入できます（AppImage が同一バージョンのホスト `Phollama` を自動利用します）。
 
 初回起動時にモデル未設定の場合は、検出ハードウェアの 1 行表示付きで **1. Storage Disk**（ネイティブフォルダ選択と検証付き `Phollama models move` 対応）、続いて **2. Choose Model**（既存モデル選択または推奨モデルのダウンロード）の 2 ステップウィザードが開きます。
 

@@ -127,6 +127,7 @@ $cmakeArgs = @(
     '-DPHOLLAMA_ENABLE_CURL=ON',
     '-DPHOLLAMA_ENABLE_CUDA=ON',
     '-DPHOLLAMA_PORTABLE_BUILD=ON',
+    '-DPHOLLAMA_BUILD_DESKTOP=ON',
     "-DCURL_DIR=$depsDir/lib/cmake/CURL",
     "-DCMAKE_PREFIX_PATH=$depsDir",
     '-DCMAKE_REQUIRE_FIND_PACKAGE_CURL=ON',
@@ -152,9 +153,9 @@ Write-Host "==> Building phollama_core and llama (fail-fast C++ check, -j$Jobs).
 & cmake --build $appDir --target phollama_core llama --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw 'C++ build (phollama_core/llama) failed.' }
 
-Write-Host "==> Building Phollama.exe (-j$Jobs)..."
-& cmake --build $appDir --target Phollama --parallel $Jobs
-if ($LASTEXITCODE -ne 0) { throw 'Phollama build failed.' }
+Write-Host "==> Building Phollama.exe and PhollamaDesktop.exe (-j$Jobs)..."
+& cmake --build $appDir --target Phollama PhollamaDesktop --parallel $Jobs
+if ($LASTEXITCODE -ne 0) { throw 'Phollama / PhollamaDesktop build failed.' }
 
 if ($haveCcache) {
     Write-Host '==> ccache stats:'
@@ -169,6 +170,10 @@ foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
 $exePath = Join-Path $appDir 'Phollama.exe'
 if (-not (Test-Path $exePath)) {
     throw "Expected executable missing: $exePath"
+}
+$desktopExePath = Join-Path $appDir 'PhollamaDesktop.exe'
+if (-not (Test-Path $desktopExePath)) {
+    throw "Expected desktop executable missing: $desktopExePath"
 }
 
 Write-Host "==> Verifying Phollama.exe startup without CUDA on PATH..."

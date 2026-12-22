@@ -18,7 +18,7 @@ All notable changes to Phollama are documented in this file.
 - **Native Desktop App, Brand Assets, macOS Notarization & Multi-Hardware Release Pipeline**:
   - Added native `PhollamaDesktop` shell (`WKWebView` on macOS, `GTK3` + `WebKitGTK` on Linux, `WebView2` on Windows), streamlined 2-step Setup Wizard (`1. Storage Disk` -> `2. Choose Model`) with existing local model discovery, `models dir` / `models move`, official Phollama logos and adaptive banners, Calyx-style `About Phollama` window, and `Check for Updates...` menu check.
   - Enabled Apple Developer ID Application code signing, hardened runtime, Apple notarization, stapling, and Gatekeeper verification (`spctl --assess`) for macOS `.dmg` and CLI artifacts.
-  - Added official AMD ROCm/HIP, Intel Arc SYCL, Linux aarch64 CUDA, Linux AppImage, and Windows Setup installer release workflows (plus `dsv4_hc_post_gated` CUDA/HIP and SYCL fixes for `qwen4exp`), and polished the embedded Web UI modals and docs across English, Japanese, and Simplified Chinese.
+  - Added official AMD ROCm/HIP, Intel Arc SYCL, Linux aarch64 CUDA, Linux AppImage, and Windows Setup installer release workflows (plus `dsv4_hc_post_gated` CUDA/HIP and SYCL fixes for `qwen4exp`), bundled CUDA 12 runtime libraries (with automatic CPU fallback) directly inside the official Windows `.exe` Setup and Linux `.AppImage` installers, updated `install.sh` (`PHOLLAMA_INSTALL_DESKTOP=1`) to install macOS `.app` directly to `Applications` and pair GPU-auto-detected Linux CUDA/HIP/SYCL engines with the AppImage via `AppRun`, and polished the embedded Web UI modals and docs across English, Japanese, and Simplified Chinese.
 
 ## [0.16.0] - 2026-12-22
 

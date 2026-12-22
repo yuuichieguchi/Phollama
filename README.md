@@ -33,9 +33,9 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 Download the latest release installer from [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest):
 
-- **macOS (Apple Silicon)**: Download `Phollama-v<VER>-macos-arm64.dmg` (Developer ID signed and Apple notarized), open it, drag `Phollama.app` into `Applications`, and launch.
-- **Windows (x86-64)**: Download and run `Phollama-v<VER>-windows-x64-setup.exe`.
-- **Linux (x86-64)**: Download `Phollama-v<VER>-linux-x86_64.AppImage`, make it executable (`chmod +x`), and run.
+- **macOS (Apple Silicon)**: Download `Phollama-v<VER>-macos-arm64.dmg` (Apple Metal, Developer ID signed and Apple notarized), open it, drag `Phollama.app` into `Applications`, and launch.
+- **Windows (x86-64)**: Download and run `Phollama-v<VER>-windows-x64-setup.exe` (NVIDIA CUDA 12 built-in with automatic CPU fallback, driver-only).
+- **Linux (x86-64)**: Download `Phollama-v<VER>-linux-x86_64.AppImage` (NVIDIA CUDA 12 built-in with automatic CPU fallback), make it executable (`chmod +x`), and run. For **AMD ROCm HIP** or **Intel Arc SYCL**, run `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` to auto-detect your GPU backend and install both the native GPU engine and Desktop App together (the AppImage automatically uses your matching host `Phollama` binary).
 
 On first launch with no models configured, the 2-step Setup Wizard shows a compact detected hardware line and opens directly to **1. Storage Disk** (with native folder picker and verified `Phollama models move`), followed by **2. Choose Model** to pick a local model or download a recommended model.
 

@@ -556,8 +556,13 @@ if [ "${SKIP_WINDOWS_CUDA}" -eq 0 ] && [ "${HAVE_WINDOWS_CUDA}" -eq 0 ]; then NE
 if [ "${SKIP_LINUX_HIP}" -eq 0 ]; then NEED_LINUX_HIP_CI=1; fi
 if [ "${SKIP_LINUX_SYCL}" -eq 0 ]; then NEED_LINUX_SYCL_CI=1; fi
 if [ "${SKIP_LINUX_ARM64_CUDA}" -eq 0 ]; then NEED_LINUX_ARM64_CUDA_CI=1; fi
-if [ "${SKIP_DESKTOP}" -eq 0 ]; then
+# When linux-cuda.yml / windows-cuda.yml run, they build and upload CUDA-enabled
+# Desktop installers directly. Only dispatch standalone CPU desktop workflows if
+# the corresponding CUDA CI workflow is not running.
+if [ "${SKIP_DESKTOP}" -eq 0 ] && [ "${NEED_LINUX_CI}" -eq 0 ]; then
     NEED_DESKTOP_LINUX_CI=1
+fi
+if [ "${SKIP_DESKTOP}" -eq 0 ] && [ "${NEED_WIN_CUDA_CI}" -eq 0 ]; then
     NEED_DESKTOP_WIN_CI=1
 fi
 
@@ -588,10 +593,8 @@ fi
 if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
     EXPECTED_ASSETS+=("${LINUX_ARM64_CUDA_PKG}" "${LINUX_ARM64_CUDA_SUMS}")
 fi
-if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
+if [ "${SKIP_DESKTOP}" -eq 0 ]; then
     EXPECTED_ASSETS+=("${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}")
-fi
-if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
     EXPECTED_ASSETS+=("${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}")
 fi
 
@@ -821,8 +824,10 @@ fi
 if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_HIP_PKG}" "${LINUX_HIP_SUMS}"; fi
 if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_SYCL_PKG}" "${LINUX_SYCL_SUMS}"; fi
 if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_ARM64_CUDA_PKG}" "${LINUX_ARM64_CUDA_SUMS}"; fi
-if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}"; fi
-if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then verify_ci_uploaded_pair "${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}"; fi
+if [ "${SKIP_DESKTOP}" -eq 0 ]; then
+    verify_ci_uploaded_pair "${LINUX_APPIMAGE}" "${LINUX_APPIMAGE_SUMS}"
+    verify_ci_uploaded_pair "${WIN_SETUP_EXE}" "${WIN_SETUP_SUMS}"
+fi
 
 echo "==> All ${#EXPECTED_ASSETS[@]} release artifacts verified:"
 cat "dist/${MAC_SUMS}"

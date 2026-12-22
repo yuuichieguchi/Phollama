@@ -7,8 +7,8 @@
 可从 [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) 下载原生安装包：
 
 - **macOS（Apple Silicon）**：`Phollama-v<VER>-macos-arm64.dmg`（`WKWebView`）。官方版本使用 Apple Developer ID Application 证书（启用 Hardened Runtime）签名，并经过 Apple Notary Service 公证与票据装订（staple）。打开 DMG 后将 `Phollama.app` 拖入 `Applications` 即可启动。可通过菜单栏 `Phollama -> Check for Updates...` 检查更新，通过 `Phollama -> About Phollama` 打开 GitHub 链接。
-- **Windows（x86-64）**：`Phollama-v<VER>-windows-x64-setup.exe`（`WebView2`，未安装时回退到浏览器）。
-- **Linux（x86-64）**：`Phollama-v<VER>-linux-x86_64.AppImage`（`GTK3` + `WebKitGTK`）。
+- **Windows（x86-64）**：`Phollama-v<VER>-windows-x64-setup.exe`（`WebView2`，未安装时回退到浏览器）。内置 NVIDIA CUDA 12 运行时 DLL（仅需驱动）并支持自动回退到 CPU。
+- **Linux（x86-64）**：`Phollama-v<VER>-linux-x86_64.AppImage`（`GTK3` + `WebKitGTK`）。内置 NVIDIA CUDA 12 运行时库（仅需驱动）并支持自动回退到 CPU。运行 `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` 会自动检测 NVIDIA CUDA / AMD ROCm HIP / Intel Arc SYCL 并同时安装对应宿主引擎与 AppImage（`AppRun` 会自动优先调用 `PATH` 中同版本的 `Phollama`）。
 
 维护者打包 macOS 发布版本：
 

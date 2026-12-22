@@ -129,34 +129,39 @@ verify_checksum() {
     fi
 }
 
-if [ "$REQ_DESKTOP" = "1" ]; then
-    case "${OS}:${ARCH}" in
-        Darwin:arm64)
-            PKG="Phollama-${TAG}-macos-arm64.dmg"
-            SUMS="${PKG}.sha256"
-            DEST="${PHOLLAMA_DESKTOP_OUT:-${HOME}/Downloads/${PKG}}"
-            ;;
-        Linux:x86_64)
-            PKG="Phollama-${TAG}-linux-x86_64.AppImage"
-            SUMS="${PKG}.sha256"
-            DEST="${PHOLLAMA_DESKTOP_OUT:-${HOME}/.local/bin/${PKG}}"
-            ;;
-        *)
-            echo "Error: Desktop App installer not available for ${OS} ${ARCH}." >&2
-            exit 1
-            ;;
-    esac
+if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" = "Darwin:arm64" ]; then
+    PKG="Phollama-${TAG}-macos-arm64.dmg"
+    SUMS="${PKG}.sha256"
     echo "Downloading Phollama Desktop ${TAG} (${PKG})..."
     curl -fsSL "${BASE_URL}/${PKG}" -o "${TMP_DIR}/${PKG}"
     curl -fsSL "${BASE_URL}/${SUMS}" -o "${TMP_DIR}/${SUMS}"
     verify_checksum "$SUMS"
-    mkdir -p "$(dirname "$DEST")"
-    cp "${TMP_DIR}/${PKG}" "$DEST"
-    if [ "$OS" = "Linux" ]; then
-        chmod 755 "$DEST"
+
+    if [ -n "${PHOLLAMA_DESKTOP_OUT:-}" ]; then
+        mkdir -p "$(dirname "$PHOLLAMA_DESKTOP_OUT")"
+        cp "${TMP_DIR}/${PKG}" "$PHOLLAMA_DESKTOP_OUT"
+        echo "Saved Desktop installer: ${PHOLLAMA_DESKTOP_OUT}"
+        exit 0
     fi
-    echo "Saved Desktop installer: ${DEST}"
+
+    APPS_DIR="/Applications"
+    if [ ! -w "$APPS_DIR" ]; then
+        APPS_DIR="${HOME}/Applications"
+        mkdir -p "$APPS_DIR"
+    fi
+    MNT_DIR="${TMP_DIR}/mnt"
+    mkdir -p "$MNT_DIR"
+    hdiutil attach "${TMP_DIR}/${PKG}" -nobrowse -readonly -mountpoint "$MNT_DIR" >/dev/null
+    rm -rf "${APPS_DIR}/Phollama.app"
+    ditto "${MNT_DIR}/Phollama.app" "${APPS_DIR}/Phollama.app"
+    hdiutil detach "$MNT_DIR" >/dev/null 2>&1 || hdiutil detach -force "$MNT_DIR" >/dev/null 2>&1 || true
+    echo "Installed Phollama Desktop: ${APPS_DIR}/Phollama.app"
     exit 0
+fi
+
+if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" != "Linux:x86_64" ]; then
+    echo "Error: Desktop App installer not available for ${OS} ${ARCH}." >&2
+    exit 1
 fi
 
 PKG="Phollama-${TAG}-${PLATFORM}.tar.gz"
@@ -207,6 +212,21 @@ install -m 755 "${TMP_DIR}/Phollama" "${INSTALL_DIR}/Phollama"
 
 echo "Installed: ${INSTALL_DIR}/Phollama"
 "${INSTALL_DIR}/Phollama" --version
+
+if [ "$REQ_DESKTOP" = "1" ] && [ "${OS}:${ARCH}" = "Linux:x86_64" ]; then
+    APPIMG="Phollama-${TAG}-linux-x86_64.AppImage"
+    APPIMG_SUMS="${APPIMG}.sha256"
+    DEST="${PHOLLAMA_DESKTOP_OUT:-${INSTALL_DIR}/${APPIMG}}"
+    echo "Downloading Phollama Desktop ${TAG} (${APPIMG})..."
+    curl -fsSL "${BASE_URL}/${APPIMG}" -o "${TMP_DIR}/${APPIMG}"
+    curl -fsSL "${BASE_URL}/${APPIMG_SUMS}" -o "${TMP_DIR}/${APPIMG_SUMS}"
+    verify_checksum "$APPIMG_SUMS"
+    mkdir -p "$(dirname "$DEST")"
+    install -m 755 "${TMP_DIR}/${APPIMG}" "$DEST"
+    ln -sf "$DEST" "${INSTALL_DIR}/PhollamaDesktop"
+    echo "Installed Phollama Desktop: ${DEST}"
+    echo "Run 'PhollamaDesktop' (automatically uses your installed ${BACKEND} engine at ${INSTALL_DIR}/Phollama)."
+fi
 
 if [ "$BACKEND" = "cuda" ] && ! command -v nvidia-smi >/dev/null 2>&1; then
     echo "Note: nvidia-smi was not found. Install a CUDA 12 compatible NVIDIA driver for GPU acceleration."

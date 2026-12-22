@@ -33,9 +33,9 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 前往 [GitHub Releases](https://github.com/yuuichieguchi/Phollama/releases/latest) 下载最新版本安装包：
 
-- **macOS（Apple Silicon）**：下载 `Phollama-v<VER>-macos-arm64.dmg`（已使用 Developer ID 签名并通过 Apple 公证），打开后将 `Phollama.app` 拖入 `Applications` 并启动。
-- **Windows（x86-64）**：下载并运行 `Phollama-v<VER>-windows-x64-setup.exe`。
-- **Linux（x86-64）**：下载 `Phollama-v<VER>-linux-x86_64.AppImage`，赋予可执行权限（`chmod +x`）后运行。
+- **macOS（Apple Silicon）**：下载 `Phollama-v<VER>-macos-arm64.dmg`（Apple Metal，已使用 Developer ID 签名并通过 Apple 公证），打开后将 `Phollama.app` 拖入 `Applications` 并启动。
+- **Windows（x86-64）**：下载并运行 `Phollama-v<VER>-windows-x64-setup.exe`（内置 NVIDIA CUDA 12 并自动回退到 CPU，仅需驱动）。
+- **Linux（x86-64）**：下载 `Phollama-v<VER>-linux-x86_64.AppImage`（内置 NVIDIA CUDA 12 并自动回退到 CPU），赋予可执行权限（`chmod +x`）后运行。**AMD ROCm HIP** 或 **Intel Arc SYCL** 用户可运行 `PHOLLAMA_INSTALL_DESKTOP=1 curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh` 自动识别 GPU 后端并一并安装原生 GPU 引擎与 Desktop App（AppImage 会自动调用同版本的宿主机 `Phollama`）。
 
 首次启动且尚无模型时，2 步向导会在顶部以单行显示检测到的硬件信息，并直接进入 **1. Storage Disk**（原生目录选择器与带校验的 `Phollama models move`），随后进入 **2. Choose Model** 选择本地模型或下载推荐模型。
 

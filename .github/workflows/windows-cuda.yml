@@ -120,8 +120,8 @@ jobs:
           "CUDA_PATH_V12_4=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 
-      - name: Install Ninja
-        run: choco install ninja -y
+      - name: Install Ninja and NSIS
+        run: choco install ninja nsis -y --no-progress
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -143,10 +143,17 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           pwsh -NoProfile -File scripts/package-windows-cuda.ps1
           if errorlevel 1 exit /b %errorlevel%
+          pwsh -NoProfile -File scripts/package-desktop-windows.ps1 -BuildDir build/windows-cuda/app -OutDir dist
+          if errorlevel 1 exit /b %errorlevel%
 
       - name: Smoke-test Windows CUDA installer and server
         shell: pwsh
-        run: ./tests/windows.ps1 -Artifact phollama-windows-x86_64-cuda.zip
+        run: |
+          ./tests/windows.ps1 -Artifact phollama-windows-x86_64-cuda.zip
+          $p = Start-Process -FilePath build/windows-cuda/app/PhollamaDesktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "PhollamaDesktop smoke test failed with exit code $($p.ExitCode)"
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -155,6 +162,8 @@ jobs:
           path: |
             dist/phollama-windows-x86_64-cuda.zip
             dist/phollama-windows-x86_64-cuda.zip.sha256
+            dist/Phollama-*-windows-x64-setup.exe
+            dist/Phollama-*-windows-x64-setup.exe.sha256
           if-no-files-found: error
 
   publish:
@@ -192,12 +201,21 @@ jobs:
           VER="${TAG#v}"
           PKG="phollama-windows-x86_64-cuda.zip"
           SUMS="${PKG}.sha256"
+          SETUP_PKG="Phollama-${TAG}-windows-x64-setup.exe"
+          SETUP_SUMS="${SETUP_PKG}.sha256"
 
           test -s "dist/${PKG}" || { echo "ERROR: dist/${PKG} is missing or empty." >&2; exit 1; }
           test -s "dist/${SUMS}" || { echo "ERROR: dist/${SUMS} is missing or empty." >&2; exit 1; }
+          test -s "dist/${SETUP_PKG}" || { echo "ERROR: dist/${SETUP_PKG} is missing or empty." >&2; exit 1; }
+          test -s "dist/${SETUP_SUMS}" || { echo "ERROR: dist/${SETUP_SUMS} is missing or empty." >&2; exit 1; }
           (cd dist && sha256sum -c "${SUMS}")
+          (cd dist && sha256sum -c "${SETUP_SUMS}")
           if ! grep -qE "^[0-9a-f]{64}  ${PKG//./\\.}\$" "dist/${SUMS}"; then
             echo "ERROR: Invalid checksum format in dist/${SUMS}" >&2
+            exit 1
+          fi
+          if ! grep -qE "^[0-9a-f]{64}  ${SETUP_PKG//./\\.}\$" "dist/${SETUP_SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${SETUP_SUMS}" >&2
             exit 1
           fi
 
@@ -243,7 +261,7 @@ jobs:
               echo "ERROR: Invalid release_id '${INPUT_RELEASE_ID}'." >&2
               exit 1
             fi
-            for asset in "${PKG}" "${SUMS}"; do
+            for asset in "${PKG}" "${SUMS}" "${SETUP_PKG}" "${SETUP_SUMS}"; do
               LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
               UPLOAD_OK=0
               for attempt in 1 2 3; do
@@ -272,9 +290,15 @@ jobs:
             done
           else
             EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
-            if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
-              echo "Asset ${PKG} is already attached to release ${TAG}; skipping upload."
+            TO_UPLOAD=()
+            for asset in "${PKG}" "${SUMS}" "${SETUP_PKG}" "${SETUP_SUMS}"; do
+              if ! printf '%s\n' "${EXISTING}" | grep -Fxq "${asset}"; then
+                TO_UPLOAD+=("dist/${asset}")
+              fi
+            done
+            if [ "${#TO_UPLOAD[@]}" -eq 0 ]; then
+              echo "Windows CUDA and Desktop Setup assets are already attached to release ${TAG}; skipping upload."
               exit 0
             fi
-            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}"
+            gh release upload "${TAG}" "${TO_UPLOAD[@]}" --repo "${GITHUB_REPOSITORY}"
           fi

@@ -72,6 +72,9 @@ jobs:
             cmake \
             ninja-build \
             libcurl4-openssl-dev \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
             file \
             binutils \
             ca-certificates \
@@ -120,12 +123,18 @@ jobs:
           ./scripts/build-linux-cuda.sh "${BUILD_ARGS[@]}"
           ./scripts/package-linux-cuda.sh
 
+          cmake --build build/linux-cuda --target PhollamaDesktop -j "$(nproc)"
+          build/linux-cuda/PhollamaDesktop --smoke-test
+          chmod +x scripts/package-desktop-linux.sh
+          PHOLLAMA_BUILD_DIR=build/linux-cuda ./scripts/package-desktop-linux.sh
+
           FILE_INFO="$(file build/linux-cuda/Phollama)"
           echo "Binary format: ${FILE_INFO}"
           echo "${FILE_INFO}" | grep -qE 'ELF 64-bit LSB.*x86-64'
 
-          ls -lh dist/Phollama-*-linux-x86_64-cuda.tar.gz*
+          ls -lh dist/Phollama-*-linux-x86_64-cuda.tar.gz* dist/Phollama-*-linux-x86_64.AppImage*
           (cd dist && sha256sum -c Phollama-*-linux-x86_64-cuda.tar.gz.sha256)
+          (cd dist && sha256sum -c Phollama-*-linux-x86_64.AppImage.sha256)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -134,6 +143,8 @@ jobs:
           path: |
             dist/Phollama-*-linux-x86_64-cuda.tar.gz
             dist/Phollama-*-linux-x86_64-cuda.tar.gz.sha256
+            dist/Phollama-*-linux-x86_64.AppImage
+            dist/Phollama-*-linux-x86_64.AppImage.sha256
           if-no-files-found: error
 
   publish:
@@ -171,12 +182,21 @@ jobs:
           VER="${TAG#v}"
           PKG="Phollama-${TAG}-linux-x86_64-cuda.tar.gz"
           SUMS="${PKG}.sha256"
+          APPIMG_PKG="Phollama-${TAG}-linux-x86_64.AppImage"
+          APPIMG_SUMS="${APPIMG_PKG}.sha256"
 
           test -s "dist/${PKG}" || { echo "ERROR: dist/${PKG} is missing or empty." >&2; exit 1; }
           test -s "dist/${SUMS}" || { echo "ERROR: dist/${SUMS} is missing or empty." >&2; exit 1; }
+          test -s "dist/${APPIMG_PKG}" || { echo "ERROR: dist/${APPIMG_PKG} is missing or empty." >&2; exit 1; }
+          test -s "dist/${APPIMG_SUMS}" || { echo "ERROR: dist/${APPIMG_SUMS} is missing or empty." >&2; exit 1; }
           (cd dist && sha256sum -c "${SUMS}")
+          (cd dist && sha256sum -c "${APPIMG_SUMS}")
           if ! grep -qE "^[0-9a-f]{64}  ${PKG//./\\.}\$" "dist/${SUMS}"; then
             echo "ERROR: Invalid checksum format in dist/${SUMS}" >&2
+            exit 1
+          fi
+          if ! grep -qE "^[0-9a-f]{64}  ${APPIMG_PKG//./\\.}\$" "dist/${APPIMG_SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${APPIMG_SUMS}" >&2
             exit 1
           fi
 
@@ -223,7 +243,7 @@ jobs:
               echo "ERROR: Invalid release_id '${INPUT_RELEASE_ID}'." >&2
               exit 1
             fi
-            for asset in "${PKG}" "${SUMS}"; do
+            for asset in "${PKG}" "${SUMS}" "${APPIMG_PKG}" "${APPIMG_SUMS}"; do
               LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
               UPLOAD_OK=0
               for attempt in 1 2 3; do
@@ -252,9 +272,15 @@ jobs:
             done
           else
             EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
-            if printf '%s\n' "${EXISTING}" | grep -Fxq "${PKG}"; then
-              echo "Asset ${PKG} is already attached to release ${TAG}; skipping upload."
+            TO_UPLOAD=()
+            for asset in "${PKG}" "${SUMS}" "${APPIMG_PKG}" "${APPIMG_SUMS}"; do
+              if ! printf '%s\n' "${EXISTING}" | grep -Fxq "${asset}"; then
+                TO_UPLOAD+=("dist/${asset}")
+              fi
+            done
+            if [ "${#TO_UPLOAD[@]}" -eq 0 ]; then
+              echo "Linux CUDA and AppImage assets are already attached to release ${TAG}; skipping upload."
               exit 0
             fi
-            gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}"
+            gh release upload "${TAG}" "${TO_UPLOAD[@]}" --repo "${GITHUB_REPOSITORY}"
           fi

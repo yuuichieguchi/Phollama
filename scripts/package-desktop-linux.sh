@@ -34,11 +34,21 @@ cp desktop/assets/phollama.png "${APPDIR}/phollama.png"
 cp desktop/assets/phollama.png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/phollama.png"
 ln -sf phollama.png "${APPDIR}/.DirIcon"
 
-cat > "${APPDIR}/AppRun" <<'EOF'
+cat > "${APPDIR}/AppRun" <<EOF
 #!/bin/sh
-SELF_DIR="$(dirname "$(readlink -f "$0")")"
-export PATH="${SELF_DIR}/usr/bin:${PATH}"
-exec "${SELF_DIR}/usr/bin/PhollamaDesktop" "$@"
+SELF_DIR="\$(dirname "\$(readlink -f "\$0")")"
+EXPECTED_TAG="${TAG}"
+if [ -z "\${PHOLLAMA_BIN:-}" ]; then
+    HOST_BIN="\$(command -v Phollama 2>/dev/null || true)"
+    if [ -n "\${HOST_BIN}" ] && [ -x "\${HOST_BIN}" ] && [ "\${HOST_BIN}" != "\${SELF_DIR}/usr/bin/Phollama" ]; then
+        HOST_VER="\$("\${HOST_BIN}" --version 2>/dev/null || true)"
+        case "\${HOST_VER}" in
+            *"\${EXPECTED_TAG}"*) export PHOLLAMA_BIN="\${HOST_BIN}" ;;
+        esac
+    fi
+fi
+export PATH="\${SELF_DIR}/usr/bin:\${PATH}"
+exec "\${SELF_DIR}/usr/bin/PhollamaDesktop" "\$@"
 EOF
 chmod 755 "${APPDIR}/AppRun"
 
