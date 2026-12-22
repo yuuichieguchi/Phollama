@@ -76,6 +76,8 @@ jobs:
         env:
           AMDGPU_TARGETS: ${{ inputs.amdgpu_targets }}
         run: |
+          export PATH="/opt/rocm/bin:${PATH}"
+          export HIP_PATH="/opt/rocm"
           chmod +x scripts/build-linux-hip.sh scripts/package-linux-hip.sh
           ./scripts/build-linux-hip.sh
           ./scripts/package-linux-hip.sh

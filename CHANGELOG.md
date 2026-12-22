@@ -2,6 +2,24 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.17.0] - 2026-12-23
+
+- **Discrete NVIDIA CUDA Async PCIe DMA MoE Streaming & Wired Multi-GPU/Prefetch Paths**:
+  - Added pinned host RAM MoE double-buffered `cudaMemcpyAsync` H2D DMA overlap for discrete NVIDIA GPUs (`12 GB - 24 GB` VRAM + host RAM).
+  - Wired `--peer-device`, `--pipeline-windows`, `--moe-adapt-mid`, `--moe-arena-pin-gib`, `--prefill-skip-tail-layers`, disaggregated `--prefill-gpu` / `--decode-gpu`, hot-path `.phca` MoE co-activation prefetching, and Linux `io_uring` batched cache reads (with `liburing 2.1` compatibility).
+- **Live KV Streaming, Dynamic KV Growth & Hadamard Q4 KV**:
+  - Added host-pinned live KV streaming (`--kv-streaming`, `--kv-resident`) for single-sequence long-context decode without disk eviction.
+  - Added on-demand dynamic KV cache growth (`--kv-grow`, `--kv-grow-init`) and Hadamard-rotated 4-bit KV quantization (`--kv-hadamard`, `hq4_0`).
+- **Sensitivity-Based Mixed-Precision Quantization & imatrix Support**:
+  - Added external GGUF/dat imatrix loading (`--imatrix`), sensitivity-guided mixed-precision MoE bit allocation (`--moe-quant mixed --moe-bpw`, `--sensitivity-profile`), and native `imatrix` / `ppl` evaluation CLI commands verified on `Qwen4-35B-A3B`.
+- **Main-Scheduler Multimodal Vision & Embedded SafeTensors Vision Weights**:
+  - Integrated `libmtmd` vision evaluation directly into the continuous-batching scheduler (enabling Prefix KV Cache, multi-slot concurrency, MTP/DFlash speculative decoding, and F4-F9 features).
+  - Added automatic embedded SafeTensors vision weight loading under `--vision auto|on|gpu|cpu` without requiring a separate `--mmproj` GGUF.
+- **Native Desktop App, Brand Assets, macOS Notarization & Multi-Hardware Release Pipeline**:
+  - Added native `PhollamaDesktop` shell (`WKWebView` on macOS, `GTK3` + `WebKitGTK` on Linux, `WebView2` on Windows), streamlined 2-step Setup Wizard (`1. Storage Disk` -> `2. Choose Model`) with existing local model discovery, `models dir` / `models move`, official Phollama logos and adaptive banners, Calyx-style `About Phollama` window, and `Check for Updates...` menu check.
+  - Enabled Apple Developer ID Application code signing, hardened runtime, Apple notarization, stapling, and Gatekeeper verification (`spctl --assess`) for macOS `.dmg` and CLI artifacts.
+  - Added official AMD ROCm/HIP, Intel Arc SYCL, Linux aarch64 CUDA, Linux AppImage, and Windows Setup installer release workflows (plus `dsv4_hc_post_gated` CUDA/HIP and SYCL fixes for `qwen4exp`), and polished the embedded Web UI modals and docs across English, Japanese, and Simplified Chinese.
+
 ## [0.16.0] - 2026-12-22
 
 - **Live `<think>` Interjection & KV Hot-Splice (`POST /v1/interject`, `GET /v1/requests/active`)**:

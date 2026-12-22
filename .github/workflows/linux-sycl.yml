@@ -76,6 +76,11 @@ jobs:
         env:
           PHOLLAMA_SYCL_DEVICE_ARCH: ${{ inputs.sycl_device_arch }}
         run: |
+          if [ -f /opt/intel/oneapi/setvars.sh ]; then
+            set +u
+            source /opt/intel/oneapi/setvars.sh --force
+            set -u
+          fi
           chmod +x scripts/build-linux-sycl.sh scripts/package-linux-sycl.sh
           ./scripts/build-linux-sycl.sh
           ./scripts/package-linux-sycl.sh

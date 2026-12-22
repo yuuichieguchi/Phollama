@@ -11,6 +11,9 @@
 !ifndef OUT_FILE
   !define OUT_FILE "dist\Phollama-v${VERSION}-windows-x64-setup.exe"
 !endif
+!ifndef ICON_FILE
+  !define ICON_FILE "..\..\assets\phollama.ico"
+!endif
 
 Name "Phollama ${VERSION}"
 OutFile "${OUT_FILE}"
@@ -20,8 +23,8 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "desktop\assets\phollama.ico"
-!define MUI_UNICON "desktop\assets\phollama.ico"
+!define MUI_ICON "${ICON_FILE}"
+!define MUI_UNICON "${ICON_FILE}"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
