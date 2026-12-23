@@ -60,6 +60,16 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify checked-out commit SHA
+        if: inputs.expected_sha != ''
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          $actual = (& git rev-parse HEAD).Trim()
+          if ($actual -ne $env:EXPECTED_SHA) {
+            throw "Checked-out SHA '$actual' does not match expected '$($env:EXPECTED_SHA)'."
+          }
       - name: Install NSIS and Ninja
         shell: pwsh
         run: choco install nsis ninja -y --no-progress
@@ -131,6 +141,11 @@ jobs:
       - name: Smoke-test PhollamaDesktop
         shell: pwsh
         run: |
+          $verOut = & build/desktop-win/app/Phollama.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Phollama.exe --version failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Version: $verOut"
           $p = Start-Process -FilePath build/desktop-win/app/PhollamaDesktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             throw "Smoke test failed with exit code $($p.ExitCode)"
@@ -173,12 +188,41 @@ jobs:
           PKG="Phollama-${TAG}-windows-x64-setup.exe"
           SUMS="${PKG}.sha256"
           (cd dist && sha256sum -c "${SUMS}")
+          if ! grep -qE "^[0-9a-f]{64}  ${PKG//./\\.}\$" "dist/${SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${SUMS}" >&2
+            exit 1
+          fi
           if [ -n "${INPUT_RELEASE_ID}" ]; then
+            if ! [[ "${INPUT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: Invalid release_id '${INPUT_RELEASE_ID}'." >&2
+              exit 1
+            fi
             for asset in "${PKG}" "${SUMS}"; do
-              gh api -X POST \
-                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
-                -H "Content-Type: application/octet-stream" \
-                --input "dist/${asset}" >/dev/null
+              LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
+              UPLOAD_OK=0
+              for attempt in 1 2 3; do
+                EXISTING_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?per_page=100" \
+                  --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
+                for eid in ${EXISTING_IDS}; do
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${eid}" || true
+                done
+                echo "Uploading ${asset} (${LOCAL_SIZE} bytes) to release ${INPUT_RELEASE_ID} (attempt ${attempt}/3)..."
+                REMOTE_INFO="$(gh api -X POST \
+                  "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --input "dist/${asset}" \
+                  --jq '"\(.state):\(.size)"' || true)"
+                if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
+                  UPLOAD_OK=1
+                  break
+                fi
+                echo "WARNING: Upload attempt ${attempt} for '${asset}' returned '${REMOTE_INFO}'; retrying..." >&2
+                sleep 3
+              done
+              if [ "${UPLOAD_OK}" -ne 1 ]; then
+                echo "ERROR: Failed to upload '${asset}' to release ${INPUT_RELEASE_ID} after 3 attempts." >&2
+                exit 1
+              fi
             done
           else
             gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}" --clobber

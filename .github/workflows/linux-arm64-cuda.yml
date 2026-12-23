@@ -62,7 +62,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build pkg-config libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev curl file binutils ca-certificates python3
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build pkg-config libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev curl file binutils ca-certificates ccache python3
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -72,12 +72,32 @@ jobs:
           persist-credentials: false
       - name: Configure git safe directory
         run: git config --global --add safe.directory '*'
+      - name: Verify checked-out commit SHA
+        if: inputs.expected_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "ERROR: Checked-out SHA '${ACTUAL_SHA}' does not match expected '${EXPECTED_SHA}'." >&2
+            exit 1
+          fi
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-aarch64-cuda-12.8
+          max-size: 2G
       - name: Build Linux aarch64 CUDA binary
         shell: bash
         env:
           PHOLLAMA_CUDA_ARCHITECTURES: ${{ inputs.cuda_archs }}
         run: |
           set -euo pipefail
+          CUDA_ARCHS="${PHOLLAMA_CUDA_ARCHITECTURES:-75-virtual;80-virtual;87-real;89-real;90-virtual;120a-real}"
+          export CCACHE_BASEDIR="${PWD}"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime"
+          echo "==> Configuring portable Linux aarch64 CUDA build (archs=${CUDA_ARCHS})..."
           cmake -B build/linux-arm64-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DPHOLLAMA_ENABLE_LLAMACPP=ON \
@@ -86,8 +106,15 @@ jobs:
             -DPHOLLAMA_ENABLE_CUDA=ON \
             -DPHOLLAMA_PORTABLE_BUILD=ON \
             -DPHOLLAMA_BUILD_DESKTOP=ON \
-            ${PHOLLAMA_CUDA_ARCHITECTURES:+-DCMAKE_CUDA_ARCHITECTURES="${PHOLLAMA_CUDA_ARCHITECTURES}"}
+            "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          echo "==> Building phollama_core (fail-fast C++ check)..."
+          cmake --build build/linux-arm64-cuda --target phollama_core -j "$(nproc)"
+          echo "==> Building Phollama and PhollamaDesktop..."
           cmake --build build/linux-arm64-cuda --target Phollama PhollamaDesktop -j "$(nproc)"
+          ccache -s || true
 
           CUDA_LIB_DIR=""
           for cand in /usr/local/cuda/targets/sbsa-linux/lib /usr/local/cuda/lib64 /usr/local/cuda/lib; do
@@ -167,16 +194,28 @@ jobs:
           tar -xzf "dist/${PKG}" -C "${VERIFY_DIR}" Phollama
           file "${VERIFY_DIR}/Phollama" | grep -qE 'ELF 64-bit LSB.*aarch64'
           LC_ALL=C grep -aFq "${VER}" "${VERIFY_DIR}/Phollama"
+          if [ -n "${EXPECTED_SHA}" ]; then
+            SHORT_PREFIX="${EXPECTED_SHA:0:7}"
+            if ! LC_ALL=C grep -aFq "${SHORT_PREFIX}" "${VERIFY_DIR}/Phollama"; then
+              echo "ERROR: Linux aarch64 CUDA binary does not embed git SHA prefix '${SHORT_PREFIX}'." >&2
+              exit 1
+            fi
+          fi
           if [ -n "${INPUT_RELEASE_ID}" ]; then
+            if ! [[ "${INPUT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: Invalid release_id '${INPUT_RELEASE_ID}'." >&2
+              exit 1
+            fi
             for asset in "${PKG}" "${SUMS}" "${APPIMG_PKG}" "${APPIMG_SUMS}"; do
               LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
               UPLOAD_OK=0
               for attempt in 1 2 3; do
-                EXISTING_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets" \
+                EXISTING_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?per_page=100" \
                   --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
                 for eid in ${EXISTING_IDS}; do
                   gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${eid}" || true
                 done
+                echo "Uploading ${asset} (${LOCAL_SIZE} bytes) to release ${INPUT_RELEASE_ID} (attempt ${attempt}/3)..."
                 REMOTE_INFO="$(gh api -X POST \
                   "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
                   -H "Content-Type: application/octet-stream" \

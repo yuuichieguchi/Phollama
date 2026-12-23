@@ -62,7 +62,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3 hipblas-dev rocblas-dev
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3 ccache hipblas-dev rocblas-dev
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -72,6 +72,21 @@ jobs:
           persist-credentials: false
       - name: Configure git safe directory
         run: git config --global --add safe.directory '*'
+      - name: Verify checked-out commit SHA
+        if: inputs.expected_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "ERROR: Checked-out SHA '${ACTUAL_SHA}' does not match expected '${EXPECTED_SHA}'." >&2
+            exit 1
+          fi
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x86_64-hip-rocm-6.3
+          max-size: 2G
       - name: Build HIP binary
         shell: bash
         env:
@@ -118,17 +133,53 @@ jobs:
           PKG="Phollama-${TAG}-linux-x86_64-hip.tar.gz"
           SUMS="${PKG}.sha256"
           (cd dist && sha256sum -c "${SUMS}")
+          if ! grep -qE "^[0-9a-f]{64}  ${PKG//./\\.}\$" "dist/${SUMS}"; then
+            echo "ERROR: Invalid checksum format in dist/${SUMS}" >&2
+            exit 1
+          fi
           VERIFY_DIR="$(mktemp -d)"
           trap 'rm -rf "${VERIFY_DIR}"' EXIT
           tar -xzf "dist/${PKG}" -C "${VERIFY_DIR}" Phollama
           file "${VERIFY_DIR}/Phollama" | grep -qE 'ELF 64-bit LSB.*x86-64'
           LC_ALL=C grep -aFq "${VER}" "${VERIFY_DIR}/Phollama"
+          if [ -n "${EXPECTED_SHA}" ]; then
+            SHORT_PREFIX="${EXPECTED_SHA:0:7}"
+            if ! LC_ALL=C grep -aFq "${SHORT_PREFIX}" "${VERIFY_DIR}/Phollama"; then
+              echo "ERROR: Linux HIP binary does not embed git SHA prefix '${SHORT_PREFIX}'." >&2
+              exit 1
+            fi
+          fi
           if [ -n "${INPUT_RELEASE_ID}" ]; then
+            if ! [[ "${INPUT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: Invalid release_id '${INPUT_RELEASE_ID}'." >&2
+              exit 1
+            fi
             for asset in "${PKG}" "${SUMS}"; do
-              gh api -X POST \
-                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
-                -H "Content-Type: application/octet-stream" \
-                --input "dist/${asset}" >/dev/null
+              LOCAL_SIZE="$(stat -c%s "dist/${asset}")"
+              UPLOAD_OK=0
+              for attempt in 1 2 3; do
+                EXISTING_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?per_page=100" \
+                  --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
+                for eid in ${EXISTING_IDS}; do
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${eid}" || true
+                done
+                echo "Uploading ${asset} (${LOCAL_SIZE} bytes) to release ${INPUT_RELEASE_ID} (attempt ${attempt}/3)..."
+                REMOTE_INFO="$(gh api -X POST \
+                  "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --input "dist/${asset}" \
+                  --jq '"\(.state):\(.size)"' || true)"
+                if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
+                  UPLOAD_OK=1
+                  break
+                fi
+                echo "WARNING: Upload attempt ${attempt} for '${asset}' returned '${REMOTE_INFO}'; retrying..." >&2
+                sleep 3
+              done
+              if [ "${UPLOAD_OK}" -ne 1 ]; then
+                echo "ERROR: Failed to upload '${asset}' to release ${INPUT_RELEASE_ID} after 3 attempts." >&2
+                exit 1
+              fi
             done
           else
             gh release upload "${TAG}" "dist/${PKG}" "dist/${SUMS}" --repo "${GITHUB_REPOSITORY}" --clobber

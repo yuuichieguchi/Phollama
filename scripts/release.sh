@@ -310,7 +310,19 @@ fi
 COMMIT_SHA="$(git rev-parse --short HEAD)"
 FULL_SHA="$(git rev-parse HEAD)"
 
-rm -rf dist/stage "dist/${MAC_PKG}" "dist/${MAC_SUMS}" "dist/${WIN_PKG}" "dist/${WIN_SUMS}" "dist/${WIN_CUDA_PKG}" "dist/${WIN_CUDA_SUMS}" "dist/${LINUX_PKG}" "dist/${LINUX_SUMS}" dist/RELEASE_NOTES.md
+rm -rf dist/stage \
+    "dist/${MAC_PKG}" "dist/${MAC_SUMS}" \
+    "dist/${MAC_DMG}" "dist/${MAC_DMG_SUMS}" \
+    "dist/${WIN_PKG}" "dist/${WIN_SUMS}" \
+    "dist/${WIN_CUDA_PKG}" "dist/${WIN_CUDA_SUMS}" \
+    "dist/${LINUX_PKG}" "dist/${LINUX_SUMS}" \
+    "dist/${LINUX_HIP_PKG}" "dist/${LINUX_HIP_SUMS}" \
+    "dist/${LINUX_SYCL_PKG}" "dist/${LINUX_SYCL_SUMS}" \
+    "dist/${LINUX_ARM64_CUDA_PKG}" "dist/${LINUX_ARM64_CUDA_SUMS}" \
+    "dist/${LINUX_APPIMAGE}" "dist/${LINUX_APPIMAGE_SUMS}" \
+    "dist/${LINUX_ARM64_APPIMAGE}" "dist/${LINUX_ARM64_APPIMAGE_SUMS}" \
+    "dist/${WIN_SETUP_EXE}" "dist/${WIN_SETUP_SUMS}" \
+    dist/RELEASE_NOTES.md
 mkdir -p dist/stage
 
 echo "==> Building & testing macOS arm64 Phollama ${TAG} (${COMMIT_SHA})..."
@@ -650,43 +662,60 @@ DESKTOP_WIN_RUN_ID=""
 if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
     DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
 
+    dispatch_workflow() {
+        local wf="$1"
+        shift
+        local attempt
+        for attempt in 1 2 3; do
+            if gh workflow run "${wf}" --ref "${RELEASE_BRANCH}" "$@"; then
+                return 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+                echo "WARNING: Dispatch attempt ${attempt}/3 for ${wf} failed; retrying in 3s..." >&2
+                sleep 3
+            fi
+        done
+        echo "ERROR: Failed to dispatch ${wf} on ${RELEASE_BRANCH} after 3 attempts." >&2
+        return 1
+    }
+
     if [ "${NEED_LINUX_CI}" -eq 1 ]; then
         echo "==> Dispatching linux-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run linux-cuda.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow linux-cuda.yml \
             -f release_id="${DRAFT_RELEASE_ID}" \
             -f release_tag="${TAG}" \
             -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
         echo "==> Dispatching windows-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run windows-cuda.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow windows-cuda.yml \
             -f release_id="${DRAFT_RELEASE_ID}" \
             -f release_tag="${TAG}" \
             -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
         echo "==> Dispatching linux-hip.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run linux-hip.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow linux-hip.yml \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
         echo "==> Dispatching linux-sycl.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run linux-sycl.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow linux-sycl.yml \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
         echo "==> Dispatching linux-arm64-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run linux-arm64-cuda.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow linux-arm64-cuda.yml \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
         echo "==> Dispatching desktop-linux.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run desktop-linux.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow desktop-linux.yml \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
     if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
         echo "==> Dispatching desktop-windows.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        gh workflow run desktop-windows.yml --ref "${RELEASE_BRANCH}" \
+        dispatch_workflow desktop-windows.yml \
             -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
     fi
 
@@ -743,12 +772,31 @@ if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_
 fi
 
 for asset in "${LOCAL_ASSETS[@]}"; do
-    echo "==> Uploading ${asset} to draft release ${DRAFT_RELEASE_ID}..."
-    gh api -X POST \
-        "https://uploads.github.com/repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?name=${asset}" \
-        -H "Content-Type: application/octet-stream" \
-        --input "dist/${asset}" \
-        --jq '.id' >/dev/null
+    LOCAL_SIZE="$(stat -f%z "dist/${asset}")"
+    UPLOAD_OK=0
+    for attempt in 1 2 3; do
+        EXISTING_IDS="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?per_page=100" \
+            --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
+        for eid in ${EXISTING_IDS}; do
+            gh api -X DELETE "repos/${REPO}/releases/assets/${eid}" >/dev/null 2>&1 || true
+        done
+        echo "==> Uploading ${asset} (${LOCAL_SIZE} bytes) to draft release ${DRAFT_RELEASE_ID} (attempt ${attempt}/3)..."
+        REMOTE_INFO="$(gh api -X POST \
+            "https://uploads.github.com/repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?name=${asset}" \
+            -H "Content-Type: application/octet-stream" \
+            --input "dist/${asset}" \
+            --jq '"\(.state):\(.size)"' || true)"
+        if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
+            UPLOAD_OK=1
+            break
+        fi
+        echo "WARNING: Upload attempt ${attempt} for '${asset}' returned '${REMOTE_INFO}'; retrying..." >&2
+        sleep 3
+    done
+    if [ "${UPLOAD_OK}" -ne 1 ]; then
+        echo "ERROR: Failed to upload '${asset}' to draft release ${DRAFT_RELEASE_ID} after 3 attempts." >&2
+        exit 1
+    fi
 done
 
 watch_all_workflow_runs() {
@@ -830,7 +878,7 @@ if [ "${#ACTIVE_CI_RUNS[@]}" -gt 0 ]; then
 fi
 
 echo "==> Verifying all ${#EXPECTED_ASSETS[@]} uploaded draft release assets..."
-ASSETS_JSON="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets")"
+ASSETS_JSON="$(gh api --paginate "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?per_page=100" | jq -s 'add // []')"
 ASSET_COUNT="$(printf '%s\n' "${ASSETS_JSON}" | jq 'length')"
 if [ "${ASSET_COUNT}" -ne "${#EXPECTED_ASSETS[@]}" ]; then
     echo "ERROR: Expected ${#EXPECTED_ASSETS[@]} assets on draft release ${DRAFT_RELEASE_ID}, found ${ASSET_COUNT}." >&2
@@ -899,6 +947,9 @@ fi
 
 echo "==> All ${#EXPECTED_ASSETS[@]} release artifacts verified:"
 cat "dist/${MAC_SUMS}"
+if [ "${HAVE_MAC_DMG}" -eq 1 ] && [ -s "dist/${MAC_DMG_SUMS}" ]; then
+    cat "dist/${MAC_DMG_SUMS}"
+fi
 cat "dist/${WIN_SUMS}"
 if [ "${HAVE_LINUX_CUDA}" -eq 1 ] || [ "${NEED_LINUX_CI}" -eq 1 ]; then
     cat "dist/${LINUX_SUMS}"
@@ -906,6 +957,17 @@ fi
 if [ "${HAVE_WINDOWS_CUDA}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
     cat "dist/${WIN_CUDA_SUMS}"
 fi
+for extra_sums in \
+    "${LINUX_HIP_SUMS}" \
+    "${LINUX_SYCL_SUMS}" \
+    "${LINUX_ARM64_CUDA_SUMS}" \
+    "${LINUX_APPIMAGE_SUMS}" \
+    "${LINUX_ARM64_APPIMAGE_SUMS}" \
+    "${WIN_SETUP_SUMS}"; do
+    if [ -s "dist/${extra_sums}" ]; then
+        cat "dist/${extra_sums}"
+    fi
+done
 
 echo "==> Creating tag ${TAG} and pushing atomically..."
 git tag -a "${TAG}" -m "Phollama ${TAG}"
