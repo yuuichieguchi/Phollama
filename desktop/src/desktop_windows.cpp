@@ -180,7 +180,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hInst;
     wc.lpszClassName = cls_name;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = CreateSolidBrush(RGB(18, 18, 20));
     RegisterClassW(&wc);
 

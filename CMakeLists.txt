@@ -270,22 +270,22 @@ enable_testing()
 if(WIN32)
     add_test(NAME version COMMAND Phollama --version)
     add_test(NAME doctor COMMAND Phollama doctor --json)
-    return()
-endif()
-add_executable(phollama_tests tests/test_all.cpp)
-target_link_libraries(phollama_tests PRIVATE phollama_core)
-set_target_properties(phollama_tests PROPERTIES
-    OUTPUT_NAME test_all
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-)
-if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_CUDA AND PHOLLAMA_PORTABLE_BUILD)
+else()
+    add_executable(phollama_tests tests/test_all.cpp)
+    target_link_libraries(phollama_tests PRIVATE phollama_core)
     set_target_properties(phollama_tests PROPERTIES
-        BUILD_WITH_INSTALL_RPATH ON
-        INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN/../lib/phollama:\$ORIGIN"
+        OUTPUT_NAME test_all
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
-    target_link_options(phollama_tests PRIVATE -Wl,--disable-new-dtags)
+    if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_CUDA AND PHOLLAMA_PORTABLE_BUILD)
+        set_target_properties(phollama_tests PROPERTIES
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "\$ORIGIN/lib:\$ORIGIN/../lib/phollama:\$ORIGIN"
+        )
+        target_link_options(phollama_tests PRIVATE -Wl,--disable-new-dtags)
+    endif()
+    add_test(NAME phollama_tests COMMAND phollama_tests $<TARGET_FILE:Phollama>)
 endif()
-add_test(NAME phollama_tests COMMAND phollama_tests $<TARGET_FILE:Phollama>)
 
 if(PHOLLAMA_BUILD_DESKTOP)
     set(PHOLLAMA_DESKTOP_COMMON
@@ -327,7 +327,7 @@ if(PHOLLAMA_BUILD_DESKTOP)
         )
         target_include_directories(PhollamaDesktop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src)
         target_compile_definitions(PhollamaDesktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-        target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads ws2_32 shell32 ole32 user32 gdi32)
+        target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads ws2_32 shell32 ole32 user32 gdi32 uuid)
         if(PHOLLAMA_WEBVIEW2_INCLUDE_DIR AND PHOLLAMA_WEBVIEW2_LIB)
             target_include_directories(PhollamaDesktop PRIVATE "${PHOLLAMA_WEBVIEW2_INCLUDE_DIR}")
             target_link_libraries(PhollamaDesktop PRIVATE "${PHOLLAMA_WEBVIEW2_LIB}")

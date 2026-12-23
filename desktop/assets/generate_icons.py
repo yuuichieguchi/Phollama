@@ -25,12 +25,10 @@ def _paeth(a: int, b: int, c: int) -> int:
     return c
 
 
-def decode_png_rgba(path: str) -> tuple[int, int, bytes]:
-    """Decode a non-interlaced 8-bit RGB or RGBA PNG into (width, height, rgba_bytes)."""
-    with open(path, "rb") as f:
-        data = f.read()
+def decode_png_rgba_bytes(data: bytes, source: str = "<bytes>") -> tuple[int, int, bytes]:
+    """Decode a non-interlaced 8-bit RGB or RGBA PNG byte buffer into (width, height, rgba_bytes)."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError(f"Not a PNG file: {path}")
+        raise ValueError(f"Not a PNG file: {source}")
 
     pos = 8
     width = height = bit_depth = color_type = interlace = 0
@@ -49,7 +47,7 @@ def decode_png_rgba(path: str) -> tuple[int, int, bytes]:
 
     if bit_depth != 8 or color_type not in (2, 6) or interlace != 0:
         raise ValueError(
-            f"Unsupported PNG format in {path}: bit_depth={bit_depth} color_type={color_type} interlace={interlace}"
+            f"Unsupported PNG format in {source}: bit_depth={bit_depth} color_type={color_type} interlace={interlace}"
         )
 
     bpp = 4 if color_type == 6 else 3
@@ -57,7 +55,7 @@ def decode_png_rgba(path: str) -> tuple[int, int, bytes]:
     raw = zlib.decompress(bytes(idat))
     expected = height * (1 + stride)
     if len(raw) != expected:
-        raise ValueError(f"Unexpected decompressed size in {path}: {len(raw)} != {expected}")
+        raise ValueError(f"Unexpected decompressed size in {source}: {len(raw)} != {expected}")
 
     prev = bytearray(stride)
     out = bytearray(width * height * 4)
@@ -86,7 +84,7 @@ def decode_png_rgba(path: str) -> tuple[int, int, bytes]:
                 up_left = prev[i - bpp] if i >= bpp else 0
                 row[i] = (row[i] + _paeth(left, up, up_left)) & 0xFF
         else:
-            raise ValueError(f"Unsupported PNG filter {flt} in {path}")
+            raise ValueError(f"Unsupported PNG filter {flt} in {source}")
 
         base = y * width * 4
         if bpp == 4:
@@ -102,6 +100,53 @@ def decode_png_rgba(path: str) -> tuple[int, int, bytes]:
         prev = row
 
     return width, height, bytes(out)
+
+
+def decode_png_rgba(path: str) -> tuple[int, int, bytes]:
+    """Decode a non-interlaced 8-bit RGB or RGBA PNG into (width, height, rgba_bytes)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    return decode_png_rgba_bytes(data, source=path)
+
+
+def dib_icon_bytes(size: int, rgba: bytes) -> bytes:
+    """Encode an RGBA image as a standard Windows 32-bit BGRA BMP/DIB ICO entry (with 1bpp AND mask)."""
+    if len(rgba) != size * size * 4:
+        raise ValueError(f"Expected {size * size * 4} RGBA bytes, got {len(rgba)}")
+    and_stride = ((size + 31) // 32) * 4
+    xor_size = size * size * 4
+    and_size = and_stride * size
+    header = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        size,
+        size * 2,
+        1,
+        32,
+        0,
+        xor_size + and_size,
+        0,
+        0,
+        0,
+        0,
+    )
+    xor_buf = bytearray(xor_size)
+    and_buf = bytearray(and_size)
+    dst_row_off = 0
+    for y in range(size - 1, -1, -1):
+        src_row_off = y * size * 4
+        and_row_off = (size - 1 - y) * and_stride
+        for x in range(size):
+            si = src_row_off + x * 4
+            r, g, b, a = rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3]
+            xor_buf[dst_row_off] = b
+            xor_buf[dst_row_off + 1] = g
+            xor_buf[dst_row_off + 2] = r
+            xor_buf[dst_row_off + 3] = a
+            dst_row_off += 4
+            if a == 0:
+                and_buf[and_row_off + (x >> 3)] |= 0x80 >> (x & 7)
+    return header + bytes(xor_buf) + bytes(and_buf)
 
 
 def downsample_rgba(src_w: int, src_h: int, src: bytes, dst_size: int) -> bytes:
@@ -232,17 +277,24 @@ def png_bytes(size: int, rgba: bytes) -> bytes:
 
 
 def write_ico(path: str, images: list[tuple[int, bytes]]) -> None:
-    """Write a multi-size PNG-in-ICO file."""
+    """Write a multi-size ICO file (BMP/DIB for <256px for NSIS compatibility, PNG for 256px)."""
     count = len(images)
     header = struct.pack("<HHH", 0, 1, count)
     offset = 6 + 16 * count
     entries = bytearray()
     payload = bytearray()
     for size, data in images:
+        if size < 256 and data[:8] == b"\x89PNG\r\n\x1a\n":
+            w, h, rgba = decode_png_rgba_bytes(data, source=f"ico-{size}")
+            if w != size or h != size:
+                raise ValueError(f"Expected {size}x{size} icon image, got {w}x{h}")
+            entry_data = dib_icon_bytes(size, rgba)
+        else:
+            entry_data = data
         dim = 0 if size >= 256 else size
-        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset))
-        payload.extend(data)
-        offset += len(data)
+        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(entry_data), offset))
+        payload.extend(entry_data)
+        offset += len(entry_data)
     with open(path, "wb") as f:
         f.write(header)
         f.write(entries)
