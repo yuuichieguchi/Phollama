@@ -86,6 +86,7 @@ enum GgmlTypeCode : uint32_t {
     kGgmlTypeF32      = 0,
     kGgmlTypeF16      = 1,
     kGgmlTypeQ4_0     = 2,
+    kGgmlTypeQ4_1     = 3,
     kGgmlTypeQ8_0     = 8,
     kGgmlTypeQ2_K     = 10,
     kGgmlTypeQ3_K     = 11,
@@ -118,6 +119,7 @@ enum GgufTokenType : int32_t {
 static_assert(kGgmlTypeF32      == static_cast<uint32_t>(GGML_TYPE_F32), "GGML_TYPE_F32 mismatch");
 static_assert(kGgmlTypeF16      == static_cast<uint32_t>(GGML_TYPE_F16), "GGML_TYPE_F16 mismatch");
 static_assert(kGgmlTypeQ4_0     == static_cast<uint32_t>(GGML_TYPE_Q4_0), "GGML_TYPE_Q4_0 mismatch");
+static_assert(kGgmlTypeQ4_1     == static_cast<uint32_t>(GGML_TYPE_Q4_1), "GGML_TYPE_Q4_1 mismatch");
 static_assert(kGgmlTypeQ8_0     == static_cast<uint32_t>(GGML_TYPE_Q8_0), "GGML_TYPE_Q8_0 mismatch");
 static_assert(kGgmlTypeQ2_K     == static_cast<uint32_t>(GGML_TYPE_Q2_K), "GGML_TYPE_Q2_K mismatch");
 static_assert(kGgmlTypeQ3_K     == static_cast<uint32_t>(GGML_TYPE_Q3_K), "GGML_TYPE_Q3_K mismatch");
@@ -613,12 +615,16 @@ void parallel_for_rows(size_t total_rows, size_t min_rows_per_thread, Fn&& fn) {
 
 void quantize_f32_rows(uint32_t ggml_type, const float* src, uint8_t* dst, size_t nrows, size_t ncols) {
     if (nrows == 0 || ncols == 0) return;
-    if (ggml_type != kGgmlTypeQ8_0 && ggml_type != kGgmlTypeQ4_0) {
+    if (ggml_type != kGgmlTypeQ8_0 && ggml_type != kGgmlTypeQ4_0 && ggml_type != kGgmlTypeQ4_1) {
         throw std::runtime_error("Unsupported target quantization type");
     }
-    const size_t row_bytes = (ggml_type == kGgmlTypeQ8_0) ? ((ncols / 32) * 34) : ((ncols / 32) * 18);
+    const size_t row_bytes = (ggml_type == kGgmlTypeQ8_0) ? ((ncols / 32) * 34)
+                           : (ggml_type == kGgmlTypeQ4_1) ? ((ncols / 32) * 20)
+                                                          : ((ncols / 32) * 18);
 #if defined(PHOLLAMA_HAS_LLAMACPP)
-    const enum ggml_type gtype = (ggml_type == kGgmlTypeQ8_0) ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
+    const enum ggml_type gtype = (ggml_type == kGgmlTypeQ8_0) ? GGML_TYPE_Q8_0
+                               : (ggml_type == kGgmlTypeQ4_1) ? GGML_TYPE_Q4_1
+                                                              : GGML_TYPE_Q4_0;
     ggml_quantize_init(gtype);
 #endif
     auto run_range = [&](size_t r0, size_t r1) {
@@ -652,6 +658,7 @@ size_t ggml_row_bytes(uint32_t ggml_type, size_t n_cols) {
         case kGgmlTypeF16:      return n_cols * 2;
         case kGgmlTypeBF16:     return n_cols * 2;
         case kGgmlTypeQ4_0:     return (n_cols / 32) * 18;
+        case kGgmlTypeQ4_1:     return (n_cols / 32) * 20;
         case kGgmlTypeQ8_0:     return (n_cols / 32) * 34;
         case kGgmlTypeQ2_K:     return (n_cols / 256) * 84;
         case kGgmlTypeQ3_K:     return (n_cols / 256) * 110;
@@ -761,12 +768,15 @@ struct StTensorEntry {
 };
 
 struct StQuantBundle {
-    std::string quant_type; // "", "nvfp4", "mxfp8", "fp8_block32", "fp8_e8m0_row", "mxfp4_dsv4"
+    std::string quant_type; // "", "nvfp4", "mxfp8", "fp8_block32", "fp8_e8m0_row", "mxfp4_dsv4", "mlx_affine4", "mlx_affine8"
     StTensorEntry weight;
     bool has_scale = false;
     StTensorEntry scale;
+    bool has_bias = false;
+    StTensorEntry bias;
     bool has_global_scale = false;
     StTensorEntry global_scale;
+    uint32_t group_size = 0;
 };
 
 void parse_safetensors_header(const std::string& file_path,
@@ -832,6 +842,13 @@ void add_bundle_from_entries(const std::string& base_name_hint,
             ends_with(tname, ".input_scale")) {
             continue;
         }
+        if (ends_with(tname, ".scales") || ends_with(tname, ".biases")) {
+            const size_t suf_len = 7; // ".scales" and ".biases" are both 7 chars
+            const std::string wname = tname.substr(0, tname.size() - suf_len) + ".weight";
+            if (raw.find(wname) != raw.end()) {
+                continue;
+            }
+        }
         if (ends_with(tname, ".qscale_weight") || ends_with(tname, ".qscale_act")) {
             const size_t suf_len = ends_with(tname, ".qscale_weight") ? 13 : 10;
             const std::string wname = tname.substr(0, tname.size() - suf_len) + "weight";
@@ -868,7 +885,14 @@ void add_bundle_from_entries(const std::string& base_name_hint,
             if (ends_with(tname, ".weight")) {
                 std::string stem = tname.substr(0, tname.size() - 7);
                 if (!attach_scale(stem + ".weight_scale")) {
-                    attach_scale(stem + ".scale");
+                    if (!attach_scale(stem + ".scale")) {
+                        attach_scale(stem + ".scales");
+                    }
+                }
+                auto bit = raw.find(stem + ".biases");
+                if (bit != raw.end()) {
+                    b.has_bias = true;
+                    b.bias = bit->second;
                 }
             }
         }
@@ -879,7 +903,25 @@ void add_bundle_from_entries(const std::string& base_name_hint,
             }
         }
         if (b.quant_type.empty() && b.has_scale) {
-            if (ent.dtype == "U32") {
+            if (ent.dtype == "U32" && b.has_bias && !ent.shape.empty() && !b.scale.shape.empty() &&
+                b.scale.shape.back() > 0) {
+                const int64_t pk_cols = ent.shape.back();
+                const int64_t sc_cols = b.scale.shape.back();
+                // pk_cols / sc_cols == (bits * group_size) / 32
+                if (pk_cols > 0 && pk_cols % sc_cols == 0) {
+                    const int64_t ratio = pk_cols / sc_cols;
+                    if (ratio == 8) {
+                        b.quant_type = "mlx_affine4";
+                        b.group_size = 64u;
+                    } else if (ratio == 4) {
+                        b.quant_type = "mlx_affine4";
+                        b.group_size = 32u;
+                    } else if (ratio == 16) {
+                        b.quant_type = "mlx_affine4";
+                        b.group_size = 128u;
+                    }
+                }
+            } else if (ent.dtype == "U32") {
                 b.quant_type = b.has_global_scale ? "nvfp4" : "mxfp8";
             } else if (ent.dtype == "F8_E4M3" &&
                        (b.scale.dtype == "U8" || b.scale.dtype == "F8_E8M0") &&
@@ -1198,6 +1240,47 @@ std::vector<float> load_bundle_as_f32(const StQuantBundle& b, size_t n_rows, siz
         return out;
     }
 
+    if (b.quant_type == "mlx_affine4" && b.has_scale && b.has_bias) {
+        const size_t group_size = (b.group_size > 0) ? static_cast<size_t>(b.group_size) : 64u;
+        const size_t sc_elem_bytes = (b.scale.dtype == "F32") ? 4u : 2u;
+        std::vector<uint8_t> pk(b.weight.offset_end - b.weight.offset_begin);
+        read_file_slice(b.weight.file_path, b.weight.data_start + b.weight.offset_begin, pk.data(), pk.size());
+        std::vector<uint8_t> sc(b.scale.offset_end - b.scale.offset_begin);
+        read_file_slice(b.scale.file_path, b.scale.data_start + b.scale.offset_begin, sc.data(), sc.size());
+        std::vector<uint8_t> bi(b.bias.offset_end - b.bias.offset_begin);
+        read_file_slice(b.bias.file_path, b.bias.data_start + b.bias.offset_begin, bi.data(), bi.size());
+        auto read_sb = [&](const uint8_t* p, size_t idx) -> float {
+            if (b.scale.dtype == "F32") {
+                float f = 0.0f;
+                std::memcpy(&f, p + idx * 4, 4);
+                return f;
+            }
+            uint16_t h = 0;
+            std::memcpy(&h, p + idx * 2, 2);
+            return (b.scale.dtype == "F16") ? f16_to_f32(h) : bf16_to_f32(h);
+        };
+        const size_t pk_row = (n_cols / 8) * 4;
+        const size_t n_groups = n_cols / group_size;
+        const size_t sc_row = n_groups * sc_elem_bytes;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* wr = reinterpret_cast<const uint32_t*>(pk.data() + r * pk_row);
+            const uint8_t* sr = sc.data() + r * sc_row;
+            const uint8_t* br = bi.data() + r * sc_row;
+            float* dst = out.data() + r * n_cols;
+            for (size_t g = 0; g < n_groups; ++g) {
+                const float d = read_sb(sr, g);
+                const float m = read_sb(br, g);
+                const size_t c0 = g * group_size;
+                for (size_t k = 0; k < group_size; ++k) {
+                    const uint32_t word = wr[(c0 + k) >> 3];
+                    const uint32_t q = (word >> (((c0 + k) & 7u) * 4u)) & 0xFu;
+                    dst[c0 + k] = static_cast<float>(q) * d + m;
+                }
+            }
+        }
+        return out;
+    }
+
     if (b.quant_type == "mxfp8" || b.quant_type == "fp8_e8m0_row") {
         std::vector<uint8_t> pk(b.weight.offset_end - b.weight.offset_begin);
         read_file_slice(b.weight.file_path, b.weight.data_start + b.weight.offset_begin, pk.data(), pk.size());
@@ -1498,6 +1581,27 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
         return out;
     }
 
+    // Fast path: lossless MLX affine 4-bit -> GGML Q4_1 repacking
+    if (plan.ggml_type == kGgmlTypeQ4_1 && plan.bundle.quant_type == "mlx_affine4" &&
+        plan.xform == TensorTransform::None && plan.bundle.has_scale && plan.bundle.has_bias) {
+        const size_t group_size = (plan.bundle.group_size > 0) ? static_cast<size_t>(plan.bundle.group_size) : 64u;
+        const bool is_bf16 = (plan.bundle.scale.dtype != "F16");
+        std::vector<uint8_t> pk(plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
+        read_file_slice(plan.bundle.weight.file_path,
+                        plan.bundle.weight.data_start + plan.bundle.weight.offset_begin,
+                        pk.data(), pk.size());
+        std::vector<uint8_t> sc(plan.bundle.scale.offset_end - plan.bundle.scale.offset_begin);
+        read_file_slice(plan.bundle.scale.file_path,
+                        plan.bundle.scale.data_start + plan.bundle.scale.offset_begin,
+                        sc.data(), sc.size());
+        std::vector<uint8_t> bi(plan.bundle.bias.offset_end - plan.bundle.bias.offset_begin);
+        read_file_slice(plan.bundle.bias.file_path,
+                        plan.bundle.bias.data_start + plan.bundle.bias.offset_begin,
+                        bi.data(), bi.size());
+        repack_mlx_affine4_to_q4_1(pk.data(), sc.data(), bi.data(), out.data(), n_rows, n_cols, group_size, is_bf16);
+        return out;
+    }
+
     // Fast path: native NVFP4 repacking (preserving block_nvfp4 + optional V-head reorder!)
     if (plan.ggml_type == kGgmlTypeNVFP4 && plan.bundle.quant_type == "nvfp4") {
         std::vector<uint8_t> pk(plan.bundle.weight.offset_end - plan.bundle.weight.offset_begin);
@@ -1635,7 +1739,7 @@ std::vector<uint8_t> materialize_tensor_bytes(const VirtualTensorPlan& plan) {
     } else if (plan.ggml_type == kGgmlTypeF16) {
         auto* dst = reinterpret_cast<uint16_t*>(out.data());
         for (size_t i = 0; i < f32.size(); ++i) dst[i] = f32_to_f16(f32[i]);
-    } else if (plan.ggml_type == kGgmlTypeQ8_0 || plan.ggml_type == kGgmlTypeQ4_0) {
+    } else if (plan.ggml_type == kGgmlTypeQ8_0 || plan.ggml_type == kGgmlTypeQ4_0 || plan.ggml_type == kGgmlTypeQ4_1) {
         quantize_f32_rows(plan.ggml_type, f32.data(), out.data(), n_rows, n_cols);
     } else {
         throw std::runtime_error("Unsupported output GGML type during materialization");
@@ -2139,7 +2243,10 @@ std::string strip_model_prefixes(const std::string& raw, bool& is_skipped) {
     }
     if (starts_with(s, "model.mtp.")) return s.substr(6);
     if (starts_with(s, "mtp.")) return s;
-    if (starts_with(s, "language_model.model.")) s = s.substr(21);
+    if (starts_with(s, "language_model.backbone.")) s = s.substr(24);
+    else if (starts_with(s, "model.backbone.")) s = s.substr(15);
+    else if (starts_with(s, "backbone.")) s = s.substr(9);
+    else if (starts_with(s, "language_model.model.")) s = s.substr(21);
     else if (starts_with(s, "model.language_model.")) s = s.substr(21);
     else if (starts_with(s, "language_model.")) s = s.substr(15);
     else if (starts_with(s, "model.")) s = s.substr(6);
@@ -3075,7 +3182,7 @@ std::vector<uint64_t> gguf_dims_for_bundle(const StQuantBundle& b, bool squeeze_
     for (size_t i = shp.size(); i-- > 0;) {
         uint64_t d = static_cast<uint64_t>(shp[i]);
         if (i + 1 == shp.size()) {
-            if (b.quant_type == "nvfp4") d *= 8;
+            if (b.quant_type == "nvfp4" || b.quant_type == "mlx_affine4") d *= 8;
             else if (b.quant_type == "mxfp8") d *= 4;
             else if (b.quant_type == "mxfp4_dsv4") d *= 2;
         }
@@ -3108,16 +3215,33 @@ uint32_t choose_ggml_type(const StQuantBundle& b,
             }
             return kGgmlTypeQ8_0;
         }
+        if (b.quant_type == "mlx_affine4") {
+            uint64_t ncols = static_cast<uint64_t>(b.weight.shape.back()) * 8;
+            const uint32_t gs = (b.group_size > 0) ? b.group_size : 64u;
+            if (ncols % 32 == 0 && (gs == 32u || gs == 64u || gs == 128u) && ncols % gs == 0) {
+                return kGgmlTypeQ4_1;
+            }
+            return (ncols % 32 == 0) ? kGgmlTypeQ8_0 : kGgmlTypeBF16;
+        }
         if (b.quant_type == "fp8_block32") return kGgmlTypeBF16;
         if (b.weight.dtype == "F32") return kGgmlTypeF32;
         if (b.weight.dtype == "F16") return kGgmlTypeF16;
         return kGgmlTypeBF16;
     }
     if (is_gate_router) {
-        if (b.quant_type == "nvfp4" || b.quant_type == "mxfp8" || b.quant_type == "fp8_block32") {
+        if (b.quant_type == "nvfp4" || b.quant_type == "mxfp8" || b.quant_type == "fp8_block32" ||
+            b.quant_type == "mlx_affine4") {
             return native_mlx ? kGgmlTypeF32 : kGgmlTypeQ8_0;
         }
         return kGgmlTypeF32;
+    }
+    if (b.quant_type == "mlx_affine4") {
+        uint64_t ncols = static_cast<uint64_t>(b.weight.shape.back()) * 8;
+        const uint32_t gs = (b.group_size > 0) ? b.group_size : 64u;
+        if (ncols % 32 == 0 && (gs == 32u || gs == 64u || gs == 128u) && ncols % gs == 0) {
+            return kGgmlTypeQ4_1;
+        }
+        return (ncols % 32 == 0) ? kGgmlTypeQ8_0 : kGgmlTypeBF16;
     }
     if (b.quant_type == "nvfp4") {
         uint64_t ncols = static_cast<uint64_t>(b.weight.shape.back()) * 8;
@@ -3638,6 +3762,17 @@ void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     if (pg_sz > 0 && phys_pg > 0) total_ram_out = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(phys_pg);
     if (pg_sz > 0 && av_pg > 0) avail_ram_out = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(av_pg);
 #endif
+    if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
+        const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
+        if (cap_mib >= 512ULL) {
+            const uint64_t cap_bytes = cap_mib * 1024ULL * 1024ULL;
+            if (total_ram_out == 0 || cap_bytes < total_ram_out) {
+                total_ram_out = cap_bytes;
+                const uint64_t cap_avail = (cap_bytes * 4ULL) / 5ULL;
+                avail_ram_out = (avail_ram_out > 0) ? std::min(avail_ram_out, cap_avail) : cap_avail;
+            }
+        }
+    }
 }
 
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
@@ -3647,6 +3782,18 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               uint64_t weight_bytes,
                                               uint64_t total_ram_bytes,
                                               std::string_view arch) {
+    return apply_smart_load_defaults(
+        lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram_bytes, arch, SmartLoadModelHints{});
+}
+
+SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
+                                              const ExplicitEngineOptions& explicit_opts,
+                                              ModelFormat fmt,
+                                              bool is_safetensors_origin,
+                                              uint64_t weight_bytes,
+                                              uint64_t total_ram_bytes,
+                                              std::string_view arch,
+                                              const SmartLoadModelHints& hints) {
     SmartLoadTuneResult out;
     if (weight_bytes == 0 || total_ram_bytes == 0) {
         return out;
@@ -3654,14 +3801,66 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
 
     std::vector<std::string> applied_items;
 
+    const uint64_t non_ple_bytes =
+        (hints.ple_weight_bytes > 0 && hints.ple_weight_bytes < weight_bytes)
+            ? (weight_bytes - hints.ple_weight_bytes)
+            : weight_bytes;
+    uint64_t os_and_kv_reserve = std::max<uint64_t>(2560ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
+    if (explicit_opts.context_size && lopts.context_size > 4096u) {
+        os_and_kv_reserve += static_cast<uint64_t>(lopts.context_size - 4096u) * 128ULL * 1024ULL;
+    }
+    uint64_t uma_fit_budget = (total_ram_bytes > os_and_kv_reserve)
+        ? (total_ram_bytes - os_and_kv_reserve)
+        : (total_ram_bytes / 2ULL);
+    if (hints.avail_ram_bytes > 0) {
+        const uint64_t avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
+            ? (512ULL * 1024ULL * 1024ULL)
+            : (1536ULL * 1024ULL * 1024ULL);
+        const uint64_t avail_budget = (hints.avail_ram_bytes > avail_reserve)
+            ? (hints.avail_ram_bytes - avail_reserve)
+            : (hints.avail_ram_bytes / 2ULL);
+        uma_fit_budget = std::min(uma_fit_budget, avail_budget);
+    }
+
     const bool profile_ext_moe =
         !arch.empty() && get_model_convert_profile(arch).requires_external_moe_cache();
+    const bool st_compact_moe_stream =
+        is_safetensors_origin && hints.is_moe && hints.is_compact_quant &&
+        (non_ple_bytes > uma_fit_budget);
     const bool st_ultra_moe =
         is_safetensors_origin &&
-        (weight_bytes >= total_ram_bytes * 3ULL || profile_ext_moe);
-    const bool gguf_ultra_moe = !is_safetensors_origin &&
-                                (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
-                                (weight_bytes >= total_ram_bytes * 2ULL);
+        (weight_bytes >= total_ram_bytes * 3ULL || profile_ext_moe || st_compact_moe_stream);
+    const bool gguf_ultra_moe =
+        !is_safetensors_origin &&
+        (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+        ((weight_bytes >= total_ram_bytes * 2ULL) ||
+         (hints.is_moe && non_ple_bytes > uma_fit_budget));
+
+    auto compute_dense_aware_moe_cache_mib = [&](size_t fallback_mib) -> size_t {
+        if (hints.moe_weight_bytes == 0) {
+            return fallback_mib;
+        }
+        const uint64_t moe_b = std::min<uint64_t>(hints.moe_weight_bytes, non_ple_bytes);
+        const uint64_t dense_b = (non_ple_bytes > moe_b) ? (non_ple_bytes - moe_b) : (non_ple_bytes / 5ULL);
+        const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
+        const uint64_t draft_res_b = (arch == "qwen4exp") ? (900ULL << 20) : 0ULL;
+        const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : 4096u;
+        const uint64_t kv_comp_b = (1280ULL << 20) +
+            ((eff_ctx > 4096u) ? static_cast<uint64_t>(eff_ctx - 4096u) * 128ULL * 1024ULL : 0ULL);
+        const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
+        const uint64_t fixed_b = os_res_b + dense_b + ple_res_b + draft_res_b + kv_comp_b;
+        uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : (512ULL << 20);
+        if (hints.avail_ram_bytes > 0) {
+            const uint64_t avail_floor_b = (1536ULL << 20) + dense_b + ple_res_b + draft_res_b + kv_comp_b;
+            const uint64_t avail_cap_b = (hints.avail_ram_bytes > avail_floor_b)
+                ? (hints.avail_ram_bytes - avail_floor_b)
+                : (512ULL << 20);
+            cap_b = std::min(cap_b, avail_cap_b);
+        }
+        cap_b = std::min({cap_b, (total_ram_bytes * 58ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
+        const size_t rounded_mib = static_cast<size_t>((cap_b / (256ULL << 20)) * 256ULL);
+        return std::max<size_t>(512u, rounded_mib);
+    };
 
     if (st_ultra_moe) {
         if (!explicit_opts.cpu_moe && !explicit_opts.n_cpu_moe && !explicit_opts.tensor_buft_overrides &&
@@ -3673,14 +3872,17 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             lopts.moe_quant = "none";
         }
         constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-        if (!explicit_opts.dense_quant && total_ram_bytes <= 40ULL * kGiB &&
+        if (!explicit_opts.dense_quant && !hints.is_compact_quant && total_ram_bytes <= 40ULL * kGiB &&
             (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
             lopts.dense_quant = "q4_k";
             applied_items.push_back("--dense-quant q4_k");
         }
         if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
             const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
-            lopts.moe_cache_mib = std::clamp<size_t>((total_ram_mib * 5u) / 16u, 2048u, 10240u);
+            const size_t fallback_mib = (total_ram_mib <= 20480u)
+                ? std::clamp<size_t>(total_ram_mib / 4u, 512u, 4096u)
+                : std::clamp<size_t>((total_ram_mib * 5u) / 16u, 2048u, 10240u);
+            lopts.moe_cache_mib = compute_dense_aware_moe_cache_mib(fallback_mib);
             applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
         }
         if (!explicit_opts.moe_cache_aware && !lopts.moe_cache_aware) {
@@ -3757,8 +3959,15 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             }
             if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
                 const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
-                lopts.moe_cache_mib = std::clamp<size_t>(total_ram_mib / 4u, 2048u, 8192u);
+                const size_t fallback_mib = (total_ram_mib <= 20480u)
+                    ? std::clamp<size_t>(total_ram_mib / 4u, 512u, 4096u)
+                    : std::clamp<size_t>(total_ram_mib / 4u, 2048u, 8192u);
+                lopts.moe_cache_mib = compute_dense_aware_moe_cache_mib(fallback_mib);
                 applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
+            }
+            if (!explicit_opts.moe_cache_aware && !lopts.moe_cache_aware) {
+                lopts.moe_cache_aware = true;
+                applied_items.push_back("--moe-cache-aware");
             }
             if (!explicit_opts.moe_cache_cpu_share) {
                 lopts.moe_cache_cpu_share = 0.5f;
@@ -3767,9 +3976,14 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 lopts.lazy_mode = "on";
                 applied_items.push_back("--lazy-mode on");
             }
-            if (!explicit_opts.n_batch && lopts.n_batch > 32) {
-                lopts.n_batch = 32u;
-                applied_items.push_back("--batch-size 32");
+            if (!explicit_opts.n_batch && lopts.n_batch > 256) {
+                lopts.n_batch = 256u;
+                applied_items.push_back("--batch-size 256");
+            }
+        } else if (hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL)) {
+            if (!explicit_opts.lazy_mode && lopts.lazy_mode != "on") {
+                lopts.lazy_mode = "on";
+                applied_items.push_back("--lazy-mode on");
             }
         }
         if (!explicit_opts.cache_type_k && lopts.cache_type_k != "q8_0") {
@@ -4000,6 +4214,76 @@ ModelMetadata probe_safetensors_metadata(const std::string& path, const std::str
         meta.extra_details["expert_count"] = static_cast<int64_t>(n_exp);
         meta.extra_details["is_moe"] = true;
     }
+    uint64_t ple_bytes = 0;
+    for (const auto& sh : src.ple_shards) {
+        if (sh.weight.offset_end > sh.weight.offset_begin) {
+            ple_bytes += (sh.weight.offset_end - sh.weight.offset_begin);
+        }
+        if (sh.has_scale && sh.scale.offset_end > sh.scale.offset_begin) {
+            ple_bytes += (sh.scale.offset_end - sh.scale.offset_begin);
+        }
+    }
+    if (ple_bytes > 0) {
+        meta.extra_details["ple_weight_bytes"] = static_cast<int64_t>(ple_bytes);
+    }
+    uint64_t moe_bytes = 0;
+    for (const auto& [bname, b] : src.bundles) {
+        if (bname.find("shared_expert") != std::string::npos) continue;
+        if (bname.find(".experts.") == std::string::npos && bname.find(".switch_mlp.") == std::string::npos) continue;
+        if (b.weight.offset_end > b.weight.offset_begin) {
+            moe_bytes += (b.weight.offset_end - b.weight.offset_begin);
+        }
+        if (b.has_scale && b.scale.offset_end > b.scale.offset_begin) {
+            moe_bytes += (b.scale.offset_end - b.scale.offset_begin);
+        }
+        if (b.has_bias && b.bias.offset_end > b.bias.offset_begin) {
+            moe_bytes += (b.bias.offset_end - b.bias.offset_begin);
+        }
+    }
+    if (moe_bytes == 0 && n_exp >= 8 && meta.weight_bytes > ple_bytes) {
+        const uint64_t non_ple = meta.weight_bytes - ple_bytes;
+        moe_bytes = std::min<uint64_t>(
+            (non_ple * 90ULL) / 100ULL,
+            (non_ple * static_cast<uint64_t>(n_exp - 2)) / static_cast<uint64_t>(n_exp + 8));
+    }
+    if (moe_bytes > 0) {
+        meta.extra_details["moe_weight_bytes"] = static_cast<int64_t>(moe_bytes);
+    }
+    bool is_compact_quant = false;
+    auto check_qobj = [&](const JsonValue& obj) {
+        if (!obj.is_object()) return;
+        for (const char* qk : {"quantization", "quantization_config"}) {
+            const JsonValue& q = obj.at_or_null(qk);
+            if (!q.is_object()) continue;
+            const int64_t bits = q.at_or_null("bits").as_int(0);
+            const std::string mode = ascii_lower(q.at_or_null("mode").as_string());
+            const std::string meth = ascii_lower(q.at_or_null("quant_method").as_string());
+            if ((bits > 0 && bits <= 4) ||
+                meth == "mlx" || meth == "mxfp4" || meth == "nvfp4" ||
+                meth == "fp4" || meth == "awq" || meth == "gptq") {
+                is_compact_quant = true;
+                if (mode == "affine" && bits == 4 && meta.quantization == "SafeTensors") {
+                    meta.quantization = "MLX-4bit";
+                }
+            }
+        }
+    };
+    check_qobj(src.config);
+    check_qobj(src.text_config);
+    if (!is_compact_quant) {
+        size_t checked = 0;
+        for (const auto& [_, b] : src.bundles) {
+            if (b.quant_type == "nvfp4" || b.quant_type == "mxfp4_dsv4" || b.quant_type == "mlx_affine4") {
+                is_compact_quant = true;
+                if (b.quant_type == "mlx_affine4" && meta.quantization == "SafeTensors") {
+                    meta.quantization = "MLX-4bit";
+                }
+                break;
+            }
+            if (++checked >= 64) break;
+        }
+    }
+    meta.extra_details["is_compact_quant"] = is_compact_quant;
     return meta;
 }
 
@@ -4662,11 +4946,13 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             const bool is_4bit_dense = (dense_quant == "q4_0" || dense_quant == "q4_k");
             const bool already_compact_quant =
                 (b.quant_type == "mxfp8" || b.quant_type == "nvfp4" ||
-                 b.quant_type == "fp8_block32" || b.quant_type == "fp8_e8m0_row");
+                 b.quant_type == "fp8_block32" || b.quant_type == "fp8_e8m0_row" ||
+                 b.quant_type == "mlx_affine4" || b.quant_type == "mlx_affine8");
             const std::string& effective_dense_quant =
                 (sensitive && is_4bit_dense) ? std::string("q8_0") : dense_quant;
             if (native_mlx && !is_norm && !is_gate && xf_ok && src_quantizable &&
                 !(sensitive && is_4bit_dense && already_compact_quant) &&
+                !(is_4bit_dense && b.quant_type == "mlx_affine4") &&
                 p.gguf_dims.size() == 2 && p.gguf_dims[0] >= 256 && p.gguf_dims[1] >= 64 &&
                 resolve_dense_quant_type(effective_dense_quant, dense_qtype, dense_blck) &&
                 (p.gguf_dims[0] % dense_blck == 0)) {
@@ -4917,6 +5203,72 @@ std::vector<VirtualTensorPlan> populate_safetensors_kv_and_plans(
             }
             emit_custom_layer_tail(profile, tail, pfx, make_std);
             continue;
+        }
+
+        if (arch == "nemotron_h" || arch == "nemotron_h_moe") {
+            if (tail == "mixer.conv1d.weight") {
+                make_std(pfx + "ssm_conv1d.weight", TensorTransform::SqueezeTo2D, true, false, false, true);
+                continue;
+            }
+            if (tail == "mixer.A_log") {
+                const uint64_t n_ssm_head = b.weight.shape.empty() ? 1ULL : static_cast<uint64_t>(b.weight.shape[0]);
+                VirtualTensorPlan ap;
+                ap.gguf_name = pfx + "ssm_a";
+                ap.gguf_dims = {1ULL, n_ssm_head};
+                ap.ggml_type = kGgmlTypeF32;
+                ap.xform = TensorTransform::NegExp;
+                ap.bundle = b;
+                push_cur_plan(std::move(ap));
+                continue;
+            }
+            if (tail == "mixer.D") {
+                const uint64_t n_ssm_head = b.weight.shape.empty() ? 1ULL : static_cast<uint64_t>(b.weight.shape[0]);
+                VirtualTensorPlan dp;
+                dp.gguf_name = pfx + "ssm_d";
+                dp.gguf_dims = {1ULL, n_ssm_head};
+                dp.ggml_type = kGgmlTypeF32;
+                dp.xform = TensorTransform::None;
+                dp.bundle = b;
+                push_cur_plan(std::move(dp));
+                continue;
+            }
+            if (tail == "mixer.norm.weight") {
+                const uint64_t total_n = b.weight.shape.empty() ? 1ULL : static_cast<uint64_t>(b.weight.shape[0]);
+                const uint64_t n_groups = static_cast<uint64_t>(std::max<int64_t>(1, get_hparam_int(src, {"n_groups", "mamba_n_groups"}, 8)));
+                VirtualTensorPlan np;
+                np.gguf_name = pfx + "ssm_norm.weight";
+                np.gguf_dims = {total_n / n_groups, n_groups};
+                np.ggml_type = kGgmlTypeF32;
+                np.xform = TensorTransform::None;
+                np.bundle = b;
+                push_cur_plan(std::move(np));
+                continue;
+            }
+            if (tail == "mixer.switch_mlp.fc1.weight" || tail == "mixer.switch_mlp.fc2.weight") {
+                const bool is_down_proj = (tail == "mixer.switch_mlp.fc2.weight");
+                const std::string exps_name = pfx + (is_down_proj ? "ffn_down_exps.weight" : "ffn_up_exps.weight");
+                const std::vector<uint64_t> exps_dims = gguf_dims_for_bundle(b);
+                uint32_t moe_qtype = 0;
+                size_t moe_blck = 0;
+                const bool src_quantizable =
+                    (b.quant_type == "nvfp4" || b.quant_type == "mxfp8") ||
+                    (b.quant_type.empty() &&
+                     (b.weight.dtype == "BF16" || b.weight.dtype == "F16" || b.weight.dtype == "F32"));
+                if (native_mlx && !is_mtp_layer && src_quantizable &&
+                    resolve_moe_quant_type(moe_quant, is_down_proj, moe_qtype, moe_blck) &&
+                    !exps_dims.empty() && (exps_dims[0] % moe_blck == 0)) {
+                    VirtualTensorPlan qp;
+                    qp.gguf_name = exps_name;
+                    qp.gguf_dims = exps_dims;
+                    qp.ggml_type = moe_qtype;
+                    qp.xform = TensorTransform::QuantizeMoeExperts;
+                    qp.bundle = b;
+                    push_cur_plan(std::move(qp));
+                } else {
+                    make_std(exps_name);
+                }
+                continue;
+            }
         }
 
         {
@@ -6332,6 +6684,71 @@ CachedGgufInfo materialize_safetensors_gguf_cache(
     info.total_weight_bytes = built.total_weight_bytes;
     info.cache_hit = false;
     return info;
+}
+
+void repack_mlx_affine4_to_q4_1(const uint8_t* packed_u32,
+                                const uint8_t* scales_raw,
+                                const uint8_t* biases_raw,
+                                uint8_t* out_q4_1,
+                                size_t n_rows,
+                                size_t n_cols,
+                                size_t group_size,
+                                bool is_bf16) {
+    if (group_size != 32 && group_size != 64 && group_size != 128) {
+        throw std::runtime_error("MLX affine4 repack requires group_size in {32, 64, 128}");
+    }
+    if (n_cols % group_size != 0 || n_cols % 32 != 0) {
+        throw std::runtime_error("MLX affine4 repack requires n_cols divisible by group_size and 32");
+    }
+    auto read_sb = [is_bf16](const uint8_t* p, size_t idx) -> uint16_t {
+        uint16_t raw = 0;
+        std::memcpy(&raw, p + idx * 2, 2);
+        if (!is_bf16) {
+            return raw;
+        }
+        return f32_to_f16(bf16_to_f32(raw));
+    };
+    const size_t n_blocks = n_cols / 32;
+    const size_t blocks_per_group = group_size / 32;
+    const size_t src_pk_row = (n_cols / 8) * 4;
+    const size_t src_sc_row = (n_cols / group_size) * 2;
+    const size_t dst_row = n_blocks * 20;
+
+    auto repack_range = [&](size_t r0, size_t r1) {
+        for (size_t r = r0; r < r1; ++r) {
+            const uint8_t* pr = packed_u32 + r * src_pk_row;
+            const uint8_t* sr = scales_raw + r * src_sc_row;
+            const uint8_t* br = biases_raw + r * src_sc_row;
+            uint8_t* dr = out_q4_1 + r * dst_row;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const size_t g = b / blocks_per_group;
+                const uint16_t d = read_sb(sr, g);
+                const uint16_t m = read_sb(br, g);
+                uint8_t* blk = dr + b * 20;
+                std::memcpy(blk + 0, &d, 2);
+                std::memcpy(blk + 2, &m, 2);
+                uint32_t w[4];
+                std::memcpy(w, pr + b * 16, 16);
+                uint8_t* qs = blk + 4;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>((w[0] >> (j * 4)) & 0xFu);
+                    const uint8_t hi = static_cast<uint8_t>((w[2] >> (j * 4)) & 0xFu);
+                    qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>((w[1] >> (j * 4)) & 0xFu);
+                    const uint8_t hi = static_cast<uint8_t>((w[3] >> (j * 4)) & 0xFu);
+                    qs[8 + j] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        }
+    };
+
+    if (n_rows >= 4096) {
+        parallel_for_rows(n_rows, 512, repack_range);
+    } else {
+        repack_range(0, n_rows);
+    }
 }
 
 void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
@@ -7995,6 +8412,13 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
                     e.scale_offset = eb.scale.data_start + eb.scale.offset_begin;
                     e.scale_nbytes = eb.scale.offset_end - eb.scale.offset_begin;
                 }
+                if (eb.has_bias) {
+                    e.bias_file = eb.bias.file_path.c_str();
+                    e.bias_offset = eb.bias.data_start + eb.bias.offset_begin;
+                    e.bias_nbytes = eb.bias.offset_end - eb.bias.offset_begin;
+                    e.mlx_scale_dtype = (eb.scale.dtype == "F16") ? 2u : ((eb.scale.dtype == "F32") ? 3u : 1u);
+                    e.mlx_group_size = (eb.group_size > 0) ? eb.group_size : 64u;
+                }
                 ext_exps.push_back(e);
             }
             if (!p.is_mtp) {
@@ -8662,6 +9086,50 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             ctx->moe_dst_done += plan.byte_size;
             if (ctx->moe_tensor_done == ctx->moe_tensor_total) {
                 ctx->moe_t_end = std::chrono::steady_clock::now();
+            }
+            return;
+        }
+
+        if (plan.ggml_type == kGgmlTypeQ4_1 && plan.bundle.quant_type == "mlx_affine4" &&
+            plan.xform == TensorTransform::None && plan.bundle.has_scale && plan.bundle.has_bias) {
+            const size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
+            size_t n_rows = 1;
+            for (size_t i = 1; i < plan.gguf_dims.size(); ++i) {
+                n_rows *= static_cast<size_t>(plan.gguf_dims[i]);
+            }
+            const size_t group_size = (plan.bundle.group_size > 0) ? static_cast<size_t>(plan.bundle.group_size) : 64u;
+            const bool is_bf16 = (plan.bundle.scale.dtype != "F16");
+            const size_t pk_row = (n_cols / 8) * 4;
+            const size_t sc_row = (n_cols / group_size) * 2;
+            const size_t dst_row = (n_cols / 32) * 20;
+            const size_t kChunkRows = 4096;
+            const size_t max_chunk = std::min(n_rows, kChunkRows);
+            std::vector<uint8_t> pk_chunk(max_chunk * pk_row);
+            std::vector<uint8_t> sc_chunk(max_chunk * sc_row);
+            std::vector<uint8_t> bi_chunk(max_chunk * sc_row);
+            std::vector<uint8_t> out_chunk(max_chunk * dst_row);
+            const uint64_t w_base = plan.bundle.weight.data_start + plan.bundle.weight.offset_begin;
+            const uint64_t s_base = plan.bundle.scale.data_start + plan.bundle.scale.offset_begin;
+            const uint64_t b_base = plan.bundle.bias.data_start + plan.bundle.bias.offset_begin;
+#if !defined(_WIN32)
+            ScopedNoCacheFd w_fd(plan.bundle.weight.file_path);
+            ScopedNoCacheFd s_fd(plan.bundle.scale.file_path);
+            ScopedNoCacheFd b_fd(plan.bundle.bias.file_path);
+#endif
+            for (size_t row0 = 0; row0 < n_rows; row0 += kChunkRows) {
+                const size_t cur = std::min(kChunkRows, n_rows - row0);
+#if !defined(_WIN32)
+                w_fd.pread_exact(w_base + static_cast<uint64_t>(row0) * pk_row, pk_chunk.data(), cur * pk_row);
+                s_fd.pread_exact(s_base + static_cast<uint64_t>(row0) * sc_row, sc_chunk.data(), cur * sc_row);
+                b_fd.pread_exact(b_base + static_cast<uint64_t>(row0) * sc_row, bi_chunk.data(), cur * sc_row);
+#else
+                read_file_slice(plan.bundle.weight.file_path, w_base + static_cast<uint64_t>(row0) * pk_row, pk_chunk.data(), cur * pk_row);
+                read_file_slice(plan.bundle.scale.file_path, s_base + static_cast<uint64_t>(row0) * sc_row, sc_chunk.data(), cur * sc_row);
+                read_file_slice(plan.bundle.bias.file_path, b_base + static_cast<uint64_t>(row0) * sc_row, bi_chunk.data(), cur * sc_row);
+#endif
+                repack_mlx_affine4_to_q4_1(pk_chunk.data(), sc_chunk.data(), bi_chunk.data(), out_chunk.data(),
+                                           cur, n_cols, group_size, is_bf16);
+                ggml_backend_tensor_set(t, out_chunk.data(), row0 * dst_row, cur * dst_row);
             }
             return;
         }
@@ -9660,6 +10128,39 @@ NativeSafeTensorsLoadResult load_safetensors_model_native(
     std::vector<VirtualTensorPlan> plans = populate_safetensors_kv_and_plans(
         gkw, src, arch, true, mparams.load_mtp, norm_moe_quant, norm_dense_quant, stage_cb);
 
+    // Zero-RAM per-expert Direct-I/O streaming for 3D MLX affine-4 MoE tensors when --cpu-moe is active
+    if (mparams.tensor_buft_overrides != nullptr && norm_moe_quant == "none") {
+        for (auto& p : plans) {
+            if (p.xform == TensorTransform::None &&
+                p.ggml_type == kGgmlTypeQ4_1 &&
+                p.bundle.quant_type == "mlx_affine4" &&
+                p.bundle.has_scale && p.bundle.has_bias &&
+                p.bundle.weight.shape.size() == 3 &&
+                p.gguf_dims.size() == 3 &&
+                p.gguf_name.find("_exps.weight") != std::string::npos) {
+                const size_t n_exp = static_cast<size_t>(p.bundle.weight.shape[0]);
+                const size_t exp_rows = static_cast<size_t>(p.bundle.weight.shape[1]);
+                const size_t n_cols = static_cast<size_t>(p.gguf_dims[0]);
+                const uint32_t gs = (p.bundle.group_size > 0) ? p.bundle.group_size : 64u;
+                const size_t w_exp = exp_rows * (n_cols / 8) * 4;
+                const size_t s_exp = exp_rows * (n_cols / gs) * 2;
+                p.experts.clear();
+                p.experts.reserve(n_exp);
+                for (size_t e = 0; e < n_exp; ++e) {
+                    StQuantBundle eb = p.bundle;
+                    eb.weight.offset_begin = p.bundle.weight.offset_begin + static_cast<uint64_t>(e) * w_exp;
+                    eb.weight.offset_end   = eb.weight.offset_begin + w_exp;
+                    eb.scale.offset_begin  = p.bundle.scale.offset_begin + static_cast<uint64_t>(e) * s_exp;
+                    eb.scale.offset_end    = eb.scale.offset_begin + s_exp;
+                    eb.bias.offset_begin   = p.bundle.bias.offset_begin + static_cast<uint64_t>(e) * s_exp;
+                    eb.bias.offset_end     = eb.bias.offset_begin + s_exp;
+                    p.experts.push_back(std::move(eb));
+                }
+                p.xform = TensorTransform::ExternalMoeMxfp4;
+            }
+        }
+    }
+
     ImatrixBundle imatrix;
     double moe_effective_bpw = 0.0;
     const bool explicit_imat = imat_opts && (!imat_opts->imatrix_path.empty() || !imat_opts->sensitivity_profile.empty());
@@ -9851,19 +10352,28 @@ bool is_muse_glimmer_30b_target(const std::string& path_or_manifest) {
     return false;
 }
 
+bool is_qwen4_35b_a3b_target(const std::string& path_or_manifest) {
+    const std::string low = ascii_lower(path_or_manifest);
+    if (low.find("dflash") != std::string::npos ||
+        low.find("draft") != std::string::npos ||
+        low.find("assistant") != std::string::npos) {
+        return false;
+    }
+    return low.find("qwen4-35b-a3b") != std::string::npos ||
+           low.find("qwen4_35b_a3b") != std::string::npos;
+}
+
 std::string resolve_hyper_fast_companion_draft(const std::string& target_model_path,
                                                bool allow_pull,
                                                bool verbose) {
-    if (!is_muse_glimmer_30b_target(target_model_path)) {
+    const bool is_qwen4 = is_qwen4_35b_a3b_target(target_model_path);
+    const bool is_muse = !is_qwen4 && is_muse_glimmer_30b_target(target_model_path);
+    if (!is_muse && !is_qwen4) {
         return "";
     }
 
-    constexpr const char* kDraftFilename = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
-    constexpr const char* kDraftPullSpec =
-        "hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
-    constexpr uint64_t kMinPullFreeBytes = 3ULL * 1024ULL * 1024ULL * 1024ULL;
-
     const std::string target_parent = parent_path(target_model_path);
+    const std::string target_grandparent = target_parent.empty() ? std::string() : parent_path(target_parent);
     const char* env_draft_dir = std::getenv("PHOLLAMA_DRAFT_DIR");
     const char* env_models_dir = std::getenv("PHOLLAMA_MODELS");
 #ifdef _WIN32
@@ -9871,6 +10381,44 @@ std::string resolve_hyper_fast_companion_draft(const std::string& target_model_p
 #else
     const char* env_home = std::getenv("HOME");
 #endif
+
+    if (is_qwen4) {
+        static constexpr const char* kQwen4DraftFiles[] = {
+            "Qwen4-35B-A3B-DFlash2-BF16.gguf",
+            "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+            "dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+            "Qwen4-35B-A3B-DFlash2",
+        };
+        std::vector<std::string> q_cands;
+        auto push_dir = [&](const std::string& dir) {
+            if (dir.empty()) return;
+            for (const char* nm : kQwen4DraftFiles) {
+                q_cands.push_back(join_path(dir, nm));
+                q_cands.push_back(join_path(dir, std::string(".phollama-drafts/") + nm));
+            }
+        };
+        push_dir(target_parent);
+        if (target_grandparent != target_parent) push_dir(target_grandparent);
+        if (env_draft_dir && env_draft_dir[0] != '\0') push_dir(env_draft_dir);
+        if (env_home && env_home[0] != '\0') push_dir(join_path(env_home, ".phollama/drafts"));
+        if (env_models_dir && env_models_dir[0] != '\0') push_dir(env_models_dir);
+
+        for (const auto& cand : q_cands) {
+            if (is_valid_local_dflash_draft(cand)) {
+                if (verbose) {
+                    std::fprintf(stderr, "[phollama] found local Qwen4 companion DFlash2 draft '%s'\n", cand.c_str());
+                    std::fflush(stderr);
+                }
+                return cand;
+            }
+        }
+        return "";
+    }
+
+    constexpr const char* kDraftFilename = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+    constexpr const char* kDraftPullSpec =
+        "hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+    constexpr uint64_t kMinPullFreeBytes = 3ULL * 1024ULL * 1024ULL * 1024ULL;
 
     bool target_is_safetensors = false;
     try {

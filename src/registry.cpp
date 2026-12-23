@@ -65,12 +65,28 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
                        (fmt == ModelFormat::OllamaManifest && meta.format == "safetensors");
     uint64_t avail_ram = 0, total_ram = 0;
     query_system_ram_bytes(avail_ram, total_ram);
-    (void)avail_ram;
+    SmartLoadModelHints hints;
+    hints.has_moe_info = true;
+    hints.avail_ram_bytes = avail_ram;
+    if (auto it = meta.extra_details.find("is_moe"); it != meta.extra_details.end()) {
+        hints.is_moe = it->second.as_bool(false);
+    }
+    if (auto it = meta.extra_details.find("is_compact_quant"); it != meta.extra_details.end()) {
+        hints.is_compact_quant = it->second.as_bool(false);
+    }
+    if (auto it = meta.extra_details.find("ple_weight_bytes"); it != meta.extra_details.end()) {
+        const int64_t pb = it->second.as_int(0);
+        if (pb > 0) hints.ple_weight_bytes = static_cast<uint64_t>(pb);
+    }
+    if (auto it = meta.extra_details.find("moe_weight_bytes"); it != meta.extra_details.end()) {
+        const int64_t mb = it->second.as_int(0);
+        if (mb > 0) hints.moe_weight_bytes = static_cast<uint64_t>(mb);
+    }
     if (registered_count >= 2) {
         if (!eo.n_parallel) opts.n_parallel = 1u;
         if (!eo.context_size) opts.context_size = 4096u;
     }
-    auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram, meta.architecture);
+    auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram, meta.architecture, hints);
     if (tr.applied && opts.verbose) {
         std::cerr << tr.summary << "\n";
     }

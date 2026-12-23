@@ -195,6 +195,10 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
     }
     for (const auto& ar : archs) {
         if (ar.find("DeepseekV41") != std::string::npos) return "deepseek41";
+        if (ar.find("NemotronH") != std::string::npos) {
+            const int64_t n_exp = convert_hparam_int(&cfg, &tcfg, {"n_routed_experts", "num_experts", "num_local_experts"}, 0);
+            return (n_exp > 0) ? "nemotron_h_moe" : "nemotron_h";
+        }
         if (ar.find("Qwen4") != std::string::npos) return "qwen4exp";
         if (ar.find("Qwen3Next") != std::string::npos || ar.find("Qwen3_8") != std::string::npos) return "qwen3next";
         if (ar.find("Qwen3_6") != std::string::npos || ar.find("Ornith") != std::string::npos) return "qwen35moe";
@@ -215,6 +219,11 @@ std::string resolve_convert_arch_name(const JsonValue& cfg, const JsonValue& tcf
         if (ar.find("Mistral") != std::string::npos || ar.find("Llama") != std::string::npos) return "llama";
     }
     if (mt == "deepseek_v41" || mt == "deepseekv41" || mt == "deepseek41") return "deepseek41";
+    if (mt == "nemotron_h_moe") return "nemotron_h_moe";
+    if (mt == "nemotron_h") {
+        const int64_t n_exp = convert_hparam_int(&cfg, &tcfg, {"n_routed_experts", "num_experts", "num_local_experts"}, 0);
+        return (n_exp > 0) ? "nemotron_h_moe" : "nemotron_h";
+    }
     if (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" || mt == "qwen4exp") return "qwen4exp";
     if (mt == "qwen3_next" || mt == "qwen3next" || mt == "qwen3_8" || mt == "qwen38_flash_next") return "qwen3next";
     if (mt == "qwen3_6_moe" || mt == "qwen3_6" || mt == "ornith" || mt == "ornith_1_5") return "qwen35moe";
@@ -254,6 +263,8 @@ const ModelConvertProfile& get_model_convert_profile(std::string_view arch) {
     if (arch == "gemma4") return get_gemma4_convert_profile();
     if (arch == "gemma2" || arch == "gemma3") return get_gemma23_convert_profile();
     if (arch == "nemochonk") return get_nemochonk_convert_profile();
+    if (arch == "nemotron_h") return get_nemotron_h_convert_profile(false);
+    if (arch == "nemotron_h_moe") return get_nemotron_h_convert_profile(true);
     if (arch == "llama") return kLlamaProfile;
     return kDefaultProfile;
 }

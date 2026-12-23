@@ -362,35 +362,75 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
         }
     }
 
+    auto estimate_gguf_tensor_bytes = [](uint64_t elems, uint32_t ggml_type) -> uint64_t {
+        switch (ggml_type) {
+            case 0:  return elems * 4ULL;                 // F32
+            case 1:  return elems * 2ULL;                 // F16
+            case 2:  return (elems / 32ULL) * 18ULL;      // Q4_0
+            case 3:  return (elems / 32ULL) * 20ULL;      // Q4_1
+            case 6:  return (elems / 32ULL) * 22ULL;      // Q5_0
+            case 7:  return (elems / 32ULL) * 24ULL;      // Q5_1
+            case 8:  return (elems / 32ULL) * 34ULL;      // Q8_0
+            case 10: return (elems / 256ULL) * 84ULL;     // Q2_K
+            case 11: return (elems / 256ULL) * 110ULL;    // Q3_K
+            case 12: return (elems / 256ULL) * 144ULL;    // Q4_K
+            case 13: return (elems / 256ULL) * 176ULL;    // Q5_K
+            case 14: return (elems / 256ULL) * 210ULL;    // Q6_K
+            case 16: return (elems / 256ULL) * 66ULL;     // IQ2_XXS
+            case 17: return (elems / 256ULL) * 74ULL;     // IQ2_XS
+            case 18: return (elems / 256ULL) * 98ULL;     // IQ3_XXS
+            case 19: return (elems / 256ULL) * 50ULL;     // IQ1_S
+            case 20: return (elems / 32ULL) * 18ULL;      // IQ4_NL
+            case 21: return (elems / 256ULL) * 110ULL;    // IQ3_S
+            case 22: return (elems / 256ULL) * 82ULL;     // IQ2_S
+            case 23: return (elems / 256ULL) * 136ULL;    // IQ4_XS
+            case 24: return elems;                        // I8
+            case 26: return elems * 4ULL;                 // I32
+            case 27: return elems * 8ULL;                 // I64
+            case 30: return elems * 2ULL;                 // BF16
+            case 39: return (elems / 32ULL) * 17ULL;      // MXFP4
+            case 40: return (elems / 64ULL) * 36ULL;      // NVFP4
+            default: return elems * 2ULL;
+        }
+    };
+
     uint64_t total_params = 0;
     uint64_t moe_params = 0;
-    for (uint64_t t = 0; t < tensor_count; ++t) {
-        std::string tname;
-        uint32_t ndim = 0;
-        if (!read_gguf_str(ifs, tname) || !read_val(ifs, ndim) || ndim > 8) break;
-        uint64_t elems = 1;
-        bool ok = true;
-        for (uint32_t d = 0; d < ndim; ++d) {
-            uint64_t dim = 0;
-            if (!read_val(ifs, dim)) {
-                ok = false;
-                break;
+    uint64_t moe_bytes_exact = 0;
+    uint64_t ple_weight_bytes = 0;
+    auto scan_tensor_infos = [&](std::ifstream& sifs, uint64_t tcount) {
+        for (uint64_t t = 0; t < tcount; ++t) {
+            std::string tname;
+            uint32_t ndim = 0;
+            if (!read_gguf_str(sifs, tname) || !read_val(sifs, ndim) || ndim > 8) break;
+            uint64_t elems = 1;
+            bool ok = true;
+            for (uint32_t d = 0; d < ndim; ++d) {
+                uint64_t dim = 0;
+                if (!read_val(sifs, dim)) {
+                    ok = false;
+                    break;
+                }
+                elems *= dim;
             }
-            elems *= dim;
+            uint32_t ggml_type = 0;
+            uint64_t offset = 0;
+            if (!ok || !read_val(sifs, ggml_type) || !read_val(sifs, offset)) break;
+            (void)offset;
+            total_params += elems;
+            if (tname.find("ffn_gate_exps") != std::string::npos ||
+                tname.find("ffn_up_exps") != std::string::npos ||
+                tname.find("ffn_down_exps") != std::string::npos ||
+                tname.find("ffn_gate_up_exps") != std::string::npos) {
+                moe_params += elems;
+                moe_bytes_exact += estimate_gguf_tensor_bytes(elems, ggml_type);
+            }
+            if (tname == "per_layer_token_embd.weight") {
+                ple_weight_bytes += estimate_gguf_tensor_bytes(elems, ggml_type);
+            }
         }
-        uint32_t ggml_type = 0;
-        uint64_t offset = 0;
-        if (!ok || !read_val(ifs, ggml_type) || !read_val(ifs, offset)) break;
-        (void)ggml_type;
-        (void)offset;
-        total_params += elems;
-        if (tname.find("ffn_gate_exps") != std::string::npos ||
-            tname.find("ffn_up_exps") != std::string::npos ||
-            tname.find("ffn_down_exps") != std::string::npos ||
-            tname.find("ffn_gate_up_exps") != std::string::npos) {
-            moe_params += elems;
-        }
-    }
+    };
+    scan_tensor_infos(ifs, tensor_count);
 
     // Aggregate all split GGUF shards matching *-NNNNN-of-MMMMM.gguf if present
     uint64_t total_file_bytes = get_file_size(path);
@@ -408,22 +448,53 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
                 };
                 if (stem[stem.size() - 15] == '-' && is_5_digits(total_str) && is_5_digits(shard_str)) {
                     const uint32_t total_shards = static_cast<uint32_t>(std::stoul(total_str));
+                    const uint32_t cur_shard = static_cast<uint32_t>(std::stoul(shard_str));
                     if (total_shards > 1 && total_shards <= 512) {
                         const std::string prefix = stem.substr(0, stem.size() - 14);
                         uint64_t sum_bytes = 0;
                         bool all_found = true;
+                        std::vector<std::string> sibling_paths;
                         for (uint32_t s = 1; s <= total_shards; ++s) {
                             char buf[32];
                             std::snprintf(buf, sizeof(buf), "%05u-of-%05u.gguf", s, total_shards);
-                            uint64_t sz = get_file_size(prefix + buf);
+                            std::string sp = prefix + buf;
+                            uint64_t sz = get_file_size(sp);
                             if (sz == 0) {
                                 all_found = false;
                                 break;
                             }
                             sum_bytes += sz;
+                            if (s != cur_shard) {
+                                sibling_paths.push_back(std::move(sp));
+                            }
                         }
                         if (all_found && sum_bytes > 0) {
                             total_file_bytes = sum_bytes;
+                            for (const auto& sp : sibling_paths) {
+                                std::ifstream sifs(sp, std::ios::binary);
+                                if (!sifs) continue;
+                                char smagic[4]{};
+                                uint32_t sver = 0;
+                                uint64_t stcount = 0;
+                                uint64_t skvcount = 0;
+                                if (!sifs.read(smagic, 4) || std::memcmp(smagic, "GGUF", 4) != 0 ||
+                                    !read_val(sifs, sver) || sver < 2 || sver > 3 ||
+                                    !read_val(sifs, stcount) || !read_val(sifs, skvcount)) {
+                                    continue;
+                                }
+                                bool kv_ok = true;
+                                for (uint64_t k = 0; k < skvcount; ++k) {
+                                    std::string skey;
+                                    uint32_t svt = 0;
+                                    if (!read_gguf_str(sifs, skey) || !read_val(sifs, svt) || !skip_gguf_value(sifs, svt)) {
+                                        kv_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (kv_ok) {
+                                    scan_tensor_infos(sifs, stcount);
+                                }
+                            }
                         }
                     }
                 }
@@ -431,9 +502,11 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
         }
     }
 
-    const uint64_t moe_weight_bytes = (total_params > 0 && moe_params > 0)
-        ? mul_div_u64(total_file_bytes, moe_params, total_params)
-        : 0ULL;
+    const uint64_t moe_weight_bytes = (moe_bytes_exact > 0)
+        ? moe_bytes_exact
+        : ((total_params > 0 && moe_params > 0)
+            ? mul_div_u64(total_file_bytes, moe_params, total_params)
+            : 0ULL);
 
     ModelMetadata meta;
     meta.model_name = !alias.empty() ? alias : (!gname.empty() ? gname : filename_stem(path));
@@ -453,6 +526,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     if (expert_count > 0) meta.extra_details["expert_count"] = static_cast<int64_t>(expert_count);
     meta.extra_details["is_moe"] = (expert_count > 0 || moe_params > 0);
     if (moe_weight_bytes > 0) meta.extra_details["moe_weight_bytes"] = static_cast<int64_t>(moe_weight_bytes);
+    if (ple_weight_bytes > 0) meta.extra_details["ple_weight_bytes"] = static_cast<int64_t>(ple_weight_bytes);
     return meta;
 }
 

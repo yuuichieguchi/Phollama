@@ -149,6 +149,15 @@ private:
 
 void report_load_progress(std::string_view stage, double progress);
 
+struct SmartLoadModelHints {
+    bool has_moe_info = false;
+    bool is_moe = false;
+    bool is_compact_quant = false;
+    uint64_t ple_weight_bytes = 0;
+    uint64_t avail_ram_bytes = 0;
+    uint64_t moe_weight_bytes = 0;
+};
+
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               const ExplicitEngineOptions& explicit_opts,
                                               ModelFormat fmt,
@@ -156,6 +165,15 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               uint64_t weight_bytes,
                                               uint64_t total_ram_bytes,
                                               std::string_view arch = "");
+
+SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
+                                              const ExplicitEngineOptions& explicit_opts,
+                                              ModelFormat fmt,
+                                              bool is_safetensors_origin,
+                                              uint64_t weight_bytes,
+                                              uint64_t total_ram_bytes,
+                                              std::string_view arch,
+                                              const SmartLoadModelHints& hints);
 
 struct UmaKvLayerSpec {
     uint32_t n_head_kv = 0;
@@ -224,6 +242,7 @@ struct UmaDenseBudgetRequest {
 };
 
 bool is_muse_glimmer_30b_target(const std::string& path_or_manifest);
+bool is_qwen4_35b_a3b_target(const std::string& path_or_manifest);
 std::string resolve_hyper_fast_companion_draft(const std::string& target_model_path,
                                                bool allow_pull = true,
                                                bool verbose = false);
@@ -307,6 +326,15 @@ void repack_mlx_nvfp4_to_ggml(const uint8_t* packed_u8,
                               uint8_t* out_blocks,
                               size_t n_rows,
                               size_t n_cols);
+
+void repack_mlx_affine4_to_q4_1(const uint8_t* packed_u32,
+                                const uint8_t* scales_raw,
+                                const uint8_t* biases_raw,
+                                uint8_t* out_q4_1,
+                                size_t n_rows,
+                                size_t n_cols,
+                                size_t group_size,
+                                bool is_bf16);
 
 void dequant_mlx_nvfp4_row(const uint8_t* packed_u8,
                            const uint8_t* scales_u8,

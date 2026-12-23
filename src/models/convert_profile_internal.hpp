@@ -39,6 +39,7 @@ const ModelConvertProfile& get_qwen_legacy_convert_profile();
 const ModelConvertProfile& get_gemma4_convert_profile();
 const ModelConvertProfile& get_gemma23_convert_profile();
 const ModelConvertProfile& get_nemochonk_convert_profile();
+const ModelConvertProfile& get_nemotron_h_convert_profile(bool is_moe);
 const ModelConvertProfile& get_muse_glimmer_convert_profile();
 const ModelConvertProfile& get_qwen3next_convert_profile();
 const ModelConvertProfile& get_hunyuan_moe_convert_profile();

@@ -1280,12 +1280,13 @@ bool LlamaEngine::prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, v
 
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
-    if (opts_.hyper_fast && opts_.draft_model_path.empty()) {
-        std::string auto_draft = resolve_hyper_fast_companion_draft(model_path, /*allow_pull=*/true, opts_.verbose);
+    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty()) {
+        std::string auto_draft = resolve_hyper_fast_companion_draft(
+            model_path, /*allow_pull=*/opts_.hyper_fast, opts_.verbose);
         if (!auto_draft.empty()) {
             opts_.draft_model_path = std::move(auto_draft);
             if (!is_quiet_log()) {
-                std::fprintf(stderr, "[phollama] --hyper-fast: paired companion DFlash2 draft '%s'\n",
+                std::fprintf(stderr, "[phollama] auto-paired companion DFlash2 draft '%s'\n",
                              opts_.draft_model_path.c_str());
                 std::fflush(stderr);
             }
@@ -1560,6 +1561,16 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     swap_free_ram = avail_ram;
                 }
             }
+            if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
+                const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
+                if (cap_mib >= 512) {
+                    const uint64_t cap_b = cap_mib * 1024ULL * 1024ULL;
+                    const uint64_t cap_avail = (cap_b * 3ULL) / 4ULL;
+                    gpu_total = std::min<size_t>(gpu_total, static_cast<size_t>(cap_avail));
+                    gpu_free = std::min<size_t>(gpu_free, gpu_total);
+                    swap_free_ram = (swap_free_ram > 0) ? std::min(swap_free_ram, cap_avail) : cap_avail;
+                }
+            }
             uma_budget.enabled = true;
             uma_budget.gpu_working_set_bytes = static_cast<uint64_t>(gpu_total);
             uma_budget.avail_ram_bytes = swap_free_ram;
@@ -1761,6 +1772,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
     }
+    if (moe_offload_active_ && opts_.moe_cache_mib != 0) {
+        // Prevent ARM64 CPU_REPACK from allocating anonymous RAM buffers for --cpu-moe experts,
+        // which would disable llama_moe_cache (it rejects non-host cpu_extra_buft weights).
+        mparams.use_extra_bufts = false;
+    }
     bool disable_mtp_arch = false;
     bool want_dspark_native = false;
     try {
@@ -1950,13 +1966,54 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         uint64_t avail_ram = 0;
         uint64_t total_ram = 0;
         query_system_ram_bytes(avail_ram, total_ram);
-        const bool dspark_pending = want_dspark_native || !opts_.draft_model_path.empty();
-        // When a draft model (e.g. DSpark) is pending, reserve OS/runtime headroom (3.0 GiB)
-        // plus draft dense weights, KV/scheduler workspace, and minimum draft MoE cache (~1.5 GiB)
-        // so the target clamp does not starve draft context allocation on 32 GiB UMA systems.
-        const size_t kReserveBytes    = dspark_pending ? (5632ULL * 1024ULL * 1024ULL) : (3072ULL * 1024ULL * 1024ULL);
-        const size_t kGpuReserveBytes = dspark_pending ? (2560ULL * 1024ULL * 1024ULL) : (1024ULL * 1024ULL * 1024ULL);
-        constexpr size_t kMinCacheBytes = 2048ULL * 1024ULL * 1024ULL;
+        const size_t os_headroom = std::clamp<size_t>(
+            static_cast<size_t>(total_ram / 8ULL),
+            1536ULL * 1024ULL * 1024ULL,
+            3072ULL * 1024ULL * 1024ULL);
+        size_t draft_reserve = 0;
+        if (want_dspark_native) {
+            draft_reserve = 2560ULL * 1024ULL * 1024ULL;
+        } else if (!opts_.draft_model_path.empty()) {
+            uint64_t dsz = 0;
+            const ModelFormat dfmt = detect_model_format(opts_.draft_model_path);
+            if (dfmt == ModelFormat::Gguf) {
+                dsz = get_file_size_bytes(opts_.draft_model_path);
+            } else {
+                try {
+                    dsz = probe_model_metadata(opts_.draft_model_path).weight_bytes;
+                } catch (...) {
+                }
+            }
+            draft_reserve = std::clamp<size_t>(
+                static_cast<size_t>(dsz) + (384ULL * 1024ULL * 1024ULL),
+                512ULL * 1024ULL * 1024ULL,
+                2560ULL * 1024ULL * 1024ULL);
+        }
+        size_t kv_compute_reserve = 512ULL * 1024ULL * 1024ULL;
+        if (model_ != nullptr) {
+            const int32_t nl = std::max<int32_t>(1, llama_model_n_layer(model_));
+            const int32_t nh = std::max<int32_t>(1, llama_model_n_head(model_));
+            const int32_t nhkv = std::max<int32_t>(0, llama_model_n_head_kv(model_));
+            const int32_t ne = std::max<int32_t>(1, llama_model_n_embd(model_));
+            const int32_t hdim = std::max<int32_t>(1, ne / nh);
+            const int32_t n_swa = llama_model_n_swa(model_);
+            const int32_t n_layer_swa = llama_model_n_layer_swa(model_);
+            uint64_t kv_b = 0;
+            if (nhkv > 0) {
+                const uint64_t rk = static_cast<uint64_t>(ggml_row_size(active_tk, static_cast<int64_t>(nhkv) * hdim));
+                const uint64_t rv = static_cast<uint64_t>(ggml_row_size(active_tv, static_cast<int64_t>(nhkv) * hdim));
+                const int32_t n_full = std::max<int32_t>(0, nl - std::min(nl, n_layer_swa));
+                const uint64_t swa_ctx = (n_swa > 0)
+                    ? std::min<uint64_t>(total_ctx, static_cast<uint64_t>(n_swa + target_batch) * n_slots_)
+                    : total_ctx;
+                kv_b = (static_cast<uint64_t>(n_full) * total_ctx +
+                        static_cast<uint64_t>(std::min(nl, n_layer_swa)) * swa_ctx) * (rk + rv);
+            }
+            kv_compute_reserve += static_cast<size_t>(std::min<uint64_t>(kv_b, 8ULL * 1024ULL * 1024ULL * 1024ULL));
+        }
+        const size_t kReserveBytes    = os_headroom + draft_reserve + kv_compute_reserve;
+        const size_t kGpuReserveBytes = (1024ULL * 1024ULL * 1024ULL) + draft_reserve + kv_compute_reserve;
+        constexpr size_t kMinCacheBytes = 256ULL * 1024ULL * 1024ULL;
         constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
         size_t safe_cap = active_moe_bytes;
         if (avail_ram > 0) {
@@ -1974,6 +2031,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 ggml_backend_dev_memory(dev, &free_b, &total_b);
                 if (total_b > 0 && free_b < min_gpu_free_target) {
                     min_gpu_free_target = free_b;
+                }
+            }
+        }
+        if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
+            const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
+            if (cap_mib >= 512) {
+                const size_t cap_avail = static_cast<size_t>(((cap_mib * 1024ULL * 1024ULL) * 4ULL) / 5ULL);
+                if (min_gpu_free_target == std::numeric_limits<size_t>::max() || cap_avail < min_gpu_free_target) {
+                    min_gpu_free_target = cap_avail;
                 }
             }
         }
@@ -2491,7 +2557,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     }
                     if (!draft_is_dspark_ && !opts_.spec_draft_max_explicit) {
                         if (draft_is_dflash2_) {
-                            opts_.spec_draft_max = std::min<uint32_t>(7u, std::max<uint32_t>(1u, dspark_block_size_ - 1u));
+                            const uint32_t dflash2_cap = (moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 4u : 7u;
+                            opts_.spec_draft_max = std::min<uint32_t>(dflash2_cap, std::max<uint32_t>(1u, dspark_block_size_ - 1u));
                         } else if (dspark_block_size_ > 13u) {
                             opts_.spec_draft_max = dspark_block_size_ - 1u;
                         }
@@ -2516,7 +2583,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                         const bool is_swa_bounded =
                             (n_swa_dft > 1) &&
                             (llama_model_n_layer(draft_model_) == llama_model_n_layer_swa(draft_model_)) &&
-                            (llama_model_meta_val_str(draft_model_, "dflash.hyper_connection.count", nullptr, 0) >= 0);
+                            (draft_is_dflash2_ ||
+                             llama_model_meta_val_str(draft_model_, "dflash.hyper_connection.count", nullptr, 0) >= 0);
                         if (is_swa_bounded) {
                             dspark_swa_win_ = static_cast<uint32_t>(n_swa_dft);
                         }
@@ -2549,8 +2617,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             dspark_p_min_ = std::clamp(std::strtof(env_pm, nullptr), 0.0f, 0.99f);
                         } else {
                             dspark_p_min_explicit_ = false;
-                            dspark_p_min_ = (opts_.hyper_fast && draft_is_dflash2_ && dflash2_selector_top_k_ >= 8)
-                                ? 0.45f
+                            dspark_p_min_ = (draft_is_dflash2_ && dflash2_selector_top_k_ >= 8)
+                                ? (opts_.hyper_fast ? 0.45f : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 0.50f : 0.35f))
                                 : 0.0f;
                         }
                     }
@@ -5037,11 +5105,30 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dspark_tokens(
         if (!d_logits) break;
 
         const int32_t best_id = (n_vocab > 0) ? fast_greedy_argmax(d_logits, n_vocab, dspark_sup_tid) : 0;
+        float eff_conf = conf_val;
+        if (eff_conf < 0.0f && (dspark_p_min_ > 0.0f || cost_aware_gate || log_conf_call) && n_vocab > 0) {
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                if (v == dspark_sup_tid) continue;
+                if (d_logits[v] > max_l) max_l = d_logits[v];
+            }
+            if (std::isfinite(max_l)) {
+                double sum_exp = 0.0;
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    if (v == dspark_sup_tid) continue;
+                    sum_exp += std::exp(static_cast<double>(d_logits[v] - max_l));
+                }
+                if (sum_exp > 0.0) {
+                    eff_conf = static_cast<float>(
+                        std::exp(static_cast<double>(d_logits[best_id] - max_l)) / std::max(sum_exp, 1e-12));
+                }
+            }
+        }
         if (log_conf_call) {
             std::fprintf(stderr, "[dspark-conf] pos=%zu slot=%u conf=%.4f best_id=%d\n",
-                         sl.n_pos + i, i, conf_val, best_id);
+                         sl.n_pos + i, i, eff_conf, best_id);
         }
-        if (conf_row != nullptr && should_stop_conf(conf_val, proposals.size(), cum_surv)) {
+        if (eff_conf >= 0.0f && should_stop_conf(eff_conf, proposals.size(), cum_surv)) {
             break;
         }
 

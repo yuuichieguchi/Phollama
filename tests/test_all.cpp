@@ -7759,7 +7759,8 @@ void test_deepseek_v41_math_and_formats(const std::string& tmp_dir) {
             CHECK(lo.moe_cache_mib == 8192);
             CHECK(lo.lazy_mode == "on");
             CHECK(lo.cache_type_k == "q8_0");
-            CHECK(lo.n_batch == 32);
+            CHECK(lo.moe_cache_aware);
+            CHECK(lo.n_batch == 256);
         }
         {
             phollama::EngineLoadOptions lo;
@@ -13497,6 +13498,184 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "  [FeatureSuite] PASS\n";
+    }
+
+    // UMA budget-aware MoE auto-streaming, split-GGUF PLE probe, NemotronH profile, and MLX affine-4 -> Q4_1
+    {
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        const phollama::ExplicitEngineOptions no_exp{};
+
+        // 1. 17.1 GiB MoE GGUF on 16 GiB RAM -> auto-streams
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h{true, true, true, 0ULL, 12ULL * kGiB};
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, 17ULL * kGiB, 16ULL * kGiB, "nemotron_h_moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.moe_cache_aware);
+            CHECK(lo.lazy_mode == "on");
+            CHECK(lo.n_batch == 256);
+            CHECK(lo.moe_cache_mib == 4096);
+        }
+
+        // 1b. Dense-aware moe_cache_mib scales up safely on 16 GiB RAM when moe_weight_bytes is known
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h{true, true, true, 0ULL, 13ULL * kGiB, 15ULL * kGiB};
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, 17ULL * kGiB, 16ULL * kGiB, "nemotron_h_moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.moe_cache_mib > 4096);
+            CHECK(lo.moe_cache_mib <= 9472);
+        }
+
+        // 2. 17.8 GiB 4-bit MLX SafeTensors MoE on 16 GiB RAM -> auto-streams; on 32 GiB RAM -> stays GPU-resident
+        {
+            phollama::EngineLoadOptions lo16;
+            phollama::SmartLoadModelHints h16{true, true, true, 0ULL, 12ULL * kGiB};
+            auto tr16 = phollama::apply_smart_load_defaults(
+                lo16, no_exp, phollama::ModelFormat::SafeTensors, true, 18ULL * kGiB, 16ULL * kGiB, "nemotron_h_moe", h16);
+            CHECK(tr16.applied);
+            CHECK(lo16.cpu_moe);
+            CHECK(lo16.dense_quant == "none");
+
+            phollama::EngineLoadOptions lo32;
+            phollama::SmartLoadModelHints h32{true, true, true, 0ULL, 24ULL * kGiB};
+            (void)phollama::apply_smart_load_defaults(
+                lo32, no_exp, phollama::ModelFormat::SafeTensors, true, 18ULL * kGiB, 32ULL * kGiB, "nemotron_h_moe", h32);
+            CHECK(!lo32.cpu_moe);
+        }
+
+        // 3. 43.9 GiB split Qwen4 (21.8 GiB PLE) on 16 GiB vs 32 GiB RAM
+        {
+            phollama::EngineLoadOptions lo16;
+            phollama::SmartLoadModelHints h16{true, true, true, 22ULL * kGiB, 12ULL * kGiB};
+            (void)phollama::apply_smart_load_defaults(
+                lo16, no_exp, phollama::ModelFormat::Gguf, false, 44ULL * kGiB, 16ULL * kGiB, "qwen4exp", h16);
+            CHECK(lo16.cpu_moe);
+            CHECK(lo16.lazy_mode == "on");
+
+            phollama::EngineLoadOptions lo32;
+            phollama::SmartLoadModelHints h32{true, true, true, 22ULL * kGiB, 25ULL * kGiB};
+            (void)phollama::apply_smart_load_defaults(
+                lo32, no_exp, phollama::ModelFormat::Gguf, false, 44ULL * kGiB, 32ULL * kGiB, "qwen4exp", h32);
+            CHECK(!lo32.cpu_moe);
+            CHECK(lo32.lazy_mode == "on");
+        }
+
+        // 4. Split-GGUF 2-shard synthetic probe detects Shard 2 per_layer_token_embd.weight
+        {
+            const std::string sdir = tmp_dir + "/split_ple_probe";
+            std::filesystem::create_directories(sdir);
+            auto wstr = [](std::ofstream& o, const std::string& s) {
+                uint64_t l = s.size();
+                o.write(reinterpret_cast<const char*>(&l), 8);
+                o.write(s.data(), static_cast<std::streamsize>(l));
+            };
+            auto write_shard = [&](const std::string& p, const std::string& tname, uint64_t d0, uint64_t d1, uint32_t gtype) {
+                std::ofstream o(p, std::ios::binary);
+                const uint32_t magic = 0x46554747u, ver = 3;
+                const uint64_t tc = 1, kc = 1;
+                o.write(reinterpret_cast<const char*>(&magic), 4);
+                o.write(reinterpret_cast<const char*>(&ver), 4);
+                o.write(reinterpret_cast<const char*>(&tc), 8);
+                o.write(reinterpret_cast<const char*>(&kc), 8);
+                wstr(o, "general.architecture");
+                const uint32_t vt = 8;
+                o.write(reinterpret_cast<const char*>(&vt), 4);
+                wstr(o, "qwen4exp");
+                wstr(o, tname);
+                const uint32_t nd = 2;
+                o.write(reinterpret_cast<const char*>(&nd), 4);
+                o.write(reinterpret_cast<const char*>(&d0), 8);
+                o.write(reinterpret_cast<const char*>(&d1), 8);
+                o.write(reinterpret_cast<const char*>(&gtype), 4);
+                const uint64_t off = 0;
+                o.write(reinterpret_cast<const char*>(&off), 8);
+            };
+            const std::string s1 = sdir + "/model-00001-of-00002.gguf";
+            const std::string s2 = sdir + "/model-00002-of-00002.gguf";
+            write_shard(s1, "blk.0.ffn_up_exps.weight", 64, 64, 40);
+            write_shard(s2, "per_layer_token_embd.weight", 256, 1024, 30); // BF16: 524288 bytes
+            const auto pm = phollama::probe_model_metadata(s1);
+            auto it_moe = pm.extra_details.find("is_moe");
+            CHECK(it_moe != pm.extra_details.end() && it_moe->second.as_bool(false));
+            auto it_ple = pm.extra_details.find("ple_weight_bytes");
+            CHECK(it_ple != pm.extra_details.end() && it_ple->second.as_int(0) == 524288);
+        }
+
+        // 5. repack_mlx_affine4_to_q4_1 bit-exact round-trip
+        {
+            const size_t n_rows = 2, n_cols = 64, gs = 64;
+            std::vector<uint32_t> pk(n_rows * (n_cols / 8));
+            for (size_t i = 0; i < pk.size(); ++i) {
+                pk[i] = static_cast<uint32_t>((i * 0x13579BDFu) ^ 0xA5A55A5Au);
+            }
+            // Exact F16 values stored directly (is_bf16 = false)
+            std::vector<uint16_t> sc = {0x3C00u, 0x3800u}; // 1.0, 0.5
+            std::vector<uint16_t> bi = {0xC000u, 0x3400u}; // -2.0, 0.25
+            std::vector<uint8_t> out(n_rows * (n_cols / 32) * 20, 0);
+            phollama::repack_mlx_affine4_to_q4_1(
+                reinterpret_cast<const uint8_t*>(pk.data()),
+                reinterpret_cast<const uint8_t*>(sc.data()),
+                reinterpret_cast<const uint8_t*>(bi.data()),
+                out.data(), n_rows, n_cols, gs, false);
+            for (size_t r = 0; r < n_rows; ++r) {
+                for (size_t b = 0; b < n_cols / 32; ++b) {
+                    const uint8_t* blk = out.data() + (r * (n_cols / 32) + b) * 20;
+                    uint16_t d = 0, m = 0;
+                    std::memcpy(&d, blk, 2);
+                    std::memcpy(&m, blk + 2, 2);
+                    CHECK(d == sc[r]);
+                    CHECK(m == bi[r]);
+                    const uint8_t* qs = blk + 4;
+                    for (size_t i = 0; i < 32; ++i) {
+                        const size_t col = b * 32 + i;
+                        const uint32_t orig = (pk[r * (n_cols / 8) + col / 8] >> ((col % 8) * 4)) & 0xFu;
+                        const uint32_t got = (i < 16) ? (qs[i] & 0xFu) : ((qs[i - 16] >> 4) & 0xFu);
+                        CHECK(got == orig);
+                    }
+                }
+            }
+        }
+
+        // 6. NemotronHConvertProfile detection and KV generation
+        {
+            const auto cfg = phollama::JsonValue::parse(R"({
+                "architectures": ["NemotronHForCausalLM"],
+                "model_type": "nemotron_h",
+                "hidden_size": 2688,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "intermediate_size": 1856,
+                "moe_intermediate_size": 1856,
+                "moe_shared_expert_intermediate_size": 3712,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 6,
+                "n_group": 1,
+                "topk_group": 1,
+                "n_groups": 8,
+                "mamba_num_heads": 64,
+                "mamba_head_dim": 64,
+                "ssm_state_size": 128,
+                "conv_kernel": 4,
+                "hybrid_override_pattern": "ME*E"
+            })");
+            CHECK(phollama::resolve_convert_arch_name(cfg, phollama::JsonValue::parse("{}")) == "nemotron_h_moe");
+            const auto& prof = phollama::get_model_convert_profile("nemotron_h_moe");
+            CHECK(prof.tokenizer_pre_name(false) == "tekken");
+            CHECK(prof.norm_plus_one_policy() == phollama::NormPlusOnePolicy::Never);
+            CHECK(prof.extra_embed_tensor_name() == "embeddings.weight");
+            phollama::ConvertLayerTailMapping gm;
+            CHECK(prof.lookup_custom_global_tensor("norm_f.weight", false, gm));
+            CHECK(std::string_view(gm.gguf_suffix) == "output_norm.weight");
+        }
+
+        std::cout << "  [UmaMoeNemotronH] PASS\n";
     }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";

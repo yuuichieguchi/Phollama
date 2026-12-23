@@ -78,7 +78,9 @@ Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fas
 Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
 ```
 
-**Running `deepseek-ai/DeepSeek-V4.1-Flash-1214` on an M1 Pro (32 GB RAM) + external storage (Experimental):** On `<= 40 GiB` RAM, Phollama auto-tunes `--cpu-moe`, `--dense-quant q4_k`, `--moe-cache-mib` (up to `10240`), `--moe-cache-aware`, `--lazy-mode on`, `F_NOCACHE=1` Direct-I/O for both MXFP4 experts & 256 MiB Engram lookup cache, Q8_0 KV cache, and `--batch-size 256` with no extra flags required:
+**Running `deepseek-ai/DeepSeek-V4.1-Flash-1214` on an M1 Pro (32 GB RAM) + external storage (Experimental):** On `<= 40 GiB` RAM, Phollama auto-tunes `--cpu-moe`, `--dense-quant q4_k`, `--moe-cache-mib` (up to `10240`), `--moe-cache-aware`, `--lazy-mode on`, `F_NOCACHE=1` Direct-I/O for both MXFP4 experts & 256 MiB Engram lookup cache, Q8_0 KV cache, and `--batch-size 256` with no extra flags required.
+
+**UMA budget-aware MoE auto-streaming & native Nemotron-H / MLX 4-bit support:** Any `1x-3x RAM` MoE GGUF or compact 4-bit MLX SafeTensors model whose non-PLE weights exceed swap-free UMA headroom automatically enables `--cpu-moe`, `--moe-cache-mib`, `--moe-cache-aware`, `--lazy-mode on`, and `--batch-size 256`. Split-GGUF `per_layer_token_embd.weight` tables (`>= 256 MiB`) automatically attach an `F_NOCACHE=1` Direct-I/O row cache with async Metal overlap. Local sibling `DFlash2` companion drafts for `Qwen4-35B-A3B` are paired automatically when speculative decoding is enabled (disable with `--no-mtp`). `Nemotron-H` (`nemotron_h` / `nemotron_h_moe`) SafeTensors and MLX 4-bit affine checkpoints (`.weight` + `.scales` + `.biases` -> lossless `Q4_1`) load directly and support zero-RAM per-expert SSD streaming. Set `PHOLLAMA_UMA_CAP_MIB` to bound the effective UMA RAM/VRAM budget for testing or multi-tenant isolation.
 
 ```sh
 export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models

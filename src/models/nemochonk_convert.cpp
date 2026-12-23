@@ -495,4 +495,309 @@ const ModelConvertProfile& get_nemochonk_convert_profile() {
     return kProfile;
 }
 
+namespace {
+
+class NemotronHConvertProfile final : public ModelConvertProfile {
+public:
+    explicit NemotronHConvertProfile(bool is_moe) : is_moe_(is_moe) {}
+
+    std::string_view name() const override {
+        return is_moe_ ? "nemotron_h_moe" : "nemotron_h";
+    }
+
+    NormPlusOnePolicy norm_plus_one_policy() const override {
+        return NormPlusOnePolicy::Never;
+    }
+
+    std::string tokenizer_pre_name(bool ignore_merges) const override {
+        (void)ignore_merges;
+        return "tekken";
+    }
+
+    std::string_view extra_embed_tensor_name() const override {
+        return "embeddings.weight";
+    }
+
+    void write_extra_tokenizer_kv(GgufKvSink& gw,
+                                  const JsonValue& tokenizer_config,
+                                  bool has_tokenizer_config) const override {
+        if (has_tokenizer_config && tokenizer_config.contains("add_bos_token")) {
+            gw.add_kv_bool("tokenizer.ggml.add_bos_token",
+                           tokenizer_config.at_or_null("add_bos_token").as_bool(true));
+        } else {
+            gw.add_kv_bool("tokenizer.ggml.add_bos_token", true);
+        }
+    }
+
+    void write_attention_and_rope_kv(GgufKvSink& gw, const ConvertMetadataInput& in) const override {
+        const JsonValue* cfg = in.config;
+        const JsonValue* tcfg = in.text_config;
+        const std::string pattern = (tcfg && tcfg->contains("hybrid_override_pattern"))
+            ? tcfg->at_or_null("hybrid_override_pattern").as_string()
+            : (cfg ? cfg->at_or_null("hybrid_override_pattern").as_string() : std::string());
+
+        const uint32_t dense_ff = static_cast<uint32_t>(
+            std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"intermediate_size"}, in.n_ff)));
+        const uint32_t moe_ff = static_cast<uint32_t>(
+            std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"moe_intermediate_size", "intermediate_size"}, dense_ff)));
+
+        std::vector<uint32_t> ff_arr;
+        std::vector<uint32_t> kv_arr;
+        ff_arr.reserve(in.n_layers + in.n_mtp_layers);
+        kv_arr.reserve(in.n_layers + in.n_mtp_layers);
+        for (uint32_t i = 0; i < in.n_layers; ++i) {
+            const char c = (i < pattern.size()) ? pattern[i] : 'M';
+            if (c == 'E') {
+                ff_arr.push_back(moe_ff);
+                kv_arr.push_back(0u);
+            } else if (c == '-') {
+                ff_arr.push_back(dense_ff);
+                kv_arr.push_back(0u);
+            } else if (c == '*') {
+                ff_arr.push_back(0u);
+                kv_arr.push_back(in.n_kv_heads);
+            } else {
+                ff_arr.push_back(0u);
+                kv_arr.push_back(0u);
+            }
+        }
+        for (uint32_t m = 0; m < in.n_mtp_layers; ++m) {
+            ff_arr.push_back(moe_ff);
+            kv_arr.push_back(in.n_kv_heads);
+        }
+
+        const float eps = static_cast<float>(convert_hparam_double(cfg, tcfg, {"layer_norm_epsilon", "rms_norm_eps", "norm_eps"}, 1e-5));
+        gw.add_kv_array_u32(in.arch + ".feed_forward_length", ff_arr);
+        gw.add_kv_array_u32(in.arch + ".attention.head_count_kv", kv_arr);
+        gw.add_kv_u32(in.arch + ".attention.key_length", in.head_dim);
+        gw.add_kv_u32(in.arch + ".attention.value_length", in.head_dim);
+        gw.add_kv_f32(in.arch + ".attention.layer_norm_epsilon", eps);
+        gw.add_kv_f32(in.arch + ".rope.freq_base", static_cast<float>(in.rope_theta));
+        gw.add_kv_u32(in.arch + ".rope.dimension_count", in.head_dim);
+    }
+
+    void write_arch_extra_kv(GgufKvSink& gw,
+                             const ConvertMetadataInput& in,
+                             ConvertMetadataOutputs& out) const override {
+        (void)out;
+        const JsonValue* cfg = in.config;
+        const JsonValue* tcfg = in.text_config;
+
+        const uint32_t conv_kernel = static_cast<uint32_t>(
+            std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"conv_kernel", "mamba_d_conv"}, 4)));
+        const uint32_t ssm_state_size = static_cast<uint32_t>(
+            std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"ssm_state_size", "mamba_d_state"}, 128)));
+        // Important: use "n_groups" (plural) for Mamba2 SSM group count, NOT "n_group" (MoE router group).
+        const uint32_t ssm_n_groups = static_cast<uint32_t>(
+            std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"n_groups", "mamba_n_groups"}, 8)));
+        const uint32_t mamba_num_heads = static_cast<uint32_t>(
+            std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"mamba_num_heads"}, 64)));
+        const uint32_t mamba_head_dim = static_cast<uint32_t>(
+            std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"mamba_head_dim"}, 64)));
+        const uint32_t d_inner = mamba_num_heads * mamba_head_dim;
+
+        gw.add_kv_u32(in.arch + ".ssm.conv_kernel", conv_kernel);
+        gw.add_kv_u32(in.arch + ".ssm.state_size", ssm_state_size);
+        gw.add_kv_u32(in.arch + ".ssm.group_count", ssm_n_groups);
+        gw.add_kv_u32(in.arch + ".ssm.inner_size", d_inner);
+        gw.add_kv_u32(in.arch + ".ssm.time_step_rank", mamba_num_heads);
+
+        if (is_moe_) {
+            const uint32_t n_exp = static_cast<uint32_t>(
+                std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"n_routed_experts", "num_experts", "num_local_experts"}, 0)));
+            const uint32_t n_exp_used = static_cast<uint32_t>(
+                std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"num_experts_per_tok"}, 6)));
+            const uint32_t n_group = static_cast<uint32_t>(
+                std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"n_group"}, 1)));
+            const uint32_t topk_group = static_cast<uint32_t>(
+                std::max<int64_t>(1, convert_hparam_int(cfg, tcfg, {"topk_group"}, 1)));
+            const uint32_t moe_ff = static_cast<uint32_t>(
+                std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"moe_intermediate_size", "intermediate_size"}, 0)));
+            const uint32_t shexp_ff = static_cast<uint32_t>(
+                std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"moe_shared_expert_intermediate_size"}, 0)));
+            const uint32_t n_shexp = static_cast<uint32_t>(
+                std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"n_shared_experts"}, shexp_ff > 0 ? 1 : 0)));
+            const bool norm_topk = convert_hparam_bool(cfg, tcfg, {"norm_topk_prob"}, true);
+            const float routed_scale = static_cast<float>(convert_hparam_double(cfg, tcfg, {"routed_scaling_factor"}, 1.0));
+            const uint32_t moe_latent = static_cast<uint32_t>(
+                std::max<int64_t>(0, convert_hparam_int(cfg, tcfg, {"moe_latent_size"}, 0)));
+
+            gw.add_kv_u32(in.arch + ".expert_count", n_exp);
+            gw.add_kv_u32(in.arch + ".expert_used_count", n_exp_used);
+            gw.add_kv_u32(in.arch + ".expert_group_count", n_group);
+            gw.add_kv_u32(in.arch + ".expert_group_used_count", topk_group);
+            gw.add_kv_u32(in.arch + ".expert_feed_forward_length", moe_ff);
+            if (shexp_ff > 0) {
+                gw.add_kv_u32(in.arch + ".expert_shared_feed_forward_length", shexp_ff);
+            }
+            if (n_shexp > 0) {
+                gw.add_kv_u32(in.arch + ".expert_shared_count", n_shexp);
+            }
+            gw.add_kv_bool(in.arch + ".expert_weights_norm", norm_topk);
+            gw.add_kv_f32(in.arch + ".expert_weights_scale", routed_scale);
+            if (moe_latent > 0) {
+                gw.add_kv_u32(in.arch + ".moe_latent_size", moe_latent);
+            }
+        }
+    }
+
+    bool lookup_custom_global_tensor(std::string_view stripped_name,
+                                     bool is_mtp_global,
+                                     ConvertLayerTailMapping& out) const override {
+        if (!is_mtp_global && stripped_name == "norm_f.weight") {
+            out = {"output_norm.weight", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        return false;
+    }
+
+    bool lookup_custom_layer_tail(std::string_view tail, ConvertLayerTailMapping& out) const override {
+        if (tail == "norm.weight") {
+            out = {"attn_norm.weight", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.in_proj.weight") {
+            out = {"ssm_in.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.out_proj.weight") {
+            out = {"ssm_out.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.conv1d.bias") {
+            out = {"ssm_conv1d.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.dt_bias") {
+            out = {"ssm_dt.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.q_proj.weight") {
+            out = {"attn_q.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.k_proj.weight") {
+            out = {"attn_k.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.v_proj.weight") {
+            out = {"attn_v.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.o_proj.weight") {
+            out = {"attn_output.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.q_proj.bias") {
+            out = {"attn_q.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.k_proj.bias") {
+            out = {"attn_k.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.v_proj.bias") {
+            out = {"attn_v.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.o_proj.bias") {
+            out = {"attn_output.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.gate.weight") {
+            out = {"ffn_gate_inp.weight", false, true, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.gate.e_score_correction_bias") {
+            out = {"exp_probs_b.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.shared_experts.up_proj.weight") {
+            out = {"ffn_up_shexp.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.shared_experts.down_proj.weight") {
+            out = {"ffn_down_shexp.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.fc1_latent_proj.weight") {
+            out = {"ffn_latent_down.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.fc2_latent_proj.weight") {
+            out = {"ffn_latent_up.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.up_proj.weight") {
+            out = {"ffn_up.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.down_proj.weight") {
+            out = {"ffn_down.weight", false, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.up_proj.bias") {
+            out = {"ffn_up.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        if (tail == "mixer.down_proj.bias") {
+            out = {"ffn_down.bias", true, false, ConvertTailTransform::None};
+            return true;
+        }
+        return false;
+    }
+
+    std::vector<ConvertStackedExpertProj> stacked_expert_projs() const override {
+        return {
+            {"ffn_up_exps.weight", false},
+            {"ffn_down_exps.weight", true},
+        };
+    }
+
+    bool parse_stacked_expert_tail(std::string_view tail,
+                                   uint32_t& expert_id_out,
+                                   size_t& proj_idx_out) const override {
+        constexpr std::string_view kPrefix = "mixer.experts.";
+        constexpr std::string_view kSuffix = ".weight";
+        if (tail.size() <= kPrefix.size() + kSuffix.size() ||
+            tail.compare(0, kPrefix.size(), kPrefix) != 0 ||
+            tail.compare(tail.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+            return false;
+        }
+        const size_t pos_dot = tail.find('.', kPrefix.size());
+        if (pos_dot == std::string_view::npos || pos_dot == kPrefix.size()) {
+            return false;
+        }
+        const std::string_view rem = tail.substr(pos_dot + 1);
+        size_t proj = 0;
+        if (rem == "up_proj.weight") {
+            proj = 0;
+        } else if (rem == "down_proj.weight") {
+            proj = 1;
+        } else {
+            return false;
+        }
+        uint32_t eid = 0;
+        for (size_t i = kPrefix.size(); i < pos_dot; ++i) {
+            const char ch = tail[i];
+            if (ch < '0' || ch > '9') return false;
+            eid = eid * 10u + static_cast<uint32_t>(ch - '0');
+        }
+        expert_id_out = eid;
+        proj_idx_out = proj;
+        return true;
+    }
+
+private:
+    bool is_moe_ = false;
+};
+
+} // namespace
+
+const ModelConvertProfile& get_nemotron_h_convert_profile(bool is_moe) {
+    static const NemotronHConvertProfile kDense(false);
+    static const NemotronHConvertProfile kMoe(true);
+    return is_moe ? kMoe : kDense;
+}
+
 } // namespace phollama

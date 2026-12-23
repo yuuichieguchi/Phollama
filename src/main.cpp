@@ -757,30 +757,46 @@ void apply_cli_smart_tuning(const std::string& model_path,
     uint64_t weight_bytes = 0;
     std::string probed_arch;
 
+    phollama::SmartLoadModelHints hints;
     try {
         if (fmt == phollama::ModelFormat::OllamaManifest) {
             phollama::OllamaManifestInfo mi;
             if (phollama::parse_ollama_manifest(model_path, mi, nullptr)) {
                 is_safetensors_origin = !mi.is_gguf;
                 weight_bytes = mi.total_weight_bytes;
-                if (mi.is_gguf && weight_bytes == 0 && !mi.gguf_blob_path.empty()) {
-                    const auto pm = phollama::probe_model_metadata(mi.gguf_blob_path);
-                    weight_bytes = pm.weight_bytes;
-                    probed_arch = pm.architecture;
-                } else if (!mi.is_gguf) {
-                    probed_arch = phollama::probe_ollama_manifest_metadata(model_path).architecture;
+                const auto pm = (mi.is_gguf && !mi.gguf_blob_path.empty())
+                    ? phollama::probe_model_metadata(mi.gguf_blob_path)
+                    : phollama::probe_ollama_manifest_metadata(model_path);
+                if (weight_bytes == 0) weight_bytes = pm.weight_bytes;
+                probed_arch = pm.architecture;
+                hints.has_moe_info = true;
+                if (auto it = pm.extra_details.find("is_moe"); it != pm.extra_details.end()) hints.is_moe = it->second.as_bool(false);
+                if (auto it = pm.extra_details.find("is_compact_quant"); it != pm.extra_details.end()) hints.is_compact_quant = it->second.as_bool(false);
+                if (auto it = pm.extra_details.find("ple_weight_bytes"); it != pm.extra_details.end()) {
+                    const int64_t pb = it->second.as_int(0);
+                    if (pb > 0) hints.ple_weight_bytes = static_cast<uint64_t>(pb);
+                }
+                if (auto it = pm.extra_details.find("moe_weight_bytes"); it != pm.extra_details.end()) {
+                    const int64_t mb = it->second.as_int(0);
+                    if (mb > 0) hints.moe_weight_bytes = static_cast<uint64_t>(mb);
                 }
             }
-        } else if (fmt == phollama::ModelFormat::SafeTensors) {
-            is_safetensors_origin = true;
+        } else if (fmt == phollama::ModelFormat::SafeTensors || fmt == phollama::ModelFormat::Gguf) {
+            is_safetensors_origin = (fmt == phollama::ModelFormat::SafeTensors);
             const auto pm = phollama::probe_model_metadata(model_path);
             weight_bytes = pm.weight_bytes;
             probed_arch = pm.architecture;
-        } else if (fmt == phollama::ModelFormat::Gguf) {
-            is_safetensors_origin = false;
-            const auto pm = phollama::probe_model_metadata(model_path);
-            weight_bytes = pm.weight_bytes;
-            probed_arch = pm.architecture;
+            hints.has_moe_info = true;
+            if (auto it = pm.extra_details.find("is_moe"); it != pm.extra_details.end()) hints.is_moe = it->second.as_bool(false);
+            if (auto it = pm.extra_details.find("is_compact_quant"); it != pm.extra_details.end()) hints.is_compact_quant = it->second.as_bool(false);
+            if (auto it = pm.extra_details.find("ple_weight_bytes"); it != pm.extra_details.end()) {
+                const int64_t pb = it->second.as_int(0);
+                if (pb > 0) hints.ple_weight_bytes = static_cast<uint64_t>(pb);
+            }
+            if (auto it = pm.extra_details.find("moe_weight_bytes"); it != pm.extra_details.end()) {
+                const int64_t mb = it->second.as_int(0);
+                if (mb > 0) hints.moe_weight_bytes = static_cast<uint64_t>(mb);
+            }
         } else {
             return;
         }
@@ -791,10 +807,10 @@ void apply_cli_smart_tuning(const std::string& model_path,
     uint64_t avail_ram = 0;
     uint64_t total_ram = 0;
     phollama::query_system_ram_bytes(avail_ram, total_ram);
-    (void)avail_ram;
+    hints.avail_ram_bytes = avail_ram;
 
     auto res = phollama::apply_smart_load_defaults(
-        lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram, probed_arch);
+        lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram, probed_arch, hints);
     if (res.applied) {
         std::cerr << res.summary << "\n";
     }
