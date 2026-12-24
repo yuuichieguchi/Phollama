@@ -6431,6 +6431,16 @@ void LlamaEngine::scheduler_loop() const {
         const std::vector<uint32_t>& prompt = req->prompt;
         const size_t common = sl.prompt_cursor;
         if (prompt.size() < common + 48 || prompt.size() < 2) return;
+        const bool mod_has_dflash = (draft_is_dflash_family_ && draft_mem != nullptr);
+        const size_t mod_swa_keep =
+            (mod_has_dflash && dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+        const size_t max_compose_end =
+            (!mod_has_dflash)
+                ? (prompt.size() - 1)
+                : ((mod_swa_keep > 0 && prompt.size() > mod_swa_keep)
+                       ? std::min(prompt.size() - 1, prompt.size() - mod_swa_keep)
+                       : 0u);
+        if (mod_has_dflash && max_compose_end < common + 48) return;
 
         struct Matched {
             size_t start = 0;
@@ -6442,8 +6452,8 @@ void LlamaEngine::scheduler_loop() const {
         size_t total_reused = 0;
         size_t total_recomputed = 0;
         for (const TokenChunkSpan& c : segment_tokens_modular(prompt, structural_break_tids_)) {
-            if (c.start < common || c.length < 48 || c.start + 1 >= prompt.size()) continue;
-            const size_t usable_end = std::min(c.start + c.length, prompt.size() - 1);
+            if (c.start < common || c.length < 48 || c.start + 1 >= prompt.size() || c.start >= max_compose_end) continue;
+            const size_t usable_end = std::min(c.start + c.length, max_compose_end);
             const size_t usable_len = usable_end - c.start;
             if (usable_len < 32) continue;
             ModularKvStore::Entry entry;
@@ -8210,29 +8220,54 @@ void LlamaEngine::scheduler_loop() const {
                     }
                 }
 
-                const bool require_live_dflash_donor =
-                    draft_is_dflash_family_ && draft_mem != nullptr && dspark_swa_win_ == 0;
+                const bool has_dflash_draft_mem = (draft_is_dflash_family_ && draft_mem != nullptr);
+                const size_t dflash_swa_keep =
+                    (has_dflash_draft_mem && dspark_swa_win_ > 0)
+                        ? (static_cast<size_t>(dspark_swa_win_) + 1u)
+                        : 0u;
+                // Donor-less target-KV reuse (Disk, Radix, Spill, Modular, or unsynced slot) drops draft KV.
+                // Preserve DFlash/DFlash-2 sync by capping donor-less prefix length so the remaining suffix
+                // still contains a full SWA window (0 when full-context or prompt is too short).
+                const size_t max_donorless_dflash_lcp =
+                    (!has_dflash_draft_mem)
+                        ? next_req->prompt.size()
+                        : ((dflash_swa_keep > 0 && next_req->prompt.size() > dflash_swa_keep)
+                               ? (next_req->prompt.size() - dflash_swa_keep)
+                               : 0u);
                 if (opts_.enable_prefix_cache && supports_partial_seq_rm_ && !best_from_branch) {
                     // 1. Search all slots (BOTH idle AND currently active/generating slots!)
                     for (size_t i = 0; i < slots_.size(); ++i) {
                         if (slots_[i].cached_tokens.empty()) continue;
-                        if (require_live_dflash_donor &&
-                            (!slots_[i].dspark_synced || slots_[i].draft_cached_tokens.empty())) {
-                            continue;
-                        }
                         size_t lcp = longest_common_prefix(slots_[i].cached_tokens, next_req->prompt);
-                        if (require_live_dflash_donor) {
-                            lcp = std::min(lcp, slots_[i].draft_cached_tokens.size());
-                            if (lcp > 0 &&
-                                !std::equal(next_req->prompt.begin(),
-                                            next_req->prompt.begin() + static_cast<ptrdiff_t>(lcp),
-                                            slots_[i].draft_cached_tokens.begin())) {
-                                continue;
-                            }
-                        }
                         if (lcp == next_req->prompt.size() && lcp > 0) --lcp;
                         lcp = vision_sched::snap_lcp_outside_sentinels(slots_[i].cached_tokens, lcp);
                         lcp = next_req->snap_prefix_to_segment_boundary(lcp);
+                        if (has_dflash_draft_mem) {
+                            bool matched_live_donor = false;
+                            if (slots_[i].dspark_synced && !slots_[i].draft_cached_tokens.empty()) {
+                                size_t d_lcp = std::min(lcp, slots_[i].draft_cached_tokens.size());
+                                d_lcp = vision_sched::snap_lcp_outside_sentinels(slots_[i].cached_tokens, d_lcp);
+                                d_lcp = next_req->snap_prefix_to_segment_boundary(d_lcp);
+                                const bool swa_cov_ok =
+                                    (dspark_swa_win_ == 0) ||
+                                    (slots_[i].dspark_kv_min_pos == 0) ||
+                                    (d_lcp >= slots_[i].dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
+                                if (d_lcp > 0 && swa_cov_ok &&
+                                    std::equal(next_req->prompt.begin(),
+                                               next_req->prompt.begin() + static_cast<ptrdiff_t>(d_lcp),
+                                               slots_[i].draft_cached_tokens.begin())) {
+                                    lcp = d_lcp;
+                                    matched_live_donor = true;
+                                }
+                            }
+                            if (!matched_live_donor) {
+                                if (max_donorless_dflash_lcp == 0) continue;
+                                lcp = std::min(lcp, max_donorless_dflash_lcp);
+                                lcp = vision_sched::snap_lcp_outside_sentinels(slots_[i].cached_tokens, lcp);
+                                lcp = next_req->snap_prefix_to_segment_boundary(lcp);
+                                if (lcp == 0) continue;
+                            }
+                        }
                         if (lcp > 0 && vision_sched::slot_pos_for_cut(slots_[i].cached_cell_next_pos, lcp) != next_req->pos_at_cell(lcp)) {
                             continue;
                         }
@@ -8244,14 +8279,22 @@ void LlamaEngine::scheduler_loop() const {
                             best_radix_idx = -1;
                         }
                     }
-                    // 2. Search virtual Radix Prefix Cache snapshots (skip for full-context DFlash without draft KV snapshot)
-                    if (!require_live_dflash_donor) {
+                    // 2. Search virtual Radix Prefix Cache snapshots (clamp or skip when DFlash draft KV is active)
+                    if (!has_dflash_draft_mem || max_donorless_dflash_lcp > 0) {
                         for (size_t r = 0; r < radix_entries_.size(); ++r) {
+                            if (has_dflash_draft_mem && radix_entries_[r].is_kvzip_compressed &&
+                                radix_entries_[r].tokens.size() > max_donorless_dflash_lcp) {
+                                continue;
+                            }
                             const size_t raw_lcp = longest_common_prefix(radix_entries_[r].tokens, next_req->prompt);
                             size_t lcp = raw_lcp;
                             if (lcp == next_req->prompt.size() && lcp > 0) --lcp;
+                            if (has_dflash_draft_mem) {
+                                lcp = std::min(lcp, max_donorless_dflash_lcp);
+                            }
                             lcp = vision_sched::snap_lcp_outside_sentinels(radix_entries_[r].tokens, lcp);
                             lcp = next_req->snap_prefix_to_segment_boundary(lcp);
+                            if (lcp == 0) continue;
                             if (lcp > 0 &&
                                 vision_sched::slot_pos_for_cut(radix_entries_[r].cell_next_pos, lcp) != next_req->pos_at_cell(lcp)) {
                                 continue;
@@ -8306,6 +8349,23 @@ void LlamaEngine::scheduler_loop() const {
                         size_t lcp = longest_common_prefix(slots_[i].cached_tokens, next_req->prompt);
                         if (lcp == slots_[i].cached_tokens.size() && lcp < next_req->prompt.size() && lcp > best_prefix &&
                             vision_sched::slot_pos_for_cut(slots_[i].cached_cell_next_pos, lcp) == next_req->pos_at_cell(lcp)) {
+                            if (has_dflash_draft_mem) {
+                                const bool swa_cov_ok =
+                                    (dspark_swa_win_ == 0) ||
+                                    (slots_[i].dspark_kv_min_pos == 0) ||
+                                    (lcp >= slots_[i].dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
+                                const bool live_donor_ok =
+                                    slots_[i].dspark_synced &&
+                                    !slots_[i].draft_cached_tokens.empty() &&
+                                    lcp <= slots_[i].draft_cached_tokens.size() &&
+                                    swa_cov_ok &&
+                                    std::equal(next_req->prompt.begin(),
+                                               next_req->prompt.begin() + static_cast<ptrdiff_t>(lcp),
+                                               slots_[i].draft_cached_tokens.begin());
+                                if (!live_donor_ok && lcp > max_donorless_dflash_lcp) {
+                                    continue;
+                                }
+                            }
                             best_prefix = lcp;
                             best_src_seq_id = slots_[i].seq_id;
                             best_same_free_slot = static_cast<int>(i);
@@ -8313,6 +8373,10 @@ void LlamaEngine::scheduler_loop() const {
                         }
                     }
                     for (size_t r = 0; r < hybrid_radix_entries_.size(); ++r) {
+                        if (has_dflash_draft_mem &&
+                            hybrid_radix_entries_[r].tokens.size() > max_donorless_dflash_lcp) {
+                            continue;
+                        }
                         size_t lcp = longest_common_prefix(hybrid_radix_entries_[r].tokens, next_req->prompt);
                         if (prof_decode) {
                             std::fprintf(stderr, "[prefix-ckpt] check hybrid[%zu]: entry_toks=%zu prompt_toks=%zu lcp=%zu\n",
@@ -8334,14 +8398,20 @@ void LlamaEngine::scheduler_loop() const {
                 DiskKvEntryMeta disk_entry;
                 size_t disk_lcp = 0;
                 bool use_disk_cache = false;
-                if (opts_.enable_prefix_cache && !next_req->is_multimodal && kv_disk_cache_ && !require_live_dflash_donor) {
+                if (opts_.enable_prefix_cache && !next_req->is_multimodal && kv_disk_cache_ &&
+                    (!has_dflash_draft_mem || max_donorless_dflash_lcp >= 64)) {
                     if (kv_disk_cache_->find_best_match(
                             next_req->prompt, supports_partial_seq_rm_, 64, disk_entry, disk_lcp)) {
                         if (supports_partial_seq_rm_ && disk_lcp >= next_req->prompt.size() && disk_lcp > 0) {
                             disk_lcp = next_req->prompt.size() - 1;
                         }
-                        if (disk_lcp > best_prefix &&
+                        if (supports_partial_seq_rm_ && has_dflash_draft_mem) {
+                            disk_lcp = std::min(disk_lcp, max_donorless_dflash_lcp);
+                        }
+                        if (disk_lcp >= 64 &&
+                            disk_lcp > best_prefix &&
                             (best_prefix == 0 || disk_lcp >= best_prefix + 64) &&
+                            (!has_dflash_draft_mem || disk_lcp <= max_donorless_dflash_lcp) &&
                             (supports_partial_seq_rm_ || disk_lcp < next_req->prompt.size())) {
                             use_disk_cache = true;
                         }
@@ -8448,10 +8518,14 @@ void LlamaEngine::scheduler_loop() const {
                         uint32_t kvz_log = 0, kvz_phys = 0;
                         bool is_kvz_disk = false;
                         if (decode_kvzip_footer(ctx_blob, raw_kvz, kvz_log, kvz_phys, is_kvz_disk) && is_kvz_disk) {
-                            ctx_blob = std::move(raw_kvz);
-                            best_is_kvzip = true;
-                            best_kvzip_phys_cells = std::min<size_t>(kvz_phys, disk_lcp);
-                            best_kvzip_log_len = disk_lcp;
+                            if (has_dflash_draft_mem && loaded_toks.size() > max_donorless_dflash_lcp) {
+                                ctx_blob.clear();
+                            } else {
+                                ctx_blob = std::move(raw_kvz);
+                                best_is_kvzip = true;
+                                best_kvzip_phys_cells = std::min<size_t>(kvz_phys, disk_lcp);
+                                best_kvzip_log_len = disk_lcp;
+                            }
                         }
                     }
                     if (!ctx_blob.empty() &&
@@ -8499,7 +8573,8 @@ void LlamaEngine::scheduler_loop() const {
                         common = 0;
                     }
                 }
-                if (opts_.enable_prefix_cache && !req->is_multimodal && !used_disk_cache && kv_spill_store_ && common < 64) {
+                if (opts_.enable_prefix_cache && !req->is_multimodal && !used_disk_cache && kv_spill_store_ && common < 64 &&
+                    (!has_dflash_draft_mem || max_donorless_dflash_lcp >= 64)) {
                     KvSpillStore::SpillMeta spm;
                     size_t sp_lcp = 0;
                     if (kv_spill_store_->find_best_match(req->prompt, std::max<size_t>(64, common + 32), spm, sp_lcp)) {
@@ -8516,10 +8591,15 @@ void LlamaEngine::scheduler_loop() const {
                             if (actual_lcp == req->prompt.size() && actual_lcp > 0) {
                                 --actual_lcp;
                             }
+                            if (supports_partial_seq_rm_ && has_dflash_draft_mem) {
+                                actual_lcp = std::min(actual_lcp, max_donorless_dflash_lcp);
+                            }
                             const size_t min_needed = std::max<size_t>(64, common + 32);
                             const bool hybrid_match_ok = supports_partial_seq_rm_ || (actual_lcp == stoks.size());
+                            const bool dflash_lcp_ok = !has_dflash_draft_mem || (actual_lcp <= max_donorless_dflash_lcp);
                             if (actual_lcp >= min_needed &&
                                 hybrid_match_ok &&
+                                dflash_lcp_ok &&
                                 llama_state_seq_set_data(ctx_, sblob.data(), sblob.size(), sl.seq_id) > 0) {
                                 bool ok = true;
                                 if (supports_partial_seq_rm_ && stoks.size() > actual_lcp) {
@@ -8603,10 +8683,17 @@ void LlamaEngine::scheduler_loop() const {
                         }
                         if (draft_is_dflash_family_ && draft_mem) {
                             llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+                            const bool donor_swa_cov_ok =
+                                (best_src_slot_idx >= 0 && static_cast<size_t>(best_src_slot_idx) < slots_.size()) &&
+                                ((dspark_swa_win_ == 0) ||
+                                 (slots_[static_cast<size_t>(best_src_slot_idx)].dspark_kv_min_pos == 0) ||
+                                 (common >= slots_[static_cast<size_t>(best_src_slot_idx)].dspark_kv_min_pos +
+                                                static_cast<size_t>(dspark_swa_win_)));
                             if (best_src_slot_idx >= 0 &&
                                 static_cast<size_t>(best_src_slot_idx) < slots_.size() &&
                                 slots_[static_cast<size_t>(best_src_slot_idx)].dspark_synced &&
                                 slots_[static_cast<size_t>(best_src_slot_idx)].draft_cached_tokens.size() >= common &&
+                                donor_swa_cov_ok &&
                                 std::equal(req->prompt.begin(),
                                            req->prompt.begin() + static_cast<ptrdiff_t>(common),
                                            slots_[static_cast<size_t>(best_src_slot_idx)].draft_cached_tokens.begin())) {
@@ -8618,7 +8705,8 @@ void LlamaEngine::scheduler_loop() const {
                             } else {
                                 sl.draft_cached_tokens.clear();
                                 sl.dspark_kv_min_pos = 0;
-                                sl.dspark_synced = false;
+                                sl.dspark_synced = (common == 0) ||
+                                                   (dflash_swa_keep > 0 && req->prompt.size() >= common + dflash_swa_keep);
                             }
                         }
                         if (mtp_mem) {
@@ -8731,7 +8819,8 @@ void LlamaEngine::scheduler_loop() const {
                     opts_.enable_prefix_cache && opts_.enable_modular_kv && supports_partial_seq_rm_ &&
                     !req->is_multimodal &&
                     modular_kv_store_ != nullptr && mod_scratch_seq_id_ >= 0 && mod_stage_seq_id_ >= 0 &&
-                    !require_live_dflash_donor && !req->capture_logits_only &&
+                    (!has_dflash_draft_mem || max_donorless_dflash_lcp >= common + 48) &&
+                    !req->capture_logits_only &&
                     req->prompt.size() >= common + 48;
                 if (draft_is_dflash_family_ && draft_mem) {
                     if (forked_across_seq) {
@@ -8740,7 +8829,8 @@ void LlamaEngine::scheduler_loop() const {
                         const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
                         const bool swa_cov_ok = (dspark_swa_win_ == 0) || (sl.dspark_kv_min_pos == 0) ||
                                                 (common >= sl.dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
-                        if (common > 0 && common <= sl.draft_cached_tokens.size() && swa_cov_ok &&
+                        if (!used_disk_cache && !used_hybrid_radix && !used_branch_blob &&
+                            common > 0 && common <= sl.draft_cached_tokens.size() && swa_cov_ok &&
                             std::equal(req->prompt.begin(), req->prompt.begin() + static_cast<ptrdiff_t>(common),
                                        sl.draft_cached_tokens.begin())) {
                             llama_memory_seq_rm(draft_mem, sl.seq_id, static_cast<llama_pos>(common), -1);

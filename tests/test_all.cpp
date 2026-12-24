@@ -11266,6 +11266,252 @@ void test_dflash_and_dflash2_e2e_safetensors(const std::string& tmp_dir) {
             CHECK(res.stats.drafted_tokens > 0);
         }
     }
+
+    // 8. SWA-bounded DFlash2 sync preservation across short Disk KV and New Chat prefixes
+    {
+        const std::string df2_swa_dir = tmp_dir + "/dflash2_swa_sync_st";
+        std::filesystem::create_directories(df2_swa_dir);
+        constexpr int64_t n_embd = 64;
+        constexpr int64_t n_ff = 128;
+        constexpr int64_t n_head = 2;
+        constexpr int64_t n_kv = 1;
+        constexpr int64_t head_dim = 32;
+        constexpr int64_t padded_vocab = 264;
+        constexpr int64_t conv_k = 2;
+        constexpr int64_t conv_groups = n_embd / 16;
+        constexpr int64_t conv_proj = 2 * conv_groups * conv_k;
+        constexpr int64_t sel_rank = 16;
+        const std::string cfg = R"({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "dflash2",
+            "vocab_size": 264,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+            "hidden_act": "silu",
+            "is_causal": false,
+            "num_target_layers": 4,
+            "bos_token_id": 1,
+            "eos_token_id": [2, 3],
+            "sliding_window": 128,
+            "use_sliding_window": true,
+            "max_window_layers": 1,
+            "layer_types": ["sliding_attention"],
+            "dflash_config": {
+                "block_size": 6,
+                "mask_token_id": 4,
+                "target_layer_ids": [0, 2],
+                "sliding_window": 128,
+                "use_sliding_window": true,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 16,
+                "selector_top_k": 4
+            }
+        })";
+        std::ofstream(df2_swa_dir + "/config.json") << cfg;
+
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        ts.emplace_back("fc.weight", "F32", std::vector<int64_t>{n_embd, 2 * n_embd}, make_f32(n_embd * 2 * n_embd, 0.0f, false));
+        ts.emplace_back("hidden_norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("candidate_selector.predecessor_codebook", "F32", std::vector<int64_t>{padded_vocab, sel_rank}, make_f32(padded_vocab * sel_rank, 0.0f, false));
+        ts.emplace_back("candidate_selector.successor_codebook", "F32", std::vector<int64_t>{padded_vocab, sel_rank}, make_f32(padded_vocab * sel_rank, 0.0f, false));
+        ts.emplace_back("candidate_selector.hidden_projection.weight", "F32", std::vector<int64_t>{sel_rank, n_embd}, make_f32(sel_rank * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("layers.0.post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32(n_embd, 1.0f, true));
+        ts.emplace_back("layers.0.self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_head * head_dim, n_embd}, make_f32(n_head * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.k_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.v_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32(n_kv * head_dim * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_head * head_dim}, make_f32(n_embd * n_head * head_dim, 0.0f, false));
+        ts.emplace_back("layers.0.self_attn.q_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32(head_dim, 1.0f, true));
+        ts.emplace_back("layers.0.self_attn.k_norm.weight", "F32", std::vector<int64_t>{head_dim}, make_f32(head_dim, 1.0f, true));
+        ts.emplace_back("layers.0.attention_conv.base_kernel", "F32", std::vector<int64_t>{2, conv_k, n_embd}, make_f32(2 * conv_k * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.attention_conv.kernel_projection.weight", "F32", std::vector<int64_t>{conv_proj, n_embd}, make_f32(conv_proj * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp_conv.base_kernel", "F32", std::vector<int64_t>{2, conv_k, n_embd}, make_f32(2 * conv_k * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp_conv.kernel_projection.weight", "F32", std::vector<int64_t>{conv_proj, n_embd}, make_f32(conv_proj * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32(n_ff * n_embd, 0.0f, false));
+        ts.emplace_back("layers.0.mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32(n_embd * n_ff, 0.0f, false));
+        write_safetensors_single(df2_swa_dir + "/model.safetensors", "", ts);
+
+        std::vector<uint32_t> sys_prefix;
+        sys_prefix.reserve(80);
+        sys_prefix.push_back(1);
+        for (uint32_t i = 0; i < 79; ++i) {
+            sys_prefix.push_back(static_cast<uint32_t>(5 + (i % 11)));
+        }
+
+        auto make_prompt = [&](size_t suffix_len, uint32_t seed_off) {
+            std::vector<uint32_t> p = sys_prefix;
+            for (size_t i = 0; i < suffix_len; ++i) {
+                p.push_back(static_cast<uint32_t>(5 + ((i * 3 + seed_off) % 13)));
+            }
+            return p;
+        };
+
+        const std::vector<uint32_t> chat_a_t1 = make_prompt(10, 1);  // 90 tok (< swa_keep 129)
+        const std::vector<uint32_t> chat_b = make_prompt(12, 4);     // 92 tok (< swa_keep 129)
+        const std::vector<uint32_t> restart_short = make_prompt(14, 7); // 94 tok (< swa_keep 129)
+        const std::vector<uint32_t> restart_long = make_prompt(140, 9); // 220 tok (>= 80 + 129)
+
+        // Greedy target-only baselines for Chat B and restart_short
+        std::vector<uint32_t> base_chat_b;
+        std::vector<uint32_t> base_short;
+        {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 512;
+            lo.n_batch = 64;
+            lo.n_gpu_layers = 0;
+            lo.spec_ngram = false;
+            lo.enable_mtp = false;
+            lo.enable_prefix_cache = false;
+            phollama::LlamaEngine base_eng(tgt_dir, lo);
+            phollama::SamplingParams sp;
+            sp.max_tokens = 10;
+            sp.temperature = 0.0f;
+            sp.enable_speculative = false;
+            base_chat_b = base_eng.generate(chat_b, sp).token_ids;
+            base_short = base_eng.generate(restart_short, sp).token_ids;
+            CHECK(base_chat_b.size() == 10);
+            CHECK(base_short.size() == 10);
+        }
+
+        const std::string kv_dir = tmp_dir + "/kv_dflash2_swa_sync";
+        std::filesystem::remove_all(kv_dir);
+        std::filesystem::create_directories(kv_dir);
+
+        // Instance 1: populate Disk KV and exercise Chat A Turn 1 -> Turn 2 (dspark_kv_min_pos > 0) -> Chat B
+        {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 512;
+            lo.n_parallel = 1;
+            lo.n_batch = 64;
+            lo.n_gpu_layers = 0;
+            lo.draft_gpu_layers = 0;
+            lo.draft_model_path = df2_swa_dir;
+            lo.spec_ngram = false;
+            lo.spec_draft_max = 5;
+            lo.enable_prefix_cache = true;
+            lo.kv_cache_dir = kv_dir;
+            phollama::LlamaEngine eng(tgt_dir, lo);
+            CHECK(eng.metadata().extra_details.at("dflash_variant").as_string() == "dflash2");
+
+            phollama::SamplingParams sp;
+            sp.max_tokens = 10;
+            sp.temperature = 0.0f;
+            sp.enable_speculative = true;
+
+            auto res_a1 = eng.generate(chat_a_t1, sp);
+            CHECK(res_a1.token_ids.size() == 10);
+            CHECK(res_a1.stats.drafted_tokens > 0);
+
+            std::vector<uint32_t> chat_a_t2 = chat_a_t1;
+            chat_a_t2.insert(chat_a_t2.end(), res_a1.token_ids.begin(), res_a1.token_ids.end());
+            for (size_t i = 0; i < 140; ++i) {
+                chat_a_t2.push_back(static_cast<uint32_t>(5 + ((i + 3) % 9)));
+            }
+            // 240 tok with swa_keep=129 sets keep_from=111 > cached=99, forcing dspark_kv_min_pos > 0.
+            CHECK(chat_a_t2.size() == 240);
+            auto res_a2 = eng.generate(chat_a_t2, sp);
+            CHECK(res_a2.token_ids.size() == 10);
+            CHECK(res_a2.stats.cached_prompt_tokens >= chat_a_t1.size() + res_a1.token_ids.size() - 1);
+            CHECK(res_a2.stats.drafted_tokens > 0);
+
+            // Chat B (+ New Chat) shares only 80-token sys_prefix (< swa_keep 129, < dspark_kv_min_pos + 128)
+            auto res_b = eng.generate(chat_b, sp);
+            CHECK(res_b.stats.cached_prompt_tokens == 0);
+            CHECK(res_b.token_ids == base_chat_b);
+            CHECK(res_b.stats.drafted_tokens > 0);
+        }
+
+        // Instance 2a: restart against persisted Disk KV with short prompt (94 tok < 129)
+        {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 512;
+            lo.n_parallel = 1;
+            lo.n_batch = 64;
+            lo.n_gpu_layers = 0;
+            lo.draft_gpu_layers = 0;
+            lo.draft_model_path = df2_swa_dir;
+            lo.spec_ngram = false;
+            lo.spec_draft_max = 5;
+            lo.enable_prefix_cache = true;
+            lo.kv_cache_dir = kv_dir;
+            phollama::LlamaEngine eng(tgt_dir, lo);
+
+            phollama::SamplingParams sp;
+            sp.max_tokens = 10;
+            sp.temperature = 0.0f;
+            sp.enable_speculative = true;
+
+            // Short prompt (94 tok < 129): must skip short Disk KV so DFlash-2 stays active
+            auto res_short = eng.generate(restart_short, sp);
+            CHECK(!res_short.stats.disk_kv_cache_hit);
+            CHECK(res_short.stats.cached_prompt_tokens == 0);
+            CHECK(res_short.token_ids == base_short);
+            CHECK(res_short.stats.drafted_tokens > 0);
+        }
+
+        // Instance 2b: fresh restart against persisted Disk KV with long prompt (220 tok >= 80 + 129)
+        // Snapshot kv_dir so target-only baseline verifies exact parity at the same cached=80 (disk) cut.
+        const std::string kv_dir_nodraft = tmp_dir + "/kv_dflash2_swa_sync_nodraft";
+        std::filesystem::remove_all(kv_dir_nodraft);
+        std::filesystem::copy(kv_dir, kv_dir_nodraft, std::filesystem::copy_options::recursive);
+        std::vector<uint32_t> base_long_disk;
+        {
+            phollama::EngineLoadOptions lo2;
+            lo2.context_size = 512;
+            lo2.n_parallel = 1;
+            lo2.n_batch = 64;
+            lo2.n_gpu_layers = 0;
+            lo2.spec_ngram = false;
+            lo2.enable_mtp = false;
+            lo2.enable_prefix_cache = true;
+            lo2.kv_cache_dir = kv_dir_nodraft;
+            phollama::LlamaEngine eng2(tgt_dir, lo2);
+            phollama::SamplingParams sp2;
+            sp2.max_tokens = 10;
+            sp2.temperature = 0.0f;
+            sp2.enable_speculative = false;
+            auto res_nd = eng2.generate(restart_long, sp2);
+            CHECK(res_nd.stats.disk_kv_cache_hit);
+            CHECK(res_nd.stats.cached_prompt_tokens == 80);
+            base_long_disk = res_nd.token_ids;
+        }
+        {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 512;
+            lo.n_parallel = 1;
+            lo.n_batch = 64;
+            lo.n_gpu_layers = 0;
+            lo.draft_gpu_layers = 0;
+            lo.draft_model_path = df2_swa_dir;
+            lo.spec_ngram = false;
+            lo.spec_draft_max = 5;
+            lo.enable_prefix_cache = true;
+            lo.kv_cache_dir = kv_dir;
+            phollama::LlamaEngine eng(tgt_dir, lo);
+
+            phollama::SamplingParams sp;
+            sp.max_tokens = 10;
+            sp.temperature = 0.0f;
+            sp.enable_speculative = true;
+
+            // Long prompt (220 tok >= 80 + 129): must reuse 80-token Disk KV and keep DFlash-2 active
+            auto res_long = eng.generate(restart_long, sp);
+            CHECK(res_long.stats.disk_kv_cache_hit);
+            CHECK(res_long.stats.cached_prompt_tokens == 80);
+            CHECK(res_long.token_ids == base_long_disk);
+            CHECK(res_long.stats.drafted_tokens > 0);
+        }
+    }
 }
 
 void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
