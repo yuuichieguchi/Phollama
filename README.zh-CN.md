@@ -24,6 +24,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 - **面向编程代理的实体约束解码与非前缀模块化 KV 复用**：通过后缀自动机（Suffix Automaton）在 Logit 阶段将编辑工具的目标字符串约束在真实工作区文件内（`--tools-root`），在生成过程中并行预执行只读工具与下一轮 KV 预填充，并在标准（非混合）Transformer 模型上通过 CacheBlend 模块化 KV 合成在文档重排或局部修改后复用块级 KV 缓存（[编程工具配置](docs/CODING_AGENTS.md)、[模型与内存设置](docs/zh-CN/model-settings.md)）。
 - **多模态、多 GPU、会话管理与运维工作流**：支持集成到主连续批处理调度器的 `libmtmd` 视觉输入（支持 Prefix KV Cache、多槽位并发、MTP/DFlash 投机解码和 F4-F9 功能）、无需额外 `--mmproj` GGUF 的 SafeTensors 内置视觉权重自动加载（`--vision auto|on|gpu|cpu`，支持 Qwen4、Qwen3-VL、Qwen2-VL、Muse-Glimmer、DeepSeek-V4.1）、可重复指定的 `Phollama run --image <path>`、OpenAI 兼容图像生成（`POST /v1/images/generations`）、浏览器 Web Speech 语音听写、多 GPU 层/行切分（`--gpus`、`--layer-split`、`--split-mode`、`--peer-device`、`--pipeline-windows`）、Prefill/Decode 分离执行（`--prefill-gpu`、`--decode-gpu`）、离散 CUDA 锁页主机 MoE 异步 PCIe H2D DMA（`--moe-arena-pin-gib`、`--moe-adapt-mid`、`--prefill-skip-tail-layers`）、Linux `io_uring` 批量读取、热路径 MoE 共激活预取（`.phca`）、原生 Desktop App（`WKWebView` / `WebKitGTK` / `WebView2`）及 2 步首次启动向导与带校验的 `models dir` / `models move`、AMD ROCm/HIP、Intel Arc SYCL 与 Linux aarch64 CUDA 官方发布资产（含 `qwen4exp` 的 `dsv4_hc_post_gated` CUDA/HIP 与 SYCL 修复）、支持 Rewind/Undo、Branch 与 `/compact` 的磁盘持久化会话、Workspace & Deliverables 侧边栏、内置 `Phollama mcp-server`、`SKILL.md` 技能目录、可插拔 `--safety-gate`、活跃 KV 溢出（`--kv-spill-dir`）、实时 KV 流式传输（`--kv-streaming`、`--kv-resident`）、动态 KV 扩容（`--kv-grow`、`--kv-grow-init`）、Hadamard 旋转 Q4 KV（`--kv-hadamard`、`hq4_0`）、低比特 MoE 防重复默认采样，以及 `plan`、`setup`、`status`、`stop`、`--daemon`、`--profile`、`--tier` 和 `bench compare`。
 - **实时思考介入、空闲 KV 压缩、编译校验回滚、KV 分支与 Soft Thinking (F4/F5/F6/F7/F9)**：无需断开 SSE 即可在 `<think>` 期间热插入补充提示（`POST /v1/interject`，Web UI 中可在 macOS 按 `Cmd+Enter`、Windows/Linux 按 `Ctrl+Enter`）；在 GPU 空闲期自动执行 KVzip 压缩（物理 KV 可容纳时将逻辑上下文准入扩展至 `--ctx-size` 的 `4x`）并基于 `FSEvents`/`inotify` 预热已编辑文件 KV；联动编译器/LSP 在同一回合内回滚并重写错误代码块（`--verify-code`）；为子代理提供零拷贝 Git 式 KV 分支与 Squash 合并 API（`/v1/kv/branches/*`）；并原生支持免训练连续概念空间推理（`--soft-thinking`）。
+- **实测基准（Apple M1 Pro 32GB + 外置 USB SSD `/Volumes/SP_SSD_1TB` + 本地 NVMe 缓存，对比 Magnitude `0.3.50` 与 Phollama `v0.16.0`）**：冷启动 3 轮 `serve --tui` + `chat` 在所有测试的 4-bit 模型与内存上限下均超越 Magnitude `0.3.50`，且在 `PHOLLAMA_UMA_CAP_MIB=16384` 限制下 RSS 严格低于 16 GiB：43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2` 达 **`22.09`** vs `12.01 tok/s`（32 GB）和 **`15.64`** vs `10.42 tok/s` / **`8.95 GiB RSS`**（16 GiB 上限；`--ctx-size 32768` 下达 **`14.78 tok/s`** / **`7.28 GiB RSS`**，`Swap +0`）；17.1 GB `Nemotron-30B` MXFP4 GGUF 达 **`32.50`** vs `18.43 tok/s`（32 GB）和 **`13.38`** vs `8.98 tok/s` / **`9.87 GiB RSS`**（16 GiB 上限，`Swap +0`）；零转换 17.8 GB MLX 4-bit SafeTensors 达 **`45.29 tok/s`**（32 GB）/ **`9.07 tok/s`**（**`10.33 GiB RSS`**，16 GiB 上限）（[Benchmarks.md](Benchmarks.md)）。
 - **实测基准（32 GB M1 Pro + 外置 USB SSD，`Qwen4-35B-A3B` 冷启动 3 轮对话）**：相比 Strata `v0.2.34`（`Compact`），解码速度 **1.34×**（`37.22` vs `27.77 tok/s`）、总预填充 **2.13×**（`1,080.9` vs `2,298.3 ms`）、冷启动 **1.69×**（`37.94` vs `64 s`），无额外交换（[基准测试详情](docs/BENCHMARKS.md)）。
 - **实测基准（32 GB M1 Pro + 外置 USB SSD，12 工具代理提示词）**：无损 NVFP4 相比 Strata `v0.1.77-metal` 实现了 **2.63×** 冷预填充加速、**10.5×** 重启后 KV 恢复加速和 **>56×** VM 交换减少（[基准测试详情](docs/BENCHMARKS.md)）。
 
@@ -92,6 +93,8 @@ Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
 
 在内存不超过 40 GiB 的环境中，无需任何额外参数，Phollama 会自动应用 `--cpu-moe`、`--dense-quant q4_k`、`--moe-cache-mib`（最高 `10240`）、`--moe-cache-aware`、`--lazy-mode on`、`F_NOCACHE=1` Direct-I/O（MXFP4 专家 + 256 MiB Engram 查找缓存）、KV `q8_0` 以及 `--batch-size 256`。
 
+**UMA 预算感知 MoE 自动流式加载与原生 Nemotron-H / MLX 4-bit 支持：** 对于非 PLE 权重超出无交换 UMA 余量的 `1x-3x RAM` MoE GGUF 或紧凑 4-bit MLX SafeTensors 模型，Phollama 会自动启用 `--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on` 与 `--batch-size 256`。分片 GGUF 中的 `per_layer_token_embd.weight` 表（`>= 256 MiB`）会自动挂载带异步 Metal 重叠的 `F_NOCACHE=1` Direct-I/O 行缓存。启用投机解码时，本地同级的 `Qwen4-35B-A3B` 配套 `DFlash2` 草稿模型也会自动配对（可通过 `--no-mtp` 禁用）。`Nemotron-H`（`nemotron_h` / `nemotron_h_moe`）SafeTensors 与 MLX 4-bit affine 检查点（`.weight` + `.scales` + `.biases` 无损重排为 `Q4_1`）支持直接加载并按专家从 SSD 零内存流式读取。可通过设置 `PHOLLAMA_UMA_CAP_MIB` 限制用于测试或多租户隔离的有效 UMA RAM/VRAM 预算。
+
 ```sh
 export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models
 
@@ -114,7 +117,7 @@ Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --tui
 - [模型与内存设置](docs/zh-CN/model-settings.md)：MoE 量化、缓存、投机解码与 PHOTON 转换。
 - [更新与其他平台](docs/zh-CN/platforms.md)：更新、Windows、源码构建与 Docker。
 
-[文档索引](docs/zh-CN/README.md) · [架构](docs/ARCHITECTURE.md) · [基准测试](docs/BENCHMARKS.md) · [编程工具配置](docs/CODING_AGENTS.md) · [Windows](docs/WINDOWS.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+[文档索引](docs/zh-CN/README.md) · [架构](docs/ARCHITECTURE.md) · [对比基准测试](Benchmarks.md) · [基准测试](docs/BENCHMARKS.md) · [编程工具配置](docs/CODING_AGENTS.md) · [Windows](docs/WINDOWS.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 许可证
 
