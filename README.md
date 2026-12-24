@@ -84,7 +84,7 @@ Phollama serve /path/to/model.gguf --port 11435
 
 Once the server is running (default port `11435`), open [http://127.0.0.1:11435/](http://127.0.0.1:11435/) in a browser, run `Phollama chat` in a second terminal (or `Phollama run /path/to/model.gguf` for a standalone one-process terminal session), or run `Phollama connect` to configure coding agents. Press `Ctrl+C` in the server terminal to stop it.
 
-**Large MoE models on 16 to 32 GB RAM / external SSDs:** Models whose weights exceed swap-free RAM/VRAM headroom (`1x-3x RAM` MoE GGUF, MLX 4-bit SafeTensors, and `DeepSeek-V4.1-Flash-1214`) automatically enable zero-swap Direct-I/O expert streaming (`--cpu-moe`, `--moe-cache-mib`, `--moe-cache-aware`, `--lazy-mode on`) and pair local sibling `DFlash2` draft models with no extra flags. You can also apply load-time quantization (`--fast`, `--moe-quant`, or `--hyper-fast`):
+**Large MoE & Dense models on 16 to 32 GB RAM / external SSDs:** Models whose weights exceed swap-free RAM/VRAM headroom (`1x-3x RAM` MoE GGUF, MLX 4-bit SafeTensors, and `DeepSeek-V4.1-Flash-1214`) automatically enable zero-swap Direct-I/O expert streaming (`--cpu-moe`, `--moe-cache-mib`, `--moe-cache-aware`, `--lazy-mode on`) and pair local sibling `DFlash2` draft models with no extra flags. Large 16-bit dense SafeTensors models (such as `Muse-Glimmer-1.5-30B` and `gemma-4-31B-it`) that exceed swap-free UMA headroom automatically apply `--dense-quant q8_0` or `q4_0` and pair local companion `DFlash-2` drafters automatically. You can also apply load-time quantization (`--fast`, `--moe-quant`, or `--hyper-fast`):
 
 ```sh
 # Zero-swap auto-streaming from an external SSD (GGUF, SafeTensors, or MLX 4-bit)

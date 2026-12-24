@@ -2618,7 +2618,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                         } else {
                             dspark_p_min_explicit_ = false;
                             dspark_p_min_ = (draft_is_dflash2_ && dflash2_selector_top_k_ >= 8)
-                                ? (opts_.hyper_fast ? 0.45f : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 0.50f : 0.35f))
+                                ? ((opts_.hyper_fast || is_muse_glimmer_30b_target(model_path)) ? 0.45f : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 0.50f : 0.35f))
                                 : 0.0f;
                         }
                     }
@@ -3121,6 +3121,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 #if defined(PHOLLAMA_HAS_MTMD)
         const bool explicit_vision_on =
             (opts_.vision_mode == "on" || opts_.vision_mode == "gpu" || opts_.vision_mode == "cpu");
+        const bool eager_vision = explicit_vision_on || !opts_.mmproj_path.empty();
         std::string vision_init_err;
         if (opts_.vision_mode != "off") {
             std::string cand_mmproj = opts_.mmproj_path;
@@ -3144,47 +3145,66 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     }
                 }
             }
-            if (cand_mmproj.empty() && is_safetensors_origin &&
-                (opts_.vision_mode == "auto" || explicit_vision_on)) {
-                const EmbeddedVisionProbe vprobe = probe_embedded_safetensors_vision(model_path);
-                if (vprobe.has_vision) {
-                    const EmbeddedVisionMaterializeResult mres = materialize_embedded_safetensors_mmproj(
-                        model_path, opts_.gguf_cache_dir, opts_.use_gguf_cache, opts_.verbose);
-                    if (mres.ok) {
-                        cand_mmproj = mres.mmproj_path;
-                        cand_source = "embedded_safetensors";
-                        vision_projector_type_ = mres.projector_type;
-                        if (mres.is_ephemeral) {
-                            ephemeral_mmproj_path_ = mres.mmproj_path;
+            if (eager_vision) {
+                if (cand_mmproj.empty() && is_safetensors_origin) {
+                    const EmbeddedVisionProbe vprobe = probe_embedded_safetensors_vision(model_path);
+                    if (vprobe.has_vision) {
+                        const EmbeddedVisionMaterializeResult mres = materialize_embedded_safetensors_mmproj(
+                            model_path, opts_.gguf_cache_dir, opts_.use_gguf_cache, opts_.verbose);
+                        if (mres.ok) {
+                            cand_mmproj = mres.mmproj_path;
+                            cand_source = "embedded_safetensors";
+                            vision_projector_type_ = mres.projector_type;
+                            if (mres.is_ephemeral) {
+                                ephemeral_mmproj_path_ = mres.mmproj_path;
+                            }
+                        } else {
+                            vision_init_err = mres.error;
+                            std::fprintf(stderr, "[phollama] Warning: failed to materialize embedded vision weights: %s\n",
+                                         mres.error.c_str());
                         }
-                    } else {
-                        vision_init_err = mres.error;
-                        std::fprintf(stderr, "[phollama] Warning: failed to materialize embedded vision weights: %s\n",
-                                     mres.error.c_str());
+                    } else if (!vprobe.reason_if_unsupported.empty()) {
+                        vision_init_err = vprobe.reason_if_unsupported;
                     }
-                } else if (!vprobe.reason_if_unsupported.empty()) {
-                    vision_init_err = vprobe.reason_if_unsupported;
                 }
-            }
-            if (!cand_mmproj.empty()) {
-                mtmd_context_params vparams = mtmd_context_params_default();
-                vparams.use_gpu = (opts_.vision_mode != "cpu") && (effective_gpu_layers_ > 0);
-                vparams.n_threads = static_cast<int>(std::max<uint32_t>(1u, effective_threads_));
-                if (opts_.image_min_tokens > 0) vparams.image_min_tokens = opts_.image_min_tokens;
-                if (opts_.image_max_tokens > 0) vparams.image_max_tokens = opts_.image_max_tokens;
-                vparams.print_timings = false;
-                vparams.warmup = false;
-                mtmd_ctx_ = mtmd_init_from_file(cand_mmproj.c_str(), model_, vparams);
-                if (mtmd_ctx_) {
-                    resolved_mmproj_path_ = cand_mmproj;
-                    vision_source_ = cand_source;
-                    vision_use_gpu_ = vparams.use_gpu;
-                } else {
-                    vision_init_err = "Failed to initialize mtmd from '" + cand_mmproj + "'";
-                    std::fprintf(stderr, "[phollama] Warning: failed to initialize mmproj '%s'\n", cand_mmproj.c_str());
+                if (!cand_mmproj.empty()) {
+                    mtmd_context_params vparams = mtmd_context_params_default();
+                    vparams.use_gpu = (opts_.vision_mode != "cpu") && (effective_gpu_layers_ > 0);
+                    vparams.n_threads = static_cast<int>(std::max<uint32_t>(1u, effective_threads_));
+                    if (opts_.image_min_tokens > 0) vparams.image_min_tokens = opts_.image_min_tokens;
+                    if (opts_.image_max_tokens > 0) vparams.image_max_tokens = opts_.image_max_tokens;
+                    vparams.print_timings = false;
+                    vparams.warmup = false;
+                    mtmd_ctx_ = mtmd_init_from_file(cand_mmproj.c_str(), model_, vparams);
+                    if (mtmd_ctx_) {
+                        resolved_mmproj_path_ = cand_mmproj;
+                        vision_source_ = cand_source;
+                        vision_use_gpu_ = vparams.use_gpu;
+                        vision_available_ = true;
+                    } else {
+                        vision_init_err = "Failed to initialize mtmd from '" + cand_mmproj + "'";
+                        std::fprintf(stderr, "[phollama] Warning: failed to initialize mmproj '%s'\n", cand_mmproj.c_str());
+                    }
+                } else if (explicit_vision_on && vision_init_err.empty()) {
+                    vision_init_err = "No external --mmproj GGUF, sidecar mmproj, or embedded SafeTensors vision weights found.";
                 }
-            } else if (explicit_vision_on && vision_init_err.empty()) {
-                vision_init_err = "No external --mmproj GGUF, sidecar mmproj, or embedded SafeTensors vision weights found.";
+            } else {
+                // Lazy auto vision: probe availability cheaply without allocating ViT/mmproj buffers
+                // until a multimodal request with media attachments actually arrives.
+                vision_use_gpu_ = (opts_.vision_mode != "cpu") && (effective_gpu_layers_ > 0);
+                if (!cand_mmproj.empty()) {
+                    lazy_mmproj_path_ = cand_mmproj;
+                    vision_source_ = "external_mmproj";
+                    vision_available_ = true;
+                } else if (is_safetensors_origin) {
+                    const EmbeddedVisionProbe vprobe = probe_embedded_safetensors_vision(model_path);
+                    if (vprobe.has_vision) {
+                        lazy_vision_model_path_ = model_path;
+                        vision_source_ = "embedded_safetensors";
+                        vision_projector_type_ = vprobe.projector_type;
+                        vision_available_ = true;
+                    }
+                }
             }
         }
         if (explicit_vision_on && !mtmd_ctx_) {
@@ -3243,13 +3263,16 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             throw std::runtime_error("Vision requested (--vision " + opts_.vision_mode + ") but unavailable: " +
                                      (vision_init_err.empty() ? "unknown error" : vision_init_err));
         }
-        extra["vision_enabled"] = (mtmd_ctx_ != nullptr);
+        const bool vis_on = (mtmd_ctx_ != nullptr) || vision_available_;
+        extra["vision_enabled"] = vis_on;
         extra["vision_source"] = vision_source_;
         if (!vision_projector_type_.empty()) {
             extra["vision_projector_type"] = vision_projector_type_;
         }
-        if (mtmd_ctx_) {
+        if (vis_on) {
             extra["vision_device"] = vision_use_gpu_ ? "gpu" : "cpu";
+        }
+        if (mtmd_ctx_ && !resolved_mmproj_path_.empty()) {
             extra["mmproj_path"] = resolved_mmproj_path_;
         }
 #else
@@ -3347,7 +3370,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         live_telemetry_.spec_ngram = opts_.spec_ngram;
         live_telemetry_.draft_model_enabled = (draft_ctx_ != nullptr);
 #if defined(PHOLLAMA_HAS_MTMD)
-        live_telemetry_.vision_enabled = (mtmd_ctx_ != nullptr);
+        live_telemetry_.vision_enabled = (mtmd_ctx_ != nullptr) || vision_available_;
 #endif
         live_telemetry_.active_gpu_count = std::max<int32_t>(1, active_gpu_count_);
         live_telemetry_.slots.resize(n_slots_);
@@ -3741,6 +3764,10 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
                         s.current_tok_per_sec = static_cast<double>(s.decoded_tokens) * 1000.0 / ms;
                     }
                 }
+            }
+            if (s.phase != SlotPhase::Idle && s.drafted_tokens > 0) {
+                snap.total_drafted_tokens += s.drafted_tokens;
+                snap.total_accepted_draft_tokens += s.accepted_draft_tokens;
             }
         }
         snap.active_slots = active;
@@ -10864,9 +10891,19 @@ std::string LlamaEngine::inspect_report() const {
         << "Continuous Batching: " << n_slots_ << " concurrent slots\n"
         << "Vision Projector   : "
 #if defined(PHOLLAMA_HAS_MTMD)
-        << (mtmd_ctx_ ? (std::string("enabled (") + (vision_use_gpu_ ? "gpu" : "cpu") + ", " + vision_source_ +
-                         (vision_projector_type_.empty() ? "" : (", " + vision_projector_type_)) + ", " +
-                         resolved_mmproj_path_ + ")") : "disabled")
+        << [&]() -> std::string {
+            std::lock_guard<std::mutex> mm_lock(mtmd_mutex_);
+            if (mtmd_ctx_) {
+                return std::string("enabled (") + (vision_use_gpu_ ? "gpu" : "cpu") + ", " + vision_source_ +
+                       (vision_projector_type_.empty() ? "" : (", " + vision_projector_type_)) + ", " +
+                       resolved_mmproj_path_ + ")";
+            }
+            if (vision_available_) {
+                return std::string("enabled (lazy, ") + (vision_use_gpu_ ? "gpu" : "cpu") + ", " + vision_source_ +
+                       (vision_projector_type_.empty() ? "" : (", " + vision_projector_type_)) + ")";
+            }
+            return "disabled";
+        }()
 #else
         << "unavailable (built without libmtmd)"
 #endif
@@ -10929,11 +10966,56 @@ std::string LlamaEngine::inspect_report() const {
 
 bool LlamaEngine::supports_vision() const {
 #if defined(PHOLLAMA_HAS_MTMD)
-    return mtmd_ctx_ != nullptr;
+    std::lock_guard<std::mutex> mm_lock(mtmd_mutex_);
+    return (mtmd_ctx_ != nullptr) || vision_available_;
 #else
     return false;
 #endif
 }
+
+#if defined(PHOLLAMA_HAS_MTMD)
+mtmd_context* LlamaEngine::ensure_mtmd_ctx() const {
+    std::lock_guard<std::mutex> mm_lock(mtmd_mutex_);
+    if (mtmd_ctx_) return mtmd_ctx_;
+    if (!vision_available_) return nullptr;
+
+    std::string cand_mmproj = lazy_mmproj_path_;
+    if (cand_mmproj.empty() && !lazy_vision_model_path_.empty()) {
+        const EmbeddedVisionMaterializeResult mres = materialize_embedded_safetensors_mmproj(
+            lazy_vision_model_path_, opts_.gguf_cache_dir, opts_.use_gguf_cache, opts_.verbose);
+        if (!mres.ok) {
+            throw std::runtime_error("Failed to materialize embedded vision weights: " + mres.error);
+        }
+        cand_mmproj = mres.mmproj_path;
+        if (mres.is_ephemeral) {
+            ephemeral_mmproj_path_ = mres.mmproj_path;
+        }
+    }
+    if (cand_mmproj.empty()) {
+        throw std::runtime_error("No vision projector (mmproj) available for lazy initialization.");
+    }
+
+    mtmd_context_params vparams = mtmd_context_params_default();
+    vparams.use_gpu = vision_use_gpu_;
+    vparams.n_threads = static_cast<int>(std::max<uint32_t>(1u, effective_threads_));
+    if (opts_.image_min_tokens > 0) vparams.image_min_tokens = opts_.image_min_tokens;
+    if (opts_.image_max_tokens > 0) vparams.image_max_tokens = opts_.image_max_tokens;
+    vparams.print_timings = false;
+    vparams.warmup = false;
+
+    mtmd_ctx_ = mtmd_init_from_file(cand_mmproj.c_str(), model_, vparams);
+    if (!mtmd_ctx_) {
+        if (!ephemeral_mmproj_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(ephemeral_mmproj_path_, ec);
+            ephemeral_mmproj_path_.clear();
+        }
+        throw std::runtime_error("Failed to initialize mtmd from '" + cand_mmproj + "'");
+    }
+    resolved_mmproj_path_ = cand_mmproj;
+    return mtmd_ctx_;
+}
+#endif
 
 GenerationResult LlamaEngine::generate_multimodal(
     const std::string& prompt_text,
@@ -10946,7 +11028,8 @@ GenerationResult LlamaEngine::generate_multimodal(
 #if !defined(PHOLLAMA_HAS_MTMD)
     throw std::runtime_error("Multimodal vision support is not enabled in this build (libmtmd unavailable).");
 #else
-    if (!mtmd_ctx_) {
+    mtmd_context* mctx = ensure_mtmd_ctx();
+    if (!mctx) {
         throw std::runtime_error("No vision projector (mmproj) loaded for this model (pass --mmproj or --vision on).");
     }
 
@@ -10974,7 +11057,7 @@ GenerationResult LlamaEngine::generate_multimodal(
 
     mtmd_helper_init_opt hopt = mtmd_helper_init_opt_default();
     for (const auto& m : media) {
-        auto w = mtmd_helper_bitmap_init_from_buf(mtmd_ctx_, m.bytes.data(), m.bytes.size(), false, hopt);
+        auto w = mtmd_helper_bitmap_init_from_buf(mctx, m.bytes.data(), m.bytes.size(), false, hopt);
         if (!w.bitmap) {
             throw std::runtime_error("Failed to decode image/media attachment via libmtmd.");
         }
@@ -11001,13 +11084,13 @@ GenerationResult LlamaEngine::generate_multimodal(
     inp.text_len = prompt_text.size();
     inp.add_special = true;
     inp.parse_special = true;
-    int32_t tok_rc = mtmd_tokenize(mtmd_ctx_, chunks, &inp, bitmaps.data(), bitmaps.size());
+    int32_t tok_rc = mtmd_tokenize(mctx, chunks, &inp, bitmaps.data(), bitmaps.size());
     if (tok_rc != 0) {
         throw std::runtime_error("mtmd_tokenize failed (rc=" + std::to_string(tok_rc) + ").");
     }
 
     const int32_t embd_dim = std::max<int32_t>(1, n_embd_inp_);
-    const bool use_mrope = mtmd_decode_use_mrope(mtmd_ctx_);
+    const bool use_mrope = mtmd_decode_use_mrope(mctx);
     const size_t n_chunks = mtmd_input_chunks_size(chunks);
 
     auto req = std::make_shared<ActiveRequest>();
@@ -11039,7 +11122,7 @@ GenerationResult LlamaEngine::generate_multimodal(
             if (n_toks == 0) continue;
             MultimodalSegment seg;
             seg.is_media = true;
-            seg.use_non_causal = mtmd_decode_use_non_causal(mtmd_ctx_, chunk);
+            seg.use_non_causal = mtmd_decode_use_non_causal(mctx, chunk);
             seg.cell_start = req->prompt.size();
             seg.cell_count = n_toks;
             seg.pos_start = cur_pos;
@@ -11048,11 +11131,11 @@ GenerationResult LlamaEngine::generate_multimodal(
 
             {
                 std::lock_guard<std::mutex> mm_lock(mtmd_mutex_);
-                const int32_t enc_rc = mtmd_encode_chunk(mtmd_ctx_, chunk);
+                const int32_t enc_rc = mtmd_encode_chunk(mctx, chunk);
                 if (enc_rc != 0) {
                     throw std::runtime_error("mtmd_encode_chunk failed (rc=" + std::to_string(enc_rc) + ").");
                 }
-                const float* embd = mtmd_get_output_embd(mtmd_ctx_);
+                const float* embd = mtmd_get_output_embd(mctx);
                 if (!embd) {
                     throw std::runtime_error("mtmd_get_output_embd returned null.");
                 }

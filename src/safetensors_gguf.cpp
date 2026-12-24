@@ -3926,12 +3926,26 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--batch-size 256");
         }
     } else if (is_safetensors_origin && weight_bytes * 100ULL >= total_ram_bytes * 60ULL) {
-        const bool user_moe_strategy = explicit_opts.moe_quant || explicit_opts.cpu_moe ||
-                                       explicit_opts.n_cpu_moe || explicit_opts.moe_cache_mib ||
-                                       explicit_opts.tensor_buft_overrides;
-        if (!user_moe_strategy && (lopts.moe_quant.empty() || lopts.moe_quant == "none")) {
-            lopts.moe_quant = "auto";
-            applied_items.push_back("--moe-quant auto");
+        const bool known_dense = hints.has_moe_info && !hints.is_moe;
+        if (known_dense) {
+            if (!explicit_opts.dense_quant && !hints.is_compact_quant &&
+                non_ple_bytes > uma_fit_budget &&
+                (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
+                const uint64_t est_q8_bytes = (non_ple_bytes * 34ULL) / 64ULL;
+                const uint64_t companion_reserve = (arch == "muse-glimmer") ? (2048ULL << 20) : 0ULL;
+                const uint64_t q8_fit_cap = std::min<uint64_t>(uma_fit_budget, (total_ram_bytes * 65ULL) / 100ULL);
+                const char* auto_dq = (est_q8_bytes + companion_reserve <= q8_fit_cap) ? "q8_0" : "q4_0";
+                lopts.dense_quant = auto_dq;
+                applied_items.push_back(std::string("--dense-quant ") + auto_dq);
+            }
+        } else {
+            const bool user_moe_strategy = explicit_opts.moe_quant || explicit_opts.cpu_moe ||
+                                           explicit_opts.n_cpu_moe || explicit_opts.moe_cache_mib ||
+                                           explicit_opts.tensor_buft_overrides;
+            if (!user_moe_strategy && (lopts.moe_quant.empty() || lopts.moe_quant == "none")) {
+                lopts.moe_quant = "auto";
+                applied_items.push_back("--moe-quant auto");
+            }
         }
         if (!explicit_opts.lazy_mode && lopts.lazy_mode != "on") {
             lopts.lazy_mode = "on";
@@ -4185,9 +4199,46 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers(const UmaDenseBudgetInput& in)
     return out;
 }
 
+namespace {
+
+bool is_safetensors_dflash_config(const JsonValue& cfg, const JsonValue& tcfg) {
+    auto check_obj = [](const JsonValue& obj) -> bool {
+        if (!obj.is_object()) return false;
+        const JsonValue& archs = obj.at_or_null("architectures");
+        if (archs.is_array()) {
+            for (const auto& a : archs.as_array()) {
+                const std::string ar = a.as_string();
+                if (ar.find("MuseGlimmerAssistant") != std::string::npos ||
+                    ar.find("DFlash") != std::string::npos ||
+                    ar.find("DSpark") != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        const std::string mt = ascii_lower(obj.at_or_null("model_type").as_string());
+        if (mt == "dflash" || mt == "dflash2" || mt == "muse_glimmer_assistant" || mt == "dspark") {
+            return true;
+        }
+        const JsonValue& dc = obj.at_or_null("dflash_config");
+        if (dc.is_object() && !dc.as_object().empty()) {
+            return true;
+        }
+        const JsonValue& tl = obj.at_or_null("target_layer_ids");
+        if (tl.is_array() && !tl.as_array().empty()) {
+            return true;
+        }
+        return false;
+    };
+    return check_obj(cfg) || check_obj(tcfg);
+}
+
+} // namespace
+
 ModelMetadata probe_safetensors_metadata(const std::string& path, const std::string& alias) {
     LoadedSourceModel src = load_source_model(path, false);
-    std::string arch = resolve_convert_arch_name(src.config, src.text_config);
+    std::string arch = is_safetensors_dflash_config(src.config, src.text_config)
+        ? std::string("dflash")
+        : resolve_convert_arch_name(src.config, src.text_config);
 
     uint32_t vocab_size = static_cast<uint32_t>(get_hparam_int(src, {"vocab_size"}, 0));
     uint32_t ctx_len = static_cast<uint32_t>(get_hparam_int(src, {"max_position_embeddings", "n_ctx"}, 4096));
@@ -5765,37 +5816,6 @@ std::vector<VirtualTensorPlan> populate_dspark_kv_and_plans(
     };
     append_mxfp4_expert_plans(plans, dspark_experts, kDsparkProjs, 1, dspark_experts.size(), true, moe_quant);
     return plans;
-}
-
-bool is_safetensors_dflash_config(const JsonValue& cfg, const JsonValue& tcfg) {
-    auto check_obj = [](const JsonValue& obj) -> bool {
-        if (!obj.is_object()) return false;
-        const JsonValue& archs = obj.at_or_null("architectures");
-        if (archs.is_array()) {
-            for (const auto& a : archs.as_array()) {
-                const std::string ar = a.as_string();
-                if (ar.find("MuseGlimmerAssistant") != std::string::npos ||
-                    ar.find("DFlash") != std::string::npos ||
-                    ar.find("DSpark") != std::string::npos) {
-                    return true;
-                }
-            }
-        }
-        const std::string mt = ascii_lower(obj.at_or_null("model_type").as_string());
-        if (mt == "dflash" || mt == "dflash2" || mt == "muse_glimmer_assistant" || mt == "dspark") {
-            return true;
-        }
-        const JsonValue& dc = obj.at_or_null("dflash_config");
-        if (dc.is_object() && !dc.as_object().empty()) {
-            return true;
-        }
-        const JsonValue& tl = obj.at_or_null("target_layer_ids");
-        if (tl.is_array() && !tl.as_array().empty()) {
-            return true;
-        }
-        return false;
-    };
-    return check_obj(cfg) || check_obj(tcfg);
 }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)

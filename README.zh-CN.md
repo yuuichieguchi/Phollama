@@ -84,7 +84,7 @@ Phollama serve /path/to/model.gguf --port 11435
 
 服务启动后（默认端口 `11435`），可在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)，或在另一个终端运行 `Phollama chat` 对话（如需无需独立服务的单进程终端对话可运行 `Phollama run /path/to/model.gguf`，查看编程工具接入命令可运行 `Phollama connect`）。在服务所在终端按 `Ctrl+C` 即可停止服务。
 
-**在 16 至 32 GB 内存或外置 SSD 上运行大型 MoE 模型：** 当模型权重超出无交换可用内存/显存时（如 `1x-3x RAM` 的 MoE GGUF、MLX 4-bit SafeTensors 与 `DeepSeek-V4.1-Flash-1214`），Phollama 会自动启用零交换 Direct-I/O 专家流式加载（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）并自动配对同级目录中的 `DFlash2` 草稿模型，无需额外参数；也可搭配加载时量化（`--fast`、`--moe-quant` 或 `--hyper-fast`）：
+**在 16 至 32 GB 内存或外置 SSD 上运行大型 MoE 与稠密模型：** 当模型权重超出无交换可用内存/显存时（如 `1x-3x RAM` 的 MoE GGUF、MLX 4-bit SafeTensors 与 `DeepSeek-V4.1-Flash-1214`），Phollama 会自动启用零交换 Direct-I/O 专家流式加载（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）并自动配对同级目录中的 `DFlash2` 草稿模型，无需额外参数。对于超出无交换 UMA 余量的大型 16-bit 稠密 SafeTensors 模型（如 `Muse-Glimmer-1.5-30B` 与 `gemma-4-31B-it`），也会自动应用 `--dense-quant q8_0` 或 `q4_0` 并自动配对本地 `DFlash-2` 草稿模型。也可搭配加载时量化（`--fast`、`--moe-quant` 或 `--hyper-fast`）：
 
 ```sh
 # 从外置 SSD 零交换自动流式加载（支持 GGUF、SafeTensors 或 MLX 4-bit）

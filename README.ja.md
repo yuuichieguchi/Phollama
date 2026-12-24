@@ -88,8 +88,8 @@ Phollama serve /path/to/model.gguf --port 11435
 サーバーの起動後（既定ポート `11435`）は、ブラウザで [http://127.0.0.1:11435/](http://127.0.0.1:11435/) を開くか、別のターミナルで `Phollama chat` を実行して会話します（サーバーを分けずに単体で対話する場合は `Phollama run /path/to/model.gguf`、コーディングツールの接続設定を表示する場合は `Phollama connect` を使います）。
 サーバーを停止するには、起動したターミナルで `Ctrl+C` を押します。
 
-**16〜32 GB メモリ環境や外付け SSD での大規模 MoE モデル実行：**
-重みがスワップなしの空きメモリを超えるモデル（`1x-3x RAM` の MoE GGUF、MLX 4-bit SafeTensors、`DeepSeek-V4.1-Flash-1214` など）では、追加フラグなしで Direct-I/O エキスパートストリーミング（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）とローカル同階層の `DFlash2` ドラフト自動ペアリングが有効になります。
+**16〜32 GB メモリ環境や外付け SSD での大規模 MoE・Dense モデル実行：**
+重みがスワップなしの空きメモリを超えるモデル（`1x-3x RAM` の MoE GGUF、MLX 4-bit SafeTensors、`DeepSeek-V4.1-Flash-1214` など）では、追加フラグなしで Direct-I/O エキスパートストリーミング（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）とローカル同階層の `DFlash2` ドラフト自動ペアリングが有効になります。また、`Muse-Glimmer-1.5-30B` や `gemma-4-31B-it` のような大規模 16-bit Dense SafeTensors モデルがスワップなしの UMA 空き容量を超える場合は、`--dense-quant q8_0` または `q4_0` とローカルの `DFlash-2` ドラフト自動ペアリングが自動で適用されます。
 読み込み時の量子化（`--fast`、`--moe-quant`、`--hyper-fast`）も併用できます。
 
 ```sh

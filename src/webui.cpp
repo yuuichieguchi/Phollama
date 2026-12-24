@@ -5440,8 +5440,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const memMib = memBytes / (1024 * 1024);
       const memStr = memMib >= 1024 ? (memMib / 1024).toFixed(2) + ' GiB' : Math.round(memMib) + ' MiB';
       const kvHits = Number(eng.total_radix_hits || 0) + Number(eng.total_disk_kv_hits || 0);
-      $('mTps').textContent = tps.toFixed(1) + ' tok/s';
-      $('mPrefill').textContent = prefillTps.toFixed(1) + ' tok/s';
+      $('mTps').textContent = (tps > 0 && tps < 0.1 ? tps.toFixed(2) : tps.toFixed(1)) + ' tok/s';
+      $('mPrefill').textContent = (prefillTps > 0 && prefillTps < 0.1 ? prefillTps.toFixed(2) : prefillTps.toFixed(1)) + ' tok/s';
       $('mSpec').textContent = spec.toFixed(1) + '%';
       $('mRss').textContent = memStr;
       $('kvHitsBadge').textContent = kvHits > 0 ? ('KV hits: ' + kvHits) : '';

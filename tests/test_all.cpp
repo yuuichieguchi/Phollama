@@ -5786,6 +5786,85 @@ void test_smart_load_defaults() {
         CHECK(lo.moe_quant == "none");
         CHECK(lo.context_size == 0);
     }
+    {
+        // 52 GiB 16-bit dense SafeTensors on 32 GiB RAM selects dense_quant="q4_0" (not moe_quant="auto")
+        for (const char* arch : {"muse-glimmer", "gemma4"}) {
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = false;
+            hints.is_compact_quant = false;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 52ULL * kGiB, 32ULL * kGiB, arch, hints);
+            CHECK(tr.applied);
+            CHECK(lo.dense_quant == "q4_0");
+            CHECK(lo.moe_quant == "none");
+            CHECK(lo.cache_type_k == "q8_0");
+            CHECK(lo.cache_type_v == "q8_0");
+            CHECK(lo.n_parallel == 1);
+            CHECK(lo.context_size == 4096);
+        }
+        // 52 GiB 16-bit dense SafeTensors on 64 GiB RAM fits Q8_0 on GPU
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = false;
+            hints.is_compact_quant = false;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 52ULL * kGiB, 64ULL * kGiB, "muse-glimmer", hints);
+            CHECK(tr.applied);
+            CHECK(lo.dense_quant == "q8_0");
+            CHECK(lo.moe_quant == "none");
+        }
+        // Explicit --dense-quant none is respected for large dense SafeTensors
+        {
+            phollama::EngineLoadOptions lo;
+            lo.dense_quant = "none";
+            phollama::ExplicitEngineOptions eo;
+            eo.dense_quant = true;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = false;
+            hints.is_compact_quant = false;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 52ULL * kGiB, 32ULL * kGiB, "muse-glimmer", hints);
+            CHECK(tr.applied);
+            CHECK(lo.dense_quant == "none");
+            CHECK(lo.moe_quant == "none");
+        }
+        // Compact-quant dense SafeTensors (e.g. MLX 4-bit) is never double-quantized
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = false;
+            hints.is_compact_quant = true;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 16ULL * kGiB, 24ULL * kGiB, "muse-glimmer", hints);
+            CHECK(tr.applied);
+            CHECK(lo.dense_quant == "none");
+            CHECK(lo.moe_quant == "none");
+        }
+        // 20 GiB 16-bit dense SafeTensors fitting in 32 GiB UMA stays unquantized without moe_quant="auto"
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = false;
+            hints.is_compact_quant = false;
+            hints.avail_ram_bytes = 28ULL * kGiB;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::SafeTensors, true, 20ULL * kGiB, 32ULL * kGiB, "muse-glimmer", hints);
+            CHECK(tr.applied);
+            CHECK(lo.dense_quant == "none");
+            CHECK(lo.moe_quant == "none");
+        }
+    }
 }
 
 void test_universal_10x_kernels_and_speculative(const std::string& tmp_dir) {
@@ -11034,9 +11113,20 @@ void test_dflash_and_dflash2_e2e_safetensors(const std::string& tmp_dir) {
         sp.max_tokens = 14;
         sp.temperature = 0.0f;
         sp.enable_speculative = true;
-        auto res_greedy = eng.generate(prompt_toks, sp);
+        uint64_t max_inflight_drafted = 0;
+        uint64_t max_inflight_accepted = 0;
+        auto res_greedy = eng.generate(prompt_toks, sp, [&](uint32_t, std::string_view) {
+            auto live_snap = eng.telemetry_snapshot();
+            max_inflight_drafted = std::max(max_inflight_drafted, live_snap.total_drafted_tokens);
+            max_inflight_accepted = std::max(max_inflight_accepted, live_snap.total_accepted_draft_tokens);
+            return true;
+        });
         CHECK(res_greedy.token_ids == baseline_toks);
         CHECK(res_greedy.stats.drafted_tokens > 0);
+        CHECK(max_inflight_drafted > 0);
+        CHECK(max_inflight_accepted <= max_inflight_drafted);
+        CHECK(eng.telemetry_snapshot().total_drafted_tokens == res_greedy.stats.drafted_tokens);
+        CHECK(eng.telemetry_snapshot().total_accepted_draft_tokens == res_greedy.stats.accepted_draft_tokens);
         CHECK(res_greedy.stats.prefill_ms > 0.0);
         CHECK(res_greedy.stats.decode_ms > 0.0);
         CHECK(eng.telemetry_snapshot().last_prefill_tps > 0.0);
@@ -11089,9 +11179,20 @@ void test_dflash_and_dflash2_e2e_safetensors(const std::string& tmp_dir) {
         sp.max_tokens = 14;
         sp.temperature = 0.0f;
         sp.enable_speculative = true;
-        auto res_greedy = eng.generate(prompt_toks, sp);
+        uint64_t max_inflight_drafted = 0;
+        uint64_t max_inflight_accepted = 0;
+        auto res_greedy = eng.generate(prompt_toks, sp, [&](uint32_t, std::string_view) {
+            auto live_snap = eng.telemetry_snapshot();
+            max_inflight_drafted = std::max(max_inflight_drafted, live_snap.total_drafted_tokens);
+            max_inflight_accepted = std::max(max_inflight_accepted, live_snap.total_accepted_draft_tokens);
+            return true;
+        });
         CHECK(res_greedy.token_ids == baseline_toks);
         CHECK(res_greedy.stats.drafted_tokens > 0);
+        CHECK(max_inflight_drafted > 0);
+        CHECK(max_inflight_accepted <= max_inflight_drafted);
+        CHECK(eng.telemetry_snapshot().total_drafted_tokens == res_greedy.stats.drafted_tokens);
+        CHECK(eng.telemetry_snapshot().total_accepted_draft_tokens == res_greedy.stats.accepted_draft_tokens);
         CHECK(res_greedy.stats.prefill_ms > 0.0);
         CHECK(res_greedy.stats.decode_ms > 0.0);
         CHECK(eng.telemetry_snapshot().last_prefill_tps > 0.0);
@@ -11489,6 +11590,47 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
             const std::string resolved_st_pref = phollama::resolve_hyper_fast_companion_draft(
                 fake_st_target, /*allow_pull=*/false, /*verbose=*/false);
             CHECK(resolved_st_pref == fake_assistant);
+
+            // Auxiliary companion drafts (SafeTensors DFlash2 and GGUF dflash) must probe as "dflash"
+            // and be excluded from ModelRegistry::scan_directory and discover_local_models.
+            const std::string scan_dir = tmp_dir + "/scan_filter_aux";
+            const std::string scan_tgt = scan_dir + "/Muse-Glimmer-1.5-30B";
+            const std::string scan_aux_st = scan_dir + "/Muse-Glimmer-1.5-30B-assistant";
+            const std::string scan_aux_gguf = scan_dir + "/companion-dflash2.gguf";
+            std::filesystem::create_directories(scan_tgt);
+            std::filesystem::create_directories(scan_aux_st);
+            {
+                std::ofstream ofs(scan_tgt + "/config.json");
+                ofs << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","text_config":{"num_hidden_layers":52,"hidden_size":6656,"vocab_size":202048}})";
+                std::ofstream sf(scan_tgt + "/model.safetensors", std::ios::binary);
+                sf << "stub";
+            }
+            {
+                std::ofstream ofs(scan_aux_st + "/config.json");
+                ofs << R"({"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dflash_config":{"block_size":16,"target_layer_ids":[1,13,25,37,49]}})";
+                std::ofstream sf(scan_aux_st + "/model.safetensors", std::ios::binary);
+                sf << "stub";
+            }
+            {
+                struct gguf_context* gctx = gguf_init_empty();
+                CHECK(gctx != nullptr);
+                gguf_set_val_str(gctx, "general.architecture", "dflash");
+                gguf_set_val_u32(gctx, "dflash.block_count", 5);
+                gguf_write_to_file(gctx, scan_aux_gguf.c_str(), /*only_meta=*/true);
+                gguf_free(gctx);
+            }
+            CHECK(phollama::probe_model_metadata(scan_aux_st).architecture == "dflash");
+            CHECK(phollama::probe_model_metadata(scan_aux_gguf).architecture == "dflash");
+
+            phollama::ModelRegistry scan_reg(phollama::EngineLoadOptions{}, 1);
+            CHECK(scan_reg.scan_directory(scan_dir, true) == 1);
+            auto reg_list = scan_reg.list_models();
+            CHECK(reg_list.size() == 1);
+            CHECK(reg_list[0].id == "Muse-Glimmer-1.5-30B");
+
+            auto disc_list = phollama::discover_local_models(scan_dir);
+            CHECK(disc_list.size() == 1);
+            CHECK(disc_list[0].name == "Muse-Glimmer-1.5-30B");
 
             if (had_dd) ::setenv("PHOLLAMA_DRAFT_DIR", saved_dd.c_str(), 1);
             else ::unsetenv("PHOLLAMA_DRAFT_DIR");

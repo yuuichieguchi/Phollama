@@ -773,6 +773,49 @@ static void run_all_vision_scheduler_safetensors_tests(const std::string& tmp_di
         }
         std::cout << "  [VisionSchedulerE2E] PASS\n";
     }
+
+    // 4. Lazy vision initialization in default --vision auto mode (zero mmproj allocation on text-only turns).
+    {
+        phollama::EngineLoadOptions auto_opts;
+        auto_opts.n_parallel = 1;
+        auto_opts.context_size = 512;
+        auto_opts.n_batch = 64;
+        auto_opts.n_gpu_layers = 0;
+        auto_opts.enable_mtp = false;
+        auto_opts.spec_ngram = false;
+        auto_opts.enable_prefix_cache = true;
+        auto_opts.vision_mode = "auto";
+        auto_opts.mmproj_path = "";
+        auto_opts.image_min_tokens = 4;
+        auto_opts.image_max_tokens = 16;
+        auto_opts.gguf_cache_dir = vlm_root + "/lazy_auto_cache";
+        fs::create_directories(auto_opts.gguf_cache_dir);
+
+        phollama::LlamaEngine eng_auto(qwen_vlm_dir, auto_opts);
+        CHECK(eng_auto.supports_vision());
+        CHECK(eng_auto.telemetry_snapshot().vision_enabled);
+        CHECK(eng_auto.inspect_report().find("enabled (lazy,") != std::string::npos);
+        CHECK(!fs::exists(auto_opts.gguf_cache_dir + "/mmproj"));
+
+        phollama::SamplingParams sp_txt;
+        sp_txt.max_tokens = 4;
+        sp_txt.temperature = 0.0f;
+        sp_txt.enable_speculative = false;
+        auto r_txt = eng_auto.generate(eng_auto.tokenize("Text only turn.", true), sp_txt);
+        CHECK(!r_txt.token_ids.empty());
+        CHECK(!fs::exists(auto_opts.gguf_cache_dir + "/mmproj"));
+
+        if (have_test_img) {
+            phollama::MediaAttachment img;
+            img.mime_type = "image/jpeg";
+            img.bytes = test_img_bytes;
+            const std::string p_img = std::string(mtmd_default_marker()) + "\nDescribe this image.";
+            const auto r_img = eng_auto.generate_multimodal(p_img, {img}, sp_txt);
+            CHECK(!r_img.token_ids.empty());
+            CHECK(fs::exists(auto_opts.gguf_cache_dir + "/mmproj"));
+        }
+        std::cout << "  [LazyVisionAuto] PASS\n";
+    }
 #else
     (void)tmp_dir;
     (void)phollama_bin;

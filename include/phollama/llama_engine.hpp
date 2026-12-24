@@ -373,11 +373,14 @@ private:
     std::vector<ggml_backend_dev_t> gpu_devices_storage_;
     std::vector<ggml_backend_dev_t> prefill_devices_storage_;
     std::vector<float> tensor_split_storage_;
-    std::string resolved_mmproj_path_;
-    std::string ephemeral_mmproj_path_;
+    mutable std::string resolved_mmproj_path_;
+    mutable std::string ephemeral_mmproj_path_;
     std::string vision_source_ = "none"; // "external_mmproj", "embedded_safetensors", "none"
     std::string vision_projector_type_;
     bool vision_use_gpu_ = true;
+    bool vision_available_ = false;
+    std::string lazy_mmproj_path_;
+    std::string lazy_vision_model_path_;
     int32_t active_gpu_count_ = 0;
     llama_model* prefill_model_ = nullptr;
     mutable llama_context* prefill_ctx_ = nullptr;
@@ -391,6 +394,7 @@ private:
     size_t moe_coactivation_seeded_ = 0;
 
 #if defined(PHOLLAMA_HAS_MTMD)
+    mtmd_context* ensure_mtmd_ctx() const;
     mutable mtmd_context* mtmd_ctx_ = nullptr;
 #endif
     mutable std::mutex mtmd_mutex_;

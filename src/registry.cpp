@@ -33,6 +33,10 @@ std::string path_basename(const std::string& path) {
     return (slash == std::string::npos) ? path : path.substr(slash + 1);
 }
 
+bool is_auxiliary_companion_arch(std::string_view arch) {
+    return arch == "dflash" || arch == "clip";
+}
+
 std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& path,
                                                           const ModelMetadata& meta,
                                                           const EngineLoadOptions& base_opts,
@@ -351,6 +355,10 @@ size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive
         } catch (...) {
         }
         try {
+            ModelMetadata probed = probe_model_metadata(f, "");
+            if (is_auxiliary_companion_arch(probed.architecture)) {
+                continue;
+            }
             register_model(f, "", false);
             ++added;
         } catch (...) {

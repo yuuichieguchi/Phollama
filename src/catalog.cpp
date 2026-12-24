@@ -1,4 +1,5 @@
 #include "phollama/catalog.hpp"
+#include "phollama/engine.hpp"
 #include "phollama/storage_config.hpp"
 
 #include <algorithm>
@@ -677,12 +678,30 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
   };
   std::map<std::string, SplitGroup> split_groups;
 
+  auto is_auxiliary_model_path = [&](const std::string& p) -> bool {
+    try {
+      const ModelMetadata meta = probe_model_metadata(p);
+      return meta.architecture == "dflash" || meta.architecture == "clip";
+    } catch (...) {
+      return false;
+    }
+  };
+
   for (auto it = std::filesystem::recursive_directory_iterator(
            models_dir, std::filesystem::directory_options::skip_permission_denied, ec);
        !ec && it != std::filesystem::recursive_directory_iterator();
        it.increment(ec)) {
     if (it->is_directory(ec)) {
+      const std::string fname = it->path().filename().string();
+      if (!fname.empty() && fname[0] == '.') {
+        it.disable_recursion_pending();
+        continue;
+      }
       if (is_hf_st_dir(it->path())) {
+        if (is_auxiliary_model_path(it->path().string())) {
+          it.disable_recursion_pending();
+          continue;
+        }
         uint64_t sum_bytes = 0;
         std::error_code dec;
         for (auto dit = std::filesystem::directory_iterator(
@@ -719,6 +738,9 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
         }
         continue;
       }
+      if (is_auxiliary_model_path(it->path().string())) {
+        continue;
+      }
       LocalModelInfo info;
       info.name = it->path().filename().string();
       info.path = it->path().string();
@@ -731,6 +753,7 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
   for (auto& [gkey, grp] : split_groups) {
     (void)gkey;
     if (grp.primary_path.empty()) continue;
+    if (is_auxiliary_model_path(grp.primary_path)) continue;
     LocalModelInfo info;
     info.name = std::filesystem::path(grp.primary_path).filename().string();
     info.path = std::move(grp.primary_path);
