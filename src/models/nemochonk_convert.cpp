@@ -1,6 +1,7 @@
 #include "convert_profile_internal.hpp"
 #include "phollama/safetensors_gguf.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace phollama {

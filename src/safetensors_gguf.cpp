@@ -3864,7 +3864,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 : (512ULL << 20);
             cap_b = std::min(cap_b, avail_cap_b);
         }
-        cap_b = std::min({cap_b, (total_ram_bytes * 58ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
+        cap_b = std::min<uint64_t>({cap_b, (total_ram_bytes * 58ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
         const size_t rounded_mib = static_cast<size_t>((cap_b / (256ULL << 20)) * 256ULL);
         return std::max<size_t>(512u, rounded_mib);
     };
