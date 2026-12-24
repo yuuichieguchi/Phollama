@@ -5818,6 +5818,11 @@ void LlamaEngine::scheduler_loop() const {
             r.params.spec_n_draft < 0 && !r.params.spec_ngram_override && !has_env_max_draft) {
             wanted = std::min<uint32_t>(wanted, 1u);
         }
+        if ((moe_offload_active_ || effective_moe_cache_bytes_ > 0 || llama_has_ext_moe_cache(ctx_)) &&
+            mtp_ctx_ == nullptr && draft_ctx_ == nullptr &&
+            r.params.spec_n_draft < 0 && !opts_.spec_draft_max_explicit) {
+            wanted = std::min<uint32_t>(wanted, 6u);
+        }
         if (draft_is_dflash_family_) {
             const uint32_t ds_cap = dspark_sample_from_anchor_ ? dspark_block_size_ : std::max<uint32_t>(1u, dspark_block_size_ - 1u);
             wanted = std::min<uint32_t>(wanted, ds_cap);

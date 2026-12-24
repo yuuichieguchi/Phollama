@@ -16,6 +16,21 @@ The recorder starts `Phollama serve --tui` and `Phollama chat`. Check that each 
 
 The tables below cover different workloads, models and cache states. Keep these measurements separate from release results. The Web UI demo is a recording of two browser prompts.
 
+## 0. Phollama v0.17.0 vs. Magnitude 0.3.50 & Phollama v0.16.0 (Apple M1 Pro 32 GiB / 16 GiB UMA Budget, External USB SSD)
+
+Hardware & storage: Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache.
+Workload: genuinely cold 3-turn English conversational + Python `heapq` + cross-turn reasoning prompts via `Phollama serve --tui` + `Phollama chat` (`scripts/demo/record.py`). See [Benchmarks.md](../Benchmarks.md) for full per-turn metrics, formal verification scope, and reproduction commands.
+
+| Model (Exact On-Disk Weights) | Memory Budget | Phollama v0.16.0 | Magnitude 0.3.50 | Phollama v0.17.0 | Speedup vs Magnitude | Peak RSS (v0.17.0 vs Magnitude) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2` | 32 GB native | Load FAIL | `12.01 tok/s` | **`22.09 tok/s`** | **1.84x** | `20.25 GiB` vs `16.05 GiB` (`Swap +0`) |
+| `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2` | 16 GiB cap (`4K ctx`) | Load FAIL | `10.42 tok/s` | **`15.64 tok/s`** | **1.50x** | **`8.95 GiB`** vs `16.33 GiB` |
+| `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2` | 16 GiB cap (`32K ctx`) | Load FAIL | `10.42 tok/s` (default ctx) | **`14.78 tok/s`** | **1.42x** | **`7.28 GiB`** vs `16.33 GiB` (`Swap +0`) |
+| `Nemotron-30B-A3B-FiskQ-MXFP4` GGUF (`17.1 GB`) | 32 GB native | `30.98 tok/s` | `18.43 tok/s` | **`32.50 tok/s`** | **1.76x** | `19.28 GiB` vs `19.37 GiB` (`Swap +0`) |
+| `Nemotron-30B-A3B-FiskQ-MXFP4` GGUF (`17.1 GB`) | 16 GiB cap (`4K ctx`) | `17.10 tok/s` (Swap `+2,452 MiB`) | `8.98 tok/s` | **`13.38 tok/s`** | **1.49x** | **`9.87 GiB`** vs `17.84 GiB` (`Swap +0`) |
+| `Nemotron-30B-A3B-MLX-4bit` SafeTensors (`17.8 GB`) | 32 GB native | Load FAIL | Unsupported | **`45.29 tok/s`** | **2.46x vs Mag GGUF** | `21.41 GiB` (desktop OS swap `+2,888 MiB`) |
+| `Nemotron-30B-A3B-MLX-4bit` SafeTensors (`17.8 GB`) | 16 GiB cap (`4K ctx`) | Load FAIL | Unsupported | **`9.07 tok/s`** | **1.01x vs Mag GGUF** | **`10.33 GiB`** vs `17.84 GiB` |
+
 ## 1. Phollama vs. Strata (Apple M1 Pro 32 GiB, External USB SSD)
 
 ### 1a. `Qwen4-35B-A3B` Cold 3-Turn Chat (vs. Strata `v0.2.34`)

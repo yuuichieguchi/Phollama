@@ -894,7 +894,7 @@ def main() -> int:
         cap_thread.start()
 
         stats_re = re.compile(
-            r"prefill\s+([0-9.]+)\s*(ms|s)\s*\|\s*cached\s+([^|]+)\|\s*decode\s+([0-9.]+)\s+tok/s[^|]*(?:\|\s*[^|]*\|\s*spec\s+\d+/\d+\s+\(([0-9.]+)%\))?"
+            r"prefill\s+([0-9.]+)\s*(ms|s)\s*\|\s*cached\s+([^|]+)\|\s*decode\s+([0-9.]+)\s*tok/s[^|]*(?:\|\s*[^|]*\|\s*spec\s+\d+/\d+\s+\(([0-9.]+)%\))?"
         )
 
         def join_wrapped_rows(raw_rows: list[str], cols: int) -> str:
@@ -905,7 +905,7 @@ def main() -> int:
                 nxt = raw_rows[j + 1].strip()
                 if not nxt:
                     continue
-                if len(raw_rows[j]) >= cols:
+                if len(raw_rows[j]) >= cols and not raw_rows[j + 1][:1].isspace():
                     parts.append(nxt)
                 else:
                     parts.append(" " + nxt)

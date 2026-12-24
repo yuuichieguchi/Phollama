@@ -3813,13 +3813,20 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         ? (total_ram_bytes - os_and_kv_reserve)
         : (total_ram_bytes / 2ULL);
     if (hints.avail_ram_bytes > 0) {
-        const uint64_t avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
-            ? (512ULL * 1024ULL * 1024ULL)
-            : (1536ULL * 1024ULL * 1024ULL);
-        const uint64_t avail_budget = (hints.avail_ram_bytes > avail_reserve)
-            ? (hints.avail_ram_bytes - avail_reserve)
-            : (hints.avail_ram_bytes / 2ULL);
-        uma_fit_budget = std::min(uma_fit_budget, avail_budget);
+        const bool mmap_gguf_reclaimable_fit =
+            !is_safetensors_origin &&
+            (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+            (non_ple_bytes + (10ULL << 30) <= total_ram_bytes) &&
+            (hints.avail_ram_bytes * 4ULL >= non_ple_bytes * 3ULL);
+        if (!mmap_gguf_reclaimable_fit) {
+            const uint64_t avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
+                ? (512ULL * 1024ULL * 1024ULL)
+                : (1536ULL * 1024ULL * 1024ULL);
+            const uint64_t avail_budget = (hints.avail_ram_bytes > avail_reserve)
+                ? (hints.avail_ram_bytes - avail_reserve)
+                : (hints.avail_ram_bytes / 2ULL);
+            uma_fit_budget = std::min(uma_fit_budget, avail_budget);
+        }
     }
 
     const bool profile_ext_moe =
