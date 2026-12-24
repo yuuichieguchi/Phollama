@@ -317,6 +317,21 @@ private:
         uint32_t spec_baseline_probes_left = 0;
         uint32_t spec_pause_remaining = 0;
         uint32_t spec_pause_length = 24;
+        std::array<double, 16> dflash_depth_acc_ema = {
+            0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
+            0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+        };
+        double dflash_draft_ms_ema = 0.0;
+        double dflash_t0_ms_ema = 0.0;
+        double dflash_c_rel_ema = 0.0;
+        double dflash_tau = 0.0;
+        uint32_t dflash_opt_depth = 0;
+        uint32_t dflash_last_all_accepted = 0;
+        double dflash_obs_low_m = 0.0;
+        double dflash_obs_low_ms = 0.0;
+        double dflash_obs_high_m = 0.0;
+        double dflash_obs_high_ms = 0.0;
+        double dflash_last_propose_ms = 0.0;
         size_t mtp_deferred_start_pos = 0;
         std::vector<uint32_t> mtp_deferred_toks;
         std::vector<float> mtp_deferred_h;
@@ -354,6 +369,7 @@ private:
     bool draft_is_dflash_family_ = false;
     bool draft_is_dspark_ = false;
     bool draft_is_dflash2_ = false;
+    bool ple_stream_active_ = false;
     bool dflash_causal_attn_ = false;
     int32_t dflash2_selector_top_k_ = 0;
     bool dspark_sample_from_anchor_ = true;

@@ -32,6 +32,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "posix_compat.hpp"
 #include <filesystem>
 #if !defined(_WIN32)
@@ -6754,6 +6757,15 @@ void repack_mlx_affine4_to_q4_1(const uint8_t* packed_u32,
                 uint8_t* blk = dr + b * 20;
                 std::memcpy(blk + 0, &d, 2);
                 std::memcpy(blk + 2, &m, 2);
+#if defined(__ARM_NEON)
+                const uint8x16_t raw = vld1q_u8(pr + b * 16);
+                const uint8x16_t lo_n = vandq_u8(raw, vdupq_n_u8(0x0Fu));
+                const uint8x16_t hi_n = vshrq_n_u8(raw, 4);
+                const uint8x16_t exp_lo = vzip1q_u8(lo_n, hi_n);
+                const uint8x16_t exp_hi = vzip2q_u8(lo_n, hi_n);
+                const uint8x16_t qs_vec = vsliq_n_u8(exp_lo, exp_hi, 4);
+                vst1q_u8(blk + 4, qs_vec);
+#else
                 uint32_t w[4];
                 std::memcpy(w, pr + b * 16, 16);
                 uint8_t* qs = blk + 4;
@@ -6767,6 +6779,7 @@ void repack_mlx_affine4_to_q4_1(const uint8_t* packed_u32,
                     const uint8_t hi = static_cast<uint8_t>((w[3] >> (j * 4)) & 0xFu);
                     qs[8 + j] = static_cast<uint8_t>(lo | (hi << 4));
                 }
+#endif
             }
         }
     };

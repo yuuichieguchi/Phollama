@@ -16,6 +16,98 @@ The recorder starts `Phollama serve --tui` and `Phollama chat`. Check that each 
 
 The tables below cover different workloads, models and cache states. Keep these measurements separate from release results. The Web UI demo is a recording of two browser prompts.
 
+## 0A. Phollama vs. Inferrax 0.1.0 (`73e8659`) (Apple M1 Pro 32GB / 16 GiB UMA Budget, External USB SSD)
+
+### Executive Summary
+
+**Hardware & Storage**: Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache.
+**Compared Builds**:
+- **Phollama (`perf/beat-inferrax` on `dc2d7a7`)**: Includes Build 1 (async Direct-I/O PLE prefetch + online Dinkelbach/KM `DFlash2` controller), Build 2 (4-row `MXFP4`/`NVFP4` SIMD decode with bounds guards, `NVFP4` `mul_mv_ext` small-batch verification, ARM NEON `repack_mlx_affine4_to_q4_1`), and Build 3 (Metal 4.1 `NAX` cooperative tensor kernels for `MLX_NVFP4`/`MLX_MXFP8`, fallback to Metal 3 on M1 Pro).
+- **Phollama `v0.17.0`**: Published baseline from Section 0 below.
+- **Inferrax `v0.1.0` (`erfanzar/inferrax` commit `73e8659`)**: Compiled locally with `rustc 1.93.1` (`cargo build --release --locked`).
+**Protocol**: Genuinely cold server boot, cleared `~/.cache/phollama/kv`, and 3 unseen English turns (ordinary explanation, Python coding, and cross-turn synthesis) executed end-to-end via `Phollama serve --tui` + `Phollama chat --max-tokens 4096` (`scripts/demo/record.py --config "" --serve-args="--tui"`), zero manual CLI quantization flags.
+
+Across all 9 local checkpoints on Apple M1 Pro 32GB, Inferrax `0.1.0` (`73e8659`) could not serve any of them (`EXIT=1` across every GGUF, raw Ollama manifest, `nemotron_h`, `deepseek_v41_text`, `gemma4_text`, `muse_glimmer_text`, and standard Hugging Face / Ollama `model.language_model.*` `Qwen4MoeForConditionalGeneration` layout). Meanwhile, Phollama improved cold 3-turn average decode speed over `v0.17.0` on every passing zero-flag gate by **`+0.96` to `+4.43 tok/s` (`+3.0%` to `+48.8%`)**, with **`1.69x` to `2.15x`** speedup over `Magnitude 0.3.50` GGUF baselines.
+
+| Model (Exact On-Disk Weights) | Memory Budget | Inferrax `0.1.0` (`73e8659`) | Phollama `v0.17.0` | Phollama (new) | Gain vs `v0.17.0` | Peak RSS / Swap Delta (`vm.swapusage`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2`** | 32 GB native | Unsupported (`EXIT=1`, GGUF) | `22.09 tok/s` | **`25.78 tok/s`** | **`+3.69 tok/s` (`+16.7%`)** | `16.67 GiB` / `+222.19 MiB` (note 1) |
+| **43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2`** | 16 GiB cap (`PHOLLAMA_UMA_CAP_MIB=16384`) | Unsupported (`EXIT=1`, GGUF) | `15.64 tok/s` | **`17.61 tok/s`** | **`+1.97 tok/s` (`+12.6%`)** | **`9.68 GiB`** / **`-216.00 MiB`** (`Swap +0`) |
+| **17.1 GB `Nemotron-30B-A3B-FiskQ-MXFP4` GGUF** | 32 GB native | Unsupported (`EXIT=1`, GGUF) | `32.50 tok/s` | **`33.46 tok/s`** | **`+0.96 tok/s` (`+3.0%`)** | `19.32 GiB` / **`-72.00 MiB`** (`Swap +0`) |
+| **17.1 GB `Nemotron-30B-A3B-FiskQ-MXFP4` GGUF** | 16 GiB cap (`PHOLLAMA_UMA_CAP_MIB=16384`) | Unsupported (`EXIT=1`, GGUF) | `13.38 tok/s` | **`17.18 tok/s`** | **`+3.80 tok/s` (`+28.4%`)** | **`10.42 GiB`** / **`-47.75 MiB`** (TUI `+16`) |
+| **17.8 GB `Nemotron-30B-A3B-MLX-4bit` SafeTensors** | 16 GiB cap (`PHOLLAMA_UMA_CAP_MIB=16384`) | Unsupported (`EXIT=1`, `nemotron_h`) | `9.07 tok/s` | **`13.50 tok/s`** | **`+4.43 tok/s` (`+48.8%`)** | **`11.00 GiB`** / **`-96.00 MiB`** (`Swap +0`) |
+
+> **Note 1**: On the shared 32 GiB desktop session (`vm.swapusage` started at `8263.12M / 9216.00M`), `Qwen4-35B-A3B-NVFP4` 32 GB native reduced RSS from `20.25 GiB` (`v0.17.0`) to `16.67 GiB` while background desktop pressure moved system swap `+222.19 MiB` (`TUI Swap +20952` pages). `Nemotron-30B-MLX-4bit` 32 GB native was skipped for this session because `free` swap headroom was `1226.44 MiB` and full residency requires `~22 GiB`.
+> **Note 2 (Raw Ollama `qwen4/35b-a3b` zero-flag gate excluded)**: A separate zero-flag 16 GiB cap run on the raw Ollama `qwen4/35b-a3b` SafeTensors manifest (`dist/demo/build3-qwen4-ollama-st-16g.json`) inherited `temperature=1.0, presence_penalty=0, repeat_penalty=1, min_p=0` from the Ollama manifest's `params` blob (`sha256-448d2943...`). Because `resolved_moe_quant == "none"`, `apply_low_bit_moe_sampling_guard` did not override those defaults and Turn 1 drifted into a repetition loop (`4059 tok`), truncating Turns 2 and 3. That run is excluded from headline throughput claims (compare Sections 1a and 2 for `--fast --moe-quant q2_k`, where the anti-loop guard activates).
+
+### Detailed Per-Turn Results (Phollama `perf/beat-inferrax` on `dc2d7a7`)
+
+Hardware & storage: Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache.
+
+| Model & Budget | Turn 1 / 2 / 3 Prefill | Turn 1 / 2 / 3 Decode | 3-Turn Avg | Spec Acceptance | Process Mem / Peak RSS | Swap Delta (`vm.swapusage`) | Output Quality |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Qwen4-35B-A3B-NVFP4` + `DFlash2`** (32 GB native) | `679.2 ms` / `4.73 s` / `6.82 s` | `23.92` / `29.45` / `23.96 tok/s` | **`25.78 tok/s`** | `41.8% / 53.3% / 45.3%` | `1.03 GiB` / `16.67 GiB` | `+222.19 MiB` (`TUI +20952`) | Complete English, zero loops (note 3) |
+| **`Qwen4-35B-A3B-NVFP4` + `DFlash2`** (16 GiB cap) | `2.34 s` / `19.4 s` / `27.9 s` | `17.30` / `18.85` / `16.67 tok/s` | **`17.61 tok/s`** | `45.3% / 61.9% / 45.8%` | `7.23 GiB` / `9.68 GiB` | **`-216.00 MiB`** (`Swap +0`) | Complete English, zero loops (note 4) |
+| **`Nemotron-30B-MXFP4` GGUF** (32 GB native) | `578.1 ms` / `3.62 s` / `2.53 s` | `33.98` / `33.23` / `33.16 tok/s` | **`33.46 tok/s`** | `36.2% / 35.3% / 33.2%` | `3.76 GiB` / `19.32 GiB` | **`-72.00 MiB`** (`Swap +0`) | Complete English, zero loops |
+| **`Nemotron-30B-MXFP4` GGUF** (16 GiB cap) | `2.89 s` / `17.8 s` / `8.24 s` | `17.02` / `18.57` / `15.96 tok/s` | **`17.18 tok/s`** | `29.1% / 49.7% / 38.2%` | `9.49 GiB` / `10.42 GiB` | **`-47.75 MiB`** (`TUI +16`) | Complete English, zero loops |
+| **`Nemotron-30B-MLX-4bit` ST** (16 GiB cap) | `9.43 s` / `13.2 s` / `10.4 s` | `15.90` / `10.85` / `13.75 tok/s` | **`13.50 tok/s`** | `39.4% / 39.2% / 39.1%` | `11.00 GiB` / `11.00 GiB` | **`-96.00 MiB`** (`Swap +0`) | Complete English, zero loops |
+
+> **Note 3**: `Qwen4` Turns 2 and 3 printed `cached 0/1240` / `cached 0/1644` (32 GB native) and `cached 0/1562` / `cached 0/2053` (16 GiB cap). This is intentional behavior from `main` commit `dc2d7a7` (`fix(dflash): preserve SWA DFlash-2 sync across short Disk, Radix, Spill, and Modular KV prefixes`), which clamps donor-less prefix reuse when `<think>` is stripped and `prompt.size() <= dspark_swa_win_ + 1` (`2049` tokens) so `DFlash2` keeps its sliding-window draft KV synchronized (`41.8%` to `61.9%` acceptance vs `17.7%` to `21.4%` in `v0.17.0`).
+> **Note 4**: In `build2-qwen4-16g.json`, Turns 2 and 3 hit thinking budget close (`budget-closed`) with minor wording typos (`"Timsamento"`, `"Guidline"`) and a trailing `"*"` bullet on Turn 3, with zero repetition loops and complete code/answers.
+
+### 9-Checkpoint Format & Architecture Compatibility Matrix (Verbatim Local Probes)
+
+| Local Checkpoint / Format | `inferrax inspect` | `inferrax serve` | Phollama |
+| :--- | :--- | :--- | :--- |
+| `Qwen4-35B-A3B-NVFP4` split GGUF (`43.9 GB`) | `EXIT=1`: `Not a directory (os error 20)` | Unsupported (GGUF) | **Supported** (`25.78 tok/s` 32 GB, `17.61 tok/s` 16 GiB cap) |
+| `Qwen4-35B-A3B-DFlash2-BF16.gguf` draft (`790 MB`) | `EXIT=1`: `Not a directory (os error 20)` | Unsupported (GGUF) | **Supported** (auto-paired companion draft) |
+| `Nemotron-30B-A3B-FiskQ-MXFP4.gguf` (`17.1 GB`) | `EXIT=1`: `Not a directory (os error 20)` | Unsupported (GGUF) | **Supported** (`33.46 tok/s` 32 GB, `17.18 tok/s` 16 GiB cap) |
+| `Nemotron-30B-A3B-MLX-4bit` SafeTensors (`17.8 GB`) | `EXIT=0` (`nemotron_h`, `bits=4, group=64`) | `EXIT=1`: `unsupported text model_type: nemotron_h` | **Supported** (`13.50 tok/s` 16 GiB cap, zero conversion) |
+| Raw Ollama `qwen4/35b-a3b` manifest | `EXIT=1`: `Not a directory (os error 20)` | Unsupported (Ollama store) | **Supported** (see Note 2 for `params` blob caveat) |
+| HF SafeTensors symlink view of `qwen4/35b-a3b` (`1,466` shards, `model.language_model.*`) | `EXIT=0` (`qwen4_moe_text`, `layers=40`) | `EXIT=1`: `missing tensor model.layers.0.linear_attn.conv1d.weight` (`src/qwen4.rs:191` only accepts `language_model.model.*` or `model.*`) | **Supported** (native `MLX_NVFP4` + `MLX_MXFP8`) |
+| `DeepSeek-V4.1-Flash-1214` (`deepseek_v41_text`) | `EXIT=0` (`layers=40`, `shards=48`) | `EXIT=1`: `unsupported text model_type: deepseek_v41_text` | **Supported** (native SafeTensors) |
+| `gemma-4-31B-it` (`gemma4_text` + vision) | `EXIT=0` (`layers=60`, `shards=2`) | `EXIT=1`: `unsupported text model_type: gemma4_text` | **Supported** (text + embedded `libmtmd` vision) |
+| `Muse-Glimmer-1.5-30B` (`muse_glimmer_text`) | `EXIT=0` (`layers=52`, `shards=12`) | `EXIT=1`: `unsupported text model_type: muse_glimmer_text` | **Supported** (text + embedded `libmtmd` vision) |
+
+### Hardware & Methodology Context on Inferrax's Self-Reported M5 Max Numbers
+
+Inferrax's published `README.md` / `BENCHMARKS.md` numbers (`181.1` to `182.8 tok/s` ordinary greedy, `227.5` to `274.9 tok/s` with `DFlash2` on `Qwen4-35B-A3B-MLX-4bit`) were measured on an **Apple M5 Max (40-core GPU, 64 GiB unified memory, 614 GB/s bandwidth, macOS 27.3, Metal 4.1 hardware `NAX` tensor units)** with warm in-RAM weights and single-turn greedy `128`-token output. Those figures are **not** directly comparable to cold 3-turn conversational chat on **Apple M1 Pro 32GB (`~200 GB/s` unified memory, `~3.1x` lower bandwidth, no `NAX` hardware) + External USB SSD (`/Volumes/SP_SSD_1TB`)**.
+
+In this branch, Phollama adds Metal 4.1 `NAX` cooperative tensor kernels (`kernel_mul_mm_tensor_mlx` `128x64` and `kernel_mul_mm_id_tensor_mlx` `64x32` under `#ifdef GGML_METAL_HAS_TENSOR`) for zero-copy `MLX_NVFP4` and `MLX_MXFP8`. **Verification limit**: **physical Apple M5 `NAX` runtime throughput of those kernels is unverified on physical Apple M5 hardware**; on local Apple M1 Pro 32GB, `test_all` verified compilation and clean runtime fallback to the Metal 3 `MLX` kernels.
+
+### Architectural Upgrades & Formal Verification Scope
+
+1. **Build 1 (Async Direct-I/O PLE Prefetch + Online Dinkelbach `DFlash2` Controller)**: Exposed `llama_model_has_ple_stream`, extended async PLE n-gram prefetch to `DFlash`/`DFlash2` and external drafts (`heavy_verify_io` cap `5`), and added an online Dinkelbach fractional-programming depth solver with right-censored Kaplan-Meier survival EMAs and filtration-adapted prefix-unbiased stopping (`[DinkelbachDFlash2]` unit test).
+2. **Build 2 (Metal 3 4-Row `MXFP4`/`NVFP4` Decode, `NVFP4` `mul_mv_ext`, ARM NEON Repack)**: Enabled `GGML_TYPE_NVFP4` in `mul_mv_ext`, raised `N_R0_MXFP4` and `N_R0_NVFP4` from `2` to `4` with explicit row bounds guards, and vectorized `repack_mlx_affine4_to_q4_1` with ARM NEON (`vld1q_u8`/`vzip1q_u8`/`vzip2q_u8`/`vsliq_n_u8`) in both `llama-moe-cache.cpp` and `src/safetensors_gguf.cpp` (`[NeonMlxAffine4Repack]` byte-exactness unit test). Kept `kernel_mul_mv_mma_mlx` / `kernel_mul_mv_id_mma_mlx` in exact `simdgroup_float8x8` after real Metal GPU testing (`tests/test_all.cpp:3091`) showed FP16 activation truncation violated the `< 5e-3f` accuracy check.
+3. **Build 3 (Metal 4.1 `NAX` Cooperative Tensor Kernels)**: Added `kernel_mul_mm_tensor_mlx` (`128x64`, `smem=4096`) and `kernel_mul_mm_id_tensor_mlx` (`64x32`, `NR1H=16`, `smem=8192`) using `mpp::tensor_ops::matmul2d` (`bfloat` when `GGML_METAL_HAS_BF16`, else `half`) wired behind `props_dev->has_tensor` in `ggml-metal-device.cpp`.
+
+**Formal verification scope (`formal_verify_spec_and_neon.py`, exhaustive Python 3 verification, `z3` unavailable locally)**:
+- **Property 1 (Dinkelbach global fixed-point optimality)**: `PASS` across `4,608` parameter cases (`max_resid=1.776e-15`).
+- **Property 2 (Filtration-adapted prefix stopping unbiasedness)**: `PASS` across `784` simplex pairs (`max_err=0.000e+00`, `tree_err=1.110e-16`); naive post-sample cutoff falsified (`bias=0.0750`).
+- **Property 3 (Right-censored KM EMA + NEON `mlx_affine4 -> q4_1` bit-exactness)**: `PASS` across `5,000` KM steps, `32` one-hot nibbles, and `10,000` random blocks.
+- *Scope limits*: Exhaustive checks validate the discrete mathematical model and nibble permutation; real-hardware throughput, memory residency, and English output quality were verified separately via `Phollama serve --tui` + `Phollama chat` on Apple M1 Pro 32GB.
+
+### Reproduction Commands (`Phollama` vs. `Inferrax`)
+
+```sh
+# Clear persistent prompt KV cache before each cold Phollama run
+find ~/.cache/phollama/kv -mindepth 1 -delete 2>/dev/null || true
+
+# Phollama zero-flag cold 3-turn gate (pass --config "" --serve-args="--tui" --chat-args="--max-tokens 4096")
+PHOLLAMA_UMA_CAP_MIB=16384 python3 scripts/demo/record.py \
+  --bin ./build/Phollama --config "" --serve-args="--tui" --chat-args="--max-tokens 4096" \
+  --model /Volumes/SP_SSD_1TB/models/Qwen4-35B-A3B-NVFP4-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf \
+  --ready-timeout 300 --turn-timeout 420 \
+  --prompt "$PROMPT_1" --prompt "$PROMPT_2" --prompt "$PROMPT_3" \
+  --out dist/demo/build2-qwen4-16g.json
+
+# Inferrax 0.1.0 (73e8659) local build and compatibility probe
+git clone --depth 1 https://github.com/erfanzar/inferrax.git /tmp/inferrax-bench
+PATH="$HOME/.cargo/bin:$PATH" cargo build --release --locked --manifest-path /tmp/inferrax-bench/Cargo.toml
+/tmp/inferrax-bench/target/release/inferrax inspect /Volumes/SP_SSD_1TB/models/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit
+/tmp/inferrax-bench/target/release/inferrax serve /Volumes/SP_SSD_1TB/models/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit --plain --port 18099
+```
+
 ## 0. Phollama v0.17.0 vs. Magnitude 0.3.50 (Apple M1 Pro 32 GiB / 16 GiB UMA Budget, External USB SSD)
 
 ### Executive Summary

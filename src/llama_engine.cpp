@@ -2547,8 +2547,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 draft_n_batch_ = std::min(llama_n_batch(draft_ctx_), llama_n_ubatch(draft_ctx_));
                 draft_n_ctx_per_slot_ = d_per_slot;
                 llama_set_abort_callback(draft_ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
+                ple_stream_active_ = (model_ != nullptr) && llama_model_has_ple_stream(model_);
 
                 if (draft_is_dflash_family_) {
+                    const bool heavy_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
                     char meta_buf[32] = {};
                     dspark_block_size_ = draft_is_dspark_ ? 5u : 16u;
                     if (llama_model_meta_val_str(draft_model_, "dflash.block_size", meta_buf, sizeof(meta_buf)) >= 0) {
@@ -2557,7 +2559,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     }
                     if (!draft_is_dspark_ && !opts_.spec_draft_max_explicit) {
                         if (draft_is_dflash2_) {
-                            const uint32_t dflash2_cap = (moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 4u : 7u;
+                            const uint32_t dflash2_cap = heavy_verify_io ? 5u : 7u;
                             opts_.spec_draft_max = std::min<uint32_t>(dflash2_cap, std::max<uint32_t>(1u, dspark_block_size_ - 1u));
                         } else if (dspark_block_size_ > 13u) {
                             opts_.spec_draft_max = dspark_block_size_ - 1u;
@@ -5250,6 +5252,10 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
         std::uniform_real_distribution<double> udist(0.0, 1.0);
 
         int32_t predecessor = 0;
+        float cum_surv = 1.0f;
+        const float default_tau = (sl.dflash_tau > 0.0)
+            ? static_cast<float>(sl.dflash_tau)
+            : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_) ? 0.24f : 0.15f);
         for (uint32_t i = 1; i < n_block && proposals.size() < n_draft; ++i) {
             const float* row = llama_get_embeddings_nextn_ith(draft_ctx_, blk_bidxs[i]);
             if (!row) break;
@@ -5257,7 +5263,9 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
             predecessor = static_cast<int32_t>(
                 std::distance(scores, std::max_element(scores, scores + top_k)));
 
-            if (dspark_p_min_ > 0.0f || !want_greedy) {
+            float p_max = 1.0f;
+            const float depth_emp = static_cast<float>(sl.dflash_depth_acc_ema[std::min<size_t>(i - 1, 15)]);
+            if (dspark_p_min_ > 0.0f || !want_greedy || !dspark_p_min_explicit_) {
                 float sum = 0.0f;
                 for (int32_t k = 0; k < top_k; ++k) {
                     probs[static_cast<size_t>(k)] = std::exp((scores[k] - scores[predecessor]) / temp);
@@ -5266,11 +5274,25 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 if (sum <= 0.0f || !std::isfinite(sum)) {
                     break;
                 }
-                if (dspark_p_min_ > 0.0f && (1.0f / sum) < dspark_p_min_) {
-                    break;
+                p_max = 1.0f / sum;
+                if (dspark_p_min_explicit_) {
+                    if (dspark_p_min_ > 0.0f && p_max < dspark_p_min_) {
+                        break;
+                    }
+                } else {
+                    const float pred_step = std::sqrt(std::max(0.0f, p_max * depth_emp));
+                    if (i == 1) {
+                        if (p_max < 0.18f) {
+                            break;
+                        }
+                    } else if ((cum_surv * pred_step) < default_tau) {
+                        break;
+                    }
                 }
-                for (int32_t k = 0; k < top_k; ++k) {
-                    probs[static_cast<size_t>(k)] /= sum;
+                if (!want_greedy) {
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        probs[static_cast<size_t>(k)] /= sum;
+                    }
                 }
             }
 
@@ -5309,6 +5331,15 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
             }
             proposals.push_back(std::move(prop));
             if (llama_vocab_is_eog(vocab_, proposals.back().token)) {
+                break;
+            }
+            // Post-sample filtration-adapted stopping: only gates step i+1 while keeping x_i unbiased.
+            const float q_sel = want_greedy ? p_max : proposals.back().q_selected;
+            const float step_surv = std::min(
+                1.0f,
+                depth_emp * std::sqrt(std::clamp(q_sel / std::max(p_max, 1e-6f), 0.0f, 1.0f)));
+            cum_surv *= step_surv;
+            if (!dspark_p_min_explicit_ && cum_surv < default_tau) {
                 break;
             }
         }
@@ -6285,6 +6316,21 @@ void LlamaEngine::scheduler_loop() const {
             sl.spec_baseline_probes_left = 0;
             sl.spec_pause_remaining = 0;
             sl.spec_pause_length = 12;
+            sl.dflash_depth_acc_ema = {
+                0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
+                0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+            };
+            sl.dflash_draft_ms_ema = 0.0;
+            sl.dflash_t0_ms_ema = 0.0;
+            sl.dflash_c_rel_ema = 0.0;
+            sl.dflash_tau = 0.0;
+            sl.dflash_opt_depth = 0;
+            sl.dflash_last_all_accepted = 0;
+            sl.dflash_obs_low_m = 0.0;
+            sl.dflash_obs_low_ms = 0.0;
+            sl.dflash_obs_high_m = 0.0;
+            sl.dflash_obs_high_ms = 0.0;
+            sl.dflash_last_propose_ms = 0.0;
             req->error_msg = err_msg;
         }
 
@@ -8150,6 +8196,21 @@ void LlamaEngine::scheduler_loop() const {
                         sl.spec_baseline_probes_left = 0;
                         sl.spec_pause_remaining = 0;
                         sl.spec_pause_length = 12;
+                        sl.dflash_depth_acc_ema = {
+                            0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
+                            0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+                        };
+                        sl.dflash_draft_ms_ema = 0.0;
+                        sl.dflash_t0_ms_ema = 0.0;
+                        sl.dflash_c_rel_ema = 0.0;
+                        sl.dflash_tau = 0.0;
+                        sl.dflash_opt_depth = 0;
+                        sl.dflash_last_all_accepted = 0;
+                        sl.dflash_obs_low_m = 0.0;
+                        sl.dflash_obs_low_ms = 0.0;
+                        sl.dflash_obs_high_m = 0.0;
+                        sl.dflash_obs_high_ms = 0.0;
+                        sl.dflash_last_propose_ms = 0.0;
                     }
                 }
                 for (const auto& entry : radix_entries_) {
@@ -8939,6 +9000,21 @@ void LlamaEngine::scheduler_loop() const {
                 sl.spec_baseline_probes_left = 0;
                 sl.spec_pause_remaining = 0;
                 sl.spec_pause_length = 12;
+                sl.dflash_depth_acc_ema = {
+                    0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
+                    0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+                };
+                sl.dflash_draft_ms_ema = 0.0;
+                sl.dflash_t0_ms_ema = 0.0;
+                sl.dflash_c_rel_ema = 0.0;
+                sl.dflash_tau = 0.0;
+                sl.dflash_opt_depth = 0;
+                sl.dflash_last_all_accepted = 0;
+                sl.dflash_obs_low_m = 0.0;
+                sl.dflash_obs_low_ms = 0.0;
+                sl.dflash_obs_high_m = 0.0;
+                sl.dflash_obs_high_ms = 0.0;
+                sl.dflash_last_propose_ms = 0.0;
                 sl.mtp_deferred_start_pos = 0;
                 sl.mtp_deferred_toks.clear();
                 sl.mtp_deferred_h.clear();
@@ -9253,11 +9329,52 @@ void LlamaEngine::scheduler_loop() const {
                  l1_self_spec_enabled_ || opts_.spec_ngram || sl.req->params.spec_ngram_override);
             if (spec_enabled && sl.generated_count + 1 < sl.req->params.max_tokens) {
                 uint32_t wanted = effective_wanted_draft(*sl.req);
-                uint32_t active_window = (wanted == 0)
-                                             ? 0u
-                                             : ((use_l1_only || draft_is_dflash_family_)
-                                                    ? wanted
-                                                    : std::clamp<uint32_t>(sl.adaptive_draft_cap, 1u, wanted));
+                const bool heavy_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
+                uint32_t active_window = wanted;
+                if (wanted == 0) {
+                    active_window = 0u;
+                } else if (draft_is_dflash_family_ && !opts_.spec_draft_max_explicit && sl.req->params.spec_n_draft < 0) {
+                    if (sl.dflash_t0_ms_ema > 0.0) {
+                        const double c_rel = (sl.dflash_c_rel_ema > 0.0)
+                                                 ? sl.dflash_c_rel_ema
+                                                 : (heavy_verify_io ? 0.34 : 0.13);
+                        const double td = std::max(0.15, sl.dflash_draft_ms_ema);
+                        const double t0 = std::max(0.5, sl.dflash_t0_ms_ema);
+                        const double r0 = 1.0 / t0;
+                        double best_rate = r0;
+                        double best_spec_rate = -1.0;
+                        uint32_t k_star = 1u;
+                        double surv_prod = 1.0;
+                        double expected_toks = 1.0;
+                        const uint32_t k_lim = std::min<uint32_t>(wanted, 15u);
+                        for (uint32_t k = 1u; k <= k_lim; ++k) {
+                            surv_prod *= std::clamp(sl.dflash_depth_acc_ema[k - 1u], 0.02, 0.98);
+                            expected_toks += surv_prod;
+                            const double cost_k = td + t0 * (1.0 + c_rel * static_cast<double>(k));
+                            const double rate_k = expected_toks / cost_k;
+                            if (rate_k > best_spec_rate) {
+                                best_spec_rate = rate_k;
+                                k_star = k;
+                            }
+                            if (rate_k > best_rate) {
+                                best_rate = rate_k;
+                            }
+                        }
+                        sl.dflash_opt_depth = k_star;
+                        sl.dflash_tau = std::clamp(best_rate * (c_rel * t0), 0.12, 0.65);
+                        active_window = (sl.dflash_last_all_accepted > 0)
+                                            ? std::min<uint32_t>(wanted, k_star + 1u)
+                                            : k_star;
+                    } else {
+                        active_window = std::min<uint32_t>(wanted, heavy_verify_io ? 3u : 4u);
+                        sl.dflash_opt_depth = active_window;
+                        sl.dflash_tau = heavy_verify_io ? 0.24 : 0.15;
+                    }
+                } else if (use_l1_only || draft_is_dflash_family_) {
+                    active_window = wanted;
+                } else {
+                    active_window = std::clamp<uint32_t>(sl.adaptive_draft_cap, 1u, wanted);
+                }
                 size_t rem_gen = sl.req->params.max_tokens - sl.generated_count - 1;
                 size_t rem_ctx = (sl.n_pos + 2 < n_ctx_per_slot_) ? (n_ctx_per_slot_ - sl.n_pos - 2) : 0;
                 size_t rem_batch = (batch_count + 1 < n_batch_) ? (n_batch_ - batch_count - 1) : 0;
@@ -9295,16 +9412,24 @@ void LlamaEngine::scheduler_loop() const {
             }
             const auto step_t0 = std::chrono::steady_clock::now();
             if (max_draft > 0) {
-                if (prof_decode) {
+                if (prof_decode || draft_is_dflash_family_) {
                     const auto tp0 = std::chrono::steady_clock::now();
                     drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft, l1_batch);
-                    sl.prof_propose_ms += std::chrono::duration<double, std::milli>(
-                                              std::chrono::steady_clock::now() - tp0)
-                                              .count();
+                    const double prop_ms = std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - tp0)
+                                               .count();
+                    if (prof_decode) {
+                        sl.prof_propose_ms += prop_ms;
+                    }
+                    if (draft_is_dflash_family_) {
+                        sl.dflash_last_propose_ms = prop_ms;
+                    }
                 } else {
                     drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft, l1_batch);
                 }
-                if (draft_is_dspark_ && model_ && !drafts.empty()) {
+                if ((draft_is_dflash_family_ ||
+                     (draft_ctx_ != nullptr && mtp_ctx_ == nullptr && !sl.last_draft_was_pure_ngram)) &&
+                    model_ && !drafts.empty()) {
                     std::vector<int32_t> ple_window;
                     build_ple_tail_window(sl, ple_window, drafts.size());
                     if (!ple_window.empty()) {
@@ -9673,6 +9798,7 @@ void LlamaEngine::scheduler_loop() const {
         const size_t pf_chunk_tok = track_prefill_layers ? plans[0].submitted_tokens.size() : 0;
 
         int32_t rc = 0;
+        double batch_target_ms = 0.0;
         if (kv_grow_enabled_ && n_ctx_total_ < n_ctx_max_total_) {
             uint32_t needed = 0;
             for (const auto& plan : plans) {
@@ -9747,7 +9873,9 @@ void LlamaEngine::scheduler_loop() const {
                         psl.prof_target_gpu_wait_ms += gpu_wait_ms;
                     }
                 }
+                batch_target_ms = submit_ms + gpu_wait_ms;
             } else {
+                const auto ts0 = draft_is_dflash_family_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
                 while (rc == 1 && !abort_requested_.load(std::memory_order_acquire) && !cancel_fired()) {
                     if (try_grow_kv_context(n_ctx_total_ + 256u)) {
@@ -9762,6 +9890,11 @@ void LlamaEngine::scheduler_loop() const {
                     }
                     if (!evicted) break;
                     rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+                }
+                if (draft_is_dflash_family_) {
+                    batch_target_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - ts0)
+                                          .count();
                 }
             }
         }
@@ -10684,9 +10817,10 @@ void LlamaEngine::scheduler_loop() const {
             }
             const bool keep_draft_prefix_verify =
                 (sl.req != nullptr) || (opts_.enable_prefix_cache && req && req->error_msg.empty());
+            double inject_ms = 0.0;
             if (keep_draft_prefix_verify && draft_is_dflash_family_ && draft_ctx_ && draft_batch &&
                 sl.dspark_synced && committed_count > 0) {
-                const auto td0 = prof_decode ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto td0 = std::chrono::steady_clock::now();
                 if (dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
                                        plan.step_start_pos, committed_count)) {
                     if (sl.draft_cached_tokens.size() > plan.step_start_pos) {
@@ -10699,10 +10833,63 @@ void LlamaEngine::scheduler_loop() const {
                 } else {
                     sl.dspark_synced = false;
                 }
+                inject_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - td0)
+                                .count();
                 if (prof_decode) {
-                    sl.prof_mtp_catchup_ms += std::chrono::duration<double, std::milli>(
-                                                  std::chrono::steady_clock::now() - td0)
-                                                  .count();
+                    sl.prof_mtp_catchup_ms += inject_ms;
+                }
+            }
+
+            if (draft_is_dflash_family_ && sl.req && !sl.stop_triggered && sl.forced_tokens.empty()) {
+                const bool heavy_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
+                if (m > 0 && sl.dflash_last_propose_ms > 0.0) {
+                    sl.dflash_draft_ms_ema = (sl.dflash_draft_ms_ema <= 0.0)
+                                                 ? sl.dflash_last_propose_ms
+                                                 : (0.80 * sl.dflash_draft_ms_ema + 0.20 * sl.dflash_last_propose_ms);
+                }
+                const double verify_total_ms =
+                    (plans.size() > 0 ? (batch_target_ms / static_cast<double>(plans.size())) : batch_target_ms) +
+                    inject_ms;
+                if (verify_total_ms > 0.0) {
+                    const double cur_crel = (sl.dflash_c_rel_ema > 0.0)
+                                                ? sl.dflash_c_rel_ema
+                                                : (heavy_verify_io ? 0.34 : 0.13);
+                    const double est_t0 = verify_total_ms / (1.0 + cur_crel * static_cast<double>(m));
+                    sl.dflash_t0_ms_ema = (sl.dflash_t0_ms_ema <= 0.0)
+                                              ? est_t0
+                                              : (0.82 * sl.dflash_t0_ms_ema + 0.18 * est_t0);
+                    if (m <= 2u) {
+                        const double md = static_cast<double>(m);
+                        sl.dflash_obs_low_m = (sl.dflash_obs_low_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_low_m + 0.15 * md);
+                        sl.dflash_obs_low_ms = (sl.dflash_obs_low_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_low_ms + 0.15 * verify_total_ms);
+                    } else {
+                        const double md = static_cast<double>(m);
+                        sl.dflash_obs_high_m = (sl.dflash_obs_high_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_high_m + 0.15 * md);
+                        sl.dflash_obs_high_ms = (sl.dflash_obs_high_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_high_ms + 0.15 * verify_total_ms);
+                    }
+                    if (sl.dflash_obs_low_ms > 0.0 && sl.dflash_obs_high_ms > 0.0 &&
+                        sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5) {
+                        const double slope = (sl.dflash_obs_high_ms - sl.dflash_obs_low_ms) /
+                                             ((sl.dflash_obs_high_m - sl.dflash_obs_low_m) * std::max(1.0, sl.dflash_t0_ms_ema));
+                        sl.dflash_c_rel_ema = std::clamp(slope, heavy_verify_io ? 0.18 : 0.06, 0.95);
+                    }
+                }
+                if (m > 0) {
+                    const size_t tested_max = std::min<size_t>(m, 16u);
+                    for (size_t j = 0; j < tested_max; ++j) {
+                        if (j < accepted_in_step) {
+                            sl.dflash_depth_acc_ema[j] =
+                                std::clamp(0.85 * sl.dflash_depth_acc_ema[j] + 0.15 * 1.0, 0.02, 0.98);
+                        } else {
+                            sl.dflash_depth_acc_ema[j] =
+                                std::clamp(0.85 * sl.dflash_depth_acc_ema[j] + 0.15 * 0.0, 0.02, 0.98);
+                            break;
+                        }
+                    }
+                    sl.dflash_last_all_accepted = (accepted_in_step == m) ? 1u : 0u;
+                } else {
+                    sl.dflash_last_all_accepted = 0u;
                 }
             }
 

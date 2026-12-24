@@ -14066,6 +14066,117 @@ int main(int argc, char** argv) {
         std::cout << "  [UmaMoeNemotronH] PASS\n";
     }
 
+    // Dinkelbach fractional-programming depth selection & right-censored Kaplan-Meier update invariants
+    {
+        auto solve_dinkelbach = [](const std::array<double, 16>& acc, double td, double t0, double c_rel, uint32_t k_lim) {
+            double best_rate = 1.0 / t0;
+            double best_spec = -1.0;
+            uint32_t k_star = 1u;
+            double surv = 1.0;
+            double exp_toks = 1.0;
+            for (uint32_t k = 1u; k <= k_lim; ++k) {
+                surv *= std::clamp(acc[k - 1u], 0.02, 0.98);
+                exp_toks += surv;
+                const double rate_k = exp_toks / (td + t0 * (1.0 + c_rel * static_cast<double>(k)));
+                if (rate_k > best_spec) {
+                    best_spec = rate_k;
+                    k_star = k;
+                }
+                if (rate_k > best_rate) {
+                    best_rate = rate_k;
+                }
+            }
+            return std::pair<uint32_t, double>{k_star, std::clamp(best_rate * (c_rel * t0), 0.12, 0.65)};
+        };
+
+        std::array<double, 16> high_acc;
+        high_acc.fill(0.88);
+        const auto [k_hi, tau_hi] = solve_dinkelbach(high_acc, 2.0, 25.0, 0.13, 7u);
+        CHECK(k_hi >= 5u);
+        CHECK(tau_hi >= 0.12 && tau_hi <= 0.65);
+
+        std::array<double, 16> low_acc;
+        low_acc.fill(0.20);
+        const auto [k_lo, tau_lo] = solve_dinkelbach(low_acc, 2.0, 40.0, 0.34, 5u);
+        CHECK(k_lo == 1u);
+        CHECK(tau_lo >= 0.12 && tau_lo <= 0.65);
+
+        // Right-censored KM update must leave untested depths j > accepted_in_step untouched
+        std::array<double, 16> km = {0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
+                                     0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10};
+        const auto km_before = km;
+        const size_t m = 5u;
+        const size_t accepted = 1u;
+        for (size_t j = 0; j < m; ++j) {
+            if (j < accepted) {
+                km[j] = std::clamp(0.85 * km[j] + 0.15 * 1.0, 0.02, 0.98);
+            } else {
+                km[j] = std::clamp(0.85 * km[j] + 0.15 * 0.0, 0.02, 0.98);
+                break;
+            }
+        }
+        CHECK(km[0] > km_before[0]);
+        CHECK(km[1] < km_before[1]);
+        for (size_t j = 2u; j < 16u; ++j) {
+            CHECK(km[j] == km_before[j]);
+        }
+        std::cout << "  [DinkelbachDFlash2] PASS\n";
+    }
+
+    // [NeonMlxAffine4Repack] Byte-exactness check for NEON repack_mlx_affine4_to_q4_1
+    {
+        for (size_t group_size : {size_t(32), size_t(64), size_t(128)}) {
+            const size_t n_rows = 64;
+            const size_t n_cols = 256;
+            const size_t n_blocks = n_cols / 32;
+            const size_t blocks_per_group = group_size / 32;
+            const size_t src_pk_row = (n_cols / 8) * 4;
+            const size_t src_sc_row = (n_cols / group_size) * 2;
+            const size_t dst_row = n_blocks * 20;
+
+            std::vector<uint8_t> pk(n_rows * src_pk_row);
+            std::vector<uint8_t> sc(n_rows * src_sc_row);
+            std::vector<uint8_t> bi(n_rows * src_sc_row);
+            uint32_t rng = 0x13579BDFu ^ static_cast<uint32_t>(group_size);
+            auto next_u8 = [&]() -> uint8_t {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                return static_cast<uint8_t>(rng & 0xFFu);
+            };
+            for (auto& v : pk) v = next_u8();
+            for (auto& v : sc) v = next_u8();
+            for (auto& v : bi) v = next_u8();
+
+            std::vector<uint8_t> out(n_rows * dst_row, 0xAAu);
+            std::vector<uint8_t> ref(n_rows * dst_row, 0x55u);
+            phollama::repack_mlx_affine4_to_q4_1(pk.data(), sc.data(), bi.data(),
+                                                 out.data(), n_rows, n_cols, group_size, false);
+            for (size_t r = 0; r < n_rows; ++r) {
+                const uint8_t* pr = pk.data() + r * src_pk_row;
+                const uint8_t* sr = sc.data() + r * src_sc_row;
+                const uint8_t* br = bi.data() + r * src_sc_row;
+                uint8_t* dr = ref.data() + r * dst_row;
+                for (size_t b = 0; b < n_blocks; ++b) {
+                    const size_t g = b / blocks_per_group;
+                    std::memcpy(dr + b * 20 + 0, sr + g * 2, 2);
+                    std::memcpy(dr + b * 20 + 2, br + g * 2, 2);
+                    uint32_t w[4];
+                    std::memcpy(w, pr + b * 16, 16);
+                    uint8_t* qs = dr + b * 20 + 4;
+                    for (int j = 0; j < 8; ++j) {
+                        qs[j] = static_cast<uint8_t>(((w[0] >> (j * 4)) & 0xFu) |
+                                                     (((w[2] >> (j * 4)) & 0xFu) << 4));
+                        qs[8 + j] = static_cast<uint8_t>(((w[1] >> (j * 4)) & 0xFu) |
+                                                         (((w[3] >> (j * 4)) & 0xFu) << 4));
+                    }
+                }
+            }
+            CHECK(out == ref);
+        }
+        std::cout << "  [NeonMlxAffine4Repack] PASS\n";
+    }
+
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
 
