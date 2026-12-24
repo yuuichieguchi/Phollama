@@ -19,7 +19,7 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 - **Run large MoE models beyond RAM without swap**: Stream 30B to 475B+ MoE weights on 16 to 32 GB Macs and 12 to 24 GB discrete GPUs using Direct-I/O expert caching, pinned async PCIe DMA, load-time mixed-precision quantization, and a persistent disk KV cache that survives restarts ([model & memory settings](docs/en/model-settings.md)).
 - **Zero-conversion GGUF, SafeTensors, MLX 4-bit & Ollama support**: Load existing checkpoints and embedded vision weights directly in place without creating duplicate files, with native DFlash-2 / MTP speculative decoding and [multi-model fusion](docs/en/model-fusion.md).
 - **Single C++20 binary + native Desktop App, ready for coding agents**: Ships an embedded Web UI, lightweight native desktop app (`macOS` / `Linux` / `Windows`), terminal TUI/chat, MCP client & server, and OpenAI / Anthropic / Ollama APIs with workspace-grounded file edits, mid-`<think>` steering, and KV branching ([usage](docs/en/usage.md), [coding agents](docs/CODING_AGENTS.md)).
-- **Verified real-hardware throughput & memory discipline**: On **Apple M1 Pro 32GB + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache** (cold 3-turn `serve --tui` + `chat` vs. `Magnitude 0.3.50` and `Phollama v0.16.0`), Phollama `v0.17.0` achieves **1.42x to 2.46x** faster decode (**`22.09 tok/s`** on 43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2`, **`32.50 tok/s`** on 17.1 GB `Nemotron-30B` MXFP4 GGUF, **`45.29 tok/s`** on 17.8 GB MLX 4-bit SafeTensors) while holding 16 GiB-capped runs to **`7.28 to 10.33 GiB RSS`** with `Swap +0` ([Benchmarks.md](Benchmarks.md), [benchmark guide](docs/BENCHMARKS.md)).
+- **Verified real-hardware throughput & memory discipline**: On **Apple M1 Pro 32GB + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache** (cold 3-turn `serve --tui` + `chat` vs. `Magnitude 0.3.50` and `Phollama v0.16.0`), Phollama `v0.17.0` achieves **1.42x to 2.46x** faster decode (**`22.09 tok/s`** on 43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2`, **`32.50 tok/s`** on 17.1 GB `Nemotron-30B` MXFP4 GGUF, **`45.29 tok/s`** on 17.8 GB MLX 4-bit SafeTensors) while holding 16 GiB-capped runs to **`7.28 to 10.33 GiB RSS`** with `Swap +0` ([benchmarks](docs/BENCHMARKS.md)).
 
 ## Installation
 
@@ -98,7 +98,7 @@ Leave the server running and open [http://127.0.0.1:11435/](http://127.0.0.1:114
 - [Model and memory settings](docs/en/model-settings.md): MoE quantization, caches, speculative decoding and PHOTON conversion.
 - [Updating and other platforms](docs/en/platforms.md): updates, Windows, source builds and Docker.
 
-[All guides](docs/en/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Head-to-Head Benchmarks](Benchmarks.md) · [Benchmarks](docs/BENCHMARKS.md) · [Coding agents](docs/CODING_AGENTS.md) · [Windows](docs/WINDOWS.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[All guides](docs/en/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Coding agents](docs/CODING_AGENTS.md) · [Windows](docs/WINDOWS.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 
