@@ -4,7 +4,7 @@
 
 ## 对话与模型管理
 
-按照[快速上手](../../README.zh-CN.md#快速上手)启动服务器后，在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)。要停止服务器，请在启动它的终端中按 Ctrl+C。
+按照[快速上手](../../README.zh-CN.md#快速上手)打开 Desktop App，或通过 CLI 启动服务并在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)（在服务终端按 Ctrl+C 可停止 CLI 服务）。
 
 - **Chat** 以流式方式显示回答，并通过 `/v1/sessions` 将对话线程持久化到磁盘（带浏览器 `localStorage` 回退）。支持文本与多模态图片附件、浏览器 Web Speech 语音听写（HUD Controls 内提供 Voice Language 选择）、悬停显示的消息下方图标操作（**Copy**、**Branch**、带撤销横幅的 **Rewind**、**Regenerate**），以及流式手动/自动上下文 **Compact**（实时进度卡片、合并为单张的摘要卡片、Auto-compact 开关与独立的 Compaction Effort `off`/`low`/`medium`/`high`）。模型处于 `<think>` 思考期间时，可在单个输入框中按 `Cmd+Enter`（macOS）或 `Ctrl+Enter`（Windows/Linux），通过 `POST /v1/interject` 在不断开流的前提下实时热插入补充提示（生成期间普通 `Enter` 保持拦截，以防误发草稿或输入法候选）；插入的消息会按时间顺序显示为 `<think>` 块之间的用户消息气泡，并持久化至 `/v1/sessions`（**Arena** 模式同样支持）。推理面板默认折叠（思考期间在折叠框内实时流式显示最新约 4 行，随时点击展开全文），支持在沙箱框架中预览 HTML/SVG/JavaScript，以及在可折叠的 **Workspace & Deliverables** 侧边栏与工具面板中查看工作区文件、生成产物与已加载的 `SKILL.md` 技能。
 - **Models** 可查看本地硬件信息、预计内存需求和下载进度。下载需要网络连接和支持 libcurl 的构建版本。

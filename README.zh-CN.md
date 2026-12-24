@@ -3,10 +3,16 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/yuuichieguchi/Phollama/releases/latest"><img alt="Download latest release" src="https://img.shields.io/github/v/release/yuuichieguchi/Phollama?label=download&color=1f9d73"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-3c9a2e"></a>
+  <a href="https://github.com/sponsors/yuuichieguchi"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-db61a2?logo=GitHub-Sponsors&logoColor=white"></a>
+</p>
+
+<p align="center">
   <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Phollama 是用 C++20 编写的本地语言模型推理服务器。你可以在浏览器或终端中对话，也可以将编程工具接入本地 HTTP 服务。Web UI 内置于可执行文件中，下载模型后即可离线对话。
+Phollama 是用 C++20 编写的本地语言模型推理服务器。你可以在桌面应用、浏览器或终端中对话，也可以将编程工具接入本地 HTTP 服务。Web UI 内置于可执行文件中，下载模型后即可离线对话。
 
 llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors 目录和 Ollama 清单。[PHOTON](https://arxiv.org/html/2512.20687v2) 后端支持 `.phuf` 和 `.photon` 模型。
 
@@ -47,61 +53,51 @@ $env:PHOLLAMA_INSTALL_DESKTOP='1'; irm https://raw.githubusercontent.com/yuuichi
 
 ## 快速上手
 
-请根据你的情况**选择一种**启动方式。
+### Desktop App
 
-### 已有本地模型
+1. 启动应用：
+   - **macOS**：从 `Applications` 打开 **Phollama**（或运行 `open -a Phollama`）。
+   - **Windows**：从开始菜单或桌面快捷方式打开 **Phollama**。
+   - **Linux**：运行 `PhollamaDesktop`。
+2. 桌面应用会在后台自动启动并在退出时自动关闭本地推理服务。
+3. 首次启动且尚无本地模型时，会自动打开 2 步 **Setup Wizard**：
+   - **1. Storage Disk**：选择模型存储位置（内置磁盘或外置 SSD/移动硬盘，支持勾选校验迁移已有本地模型）。
+   - **2. Choose Model**：选择已有本地模型，或一键下载适配当前硬件的推荐模型并直接开始对话。
 
-将示例路径替换为 GGUF 文件、SafeTensors 目录或 Ollama 清单的实际路径。
+之后可随时点击顶部栏的 **Models** 下载或切换模型、点击 **Setup** 更改存储磁盘、点击 **Connect Agents** 复制 Claude Code、Codex CLI、Cursor、Cline 或 Aider 的接入配置。安装 Desktop App 时也会同时将 `Phollama` CLI 加入 `PATH`。
+
+### CLI / TUI
+
+**下载模型并启动服务**（模型保存在 `~/.phollama/models` 或 `$PHOLLAMA_MODELS`）：
+
+```sh
+Phollama doctor                 # 可选：查看硬件诊断与推荐模型列表
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --tui            # 不需要终端监控面板时可省略 --tui
+```
+
+**或直接加载已有本地模型**（支持 GGUF 文件、Hugging Face SafeTensors / MLX 4-bit 目录或 Ollama 清单）：
 
 ```sh
 Phollama serve /path/to/model.gguf --port 11435
 ```
 
-### 首次下载模型
+服务启动后（默认端口 `11435`），可在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)，或在另一个终端运行 `Phollama chat` 对话（如需无需独立服务的单进程终端对话可运行 `Phollama run /path/to/model.gguf`，查看编程工具接入命令可运行 `Phollama connect`）。在服务所在终端按 `Ctrl+C` 即可停止服务。
 
-将小型模型 Qwen2.5-Coder 0.5B Instruct 下载到 `~/.phollama/models`（或 `$PHOLLAMA_MODELS`），然后启动服务器。
-
-```sh
-Phollama pull qwen2.5-coder:0.5b
-Phollama serve --port 11435
-```
-
-### 在 32 GB Mac 上运行 35B MoE 模型
-
-以下示例直接使用已有的 Ollama 清单，并在加载时量化权重。请按模型的存储位置修改路径。
+**在 16 至 32 GB 内存或外置 SSD 上运行大型 MoE 模型：** 当模型权重超出无交换可用内存/显存时（如 `1x-3x RAM` 的 MoE GGUF、MLX 4-bit SafeTensors 与 `DeepSeek-V4.1-Flash-1214`），Phollama 会自动启用零交换 Direct-I/O 专家流式加载（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）并自动配对同级目录中的 `DFlash2` 草稿模型，无需额外参数；也可搭配加载时量化（`--fast`、`--moe-quant` 或 `--hyper-fast`）：
 
 ```sh
-Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
-```
-
-### 在 32 GB Mac 上以 `--hyper-fast` 运行 `Muse-Glimmer-1.5-30B`
-
-`--hyper-fast` 会对稠密权重应用 `q4_0` 量化与 `q8_0` KV 缓存，并自动配对官方 DFlash-2 草稿模型进行无损投机解码（优先复用同级目录或 `~/.phollama/drafts/` 下的 `Muse-Glimmer-1.5-30B-assistant` SafeTensors 目录，未找到时自动下载 INT4 DFlash-2 草稿 GGUF 至 `~/.phollama/drafts/`；在 32 GB Apple M1 Pro + 外置 USB SSD + 本地 NVMe 缓存的冷启动 3 轮英文对话实测中，3 轮平均解码达 `13.69 tok/s`，代码轮峰值 `17.41 tok/s`，对比 `--fast` 的 `10.58 tok/s`，Process Mem `17.65 GiB`，零交换）。
-
-```sh
-Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
-```
-
-### 在 M1 Pro（32 GB 内存）+ 外置存储上运行 `deepseek-ai/DeepSeek-V4.1-Flash-1214`（Experimental）
-
-在内存不超过 40 GiB 的环境中，无需任何额外参数，Phollama 会自动应用 `--cpu-moe`、`--dense-quant q4_k`、`--moe-cache-mib`（最高 `10240`）、`--moe-cache-aware`、`--lazy-mode on`、`F_NOCACHE=1` Direct-I/O（MXFP4 专家 + 256 MiB Engram 查找缓存）、KV `q8_0` 以及 `--batch-size 256`。
-
-**UMA 预算感知 MoE 自动流式加载与原生 Nemotron-H / MLX 4-bit 支持：** 对于非 PLE 权重超出无交换 UMA 余量的 `1x-3x RAM` MoE GGUF 或紧凑 4-bit MLX SafeTensors 模型，Phollama 会自动启用 `--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on` 与 `--batch-size 256`。分片 GGUF 中的 `per_layer_token_embd.weight` 表（`>= 256 MiB`）会自动挂载带异步 Metal 重叠的 `F_NOCACHE=1` Direct-I/O 行缓存。启用投机解码时，本地同级的 `Qwen4-35B-A3B` 配套 `DFlash2` 草稿模型也会自动配对（可通过 `--no-mtp` 禁用）。`Nemotron-H`（`nemotron_h` / `nemotron_h_moe`）SafeTensors 与 MLX 4-bit affine 检查点（`.weight` + `.scales` + `.biases` 无损重排为 `Q4_1`）支持直接加载并按专家从 SSD 零内存流式读取。可通过设置 `PHOLLAMA_UMA_CAP_MIB` 限制用于测试或多租户隔离的有效 UMA RAM/VRAM 预算。
-
-```sh
+# 从外置 SSD 零交换自动流式加载（支持 GGUF、SafeTensors 或 MLX 4-bit）
 export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models
-
-# 方案 A：分片 GGUF（约 280 GiB 存储）
 Phollama pull deepseek-v4.1-flash:iq2_xxs
 Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-*.gguf --tui
 
-# 方案 B：原生 Hugging Face SafeTensors 目录（约 475.3 GiB 存储，无需转换）
-# 上述 32 GB 最优参数会自动应用（需要时可显式覆盖）
-Phollama pull deepseek-v4.1-flash
-Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --tui
+# 对已有 35B MoE Ollama 清单进行加载时量化，或使用带 DFlash-2 自动配对的 --hyper-fast
+Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k
+Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast
 ```
 
-保持服务器运行，在浏览器中打开 [http://127.0.0.1:11435/](http://127.0.0.1:11435/)。也可以在另一个终端中执行 `Phollama chat`。要停止服务器，请在启动它的终端中按 Ctrl+C。
+完整的量化、MoE 流式加载、多 GPU 与 KV 缓存参数请参见[模型与内存设置](docs/zh-CN/model-settings.md)。
 
 ## 文档
 

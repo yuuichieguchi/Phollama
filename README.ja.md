@@ -3,10 +3,16 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/yuuichieguchi/Phollama/releases/latest"><img alt="Download latest release" src="https://img.shields.io/github/v/release/yuuichieguchi/Phollama?label=download&color=1f9d73"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-3c9a2e"></a>
+  <a href="https://github.com/sponsors/yuuichieguchi"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-db61a2?logo=GitHub-Sponsors&logoColor=white"></a>
+</p>
+
+<p align="center">
   <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Phollama は、手元の言語モデルをブラウザやターミナルから使える C++20 製の推論サーバーです。
+Phollama は、手元の言語モデルをデスクトップアプリ、ブラウザ、ターミナルから使える C++20 製の推論サーバーです。
 Web UI は実行ファイルに組み込まれており、モデルを取得した後はオフラインで会話できます。
 
 llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors ディレクトリ、Ollama のマニフェストを読み込めます。
@@ -49,61 +55,55 @@ $env:PHOLLAMA_INSTALL_DESKTOP='1'; irm https://raw.githubusercontent.com/yuuichi
 
 ## クイックスタート
 
-以下の方法から、手元の環境に合う起動方法を**1つ**選んでください。
+### Desktop App
 
-### 手元のモデルを使う
+1. アプリを起動します。
+   - **macOS**：`Applications` から **Phollama** を開きます（または `open -a Phollama` を実行します）。
+   - **Windows**：スタートメニューまたはデスクトップの **Phollama** を開きます。
+   - **Linux**：`PhollamaDesktop` を実行します。
+2. ローカルの推論サーバーはバックグラウンドで自動起動し、アプリを閉じると自動で停止します。
+3. 初回起動時にローカルモデルがまだない場合は、2 ステップの **Setup Wizard** が自動で開きます。
+   - **1. Storage Disk**：モデルの保存先（内蔵ディスクや外付け SSD など）を選びます。既存のローカルモデルを検証付きで移動することもできます。
+   - **2. Choose Model**：手元のモデルを選ぶか、ハードウェアに合う推奨モデルをワンクリックでダウンロードして会話を始めます。
 
-サンプルのパスを、GGUF ファイル、SafeTensors ディレクトリ、または Ollama マニフェストのパスに置き換えます。
+起動後は画面上部の **Models** からモデルの追加や切り替え、**Setup** から保存先ディスクの変更、**Connect Agents** から Claude Code、Codex CLI、Cursor、Cline、Aider などの接続設定のコピーができます。
+Desktop App をインストールすると、ターミナルから `Phollama` CLI もそのまま使えます。
+
+### CLI / TUI
+
+**初めてモデルをダウンロードして起動する**（モデルは `~/.phollama/models` または `$PHOLLAMA_MODELS` に保存されます）：
+
+```sh
+Phollama doctor                 # 任意: ハードウェア診断と推奨モデル一覧を表示
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --tui            # TUI ダッシュボードなしで起動する場合は --tui を省略
+```
+
+**手元のモデルを指定して起動する**（GGUF ファイル、Hugging Face SafeTensors / MLX 4-bit ディレクトリ、Ollama マニフェストに対応）：
 
 ```sh
 Phollama serve /path/to/model.gguf --port 11435
 ```
 
-### 初めてモデルをダウンロードする
+サーバーの起動後（既定ポート `11435`）は、ブラウザで [http://127.0.0.1:11435/](http://127.0.0.1:11435/) を開くか、別のターミナルで `Phollama chat` を実行して会話します（サーバーを分けずに単体で対話する場合は `Phollama run /path/to/model.gguf`、コーディングツールの接続設定を表示する場合は `Phollama connect` を使います）。
+サーバーを停止するには、起動したターミナルで `Ctrl+C` を押します。
 
-小型モデルの Qwen2.5-Coder 0.5B Instruct を `~/.phollama/models`（または `$PHOLLAMA_MODELS`）にダウンロードし、サーバーを起動します。
-
-```sh
-Phollama pull qwen2.5-coder:0.5b
-Phollama serve --port 11435
-```
-
-### 32 GB の Mac で 35B MoE モデルを使う
-
-Ollama のマニフェストを指定し、読み込み時に重みを量子化する例です。
-パスはモデルの保存先に合わせて変更してください。
+**16〜32 GB メモリ環境や外付け SSD での大規模 MoE モデル実行：**
+重みがスワップなしの空きメモリを超えるモデル（`1x-3x RAM` の MoE GGUF、MLX 4-bit SafeTensors、`DeepSeek-V4.1-Flash-1214` など）では、追加フラグなしで Direct-I/O エキスパートストリーミング（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）とローカル同階層の `DFlash2` ドラフト自動ペアリングが有効になります。
+読み込み時の量子化（`--fast`、`--moe-quant`、`--hyper-fast`）も併用できます。
 
 ```sh
-Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
-```
-
-### 32GBのMacで`Muse-Glimmer-1.5-30B`を`--hyper-fast`で動かす
-
-`--hyper-fast`を指定すると、Dense重みの`q4_0`量子化とKVキャッシュの`q8_0`化に加えて、公式DFlash-2ドラフトモデルを自動で組み合わせてロスレス投機デコーディングを有効にします。同じ親ディレクトリ（または`~/.phollama/drafts/`）に`Muse-Glimmer-1.5-30B-assistant`があれば優先利用し、未配置の場合はINT4 DFlash-2ドラフトGGUFを`~/.phollama/drafts/`へ自動取得します（32GB Apple M1 Pro＋外付けUSB SSD＋ローカルNVMeキャッシュでのコールド3ターン英語対話実測: `--fast`の3ターン平均`10.58 tok/s`に対し平均`13.69 tok/s`、コード生成ターン最大`17.41 tok/s`、Process Mem `17.65 GiB`、スワップゼロ）。
-
-```sh
-Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
-```
-
-**M1 Pro（32GB RAM）＋外付けストレージで`deepseek-ai/DeepSeek-V4.1-Flash-1214`を動かす場合（Experimental）：**
-メモリ40GiB以下の環境では、オプション指定なしで`--cpu-moe`、`--dense-quant q4_k`、`--moe-cache-mib`（最大`10240`）、`--moe-cache-aware`、`--lazy-mode on`、`F_NOCACHE=1` Direct-I/O（MXFP4エキスパート＋256MiB Engramキャッシュ）、KV `q8_0`、`--batch-size 256`が自動適用されます。
-
-**UMA 予算に応じた MoE 自動ストリーミングおよびネイティブ Nemotron-H / MLX 4-bit 対応:** PLE 以外の重みがスワップなしの UMA 空き容量を超える `1x-3x RAM` MoE GGUF やコンパクトな 4-bit MLX SafeTensors モデルでは、`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`、`--batch-size 256` が自動で有効になります。分割 GGUF の `per_layer_token_embd.weight` テーブル（`>= 256 MiB`）には、非同期 Metal オーバーラップ付きの `F_NOCACHE=1` Direct-I/O 行キャッシュが自動で接続されます。投機デコーディングが有効な場合、`Qwen4-35B-A3B` 向けの同階層にある `DFlash2` ドラフトモデルも自動でペアリングされます（無効化は `--no-mtp`）。`Nemotron-H`（`nemotron_h` / `nemotron_h_moe`）SafeTensors および MLX 4-bit affine チェックポイント（`.weight` + `.scales` + `.biases` -> ロスレス `Q4_1`）を直接ロードし、RAM 消費ゼロのエキスパート単位 SSD ストリーミングに対応します。テストやマルチテナント分離向けに実効 UMA RAM/VRAM 予算を制限する場合は `PHOLLAMA_UMA_CAP_MIB` を設定してください。
-
-```sh
+# 外付け SSD からのスワップゼロ自動ストリーミング（GGUF、SafeTensors、MLX 4-bit に対応）
 export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models
-
-# 方法 A: 分割 GGUF（ストレージ約 280 GiB）
 Phollama pull deepseek-v4.1-flash:iq2_xxs
 Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-*.gguf --tui
 
-# 方法 B: Hugging Face SafeTensors 直接ストリーミング（ストレージ約 475.3 GiB・GGUF 変換不要）
-# 32 GB Mac 向けの最適設定は自動適用されます（必要時のみフラグで上書き）
-Phollama pull deepseek-v4.1-flash
-Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --tui
+# 既存の 35B MoE Ollama マニフェストの読み込み時量子化、または DFlash-2 自動ペアリング付き --hyper-fast
+Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k
+Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast
 ```
 
-サーバーを起動したまま、ブラウザで [http://127.0.0.1:11435/](http://127.0.0.1:11435/) を開きます。ターミナルで会話する場合は、別のターミナルで `Phollama chat` を実行します。サーバーを停止するには、起動したターミナルで Ctrl+C を押します。
+量子化、MoE ストリーミング、マルチ GPU、KV キャッシュの全オプションは[モデルとメモリの設定](docs/ja/model-settings.md)を参照してください。
 
 ## ドキュメント
 

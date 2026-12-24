@@ -3,10 +3,16 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/yuuichieguchi/Phollama/releases/latest"><img alt="Download latest release" src="https://img.shields.io/github/v/release/yuuichieguchi/Phollama?label=download&color=1f9d73"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-3c9a2e"></a>
+  <a href="https://github.com/sponsors/yuuichieguchi"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-db61a2?logo=GitHub-Sponsors&logoColor=white"></a>
+</p>
+
+<p align="center">
   <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Phollama runs language models locally from a single C++20 executable. Chat in a browser or terminal, or connect a coding agent to the local HTTP server. The Web UI is embedded in the executable. Once you have the model, you can chat offline.
+Phollama runs language models locally from a single C++20 executable or native Desktop App. Chat in the Desktop App, browser, or terminal, or connect a coding agent to the local HTTP server. The Web UI is embedded in the executable. Once you have the model, you can chat offline.
 
 The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors directories and Ollama manifests. The PHOTON backend runs [RecGen and HierGen](https://arxiv.org/html/2512.20687v2) models in `.phuf` or `.photon` format. On Apple Silicon, the standard build uses Metal and Accelerate.
 
@@ -47,49 +53,51 @@ For backend overrides (`PHOLLAMA_BACKEND`), Docker, source builds, platform deta
 
 ## Quick Start
 
-Choose **one** of the following ways to start the server. If you already have a model, replace the example path with your GGUF file, SafeTensors directory or Ollama manifest.
+### Desktop App
+
+1. Launch the app:
+   - **macOS**: Open **Phollama** from `Applications` (or run `open -a Phollama`).
+   - **Windows**: Open **Phollama** from the Start Menu or Desktop shortcut.
+   - **Linux**: Run `PhollamaDesktop`.
+2. The Desktop App starts and stops the local inference server automatically in the background.
+3. On first launch without a local model, the 2-step **Setup Wizard** opens automatically:
+   - **1. Storage Disk**: Pick where models are stored (internal disk or an external SSD/drive, with an option to move existing local models).
+   - **2. Choose Model**: Select an existing local model or download a recommended model for your hardware in one click, then start chatting.
+
+Use **Models** in the top bar anytime to download or switch models, **Setup** to change the storage disk, and **Connect Agents** to copy client configurations for Claude Code, Codex CLI, Cursor, Cline, or Aider. Installing the Desktop App also puts `Phollama` CLI on your `PATH`.
+
+### CLI / TUI
+
+**Download a model and start the server** (models are saved in `~/.phollama/models` or `$PHOLLAMA_MODELS`):
+
+```sh
+Phollama doctor                 # optional: inspect hardware fit and recommended catalog models
+Phollama pull qwen2.5-coder:0.5b
+Phollama serve --tui            # omit --tui to run without the terminal dashboard
+```
+
+**Or serve an existing local model** (GGUF file, Hugging Face SafeTensors / MLX 4-bit directory, or Ollama manifest):
 
 ```sh
 Phollama serve /path/to/model.gguf --port 11435
 ```
 
-**No model yet?** Download Qwen2.5-Coder 0.5B Instruct into `~/.phollama/models` (or `$PHOLLAMA_MODELS`), then start the server.
+Once the server is running (default port `11435`), open [http://127.0.0.1:11435/](http://127.0.0.1:11435/) in a browser, run `Phollama chat` in a second terminal (or `Phollama run /path/to/model.gguf` for a standalone one-process terminal session), or run `Phollama connect` to configure coding agents. Press `Ctrl+C` in the server terminal to stop it.
+
+**Large MoE models on 16 to 32 GB RAM / external SSDs:** Models whose weights exceed swap-free RAM/VRAM headroom (`1x-3x RAM` MoE GGUF, MLX 4-bit SafeTensors, and `DeepSeek-V4.1-Flash-1214`) automatically enable zero-swap Direct-I/O expert streaming (`--cpu-moe`, `--moe-cache-mib`, `--moe-cache-aware`, `--lazy-mode on`) and pair local sibling `DFlash2` draft models with no extra flags. You can also apply load-time quantization (`--fast`, `--moe-quant`, or `--hyper-fast`):
 
 ```sh
-Phollama pull qwen2.5-coder:0.5b
-Phollama serve --port 11435
-```
-
-**Already have a 35B MoE model on a 32 GB Mac?** This example uses an existing Ollama manifest and quantizes weights at load time. Adjust the path to your model store.
-
-```sh
-Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k --port 11435
-```
-
-**Running `Muse-Glimmer-1.5-30B` on a 32 GB Mac with `--hyper-fast`:** Quantizes dense weights to Q4_0 with a Q8_0 KV cache and automatically pairs a local sibling `Muse-Glimmer-1.5-30B-assistant` SafeTensors directory (or downloads the companion INT4 DFlash-2 draft GGUF into `~/.phollama/drafts/`) for lossless speculative decoding (`13.69 tok/s` 3-turn cold chat average, up to `17.41 tok/s` on code turns vs `10.58 tok/s` with `--fast`, `17.65 GiB` Process Mem, zero swap on a 32 GB Apple M1 Pro + external USB SSD + local NVMe cache).
-
-```sh
-Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast --port 11435
-```
-
-**Running `deepseek-ai/DeepSeek-V4.1-Flash-1214` on an M1 Pro (32 GB RAM) + external storage (Experimental):** On `<= 40 GiB` RAM, Phollama auto-tunes `--cpu-moe`, `--dense-quant q4_k`, `--moe-cache-mib` (up to `10240`), `--moe-cache-aware`, `--lazy-mode on`, `F_NOCACHE=1` Direct-I/O for both MXFP4 experts & 256 MiB Engram lookup cache, Q8_0 KV cache, and `--batch-size 256` with no extra flags required.
-
-**UMA budget-aware MoE auto-streaming & native Nemotron-H / MLX 4-bit support:** Any `1x-3x RAM` MoE GGUF or compact 4-bit MLX SafeTensors model whose non-PLE weights exceed swap-free UMA headroom automatically enables `--cpu-moe`, `--moe-cache-mib`, `--moe-cache-aware`, `--lazy-mode on`, and `--batch-size 256`. Split-GGUF `per_layer_token_embd.weight` tables (`>= 256 MiB`) automatically attach an `F_NOCACHE=1` Direct-I/O row cache with async Metal overlap. Local sibling `DFlash2` companion drafts for `Qwen4-35B-A3B` are paired automatically when speculative decoding is enabled (disable with `--no-mtp`). `Nemotron-H` (`nemotron_h` / `nemotron_h_moe`) SafeTensors and MLX 4-bit affine checkpoints (`.weight` + `.scales` + `.biases` -> lossless `Q4_1`) load directly and support zero-RAM per-expert SSD streaming. Set `PHOLLAMA_UMA_CAP_MIB` to bound the effective UMA RAM/VRAM budget for testing or multi-tenant isolation.
-
-```sh
+# Zero-swap auto-streaming from an external SSD (GGUF, SafeTensors, or MLX 4-bit)
 export PHOLLAMA_MODELS=/Volumes/ExternalSSD/phollama-models
-
-# Option A: Split GGUF (~280 GiB storage)
 Phollama pull deepseek-v4.1-flash:iq2_xxs
 Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-*.gguf --tui
 
-# Option B: Native Hugging Face SafeTensors directory (~475.3 GiB storage, zero conversion)
-# All optimal 32 GB flags above are applied automatically (override explicitly if needed)
-Phollama pull deepseek-v4.1-flash
-Phollama serve "$PHOLLAMA_MODELS"/DeepSeek-V4.1-Flash-1214 --tui
+# Load-time quantization on an existing 35B MoE Ollama manifest, or --hyper-fast with DFlash-2 draft pairing
+Phollama serve /path/to/manifests/registry.ollama.ai/library/qwen4/35b-a3b --fast --moe-quant q2_k
+Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast
 ```
 
-Leave the server running and open [http://127.0.0.1:11435/](http://127.0.0.1:11435/). To chat in a terminal instead, run `Phollama chat` in a second terminal. Press Ctrl+C in the server terminal to stop it.
+See [Model and memory settings](docs/en/model-settings.md) for all quantization, MoE streaming, multi-GPU, and KV cache options.
 
 ## Documentation
 
