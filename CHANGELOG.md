@@ -4,28 +4,42 @@ All notable changes to Phollama are documented in this file.
 
 ## [0.17.0] - 2026-12-24
 
-- **Zero-Swap UMA MoE Auto-Streaming, Direct-I/O PLE Row Cache, `DFlash2` Auto-Pairing & `Nemotron-H` / MLX 4-Bit SafeTensors**:
-  - Automatically enables `--cpu-moe`, dense-aware `--moe-cache-mib` (dynamic floor down to `256 MiB`), `--moe-cache-aware`, `--lazy-mode on`, and `--batch-size 256` whenever non-PLE weights exceed swap-free UMA headroom (`PHOLLAMA_UMA_CAP_MIB`), disables `CPU_REPACK` for cached CPU MoE tensors, and applies `POSIX_MADV_RANDOM` (`no_prefetch_ranges`) to eliminate full-file page-in swap storms.
-  - Automatically attaches an `F_NOCACHE=1` Direct-I/O row cache with multi-stage async Metal overlap to split-GGUF `per_layer_token_embd.weight` tables (`>= 256 MiB`).
-  - Upcasts BF16/F16 norm and SSM bias tensors (`output_hc_norm.weight`, `ssm_dt.bias`) losslessly to F32, supports vocab-less `DFlash2` companion draft GGUFs (`LLAMA_VOCAB_TYPE_NONE`), and auto-pairs local sibling `Qwen4-35B-A3B-DFlash2-*.gguf` drafts (`p_min=0.50`, streaming draft cap `4`).
-  - Calibrates `cache_aware_mode=4` with pre-softmax logit-space bias (`SOFTMAX` without `ffn_exp_probs_b`) and post-sigmoid router scaling (`nemotron-h`, `mimo2`, `inkling2` via `expert_gating_func`, `post_act_scale = 0.20f`, `b1 = 0.016f`), folding `ca_bias` before `ggml_sigmoid` to preserve Metal 12-op `kernel_topk_moe_f32` fusion and raising `max_verify_batch` to `16`.
-  - Adds native `Nemotron-H` (`nemotron_h` / `nemotron_h_moe` with `tekken` pre-tokenizer) and zero-conversion MLX 4-bit affine SafeTensors loading (`.weight` + `.scales` + `.biases` repacked losslessly to `Q4_1`) with zero-RAM per-expert Direct-I/O SSD streaming and cross-layer predictive prefetch overlap behind Mamba-2/Attention compute.
-  - Official cold 3-turn `Phollama serve --tui` + `Phollama chat` benchmarks on **Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache** (`docs/BENCHMARKS.md`, compared against published `Phollama v0.16.0` and `Magnitude 0.3.50`): **`22.09 tok/s`** (`Swap +0`, 32 GB) and **`15.64 tok/s` at `8.95 GiB RSS`** (`16 GiB` cap, `4K ctx`; **`14.78 tok/s` at `7.28 GiB RSS`, `Swap +0`** with `--ctx-size 32768`) on 43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2` (`1.42x - 1.84x` vs. Magnitude `0.3.50`); **`32.50 tok/s`** (`Swap +0`, 32 GB) and **`13.38 tok/s` at `9.87 GiB RSS` (`Swap +0`)** (`16 GiB` cap, eliminating `v0.16.0`'s `+2,451.94 MiB` swap and beating Magnitude `0.3.50` by `1.49x` with `-7.97 GiB` lower RSS) on 17.1 GB `Nemotron-30B-A3B-FiskQ-MXFP4` GGUF; and **`45.29 tok/s`** (32 GB) / **`9.07 tok/s` at `10.33 GiB RSS`** (`16 GiB` cap) on zero-conversion 17.8 GB `Nemotron-30B-A3B-MLX-4bit` SafeTensors.
-- **Discrete NVIDIA CUDA Async PCIe DMA MoE Streaming & Wired Multi-GPU/Prefetch Paths**:
-  - Added pinned host RAM MoE double-buffered `cudaMemcpyAsync` H2D DMA overlap for discrete NVIDIA GPUs (`12 GB - 24 GB` VRAM + host RAM).
-  - Wired `--peer-device`, `--pipeline-windows`, `--moe-adapt-mid`, `--moe-arena-pin-gib`, `--prefill-skip-tail-layers`, disaggregated `--prefill-gpu` / `--decode-gpu`, hot-path `.phca` MoE co-activation prefetching, and Linux `io_uring` batched cache reads (with `liburing 2.1` compatibility).
-- **Live KV Streaming, Dynamic KV Growth & Hadamard Q4 KV**:
-  - Added host-pinned live KV streaming (`--kv-streaming`, `--kv-resident`) for single-sequence long-context decode without disk eviction.
-  - Added on-demand dynamic KV cache growth (`--kv-grow`, `--kv-grow-init`) and Hadamard-rotated 4-bit KV quantization (`--kv-hadamard`, `hq4_0`).
-- **Sensitivity-Based Mixed-Precision Quantization & imatrix Support**:
-  - Added external GGUF/dat imatrix loading (`--imatrix`), sensitivity-guided mixed-precision MoE bit allocation (`--moe-quant mixed --moe-bpw`, `--sensitivity-profile`), and native `imatrix` / `ppl` evaluation CLI commands verified on `Qwen4-35B-A3B`.
-- **Main-Scheduler Multimodal Vision & Embedded SafeTensors Vision Weights**:
-  - Integrated `libmtmd` vision evaluation directly into the continuous-batching scheduler (enabling Prefix KV Cache, multi-slot concurrency, MTP/DFlash speculative decoding, and F4-F9 features).
-  - Added automatic embedded SafeTensors vision weight loading under `--vision auto|on|gpu|cpu` without requiring a separate `--mmproj` GGUF.
-- **Native Desktop App, Brand Assets, macOS Notarization & Multi-Hardware Release Pipeline**:
-  - Added native `PhollamaDesktop` shell (`WKWebView` on macOS, `GTK3` + `WebKitGTK` on Linux, `WebView2` on Windows), streamlined 2-step Setup Wizard (`1. Storage Disk` -> `2. Choose Model`) with existing local model discovery, `models dir` / `models move`, official Phollama logos and adaptive banners, Calyx-style `About Phollama` window, and `Check for Updates...` menu check.
-  - Enabled Apple Developer ID Application code signing, hardened runtime, Apple notarization, stapling, and Gatekeeper verification (`spctl --assess`) for macOS `.dmg` and CLI artifacts.
-  - Added official AMD ROCm/HIP, Intel Arc SYCL, Linux aarch64 CUDA, Linux AppImage, and Windows Setup installer release workflows (plus `dsv4_hc_post_gated` CUDA/HIP and SYCL fixes for `qwen4exp`), bundled CUDA 12 runtime libraries (with automatic CPU fallback) directly inside the official Windows `.exe` Setup and Linux `.AppImage` installers, updated `install.sh` (`PHOLLAMA_INSTALL_DESKTOP=1`) to install macOS `.app` directly to `Applications` and pair GPU-auto-detected Linux CUDA/HIP/SYCL engines with the AppImage via `AppRun`, and polished the embedded Web UI modals and docs across English, Japanese, and Simplified Chinese.
+Phollama `v0.17.0` introduces the native **Desktop App** across macOS, Windows, and Linux, automatic **zero-swap MoE streaming** for models larger than RAM, zero-conversion **Nemotron-H & MLX 4-bit SafeTensors** support, and prebuilt **AMD ROCm / Intel Arc SYCL / Linux ARM64 CUDA** releases.
+
+### Highlights
+
+- **Native Desktop App (macOS, Windows & Linux)**:
+  - Lightweight native desktop shell (`WKWebView` on macOS, `WebView2` on Windows, `WebKitGTK` on Linux) that starts and stops the local server automatically.
+  - Includes a 2-step **Setup Wizard** (storage drive selection + one-click model download or local model discovery), `Phollama models dir` / `models move`, an **About Phollama** window, and built-in update checks.
+  - Official macOS builds are Apple Developer ID signed and notarized; Windows `.exe` and Linux `.AppImage` installers bundle CUDA 12 runtime libraries (driver-only, with automatic CPU fallback) and link `Phollama` CLI onto `PATH`.
+- **Zero-Swap MoE Auto-Streaming & Companion `DFlash2` Pairing**:
+  - Models whose weights exceed swap-free memory headroom (`1x-3x RAM` MoE GGUF and 4-bit MLX checkpoints, configurable via `PHOLLAMA_UMA_CAP_MIB`) automatically enable Direct-I/O expert streaming (`--cpu-moe`, `--moe-cache-mib`, `--moe-cache-aware`, `--lazy-mode on`) and attach an async Direct-I/O cache for large split-GGUF token embedding tables.
+  - Automatically pairs local sibling `Qwen4-35B-A3B-DFlash2-*.gguf` draft models for speculative decoding (disable with `--no-mtp`).
+- **Zero-Conversion `Nemotron-H` & MLX 4-Bit SafeTensors**:
+  - Load `Nemotron-H` (`nemotron_h` / `nemotron_h_moe`) and MLX 4-bit affine SafeTensors directories directly in place without GGUF conversion, including zero-RAM per-expert SSD streaming.
+- **Expanded GPU Backends & Discrete CUDA Async PCIe DMA**:
+  - Official prebuilt binaries now cover **Apple Silicon Metal**, **NVIDIA CUDA 12** (`x86_64` & `aarch64`), **AMD ROCm/HIP**, and **Intel Arc SYCL**.
+  - Added pinned host-to-GPU async PCIe DMA MoE streaming for 12 to 24 GB discrete NVIDIA GPUs (`--moe-arena-pin-gib`, `--moe-adapt-mid`), disaggregated `--prefill-gpu` / `--decode-gpu`, `.phca` co-activation prefetching, and Linux `io_uring` batched cache reads.
+
+### Benchmarks (Apple M1 Pro 32GB)
+
+Cold 3-turn English `Phollama serve --tui` + `Phollama chat` on **Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache** vs. `Magnitude 0.3.50` ([full benchmark report](https://github.com/yuuichieguchi/Phollama/blob/main/docs/BENCHMARKS.md)):
+
+| Model | Memory Budget | Phollama v0.17.0 | Magnitude 0.3.50 | Peak RSS (v0.17.0 vs. Magnitude) |
+| :--- | :--- | :---: | :---: | :---: |
+| `Qwen4-35B-A3B-NVFP4` (43.9 GB) + `DFlash2` | 32 GB native | **`22.09 tok/s`** (`1.84x`) | `12.01 tok/s` | `20.25 GiB` vs. `16.05 GiB` (`Swap +0`) |
+| `Qwen4-35B-A3B-NVFP4` (43.9 GB) + `DFlash2` | 16 GiB cap (`4K` / `32K` ctx) | **`15.64` / `14.78 tok/s`** (`1.50x` / `1.42x`) | `10.42 tok/s` | **`8.95` / `7.28 GiB`** vs. `16.33 GiB` |
+| `Nemotron-30B-A3B` MXFP4 GGUF (17.1 GB) | 32 GB native | **`32.50 tok/s`** (`1.76x`) | `18.43 tok/s` | `19.28 GiB` vs. `19.37 GiB` (`Swap +0`) |
+| `Nemotron-30B-A3B` MXFP4 GGUF (17.1 GB) | 16 GiB cap (`4K` ctx) | **`13.38 tok/s`** (`1.49x`) | `8.98 tok/s` | **`9.87 GiB`** vs. `17.84 GiB` (`Swap +0`) |
+| `Nemotron-30B-A3B` MLX 4-bit SafeTensors (17.8 GB) | 32 GB / 16 GiB cap | **`45.29` / `9.07 tok/s`** | Unsupported | `21.41` / **`10.33 GiB`** |
+
+*Note: On a shared 32 GB macOS desktop session, full-residency 17.8 GB MLX 4-bit uses `21.41 GiB RSS` and can trigger background OS swapout; set `PHOLLAMA_UMA_CAP_MIB=16384` or `--cpu-moe` to hold RSS at `10.33 GiB` without swap growth.*
+
+### Quantization, KV Cache & Vision
+
+- **Live KV Streaming, Dynamic Growth & Hadamard Q4 KV**: Stream long-context KV layers from pinned host RAM (`--kv-streaming`, `--kv-resident`), grow KV capacity dynamically (`--kv-grow`, `--kv-grow-init`), and quantize KV caches to Hadamard-rotated 4-bit (`--kv-hadamard`, `hq4_0`).
+- **imatrix & Mixed-Precision MoE Quantization**: Load GGUF/legacy imatrix files or built-in sensitivity profiles (`--imatrix`, `--moe-quant mixed --moe-bpw`, `--sensitivity-profile`), collect calibration stats via `Phollama imatrix`, and evaluate perplexity / KL divergence via `Phollama ppl`.
+- **Main-Scheduler Multimodal Vision**: Vision requests now execute inside the continuous-batching scheduler (with Prefix KV Cache, multi-slot concurrency, and speculative decoding) and load embedded SafeTensors vision weights automatically under `--vision auto|on|gpu|cpu` without a separate `--mmproj` file.
 
 ## [0.16.0] - 2026-12-22
 
