@@ -12,7 +12,7 @@ The llama.cpp backend loads GGUF files, supported Hugging Face SafeTensors direc
 
 ![Phollama Web UI showing a conversation and code output](assets/phollama-demo.gif)
 
-*Embedded Web UI overview showcasing 475.3 GiB DeepSeek-V4.1-Flash-1214 metrics from a 32 GB M1 Pro Mac + external USB HDD (~50-70 MB/s) + local NVMe cache (2.90 tok/s 3-turn avg decode, 36.95 s 3-turn cold prefill, zero swap). See the [benchmark guide](docs/BENCHMARKS.md) for the cold three-turn terminal chat protocol.*
+*Phollama v0.17.0 Embedded Web UI overview showcasing verified metrics on Apple M1 Pro 32GB + external USB SSD (`/Volumes/SP_SSD_1TB`) + local NVMe cache: 43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2` (`22.09 tok/s` at 32 GB, `15.64 tok/s` at `8.95 GiB RSS` with 16 GiB cap, `14.78 tok/s` at `7.28 GiB RSS` with 32K context, `Swap +0`), 17.1 GB `Nemotron-30B` MXFP4 GGUF (`32.50` / `13.38 tok/s`), and zero-conversion 17.8 GB MLX 4-bit SafeTensors (`45.29 tok/s`), beating `Magnitude 0.3.50` by 1.42x to 2.46x. See the [benchmark guide](docs/BENCHMARKS.md) for the cold three-turn terminal chat protocol.*
 
 ## Why Phollama?
 

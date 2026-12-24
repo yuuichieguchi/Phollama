@@ -1,0 +1,102 @@
+{
+  "version": "0.17.0",
+  "output": "dist/announce/phollama-v0.17.0-announce.mp4",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "outroHoldSec": 3.6,
+  "introCaption": "Phollama v0.17.0: 4-bit MoE Streaming on Apple M1 Pro 32GB + External USB SSD + Local NVMe Cache",
+  "outroCaption": "Phollama v0.17.0 | Single C++20 Binary & Native Desktop App | Full Benchmarks in docs/BENCHMARKS.md",
+  "camera": {
+    "enabled": true,
+    "typingZoom": 1.50,
+    "replyZoom": 1.40,
+    "smoothness": 6.5,
+    "outroPullbackSec": 1.2,
+    "outroSettleSec": 0.7
+  },
+  "header": {
+    "badgeVersion": "v0.17.0",
+    "statusLabel": "Online",
+    "extraBadge": "M1 Pro 32GB | USB SSD + NVMe Cache",
+    "modelName": "Qwen4-35B-A3B-NVFP4 + DFlash2"
+  },
+  "sidebar": {
+    "activeThread": "Phollama v0.17.0 vs Magnitude",
+    "pastThreads": [
+      "43.9 GB Qwen4 in 7.28 GiB RSS (32K)",
+      "Nemotron-30B MLX 4-bit (45.29 tok/s)",
+      "Desktop App & Async CUDA DMA"
+    ]
+  },
+  "hud": {
+    "metricsTitle": "Verified Metrics",
+    "metricsBadge": "M1 Pro 32GB",
+    "metrics": [
+      { "label": "Qwen4 16G (4K)", "value": "15.64 tok/s", "tone": "ok" },
+      { "label": "RSS (16G, 32K)", "value": "7.28 GiB", "tone": "ok" },
+      { "label": "MLX 4-bit 32G", "value": "45.29 tok/s", "tone": "ok" },
+      { "label": "Active Slots", "value": "0 / 1", "isSlots": true, "tone": "accent" }
+    ],
+    "sparkNote": "USB SSD (/Volumes/SP_SSD_1TB) + NVMe cache: 1.42x to 2.46x vs Magnitude 0.3.50",
+    "configTitle": "v0.17.0 Highlights",
+    "configRows": [
+      { "label": "Model Drive", "value": "External USB SSD" },
+      { "label": "Qwen4 43.9G (32G)", "value": "22.09 tok/s (1.84x)", "tone": "ok" },
+      { "label": "Nemotron 17.1G (16G)", "value": "13.38 tok/s (9.87G)", "tone": "ok" },
+      { "label": "16G Cap Swap Delta", "value": "+0 MiB (net <= 0)", "tone": "ok" },
+      { "label": "Backends", "value": "Metal/CUDA/HIP/SYCL" }
+    ],
+    "repoTitle": "Repository & Binaries",
+    "repoUrl": "https://github.com/yuuichieguchi/Phollama",
+    "repoNote": "macOS .dmg (notarized), Linux .AppImage & Windows .exe"
+  },
+  "turns": [
+    {
+      "user": "Can Phollama v0.17.0 run 43.9 GB Qwen4-35B-A3B NVFP4 inside a 16 GiB RAM budget?",
+      "assistantName": "Qwen4-35B-A3B-NVFP4 + DFlash2",
+      "assistantSub": "Phollama v0.17.0",
+      "typingCaption": "Scene 1/3: Asking about 43.9 GB Qwen4-35B-A3B NVFP4 under a strict 16 GiB UMA budget",
+      "replyCaption": "Scene 1/3: 15.64 tok/s (8.95 GiB RSS) and 14.78 tok/s at 32K ctx (7.28 GiB RSS, Swap +0) vs Magnitude 0.3.50",
+      "think": "UMA auto-streaming + F_NOCACHE Direct-I/O PLE row cache + DFlash2 auto-pairing -> 8.95 GiB RSS (4K) / 7.28 GiB RSS (32K, Swap +0).",
+      "reply": "Yes. Under PHOLLAMA_UMA_CAP_MIB=16384 on M1 Pro 32GB + USB SSD + NVMe cache:\n- 4K ctx: 15.64 tok/s at 8.95 GiB RSS (1.50x vs Magnitude 0.3.50: 10.42 tok/s, 16.33 GiB RSS).\n- 32K ctx: 14.78 tok/s (peak 17.07) at 7.28 GiB RSS with Swap +0.",
+      "doneStatus": "15.64 TOK/S | 7.28 GIB @ 32K",
+      "userTypeSec": 1.35,
+      "sendHoldSec": 0.25,
+      "thinkSec": 1.35,
+      "replySec": 3.80,
+      "pauseAfterSec": 0.30
+    },
+    {
+      "user": "How does it compare at 32 GB and on Nemotron-30B GGUF & MLX 4-bit?",
+      "assistantName": "Phollama v0.17.0 Benchmarks",
+      "assistantSub": "Cold 3-Turn Chat",
+      "typingCaption": "Scene 2/3: Comparing 32 GB native and Nemotron-30B GGUF / zero-conversion MLX 4-bit",
+      "replyCaption": "Scene 2/3: Beats Magnitude 0.3.50 by 1.42x to 2.46x across all tested 4-bit models (docs/BENCHMARKS.md)",
+      "reply": "Cold 3-turn serve --tui + chat vs Magnitude 0.3.50 (published baseline):\n- 43.9 GB Qwen4 32G: 22.09 vs 12.01 tok/s (1.84x), T1 prefill 721.6 ms vs 8.62 s (11.9x), Swap +0.\n- 17.1 GB Nemotron GGUF: 32.50 vs 18.43 tok/s (32G) | 13.38 vs 8.98 tok/s (16G, 9.87 GiB RSS, Swap +0).\n- 17.8 GB MLX 4-bit SafeTensors: 45.29 tok/s (32G) | 9.07 tok/s (16G, 10.33 GiB RSS); unsupported in Magnitude.",
+      "doneStatus": "1.42X TO 2.46X VS MAGNITUDE",
+      "userTypeSec": 1.15,
+      "sendHoldSec": 0.25,
+      "replySec": 4.40,
+      "pauseAfterSec": 0.30
+    },
+    {
+      "user": "Show me the quick install and serve commands.",
+      "assistantName": "Phollama v0.17.0",
+      "assistantSub": "Zero-Config Streaming",
+      "typingCaption": "Scene 3/3: Requesting one-line install and zero-config serve commands",
+      "replyCaption": "Scene 3/3: Single C++20 binary with embedded Web UI, auto-tuned streaming, and native desktop installers",
+      "code": {
+        "header": "sh | macOS arm64 & Linux (single binary + optional Desktop App)",
+        "content": "curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh\nPhollama serve /path/to/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf --tui"
+      },
+      "tail": "Notarized macOS .dmg, Linux .AppImage, Windows .exe & full benchmarks:",
+      "ctaUrl": "https://github.com/yuuichieguchi/Phollama/releases/tag/v0.17.0",
+      "doneStatus": "READY TO RUN",
+      "userTypeSec": 0.95,
+      "sendHoldSec": 0.25,
+      "codeSec": 2.15,
+      "tailSec": 1.25
+    }
+  ]
+}

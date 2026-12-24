@@ -200,7 +200,7 @@ function buildSchedule(cfg) {
     const ctaUrl = String(t.ctaUrl || '');
 
     const userTypeSec = Number(t.userTypeSec ?? Math.max(0.8, Math.min(1.6, userText.length * 0.017)));
-    const sendHoldSec = Number(t.sendHoldSec ?? 0.18);
+    const sendHoldSec = Number(t.sendHoldSec ?? 0.24);
     const preAiGapSec = 0.10;
 
     const thinkSec = thinkText
@@ -222,7 +222,7 @@ function buildSchedule(cfg) {
 
     const typeStart = cursor;
     const typeEnd = typeStart + userTypeSec;
-    const sendPressAt = Math.max(typeStart, typeEnd - 0.15);
+    const sendPressAt = typeEnd;
     const submitAt = typeEnd + sendHoldSec;
     const aiStart = submitAt + preAiGapSec;
 
@@ -262,6 +262,8 @@ function buildSchedule(cfg) {
       tailText,
       ctaUrl,
       doneStatus: String(t.doneStatus || 'DONE'),
+      typingCaption: String(t.typingCaption || t.caption || ''),
+      replyCaption: String(t.replyCaption || t.caption || ''),
       typeStart,
       typeEnd,
       sendPressAt,
@@ -286,6 +288,25 @@ function buildSchedule(cfg) {
   return { scheduled, totalSec };
 }
 
+function resolveBrandLogoDataUri() {
+  try {
+    const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+    const webuiPath = path.resolve(scriptDir, '../../src/webui.cpp');
+    if (!fs.existsSync(webuiPath)) return '';
+    const src = fs.readFileSync(webuiPath, 'utf8');
+    const fnIdx = src.indexOf('webui_favicon_svg()');
+    if (fnIdx < 0) return '';
+    const endIdx = src.indexOf('return kSvg;', fnIdx);
+    const body = src.slice(fnIdx, endIdx > fnIdx ? endIdx : fnIdx + 40000);
+    // Join chunked C++ raw string literals: s += R"SVG(...)SVG";
+    const joined = [...body.matchAll(/R"SVG\(([\s\S]*?)\)SVG"/g)].map((m) => m[1]).join('');
+    const m = /href="(data:image\/png;base64,[^"]+)"/.exec(joined);
+    return m && m[1] ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+
 function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   const header = cfg.header || {};
   const sidebar = cfg.sidebar || {};
@@ -299,6 +320,26 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     outroPullbackSec: Number(camRaw.outroPullbackSec ?? 1.2),
     outroSettleSec: Number(camRaw.outroSettleSec ?? 0.6),
   };
+  const brandDataUri = resolveBrandLogoDataUri();
+  const brandIconHtml = brandDataUri
+    ? `<img src="${brandDataUri}" width="28" height="28" style="border-radius:7px;display:block;flex-shrink:0" alt="Phollama">`
+    : `<svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#2c2c32"/>
+            <stop offset="100%" stop-color="#141418"/>
+          </linearGradient>
+          <linearGradient id="pg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#f5f5f7"/>
+            <stop offset="100%" stop-color="#a1a1aa"/>
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#pbg)" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+        <path d="M19 45V19h14c7.2 0 12 3.8 12 9.8s-4.8 9.8-12 9.8h-6.8V45H19zm7.2-12.5h6.3c3.5 0 5.4-1.5 5.4-3.7s-1.9-3.7-5.4-3.7h-6.3v7.4z" fill="url(#pg)"/>
+        <circle cx="46" cy="45" r="4.5" fill="#3b82c4"/>
+      </svg>`;
+  const introCaption = String(cfg.introCaption || '');
+  const outroCaption = String(cfg.outroCaption || '');
   const pastThreads = Array.isArray(sidebar.pastThreads) ? sidebar.pastThreads : [];
   const metrics = Array.isArray(hud.metrics) ? hud.metrics.slice(0, 4) : [];
   const configRows = Array.isArray(hud.configRows) ? hud.configRows : [];
@@ -396,18 +437,18 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     --text: #f5f5f7;
     --text-soft: #d1d1d6;
     --muted: #8e8e93;
-    --accent: #0a84ff;
-    --accent-soft: rgba(10, 132, 255, 0.15);
-    --accent-ring: rgba(10, 132, 255, 0.28);
-    --accent2: #5e5ce6;
+    --accent: #3b82c4;
+    --accent-soft: rgba(59, 130, 196, 0.16);
+    --accent-ring: rgba(59, 130, 196, 0.28);
+    --accent2: #5a6999;
     --user-bubble: rgba(255, 255, 255, 0.085);
     --user-bubble-border: rgba(255, 255, 255, 0.07);
-    --ok: #30d158;
-    --ok-soft: rgba(48, 209, 88, 0.14);
-    --warn: #ffd60a;
-    --warn-soft: rgba(255, 214, 10, 0.14);
-    --danger: #ff453a;
-    --danger-soft: rgba(255, 69, 58, 0.14);
+    --ok: #3b9b6d;
+    --ok-soft: rgba(59, 155, 109, 0.16);
+    --warn: #c9963b;
+    --warn-soft: rgba(201, 150, 59, 0.16);
+    --danger: #c45750;
+    --danger-soft: rgba(196, 87, 80, 0.16);
     --code: #0e0e0e;
     --composer-bg: #242424;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
@@ -529,7 +570,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   .badge.online {
     background: var(--ok-soft);
     color: var(--ok);
-    border-color: rgba(48, 209, 88, 0.28);
+    border-color: rgba(59, 155, 109, 0.34);
   }
 
   .badge.exp {
@@ -838,11 +879,11 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     padding: 9px 16px;
     border-radius: 11px;
     background: var(--accent-soft);
-    border: 1px solid rgba(10, 132, 255, 0.34);
+    border: 1px solid rgba(59, 130, 196, 0.42);
     font-family: var(--mono);
     font-size: 16.5px;
     font-weight: 600;
-    color: #64b5ff;
+    color: #8ab8e6;
   }
 
   .caret {
@@ -856,9 +897,30 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   }
 
   .composer {
-    padding: 10px 40px 22px;
+    padding: 10px 40px 76px;
     border-top: none;
     background: transparent;
+  }
+
+  .scene-caption {
+    position: absolute;
+    left: 50%;
+    bottom: 12px;
+    transform: translateX(-50%);
+    z-index: 40;
+    max-width: 1560px;
+    padding: 7px 20px;
+    border-radius: 999px;
+    background: rgba(18, 20, 24, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f3f4f6;
+    font-size: 17px;
+    font-weight: 500;
+    line-height: 1.25;
+    letter-spacing: -0.005em;
+    white-space: nowrap;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+    pointer-events: none;
   }
 
   .composer-box {
@@ -875,7 +937,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   }
 
   .composer-box.typing {
-    border-color: rgba(10, 132, 255, 0.55);
+    border-color: rgba(59, 130, 196, 0.55);
     box-shadow: var(--shadow-md), 0 0 0 2.5px var(--accent-ring), var(--inset-hi);
   }
 
@@ -1016,31 +1078,20 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   <header>
     <div class="brand">
       <div class="btn sm">☰</div>
-      <svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
-        <defs>
-          <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#2c2c32"/>
-            <stop offset="100%" stop-color="#141418"/>
-          </linearGradient>
-          <linearGradient id="pg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="#f5f5f7"/>
-            <stop offset="100%" stop-color="#a1a1aa"/>
-          </linearGradient>
-        </defs>
-        <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#pbg)" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
-        <path d="M19 45V19h14c7.2 0 12 3.8 12 9.8s-4.8 9.8-12 9.8h-6.8V45H19zm7.2-12.5h6.3c3.5 0 5.4-1.5 5.4-3.7s-1.9-3.7-5.4-3.7h-6.3v7.4z" fill="url(#pg)"/>
-        <circle cx="46" cy="45" r="4.5" fill="#0a84ff"/>
-      </svg>
+      ${brandIconHtml}
       <span>Phollama</span>
-      <span class="badge">${escapeHtml(header.badgeVersion || 'v0.11.0')}</span>
+      <span class="badge">${escapeHtml(header.badgeVersion || 'v0.17.0')}</span>
       <span class="badge online">${escapeHtml(header.statusLabel || 'Online')}</span>
       ${header.extraBadge ? `<span class="badge exp">${escapeHtml(header.extraBadge)}</span>` : ''}
     </div>
     <div class="controls">
       <div class="model-select">${escapeHtml(header.modelName || 'Phollama')} ▾</div>
-      <div class="btn">Tools (11)</div>
+      <div class="btn">Tools</div>
+      <div class="btn">Workspace</div>
       <div class="btn">Arena</div>
+      <div class="btn">Fusion</div>
       <div class="btn">Models</div>
+      <div class="btn">Setup</div>
       <div class="btn">Connect Agents</div>
       <div class="btn">Theme</div>
     </div>
@@ -1081,7 +1132,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
         <h3>${escapeHtml(hud.metricsTitle || 'Verified Metrics')} <span style="color:var(--ok);font-weight:600">${escapeHtml(hud.metricsBadge || '')}</span></h3>
         <div class="metrics">${metricsHtml}</div>
         <svg class="spark" viewBox="0 0 280 50" preserveAspectRatio="none">
-          <polyline id="sparkLine" fill="none" stroke="#0a84ff" stroke-width="2.2" points="0,44 280,44"/>
+          <polyline id="sparkLine" fill="none" stroke="#3b82c4" stroke-width="2.2" points="0,44 280,44"/>
         </svg>
         ${hud.sparkNote ? `<div style="font-size:12.5px;color:var(--muted);margin-top:6px">${escapeHtml(hud.sparkNote)}</div>` : ''}
       </div>
@@ -1099,6 +1150,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     </aside>
   </div>
 </div>
+<div class="scene-caption" id="sceneCaption" style="display:none"></div>
 </div>
 
 <script>
@@ -1109,6 +1161,8 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
   const HEIGHT = ${height};
   const CAM = ${JSON.stringify(cameraCfg)};
   const TURNS = ${scheduleJson};
+  const INTRO_CAPTION = ${JSON.stringify(introCaption).replaceAll('<', '\\u003c')};
+  const OUTRO_CAPTION = ${JSON.stringify(outroCaption).replaceAll('<', '\\u003c')};
   const camState = { fx: WIDTH / 2, fy: HEIGHT / 2, s: 1.0, initialized: false };
 
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -1166,12 +1220,12 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     if (activeStream) {
       sendBtn.style.display = 'none';
       stopBtn.style.display = 'inline-flex';
-      if (mSlots) { mSlots.textContent = '1 / 1'; mSlots.style.color = '#30d158'; }
+      if (mSlots) { mSlots.textContent = '1 / 1'; mSlots.style.color = '#3b9b6d'; }
     } else {
       sendBtn.style.display = 'inline-flex';
       sendBtn.className = sendPressed ? 'btn primary send-btn pressed' : 'btn primary send-btn';
       stopBtn.style.display = 'none';
-      if (mSlots) { mSlots.textContent = '0 / 1'; mSlots.style.color = '#0a84ff'; }
+      if (mSlots) { mSlots.textContent = '0 / 1'; mSlots.style.color = '#3b82c4'; }
     }
 
     const pts = [];
@@ -1249,11 +1303,10 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
               const alpha = clamp01((t - tr.ctaStart) / Math.max(0.01, tr.ctaEnd - tr.ctaStart));
               repoEl.style.opacity = alpha.toFixed(3);
               if (t >= tr.aiEnd) {
-                const s = 0.5 + 0.5 * Math.sin((t - tr.aiEnd) * 3.5);
-                repoEl.style.borderColor = 'rgba(10, 132, 255, ' + (0.42 + 0.28 * s).toFixed(3) + ')';
-                repoEl.style.boxShadow = '0 0 24px rgba(10, 132, 255, ' + (0.22 * s).toFixed(3) + ')';
+                repoEl.style.borderColor = 'rgba(59, 130, 196, 0.65)';
+                repoEl.style.boxShadow = 'none';
               } else {
-                repoEl.style.borderColor = 'rgba(10, 132, 255, 0.42)';
+                repoEl.style.borderColor = 'rgba(59, 130, 196, 0.42)';
                 repoEl.style.boxShadow = 'none';
               }
             }
@@ -1277,6 +1330,46 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
     const msgs = document.getElementById('messages');
     msgs.scrollTop = Math.max(0, msgs.scrollHeight - msgs.clientHeight);
 
+    const captionEl = document.getElementById('sceneCaption');
+    if (captionEl) {
+      let capText = '';
+      if (TURNS.length > 0) {
+        if (t < TURNS[0].typeStart) {
+          capText = INTRO_CAPTION;
+        } else {
+          for (const tr of TURNS) {
+            if (t >= tr.typeStart && t < tr.submitAt) {
+              capText = tr.typingCaption;
+              break;
+            }
+            if (t >= tr.submitAt && t < tr.aiEnd) {
+              capText = tr.replyCaption;
+              break;
+            }
+          }
+          if (!capText) {
+            const lastTurn = TURNS[TURNS.length - 1];
+            if (t >= lastTurn.aiEnd) {
+              capText = OUTRO_CAPTION;
+            } else {
+              for (let idx = TURNS.length - 1; idx >= 0; idx -= 1) {
+                if (t >= TURNS[idx].aiEnd) {
+                  capText = TURNS[idx].replyCaption;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (capText) {
+        captionEl.textContent = capText;
+        captionEl.style.display = 'block';
+      } else {
+        captionEl.style.display = 'none';
+      }
+    }
+
     const appEl = document.getElementById('app');
     if (CAM.enabled && TURNS.length > 0) {
       let targetFx = WIDTH / 2;
@@ -1298,7 +1391,7 @@ function buildHtml(cfg, scheduleInfo, fps, width, height, noCamera) {
           targetS = CAM.typingZoom;
           const p = clamp01((t - activeTurn.typeStart) / Math.max(0.01, activeTurn.typeEnd - activeTurn.typeStart));
           targetFx = 885 + 65 * p;
-          targetFy = 975;
+          targetFy = 972;
         } else if (t < activeTurn.aiStart) {
           targetS = CAM.replyZoom;
           const uEl = document.getElementById('u' + activeTurn.index);
