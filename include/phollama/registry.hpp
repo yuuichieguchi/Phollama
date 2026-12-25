@@ -87,6 +87,10 @@ private:
     int resolve_index_locked(const std::string& requested_model) const;
     std::string make_unique_id_locked(const std::string& desired) const;
     void evict_if_needed_locked(int protected_idx);
+    std::string register_model_with_meta(const std::string& path,
+                                         ModelMetadata probed,
+                                         bool preload,
+                                         bool smart_defaults_applied);
 };
 
 } // namespace phollama

@@ -17,6 +17,7 @@
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -146,10 +147,17 @@ inline uint16_t f32_to_f16(float f) {
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (round_mant >> 13));
 }
 
-bool read_file_text(const std::string& path, std::string& out) {
+bool read_file_text(const std::string& path, std::string& out, size_t max_bytes = 64 * 1024 * 1024) {
+    std::error_code ec;
+    const uint64_t sz = std::filesystem::file_size(std::filesystem::path(path), ec);
+    if (ec || sz > max_bytes) return false;
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return false;
-    out.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0 && !ifs.read(out.data(), static_cast<std::streamsize>(sz))) {
+        out.clear();
+        return false;
+    }
     return true;
 }
 
@@ -187,9 +195,158 @@ struct VisionSourceBundle {
     JsonValue preproc_json;
     std::string preproc_raw;
     std::map<std::string, VisionTensorRef> tensors;
+    size_t probed_vision_tensor_count = 0;
     uint64_t total_vision_bytes = 0;
     std::string error;
 };
+
+bool scan_safetensors_index_vision_shards(const std::string& text,
+                                          size_t& vision_count_out,
+                                          std::set<std::string>& vision_shards_out) {
+    vision_count_out = 0;
+    vision_shards_out.clear();
+
+    const size_t n = text.size();
+    auto skip_ws = [&](size_t& i) {
+        while (i < n) {
+            const char c = text[i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++i;
+            else break;
+        }
+    };
+    auto parse_simple_string = [&](size_t& i, std::string_view& out) -> bool {
+        if (i >= n || text[i] != '"') return false;
+        const size_t start = ++i;
+        while (i < n) {
+            const char c = text[i];
+            if (c == '\\') return false;
+            if (c == '"') {
+                out = std::string_view(text.data() + start, i - start);
+                ++i;
+                return true;
+            }
+            if (static_cast<unsigned char>(c) < 0x20) return false;
+            ++i;
+        }
+        return false;
+    };
+    auto skip_json_value = [&](auto&& self, size_t& i, int depth) -> bool {
+        if (depth > 32) return false;
+        skip_ws(i);
+        if (i >= n) return false;
+        const char c = text[i];
+        if (c == '"') {
+            ++i;
+            while (i < n) {
+                const char ch = text[i++];
+                if (ch == '\\') {
+                    if (i >= n) return false;
+                    ++i;
+                } else if (ch == '"') {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (c == '{') {
+            ++i;
+            skip_ws(i);
+            if (i < n && text[i] == '}') {
+                ++i;
+                return true;
+            }
+            while (i < n) {
+                skip_ws(i);
+                if (!self(self, i, depth + 1)) return false;
+                skip_ws(i);
+                if (i >= n || text[i] != ':') return false;
+                ++i;
+                if (!self(self, i, depth + 1)) return false;
+                skip_ws(i);
+                if (i >= n) return false;
+                if (text[i] == ',') { ++i; continue; }
+                if (text[i] == '}') { ++i; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++i;
+            skip_ws(i);
+            if (i < n && text[i] == ']') {
+                ++i;
+                return true;
+            }
+            while (i < n) {
+                if (!self(self, i, depth + 1)) return false;
+                skip_ws(i);
+                if (i >= n) return false;
+                if (text[i] == ',') { ++i; continue; }
+                if (text[i] == ']') { ++i; return true; }
+                return false;
+            }
+            return false;
+        }
+        const size_t start = i;
+        while (i < n) {
+            const char ch = text[i];
+            if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') break;
+            ++i;
+        }
+        return i > start;
+    };
+
+    size_t i = 0;
+    skip_ws(i);
+    if (i >= n || text[i] != '{') return false;
+    ++i;
+    skip_ws(i);
+    if (i < n && text[i] == '}') return false;
+
+    while (i < n) {
+        skip_ws(i);
+        std::string_view top_key;
+        if (!parse_simple_string(i, top_key)) return false;
+        skip_ws(i);
+        if (i >= n || text[i] != ':') return false;
+        ++i;
+        skip_ws(i);
+        if (top_key == "weight_map") {
+            if (i >= n || text[i] != '{') return false;
+            ++i;
+            skip_ws(i);
+            if (i < n && text[i] == '}') return true;
+            while (i < n) {
+                skip_ws(i);
+                std::string_view tkey;
+                if (!parse_simple_string(i, tkey)) return false;
+                skip_ws(i);
+                if (i >= n || text[i] != ':') return false;
+                ++i;
+                skip_ws(i);
+                std::string_view shard;
+                if (!parse_simple_string(i, shard)) return false;
+                if (is_vision_raw_name(tkey)) {
+                    ++vision_count_out;
+                    if (!shard.empty()) vision_shards_out.emplace(shard);
+                }
+                skip_ws(i);
+                if (i >= n) return false;
+                if (text[i] == ',') { ++i; continue; }
+                if (text[i] == '}') return true;
+                return false;
+            }
+            return false;
+        }
+        if (!skip_json_value(skip_json_value, i, 0)) return false;
+        skip_ws(i);
+        if (i >= n) return false;
+        if (text[i] == ',') { ++i; continue; }
+        if (text[i] == '}') return false;
+        return false;
+    }
+    return false;
+}
 
 bool scan_safetensors_header(const std::string& file_path,
                              bool filter_vision_only,
@@ -246,7 +403,9 @@ bool scan_safetensors_header(const std::string& file_path,
     return true;
 }
 
-bool load_vision_source_bundle(const std::string& path_or_manifest, VisionSourceBundle& bundle) {
+bool load_vision_source_bundle(const std::string& path_or_manifest,
+                               VisionSourceBundle& bundle,
+                               bool probe_only = false) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path p(path_or_manifest);
@@ -269,30 +428,97 @@ bool load_vision_source_bundle(const std::string& path_or_manifest, VisionSource
             bundle.error = std::string("Invalid config.json: ") + e.what();
             return false;
         }
-        std::string pre_raw;
-        if (read_file_text((p / "preprocessor_config.json").string(), pre_raw)) {
-            try {
-                bundle.preproc_json = JsonValue::parse(pre_raw);
-                bundle.preproc_raw = pre_raw;
-            } catch (...) {}
-        }
-        std::string proc_raw;
-        if (read_file_text((p / "processor_config.json").string(), proc_raw)) {
-            try {
-                JsonValue pj = JsonValue::parse(proc_raw);
-                if (bundle.preproc_raw.empty()) {
-                    bundle.preproc_raw = proc_raw;
-                    bundle.preproc_json = pj.at_or_null("image_processor").is_object()
-                                              ? pj.at_or_null("image_processor")
-                                              : pj;
-                } else if (!bundle.preproc_json.is_object() ||
-                           !bundle.preproc_json.at_or_null("image_mean").is_array()) {
-                    if (pj.at_or_null("image_processor").is_object()) {
-                        bundle.preproc_json = pj.at_or_null("image_processor");
-                        bundle.preproc_raw += "\n" + proc_raw;
+        if (!probe_only) {
+            std::string pre_raw;
+            if (read_file_text((p / "preprocessor_config.json").string(), pre_raw)) {
+                try {
+                    bundle.preproc_json = JsonValue::parse(pre_raw);
+                    bundle.preproc_raw = pre_raw;
+                } catch (...) {}
+            }
+            std::string proc_raw;
+            if (read_file_text((p / "processor_config.json").string(), proc_raw)) {
+                try {
+                    JsonValue pj = JsonValue::parse(proc_raw);
+                    if (bundle.preproc_raw.empty()) {
+                        bundle.preproc_raw = proc_raw;
+                        bundle.preproc_json = pj.at_or_null("image_processor").is_object()
+                                                  ? pj.at_or_null("image_processor")
+                                                  : pj;
+                    } else if (!bundle.preproc_json.is_object() ||
+                               !bundle.preproc_json.at_or_null("image_mean").is_array()) {
+                        if (pj.at_or_null("image_processor").is_object()) {
+                            bundle.preproc_json = pj.at_or_null("image_processor");
+                            bundle.preproc_raw += "\n" + proc_raw;
+                        }
                     }
+                } catch (...) {}
+            }
+        }
+
+        // Fast path: consult model.safetensors.index.json when present to avoid scanning non-vision shards.
+        const fs::path index_path = p / "model.safetensors.index.json";
+        std::string index_raw;
+        if (fs::is_regular_file(index_path, ec) && read_file_text(index_path.string(), index_raw)) {
+            size_t vision_count = 0;
+            std::set<std::string> vision_shards;
+            bool index_ok = scan_safetensors_index_vision_shards(index_raw, vision_count, vision_shards);
+            if (!index_ok) {
+                try {
+                    JsonValue idx_json = JsonValue::parse(index_raw);
+                    const JsonValue& wm = idx_json.at_or_null("weight_map");
+                    if (wm.is_object()) {
+                        index_ok = true;
+                        for (const auto& [k, v] : wm.as_object()) {
+                            if (is_vision_raw_name(k)) {
+                                ++vision_count;
+                                if (v.is_string() && !v.as_string().empty()) {
+                                    vision_shards.insert(v.as_string());
+                                }
+                            }
+                        }
+                    }
+                } catch (...) {
+                    index_ok = false;
                 }
-            } catch (...) {}
+            }
+            if (index_ok) {
+                if (vision_count == 0) {
+                    bundle.valid = true;
+                    return true;
+                }
+                if (probe_only) {
+                    bundle.probed_vision_tensor_count = vision_count;
+                    bundle.valid = true;
+                    return true;
+                }
+                bool all_shards_exist = !vision_shards.empty();
+                std::vector<std::string> target_shards;
+                target_shards.reserve(vision_shards.size());
+                for (const auto& sh : vision_shards) {
+                    if (sh.find('/') != std::string::npos || sh.find('\\') != std::string::npos) {
+                        all_shards_exist = false;
+                        break;
+                    }
+                    const fs::path sp = p / sh;
+                    if (!fs::is_regular_file(sp, ec)) {
+                        all_shards_exist = false;
+                        break;
+                    }
+                    target_shards.push_back(sp.string());
+                }
+                if (all_shards_exist) {
+                    for (const auto& sf : target_shards) {
+                        std::string serr;
+                        if (!scan_safetensors_header(sf, true, bundle.tensors, bundle.total_vision_bytes, &serr)) {
+                            bundle.error = serr;
+                            return false;
+                        }
+                    }
+                    bundle.valid = true;
+                    return true;
+                }
+            }
         }
 
         // Collect all *.safetensors files deterministically
@@ -308,6 +534,10 @@ bool load_vision_source_bundle(const std::string& path_or_manifest, VisionSource
         if (st_files.empty()) {
             bundle.error = "No .safetensors shards found in: " + path_or_manifest;
             return false;
+        }
+        if (probe_only && !bundle.config_json.at_or_null("vision_config").is_object() && st_files.size() > 1) {
+            bundle.valid = true;
+            return true;
         }
         for (const auto& sf : st_files) {
             std::string serr;
@@ -332,44 +562,70 @@ bool load_vision_source_bundle(const std::string& path_or_manifest, VisionSource
         return false;
     }
     bundle.is_ollama_manifest = true;
-    if (!mi.config_blob_path.empty() && read_file_text(mi.config_blob_path, bundle.config_raw)) {
+    if (auto it = mi.json_blobs.find("config.json"); it != mi.json_blobs.end()) {
+        std::string txt;
+        if (read_file_text(it->second, txt, 2U * 1024U * 1024U)) {
+            try {
+                JsonValue j = JsonValue::parse(txt);
+                if (j.is_object()) {
+                    bundle.config_json = std::move(j);
+                    bundle.config_raw = std::move(txt);
+                }
+            } catch (...) {}
+        }
+    }
+    if (!bundle.config_json.is_object() && !mi.config_blob_path.empty() &&
+        read_file_text(mi.config_blob_path, bundle.config_raw, 2U * 1024U * 1024U)) {
         try {
             bundle.config_json = JsonValue::parse(bundle.config_raw);
         } catch (...) {}
     }
-    for (const auto& [name, blob_path] : mi.json_blobs) {
-        std::string txt;
-        if (!read_file_text(blob_path, txt) || txt.size() > (2U * 1024U * 1024U)) continue;
-        JsonValue j;
-        try {
-            j = JsonValue::parse(txt);
-        } catch (...) {
-            continue;
-        }
-        if (!j.is_object()) continue;
-        if ((!bundle.config_json.is_object() || !bundle.config_json.at_or_null("vision_config").is_object()) &&
-            j.at_or_null("vision_config").is_object()) {
-            bundle.config_json = j;
-            bundle.config_raw = txt;
-        } else if (j.at_or_null("image_mean").is_array() && j.at_or_null("image_std").is_array()) {
-            const bool is_vid = j.at_or_null("video_processor_type").is_string() &&
-                                !j.at_or_null("image_processor_type").is_string();
-            if (!is_vid || bundle.preproc_raw.empty()) {
-                bundle.preproc_json = j;
+    if (!probe_only) {
+        for (const auto& [name, blob_path] : mi.json_blobs) {
+            if (name == "config.json" || name == "tokenizer.json" || name == "tokenizer-compat/tokenizer.json") {
+                continue;
+            }
+            std::string txt;
+            if (!read_file_text(blob_path, txt, 2U * 1024U * 1024U)) continue;
+            JsonValue j;
+            try {
+                j = JsonValue::parse(txt);
+            } catch (...) {
+                continue;
+            }
+            if (!j.is_object()) continue;
+            if ((!bundle.config_json.is_object() || !bundle.config_json.at_or_null("vision_config").is_object()) &&
+                j.at_or_null("vision_config").is_object()) {
+                bundle.config_json = j;
+                bundle.config_raw = txt;
+            } else if (j.at_or_null("image_mean").is_array() && j.at_or_null("image_std").is_array()) {
+                const bool is_vid = j.at_or_null("video_processor_type").is_string() &&
+                                    !j.at_or_null("image_processor_type").is_string();
+                if (!is_vid || bundle.preproc_raw.empty()) {
+                    bundle.preproc_json = j;
+                    bundle.preproc_raw = txt;
+                }
+            } else if (j.at_or_null("image_processor").is_object() && bundle.preproc_raw.empty()) {
+                bundle.preproc_json = j.at_or_null("image_processor");
                 bundle.preproc_raw = txt;
             }
-        } else if (j.at_or_null("image_processor").is_object() && bundle.preproc_raw.empty()) {
-            bundle.preproc_json = j.at_or_null("image_processor");
-            bundle.preproc_raw = txt;
         }
-        (void)name;
     }
     if (!bundle.config_json.is_object()) {
         bundle.error = "No config.json blob found in Ollama manifest";
         return false;
     }
     for (const auto& [name, blob_path] : mi.tensor_blobs) {
-        (void)name;
+        if (probe_only) {
+            if (!name.empty()) {
+                if (is_vision_raw_name(name)) {
+                    ++bundle.probed_vision_tensor_count;
+                }
+                continue;
+            }
+        } else if (!name.empty() && !is_vision_raw_name(name)) {
+            continue;
+        }
         std::string serr;
         scan_safetensors_header(blob_path, true, bundle.tensors, bundle.total_vision_bytes, &serr);
     }
@@ -433,7 +689,7 @@ struct DetectedFamily {
 
 DetectedFamily detect_vision_family(const VisionSourceBundle& bundle) {
     DetectedFamily out;
-    if (bundle.tensors.empty()) {
+    if (bundle.tensors.empty() && bundle.probed_vision_tensor_count == 0) {
         return out;
     }
     const JsonValue& cfg = bundle.config_json;
@@ -1349,14 +1605,14 @@ bool build_deepseek41v_mmproj(const VisionSourceBundle& bundle,
 EmbeddedVisionProbe probe_embedded_safetensors_vision(const std::string& path_or_manifest) {
     EmbeddedVisionProbe probe;
     VisionSourceBundle bundle;
-    if (!load_vision_source_bundle(path_or_manifest, bundle)) {
+    if (!load_vision_source_bundle(path_or_manifest, bundle, /*probe_only=*/true)) {
         return probe;
     }
-    if (bundle.tensors.empty()) {
+    if (bundle.tensors.empty() && bundle.probed_vision_tensor_count == 0) {
         return probe;
     }
     const DetectedFamily fam = detect_vision_family(bundle);
-    probe.vision_tensor_count = bundle.tensors.size();
+    probe.vision_tensor_count = !bundle.tensors.empty() ? bundle.tensors.size() : bundle.probed_vision_tensor_count;
     probe.vision_weight_bytes = bundle.total_vision_bytes;
     if (fam.kind == VisionFamily::Unknown) {
         probe.reason_if_unsupported = fam.reason_if_unsupported;

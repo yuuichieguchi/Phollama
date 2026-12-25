@@ -301,6 +301,7 @@ bool ServerLauncher::start(std::string& err_out, int timeout_ms) {
 #endif
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    int attempt = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         if (!is_running()) {
             err_out = "Phollama backend exited prematurely during startup.";
@@ -309,10 +310,12 @@ bool ServerLauncher::start(std::string& err_out, int timeout_ms) {
         }
         int status = 0;
         std::string body;
-        if (http_get_local(port_, "/health", status, body, 500) && status == 200) {
+        if (http_get_local(port_, "/health", status, body, 250) && status == 200) {
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const int sleep_ms = (attempt < 30) ? 15 : 50;
+        ++attempt;
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
     err_out = "Timed out waiting for Phollama backend /health on port " + port_str;
     stop();

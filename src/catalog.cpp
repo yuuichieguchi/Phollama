@@ -704,6 +704,11 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
     }
   };
 
+  const bool is_ollama_root =
+      std::filesystem::is_directory(std::filesystem::path(models_dir) / "manifests", ec) &&
+      std::filesystem::is_directory(std::filesystem::path(models_dir) / "blobs", ec);
+  ec.clear();
+
   for (auto it = std::filesystem::recursive_directory_iterator(
            models_dir, std::filesystem::directory_options::skip_permission_denied, ec);
        !ec && it != std::filesystem::recursive_directory_iterator();
@@ -711,6 +716,11 @@ std::vector<LocalModelInfo> discover_local_models(const std::string& models_dir)
     if (it->is_directory(ec)) {
       const std::string fname = it->path().filename().string();
       if (!fname.empty() && fname[0] == '.') {
+        it.disable_recursion_pending();
+        continue;
+      }
+      if (it.depth() == 0 && is_ollama_root &&
+          (fname == "blobs" || fname == "manifests" || fname == "manifests-v2" || fname == "metadata")) {
         it.disable_recursion_pending();
         continue;
       }

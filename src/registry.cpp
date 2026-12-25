@@ -262,7 +262,13 @@ std::string ModelRegistry::register_model(const std::string& path,
                                           const std::string& alias,
                                           bool preload,
                                           bool smart_defaults_applied) {
-    ModelMetadata probed = probe_model_metadata(path, alias);
+    return register_model_with_meta(path, probe_model_metadata(path, alias), preload, smart_defaults_applied);
+}
+
+std::string ModelRegistry::register_model_with_meta(const std::string& path,
+                                                    ModelMetadata probed,
+                                                    bool preload,
+                                                    bool smart_defaults_applied) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     for (const auto& e : entries_) {
@@ -378,7 +384,7 @@ size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive
                 it != probed.extra_details.end() && it->second.as_bool(false)) {
                 continue;
             }
-            register_model(f, "", false);
+            register_model_with_meta(f, std::move(probed), false, false);
             ++added;
         } catch (...) {
             // Skip unreadable/corrupt candidate files during directory scan

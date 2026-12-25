@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 #include "posix_compat.hpp"
 
 namespace phollama {
@@ -84,11 +86,100 @@ bool read_phuf_str(std::ifstream& ifs, std::string& out) {
     return true;
 }
 
-bool read_gguf_str(std::ifstream& ifs, std::string& out) {
+class BufferedFileReader {
+public:
+    explicit BufferedFileReader(const std::string& path, size_t buf_size = 256 * 1024)
+        : ifs_(path, std::ios::binary), buf_(buf_size) {}
+
+    bool is_open() const { return ifs_.is_open(); }
+
+    bool read_bytes(void* dst, size_t n) {
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        while (n > 0) {
+            const size_t avail = end_ - pos_;
+            if (avail > 0) {
+                const size_t take = std::min(avail, n);
+                std::memcpy(out, buf_.data() + pos_, take);
+                pos_ += take;
+                out += take;
+                n -= take;
+                continue;
+            }
+            if (n >= buf_.size()) {
+                if (eof_reached_) return false;
+                ifs_.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n));
+                const std::streamsize got = ifs_.gcount();
+                if (ifs_.eof()) {
+                    eof_reached_ = true;
+                    ifs_.clear();
+                }
+                if (got <= 0 || static_cast<size_t>(got) < n) return false;
+                return true;
+            }
+            if (!refill()) return false;
+        }
+        return true;
+    }
+
+    template <typename T>
+    bool read_pod(T& out) {
+        if (end_ - pos_ >= sizeof(T)) {
+            std::memcpy(&out, buf_.data() + pos_, sizeof(T));
+            pos_ += sizeof(T);
+            return true;
+        }
+        return read_bytes(&out, sizeof(T));
+    }
+
+    bool skip_bytes(uint64_t n) {
+        if (n == 0) return true;
+        const size_t avail = end_ - pos_;
+        if (n <= avail) {
+            pos_ += static_cast<size_t>(n);
+            return true;
+        }
+        n -= avail;
+        pos_ = 0;
+        end_ = 0;
+        if (eof_reached_) return false;
+        while (n > 0) {
+            const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+            const uint64_t step = std::min<uint64_t>(n, max_off);
+            ifs_.seekg(static_cast<std::streamoff>(step), std::ios::cur);
+            if (!ifs_) return false;
+            n -= step;
+        }
+        return true;
+    }
+
+private:
+    bool refill() {
+        if (eof_reached_) return false;
+        pos_ = 0;
+        end_ = 0;
+        ifs_.read(reinterpret_cast<char*>(buf_.data()), static_cast<std::streamsize>(buf_.size()));
+        const std::streamsize got = ifs_.gcount();
+        if (ifs_.eof()) {
+            eof_reached_ = true;
+            ifs_.clear();
+        }
+        if (got <= 0) return false;
+        end_ = static_cast<size_t>(got);
+        return true;
+    }
+
+    std::ifstream ifs_;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0;
+    size_t end_ = 0;
+    bool eof_reached_ = false;
+};
+
+bool read_gguf_str(BufferedFileReader& r, std::string& out) {
     uint64_t len = 0;
-    if (!read_val(ifs, len) || len > 64 * 1024 * 1024) return false;
+    if (!r.read_pod(len) || len > 64 * 1024 * 1024) return false;
     out.resize(static_cast<size_t>(len));
-    if (len > 0 && !ifs.read(out.data(), static_cast<std::streamsize>(len))) return false;
+    if (len > 0 && !r.read_bytes(out.data(), static_cast<size_t>(len))) return false;
     return true;
 }
 
@@ -114,31 +205,36 @@ size_t gguf_scalar_size(uint32_t t) {
     }
 }
 
-bool skip_gguf_value(std::ifstream& ifs, uint32_t vtype) {
+bool skip_gguf_value(BufferedFileReader& r, uint32_t vtype) {
     if (vtype == 8) {
         uint64_t len = 0;
-        if (!read_val(ifs, len) || len > 256 * 1024 * 1024) return false;
-        ifs.seekg(static_cast<std::streamoff>(len), std::ios::cur);
-        return static_cast<bool>(ifs);
+        if (!r.read_pod(len) || len > 256 * 1024 * 1024) return false;
+        return r.skip_bytes(len);
     }
     if (vtype == 9) {
         uint32_t elem_type = 0;
         uint64_t arr_len = 0;
-        if (!read_val(ifs, elem_type) || !read_val(ifs, arr_len)) return false;
+        if (!r.read_pod(elem_type) || !r.read_pod(arr_len)) return false;
         size_t ssz = gguf_scalar_size(elem_type);
         if (ssz > 0) {
-            ifs.seekg(static_cast<std::streamoff>(arr_len * ssz), std::ios::cur);
-            return static_cast<bool>(ifs);
+            if (arr_len > std::numeric_limits<uint64_t>::max() / ssz) return false;
+            return r.skip_bytes(arr_len * ssz);
+        }
+        if (elem_type == 8) {
+            for (uint64_t i = 0; i < arr_len; ++i) {
+                uint64_t slen = 0;
+                if (!r.read_pod(slen) || slen > 256 * 1024 * 1024 || !r.skip_bytes(slen)) return false;
+            }
+            return true;
         }
         for (uint64_t i = 0; i < arr_len; ++i) {
-            if (!skip_gguf_value(ifs, elem_type)) return false;
+            if (!skip_gguf_value(r, elem_type)) return false;
         }
         return true;
     }
     size_t ssz = gguf_scalar_size(vtype);
     if (ssz == 0) return false;
-    ifs.seekg(static_cast<std::streamoff>(ssz), std::ios::cur);
-    return static_cast<bool>(ifs);
+    return r.skip_bytes(ssz);
 }
 
 std::string gguf_ftype_string(uint32_t ftype) {
@@ -260,16 +356,16 @@ ModelMetadata probe_phuf_header(const std::string& path, const std::string& alia
 }
 
 ModelMetadata probe_gguf_header(const std::string& path, const std::string& alias) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) throw std::runtime_error("Cannot open GGUF file: " + path);
+    BufferedFileReader r(path);
+    if (!r.is_open()) throw std::runtime_error("Cannot open GGUF file: " + path);
 
     char magic[4]{};
     uint32_t version = 0;
     uint64_t tensor_count = 0;
     uint64_t kv_count = 0;
-    if (!ifs.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
-        !read_val(ifs, version) || version < 2 || version > 3 ||
-        !read_val(ifs, tensor_count) || !read_val(ifs, kv_count)) {
+    if (!r.read_bytes(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
+        !r.read_pod(version) || version < 2 || version > 3 ||
+        !r.read_pod(tensor_count) || !r.read_pod(kv_count)) {
         throw std::runtime_error("Invalid GGUF header: " + path);
     }
 
@@ -292,22 +388,22 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     uint32_t indexer_key_length = 0;
 
     auto read_u32_like = [&](uint32_t vtype, uint32_t& out) -> bool {
-        if (vtype == 4) return read_val(ifs, out);
+        if (vtype == 4) return r.read_pod(out);
         if (vtype == 5) {
             int32_t v = 0;
-            if (!read_val(ifs, v)) return false;
+            if (!r.read_pod(v)) return false;
             out = (v >= 0) ? static_cast<uint32_t>(v) : 0;
             return true;
         }
         if (vtype == 10) {
             uint64_t v = 0;
-            if (!read_val(ifs, v)) return false;
+            if (!r.read_pod(v)) return false;
             out = static_cast<uint32_t>(v);
             return true;
         }
         if (vtype == 11) {
             int64_t v = 0;
-            if (!read_val(ifs, v)) return false;
+            if (!r.read_pod(v)) return false;
             out = (v >= 0) ? static_cast<uint32_t>(v) : 0;
             return true;
         }
@@ -317,16 +413,16 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     for (uint64_t i = 0; i < kv_count; ++i) {
         std::string key;
         uint32_t vtype = 0;
-        if (!read_gguf_str(ifs, key) || !read_val(ifs, vtype)) {
+        if (!read_gguf_str(r, key) || !r.read_pod(vtype)) {
             throw std::runtime_error("Corrupt GGUF KV entry in: " + path);
         }
 
         if (key == "general.architecture" && vtype == 8) {
-            if (!read_gguf_str(ifs, arch)) throw std::runtime_error("Corrupt GGUF arch string");
+            if (!read_gguf_str(r, arch)) throw std::runtime_error("Corrupt GGUF arch string");
         } else if (key == "general.name" && vtype == 8) {
-            if (!read_gguf_str(ifs, gname)) throw std::runtime_error("Corrupt GGUF name string");
+            if (!read_gguf_str(r, gname)) throw std::runtime_error("Corrupt GGUF name string");
         } else if (key == "general.file_type") {
-            if (!read_u32_like(vtype, ftype) && !skip_gguf_value(ifs, vtype)) {
+            if (!read_u32_like(vtype, ftype) && !skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF file_type");
             }
         } else if (key.size() > 15 &&
@@ -334,7 +430,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 ctx_len = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF context_length");
             }
         } else if (key.size() > 13 &&
@@ -342,7 +438,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 expert_count = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF expert_count");
             }
         } else if (key.size() > 12 &&
@@ -350,7 +446,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 block_count = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF block_count");
             }
         } else if (key.size() > 21 &&
@@ -358,21 +454,21 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 nextn_predict_layers = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF nextn_predict_layers");
             }
         } else if (key.size() > 27 &&
                    key.compare(key.size() - 27, 27, ".nextn_shared_target_tensors") == 0 &&
                    vtype == 7) {
             uint8_t bv = 0;
-            if (!read_val(ifs, bv)) throw std::runtime_error("Corrupt GGUF nextn_shared_target_tensors");
+            if (!r.read_pod(bv)) throw std::runtime_error("Corrupt GGUF nextn_shared_target_tensors");
             nextn_shared_target_tensors = (bv != 0);
         } else if (key.size() > 17 &&
                    key.compare(key.size() - 17, 17, ".embedding_length") == 0) {
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 embedding_length = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF embedding_length");
             }
         } else if (key.size() > 21 &&
@@ -380,7 +476,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 head_count = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF head_count");
             }
         } else if (key.size() > 24 &&
@@ -388,7 +484,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             if (vtype == 9) {
                 uint32_t elem_type = 0;
                 uint64_t arr_len = 0;
-                if (!read_val(ifs, elem_type) || !read_val(ifs, arr_len) || arr_len > 4096) {
+                if (!r.read_pod(elem_type) || !r.read_pod(arr_len) || arr_len > 4096) {
                     throw std::runtime_error("Corrupt GGUF head_count_kv array");
                 }
                 head_count_kv_arr.clear();
@@ -397,13 +493,13 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
                     uint32_t val = 0;
                     if (read_u32_like(elem_type, val)) {
                         head_count_kv_arr.push_back(val);
-                    } else if (!skip_gguf_value(ifs, elem_type)) {
+                    } else if (!skip_gguf_value(r, elem_type)) {
                         throw std::runtime_error("Corrupt GGUF head_count_kv element");
                     }
                 }
             } else if (read_u32_like(vtype, head_count_kv_scalar)) {
                 has_head_count_kv_scalar = true;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF head_count_kv");
             }
         } else if (key.size() > 21 &&
@@ -411,7 +507,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 key_length = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF key_length");
             }
         } else if (key.size() > 23 &&
@@ -419,7 +515,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 value_length = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF value_length");
             }
         } else if (key.size() > 29 &&
@@ -427,23 +523,32 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint32_t val = 0;
             if (read_u32_like(vtype, val)) {
                 indexer_key_length = val;
-            } else if (!skip_gguf_value(ifs, vtype)) {
+            } else if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF indexer.key_length");
             }
         } else if (key == "tokenizer.ggml.tokens" && vtype == 9) {
             uint32_t elem_type = 0;
             uint64_t arr_len = 0;
-            if (!read_val(ifs, elem_type) || !read_val(ifs, arr_len)) {
+            if (!r.read_pod(elem_type) || !r.read_pod(arr_len)) {
                 throw std::runtime_error("Corrupt GGUF tokens array");
             }
             vocab_size = static_cast<uint32_t>(arr_len);
-            for (uint64_t j = 0; j < arr_len; ++j) {
-                if (!skip_gguf_value(ifs, elem_type)) {
-                    throw std::runtime_error("Corrupt GGUF token entry");
+            if (elem_type == 8) {
+                for (uint64_t j = 0; j < arr_len; ++j) {
+                    uint64_t slen = 0;
+                    if (!r.read_pod(slen) || slen > 256 * 1024 * 1024 || !r.skip_bytes(slen)) {
+                        throw std::runtime_error("Corrupt GGUF token entry");
+                    }
+                }
+            } else {
+                for (uint64_t j = 0; j < arr_len; ++j) {
+                    if (!skip_gguf_value(r, elem_type)) {
+                        throw std::runtime_error("Corrupt GGUF token entry");
+                    }
                 }
             }
         } else {
-            if (!skip_gguf_value(ifs, vtype)) {
+            if (!skip_gguf_value(r, vtype)) {
                 throw std::runtime_error("Corrupt GGUF KV value for key: " + key);
             }
         }
@@ -489,16 +594,16 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     uint64_t moe_bytes_exact = 0;
     uint64_t ple_weight_bytes = 0;
     bool has_blk0_tensor = false;
-    auto scan_tensor_infos = [&](std::ifstream& sifs, uint64_t tcount) {
+    auto scan_tensor_infos = [&](BufferedFileReader& sr, uint64_t tcount) {
         for (uint64_t t = 0; t < tcount; ++t) {
             std::string tname;
             uint32_t ndim = 0;
-            if (!read_gguf_str(sifs, tname) || !read_val(sifs, ndim) || ndim > 8) break;
+            if (!read_gguf_str(sr, tname) || !sr.read_pod(ndim) || ndim > 8) break;
             uint64_t elems = 1;
             bool ok = true;
             for (uint32_t d = 0; d < ndim; ++d) {
                 uint64_t dim = 0;
-                if (!read_val(sifs, dim)) {
+                if (!sr.read_pod(dim)) {
                     ok = false;
                     break;
                 }
@@ -506,7 +611,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             }
             uint32_t ggml_type = 0;
             uint64_t offset = 0;
-            if (!ok || !read_val(sifs, ggml_type) || !read_val(sifs, offset)) break;
+            if (!ok || !sr.read_pod(ggml_type) || !sr.read_pod(offset)) break;
             (void)offset;
             if (tname.compare(0, 6, "blk.0.") == 0) {
                 has_blk0_tensor = true;
@@ -529,7 +634,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             }
         }
     };
-    scan_tensor_infos(ifs, tensor_count);
+    scan_tensor_infos(r, tensor_count);
 
     // Aggregate all split GGUF shards matching *-NNNNN-of-MMMMM.gguf if present
     uint64_t total_file_bytes = get_file_size(path);
@@ -570,28 +675,28 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
                         if (all_found && sum_bytes > 0) {
                             total_file_bytes = sum_bytes;
                             for (const auto& sp : sibling_paths) {
-                                std::ifstream sifs(sp, std::ios::binary);
-                                if (!sifs) continue;
+                                BufferedFileReader sr(sp);
+                                if (!sr.is_open()) continue;
                                 char smagic[4]{};
                                 uint32_t sver = 0;
                                 uint64_t stcount = 0;
                                 uint64_t skvcount = 0;
-                                if (!sifs.read(smagic, 4) || std::memcmp(smagic, "GGUF", 4) != 0 ||
-                                    !read_val(sifs, sver) || sver < 2 || sver > 3 ||
-                                    !read_val(sifs, stcount) || !read_val(sifs, skvcount)) {
+                                if (!sr.read_bytes(smagic, 4) || std::memcmp(smagic, "GGUF", 4) != 0 ||
+                                    !sr.read_pod(sver) || sver < 2 || sver > 3 ||
+                                    !sr.read_pod(stcount) || !sr.read_pod(skvcount)) {
                                     continue;
                                 }
                                 bool kv_ok = true;
                                 for (uint64_t k = 0; k < skvcount; ++k) {
                                     std::string skey;
                                     uint32_t svt = 0;
-                                    if (!read_gguf_str(sifs, skey) || !read_val(sifs, svt) || !skip_gguf_value(sifs, svt)) {
+                                    if (!read_gguf_str(sr, skey) || !sr.read_pod(svt) || !skip_gguf_value(sr, svt)) {
                                         kv_ok = false;
                                         break;
                                     }
                                 }
                                 if (kv_ok) {
-                                    scan_tensor_infos(sifs, stcount);
+                                    scan_tensor_infos(sr, stcount);
                                 }
                             }
                         }
