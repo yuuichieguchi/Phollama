@@ -364,31 +364,91 @@ PullPlan resolve_hf_pull_plan(const ParsedPullSpec& spec,
         throw std::runtime_error("No .gguf, .phuf, or SafeTensors model files found in repo '" + spec.hf_repo + "'");
     }
 
+    auto is_auxiliary_gguf_path = [](std::string_view rel_path) -> bool {
+        const std::string lp = to_lower_str(rel_path);
+        const size_t slash = lp.find_last_of('/');
+        const std::string_view base = (slash == std::string::npos) ? std::string_view(lp) : std::string_view(lp).substr(slash + 1);
+        if (base.rfind("mmproj", 0) == 0 || lp.find("mmproj") != std::string::npos) return true;
+        if (base.find("imatrix") != std::string::npos || lp.find("imatrix") != std::string::npos) return true;
+        if (base.rfind("mtp-", 0) == 0 || lp.rfind("mtp/", 0) == 0 || lp.find("/mtp/") != std::string::npos) return true;
+        if (ends_with_ci(base, "-mtp.gguf") || ends_with_ci(base, "_mtp.gguf")) return true;
+        return false;
+    };
+
+    const std::string hint_lower = to_lower_str(spec.quant_hint);
+    const bool hint_requests_aux =
+        hint_lower.find("mmproj") != std::string::npos ||
+        hint_lower.find("mtp") != std::string::npos ||
+        hint_lower.find("imatrix") != std::string::npos;
+
+    std::vector<HfFileEntry> primary_candidates;
+    if (!hint_requests_aux) {
+        for (const auto& c : model_candidates) {
+            if (!is_auxiliary_gguf_path(c.path)) {
+                primary_candidates.push_back(c);
+            }
+        }
+    }
+    if (primary_candidates.empty()) {
+        primary_candidates = model_candidates;
+    }
+
+    auto normalize_quant_alias = [](const std::string& q) -> std::string {
+        std::string l = to_lower_str(q);
+        if (l == "iq2_xss") return "iq2_xxs";
+        if (l == "iq3_xss") return "iq3_xxs";
+        return l;
+    };
+
     std::string chosen = spec.hf_filename;
     if (chosen.empty()) {
         auto find_best = [&](const std::string& substr) -> std::string {
             std::string needle = to_lower_str(substr);
             std::string fallback_split;
-            for (const auto& c : model_candidates) {
+            for (const auto& c : primary_candidates) {
                 std::string lc = to_lower_str(c.path);
-                if (lc.find(needle) != std::string::npos) {
-                    if (lc.find("-00001-of-") == std::string::npos) return c.path;
-                    if (fallback_split.empty()) fallback_split = c.path;
+                if (lc.find(needle) == std::string::npos) continue;
+                std::string sp_prefix;
+                uint32_t sp_idx = 0, sp_tot = 0;
+                if (try_parse_split_gguf_shard(c.path, sp_prefix, sp_idx, sp_tot)) {
+                    if (sp_idx == 1 && fallback_split.empty()) {
+                        fallback_split = c.path;
+                    }
+                    continue;
                 }
+                return c.path;
             }
             return fallback_split;
         };
         if (!spec.quant_hint.empty()) {
             chosen = find_best(spec.quant_hint);
+            if (chosen.empty()) {
+                const std::string norm_hint = normalize_quant_alias(spec.quant_hint);
+                if (norm_hint != hint_lower) {
+                    chosen = find_best(norm_hint);
+                }
+            }
+            if (chosen.empty()) {
+                std::string avail;
+                const size_t limit = std::min<size_t>(primary_candidates.size(), 12);
+                for (size_t i = 0; i < limit; ++i) {
+                    if (i > 0) avail += ", ";
+                    avail += primary_candidates[i].path;
+                }
+                if (primary_candidates.size() > limit) avail += ", ...";
+                throw std::runtime_error(
+                    "No model file matching '" + spec.quant_hint + "' in repo '" + spec.hf_repo +
+                    "'. Available: " + avail);
+            }
         }
         if (chosen.empty()) {
-            for (const char* pref : {"q4_k_m", "q4_k_s", "q8_0", ".phuf", ".photon"}) {
+            for (const char* pref : {"q4_k_m", "q4_k_s", "q4_0", "mxfp4", "iq3_xxs", "q3_k_m", "q2_k", "iq2_xxs", "q8_0", ".phuf", ".photon"}) {
                 chosen = find_best(pref);
                 if (!chosen.empty()) break;
             }
         }
         if (chosen.empty()) {
-            chosen = model_candidates.front().path;
+            chosen = primary_candidates.front().path;
         }
     }
 

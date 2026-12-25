@@ -3804,13 +3804,17 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
 
     std::vector<std::string> applied_items;
 
+    constexpr uint64_t kGiBBytes = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t non_ple_bytes =
         (hints.ple_weight_bytes > 0 && hints.ple_weight_bytes < weight_bytes)
             ? (weight_bytes - hints.ple_weight_bytes)
             : weight_bytes;
+    const uint64_t effective_kv_bpt = (hints.kv_q8_bytes_per_token > 0)
+        ? std::clamp<uint64_t>((hints.kv_q8_bytes_per_token * 5ULL) / 4ULL, 4096ULL, 131072ULL)
+        : (128ULL * 1024ULL);
     uint64_t os_and_kv_reserve = std::max<uint64_t>(2560ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
     if (explicit_opts.context_size && lopts.context_size > 4096u) {
-        os_and_kv_reserve += static_cast<uint64_t>(lopts.context_size - 4096u) * 128ULL * 1024ULL;
+        os_and_kv_reserve += static_cast<uint64_t>(lopts.context_size - 4096u) * effective_kv_bpt;
     }
     uint64_t uma_fit_budget = (total_ram_bytes > os_and_kv_reserve)
         ? (total_ram_bytes - os_and_kv_reserve)
@@ -3856,7 +3860,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint64_t draft_res_b = (arch == "qwen4exp") ? (900ULL << 20) : 0ULL;
         const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : 4096u;
         const uint64_t kv_comp_b = (1280ULL << 20) +
-            ((eff_ctx > 4096u) ? static_cast<uint64_t>(eff_ctx - 4096u) * 128ULL * 1024ULL : 0ULL);
+            ((eff_ctx > 4096u) ? static_cast<uint64_t>(eff_ctx - 4096u) * effective_kv_bpt : 0ULL);
         const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
         const uint64_t fixed_b = os_res_b + dense_b + ple_res_b + draft_res_b + kv_comp_b;
         uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : (512ULL << 20);
@@ -3881,8 +3885,12 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         if (!explicit_opts.moe_quant && lopts.moe_quant != "none") {
             lopts.moe_quant = "none";
         }
-        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-        if (!explicit_opts.dense_quant && !hints.is_compact_quant && total_ram_bytes <= 40ULL * kGiB &&
+        if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
+            total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
+            lopts.enable_mtp = false;
+            applied_items.push_back("--no-mtp");
+        }
+        if (!explicit_opts.dense_quant && !hints.is_compact_quant && total_ram_bytes <= 40ULL * kGiBBytes &&
             (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
             lopts.dense_quant = "q4_k";
             applied_items.push_back("--dense-quant q4_k");
@@ -3980,6 +3988,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 !lopts.cpu_moe && lopts.n_cpu_moe <= 0) {
                 lopts.cpu_moe = true;
                 applied_items.push_back("--cpu-moe");
+            }
+            if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
+                total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
+                lopts.enable_mtp = false;
+                applied_items.push_back("--no-mtp");
             }
             if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
                 const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
@@ -4109,6 +4122,9 @@ UmaKvComputeReserveResult estimate_uma_kv_and_compute_bytes(const UmaKvComputeRe
         const uint64_t k_row = row_bytes_for_type(in.type_k, static_cast<uint64_t>(layer.n_head_kv) * layer.head_dim_k);
         const uint64_t v_row = row_bytes_for_type(in.type_v, static_cast<uint64_t>(layer.n_head_kv) * layer.head_dim_v);
         out.kv_cache_bytes += eff_ctx * (k_row + v_row);
+        if (layer.has_indexer && in.indexer_head_dim > 0) {
+            out.kv_cache_bytes += eff_ctx * row_bytes_for_type(in.type_k, static_cast<uint64_t>(in.indexer_head_dim));
+        }
     }
 
     const uint64_t ubatch = std::min<uint64_t>(n_batch, 512ULL);
@@ -9887,17 +9903,16 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
         return empty_res;
     }
 
-    // Never cap MoE models here (they have dedicated MoE cache / CPU-MoE routing).
-    if (gguf_get_u32_any(gctx, arch + ".expert_count", 0u) > 0u) {
-        return empty_res;
-    }
+    const bool has_cpu_moe_override = req.cpu_moe || req.n_cpu_moe > 0;
+    const bool is_moe_model = (gguf_get_u32_any(gctx, arch + ".expert_count", 0u) > 0u);
+    bool seen_moe_tensor = is_moe_model;
     uint32_t max_blk_seen = 0;
     bool has_blk_seen = false;
     for (const auto& [name, _] : tensor_sizes) {
         if (name.find("_exps.") != std::string::npos ||
             ends_with(name, "ffn_gate_inp.weight") ||
             ends_with(name, "ffn_gate_inp.bias")) {
-            return empty_res;
+            seen_moe_tensor = true;
         }
         if (starts_with(name, "blk.")) {
             const size_t dot = name.find('.', 4);
@@ -9917,6 +9932,10 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
             }
         }
     }
+    // Preserve previous behavior: only budget MoE models when routed experts are offloaded to CPU.
+    if (seen_moe_tensor && !has_cpu_moe_override) {
+        return empty_res;
+    }
 
     uint32_t n_blocks = gguf_get_u32_any(gctx, arch + ".block_count", 0u);
     if (has_blk_seen) {
@@ -9925,12 +9944,22 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
     if (n_blocks == 0) {
         return empty_res;
     }
+    const uint32_t n_nextn = gguf_get_u32_any(gctx, arch + ".nextn_predict_layers", 0u);
+    const uint32_t n_trunk = (n_nextn > 0 && n_nextn < n_blocks) ? (n_blocks - n_nextn) : n_blocks;
+    const uint32_t n_active_blocks = req.load_mtp ? n_blocks : n_trunk;
 
     UmaDenseBudgetInput bud;
     bud.gpu_working_set_bytes = req.gpu_working_set_bytes;
     bud.avail_ram_bytes = req.avail_ram_bytes;
     bud.external_reserve_bytes = req.external_reserve_bytes;
-    bud.layer_bytes.assign(n_blocks, 0ULL);
+    bud.layer_bytes.assign(n_active_blocks, 0ULL);
+
+    auto is_routed_expert_tensor = [](std::string_view tname) -> bool {
+        return tname.find("ffn_up_exps.") != std::string_view::npos ||
+               tname.find("ffn_down_exps.") != std::string_view::npos ||
+               tname.find("ffn_gate_exps.") != std::string_view::npos ||
+               tname.find("ffn_gate_up_exps.") != std::string_view::npos;
+    };
 
     for (const auto& [name, bytes] : tensor_sizes) {
         if (starts_with(name, "blk.")) {
@@ -9945,10 +9974,16 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
                 }
                 if (digits) {
                     const uint32_t il = static_cast<uint32_t>(std::stoul(name.substr(4, dot - 4)));
-                    if (il < n_blocks) {
-                        bud.layer_bytes[il] += bytes;
+                    if (il >= n_active_blocks) {
                         continue;
                     }
+                    const bool is_cpu_exp_layer = (il < n_trunk) &&
+                        (req.cpu_moe || (req.n_cpu_moe > 0 && il < static_cast<uint32_t>(req.n_cpu_moe)));
+                    if (is_cpu_exp_layer && is_routed_expert_tensor(name)) {
+                        continue;
+                    }
+                    bud.layer_bytes[il] += bytes;
+                    continue;
                 }
             }
         }
@@ -9987,6 +10022,7 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
     if (swa_window > 0 && gguf_find_key(gctx, (arch + ".attention.sliding_window_pattern").c_str()) >= 0) {
         swa_pattern = gguf_get_u32_array_or_scalar(gctx, arch + ".attention.sliding_window_pattern", n_blocks, 0u);
     }
+    const uint32_t indexer_head_dim = gguf_get_u32_any(gctx, arch + ".attention.indexer.key_length", 0u);
 
     const uint32_t n_slots = std::max<uint32_t>(1u, req.n_parallel);
     uint32_t per_slot_ctx = (req.context_size > 0)
@@ -10005,13 +10041,15 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
     kv_in.n_head = n_head;
     kv_in.head_dim_k = head_dim_k;
     kv_in.vocab_size = vocab_size;
-    kv_in.layers.reserve(n_blocks);
-    for (uint32_t il = 0; il < n_blocks; ++il) {
+    kv_in.indexer_head_dim = indexer_head_dim;
+    kv_in.layers.reserve(n_active_blocks);
+    for (uint32_t il = 0; il < n_active_blocks; ++il) {
         UmaKvLayerSpec sp;
         sp.n_head_kv = head_kv_arr[il];
         sp.head_dim_k = head_dim_k;
         sp.head_dim_v = head_dim_v;
         sp.swa_window = (swa_window > 0 && swa_pattern[il] != 0) ? swa_window : 0u;
+        sp.has_indexer = (indexer_head_dim > 0 && sp.n_head_kv > 0);
         kv_in.layers.push_back(sp);
     }
 
@@ -10043,14 +10081,51 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_for_gguf_file(
         ~Guard() { if (c) gguf_free(c); }
     } guard{gctx};
 
-    const int64_t n_tensors = gguf_get_n_tensors(gctx);
     std::vector<std::pair<std::string, uint64_t>> tensor_sizes;
-    tensor_sizes.reserve(static_cast<size_t>(std::max<int64_t>(0, n_tensors)));
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        const char* tname = gguf_get_tensor_name(gctx, i);
-        if (!tname) continue;
-        tensor_sizes.emplace_back(tname, static_cast<uint64_t>(gguf_get_tensor_size(gctx, i)));
+    auto collect_tensors = [&](const struct gguf_context* c) {
+        const int64_t n_tensors = gguf_get_n_tensors(c);
+        tensor_sizes.reserve(tensor_sizes.size() + static_cast<size_t>(std::max<int64_t>(0, n_tensors)));
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char* tname = gguf_get_tensor_name(c, i);
+            if (!tname) continue;
+            tensor_sizes.emplace_back(tname, static_cast<uint64_t>(gguf_get_tensor_size(c, i)));
+        }
+    };
+    collect_tensors(gctx);
+
+    // Aggregate sibling split GGUF shards matching *-NNNNN-of-MMMMM.gguf.
+    const std::string ext = ".gguf";
+    if (gguf_path.size() > 19 && gguf_path.compare(gguf_path.size() - ext.size(), ext.size(), ext) == 0) {
+        const std::string stem = gguf_path.substr(0, gguf_path.size() - ext.size());
+        if (stem.size() > 15 && stem.compare(stem.size() - 9, 4, "-of-") == 0) {
+            const std::string total_str = stem.substr(stem.size() - 5);
+            const std::string shard_str = stem.substr(stem.size() - 14, 5);
+            auto is_5_digits = [](const std::string& s) {
+                if (s.size() != 5) return false;
+                for (char c : s) if (c < '0' || c > '9') return false;
+                return true;
+            };
+            if (stem[stem.size() - 15] == '-' && is_5_digits(total_str) && is_5_digits(shard_str)) {
+                const uint32_t total_shards = static_cast<uint32_t>(std::stoul(total_str));
+                const uint32_t cur_shard = static_cast<uint32_t>(std::stoul(shard_str));
+                if (total_shards > 1 && total_shards <= 512) {
+                    const std::string prefix = stem.substr(0, stem.size() - 14);
+                    for (uint32_t s = 1; s <= total_shards; ++s) {
+                        if (s == cur_shard) continue;
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "%05u-of-%05u.gguf", s, total_shards);
+                        const std::string sp = prefix + buf;
+                        struct gguf_context* sg = gguf_init_from_file(sp.c_str(), params);
+                        if (sg) {
+                            collect_tensors(sg);
+                            gguf_free(sg);
+                        }
+                    }
+                }
+            }
+        }
     }
+
     return compute_uma_dense_gpu_layers_from_gguf_and_tensors(gctx, tensor_sizes, req);
 }
 

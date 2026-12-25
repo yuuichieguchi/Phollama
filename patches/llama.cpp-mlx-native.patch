@@ -11016,7 +11016,7 @@ index 741da34..98805e4 100644
  
  void ggml_quantize_init(enum ggml_type type) {
 diff --git a/include/llama.h b/include/llama.h
-index 3fb2bb3..abb7865 100644
+index 3fb2bb3..d91cf25 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -535,6 +535,60 @@ extern "C" {
@@ -11118,7 +11118,7 @@ index 3fb2bb3..abb7865 100644
  
      LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
-@@ -604,6 +689,12 @@ extern "C" {
+@@ -604,9 +689,24 @@ extern "C" {
      LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
@@ -11130,8 +11130,20 @@ index 3fb2bb3..abb7865 100644
 +    LLAMA_API bool    llama_model_has_ple_stream(const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
++    LLAMA_API int32_t llama_model_n_head_kv_max(const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
-@@ -796,6 +887,16 @@ extern "C" {
++    LLAMA_API uint64_t llama_model_estimate_memory_bytes(
++            const struct llama_model * model,
++            uint32_t n_ctx_total,
++            uint32_t n_ubatch,
++            uint32_t n_slots,
++            enum ggml_type type_k,
++            enum ggml_type type_v,
++            uint32_t n_rs_seq);
+ 
+     // Get the model's RoPE frequency scaling factor
+     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
+@@ -796,6 +896,16 @@ extern "C" {
                   llama_pos p0,
                   llama_pos p1);
  
@@ -11148,7 +11160,7 @@ index 3fb2bb3..abb7865 100644
      // Copy all tokens that belong to the specified sequence to another sequence
      // p0 < 0 : [0,  p1]
      // p1 < 0 : [p0, inf)
-@@ -958,6 +1059,23 @@ extern "C" {
+@@ -958,6 +1068,23 @@ extern "C" {
                      llama_seq_id   dest_seq_id,
             llama_state_seq_flags   flags);
  
@@ -11172,7 +11184,7 @@ index 3fb2bb3..abb7865 100644
      //
      // Decoding
      //
-@@ -1771,6 +1889,34 @@ extern "C" {
+@@ -1771,6 +1898,34 @@ extern "C" {
              ggml_opt_epoch_callback   callback_train,
              ggml_opt_epoch_callback   callback_eval);
  
@@ -15938,7 +15950,7 @@ index 6f2645e..522e11d 100644
 -void llama_prefetch(llama_memory_ranges mr);
 +void llama_prefetch(llama_memory_ranges mr, bool track_rss_cap = false);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index d076412..23b17b4 100644
+index d076412..d263f26 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -547,7 +547,9 @@ llama_model_loader::llama_model_loader(
@@ -16084,7 +16096,7 @@ index d076412..23b17b4 100644
              default:
                  {
                      LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
-@@ -1212,14 +1321,40 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+@@ -1212,14 +1321,105 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
      return true;
  }
  
@@ -16112,6 +16124,71 @@ index d076412..23b17b4 100644
 +    return true;
 +}
 +
++static bool is_gguf_mxfp8_ue8m0_scale(const ggml_tensor * w_meta, const ggml_tensor * s_meta) {
++    if (!w_meta || !s_meta) {
++        return false;
++    }
++    if (w_meta->type != GGML_TYPE_F8_E4M3 || s_meta->type != GGML_TYPE_I8) {
++        return false;
++    }
++    if (w_meta->ne[0] < 32 || (w_meta->ne[0] % 32) != 0) {
++        return false;
++    }
++    return s_meta->ne[0] == (w_meta->ne[0] >> 5) &&
++           s_meta->ne[1] == w_meta->ne[1] &&
++           s_meta->ne[2] == w_meta->ne[2] &&
++           s_meta->ne[3] == w_meta->ne[3];
++}
++
++static void validate_mxfp8_ue8m0_recipe_metadata(const gguf_context * metadata, const std::string & arch_name) {
++    if (!metadata) {
++        return;
++    }
++    const int64_t enc_kid = gguf_find_key(metadata, "magnitude.scale_encoding");
++    if (enc_kid >= 0) {
++        if (gguf_get_kv_type(metadata, enc_kid) != GGUF_TYPE_STRING ||
++            std::string(gguf_get_val_str(metadata, enc_kid)) != "ue8m0") {
++            throw std::runtime_error("unsupported magnitude.scale_encoding for MXFP8 GGUF (expected 'ue8m0')");
++        }
++    }
++    if (!arch_name.empty()) {
++        const std::string ver_key = arch_name + ".operand_recipe.version";
++        const int64_t ver_kid = gguf_find_key(metadata, ver_key.c_str());
++        if (ver_kid >= 0) {
++            int64_t ver = -1;
++            const enum gguf_type vt = gguf_get_kv_type(metadata, ver_kid);
++            if (vt == GGUF_TYPE_UINT32) {
++                ver = gguf_get_val_u32(metadata, ver_kid);
++            } else if (vt == GGUF_TYPE_INT32) {
++                ver = gguf_get_val_i32(metadata, ver_kid);
++            } else if (vt == GGUF_TYPE_UINT64) {
++                ver = static_cast<int64_t>(gguf_get_val_u64(metadata, ver_kid));
++            } else if (vt == GGUF_TYPE_INT64) {
++                ver = gguf_get_val_i64(metadata, ver_kid);
++            }
++            if (ver != 1) {
++                throw std::runtime_error(format("unsupported %s (expected 1, got %lld)", ver_key.c_str(), (long long) ver));
++            }
++        }
++        const std::string rec_key = arch_name + ".operand_recipe.recipes";
++        const int64_t rec_kid = gguf_find_key(metadata, rec_key.c_str());
++        if (rec_kid >= 0) {
++            if (gguf_get_kv_type(metadata, rec_kid) != GGUF_TYPE_ARRAY ||
++                gguf_get_arr_type(metadata, rec_kid) != GGUF_TYPE_STRING) {
++                throw std::runtime_error(format("invalid %s metadata (expected string array)", rec_key.c_str()));
++            }
++            const size_t n_rec = gguf_get_arr_n(metadata, rec_kid);
++            for (size_t i = 0; i < n_rec; ++i) {
++                const char * r = gguf_get_arr_str(metadata, rec_kid, i);
++                if (!r || strncmp(r, "mxfp8_e4m3_b32_ue8m0", 20) != 0) {
++                    throw std::runtime_error(format("unsupported %s entry '%s' (expected prefix 'mxfp8_e4m3_b32_ue8m0')",
++                        rec_key.c_str(), r ? r : "<null>"));
++                }
++            }
++        }
++    }
++}
++
  struct ggml_tensor * llama_model_loader::create_tensor(
          const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
          const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -16126,7 +16203,7 @@ index d076412..23b17b4 100644
  
          auto it = ctx_map.find(key);
          if (it == ctx_map.end()) {
-@@ -1227,7 +1362,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1227,7 +1427,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              int max_n_tensors = n_tensors;
              max_n_tensors += 1;                   // duplicated output tensor
              max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
@@ -16135,19 +16212,64 @@ index d076412..23b17b4 100644
                  max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
              }
              const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
-@@ -1346,7 +1481,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1335,6 +1535,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+ 
+         const ggml_tensor * scale_meta = nullptr;
+         ggml_tensor user_scale_meta = {};
++        bool promoted_mxfp8 = false;
++        ggml_tensor dummy_mlx_scale = {};
+         if (is_matmul_weight && (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID)) {
+             const std::string scale_name = LLM_TN_IMPL(tn.arch, tn.tensor, "scale", tn.bid, tn.xid).str();
+             scale_meta = get_tensor_meta(scale_name.c_str());
+@@ -1346,20 +1548,57 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                      scale_meta = &user_scale_meta;
                  }
              }
 -            if (!scale_meta && ggml_needs_scale(t_meta->type)) {
-+            if (!scale_meta && ggml_needs_scale(t_meta->type) && t_meta->mlx_shards == nullptr) {
++            if (is_gguf_mxfp8_ue8m0_scale(t_meta, scale_meta)) {
++                validate_mxfp8_ue8m0_recipe_metadata(metadata, llm_arch_name(tn.arch));
++                t_meta->type = GGML_TYPE_MLX_MXFP8;
++                t_meta->nb[0] = ggml_type_size(GGML_TYPE_MLX_MXFP8);
++                t_meta->nb[1] = ggml_row_size(GGML_TYPE_MLX_MXFP8, t_meta->ne[0]);
++                for (size_t dim = 2; dim < GGML_MAX_DIMS; ++dim) {
++                    t_meta->nb[dim] = t_meta->nb[dim - 1] * t_meta->ne[dim - 1];
++                }
++                scale_meta = nullptr;
++                dummy_mlx_scale = {};
++                dummy_mlx_scale.type = GGML_TYPE_I8;
++                dummy_mlx_scale.ne[0] = t_meta->ne[0] >> 5;
++                dummy_mlx_scale.ne[1] = t_meta->ne[1];
++                dummy_mlx_scale.ne[2] = t_meta->ne[2];
++                dummy_mlx_scale.ne[3] = t_meta->ne[3];
++                t_meta->mlx_scales = &dummy_mlx_scale;
++                promoted_mxfp8 = true;
++            }
++            if (!promoted_mxfp8 && !scale_meta && ggml_needs_scale(t_meta->type) && t_meta->mlx_shards == nullptr) {
                  throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
                      tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
              }
-@@ -1361,6 +1496,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+-            if (scale_meta && op == GGML_OP_MUL_MAT && !ggml_is_scalar(scale_meta) &&
++            if (!promoted_mxfp8 && scale_meta && op == GGML_OP_MUL_MAT && !ggml_is_scalar(scale_meta) &&
+                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[1])) {
+                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar or have one value per output channel", scale_name.c_str()));
+             }
+-            if (scale_meta && op == GGML_OP_MUL_MAT_ID && !ggml_is_scalar(scale_meta) &&
++            if (!promoted_mxfp8 && scale_meta && op == GGML_OP_MUL_MAT_ID && !ggml_is_scalar(scale_meta) &&
+                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[2]) &&
+                     !(scale_meta->ne[0] == t_meta->ne[1] && scale_meta->ne[1] == t_meta->ne[2] && scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1)) {
+                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar, per expert or per output channel and expert", scale_name.c_str()));
              }
          }
- 
++        struct MlxScaleResetGuard {
++            ggml_tensor * t;
++            bool active;
++            ~MlxScaleResetGuard() {
++                if (active && t) {
++                    t->mlx_scales = nullptr;
++                }
++            }
++        } mlx_scale_guard{t_meta, promoted_mxfp8};
++
 +        if (use_external) {
 +            const auto ext_it = ext_tensors.find(tn.str());
 +            if (ext_it != ext_tensors.end() && !ext_it->second.experts.empty()) {
@@ -16157,11 +16279,10 @@ index d076412..23b17b4 100644
 +                return ggml_backend_cpu_buffer_type();
 +            }
 +        }
-+
+ 
          if (is_lazy) {
              if (is_matmul_weight) {
-                 matmul_weight_bufts[tn.str()] = lazy_read::buft();
-@@ -1390,10 +1535,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1390,10 +1629,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          // check overrides
          if (tensor_buft_overrides) {
              std::string tensor_name = tn.str();
@@ -16178,7 +16299,7 @@ index d076412..23b17b4 100644
                          // when overriding to a CPU buffer, consider the extra buffer types
                          buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
                          if (use_mmap) {
-@@ -1417,6 +1568,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1417,6 +1662,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
  
          if (!buft) {
              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
@@ -16202,7 +16323,7 @@ index d076412..23b17b4 100644
              if (!buft) {
                  throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
              }
-@@ -1449,7 +1617,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1449,7 +1711,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return buft;
      };
  
@@ -16211,7 +16332,7 @@ index d076412..23b17b4 100644
          if (flags & TENSOR_SKIP_IF_VIRTUAL) {
              return nullptr;
          }
-@@ -1500,11 +1668,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1500,11 +1762,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      }
  
      if (flags & TENSOR_READ_LAZY) {
@@ -16236,7 +16357,7 @@ index d076412..23b17b4 100644
      if (flags & TENSOR_ALLOW_RESHAPE) {
          for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
              t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
-@@ -1525,6 +1704,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1525,6 +1798,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return nullptr;
      }
  
@@ -16252,7 +16373,7 @@ index d076412..23b17b4 100644
      ggml_context * ctx = ctx_for_buft(buft);
  
      // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
-@@ -1561,6 +1749,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1561,6 +1843,13 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
              if (!ggml_needs_scale(t->type)) {
                  continue;
              }
@@ -16266,7 +16387,7 @@ index d076412..23b17b4 100644
              std::string scale_name = ggml_get_name(t);
              if (scale_name.size() > 7 && scale_name.compare(scale_name.size() - 7, 7, ".weight") == 0) {
                  scale_name.resize(scale_name.size() - 7);
-@@ -1577,7 +1772,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1577,7 +1866,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
          throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
      }
      if (n_created < n_tensors) {
@@ -16275,7 +16396,7 @@ index d076412..23b17b4 100644
              throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
          }
          LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
-@@ -1611,8 +1806,25 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1611,8 +1900,25 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
  
              const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
  
@@ -16302,7 +16423,7 @@ index d076412..23b17b4 100644
              mmaps_used.emplace_back(mapping->size(), 0);
              if (mlock_mmaps) {
                  std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
-@@ -1685,7 +1897,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
+@@ -1685,7 +1991,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
              continue;
          }
          own.insert(weight);
@@ -16311,7 +16432,7 @@ index d076412..23b17b4 100644
      }
  
      for (const auto & it : ctx_map) {
-@@ -1698,7 +1910,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
+@@ -1698,7 +2004,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
              if (!weight || weight->idx != idx || own.count(weight)) {
                  continue;
              }
@@ -16320,7 +16441,7 @@ index d076412..23b17b4 100644
          }
      }
  
-@@ -1738,7 +1950,7 @@ bool llama_model_loader::load_all_data(
+@@ -1738,7 +2044,7 @@ bool llama_model_loader::load_all_data(
          llama_mlocks * lmlocks,
          llama_progress_callback progress_callback,
          void * progress_callback_user_data) {
@@ -16329,7 +16450,7 @@ index d076412..23b17b4 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
              set_tensor_data(t, set_tensor_data_ud);
          }
-@@ -1866,6 +2078,7 @@ bool llama_model_loader::load_all_data(
+@@ -1866,6 +2172,7 @@ bool llama_model_loader::load_all_data(
      // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
      // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
      ggml_backend_buffer_ptr read_buf;
@@ -16337,7 +16458,7 @@ index d076412..23b17b4 100644
      for (struct ggml_tensor * cur : tensors) {
          const auto * weight = get_weight(ggml_get_name(cur));
          if (weight == nullptr) {
-@@ -1882,6 +2095,47 @@ bool llama_model_loader::load_all_data(
+@@ -1882,6 +2189,47 @@ bool llama_model_loader::load_all_data(
          size_t n_size = ggml_nbytes(cur);
  
          const bool from_mapping = use_mmap || lazy.has(cur);
@@ -16504,7 +16625,7 @@ index e2db739..88868f3 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 0cc4421..4470be8 100644
+index 0cc4421..6c19070 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,21 +26,43 @@
@@ -17863,7 +17984,34 @@ index 0cc4421..4470be8 100644
      if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
          return t;
      }
-@@ -2647,6 +3905,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
+@@ -2557,7 +3815,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+         return t;
+     }
+ 
+-    const int scale_flags = TENSOR_NOT_REQUIRED | (flags & (TENSOR_SKIP | TENSOR_DUPLICATED));
++    const int scale_flags = TENSOR_NOT_REQUIRED | (flags & (TENSOR_SKIP | TENSOR_DUPLICATED | TENSOR_READ_LAZY));
+     const std::pair<const char *, std::unordered_map<const ggml_tensor *, ggml_tensor *> *> scale_suffixes[] = {
+         { "scale",       &w_scales.scale       },
+         { "input_scale", &w_scales.input_scale },
+@@ -2580,6 +3838,17 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+             hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+             tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
+         if (t != nullptr && s != nullptr) {
++            if (strcmp(suffix, "scale") == 0 && t->type == GGML_TYPE_MLX_MXFP8 && s->type == GGML_TYPE_I8) {
++                if (t->ne[0] < 32 || (t->ne[0] % 32) != 0 ||
++                        s->ne[0] != (t->ne[0] >> 5) ||
++                        s->ne[1] != t->ne[1] ||
++                        s->ne[2] != t->ne[2] ||
++                        s->ne[3] != t->ne[3]) {
++                    throw std::runtime_error(format("MXFP8 UE8M0 scale tensor %s shape mismatch for %s", s->name, t->name));
++                }
++                t->mlx_scales = s;
++                continue;
++            }
+             if (s->type != GGML_TYPE_F32) {
+                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+             }
+@@ -2647,6 +3916,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
      return res;
  }
  
@@ -17879,7 +18027,7 @@ index 0cc4421..4470be8 100644
  bool llama_model::no_alloc() const {
      return params.no_alloc;
  }
-@@ -3463,7 +4730,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3463,7 +4741,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      // only the sparse-attention architectures use llama_memory_hybrid_idx
                      // a null filter_idx means the GGUF has no indexer tensors
                      llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
@@ -17888,7 +18036,7 @@ index 0cc4421..4470be8 100644
                      if (arch == LLM_ARCH_KIMI_K31) {
                          // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                          // the KDA layers stay recurrent
-@@ -3487,7 +4754,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3487,7 +4765,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                          };
                      } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
@@ -17897,7 +18045,7 @@ index 0cc4421..4470be8 100644
                          filter_attn = [&](uint32_t il) {
                              return il < hparams.n_layer() && !hparams.is_recr(il);
                          };
-@@ -3495,15 +4762,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3495,15 +4773,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return il < hparams.n_layer() && hparams.is_recr(il);
                          };
  
@@ -17916,7 +18064,7 @@ index 0cc4421..4470be8 100644
                              filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                              filter_recr = [&](uint32_t)    { return false; };
                              if (filter_idx) {
-@@ -3678,6 +4942,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3678,6 +4953,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -17927,7 +18075,7 @@ index 0cc4421..4470be8 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3700,6 +4968,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3700,6 +4979,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -17941,7 +18089,84 @@ index 0cc4421..4470be8 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -3852,6 +5127,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3802,6 +5088,76 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
+     return model->hparams.n_head_kv();
+ }
+ 
++int32_t llama_model_n_head_kv_max(const llama_model * model) {
++    if (!model) {
++        return 0;
++    }
++    uint32_t max_kv = 0;
++    const uint32_t nl = model->hparams.n_layer();
++    for (uint32_t il = 0; il < nl; ++il) {
++        const uint32_t kv = model->hparams.n_head_kv(il);
++        if (kv > max_kv) {
++            max_kv = kv;
++        }
++    }
++    return static_cast<int32_t>(max_kv);
++}
++
++uint64_t llama_model_estimate_memory_bytes(
++        const llama_model * model,
++        uint32_t n_ctx_total,
++        uint32_t n_ubatch,
++        uint32_t n_slots,
++        enum ggml_type type_k,
++        enum ggml_type type_v,
++        uint32_t n_rs_seq) {
++    if (!model) {
++        return 0;
++    }
++    const llama_hparams & hp = model->hparams;
++    const uint32_t nl = hp.n_layer();
++    const uint32_t slots = std::max<uint32_t>(1u, n_slots);
++    const uint64_t rs_slots = std::max<uint64_t>(1u, static_cast<uint64_t>(slots) + static_cast<uint64_t>(n_rs_seq));
++    const bool is_mla = hp.is_mla();
++    const uint32_t n_swa = hp.n_swa;
++    const uint32_t idx_dim = (hp.indexer_head_size > 0)
++        ? (hp.indexer_head_size * (hp.indexer_kpool > 0 ? hp.indexer_kpool_row : 1u))
++        : 0u;
++
++    uint64_t total_bytes = 0;
++    for (uint32_t il = 0; il < nl; ++il) {
++        if (hp.is_recr(il)) {
++            const uint64_t r_elems = static_cast<uint64_t>(hp.n_embd_r());
++            const uint64_t s_elems = static_cast<uint64_t>(hp.n_embd_s());
++            total_bytes += (r_elems + s_elems) * sizeof(float) * rs_slots;
++            continue;
++        }
++        if (!hp.has_kv(il)) {
++            continue;
++        }
++        const uint32_t nhkv = hp.n_head_kv(il);
++        if (nhkv == 0) {
++            continue;
++        }
++        const uint64_t eff_ctx = (hp.is_swa(il) && n_swa > 0)
++            ? std::min<uint64_t>(n_ctx_total, static_cast<uint64_t>(n_swa + n_ubatch) * slots)
++            : static_cast<uint64_t>(n_ctx_total);
++        if (is_mla) {
++            const uint64_t row_k = static_cast<uint64_t>(ggml_row_size(type_k, static_cast<int64_t>(hp.n_embd_head_k_mla())));
++            total_bytes += eff_ctx * row_k;
++        } else {
++            const uint64_t row_k = static_cast<uint64_t>(ggml_row_size(type_k, static_cast<int64_t>(nhkv) * hp.n_embd_head_k(il)));
++            const uint64_t row_v = static_cast<uint64_t>(ggml_row_size(type_v, static_cast<int64_t>(nhkv) * hp.n_embd_head_v(il)));
++            total_bytes += eff_ctx * (row_k + row_v);
++        }
++        if (idx_dim > 0) {
++            const uint64_t row_idx = static_cast<uint64_t>(ggml_row_size(type_k, static_cast<int64_t>(idx_dim)));
++            total_bytes += eff_ctx * row_idx;
++        }
++    }
++    return total_bytes;
++}
++
+ int32_t llama_model_n_swa(const llama_model * model) {
+     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
+     // other compression ratios, so we return 0 here
+@@ -3852,6 +5208,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_RWKV7:
          case LLM_ARCH_ARWKV7:
          case LLM_ARCH_WAVTOKENIZER_DEC:
@@ -17949,7 +18174,7 @@ index 0cc4421..4470be8 100644
          case LLM_ARCH_NEMOTRON_H:
          case LLM_ARCH_NEMOTRON_H_MOE:
          case LLM_ARCH_METIS16:
-@@ -4407,3 +5683,114 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4407,3 +5764,114 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
@@ -30760,7 +30985,7 @@ index 4c05b7d..d8e8edf 100644
                      ggml_tensor * input,
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
 new file mode 100644
-index 0000000..6778ce9
+index 0000000..7216cb6
 --- /dev/null
 +++ b/src/models/nemochonk.cpp
 @@ -0,0 +1,405 @@
@@ -30852,12 +31077,12 @@ index 0000000..6778ce9
 +
 +    const int64_t n_stream = hparams.dsv4_hc_mult;
 +
-+    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-+    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
 +    const auto nf = nextn_flags(ml);
 +    if (nf.trunk && !ml.load_mtp) {
 +        throw std::runtime_error("load the NemoChonk MTP head as a draft model");
 +    }
++    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, nf.trunk);
++    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, nf.trunk);
 +    if (!nf.trunk) {
 +        output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, 0);
 +        hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);

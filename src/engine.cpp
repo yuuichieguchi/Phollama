@@ -280,6 +280,16 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     uint32_t vocab_size = 0;
     uint32_t expert_count = 0;
     uint32_t block_count = 0;
+    uint32_t nextn_predict_layers = 0;
+    bool nextn_shared_target_tensors = false;
+    uint32_t embedding_length = 0;
+    uint32_t head_count = 0;
+    uint32_t head_count_kv_scalar = 0;
+    bool has_head_count_kv_scalar = false;
+    std::vector<uint32_t> head_count_kv_arr;
+    uint32_t key_length = 0;
+    uint32_t value_length = 0;
+    uint32_t indexer_key_length = 0;
 
     auto read_u32_like = [&](uint32_t vtype, uint32_t& out) -> bool {
         if (vtype == 4) return read_val(ifs, out);
@@ -343,6 +353,83 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             } else if (!skip_gguf_value(ifs, vtype)) {
                 throw std::runtime_error("Corrupt GGUF block_count");
             }
+        } else if (key.size() > 21 &&
+                   key.compare(key.size() - 21, 21, ".nextn_predict_layers") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                nextn_predict_layers = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF nextn_predict_layers");
+            }
+        } else if (key.size() > 27 &&
+                   key.compare(key.size() - 27, 27, ".nextn_shared_target_tensors") == 0 &&
+                   vtype == 7) {
+            uint8_t bv = 0;
+            if (!read_val(ifs, bv)) throw std::runtime_error("Corrupt GGUF nextn_shared_target_tensors");
+            nextn_shared_target_tensors = (bv != 0);
+        } else if (key.size() > 17 &&
+                   key.compare(key.size() - 17, 17, ".embedding_length") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                embedding_length = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF embedding_length");
+            }
+        } else if (key.size() > 21 &&
+                   key.compare(key.size() - 21, 21, ".attention.head_count") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                head_count = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF head_count");
+            }
+        } else if (key.size() > 24 &&
+                   key.compare(key.size() - 24, 24, ".attention.head_count_kv") == 0) {
+            if (vtype == 9) {
+                uint32_t elem_type = 0;
+                uint64_t arr_len = 0;
+                if (!read_val(ifs, elem_type) || !read_val(ifs, arr_len) || arr_len > 4096) {
+                    throw std::runtime_error("Corrupt GGUF head_count_kv array");
+                }
+                head_count_kv_arr.clear();
+                head_count_kv_arr.reserve(static_cast<size_t>(arr_len));
+                for (uint64_t j = 0; j < arr_len; ++j) {
+                    uint32_t val = 0;
+                    if (read_u32_like(elem_type, val)) {
+                        head_count_kv_arr.push_back(val);
+                    } else if (!skip_gguf_value(ifs, elem_type)) {
+                        throw std::runtime_error("Corrupt GGUF head_count_kv element");
+                    }
+                }
+            } else if (read_u32_like(vtype, head_count_kv_scalar)) {
+                has_head_count_kv_scalar = true;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF head_count_kv");
+            }
+        } else if (key.size() > 21 &&
+                   key.compare(key.size() - 21, 21, ".attention.key_length") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                key_length = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF key_length");
+            }
+        } else if (key.size() > 23 &&
+                   key.compare(key.size() - 23, 23, ".attention.value_length") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                value_length = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF value_length");
+            }
+        } else if (key.size() > 29 &&
+                   key.compare(key.size() - 29, 29, ".attention.indexer.key_length") == 0) {
+            uint32_t val = 0;
+            if (read_u32_like(vtype, val)) {
+                indexer_key_length = val;
+            } else if (!skip_gguf_value(ifs, vtype)) {
+                throw std::runtime_error("Corrupt GGUF indexer.key_length");
+            }
         } else if (key == "tokenizer.ggml.tokens" && vtype == 9) {
             uint32_t elem_type = 0;
             uint64_t arr_len = 0;
@@ -390,6 +477,9 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             case 30: return elems * 2ULL;                 // BF16
             case 39: return (elems / 32ULL) * 17ULL;      // MXFP4
             case 40: return (elems / 64ULL) * 36ULL;      // NVFP4
+            case 41: return (elems / 128ULL) * 18ULL;     // Q1_0
+            case 42: return (elems / 128ULL) * 34ULL;     // Q2_0
+            case 43: return elems;                        // F8_E4M3
             default: return elems * 2ULL;
         }
     };
@@ -398,6 +488,7 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     uint64_t moe_params = 0;
     uint64_t moe_bytes_exact = 0;
     uint64_t ple_weight_bytes = 0;
+    bool has_blk0_tensor = false;
     auto scan_tensor_infos = [&](std::ifstream& sifs, uint64_t tcount) {
         for (uint64_t t = 0; t < tcount; ++t) {
             std::string tname;
@@ -417,7 +508,15 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
             uint64_t offset = 0;
             if (!ok || !read_val(sifs, ggml_type) || !read_val(sifs, offset)) break;
             (void)offset;
-            total_params += elems;
+            if (tname.compare(0, 6, "blk.0.") == 0) {
+                has_blk0_tensor = true;
+            }
+            const bool is_scale_tensor =
+                (tname.size() > 6 && tname.compare(tname.size() - 6, 6, ".scale") == 0) ||
+                (tname.size() > 12 && tname.compare(tname.size() - 12, 12, ".input_scale") == 0);
+            if (!is_scale_tensor) {
+                total_params += elems;
+            }
             if (tname.find("ffn_gate_exps") != std::string::npos ||
                 tname.find("ffn_up_exps") != std::string::npos ||
                 tname.find("ffn_down_exps") != std::string::npos ||
@@ -523,6 +622,44 @@ ModelMetadata probe_gguf_header(const std::string& path, const std::string& alia
     meta.extra_details["backend"] = "llama.cpp";
     meta.extra_details["gguf_version"] = static_cast<int64_t>(version);
     if (block_count > 0) meta.extra_details["block_count"] = static_cast<int64_t>(block_count);
+    if (nextn_predict_layers > 0) {
+        meta.extra_details["nextn_predict_layers"] = static_cast<int64_t>(nextn_predict_layers);
+    }
+    if ((nextn_predict_layers > 0 || nextn_shared_target_tensors) && tensor_count > 0 && !has_blk0_tensor) {
+        meta.extra_details["is_mtp_only_draft"] = true;
+    }
+    const uint32_t n_trunk = (nextn_predict_layers > 0 && nextn_predict_layers < block_count)
+        ? (block_count - nextn_predict_layers)
+        : block_count;
+    if (n_trunk > 0) {
+        const uint32_t default_hd = (head_count > 0 && embedding_length > 0) ? (embedding_length / head_count) : 0u;
+        const uint32_t hd_k = (key_length > 0) ? key_length : default_hd;
+        const uint32_t hd_v = (value_length > 0) ? value_length : hd_k;
+        auto q8_row_bytes = [](uint64_t elems) -> uint64_t {
+            if (elems == 0) return 0ULL;
+            return ((elems + 31ULL) / 32ULL) * 34ULL;
+        };
+        uint64_t kv_q8_bpt = 0;
+        for (uint32_t il = 0; il < n_trunk; ++il) {
+            uint32_t nhkv = 0;
+            if (!head_count_kv_arr.empty()) {
+                nhkv = (il < head_count_kv_arr.size()) ? head_count_kv_arr[il] : 0u;
+            } else if (has_head_count_kv_scalar) {
+                nhkv = head_count_kv_scalar;
+            } else {
+                nhkv = head_count;
+            }
+            if (nhkv == 0) continue;
+            kv_q8_bpt += q8_row_bytes(static_cast<uint64_t>(nhkv) * hd_k);
+            kv_q8_bpt += q8_row_bytes(static_cast<uint64_t>(nhkv) * hd_v);
+            if (indexer_key_length > 0) {
+                kv_q8_bpt += q8_row_bytes(static_cast<uint64_t>(indexer_key_length));
+            }
+        }
+        if (kv_q8_bpt > 0) {
+            meta.extra_details["kv_q8_bytes_per_token"] = static_cast<int64_t>(kv_q8_bpt);
+        }
+    }
     if (expert_count > 0) meta.extra_details["expert_count"] = static_cast<int64_t>(expert_count);
     meta.extra_details["is_moe"] = (expert_count > 0 || moe_params > 0);
     if (moe_weight_bytes > 0) meta.extra_details["moe_weight_bytes"] = static_cast<int64_t>(moe_weight_bytes);

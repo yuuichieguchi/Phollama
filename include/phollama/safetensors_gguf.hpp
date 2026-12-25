@@ -119,6 +119,7 @@ struct ExplicitEngineOptions {
     bool hyper_fast = false;
     bool draft_model_path = false;
     bool spec_draft_max = false;
+    bool enable_mtp = false;
     bool lazy_mode = false;
     bool cpu_moe = false;
     bool n_cpu_moe = false;
@@ -156,6 +157,7 @@ struct SmartLoadModelHints {
     uint64_t ple_weight_bytes = 0;
     uint64_t avail_ram_bytes = 0;
     uint64_t moe_weight_bytes = 0;
+    uint64_t kv_q8_bytes_per_token = 0;
 };
 
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
@@ -180,6 +182,7 @@ struct UmaKvLayerSpec {
     uint32_t head_dim_k = 0;
     uint32_t head_dim_v = 0;
     uint32_t swa_window = 0; // 0 = full attention (non-SWA)
+    bool has_indexer = false;
 };
 
 struct UmaKvComputeReserveInput {
@@ -194,6 +197,7 @@ struct UmaKvComputeReserveInput {
     uint32_t n_head = 0;
     uint32_t head_dim_k = 0;
     uint32_t vocab_size = 0;
+    uint32_t indexer_head_dim = 0;
 };
 
 struct UmaKvComputeReserveResult {
@@ -239,6 +243,9 @@ struct UmaDenseBudgetRequest {
     uint32_t type_k = 1;
     uint32_t type_v = 1;
     uint64_t external_reserve_bytes = 0; // extra GPU/UMA bytes reserved for companion draft model
+    bool cpu_moe = false;
+    int32_t n_cpu_moe = 0;
+    bool load_mtp = true;
 };
 
 bool is_muse_glimmer_30b_target(const std::string& path_or_manifest);

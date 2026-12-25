@@ -56,6 +56,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     eo.hyper_fast = base_opts.hyper_fast;
     eo.draft_model_path = !base_opts.draft_model_path.empty();
     eo.spec_draft_max = base_opts.spec_draft_max_explicit || (base_opts.spec_draft_max != def.spec_draft_max);
+    eo.enable_mtp = (base_opts.enable_mtp != def.enable_mtp);
     eo.lazy_mode = (base_opts.lazy_mode != def.lazy_mode);
     eo.cpu_moe = (base_opts.cpu_moe != def.cpu_moe);
     eo.n_cpu_moe = (base_opts.n_cpu_moe != def.n_cpu_moe);
@@ -85,6 +86,10 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     if (auto it = meta.extra_details.find("moe_weight_bytes"); it != meta.extra_details.end()) {
         const int64_t mb = it->second.as_int(0);
         if (mb > 0) hints.moe_weight_bytes = static_cast<uint64_t>(mb);
+    }
+    if (auto it = meta.extra_details.find("kv_q8_bytes_per_token"); it != meta.extra_details.end()) {
+        const int64_t kb = it->second.as_int(0);
+        if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
     }
     if (registered_count >= 2) {
         if (!eo.n_parallel) opts.n_parallel = 1u;
@@ -357,6 +362,10 @@ size_t ModelRegistry::scan_directory(const std::string& dir_path, bool recursive
         try {
             ModelMetadata probed = probe_model_metadata(f, "");
             if (is_auxiliary_companion_arch(probed.architecture)) {
+                continue;
+            }
+            if (auto it = probed.extra_details.find("is_mtp_only_draft");
+                it != probed.extra_details.end() && it->second.as_bool(false)) {
                 continue;
             }
             register_model(f, "", false);

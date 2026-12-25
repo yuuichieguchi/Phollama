@@ -1666,6 +1666,32 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         return llama_model_load_from_file(actual_gguf_path.c_str(), mp);
     };
 
+    bool disable_mtp_arch = false;
+    bool want_dspark_native = false;
+    try {
+        ModelMetadata pre_meta = is_safetensors_origin
+            ? ((input_fmt == ModelFormat::OllamaManifest)
+                ? probe_ollama_manifest_metadata(model_path)
+                : probe_safetensors_metadata(model_path))
+            : probe_model_metadata(actual_gguf_path);
+        const ModelChatProfile& pre_profile = get_model_chat_profile(pre_meta.architecture);
+        if (pre_profile.disables_builtin_mtp()) {
+            disable_mtp_arch = true;
+        }
+        if (pre_profile.supports_native_dspark_draft()) {
+            const char* dis_ds = std::getenv("PHOLLAMA_DISABLE_DSPARK");
+            const bool ds_disabled = (dis_ds != nullptr && std::atoi(dis_ds) != 0);
+            if (!ds_disabled && opts_.enable_mtp && opts_.draft_model_path.empty() &&
+                is_safetensors_origin && safetensors_has_dspark_draft(model_path)) {
+                want_dspark_native = true;
+            }
+        }
+    } catch (...) {
+    }
+    uma_budget.cpu_moe = opts_.cpu_moe;
+    uma_budget.n_cpu_moe = opts_.n_cpu_moe;
+    uma_budget.load_mtp = opts_.enable_mtp && opts_.draft_model_path.empty() && !disable_mtp_arch;
+
     if (!use_native_safetensors && uma_budget.enabled && req_gpu_layers > 0) {
         const UmaDenseBudgetResult bres =
             compute_uma_dense_gpu_layers_for_gguf_file(actual_gguf_path, uma_budget);
@@ -1776,28 +1802,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         // Prevent ARM64 CPU_REPACK from allocating anonymous RAM buffers for --cpu-moe experts,
         // which would disable llama_moe_cache (it rejects non-host cpu_extra_buft weights).
         mparams.use_extra_bufts = false;
-    }
-    bool disable_mtp_arch = false;
-    bool want_dspark_native = false;
-    try {
-        ModelMetadata pre_meta = is_safetensors_origin
-            ? ((input_fmt == ModelFormat::OllamaManifest)
-                ? probe_ollama_manifest_metadata(model_path)
-                : probe_safetensors_metadata(model_path))
-            : probe_model_metadata(actual_gguf_path);
-        const ModelChatProfile& pre_profile = get_model_chat_profile(pre_meta.architecture);
-        if (pre_profile.disables_builtin_mtp()) {
-            disable_mtp_arch = true;
-        }
-        if (pre_profile.supports_native_dspark_draft()) {
-            const char* dis_ds = std::getenv("PHOLLAMA_DISABLE_DSPARK");
-            const bool ds_disabled = (dis_ds != nullptr && std::atoi(dis_ds) != 0);
-            if (!ds_disabled && opts_.enable_mtp && opts_.draft_model_path.empty() &&
-                is_safetensors_origin && safetensors_has_dspark_draft(model_path)) {
-                want_dspark_native = true;
-            }
-        }
-    } catch (...) {
     }
     mparams.load_mode = resolved_load_mode;
     mparams.lazy_mode = resolved_lazy_mode;
@@ -1991,37 +1995,24 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         size_t kv_compute_reserve = 512ULL * 1024ULL * 1024ULL;
         if (model_ != nullptr) {
-            const int32_t nl = std::max<int32_t>(1, llama_model_n_layer(model_));
-            const int32_t nh = std::max<int32_t>(1, llama_model_n_head(model_));
-            const int32_t nhkv = std::max<int32_t>(0, llama_model_n_head_kv(model_));
-            const int32_t ne = std::max<int32_t>(1, llama_model_n_embd(model_));
-            const int32_t hdim = std::max<int32_t>(1, ne / nh);
-            const int32_t n_swa = llama_model_n_swa(model_);
-            const int32_t n_layer_swa = llama_model_n_layer_swa(model_);
-            uint64_t kv_b = 0;
-            if (nhkv > 0) {
-                const uint64_t rk = static_cast<uint64_t>(ggml_row_size(active_tk, static_cast<int64_t>(nhkv) * hdim));
-                const uint64_t rv = static_cast<uint64_t>(ggml_row_size(active_tv, static_cast<int64_t>(nhkv) * hdim));
-                const int32_t n_full = std::max<int32_t>(0, nl - std::min(nl, n_layer_swa));
-                const uint64_t swa_ctx = (n_swa > 0)
-                    ? std::min<uint64_t>(total_ctx, static_cast<uint64_t>(n_swa + target_batch) * n_slots_)
-                    : total_ctx;
-                kv_b = (static_cast<uint64_t>(n_full) * total_ctx +
-                        static_cast<uint64_t>(std::min(nl, n_layer_swa)) * swa_ctx) * (rk + rv);
-            }
+            const uint64_t kv_b = llama_model_estimate_memory_bytes(
+                model_, total_ctx, target_batch, n_slots_, active_tk, active_tv, req_rs_seq);
             kv_compute_reserve += static_cast<size_t>(std::min<uint64_t>(kv_b, 8ULL * 1024ULL * 1024ULL * 1024ULL));
         }
         const size_t kReserveBytes    = os_headroom + draft_reserve + kv_compute_reserve;
         const size_t kGpuReserveBytes = (1024ULL * 1024ULL * 1024ULL) + draft_reserve + kv_compute_reserve;
         constexpr size_t kMinCacheBytes = 256ULL * 1024ULL * 1024ULL;
         constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
-        size_t safe_cap = active_moe_bytes;
-        if (avail_ram > 0) {
-            const size_t ram_cap = (avail_ram > kReserveBytes)
-                ? std::max<size_t>(kMinCacheBytes, (size_t) ((avail_ram - kReserveBytes) & ~(kAlignBytes - 1ULL)))
-                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
-            safe_cap = std::min(safe_cap, ram_cap);
+        size_t cap_env_avail = 0;
+        size_t cap_gpu_total = 0;
+        if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
+            const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
+            if (cap_mib >= 512) {
+                cap_env_avail = static_cast<size_t>(((cap_mib * 1024ULL * 1024ULL) * 4ULL) / 5ULL);
+                cap_gpu_total = static_cast<size_t>(((cap_mib * 1024ULL * 1024ULL) * 3ULL) / 4ULL);
+            }
         }
+        size_t max_gpu_used = 0;
         size_t min_gpu_free_target = std::numeric_limits<size_t>::max();
         for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(di);
@@ -2029,18 +2020,36 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 size_t free_b = 0;
                 size_t total_b = 0;
                 ggml_backend_dev_memory(dev, &free_b, &total_b);
-                if (total_b > 0 && free_b < min_gpu_free_target) {
-                    min_gpu_free_target = free_b;
+                if (total_b > 0) {
+                    const size_t gpu_used_b = (total_b > free_b) ? (total_b - free_b) : 0;
+                    if (gpu_used_b > max_gpu_used) {
+                        max_gpu_used = gpu_used_b;
+                    }
+                    if (free_b < min_gpu_free_target) {
+                        min_gpu_free_target = free_b;
+                    }
                 }
             }
         }
-        if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
-            const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
-            if (cap_mib >= 512) {
-                const size_t cap_avail = static_cast<size_t>(((cap_mib * 1024ULL * 1024ULL) * 4ULL) / 5ULL);
-                if (min_gpu_free_target == std::numeric_limits<size_t>::max() || cap_avail < min_gpu_free_target) {
-                    min_gpu_free_target = cap_avail;
-                }
+        if (cap_env_avail > 0) {
+            const size_t sim_avail = (cap_env_avail > max_gpu_used)
+                ? (cap_env_avail - max_gpu_used)
+                : kMinCacheBytes;
+            if (avail_ram == 0 || sim_avail < avail_ram) {
+                avail_ram = sim_avail;
+            }
+        }
+        size_t safe_cap = active_moe_bytes;
+        if (avail_ram > 0) {
+            const size_t ram_cap = (avail_ram > kReserveBytes)
+                ? std::max<size_t>(kMinCacheBytes, (size_t) ((avail_ram - kReserveBytes) & ~(kAlignBytes - 1ULL)))
+                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
+            safe_cap = std::min(safe_cap, ram_cap);
+        }
+        if (cap_gpu_total > 0) {
+            const size_t cap_gpu_free = (cap_gpu_total > max_gpu_used) ? (cap_gpu_total - max_gpu_used) : 0;
+            if (min_gpu_free_target == std::numeric_limits<size_t>::max() || cap_gpu_free < min_gpu_free_target) {
+                min_gpu_free_target = cap_gpu_free;
             }
         }
         if (min_gpu_free_target != std::numeric_limits<size_t>::max()) {
@@ -2085,12 +2094,31 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, 0));
     }
 
-    // Retry without experimental MoE VRAM cache if rejected by architecture/device
+    // Retry with stepped-down MoE VRAM cache sizes before disabling it completely
     if (!ctx_ && active_moe_bytes > 0) {
-        active_moe_bytes = 0;
-        ctx_ = llama_init_from_model(
-            model_,
-            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, 0, req_rs_seq));
+        constexpr size_t kMinRetryBytes = 256ULL * 1024ULL * 1024ULL;
+        constexpr size_t kAlignRetry = 64ULL * 1024ULL * 1024ULL;
+        size_t try_moe = (active_moe_bytes / 2ULL) & ~(kAlignRetry - 1ULL);
+        while (!ctx_ && try_moe >= kMinRetryBytes) {
+            ctx_ = llama_init_from_model(
+                model_,
+                make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, try_moe, req_rs_seq));
+            if (ctx_) {
+                active_moe_bytes = try_moe;
+                break;
+            }
+            if (try_moe == kMinRetryBytes) {
+                break;
+            }
+            size_t next_moe = (try_moe / 2ULL) & ~(kAlignRetry - 1ULL);
+            try_moe = (next_moe >= kMinRetryBytes) ? next_moe : kMinRetryBytes;
+        }
+        if (!ctx_) {
+            active_moe_bytes = 0;
+            ctx_ = llama_init_from_model(
+                model_,
+                make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, 0, req_rs_seq));
+        }
     }
 
     // Retry with F16 KV cache if quantized KV block size doesn't divide model head_dim
@@ -2737,7 +2765,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
     }
     n_head_ = llama_model_n_head(model_);
-    n_head_kv_ = llama_model_n_head_kv(model_);
+    n_head_kv_ = llama_model_n_head_kv_max(model_);
     effective_gpu_layers_ = req_gpu_layers;
 
     slots_.resize(n_slots_);

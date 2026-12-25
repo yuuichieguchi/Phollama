@@ -342,6 +342,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--no-mtp") {
         lopts.enable_mtp = false;
+        if (explicit_opts) explicit_opts->enable_mtp = true;
         return true;
     }
     if (arg == "--spec-draft-max" && i + 1 < argc) {
@@ -780,6 +781,10 @@ void apply_cli_smart_tuning(const std::string& model_path,
                     const int64_t mb = it->second.as_int(0);
                     if (mb > 0) hints.moe_weight_bytes = static_cast<uint64_t>(mb);
                 }
+                if (auto it = pm.extra_details.find("kv_q8_bytes_per_token"); it != pm.extra_details.end()) {
+                    const int64_t kb = it->second.as_int(0);
+                    if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
+                }
             }
         } else if (fmt == phollama::ModelFormat::SafeTensors || fmt == phollama::ModelFormat::Gguf) {
             is_safetensors_origin = (fmt == phollama::ModelFormat::SafeTensors);
@@ -796,6 +801,10 @@ void apply_cli_smart_tuning(const std::string& model_path,
             if (auto it = pm.extra_details.find("moe_weight_bytes"); it != pm.extra_details.end()) {
                 const int64_t mb = it->second.as_int(0);
                 if (mb > 0) hints.moe_weight_bytes = static_cast<uint64_t>(mb);
+            }
+            if (auto it = pm.extra_details.find("kv_q8_bytes_per_token"); it != pm.extra_details.end()) {
+                const int64_t kb = it->second.as_int(0);
+                if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
             }
         } else {
             return;
@@ -1310,11 +1319,12 @@ int main(int argc, char** argv) {
         if (cmd == "inspect") {
             if (argc < 3) throw std::runtime_error("Usage: Phollama inspect <model>");
             phollama::EngineLoadOptions lopts;
+            phollama::ExplicitEngineOptions explicit_opts;
             lopts.n_parallel = 1;
             FusionCliOptions fopts;
             std::vector<std::string> model_paths;
             for (int i = 2; i < argc; ++i) {
-                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
                 if (try_parse_fusion_opt(i, argc, argv, fopts)) continue;
                 std::string arg = argv[i];
                 if (arg == "--model" && i + 1 < argc) model_paths.push_back(argv[++i]);
@@ -1322,6 +1332,9 @@ int main(int argc, char** argv) {
                 else throw std::runtime_error("Unknown argument for inspect: " + arg);
             }
             if (model_paths.empty()) throw std::runtime_error("Usage: Phollama inspect <model>");
+            if (!fopts.active) {
+                apply_cli_smart_tuning(model_paths.front(), lopts, explicit_opts);
+            }
             std::shared_ptr<phollama::InferenceEngine> eng;
             if (fopts.active) {
                 fopts.cfg.models = model_paths;
@@ -2366,10 +2379,11 @@ int main(int argc, char** argv) {
             int32_t max_chunks = 0;
             bool json_out = false;
             phollama::EngineLoadOptions lopts;
+            phollama::ExplicitEngineOptions explicit_opts;
             lopts.n_parallel = 1;
             lopts.persist_kv_cache = false;
             for (int i = 2; i < argc; ++i) {
-                if (try_parse_engine_opt(i, argc, argv, lopts)) continue;
+                if (try_parse_engine_opt(i, argc, argv, lopts, &explicit_opts)) continue;
                 std::string arg = argv[i];
                 if ((arg == "-f" || arg == "--file") && i + 1 < argc) text_path = argv[++i];
                 else if (arg == "--chunk-size" && i + 1 < argc) chunk_size = std::stoi(argv[++i]);
@@ -2386,6 +2400,7 @@ int main(int argc, char** argv) {
             }
             if (lopts.context_size == 0) lopts.context_size = static_cast<uint32_t>(chunk_size);
             if (lopts.n_batch == 0) lopts.n_batch = static_cast<uint32_t>(chunk_size);
+            apply_cli_smart_tuning(model_path, lopts, explicit_opts);
             std::ifstream tf(text_path, std::ios::binary);
             if (!tf) throw std::runtime_error("Failed to open evaluation text file: " + text_path);
             std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());

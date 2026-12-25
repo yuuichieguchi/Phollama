@@ -14177,6 +14177,313 @@ int main(int argc, char** argv) {
         std::cout << "  [NeonMlxAffine4Repack] PASS\n";
     }
 
+    // [NemoChonkGgufFix] Verify MXFP8 UE8M0 GGUF promotion, 16GB 192k UMA budgeting, MTP-only filtering, and catalog
+    {
+        namespace fs = std::filesystem;
+        const std::string nc_dir = tmp_dir + "/nemochonk_gguf_fix";
+        fs::create_directories(nc_dir);
+
+        // 1. Catalog lookup for mistral-5-nano / iq2_xss
+        const std::string resolved_nc = phollama::resolve_model_alias_for_provider("mistral-5-nano", "auto");
+        CHECK(resolved_nc == "hf:magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF:IQ2_XXS");
+        const std::string resolved_xss = phollama::resolve_model_alias_for_provider("mistral-5-nano:iq2_xss", "auto");
+        CHECK(resolved_xss == "hf:magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF:IQ2_XXS");
+
+        // 2. Smart defaults: 16 GiB RAM + 27.66 GiB nemochonk GGUF + 192k ctx
+        {
+            const uint64_t giB = 1024ULL * 1024ULL * 1024ULL;
+            const uint64_t miB = 1024ULL * 1024ULL;
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 196608u;
+            phollama::ExplicitEngineOptions eo;
+            eo.context_size = true;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(21.656 * static_cast<double>(giB));
+            hints.kv_q8_bytes_per_token = 5440ULL; // 8 MQA layers (K+V 256) + 8 idx (128) in q8_0
+            hints.avail_ram_bytes = 12ULL * giB;
+
+            const auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false,
+                static_cast<uint64_t>(27.658 * static_cast<double>(giB)),
+                16ULL * giB, "nemochonk", hints);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe == true);
+            CHECK(lo.enable_mtp == false);
+            CHECK(lo.cache_type_k == "q8_0");
+            CHECK(lo.cache_type_v == "q8_0");
+            CHECK(lo.moe_cache_mib >= 512u);
+            CHECK(lo.moe_cache_mib <= 10240u);
+            CHECK(lo.moe_cache_mib * miB <= 16ULL * giB);
+
+            // Explicit enable_mtp must stay untouched even on 16GB RAM
+            phollama::EngineLoadOptions lo_exp;
+            lo_exp.context_size = 196608u;
+            lo_exp.enable_mtp = true;
+            phollama::ExplicitEngineOptions eo_exp;
+            eo_exp.context_size = true;
+            eo_exp.enable_mtp = true;
+            phollama::apply_smart_load_defaults(
+                lo_exp, eo_exp, phollama::ModelFormat::Gguf, false,
+                static_cast<uint64_t>(27.658 * static_cast<double>(giB)),
+                16ULL * giB, "nemochonk", hints);
+            CHECK(lo_exp.enable_mtp == true);
+        }
+
+        // 3. Synthetic GGUF helper
+        auto write_gguf_str = [](std::string& out, const std::string& s) {
+            uint64_t n = s.size();
+            out.append(reinterpret_cast<const char*>(&n), 8);
+            out.append(s);
+        };
+        auto append_u32 = [](std::string& out, uint32_t v) {
+            out.append(reinterpret_cast<const char*>(&v), 4);
+        };
+        auto append_u64 = [](std::string& out, uint64_t v) {
+            out.append(reinterpret_cast<const char*>(&v), 8);
+        };
+        auto append_f32 = [](std::string& out, float v) {
+            out.append(reinterpret_cast<const char*>(&v), 4);
+        };
+        auto append_bool = [](std::string& out, bool v) {
+            uint8_t b = v ? 1u : 0u;
+            out.append(reinterpret_cast<const char*>(&b), 1);
+        };
+
+#if defined(PHOLLAMA_HAS_LLAMACPP)
+        // 3a. MTP-only standalone GGUF detection and ModelRegistry::scan_directory filtering
+        {
+            const std::string mtp_path = nc_dir + "/NemoChonk-Nano-95B-A7B-Preview-MTP.gguf";
+            std::string buf;
+            buf.append("GGUF", 4);
+            append_u32(buf, 3); // version
+            append_u64(buf, 1); // n_tensors
+            append_u64(buf, 4); // n_kv
+
+            write_gguf_str(buf, "general.architecture"); append_u32(buf, 8); write_gguf_str(buf, "nemochonk");
+            write_gguf_str(buf, "nemochonk.block_count"); append_u32(buf, 4); append_u32(buf, 41);
+            write_gguf_str(buf, "nemochonk.nextn_predict_layers"); append_u32(buf, 4); append_u32(buf, 1);
+            write_gguf_str(buf, "nemochonk.nextn_shared_target_tensors"); append_u32(buf, 7); append_bool(buf, true);
+
+            write_gguf_str(buf, "blk.40.exp_probs_b.bias");
+            append_u32(buf, 1); append_u64(buf, 4); append_u32(buf, 0); append_u64(buf, 0);
+            while ((buf.size() % 32) != 0) buf.push_back('\0');
+            buf.append(16, '\0');
+
+            std::ofstream ofs(mtp_path, std::ios::binary | std::ios::trunc);
+            ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+            ofs.close();
+
+            const auto pm = phollama::probe_model_metadata(mtp_path);
+            CHECK(pm.architecture == "nemochonk");
+            CHECK(pm.extra_details.count("is_mtp_only_draft") &&
+                  pm.extra_details.at("is_mtp_only_draft").as_bool(false) == true);
+
+            phollama::ModelRegistry reg(phollama::EngineLoadOptions{});
+            CHECK(reg.scan_directory(nc_dir, false) == 0);
+        }
+
+        // 3b. UMA dense GPU budget with cpu_moe=true and load_mtp=false on 41-block MoE GGUF
+        {
+            const std::string bud_path = nc_dir + "/nemochonk_budget_test.gguf";
+            std::string buf;
+            buf.append("GGUF", 4);
+            append_u32(buf, 3);
+            const uint64_t n_tensors = 3;
+            append_u64(buf, n_tensors);
+            append_u64(buf, 7);
+            write_gguf_str(buf, "general.architecture"); append_u32(buf, 8); write_gguf_str(buf, "nemochonk");
+            write_gguf_str(buf, "nemochonk.block_count"); append_u32(buf, 4); append_u32(buf, 41);
+            write_gguf_str(buf, "nemochonk.nextn_predict_layers"); append_u32(buf, 4); append_u32(buf, 1);
+            write_gguf_str(buf, "nemochonk.embedding_length"); append_u32(buf, 4); append_u32(buf, 3072);
+            write_gguf_str(buf, "nemochonk.attention.head_count"); append_u32(buf, 4); append_u32(buf, 16);
+            write_gguf_str(buf, "nemochonk.attention.head_count_kv"); append_u32(buf, 4); append_u32(buf, 1);
+            write_gguf_str(buf, "nemochonk.expert_count"); append_u32(buf, 4); append_u32(buf, 512);
+
+            // Large blk.0 routed expert (would exceed 12 GiB if counted) + small blk.0 dense + blk.40 MTP
+            const uint64_t off_norm = 4096ULL * 1024ULL * 1024ULL * 4ULL;
+            const uint64_t off_mtp = off_norm + 3072ULL * 4ULL;
+            write_gguf_str(buf, "blk.0.ffn_up_exps.weight");
+            append_u32(buf, 2); append_u64(buf, 4096); append_u64(buf, 1024 * 1024); append_u32(buf, 0); append_u64(buf, 0);
+            write_gguf_str(buf, "blk.0.attn_norm.weight");
+            append_u32(buf, 1); append_u64(buf, 3072); append_u32(buf, 0); append_u64(buf, off_norm);
+            write_gguf_str(buf, "blk.40.ffn_up_exps.weight");
+            append_u32(buf, 2); append_u64(buf, 4096); append_u64(buf, 512 * 1024); append_u32(buf, 0); append_u64(buf, off_mtp);
+            while ((buf.size() % 32) != 0) buf.push_back('\0');
+
+            std::ofstream ofs(bud_path, std::ios::binary | std::ios::trunc);
+            ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+            ofs.close();
+
+            phollama::UmaDenseBudgetRequest req;
+            req.enabled = true;
+            req.gpu_working_set_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+            req.avail_ram_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+            req.context_size = 4096u;
+            req.cpu_moe = true;
+            req.load_mtp = false;
+            const auto bres = phollama::compute_uma_dense_gpu_layers_for_gguf_file(bud_path, req);
+            CHECK(!bres.capped);
+            CHECK(bres.total_block_count == 40u);
+            CHECK(bres.gpu_layers == 999);
+            CHECK(bres.gpu_offloadable_bytes == 3072ULL * 4ULL);
+        }
+
+        // 3c. Minimal runnable Llama GGUF with Block-32 UE8M0 MXFP8 (.weight F8_E4M3 + .scale I8) + operand_recipe
+        {
+            const std::string mxfp8_path = nc_dir + "/mini_mxfp8_ue8m0.gguf";
+            constexpr int64_t D = 32;
+            constexpr int64_t V = 261;
+            constexpr int64_t FF = 32;
+            // Encode 1.0 in FP8 E4M3 = 0x38, and scale 2^0 in UE8M0 = 127
+            auto make_f32_vec = [](size_t n, float v) {
+                std::vector<float> vec(n, v);
+                return vec;
+            };
+            std::vector<uint8_t> fp8_1(static_cast<size_t>(D * D), 0x38u); // 1.0
+            std::vector<uint8_t> ue8m0_1(static_cast<size_t>((D / 32) * D), 127u); // 2^0 = 1.0
+            // Distinct scale on row 1 of attn_k.scale: 128 (2^1 = 2.0)
+            std::vector<uint8_t> fp8_k = fp8_1;
+            std::vector<uint8_t> ue8m0_k = ue8m0_1;
+            ue8m0_k[1] = 128u;
+            auto f32_ones_d = make_f32_vec(D, 1.0f);
+            auto f32_emb = make_f32_vec(static_cast<size_t>(D * V), 0.125f);
+            auto f32_ff = make_f32_vec(static_cast<size_t>(D * FF), 0.03125f);
+            // Make token 2 logit slightly larger via output.weight
+            auto f32_out = make_f32_vec(static_cast<size_t>(D * V), 0.05f);
+            for (int64_t c = 0; c < D; ++c) f32_out[2 * D + c] = 0.25f;
+
+            struct TensorSpec {
+                std::string name;
+                std::vector<uint64_t> dims;
+                uint32_t type;
+                const void* data;
+                size_t nbytes;
+                uint64_t offset;
+            };
+            std::vector<TensorSpec> ts = {
+                {"token_embd.weight", {D, V}, 0, f32_emb.data(), f32_emb.size() * 4, 0},
+                {"output_norm.weight", {D}, 0, f32_ones_d.data(), f32_ones_d.size() * 4, 0},
+                {"output.weight", {D, V}, 0, f32_out.data(), f32_out.size() * 4, 0},
+                {"blk.0.attn_norm.weight", {D}, 0, f32_ones_d.data(), f32_ones_d.size() * 4, 0},
+                {"blk.0.attn_q.weight", {D, D}, 43, fp8_1.data(), fp8_1.size(), 0},
+                {"blk.0.attn_q.scale", {D / 32, D}, 24, ue8m0_1.data(), ue8m0_1.size(), 0},
+                {"blk.0.attn_k.weight", {D, D}, 43, fp8_k.data(), fp8_k.size(), 0},
+                {"blk.0.attn_k.scale", {D / 32, D}, 24, ue8m0_k.data(), ue8m0_k.size(), 0},
+                {"blk.0.attn_v.weight", {D, D}, 43, fp8_1.data(), fp8_1.size(), 0},
+                {"blk.0.attn_v.scale", {D / 32, D}, 24, ue8m0_1.data(), ue8m0_1.size(), 0},
+                {"blk.0.attn_output.weight", {D, D}, 43, fp8_1.data(), fp8_1.size(), 0},
+                {"blk.0.attn_output.scale", {D / 32, D}, 24, ue8m0_1.data(), ue8m0_1.size(), 0},
+                {"blk.0.ffn_norm.weight", {D}, 0, f32_ones_d.data(), f32_ones_d.size() * 4, 0},
+                {"blk.0.ffn_gate.weight", {D, FF}, 0, f32_ff.data(), f32_ff.size() * 4, 0},
+                {"blk.0.ffn_up.weight", {D, FF}, 0, f32_ff.data(), f32_ff.size() * 4, 0},
+                {"blk.0.ffn_down.weight", {FF, D}, 0, f32_ff.data(), f32_ff.size() * 4, 0},
+            };
+            uint64_t cur_off = 0;
+            for (auto& t : ts) {
+                t.offset = cur_off;
+                cur_off += ((t.nbytes + 31ULL) & ~31ULL);
+            }
+
+            std::string hdr;
+            hdr.append("GGUF", 4);
+            append_u32(hdr, 3);
+            append_u64(hdr, ts.size());
+            append_u64(hdr, 19);
+            write_gguf_str(hdr, "general.architecture"); append_u32(hdr, 8); write_gguf_str(hdr, "llama");
+            write_gguf_str(hdr, "general.name"); append_u32(hdr, 8); write_gguf_str(hdr, "mini_mxfp8");
+            write_gguf_str(hdr, "magnitude.scale_encoding"); append_u32(hdr, 8); write_gguf_str(hdr, "ue8m0");
+            write_gguf_str(hdr, "llama.operand_recipe.version"); append_u32(hdr, 4); append_u32(hdr, 1);
+            write_gguf_str(hdr, "llama.operand_recipe.recipes"); append_u32(hdr, 9); append_u32(hdr, 8); append_u64(hdr, 1);
+            write_gguf_str(hdr, "mxfp8_e4m3_b32_ue8m0_nearest");
+            write_gguf_str(hdr, "llama.block_count"); append_u32(hdr, 4); append_u32(hdr, 1);
+            write_gguf_str(hdr, "llama.context_length"); append_u32(hdr, 4); append_u32(hdr, 64);
+            write_gguf_str(hdr, "llama.embedding_length"); append_u32(hdr, 4); append_u32(hdr, D);
+            write_gguf_str(hdr, "llama.feed_forward_length"); append_u32(hdr, 4); append_u32(hdr, FF);
+            write_gguf_str(hdr, "llama.attention.head_count"); append_u32(hdr, 4); append_u32(hdr, 1);
+            write_gguf_str(hdr, "llama.attention.head_count_kv"); append_u32(hdr, 4); append_u32(hdr, 1);
+            write_gguf_str(hdr, "llama.attention.layer_norm_rms_epsilon"); append_u32(hdr, 6); append_f32(hdr, 1e-5f);
+            write_gguf_str(hdr, "tokenizer.ggml.model"); append_u32(hdr, 8); write_gguf_str(hdr, "llama");
+            write_gguf_str(hdr, "tokenizer.ggml.tokens"); append_u32(hdr, 9); append_u32(hdr, 8); append_u64(hdr, V);
+            write_gguf_str(hdr, "<unk>");
+            write_gguf_str(hdr, "<s>");
+            write_gguf_str(hdr, "</s>");
+            write_gguf_str(hdr, "<|im_end|>");
+            write_gguf_str(hdr, "\xE2\x96\x81");
+            for (uint32_t b = 0; b < 256; ++b) {
+                char tbuf[8];
+                std::snprintf(tbuf, sizeof(tbuf), "<0x%02X>", b);
+                write_gguf_str(hdr, tbuf);
+            }
+            write_gguf_str(hdr, "tokenizer.ggml.scores"); append_u32(hdr, 9); append_u32(hdr, 6); append_u64(hdr, V);
+            for (int64_t k = 0; k < V; ++k) append_f32(hdr, 0.0f);
+            write_gguf_str(hdr, "tokenizer.ggml.token_type"); append_u32(hdr, 9); append_u32(hdr, 5); append_u64(hdr, V);
+            append_u32(hdr, 2); // <unk>
+            append_u32(hdr, 3); // <s>
+            append_u32(hdr, 3); // </s>
+            append_u32(hdr, 3); // <|im_end|>
+            append_u32(hdr, 1); // space marker
+            for (uint32_t b = 0; b < 256; ++b) append_u32(hdr, 6); // BYTE
+            write_gguf_str(hdr, "tokenizer.ggml.bos_token_id"); append_u32(hdr, 4); append_u32(hdr, 1);
+            write_gguf_str(hdr, "tokenizer.ggml.eos_token_id"); append_u32(hdr, 4); append_u32(hdr, 2);
+            write_gguf_str(hdr, "tokenizer.ggml.unknown_token_id"); append_u32(hdr, 4); append_u32(hdr, 0);
+
+            for (const auto& t : ts) {
+                write_gguf_str(hdr, t.name);
+                append_u32(hdr, static_cast<uint32_t>(t.dims.size()));
+                for (uint64_t d : t.dims) append_u64(hdr, d);
+                append_u32(hdr, t.type);
+                append_u64(hdr, t.offset);
+            }
+            while ((hdr.size() % 32) != 0) hdr.push_back('\0');
+            std::ofstream ofs(mxfp8_path, std::ios::binary | std::ios::trunc);
+            ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            for (const auto& t : ts) {
+                ofs.write(reinterpret_cast<const char*>(t.data), static_cast<std::streamsize>(t.nbytes));
+                size_t pad = ((t.nbytes + 31ULL) & ~31ULL) - t.nbytes;
+                if (pad > 0) {
+                    std::string z(pad, '\0');
+                    ofs.write(z.data(), static_cast<std::streamsize>(pad));
+                }
+            }
+            ofs.close();
+
+            // Verify both Metal/default and CPU loads produce identical finite logits
+            std::vector<float> logits_cpu, logits_gpu;
+            {
+                phollama::EngineLoadOptions lo;
+                lo.context_size = 32;
+                lo.n_parallel = 1;
+                lo.n_gpu_layers = 0;
+                lo.enable_mtp = false;
+                phollama::LlamaEngine eng_cpu(mxfp8_path, lo);
+                std::vector<uint32_t> prompt = {1u, 5u + 'a'};
+                CHECK(eng_cpu.eval_next_logits(prompt, logits_cpu));
+                CHECK(logits_cpu.size() == V);
+                for (float x : logits_cpu) CHECK(std::isfinite(x));
+                CHECK(logits_cpu[2] > logits_cpu[0]);
+            }
+            {
+                phollama::EngineLoadOptions lo;
+                lo.context_size = 32;
+                lo.n_parallel = 1;
+                lo.n_gpu_layers = 99;
+                lo.enable_mtp = false;
+                phollama::LlamaEngine eng_gpu(mxfp8_path, lo);
+                std::vector<uint32_t> prompt = {1u, 5u + 'a'};
+                CHECK(eng_gpu.eval_next_logits(prompt, logits_gpu));
+                CHECK(logits_gpu.size() == V);
+                for (size_t i = 0; i < V; ++i) {
+                    CHECK(std::isfinite(logits_gpu[i]));
+                    CHECK(std::fabs(logits_gpu[i] - logits_cpu[i]) < 1e-2f);
+                }
+            }
+        }
+#endif
+        std::cout << "  [NemoChonkGgufFix] PASS\n";
+    }
+
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
 
