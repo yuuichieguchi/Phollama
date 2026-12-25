@@ -51,12 +51,18 @@ JsonValue server_status_to_json(const McpServerStatus& s);
 
 class McpManager {
 public:
+    struct McpImageContent {
+        std::string mime_type = "image/png";
+        std::string data_base64;
+    };
+
     struct CallResult {
         bool ok = false;
         std::string content;
         std::string error;
         double duration_ms = 0.0;
         bool truncated = false;
+        std::vector<McpImageContent> images;
     };
 
     McpManager(bool enable_stdio, uint32_t default_timeout_ms, size_t max_output_bytes);

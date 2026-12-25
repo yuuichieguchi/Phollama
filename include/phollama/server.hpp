@@ -56,6 +56,7 @@ struct ServerConfig {
     bool enable_web_tools = true;          // Built-in web_search & web_fetch (SSRF-guarded)
     bool enable_local_tools = false;       // Opt-in local workspace tools (list_dir, read_file, write_file, edit_file, search_files)
     bool enable_shell_tool = false;        // Opt-in run_shell inside tools_workdir
+    bool enable_computer_use = false;      // Opt-in native Computer Use tools (computer_inspect, computer)
     std::string tools_workdir;             // Root workspace directory for local tools (empty = cwd when enabled)
     std::string web_search_url;            // Optional SearXNG JSON endpoint (empty = DuckDuckGo HTML fallback)
     bool enable_mcp = true;                // Allow HTTP/SSE MCP server connections

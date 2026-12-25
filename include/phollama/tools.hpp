@@ -35,6 +35,11 @@ struct ToolDefinition {
     JsonObject parameters;
 };
 
+struct ToolImageOutput {
+    std::string mime_type = "image/png";
+    std::string data_base64;
+};
+
 struct ToolExecutionResult {
     bool ok = false;
     std::string content;
@@ -42,6 +47,7 @@ struct ToolExecutionResult {
     int http_status = 200; // 200 on execution outcome, 400/403/404 on request/policy rejection
     double duration_ms = 0.0;
     bool truncated = false;
+    std::vector<ToolImageOutput> images;
 };
 
 // Pure helpers exposed for unit testing.

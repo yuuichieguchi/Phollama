@@ -38,6 +38,39 @@ option(PHOLLAMA_BUILD_DESKTOP "Build native PhollamaDesktop WebView shell (WKWeb
 
 find_package(Threads REQUIRED)
 
+add_library(phollama_computer_use STATIC
+    src/computer_use.cpp
+)
+target_include_directories(phollama_computer_use PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(phollama_computer_use PUBLIC Threads::Threads)
+target_compile_definitions(phollama_computer_use PUBLIC
+    PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
+    PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
+)
+if(APPLE)
+    target_sources(phollama_computer_use PRIVATE src/computer_use_macos.mm)
+    set_source_files_properties(src/computer_use_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(phollama_computer_use PUBLIC
+        "-framework Cocoa"
+        "-framework ApplicationServices"
+        "-framework CoreGraphics"
+        "-framework Carbon"
+        "-weak_framework ScreenCaptureKit"
+    )
+elseif(WIN32)
+    target_sources(phollama_computer_use PRIVATE src/computer_use_windows.cpp)
+    target_compile_definitions(phollama_computer_use PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(phollama_computer_use PUBLIC user32 gdi32 ole32 oleaut32 shell32 uuid psapi)
+elseif(UNIX)
+    target_sources(phollama_computer_use PRIVATE src/computer_use_linux.cpp)
+    target_link_libraries(phollama_computer_use PUBLIC ${CMAKE_DL_LIBS})
+endif()
+if(MSVC)
+    target_compile_options(phollama_computer_use PRIVATE /W3 /utf-8 /wd4244 /wd4267 /wd4996)
+else()
+    target_compile_options(phollama_computer_use PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_library(phollama_core STATIC
     src/json.cpp
     src/tensor.cpp
@@ -92,7 +125,7 @@ add_library(phollama_core STATIC
 )
 
 target_include_directories(phollama_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(phollama_core PUBLIC Threads::Threads)
+target_link_libraries(phollama_core PUBLIC Threads::Threads phollama_computer_use)
 target_compile_definitions(phollama_core PUBLIC
     PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
     PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
@@ -216,6 +249,7 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     if(PHOLLAMA_ENABLE_HIP)
         set(CMAKE_POSITION_INDEPENDENT_CODE ON)
         set_target_properties(phollama_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        set_target_properties(phollama_computer_use PROPERTIES POSITION_INDEPENDENT_CODE ON)
         set(GGML_HIP ON CACHE BOOL "" FORCE)
         set(GGML_HIP_NO_VMM ON CACHE BOOL "" FORCE)
         target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_HIP=1)
@@ -313,6 +347,7 @@ if(PHOLLAMA_BUILD_DESKTOP)
         target_compile_options(PhollamaDesktop PRIVATE -fobjc-arc)
         target_link_libraries(PhollamaDesktop PRIVATE
             Threads::Threads
+            phollama_computer_use
             "-framework Cocoa"
             "-framework WebKit"
             "-framework CoreFoundation"
@@ -333,7 +368,7 @@ if(PHOLLAMA_BUILD_DESKTOP)
         )
         target_include_directories(PhollamaDesktop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src)
         target_compile_definitions(PhollamaDesktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-        target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads ws2_32 shell32 ole32 user32 gdi32 uuid)
+        target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads phollama_computer_use ws2_32 shell32 ole32 oleaut32 user32 gdi32 uuid psapi)
         if(PHOLLAMA_WEBVIEW2_INCLUDE_DIR AND PHOLLAMA_WEBVIEW2_LIB)
             target_include_directories(PhollamaDesktop PRIVATE "${PHOLLAMA_WEBVIEW2_INCLUDE_DIR}")
             target_link_libraries(PhollamaDesktop PRIVATE "${PHOLLAMA_WEBVIEW2_LIB}")
@@ -358,7 +393,7 @@ if(PHOLLAMA_BUILD_DESKTOP)
                 ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src
                 ${PHOLLAMA_WEBKIT_INCLUDE_DIRS}
             )
-            target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads ${PHOLLAMA_WEBKIT_LIBRARIES})
+            target_link_libraries(PhollamaDesktop PRIVATE Threads::Threads phollama_computer_use ${PHOLLAMA_WEBKIT_LIBRARIES})
             target_compile_options(PhollamaDesktop PRIVATE ${PHOLLAMA_WEBKIT_CFLAGS_OTHER})
             set_target_properties(PhollamaDesktop PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
         else()

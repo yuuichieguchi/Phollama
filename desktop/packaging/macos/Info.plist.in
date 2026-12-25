@@ -26,6 +26,10 @@
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Phollama uses Accessibility only when Computer Use is enabled by you or a connected MCP agent to inspect UI elements and send pointer or keyboard actions.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Phollama uses Screen Recording only when Computer Use is enabled by you or a connected MCP agent to capture screenshots for visual reasoning.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

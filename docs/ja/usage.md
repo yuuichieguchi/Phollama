@@ -11,6 +11,7 @@
 - **Arena** では2つのモデルに同じ質問を送り、回答を左右に並べて比較できます。`Phollama serve --model ./a.gguf --model ./b.gguf` で両方を登録し、Arena で選択します。
 - **Fusion**（Model Fusion Studio）では、オンザフライ重みマージ（`linear` / `slerp`）、ロジット合成 / Proxy Tuning、`Think Relay`、`Mixture-of-Agents` の各方式で複数モデルを組み合わせて対話できます。詳しくは[モデルの合体（Model Fusion）](model-fusion.md)を参照してください。
 - **Controls & Telemetry** では Thinking Budget、Answer Room、2x2 サンプリング設定（`Temp`、`Max Tok`、`Rep Pen`、`Pres Pen`）、`Soft Thinking (F9)` および `Verify Code (F6)` トグル、Voice Language、Auto-compact、Compaction Effort を調整できます。監視パネルにはメモリ使用量、アクティブなスロット、キャッシュの利用状況、ドラフトトークンの採用率が表示されます。
+- **Desktop Computer Use（オプトイン、macOS / Windows / Linux）**: **Tools -> Computer Use** から `computer_inspect` と `computer` を有効にできます。スクリーンショットはスライディングウィンドウ（直近 2 件のツール画像のみ添付）で KV キャッシュ消費を抑え、非ビジョンモデルでは自動的に Accessibility / UI Automation テキスト注記へフォールバックします。緊急停止は `Cmd+Shift+Esc`（macOS）または `Ctrl+Alt+Esc`（Windows / Linux）、または **Emergency Stop** ボタンで行い、解除は **Resume** で行います。外部 MCP クライアントからも `PhollamaDesktop --mcp-computer-use`、`Phollama mcp-server --computer-use [--computer-use-only]`、または `Phollama serve --enable-computer-use` を通じて同じネイティブ OS ドライバを利用できます。
 - **Connect Agents** にはクライアントの設定例があります。Web UI を無効にするには `--no-ui` を指定します。
 
 ## ターミナルでの会話と監視

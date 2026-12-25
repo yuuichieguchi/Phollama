@@ -90,6 +90,29 @@ External coding agents can inspect and control Phollama over stdio JSON-RPC 2.0:
 
 Exposed tools: `phollama_status`, `phollama_list_models`, `phollama_doctor`, `phollama_plan`, `phollama_start_server`, `phollama_stop_server`, `phollama_clear_cache`, and `phollama_compact`.
 
+### 9b. Cross-Platform Computer Use MCP Server (`macOS` / `Windows` / `Linux`)
+
+External MCP clients can reuse the exact same native OS Computer Use driver that powers `PhollamaDesktop`:
+
+```json
+{
+  "mcpServers": {
+    "phollama-computer-use": {
+      "command": "/Applications/Phollama.app/Contents/MacOS/PhollamaDesktop",
+      "args": ["--mcp-computer-use"]
+    }
+  }
+}
+```
+
+On Windows and Linux, replace `command` with your `PhollamaDesktop` path (or combine with server-management tools via `Phollama mcp-server --computer-use --url http://127.0.0.1:11435`, or expose only Computer Use tools with `--computer-use-only`). To enable the same tools directly over HTTP in `Phollama serve`, pass `--enable-computer-use`.
+
+Exposed Computer Use tools:
+- `computer_inspect` (read-only): `status`, `screenshot`, `list_windows`, `ax_tree`, `cursor_position`.
+- `computer` (mutating, approval-required): `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click`, `mouse_move`, `left_mouse_down`, `left_mouse_up`, `left_click_drag`, `scroll`, `type`, `key`, `wait`, `focus_window`, `resume`, `emergency_stop`.
+
+Safety controls: emergency stop hotkey (`Cmd+Shift+Escape` on macOS, `Ctrl+Alt+Escape` on Windows and Linux), cross-process halt sentinel file, and manual pointer movement interrupt guard. On macOS, launching via `PhollamaDesktop --mcp-computer-use` attributes Screen Recording and Accessibility TCC permissions directly to `Phollama.app`.
+
 ### 10. Local `SKILL.md` Catalogs & Pluggable Safety Gate
 
 Place `SKILL.md` files (YAML frontmatter `name`, `description`, `triggers`, `tools`) in `~/.phollama/skills`, `<tools_root>/.phollama/skills`, or pass `--skills-dir <dir>`. Query them via `GET /v1/skills` and `POST /v1/skills/match`, or inject top matches automatically with `--auto-skills` (or `"x_enable_skills": true`).

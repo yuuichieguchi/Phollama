@@ -236,6 +236,40 @@ std::vector<ConnectToolInfo> list_connect_tools(const ConnectOptions& opts) {
       "}",
   });
 
+  // 10. Built-in Phollama Computer Use MCP Server (shared native OS driver)
+  tools.push_back({
+      "computer-use-mcp",
+      "Phollama Computer Use MCP Server",
+      "Phollama",
+      true,
+      "mcp",
+#if defined(__APPLE__)
+      "/Applications/Phollama.app/Contents/MacOS/PhollamaDesktop --mcp-computer-use",
+      "{\n"
+      "  \"mcpServers\": {\n"
+      "    \"phollama-computer-use\": {\n"
+      "      \"command\": \"/Applications/Phollama.app/Contents/MacOS/PhollamaDesktop\",\n"
+      "      \"args\": [\"--mcp-computer-use\"]\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "// Or combined with Phollama server tools:\n"
+      "// \"command\": \"Phollama\", \"args\": [\"mcp-server\", \"--computer-use\", \"--url\", \"" + base + "\"]",
+#else
+      "PhollamaDesktop --mcp-computer-use",
+      "{\n"
+      "  \"mcpServers\": {\n"
+      "    \"phollama-computer-use\": {\n"
+      "      \"command\": \"PhollamaDesktop\",\n"
+      "      \"args\": [\"--mcp-computer-use\"]\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "// Or combined with Phollama server tools:\n"
+      "// \"command\": \"Phollama\", \"args\": [\"mcp-server\", \"--computer-use\", \"--url\", \"" + base + "\"]",
+#endif
+  });
+
   return tools;
 }
 
@@ -258,7 +292,7 @@ std::string format_connect_output(const std::string& tool_filter, const ConnectO
     ConnectToolInfo info;
     if (!get_connect_tool(tool_filter, opts, info)) {
       return "Unknown tool '" + tool_filter +
-             "'. Supported tools: claude-code, codex, opencode, cursor, cline, aider, openclaw, ollama\n";
+             "'. Supported tools: claude-code, codex, opencode, cursor, cline, aider, openclaw, ollama, mcp-server, computer-use-mcp\n";
     }
     selected.push_back(std::move(info));
   } else {

@@ -826,7 +826,7 @@ Usage:
   Phollama setup [--family <alias>] [--tier compact|balanced|ultra] [--ctx-size <n>] [--vision auto|on|off|gpu|cpu] [--save-profile <name>] [--yes]
   Phollama status [--json]
   Phollama stop [--timeout-ms 5000]
-  Phollama mcp-server [--url http://127.0.0.1:11435] [--api-key <token>] [--models-dir <dir>]
+  Phollama mcp-server [--url http://127.0.0.1:11435] [--api-key <token>] [--models-dir <dir>] [--computer-use] [--computer-use-only]
   Phollama cache [status | config [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--prompt ask|yes|no] [--reset] | prune [--all|--moe|--gguf|--dense|--kv] [--yes]]
   Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--model <id>] [--api-key <token>]
   Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
@@ -852,6 +852,7 @@ Usage:
                  [--warmup] [--no-prefix-cache] [--no-flash-attn] [--verbose]
                  [--no-web-tools] [--web-search-url <url>]
                  [--enable-local-tools] [--no-local-tools] [--tools-workdir <dir>] [--tools-root <dir>] [--no-shell-tool]
+                 [--enable-computer-use] [--no-computer-use]
                  [--no-entity-grounding] [--no-spec-tools] [--no-modular-kv] [--kv-blend-ratio <0..0.5>]
                  [--no-idle-daemon] [--kvzip-ratio <0.1..1.0>] [--kvzip-min-tokens <n>] [--idle-grace-ms <ms>]
                  [--verify-code] [--max-code-rewinds <n>] [--code-verifier-cmd <cmd>] [--lsp-cmd <cmd>]
@@ -1551,6 +1552,12 @@ int main(int argc, char** argv) {
                 else if (arg == "--no-local-tools") {
                     disable_local_tools = true;
                 }
+                else if (arg == "--enable-computer-use") {
+                    scfg.enable_computer_use = true;
+                }
+                else if (arg == "--no-computer-use") {
+                    scfg.enable_computer_use = false;
+                }
                 else if (arg == "--tools-workdir" && i + 1 < argc) {
                     scfg.tools_workdir = argv[++i];
                     explicit_local_tools = true;
@@ -1819,6 +1826,7 @@ int main(int argc, char** argv) {
                     std::cerr << "  Connect    : Phollama connect --url " << endpoint_desc << "\n";
                     std::cerr << "  Tools      : web=" << (scfg.enable_web_tools ? "on" : "off")
                               << ", local=" << (scfg.enable_local_tools ? ("on (" + scfg.tools_workdir + ", shell=" + (scfg.enable_shell_tool ? "on" : "off") + ")") : "off (use --enable-local-tools)")
+                              << ", computer_use=" << (scfg.enable_computer_use ? "on" : "off")
                               << ", mcp=" << (scfg.enable_mcp ? (scfg.enable_mcp_stdio ? "http+stdio" : "http") : "off")
                               << "\n";
                 }

@@ -10,6 +10,8 @@ struct McpServerCliConfig {
     std::string server_url = "http://127.0.0.1:11435";
     std::string api_key;
     std::string models_dir;
+    bool enable_computer_use = false;
+    bool computer_use_only = false;
 };
 
 // Pure JSON-RPC 2.0 dispatcher for unit testing and stdio loop.
