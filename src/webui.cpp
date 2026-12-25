@@ -563,7 +563,6 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
   background:var(--panel2);border:1px solid var(--border);color:var(--text-soft);
 }
 .code-head button.sm:hover{background:var(--panel2-hover);color:var(--text);border-color:var(--border-strong)}
-.code-head button.sm.is-active{background:var(--accent-soft);color:var(--accent);border-color:rgba(10,132,255,.32)}
 .code-head button.sm.copied{color:var(--ok);border-color:rgba(48,209,88,.35);background:var(--ok-soft)}
 .code-wrap pre{
   margin:0;padding:13px 14px;overflow-x:auto;
@@ -573,7 +572,6 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
 .code-wrap pre code{
   font:inherit;color:inherit;background:transparent;border:0;padding:0;border-radius:0;white-space:inherit;
 }
-.code-wrap.is-wrapped pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow-x:hidden}
 .tok-kw{color:var(--tok-kw);font-weight:500}
 .tok-str{color:var(--tok-str)}
 .tok-com{color:var(--tok-com);font-style:italic}
@@ -3219,15 +3217,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     langGroup.appendChild(liveEl);
     const btns = document.createElement('div');
     btns.className = 'code-btns';
-    const wrapBtn = document.createElement('button');
-    wrapBtn.type = 'button';
-    wrapBtn.className = 'sm';
-    wrapBtn.textContent = 'Wrap';
-    wrapBtn.onclick = () => {
-      const wrapped = wrap.classList.toggle('is-wrapped');
-      wrapBtn.classList.toggle('is-active', wrapped);
-    };
-    btns.appendChild(wrapBtn);
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
     prevBtn.className = 'sm code-prev-btn';
