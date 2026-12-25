@@ -66,6 +66,24 @@ Phollama mcp-server --url http://127.0.0.1:11435
 
 In `Phollama chat`, use `/compact [off|low|medium|high]` to summarize earlier turns and free context.
 
+## Remote SSH & detached sessions
+
+Connect the Desktop App / Web UI (via the **Local / SSH** switcher in the top bar) or the CLI to any remote **Linux**, **macOS**, or **Windows (OpenSSH Server)** PC over SSH:
+
+- **Auto-bootstrap (user-space, no sudo)**: If `Phollama` is missing or older on the remote host, Phollama uploads the matching local binary (same OS/arch) or runs the release installer with SHA-256 verification (cross-OS/arch) into `~/.phollama/bin/Phollama` (or `%LOCALAPPDATA%\Phollama\bin\Phollama.exe` on Windows).
+- **Persistent detached execution**: Inference and multi-step tool execution run inside the remote `Phollama serve --daemon` via `POST /v1/sessions/<id>/runs` and stream over `GET /v1/sessions/<id>/events`. Disconnecting the SSH tunnel, closing the app, or shutting down your client PC does not stop the remote daemon or cancel active runs. Reconnecting loads the persisted session state or live-reattaches to the running stream.
+- **CLI commands**:
+  ```sh
+  Phollama remote add gpu-box alice@192.168.1.50 --workdir /home/alice/project
+  Phollama remote connect gpu-box
+  Phollama chat --remote gpu-box --resume
+  Phollama top --remote gpu-box
+  Phollama connect claude-code --remote gpu-box
+  Phollama remote disconnect gpu-box   # keeps remote daemon and active runs alive
+  Phollama remote stop gpu-box         # explicitly stops remote daemon
+  ```
+  In `Phollama chat`, use `/sessions`, `/attach [id|latest]`, `/new`, `/approve`, `/deny`, and `/detach`.
+
 ## Network access and security
 
 The server binds to `127.0.0.1` by default. For LAN access, add `--access lan`. Unless you supply `--api-key`, Phollama generates a key at startup. Clients send it in `Authorization: Bearer <key>` or `x-api-key`. Use `--cors-origin` to allow a specific browser origin. See [Security](../../SECURITY.md).

@@ -14,6 +14,7 @@
 #include "phollama/profiles.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
+#include "phollama/remote.hpp"
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/security.hpp"
 #include "phollama/server.hpp"
@@ -833,11 +834,12 @@ Usage:
   Phollama doctor [--json] [--models-dir <dir>]
   Phollama plan <model|alias> [engine opts] [--json]
   Phollama setup [--family <alias>] [--tier compact|balanced|ultra] [--ctx-size <n>] [--vision auto|on|off|gpu|cpu] [--save-profile <name>] [--yes]
-  Phollama status [--json]
+  Phollama status [--json] [--include-auth]
   Phollama stop [--timeout-ms 5000]
+  Phollama remote <list|add|remove|connect|disconnect|status|stop> [options]
   Phollama mcp-server [--url http://127.0.0.1:11435] [--api-key <token>] [--models-dir <dir>] [--computer-use] [--computer-use-only]
   Phollama cache [status | config [--disk-reserve-gib <gib>] [--cache-max-gib <gib>] [--moe-disk-cache-max-gib <gib>] [--prompt ask|yes|no] [--reset] | prune [--all|--moe|--gguf|--dense|--kv] [--yes]]
-  Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--model <id>] [--api-key <token>]
+  Phollama connect [<tool>] [--url http://127.0.0.1:11435] [--remote <name|target>] [--model <id>] [--api-key <token>]
   Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
                  [--host 127.0.0.1] [--port 11435] [--access local|lan] [--cors-origin <origin>] [--no-ui]
                  [--socket <uds.sock>] [--stdio] [--tui] [--desktop] [--ollama-compat]
@@ -879,9 +881,11 @@ Usage:
                  [--sessions-dir <dir>] [--auto-compact] [--compact-threshold <0.5..0.98>] [--compact-reasoning-effort <off|low|medium|high>]
                  [--skills-dir <dir>] [--auto-skills] [--no-skills] [--safety-gate <path>] [--safety-gate-timeout-ms <ms>]
                  [--profile <name|path>] [--save-profile <name>] [--set <KEY=VALUE>] [--plan] [--json] [--daemon] [--log-file <path>]
-  Phollama top [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
+  Phollama top [--url http://127.0.0.1:11435] [--remote <name|target>] [--host 127.0.0.1] [--port 11435]
                [--socket <uds.sock>] [--api-key <token>] [--interval-ms 250]
-  Phollama chat [--url http://127.0.0.1:11435] [--host 127.0.0.1] [--port 11435]
+  Phollama chat [--url http://127.0.0.1:11435] [--remote <name|target>] [--session <id>|--resume]
+                [--ssh-config <file>] [--identity <key>] [--no-bootstrap]
+                [--host 127.0.0.1] [--port 11435]
                 [--socket <uds.sock>] [--api-key <token>] [--model <id>] [--system <text>]
                 [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
                 [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>]
@@ -1042,6 +1046,10 @@ int main(int argc, char** argv) {
             return phollama::run_stop_cli(argc, argv);
         }
 
+        if (cmd == "remote") {
+            return phollama::run_remote_cli(argc, argv);
+        }
+
         if (cmd == "mcp-server") {
             return phollama::run_mcp_server_cli(argc, argv);
         }
@@ -1051,7 +1059,37 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "connect") {
-            return phollama::run_connect_cli(argc - 2, argv + 2);
+            std::string remote_spec, ssh_cfg, id_file;
+            bool auto_boot = true;
+            std::vector<char*> pass_args;
+            pass_args.reserve(static_cast<size_t>(argc));
+            for (int i = 2; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--remote" && i + 1 < argc) remote_spec = argv[++i];
+                else if (arg == "--ssh-config" && i + 1 < argc) ssh_cfg = argv[++i];
+                else if (arg == "--identity" && i + 1 < argc) id_file = argv[++i];
+                else if (arg == "--no-bootstrap") auto_boot = false;
+                else pass_args.push_back(argv[i]);
+            }
+            std::string url_str, key_str;
+            if (!remote_spec.empty()) {
+                phollama::RemoteTunnelRecord trec;
+                std::string rerr;
+                if (!phollama::ensure_cli_remote_tunnel(
+                        remote_spec, ssh_cfg, id_file, auto_boot, 0, trec,
+                        [](const std::string& l) { std::cerr << l << "\n"; }, rerr)) {
+                    throw std::runtime_error(rerr);
+                }
+                url_str = "http://127.0.0.1:" + std::to_string(trec.local_port);
+                key_str = trec.api_key;
+                pass_args.push_back(const_cast<char*>("--url"));
+                pass_args.push_back(const_cast<char*>(url_str.c_str()));
+                if (!key_str.empty()) {
+                    pass_args.push_back(const_cast<char*>("--api-key"));
+                    pass_args.push_back(const_cast<char*>(key_str.c_str()));
+                }
+            }
+            return phollama::run_connect_cli(static_cast<int>(pass_args.size()), pass_args.data());
         }
 
         if (cmd == "update") {
@@ -1087,6 +1125,8 @@ int main(int argc, char** argv) {
 
         if (cmd == "top") {
             phollama::RemoteTuiConfig tcfg;
+            std::string remote_spec, ssh_cfg, id_file;
+            bool auto_boot = true;
             for (int i = 2; i < argc; ++i) {
                 std::string arg = argv[i];
                 if (arg == "--host" && i + 1 < argc) tcfg.host = argv[++i];
@@ -1094,11 +1134,27 @@ int main(int argc, char** argv) {
                 else if (arg == "--socket" && i + 1 < argc) tcfg.socket_path = argv[++i];
                 else if (arg == "--api-key" && i + 1 < argc) tcfg.api_key = argv[++i];
                 else if (arg == "--interval-ms" && i + 1 < argc) tcfg.refresh_ms = std::stoi(argv[++i]);
+                else if (arg == "--remote" && i + 1 < argc) remote_spec = argv[++i];
+                else if (arg == "--ssh-config" && i + 1 < argc) ssh_cfg = argv[++i];
+                else if (arg == "--identity" && i + 1 < argc) id_file = argv[++i];
+                else if (arg == "--no-bootstrap") auto_boot = false;
                 else if (arg == "--url" && i + 1 < argc) {
                     parse_url_host_port(argv[++i], tcfg.host, tcfg.port);
                 } else {
                     throw std::runtime_error("Unknown argument for top: " + arg);
                 }
+            }
+            if (!remote_spec.empty()) {
+                phollama::RemoteTunnelRecord trec;
+                std::string rerr;
+                if (!phollama::ensure_cli_remote_tunnel(
+                        remote_spec, ssh_cfg, id_file, auto_boot, 0, trec,
+                        [](const std::string& l) { std::cerr << l << "\n"; }, rerr)) {
+                    throw std::runtime_error(rerr);
+                }
+                tcfg.host = "127.0.0.1";
+                tcfg.port = trec.local_port;
+                if (tcfg.api_key.empty()) tcfg.api_key = trec.api_key;
             }
             return phollama::run_remote_tui(tcfg);
         }
@@ -1108,6 +1164,8 @@ int main(int argc, char** argv) {
             phollama::ChatSessionOptions copts;
             copts.sampling.max_tokens = 2048;
             bool max_tokens_explicit = false;
+            std::string remote_spec, ssh_cfg, id_file;
+            bool auto_boot = true;
             for (int i = 2; i < argc; ++i) {
                 if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit)) continue;
                 std::string arg = argv[i];
@@ -1116,6 +1174,12 @@ int main(int argc, char** argv) {
                 else if (arg == "--socket" && i + 1 < argc) rcfg.socket_path = argv[++i];
                 else if (arg == "--api-key" && i + 1 < argc) rcfg.api_key = argv[++i];
                 else if (arg == "--model" && i + 1 < argc) rcfg.model = argv[++i];
+                else if (arg == "--session" && i + 1 < argc) rcfg.session_id = argv[++i];
+                else if (arg == "--resume") rcfg.resume_latest = true;
+                else if (arg == "--remote" && i + 1 < argc) remote_spec = argv[++i];
+                else if (arg == "--ssh-config" && i + 1 < argc) ssh_cfg = argv[++i];
+                else if (arg == "--identity" && i + 1 < argc) id_file = argv[++i];
+                else if (arg == "--no-bootstrap") auto_boot = false;
                 else if (arg == "--url" && i + 1 < argc) {
                     parse_url_host_port(argv[++i], rcfg.host, rcfg.port);
                 } else if (rcfg.model.empty() && arg[0] != '-') {
@@ -1123,6 +1187,19 @@ int main(int argc, char** argv) {
                 } else {
                     throw std::runtime_error("Unknown argument for chat: " + arg);
                 }
+            }
+            if (!remote_spec.empty()) {
+                phollama::RemoteTunnelRecord trec;
+                std::string rerr;
+                if (!phollama::ensure_cli_remote_tunnel(
+                        remote_spec, ssh_cfg, id_file, auto_boot, 0, trec,
+                        [](const std::string& l) { std::cerr << l << "\n"; }, rerr)) {
+                    throw std::runtime_error(rerr);
+                }
+                rcfg.host = "127.0.0.1";
+                rcfg.port = trec.local_port;
+                rcfg.remote_label = trec.name;
+                if (rcfg.api_key.empty()) rcfg.api_key = trec.api_key;
             }
             copts.interactive_tty = (phollama::phollama_isatty(STDIN_FILENO) != 0 && phollama::phollama_isatty(STDOUT_FILENO) != 0);
             copts.use_color = (phollama::phollama_isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr);
@@ -1495,6 +1572,10 @@ int main(int argc, char** argv) {
                 else if (arg == "--plan") dry_run_plan = true;
                 else if (arg == "--json") plan_json = true;
                 else if (arg == "--daemon") daemon_mode = true;
+                else if (arg == "--daemon-child") {
+                    scfg.is_daemon_process = true;
+                    enable_tui = false;
+                }
                 else if (arg == "--log-file" && i + 1 < argc) daemon_log_file = argv[++i];
                 else if (arg == "--profile" && i + 1 < argc) {
                     profile_name = argv[++i];
@@ -1676,12 +1757,13 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (daemon_mode) {
-#if defined(_WIN32)
-                throw std::runtime_error("Background --daemon mode is not supported on Windows.");
-#else
                 std::string log_path = daemon_log_file;
                 if (log_path.empty()) {
+#if defined(_WIN32)
+                    const char* home = std::getenv("USERPROFILE");
+#else
                     const char* home = std::getenv("HOME");
+#endif
                     std::filesystem::path ldir = (home && *home)
                         ? (std::filesystem::path(home) / ".phollama" / "logs")
                         : std::filesystem::temp_directory_path();
@@ -1689,38 +1771,43 @@ int main(int argc, char** argv) {
                     std::filesystem::create_directories(ldir, ec);
                     log_path = (ldir / "daemon.log").string();
                 }
-                pid_t pid = ::fork();
-                if (pid < 0) throw std::runtime_error("fork() failed for --daemon mode");
-                if (pid > 0) {
-                    phollama::DaemonState st;
-                    st.pid = static_cast<int64_t>(pid);
-                    st.host = scfg.host;
-                    st.port = scfg.port;
-                    st.unix_socket = scfg.unix_socket_path;
-                    st.model = model_paths.empty() ? "" : model_paths.front();
-                    st.log_file = log_path;
-                    st.api_key = scfg.api_key;
-                    st.started_at_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::system_clock::now().time_since_epoch()).count();
-                    std::string derr;
-                    if (!phollama::write_daemon_state(st, derr)) throw std::runtime_error(derr);
-                    const bool ready = phollama::wait_for_daemon_ready(st, 15000);
-                    std::cout << "Phollama daemon started (PID " << pid << ", port " << scfg.port
-                              << ", ready=" << (ready ? "yes" : "pending") << ", log=" << log_path << ")\n";
-                    return ready ? 0 : 1;
+                phollama::DaemonState st;
+                st.pid = 0;
+                st.host = scfg.host;
+                st.port = scfg.port;
+                st.unix_socket = scfg.unix_socket_path;
+                st.model = model_paths.empty() ? "" : model_paths.front();
+                st.log_file = log_path;
+                st.api_key = scfg.api_key;
+                st.started_at_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                std::string derr;
+                if (!phollama::write_daemon_state(st, derr)) throw std::runtime_error(derr);
+
+                int64_t child_pid = 0;
+                std::string serr;
+#if defined(_WIN32)
+                if (!phollama::spawn_windows_detached_daemon(argc, argv, log_path, child_pid, serr)) {
+                    throw std::runtime_error(serr);
                 }
-                // Child process detaches and continues into normal server startup.
-                ::setsid();
-                int devnull = ::open("/dev/null", O_RDONLY);
-                if (devnull >= 0) { ::dup2(devnull, STDIN_FILENO); ::close(devnull); }
-                int lfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-                if (lfd >= 0) {
-                    ::dup2(lfd, STDOUT_FILENO);
-                    ::dup2(lfd, STDERR_FILENO);
-                    ::close(lfd);
+#else
+                if (!phollama::spawn_posix_detached_daemon(argc, argv, log_path, child_pid, serr)) {
+                    throw std::runtime_error(serr);
                 }
-                enable_tui = false;
 #endif
+                phollama::DaemonState cur;
+                if (phollama::read_daemon_state(cur) && cur.pid == child_pid && cur.port > 0) {
+                    st = cur;
+                } else {
+                    st.pid = child_pid;
+                    if (!phollama::write_daemon_state(st, derr)) throw std::runtime_error(derr);
+                }
+                const bool ready = phollama::wait_for_daemon_ready(st, 60000);
+                phollama::DaemonState final_st = st;
+                (void)phollama::read_daemon_state(final_st);
+                std::cout << "Phollama daemon started (PID " << child_pid << ", port " << final_st.port
+                          << ", ready=" << (ready ? "yes" : "pending") << ", log=" << log_path << ")\n";
+                return ready ? 0 : 1;
             }
 
             if (model_paths.size() == 1 && models_dir.empty() && !fopts.active) {
@@ -1803,6 +1890,27 @@ int main(int argc, char** argv) {
 
             if (!scfg.stdio_mode) {
                 server.bind_listener();
+                if (scfg.is_daemon_process) {
+                    phollama::DaemonState dst;
+                    (void)phollama::read_daemon_state(dst);
+#if defined(_WIN32)
+                    dst.pid = static_cast<int64_t>(GetCurrentProcessId());
+#else
+                    dst.pid = static_cast<int64_t>(::getpid());
+#endif
+                    dst.host = scfg.host;
+                    dst.port = server.bound_port();
+                    dst.unix_socket = scfg.unix_socket_path;
+                    if (dst.model.empty() && !model_paths.empty()) dst.model = model_paths.front();
+                    if (dst.log_file.empty()) dst.log_file = daemon_log_file;
+                    dst.api_key = scfg.api_key;
+                    if (dst.started_at_epoch_ms <= 0) {
+                        dst.started_at_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                    }
+                    std::string derr;
+                    (void)phollama::write_daemon_state(dst, derr);
+                }
                 std::string def_id = registry.default_model_id();
                 std::string endpoint_desc = !scfg.unix_socket_path.empty()
                                                 ? ("unix:" + scfg.unix_socket_path)

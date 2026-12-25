@@ -527,10 +527,343 @@ public:
         } else {
             active_model_ = cfg_.model;
         }
+        active_session_id_ = cfg_.session_id;
     }
 
     std::string display_label() const override {
+        if (!cfg_.remote_label.empty()) {
+            return active_model_ + " @ remote:" + cfg_.remote_label + " (" + cfg_.endpoint_description() + ")";
+        }
         return active_model_ + " @ " + cfg_.endpoint_description();
+    }
+
+    bool supports_detached_sessions() const override {
+        return cfg_.prefer_detached_runs;
+    }
+
+    std::string active_session_id() const override {
+        return active_session_id_;
+    }
+
+    void set_active_session_id(const std::string& sid) override {
+        active_session_id_ = sid;
+    }
+
+    bool resume_latest_requested() const override {
+        return cfg_.resume_latest;
+    }
+
+    std::vector<ChatSessionInfo> list_sessions(std::string& err_out) override {
+        int status = 0;
+        std::string body;
+        std::vector<ChatSessionInfo> out;
+        if (!http_request_simple(cfg_, "GET", "/v1/sessions", "", status, body, err_out)) {
+            return out;
+        }
+        if (status != 200) {
+            err_out = "GET /v1/sessions returned HTTP " + std::to_string(status);
+            return out;
+        }
+        try {
+            JsonValue j = JsonValue::parse(body);
+            const JsonValue& arr = j.at_or_null("sessions");
+            if (arr.is_array()) {
+                for (const auto& sv : arr.as_array()) {
+                    if (!sv.is_object()) continue;
+                    ChatSessionInfo info;
+                    info.id = sv.at_or_null("id").as_string();
+                    info.title = sv.at_or_null("title").as_string();
+                    info.model = sv.at_or_null("model").as_string();
+                    info.run_status = sv.at_or_null("run_status").as_string_or("idle");
+                    info.active_run_id = sv.at_or_null("active_run_id").as_string();
+                    info.message_count = static_cast<size_t>(std::max<int64_t>(0, sv.at_or_null("message_count").as_int(0)));
+                    if (!info.id.empty()) out.push_back(std::move(info));
+                }
+            }
+        } catch (const std::exception& e) {
+            err_out = e.what();
+        }
+        return out;
+    }
+
+    bool load_session(const std::string& session_id,
+                      std::vector<ChatMessage>& out_history,
+                      std::string& out_run_status,
+                      std::string& out_run_id,
+                      std::string& err_out) override {
+        out_history.clear();
+        out_run_status = "idle";
+        out_run_id.clear();
+        int status = 0;
+        std::string body;
+        if (!http_request_simple(cfg_, "GET", "/v1/sessions/" + session_id, "", status, body, err_out)) {
+            return false;
+        }
+        if (status != 200) {
+            err_out = "GET /v1/sessions/" + session_id + " returned HTTP " + std::to_string(status);
+            return false;
+        }
+        try {
+            JsonValue j = JsonValue::parse(body);
+            const JsonValue& msgs = j.at_or_null("messages");
+            if (msgs.is_array()) {
+                for (const auto& mv : msgs.as_array()) {
+                    if (!mv.is_object()) continue;
+                    std::string role = mv.at_or_null("role").as_string();
+                    if (role == "user" || role == "assistant" || role == "system") {
+                        ChatMessage cm;
+                        cm.role = role;
+                        cm.content = mv.at_or_null("content").as_string();
+                        out_history.push_back(std::move(cm));
+                    }
+                }
+            }
+            const JsonValue& ar = j.at_or_null("active_run");
+            if (ar.is_object()) {
+                out_run_status = ar.at_or_null("status").as_string_or("idle");
+                out_run_id = ar.at_or_null("run_id").as_string();
+            }
+            active_session_id_ = session_id;
+            return true;
+        } catch (const std::exception& e) {
+            err_out = e.what();
+            return false;
+        }
+    }
+
+    bool approve_pending_tool(bool approved, std::string& err_out) override {
+        if (active_session_id_.empty()) {
+            err_out = "No active session.";
+            return false;
+        }
+        JsonObject body_obj;
+        body_obj["approved"] = approved;
+        int status = 0;
+        std::string resp;
+        if (!http_request_simple(cfg_, "POST", "/v1/sessions/" + active_session_id_ + "/runs/approve",
+                                 JsonValue(std::move(body_obj)).dump(), status, resp, err_out)) {
+            return false;
+        }
+        if (status != 200) {
+            err_out = "Approve failed (HTTP " + std::to_string(status) + "): " + resp;
+            return false;
+        }
+        return true;
+    }
+
+    ChatTurnResult attach_session_events(
+        const std::string& session_id,
+        const std::string& run_id,
+        const ChatStreamCallbacks& cb,
+        std::shared_ptr<std::atomic<bool>> cancel_flag) override {
+        ChatTurnResult out;
+        out.stats.backend = "remote";
+        std::string conn_err;
+        Socket fd = connect_remote_socket(cfg_, /*set_short_timeouts=*/false, conn_err);
+        if (fd < 0) {
+            out.error = conn_err;
+            return out;
+        }
+        std::string path = "/v1/sessions/" + session_id + "/events?after_seq=0";
+        if (!run_id.empty()) path += "&run_id=" + run_id;
+
+        std::ostringstream req;
+        req << "GET " << path << " HTTP/1.1\r\n"
+            << "Host: " << (cfg_.socket_path.empty() ? cfg_.host : "localhost") << "\r\n"
+            << "Accept: text/event-stream\r\n"
+            << "Connection: close\r\n";
+        if (!cfg_.api_key.empty()) {
+            req << "Authorization: Bearer " << cfg_.api_key << "\r\n";
+        }
+        req << "\r\n";
+        if (!send_all_fd(fd, req.str(), conn_err)) {
+            close_socket(fd);
+            out.error = conn_err;
+            return out;
+        }
+
+        bool headers_done = false;
+        int http_status = 0;
+        bool is_chunked = false;
+        bool stream_done = false;
+        bool cancel_sent = false;
+        std::string raw_buf;
+        std::string non200_body;
+        SseLineParser sse;
+        ChunkedBodyDecoder chunk_dec;
+
+        auto handle_ev = [&](std::string_view data) {
+            if (data == "[DONE]") {
+                stream_done = true;
+                return;
+            }
+            try {
+                JsonValue ev = JsonValue::parse(data);
+                if (!ev.is_object()) return;
+                std::string type = ev.at_or_null("type").as_string();
+                if (type == "snapshot") {
+                    const JsonValue& msgs = ev.at_or_null("messages");
+                    if (msgs.is_array() && !msgs.as_array().empty()) {
+                        const JsonValue& last = msgs.as_array().back();
+                        if (last.is_object() && last.at_or_null("role").as_string() == "assistant") {
+                            std::string r = last.at_or_null("reasoning").as_string();
+                            std::string c = last.at_or_null("content").as_string();
+                            if (!r.empty()) { out.reasoning = r; if (cb.on_reasoning) cb.on_reasoning(r); }
+                            if (!c.empty()) { out.content = c; if (cb.on_content) cb.on_content(c); }
+                        }
+                    }
+                    const JsonValue& run = ev.at_or_null("run");
+                    if (run.is_object()) {
+                        std::string st = run.at_or_null("status").as_string();
+                        if (st == "waiting_approval") {
+                            std::string tn = run.at_or_null("pending_tool_name").as_string();
+                            if (cb.on_content) cb.on_content("\n[awaiting approval for tool '" + tn + "': type /approve or /deny]\n");
+                        }
+                    }
+                } else if (type == "reasoning_delta") {
+                    std::string d = ev.at_or_null("delta").as_string();
+                    if (!d.empty()) {
+                        out.reasoning.append(d);
+                        if (cb.on_reasoning) cb.on_reasoning(d);
+                    }
+                } else if (type == "content_delta") {
+                    std::string d = ev.at_or_null("delta").as_string();
+                    if (!d.empty()) {
+                        out.content.append(d);
+                        if (cb.on_content) cb.on_content(d);
+                    }
+                } else if (type == "tool_approval_required") {
+                    std::string tn = ev.at_or_null("name").as_string();
+                    if (cb.on_content) cb.on_content("\n[awaiting approval for tool '" + tn + "': type /approve or /deny]\n");
+                } else if (type == "tool_start") {
+                    std::string tn = ev.at_or_null("name").as_string();
+                    if (cb.on_content) cb.on_content("\n[tool: " + tn + " running...]\n");
+                } else if (type == "tool_done") {
+                    std::string tn = ev.at_or_null("name").as_string();
+                    std::string st = ev.at_or_null("status").as_string();
+                    if (cb.on_content) cb.on_content("[tool: " + tn + " " + st + "]\n");
+                } else if (type == "assistant_done") {
+                    std::string c = ev.at_or_null("content").as_string();
+                    if (!c.empty()) out.content = c;
+                    std::string r = ev.at_or_null("reasoning").as_string();
+                    if (!r.empty()) out.reasoning = r;
+                    const JsonValue& m = ev.at_or_null("metrics");
+                    if (m.is_object()) {
+                        out.stats.backend = m.at_or_null("backend").as_string_or(out.stats.backend);
+                        out.stats.architecture = m.at_or_null("architecture").as_string();
+                        out.stats.is_photon = m.at_or_null("is_photon").as_bool(out.stats.is_photon);
+                        std::string mstr = m.at_or_null("mode").as_string();
+                        if (mstr == "recgen") out.stats.mode = InferenceMode::RecGen;
+                        else if (mstr == "hiergen") out.stats.mode = InferenceMode::HierGen;
+                        out.stats.prompt_tokens = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("prompt_tokens").as_int(0)));
+                        out.stats.cached_prompt_tokens = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("cached_prompt_tokens").as_int(0)));
+                        out.stats.completion_tokens = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("completion_tokens").as_int(0)));
+                        out.stats.prefill_ms = m.at_or_null("prefill_ms").as_double(0.0);
+                        out.stats.decode_ms = m.at_or_null("decode_ms").as_double(0.0);
+                        out.stats.tokens_per_sec = m.at_or_null("tokens_per_sec").as_double(0.0);
+                        out.stats.radix_cache_hit = m.at_or_null("radix_cache_hit").as_bool(false);
+                        out.stats.disk_kv_cache_hit = m.at_or_null("disk_kv_cache_hit").as_bool(false);
+                        if (m.at_or_null("kv_cache_type_k").is_string()) {
+                            out.stats.kv_cache_type_k = m.at_or_null("kv_cache_type_k").as_string();
+                        }
+                        if (m.at_or_null("kv_cache_type_v").is_string()) {
+                            out.stats.kv_cache_type_v = m.at_or_null("kv_cache_type_v").as_string();
+                        }
+                        out.stats.global_kv_bytes = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("global_kv_bytes").as_int(0)));
+                        out.stats.local_kv_bytes = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("local_kv_bytes").as_int(0)));
+                        out.stats.kv_reduction_ratio = m.at_or_null("kv_reduction_ratio").as_double(1.0);
+                        out.stats.drafted_tokens = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("drafted_tokens").as_int(0)));
+                        out.stats.accepted_draft_tokens = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("accepted_draft_tokens").as_int(0)));
+                        out.stats.thinking_tokens = static_cast<size_t>(std::max<int64_t>(0, m.at_or_null("thinking_tokens").as_int(0)));
+                        out.stats.thinking_budget_forced_close = m.at_or_null("thinking_budget_forced_close").as_bool(false);
+                    }
+                    out.stats.finish_reason = ev.at_or_null("finish_reason").as_string();
+                } else if (type == "run_finished") {
+                    std::string st = ev.at_or_null("status").as_string();
+                    if (st == "cancelled") {
+                        out.cancelled = true;
+                        out.stats.cancelled = true;
+                    } else if (st == "error") {
+                        out.error = ev.at_or_null("error").as_string_or("Remote run failed");
+                    }
+                    stream_done = true;
+                }
+            } catch (...) {}
+        };
+
+        auto feed = [&](std::string_view bytes) {
+            if (http_status != 200) {
+                if (non200_body.size() < 65536) non200_body.append(bytes);
+                return;
+            }
+            if (is_chunked) {
+                chunk_dec.feed(bytes, [&](std::string_view d) { sse.feed(d, handle_ev); });
+                if (chunk_dec.done()) stream_done = true;
+            } else {
+                sse.feed(bytes, handle_ev);
+            }
+        };
+
+        char rbuf[8192];
+        while (!stream_done) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                if (!cancel_sent) {
+                    cancel_sent = true;
+                    int cst = 0;
+                    std::string cbod, cerr;
+                    JsonObject co;
+                    if (!run_id.empty()) co["run_id"] = run_id;
+                    (void)http_request_simple(cfg_, "POST", "/v1/sessions/" + session_id + "/runs/cancel",
+                                              JsonValue(std::move(co)).dump(), cst, cbod, cerr);
+                }
+                out.cancelled = true;
+                out.stats.cancelled = true;
+                break;
+            }
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = poll_sockets(&pfd, 1, 50);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                out.error = std::string("poll failed: ") + std::strerror(errno);
+                break;
+            }
+            if (pr == 0) continue;
+            ssize_t n = socket_recv(fd, rbuf, sizeof(rbuf), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                out.error = std::string("recv failed: ") + std::strerror(errno);
+                break;
+            }
+            if (n == 0) {
+                sse.finish(handle_ev);
+                break;
+            }
+            if (!headers_done) {
+                raw_buf.append(rbuf, static_cast<size_t>(n));
+                size_t hend = raw_buf.find("\r\n\r\n");
+                size_t slen = 4;
+                if (hend == std::string::npos) { hend = raw_buf.find("\n\n"); slen = 2; }
+                if (hend != std::string::npos) {
+                    headers_done = true;
+                    std::string hdr = raw_buf.substr(0, hend);
+                    std::string rest = raw_buf.substr(hend + slen);
+                    raw_buf.clear();
+                    size_t sp1 = hdr.find(' ');
+                    if (sp1 != std::string::npos) http_status = std::atoi(hdr.c_str() + sp1 + 1);
+                    is_chunked = headers_indicate_chunked(hdr);
+                    if (!rest.empty()) feed(rest);
+                }
+            } else {
+                feed(std::string_view(rbuf, static_cast<size_t>(n)));
+            }
+        }
+        close_socket(fd);
+        if (!out.cancelled && out.error.empty() && http_status != 200) {
+            out.error = "HTTP " + std::to_string(http_status) + (non200_body.empty() ? "" : (": " + trim_ws(non200_body)));
+        }
+        return out;
     }
 
     std::string current_model() const override {
@@ -583,6 +916,66 @@ public:
                                  const SamplingParams& sp,
                                  const ChatStreamCallbacks& cb,
                                  std::shared_ptr<std::atomic<bool>> cancel_flag) override {
+        if (cfg_.prefer_detached_runs) {
+            if (active_session_id_.empty()) {
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                active_session_id_ = "sess_" + std::to_string(ms);
+            }
+            JsonObject payload;
+            payload["model"] = active_model_;
+            payload["max_tokens"] = static_cast<int64_t>(sp.max_tokens);
+            payload["temperature"] = static_cast<double>(sp.temperature);
+            payload["top_p"] = static_cast<double>(sp.top_p);
+            payload["top_k"] = static_cast<int64_t>(sp.top_k);
+            if (sp.min_p > 0.0f) payload["min_p"] = static_cast<double>(sp.min_p);
+            if (sp.repeat_penalty != 1.0f) payload["repeat_penalty"] = static_cast<double>(sp.repeat_penalty);
+            if (sp.presence_penalty != 0.0f) payload["presence_penalty"] = static_cast<double>(sp.presence_penalty);
+            if (sp.frequency_penalty != 0.0f) payload["frequency_penalty"] = static_cast<double>(sp.frequency_penalty);
+            if (sp.reasoning_budget_tokens >= 0) payload["reasoning_budget_tokens"] = static_cast<int64_t>(sp.reasoning_budget_tokens);
+            if (sp.enable_answer_room) {
+                payload["answer_room"] = true;
+                if (sp.answer_room_tokens > 0) payload["answer_room_tokens"] = static_cast<int64_t>(sp.answer_room_tokens);
+            }
+            if (sp.seed != 12345) payload["seed"] = static_cast<int64_t>(sp.seed);
+            JsonArray msgs;
+            for (const auto& m : history) {
+                JsonObject mj;
+                mj["role"] = m.role;
+                mj["content"] = m.content;
+                msgs.emplace_back(std::move(mj));
+            }
+            payload["messages"] = std::move(msgs);
+
+            int rstatus = 0;
+            std::string rbody, rerr;
+            bool ok = http_request_simple(cfg_, "POST", "/v1/sessions/" + active_session_id_ + "/runs",
+                                          JsonValue(std::move(payload)).dump(), rstatus, rbody, rerr);
+            if (ok && rstatus == 200) {
+                std::string run_id;
+                try {
+                    JsonValue rj = JsonValue::parse(rbody);
+                    run_id = rj.at_or_null("run_id").as_string();
+                } catch (...) {}
+                return attach_session_events(active_session_id_, run_id, cb, cancel_flag);
+            }
+            if (ok && rstatus == 409) {
+                std::string active_rid;
+                try {
+                    JsonValue rj = JsonValue::parse(rbody);
+                    active_rid = rj.at_or_null("active_run").at_or_null("run_id").as_string();
+                } catch (...) {}
+                return attach_session_events(active_session_id_, active_rid, cb, cancel_flag);
+            }
+            if (!ok || rstatus != 404) {
+                // Fall back to direct streaming only on 404 (older server).
+                if (ok && rstatus >= 400) {
+                    ChatTurnResult er;
+                    er.error = "HTTP " + std::to_string(rstatus) + ": " + trim_ws(rbody);
+                    return er;
+                }
+            }
+        }
         ChatTurnResult out;
         out.stats.backend = "remote";
 
@@ -933,6 +1326,7 @@ private:
 
     RemoteChatConfig cfg_;
     std::string active_model_;
+    std::string active_session_id_;
 };
 
 std::string fmt_ms_metric(double ms) {
@@ -960,6 +1354,13 @@ void print_chat_help(std::ostream& out, const ChatBackend& backend) {
         << "  /models               List available models\n";
     if (backend.supports_model_switch()) {
         out << "  /model <id>           Switch active remote model (resets history)\n";
+    }
+    if (backend.supports_detached_sessions()) {
+        out << "  /sessions             List server sessions and background run status\n"
+            << "  /attach [id|latest]   Attach to a server session (resumes live stream)\n"
+            << "  /new                  Start a fresh server session\n"
+            << "  /approve | /deny      Approve or deny a waiting remote tool call\n"
+            << "  /detach               Exit chat without stopping remote runs\n";
     }
     out << "  /exit, /quit          Exit chat (or Ctrl-D; Ctrl-C cancels generation)\n"
         << "  \"\"\"                   Start/end multi-line input (or Shift+Enter / line ending with \\)\n";
@@ -1741,6 +2142,47 @@ int run_chat_repl(ChatBackend& backend,
     ChatTurnStats last_stats;
     bool has_last_stats = false;
 
+    auto attach_and_print = [&](const std::string& sid, const std::string& rid) {
+        auto cf = std::make_shared<std::atomic<bool>>(false);
+        std::unique_ptr<ActiveCancelPublishGuard> cpub;
+        if (install_sigint) cpub = std::make_unique<ActiveCancelPublishGuard>(cf.get());
+        ChatStreamCallbacks acb;
+        acb.on_reasoning = [&](std::string_view p) { if (opts.show_thinking) out << p << std::flush; };
+        acb.on_content = [&](std::string_view p) { out << p << std::flush; };
+        ChatTurnResult ar = backend.attach_session_events(sid, rid, acb, cf);
+        out << "\n";
+        if (!ar.error.empty()) {
+            err << "Attach error: " << ar.error << "\n";
+        } else if (!ar.cancelled && !ar.content.empty()) {
+            if (history.empty() || history.back().role != "assistant" || history.back().content != ar.content) {
+                history.push_back({"assistant", ar.content, "", {}});
+            }
+            if (opts.show_stats && ar.stats.completion_tokens > 0) {
+                c_dim(format_chat_turn_stats(ar.stats) + "\n");
+            }
+        }
+    };
+
+    // Resume / attach to existing server session on startup when requested.
+    if (backend.supports_detached_sessions()) {
+        std::string init_sid = backend.active_session_id();
+        if (init_sid.empty() && backend.resume_latest_requested()) {
+            std::string lerr;
+            auto slist = backend.list_sessions(lerr);
+            if (!slist.empty()) init_sid = slist.front().id;
+        }
+        if (!init_sid.empty()) {
+            std::string rstatus, rid, lerr;
+            if (backend.load_session(init_sid, history, rstatus, rid, lerr)) {
+                c_dim("Attached to session '" + init_sid + "' (" + std::to_string(history.size()) +
+                      " msgs, status=" + rstatus + ")\n");
+                if (rstatus == "running" || rstatus == "waiting_approval") {
+                    attach_and_print(init_sid, rid);
+                }
+            }
+        }
+    }
+
     while (true) {
         std::string user_text;
         bool in_triple_quote = false;
@@ -1857,8 +2299,72 @@ int run_chat_repl(ChatBackend& backend,
             std::string cmd_name = to_lower_ascii(sp_pos == std::string::npos ? trimmed : trimmed.substr(0, sp_pos));
             std::string arg_str = (sp_pos == std::string::npos) ? "" : trim_ws(trimmed.substr(sp_pos + 1));
 
-            if (cmd_name == "/exit" || cmd_name == "/quit" || cmd_name == "/bye") {
+            if (cmd_name == "/exit" || cmd_name == "/quit" || cmd_name == "/bye" || cmd_name == "/detach") {
+                if (cmd_name == "/detach") {
+                    c_dim("Detached. Remote daemon and active runs continue in the background.\n");
+                }
                 break;
+            }
+            if (cmd_name == "/sessions") {
+                std::string serr;
+                auto list = backend.list_sessions(serr);
+                if (!serr.empty()) {
+                    err << "Error: " << serr << "\n";
+                } else if (list.empty()) {
+                    out << "(no saved sessions)\n";
+                } else {
+                    for (const auto& s : list) {
+                        std::string tag = (s.run_status == "running") ? "[RUNNING] "
+                                          : (s.run_status == "waiting_approval") ? "[APPROVAL] "
+                                          : "[IDLE] ";
+                        out << (s.id == backend.active_session_id() ? "* " : "  ")
+                            << tag << s.id << " (" << s.message_count << " msgs) " << s.title << "\n";
+                    }
+                }
+                if (got_eof) break;
+                continue;
+            }
+            if (cmd_name == "/new") {
+                history.clear();
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                backend.set_active_session_id("sess_" + std::to_string(ms));
+                out << "Started new session '" << backend.active_session_id() << "'.\n";
+                if (got_eof) break;
+                continue;
+            }
+            if (cmd_name == "/attach") {
+                std::string target = arg_str;
+                if (target.empty() || target == "latest") {
+                    std::string serr;
+                    auto list = backend.list_sessions(serr);
+                    if (!list.empty()) target = list.front().id;
+                }
+                if (target.empty()) {
+                    err << "No session available to attach.\n";
+                } else {
+                    std::string rstatus, rid, lerr;
+                    if (!backend.load_session(target, history, rstatus, rid, lerr)) {
+                        err << "Error: " << lerr << "\n";
+                    } else {
+                        out << "Attached to '" << target << "' (" << history.size() << " msgs, status=" << rstatus << ").\n";
+                        if (rstatus == "running" || rstatus == "waiting_approval") {
+                            attach_and_print(target, rid);
+                        }
+                    }
+                }
+                if (got_eof) break;
+                continue;
+            }
+            if (cmd_name == "/approve" || cmd_name == "/deny") {
+                std::string aerr;
+                if (backend.approve_pending_tool(cmd_name == "/approve", aerr)) {
+                    out << (cmd_name == "/approve" ? "Tool call approved.\n" : "Tool call denied.\n");
+                } else {
+                    err << "Error: " << aerr << "\n";
+                }
+                if (got_eof) break;
+                continue;
             }
             if (cmd_name == "/help" || cmd_name == "/?") {
                 print_chat_help(out, backend);

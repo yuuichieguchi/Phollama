@@ -26,6 +26,7 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 - **RAM を超える大規模 MoE モデルをスワップなしで実行**: Direct-I/O エキスパートキャッシュ、非同期 PCIe DMA、読み込み時の混合精度量子化、再起動後も残る永続ディスク KV キャッシュを組み合わせ、16〜32 GB の Mac や 12〜24 GB VRAM の GPU で 30B〜475B 超の MoE モデルを動かせます（[モデルとメモリの設定](docs/ja/model-settings.md)）。
 - **変換不要で GGUF・SafeTensors・MLX 4-bit・Ollama を直接ロード**: 手元のモデルや内蔵ビジョン重みを複製ファイルなしでそのまま読み込めます。DFlash-2 / MTP によるロスレス投機デコーディングや[複数モデルの合体（Model Fusion）](docs/ja/model-fusion.md)にも対応しています。
+- **リモート SSH 接続とデタッチ継続セッション**: Desktop App、Web UI、CLI（`Phollama remote`、`chat --remote`）から Linux / macOS / Windows（OpenSSH）のリモート PC へ SSH 接続し、sudo 不要の自動ブートストラップとリモート側デーモン主導のセッション実行により、クライアント切断や電源オフ後も生成・ツール実行を継続し再接続時にそのまま復帰できます（[使い方](docs/ja/usage.md)）。
 - **単一 C++20 バイナリとネイティブ Desktop App でエージェント連携まで完結**: 組み込み Web UI、軽量なネイティブアプリ（macOS / Linux / Windows）、クロスプラットフォーム **Computer Use**（Desktop UI と外部 MCP エージェントが同じネイティブ OS ドライバを共有: `PhollamaDesktop --mcp-computer-use` / `Phollama mcp-server --computer-use`）、ターミナル TUI / チャット、MCP クライアント・サーバー、OpenAI / Anthropic / Ollama 互換 API を同梱しています。実在ファイルに基づく編集引数の拘束、`<think>` 中の指示挿入、KV 分岐もそのまま使えます（[使い方](docs/ja/usage.md)、[コーディングツールの設定](docs/CODING_AGENTS.md)）。
 - **実機で検証済みの速度とメモリ上限の厳守**: **Apple M1 Pro 32GB + 外付け USB SSD（`/Volumes/SP_SSD_1TB`）+ ローカル NVMe キャッシュ**でのコールド 3 ターン対話（`serve --tui` + `chat`、`Magnitude 0.3.50` と比較）において、`Magnitude 0.3.50` 比 **1.42〜2.46 倍**のデコード速度（43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2` で **`22.09 tok/s`**、17.1 GB `Nemotron-30B` MXFP4 GGUF で **`32.50 tok/s`**、17.8 GB MLX 4-bit SafeTensors で **`45.29 tok/s`**）を達成しつつ、16 GiB 上限設定時も RSS を **`7.28〜10.33 GiB`**（`Swap +0`）に抑えます（[ベンチマーク詳細](docs/BENCHMARKS.md)）。
 
@@ -107,7 +108,7 @@ Phollama serve /path/to/Muse-Glimmer-1.5-30B --hyper-fast
 
 ## ドキュメント
 
-- [使い方](docs/ja/usage.md): Web UI、ターミナルでの会話、監視、クライアントとの接続、HTTP API。
+- [使い方](docs/ja/usage.md): Web UI、リモート SSH 接続とデタッチ継続セッション、ターミナルでの会話、監視、クライアントとの接続、HTTP API。
 - [モデルの合体（Model Fusion）](docs/ja/model-fusion.md): `weight_merge`、`logit_ensemble`、`proxy_tuning`、`think_relay`、`moa` で複数モデルを組み合わせます。
 - [モデルとメモリの設定](docs/ja/model-settings.md): MoE 量子化、キャッシュ、投機デコーディング、PHOTON 変換。
 - [その他の環境と更新](docs/ja/platforms.md): 更新、Windows、ソースビルド、Docker。

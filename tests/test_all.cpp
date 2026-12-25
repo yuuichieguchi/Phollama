@@ -24,11 +24,13 @@
 #include "phollama/profiles.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/registry.hpp"
+#include "phollama/remote.hpp"
 #include "phollama/safetensors_gguf.hpp"
 #include "phollama/safetensors_vision.hpp"
 #include "phollama/security.hpp"
 #include "phollama/storage_config.hpp"
 #include "phollama/server.hpp"
+#include "phollama/session_runner.hpp"
 #include "phollama/sessions.hpp"
 #include "phollama/skills.hpp"
 #include "phollama/telemetry.hpp"
@@ -12630,6 +12632,7 @@ void test_decode_tps_excludes_prefill_first_token(const std::string& tmp_dir) {
             rcfg.host = "127.0.0.1";
             rcfg.port = port;
             rcfg.model = "external-mock";
+            rcfg.prefer_detached_runs = false;
             auto backend = phollama::make_remote_chat_backend(rcfg);
             std::vector<phollama::ChatMessage> hist = {{"user", "Hello", "", {}}};
             phollama::SamplingParams sp;
@@ -15009,6 +15012,8 @@ int main(int argc, char** argv) {
 
         std::cout << "  [ComputerUse] PASS\n";
     }
+
+#include "test_remote_sessions.inc"
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

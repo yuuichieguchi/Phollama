@@ -24,6 +24,10 @@ COMPARE_LEFT_LABEL=""
 COMPARE_RIGHT_LABEL=""
 FUSION_TOUR=0
 COMPUTER_USE_TOUR=0
+REMOTE_TOUR=0
+REMOTE_NAME="${PHOLLAMA_DEMO_REMOTE_NAME:-colab-linux}"
+REMOTE_HOST="${PHOLLAMA_DEMO_REMOTE_HOST:-colab-host}"
+REMOTE_SSH_CONFIG="${PHOLLAMA_DEMO_SSH_CONFIG:-/tmp/phollama_colab_ssh_config}"
 PROMPTS=()
 RENDER_ONLY=0
 CUSTOM_REC_JSON=""
@@ -51,6 +55,10 @@ Options:
   --serve-args "<args>"      Extra serve flags override (e.g. "--fast --moe-quant q2_k")
   --fusion-tour              Record 5-mode Embedded Web UI Model Fusion Studio tour (1.0x real-time)
   --computer-use-tour        Record 4-scene Embedded Web UI Computer Use walkthrough (1.0x real-time)
+  --remote-tour              Record 4-scene Remote SSH detached session walkthrough (1.0x real-time)
+  --remote-name <name>       Remote host display alias for --remote-tour (default: colab-linux)
+  --remote-host <host>       Remote SSH target for --remote-tour (default: colab-host)
+  --ssh-config <path>        SSH config file path for --remote-tour
   --compare-serve-args "<s>" Record side-by-side Web UI comparison (left flags vs --serve-args right flags)
   --compare-left-label <s>   Left pane label for side-by-side Web UI comparison
   --compare-right-label <s>  Right pane label for side-by-side Web UI comparison
@@ -115,6 +123,23 @@ while [ $# -gt 0 ]; do
             MODE="webui"
             shift
             ;;
+        --remote-tour)
+            REMOTE_TOUR=1
+            MODE="webui"
+            shift
+            ;;
+        --remote-name)
+            REMOTE_NAME="$2"
+            shift 2
+            ;;
+        --remote-host)
+            REMOTE_HOST="$2"
+            shift 2
+            ;;
+        --ssh-config)
+            REMOTE_SSH_CONFIG="$2"
+            shift 2
+            ;;
         --compare-serve-args)
             COMPARE_SERVE_ARGS="$2"
             shift 2
@@ -175,6 +200,11 @@ if [ "${MODE}" = "webui" ]; then
         FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-computer-use-webui"
         MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-computer-use-webui.mp4"
         GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-computer-use-webui.gif"
+    elif [ "${REMOTE_TOUR}" -eq 1 ]; then
+        REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}-remote-webui.json}"
+        FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-remote-webui"
+        MP4_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-remote-webui.mp4"
+        GIF_OUT="${ROOT_DIR}/dist/demo/phollama-v${VER}-remote-webui.gif"
     else
         REC_JSON="${CUSTOM_REC_JSON:-${ROOT_DIR}/dist/demo/recording-v${VER}-webui.json}"
         FRAMES_DIR="${ROOT_DIR}/dist/demo/frames-v${VER}-webui"
@@ -215,6 +245,9 @@ if [ "${MODE}" = "webui" ]; then
     fi
     if [ "${COMPUTER_USE_TOUR}" -eq 1 ]; then
         WEBUI_CMD+=(--computer-use-tour)
+    fi
+    if [ "${REMOTE_TOUR}" -eq 1 ]; then
+        WEBUI_CMD+=(--remote-tour --remote-name "${REMOTE_NAME}" --remote-host "${REMOTE_HOST}" --ssh-config "${REMOTE_SSH_CONFIG}")
     fi
     if [ -n "${COMPARE_SERVE_ARGS}" ]; then
         WEBUI_CMD+=(--compare-serve-args "${COMPARE_SERVE_ARGS}")

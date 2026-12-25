@@ -64,6 +64,24 @@ Phollama bench compare base.json candidate.json
 Phollama mcp-server --url http://127.0.0.1:11435
 ```
 
+## リモート SSH 接続とデタッチ継続セッション
+
+デスクトップアプリ / Web UI（上部バーの **Local / SSH** 切替ボタン）や CLI から、SSH 経由で **Linux** / **macOS** / **Windows (OpenSSH Server)** のリモート PC に接続し、リモート側の Phollama を操作できます。
+
+- **自動ブートストラップ（sudo 不要）**: リモート PC に Phollama が未導入または古いバージョンの場合、同一 OS/アーキテクチャであればローカルバイナリを SSH 経由で転送し、異なる OS/アーキテクチャであれば SHA-256 検証付きインストーラーで `~/.phollama/bin/Phollama`（Windows は `%LOCALAPPDATA%\Phollama\bin\Phollama.exe`）へ自動導入します。
+- **切断耐性のあるバックグラウンド実行と再接続**: 推論と複数ステップのツール実行はリモート側の `Phollama serve --daemon` 上で `POST /v1/sessions/<id>/runs` により実行され、`GET /v1/sessions/<id>/events` でストリーミングされます。SSH トンネル切断、アプリ終了、クライアント PC の電源オフでもリモート側は停止せず、再接続すると保存済み状態や実行中ストリームにそのまま復帰できます。
+- **CLI コマンド**:
+  ```sh
+  Phollama remote add gpu-box alice@192.168.1.50 --workdir /home/alice/project
+  Phollama remote connect gpu-box
+  Phollama chat --remote gpu-box --resume
+  Phollama top --remote gpu-box
+  Phollama connect claude-code --remote gpu-box
+  Phollama remote disconnect gpu-box   # リモートのデーモンと実行中セッションを維持
+  Phollama remote stop gpu-box         # リモートのデーモンを明示的に停止
+  ```
+  `Phollama chat` では `/sessions`、`/attach [id|latest]`、`/new`、`/approve`、`/deny`、`/detach` が使えます。
+
 ## ネットワーク公開とセキュリティ
 
 既定の待ち受け先は `127.0.0.1` です。LAN に公開する場合は `--access lan` を指定します。`--api-key` を省略すると、起動時に API キーが生成されます。クライアントは `Authorization: Bearer <key>` または `x-api-key` ヘッダーでキーを送ります。特定のブラウザオリジンを許可するには `--cors-origin` を使います。詳しくは[セキュリティ](../../SECURITY.md)を参照してください。

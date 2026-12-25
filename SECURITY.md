@@ -11,6 +11,7 @@ Phollama is designed to run safely on developer workstations and private LANs wi
 5. **Strict Opt-In CORS**: No `Access-Control-Allow-Origin` header is emitted unless `--cors-origin <origin>` is explicitly configured.
 6. **Sandboxed Web UI Preview**: The embedded Web UI (`GET /`) runs 100% offline with zero third-party scripts and renders HTML/JS previews inside `<iframe sandbox="allow-scripts">`. API keys entered in the UI are stored only in browser `sessionStorage`.
 7. **Zero Telemetry**: Phollama never phones home or sends usage analytics.
+8. **Loopback-Bound SSH Tunnels & 0600 Credentials**: Remote SSH mode (`Phollama remote`, `--remote`) validates SSH targets and paths against option injection, stores `daemon.json`, `remotes.json`, and `remote_tunnels.json` with owner-only `0600` permissions on POSIX, binds forwarded ports strictly to `127.0.0.1` on both client and remote daemon, and authenticates proxied requests with the remote daemon's API key.
 
 ## Reporting a Vulnerability
 

@@ -10,9 +10,13 @@ Run `Phollama connect` to auto-detect tools in your `$PATH` and print ready-to-p
 Phollama connect
 # Or inspect a specific tool:
 Phollama connect claude-code --url http://127.0.0.1:11435 --model qwen4:35b-a3b
+# Or open/reuse an SSH tunnel to a remote Phollama daemon and print local forwarded env vars:
+Phollama connect claude-code --remote gpu-box
 # Or export machine-readable JSON:
 Phollama connect --json
 ```
+
+Passing `--remote <name|user@host>` ensures the remote Phollama daemon and a local `127.0.0.1` SSH tunnel are active so local coding agents (Claude Code, Codex, OpenCode, Cursor, Cline, Aider, OpenClaw) connect transparently to the remote machine over loopback.
 
 ## Supported Tools
 

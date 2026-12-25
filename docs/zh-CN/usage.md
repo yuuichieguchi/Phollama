@@ -64,6 +64,24 @@ Phollama bench compare base.json candidate.json
 Phollama mcp-server --url http://127.0.0.1:11435
 ```
 
+## 远程 SSH 连接与后台持续会话
+
+通过桌面应用 / Web UI（顶部栏的 **Local / SSH** 切换按钮）或 CLI，可通过 SSH 连接远程 **Linux**、**macOS** 或 **Windows (OpenSSH Server)** 主机并操作远程 Phollama：
+
+- **自动安装与更新（无需 sudo）**：若远程主机未安装或版本过旧，同平台会直接通过 SSH 上传本地二进制，跨平台会通过带 SHA-256 校验的安装脚本安装至 `~/.phollama/bin/Phollama`（Windows 为 `%LOCALAPPDATA%\Phollama\bin\Phollama.exe`）。
+- **断线不中断的后台执行与重连**：推理和多步工具执行由远程 `Phollama serve --daemon` 通过 `POST /v1/sessions/<id>/runs` 托管，并通过 `GET /v1/sessions/<id>/events` 推送。即使断开 SSH、关闭客户端或关机，远程任务仍会继续运行，重连后可恢复进度或无缝续接实时输出。
+- **CLI 命令**：
+  ```sh
+  Phollama remote add gpu-box alice@192.168.1.50 --workdir /home/alice/project
+  Phollama remote connect gpu-box
+  Phollama chat --remote gpu-box --resume
+  Phollama top --remote gpu-box
+  Phollama connect claude-code --remote gpu-box
+  Phollama remote disconnect gpu-box   # 保留远程守护进程和运行中的任务
+  Phollama remote stop gpu-box         # 显式停止远程守护进程
+  ```
+  在 `Phollama chat` 中可使用 `/sessions`、`/attach [id|latest]`、`/new`、`/approve`、`/deny` 和 `/detach`。
+
 ## 网络访问与安全
 
 服务器默认监听 `127.0.0.1`。如需开放局域网访问，请加上 `--access lan`。若未指定 `--api-key`，Phollama 会在启动时自动生成密钥。客户端通过 `Authorization: Bearer <key>` 或 `x-api-key` 发送密钥。使用 `--cors-origin` 可允许特定的浏览器来源。详见[安全策略](../../SECURITY.md)。

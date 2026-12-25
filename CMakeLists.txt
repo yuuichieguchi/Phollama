@@ -101,6 +101,8 @@ add_library(phollama_core STATIC
     src/models/extra_models_convert.cpp
     src/image_gen.cpp
     src/sessions.cpp
+    src/session_runner.cpp
+    src/remote.cpp
     src/skills.cpp
     src/mcp_server.cpp
     src/moe_coactivation.cpp

@@ -9,7 +9,9 @@
 #include "phollama/mcp.hpp"
 #include "phollama/model_chat_profile.hpp"
 #include "phollama/pull.hpp"
+#include "phollama/remote.hpp"
 #include "phollama/security.hpp"
+#include "phollama/session_runner.hpp"
 #include "phollama/sessions.hpp"
 #include "phollama/skills.hpp"
 #include "phollama/storage_config.hpp"
@@ -2786,6 +2788,134 @@ bool process_stream_sections(std::string& buf,
     return true;
 }
 
+std::string query_param_value(std::string_view query, std::string_view key) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string_view pair = (amp == std::string_view::npos)
+                                    ? query.substr(pos)
+                                    : query.substr(pos, amp - pos);
+        size_t eq = pair.find('=');
+        if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+            return std::string(pair.substr(eq + 1));
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return {};
+}
+
+bool proxy_http_to_loopback(Socket in_fd,
+                            Socket out_fd,
+                            const HttpRequest& req,
+                            uint16_t tunnel_port,
+                            const std::string& remote_api_key,
+                            const std::atomic<bool>& stop_flag,
+                            std::string_view cors_origin) {
+    init_sockets();
+    Socket tfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (tfd < 0) {
+        send_openai_error(out_fd, 502, "Bad Gateway", "Failed to create loopback proxy socket",
+                          "server_error", "remote_proxy_error", false, cors_origin);
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(tunnel_port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(tfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close_socket(tfd);
+        send_openai_error(out_fd, 502, "Bad Gateway",
+                          "Remote tunnel endpoint unreachable (127.0.0.1:" + std::to_string(tunnel_port) + ")",
+                          "server_error", "remote_tunnel_unreachable", false, cors_origin);
+        return false;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    ::setsockopt(tfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    std::ostringstream out_req;
+    out_req << req.method << " " << req.path;
+    if (!req.query.empty()) out_req << "?" << req.query;
+    out_req << " HTTP/1.1\r\n"
+            << "Host: 127.0.0.1:" << tunnel_port << "\r\n"
+            << "Connection: close\r\n";
+    for (const auto& kv : req.headers) {
+        std::string lk = to_lower(kv.first);
+        if (lk == "host" || lk == "connection" || lk == "content-length" ||
+            lk == "transfer-encoding" || lk == "keep-alive") {
+            continue;
+        }
+        if ((lk == "authorization" || lk == "x-api-key") && !remote_api_key.empty()) {
+            continue;
+        }
+        out_req << kv.first << ": " << kv.second << "\r\n";
+    }
+    if (!remote_api_key.empty()) {
+        out_req << "Authorization: Bearer " << remote_api_key << "\r\n";
+    }
+    if (!req.body.empty() || req.method == "POST" || req.method == "PUT") {
+        out_req << "Content-Length: " << req.body.size() << "\r\n";
+    }
+    out_req << "\r\n";
+    const std::string hdr = out_req.str();
+    if (!write_all(tfd, hdr) || (!req.body.empty() && !write_all(tfd, req.body))) {
+        close_socket(tfd);
+        send_openai_error(out_fd, 502, "Bad Gateway", "Failed to forward request to remote tunnel",
+                          "server_error", "remote_proxy_write_error", false, cors_origin);
+        return false;
+    }
+
+    char buf[16384];
+    bool client_half_closed = false;
+    while (!stop_flag.load(std::memory_order_acquire)) {
+        pollfd pfds[2]{};
+        pfds[0].fd = tfd;
+        pfds[0].events = POLLIN;
+        unsigned nfds = 1;
+        if (in_fd >= 0 && !client_half_closed) {
+            pfds[1].fd = in_fd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+        int pr = poll_sockets(pfds, nfds, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (nfds == 2 && (pfds[1].revents & (POLLERR | POLLNVAL))) {
+            break;
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP))) {
+            char p = 0;
+#ifdef _WIN32
+            ssize_t r = socket_recv(in_fd, &p, 1, MSG_PEEK);
+#else
+            ssize_t r = socket_recv(in_fd, &p, 1, MSG_PEEK | MSG_DONTWAIT);
+#endif
+            if (r == 0) {
+                client_half_closed = true;
+            } else if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                break;
+            }
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+            ssize_t n = socket_recv(tfd, buf, sizeof(buf), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            if (!write_all(out_fd, std::string_view(buf, static_cast<size_t>(n)))) {
+                break;
+            }
+        }
+    }
+    close_socket(tfd);
+    return true;
+}
+
 } // namespace
 
 HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
@@ -2794,10 +2924,38 @@ HttpServer::HttpServer(ModelRegistry& registry, ServerConfig cfg)
       active_models_dir_(cfg_.models_dir.empty() ? default_models_dir() : cfg_.models_dir),
       start_time_(std::chrono::steady_clock::now()),
       tool_runtime_(std::make_unique<ToolRuntime>(cfg_)),
-      session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)) {
+      session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)),
+      remote_mgr_(std::make_unique<RemoteManager>()) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    SessionRunHooks run_hooks;
+    run_hooks.on_foreground_gen_delta = [this](int delta) {
+        if (delta > 0) active_foreground_generations_.fetch_add(static_cast<uint32_t>(delta), std::memory_order_acq_rel);
+        else if (delta < 0) active_foreground_generations_.fetch_sub(static_cast<uint32_t>(-delta), std::memory_order_acq_rel);
+    };
+    run_hooks.register_stream = [this](const std::string& req_id,
+                                       const std::string& model,
+                                       const std::shared_ptr<std::atomic<bool>>& cancel_flag,
+                                       const std::shared_ptr<LiveRequestControl>& live_control) {
+        register_active_stream(req_id, model, cancel_flag, live_control);
+    };
+    run_hooks.unregister_stream = [this](const std::string& req_id) {
+        unregister_active_stream(req_id);
+    };
+    run_hooks.record_telemetry = [this](std::string method,
+                                        std::string path,
+                                        std::string model,
+                                        int http_status,
+                                        const GenerationStats& stats,
+                                        double total_ms,
+                                        std::string finish_reason,
+                                        std::string error_summary) {
+        record_request_telemetry(std::move(method), std::move(path), std::move(model),
+                                 http_status, stats, total_ms, std::move(finish_reason), std::move(error_summary));
+    };
+    session_run_mgr_ = std::make_unique<SessionRunManager>(
+        registry_, *session_store_, tool_runtime_.get(), cfg_, std::move(run_hooks));
     if (cfg_.enable_skills) {
         skill_catalog_.load_from_directories(default_skill_search_dirs(cfg_.skills_dir, cfg_.tools_workdir));
     }
@@ -2812,10 +2970,38 @@ HttpServer::HttpServer(const PhotonEngine& engine, ServerConfig cfg)
       active_models_dir_(cfg_.models_dir.empty() ? default_models_dir() : cfg_.models_dir),
       start_time_(std::chrono::steady_clock::now()),
       tool_runtime_(std::make_unique<ToolRuntime>(cfg_)),
-      session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)) {
+      session_store_(std::make_unique<SessionStore>(cfg_.sessions_dir)),
+      remote_mgr_(std::make_unique<RemoteManager>()) {
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    SessionRunHooks run_hooks;
+    run_hooks.on_foreground_gen_delta = [this](int delta) {
+        if (delta > 0) active_foreground_generations_.fetch_add(static_cast<uint32_t>(delta), std::memory_order_acq_rel);
+        else if (delta < 0) active_foreground_generations_.fetch_sub(static_cast<uint32_t>(-delta), std::memory_order_acq_rel);
+    };
+    run_hooks.register_stream = [this](const std::string& req_id,
+                                       const std::string& model,
+                                       const std::shared_ptr<std::atomic<bool>>& cancel_flag,
+                                       const std::shared_ptr<LiveRequestControl>& live_control) {
+        register_active_stream(req_id, model, cancel_flag, live_control);
+    };
+    run_hooks.unregister_stream = [this](const std::string& req_id) {
+        unregister_active_stream(req_id);
+    };
+    run_hooks.record_telemetry = [this](std::string method,
+                                        std::string path,
+                                        std::string model,
+                                        int http_status,
+                                        const GenerationStats& stats,
+                                        double total_ms,
+                                        std::string finish_reason,
+                                        std::string error_summary) {
+        record_request_telemetry(std::move(method), std::move(path), std::move(model),
+                                 http_status, stats, total_ms, std::move(finish_reason), std::move(error_summary));
+    };
+    session_run_mgr_ = std::make_unique<SessionRunManager>(
+        registry_, *session_store_, tool_runtime_.get(), cfg_, std::move(run_hooks));
     if (cfg_.enable_skills) {
         skill_catalog_.load_from_directories(default_skill_search_dirs(cfg_.skills_dir, cfg_.tools_workdir));
     }
@@ -3620,6 +3806,8 @@ void HttpServer::stop_pre_prefill_worker() const {
 HttpServer::~HttpServer() {
     stop();
     join_all_workers();
+    if (session_run_mgr_) session_run_mgr_->stop_all();
+    if (remote_mgr_) remote_mgr_->shutdown_local_tunnels();
     stop_idle_daemon();
     stop_pre_prefill_worker();
     std::thread pending_upd;
@@ -3986,7 +4174,7 @@ void HttpServer::run() {
     join_all_workers();
 }
 
-void HttpServer::request_stop_async_safe() noexcept {
+void HttpServer::request_stop_async_safe() const noexcept {
     stop_requested_.store(true, std::memory_order_relaxed);
     running_.store(false, std::memory_order_relaxed);
 #ifndef _WIN32
@@ -4012,6 +4200,9 @@ void HttpServer::stop() {
     }
     if (!running_.load(std::memory_order_acquire)) {
         close_listener();
+    }
+    if (remote_mgr_) {
+        remote_mgr_->shutdown_local_tunnels();
     }
     stop_pre_prefill_worker();
 }
@@ -4147,6 +4338,27 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
         }
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/ready")) {
+            if (remote_mgr_) {
+                std::string rtarget, rstep, rerr, rkey;
+                RemoteConnState rstate = RemoteConnState::Local;
+                uint16_t tport = 0;
+                if (remote_mgr_->get_proxy_endpoint(rtarget, rstate, tport, rkey, rstep, rerr)) {
+                    if (rstate == RemoteConnState::Connected && tport > 0) {
+                        proxy_http_to_loopback(in_fd, out_fd, req, tport, rkey, stop_requested_, allowed_cors);
+                        break;
+                    }
+                    JsonObject rh;
+                    rh["status"] = "remote_connecting";
+                    rh["remote_target"] = rtarget;
+                    rh["remote_state"] = remote_conn_state_name(rstate);
+                    rh["step_label"] = rstep;
+                    rh["error"] = rerr;
+                    send_json_response(out_fd, 503, "Service Unavailable",
+                                       JsonValue(std::move(rh)), stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            }
             JsonArray backends;
             for (const auto& b : supported_backends()) backends.emplace_back(b);
             JsonArray capabilities;
@@ -4225,6 +4437,152 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             send_json_response(out_fd, 200, "OK", get_update_status_json(force_refresh), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
+        }
+
+        // ---- Always-Local Daemon Shutdown (Windows / cross-platform stop) ----
+        if (req.method == "POST" && req.path == "/v1/daemon/shutdown") {
+            if (!cfg_.is_daemon_process) {
+                send_openai_error(out_fd, 403, "Forbidden",
+                                  "Shutdown endpoint is only enabled in --daemon mode.",
+                                  "invalid_request_error", "forbidden", false, allowed_cors);
+                break;
+            }
+            JsonObject resp;
+            resp["stopping"] = true;
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), false, allowed_cors);
+            request_stop_async_safe();
+            break;
+        }
+
+        // ---- Always-Local Remote SSH Control Plane ----
+        if (remote_mgr_ && req.path == "/v1/remotes" && req.method == "GET") {
+            send_json_response(out_fd, 200, "OK",
+                               JsonValue(remote_status_to_json(remote_mgr_->status(), /*include_api_key=*/false)),
+                               stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (remote_mgr_ && req.path == "/v1/remotes" && req.method == "POST") {
+            JsonValue bj;
+            try {
+                bj = JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            RemoteHostConfig rcfg = remote_host_from_json(bj);
+            if (rcfg.name.empty() && !rcfg.host.empty()) {
+                RemoteHostConfig parsed;
+                std::string perr;
+                if (parse_remote_spec(rcfg.host, parsed, perr)) {
+                    rcfg.name = parsed.name;
+                    rcfg.host = parsed.host;
+                    if (rcfg.user.empty()) rcfg.user = parsed.user;
+                    if (rcfg.ssh_port == 0) rcfg.ssh_port = parsed.ssh_port;
+                }
+            }
+            std::string uerr;
+            if (!remote_mgr_->upsert_remote(rcfg, uerr)) {
+                send_openai_error(out_fd, 400, "Bad Request", uerr,
+                                  "invalid_request_error", "invalid_remote", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            send_json_response(out_fd, 200, "OK",
+                               JsonValue(remote_status_to_json(remote_mgr_->status(), false)),
+                               stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (remote_mgr_ && req.path == "/v1/remotes/select" && req.method == "POST") {
+            JsonValue bj;
+            try {
+                bj = req.body.empty() ? JsonValue(JsonObject{}) : JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            const std::string target = bj.at_or_null("target").as_string_or("local");
+            const bool auto_boot = bj.at_or_null("auto_bootstrap").as_bool(true);
+            std::string serr;
+            if (!remote_mgr_->select_target_async(target, auto_boot, serr)) {
+                send_openai_error(out_fd, 404, "Not Found", serr,
+                                  "invalid_request_error", "remote_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            send_json_response(out_fd, 200, "OK",
+                               JsonValue(remote_status_to_json(remote_mgr_->status(), false)),
+                               stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (remote_mgr_ && req.path == "/v1/remotes/disconnect" && req.method == "POST") {
+            remote_mgr_->disconnect();
+            send_json_response(out_fd, 200, "OK",
+                               JsonValue(remote_status_to_json(remote_mgr_->status(), false)),
+                               stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (remote_mgr_ && req.path == "/v1/remotes/stop-daemon" && req.method == "POST") {
+            std::string target;
+            if (!req.body.empty()) {
+                try {
+                    JsonValue bj = JsonValue::parse(req.body);
+                    target = bj.at_or_null("name").as_string();
+                } catch (...) {}
+            }
+            if (target.empty()) target = remote_mgr_->active_target();
+            std::string serr;
+            if (!remote_mgr_->stop_remote_daemon(target, serr)) {
+                send_openai_error(out_fd, 500, "Internal Server Error", serr,
+                                  "server_error", "remote_stop_failed", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            send_json_response(out_fd, 200, "OK",
+                               JsonValue(remote_status_to_json(remote_mgr_->status(), false)),
+                               stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+        if (remote_mgr_ && req.path.rfind("/v1/remotes/", 0) == 0 && req.method == "DELETE") {
+            const std::string rname = req.path.substr(std::strlen("/v1/remotes/"));
+            std::string rerr;
+            if (!remote_mgr_->remove_remote(rname, rerr)) {
+                send_openai_error(out_fd, 404, "Not Found", rerr,
+                                  "invalid_request_error", "remote_not_found", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            send_json_response(out_fd, 200, "OK",
+                               JsonValue(remote_status_to_json(remote_mgr_->status(), false)),
+                               stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        // ---- Transparent Proxy to Remote SSH Tunnel (data-plane routes) ----
+        if (remote_mgr_) {
+            std::string rtarget, rstep, rerr, rkey;
+            RemoteConnState rstate = RemoteConnState::Local;
+            uint16_t tport = 0;
+            if (remote_mgr_->get_proxy_endpoint(rtarget, rstate, tport, rkey, rstep, rerr)) {
+                if (rstate == RemoteConnState::Connected && tport > 0) {
+                    proxy_http_to_loopback(in_fd, out_fd, req, tport, rkey, stop_requested_, allowed_cors);
+                    break;
+                }
+                send_openai_error(out_fd, 503, "Service Unavailable",
+                                  "Remote '" + rtarget + "' is " + remote_conn_state_name(rstate) +
+                                      (rerr.empty() ? (" (" + rstep + ")") : (": " + rerr)),
+                                  "server_error", "remote_not_ready", false, allowed_cors);
+                break;
+            }
         }
 
         if (req.method == "GET" && req.path == "/v1/catalog") {
@@ -5141,11 +5499,45 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             continue;
         }
 
-        // ---- Disk-persisted Sessions CRUD & Branching ----
+        // ---- Disk-persisted Sessions CRUD, Branching & Detached Runs (3A) ----
         if (req.method == "GET" && req.path == "/v1/sessions") {
             auto list = session_store_->list_sessions();
+            auto active_map = session_run_mgr_ ? session_run_mgr_->active_summaries()
+                                               : std::unordered_map<std::string, SessionRunSummary>{};
+            std::set<std::string> seen;
             JsonArray arr;
-            for (const auto& s : list) arr.emplace_back(session_summary_to_json(s));
+            for (const auto& s : list) {
+                seen.insert(s.id);
+                JsonObject obj = session_summary_to_json(s);
+                auto ait = active_map.find(s.id);
+                if (ait != active_map.end()) {
+                    obj["run_status"] = session_run_status_name(ait->second.status);
+                    obj["active_run_id"] = ait->second.run_id;
+                    obj["last_seq"] = static_cast<int64_t>(ait->second.last_seq);
+                    obj["updated_at_ms"] = std::max(s.updated_at_ms, ait->second.updated_at_ms);
+                } else {
+                    obj["run_status"] = "idle";
+                    obj["active_run_id"] = "";
+                    obj["last_seq"] = static_cast<int64_t>(0);
+                }
+                arr.emplace_back(std::move(obj));
+            }
+            for (const auto& kv : active_map) {
+                if (seen.count(kv.first)) continue;
+                JsonObject obj;
+                obj["id"] = kv.first;
+                obj["title"] = "Running chat";
+                obj["model"] = kv.second.model;
+                obj["parent_id"] = "";
+                obj["branch_index"] = static_cast<int64_t>(-1);
+                obj["created_at_ms"] = kv.second.created_at_ms;
+                obj["updated_at_ms"] = kv.second.updated_at_ms;
+                obj["message_count"] = static_cast<int64_t>(1);
+                obj["run_status"] = session_run_status_name(kv.second.status);
+                obj["active_run_id"] = kv.second.run_id;
+                obj["last_seq"] = static_cast<int64_t>(kv.second.last_seq);
+                arr.emplace_back(std::move(obj));
+            }
             JsonObject resp;
             resp["sessions"] = std::move(arr);
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
@@ -5178,6 +5570,216 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
         if (req.path.rfind("/v1/sessions/", 0) == 0 && req.path != "/v1/sessions/compact") {
             const std::string rest = req.path.substr(std::strlen("/v1/sessions/"));
             const std::string branch_suf = "/branch";
+            const std::string runs_suf = "/runs";
+            const std::string runs_cancel_suf = "/runs/cancel";
+            const std::string runs_approve_suf = "/runs/approve";
+            const std::string events_suf = "/events";
+
+            if (session_run_mgr_ && req.method == "POST" && rest.size() > runs_cancel_suf.size() &&
+                rest.compare(rest.size() - runs_cancel_suf.size(), runs_cancel_suf.size(), runs_cancel_suf) == 0) {
+                const std::string sid = rest.substr(0, rest.size() - runs_cancel_suf.size());
+                std::string run_id;
+                if (!req.body.empty()) {
+                    try {
+                        JsonValue bj = JsonValue::parse(req.body);
+                        if (bj.is_object()) run_id = bj.at_or_null("run_id").as_string();
+                    } catch (...) {}
+                }
+                std::string cerr;
+                if (!session_run_mgr_->cancel_run(sid, run_id, cerr)) {
+                    send_openai_error(out_fd, 404, "Not Found", cerr,
+                                      "invalid_request_error", "run_not_found", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                JsonObject resp;
+                resp["status"] = "cancelling";
+                resp["session_id"] = sid;
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (session_run_mgr_ && req.method == "POST" && rest.size() > runs_approve_suf.size() &&
+                rest.compare(rest.size() - runs_approve_suf.size(), runs_approve_suf.size(), runs_approve_suf) == 0) {
+                const std::string sid = rest.substr(0, rest.size() - runs_approve_suf.size());
+                std::string tc_id;
+                bool approved = false;
+                try {
+                    JsonValue bj = req.body.empty() ? JsonValue(JsonObject{}) : JsonValue::parse(req.body);
+                    tc_id = bj.at_or_null("tool_call_id").as_string();
+                    approved = bj.at_or_null("approved").as_bool(false);
+                } catch (const std::exception& e) {
+                    send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                      "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                std::string aerr;
+                if (!session_run_mgr_->approve_tool_call(sid, tc_id, approved, aerr)) {
+                    send_openai_error(out_fd, 409, "Conflict", aerr,
+                                      "invalid_request_error", "approval_failed", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                JsonObject resp;
+                resp["status"] = "ok";
+                resp["approved"] = approved;
+                resp["session_id"] = sid;
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (session_run_mgr_ && req.method == "POST" && rest.size() > runs_suf.size() &&
+                rest.compare(rest.size() - runs_suf.size(), runs_suf.size(), runs_suf) == 0) {
+                const std::string sid = rest.substr(0, rest.size() - runs_suf.size());
+                JsonValue bj;
+                try {
+                    bj = req.body.empty() ? JsonValue(JsonObject{}) : JsonValue::parse(req.body);
+                } catch (const std::exception& e) {
+                    send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                      "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                SessionRunParams rp;
+                rp.session_id = sid;
+                rp.title = bj.at_or_null("title").as_string();
+                rp.model = bj.at_or_null("model").as_string();
+                rp.system_prompt = bj.at_or_null("system_prompt").as_string();
+                if (bj.at_or_null("messages").is_array()) {
+                    rp.has_messages_override = true;
+                    rp.messages_override = bj.at_or_null("messages").as_array();
+                }
+                if (bj.at_or_null("append_user_message").is_object()) {
+                    rp.has_append_user_message = true;
+                    rp.append_user_message = bj.at_or_null("append_user_message").as_object();
+                }
+                rp.sampling.mode = cfg_.default_mode;
+                rp.sampling.reasoning_budget_tokens = cfg_.default_reasoning_budget;
+                rp.sampling.enable_answer_room = cfg_.default_answer_room;
+                rp.sampling.answer_room_tokens = cfg_.default_answer_room_tokens;
+                rp.sampling.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, bj.at_or_null("max_tokens").as_int(4096)));
+                if (bj.contains("temperature")) {
+                    rp.has_explicit_temperature = true;
+                    rp.sampling.temperature = static_cast<float>(bj.at_or_null("temperature").as_double(rp.sampling.temperature));
+                }
+                if (bj.contains("top_p")) {
+                    rp.has_explicit_top_p = true;
+                    rp.sampling.top_p = static_cast<float>(bj.at_or_null("top_p").as_double(rp.sampling.top_p));
+                }
+                if (bj.contains("top_k")) {
+                    rp.has_explicit_top_k = true;
+                    rp.sampling.top_k = static_cast<uint32_t>(std::max<int64_t>(0, bj.at_or_null("top_k").as_int(rp.sampling.top_k)));
+                }
+                if (bj.contains("min_p")) {
+                    rp.has_explicit_min_p = true;
+                    rp.sampling.min_p = static_cast<float>(bj.at_or_null("min_p").as_double(rp.sampling.min_p));
+                }
+                if (bj.contains("repeat_penalty")) {
+                    rp.has_explicit_repeat_penalty = true;
+                    rp.sampling.repeat_penalty = static_cast<float>(bj.at_or_null("repeat_penalty").as_double(rp.sampling.repeat_penalty));
+                }
+                if (bj.contains("presence_penalty")) {
+                    rp.has_explicit_presence_penalty = true;
+                    rp.sampling.presence_penalty = static_cast<float>(bj.at_or_null("presence_penalty").as_double(rp.sampling.presence_penalty));
+                }
+                if (bj.contains("frequency_penalty")) {
+                    rp.has_explicit_frequency_penalty = true;
+                    rp.sampling.frequency_penalty = static_cast<float>(bj.at_or_null("frequency_penalty").as_double(rp.sampling.frequency_penalty));
+                }
+                if (bj.contains("reasoning_budget_tokens")) {
+                    rp.sampling.reasoning_budget_tokens = static_cast<int32_t>(bj.at_or_null("reasoning_budget_tokens").as_int(-1));
+                }
+                if (bj.contains("answer_room")) {
+                    rp.sampling.enable_answer_room = bj.at_or_null("answer_room").as_bool(false);
+                }
+                if (bj.contains("answer_room_tokens")) {
+                    rp.sampling.answer_room_tokens = static_cast<uint32_t>(std::max<int64_t>(0, bj.at_or_null("answer_room_tokens").as_int(0)));
+                }
+                if (bj.contains("seed")) {
+                    rp.sampling.seed = static_cast<uint64_t>(std::max<int64_t>(0, bj.at_or_null("seed").as_int(12345)));
+                }
+                if (bj.contains("soft_thinking")) {
+                    rp.sampling.enable_soft_thinking = bj.at_or_null("soft_thinking").as_bool(cfg_.default_soft_thinking);
+                }
+                rp.auto_compact = bj.at_or_null("x_auto_compact").as_bool(cfg_.auto_compact);
+                rp.compaction_reasoning_effort = bj.at_or_null("x_compaction_reasoning_effort").as_string_or(cfg_.compaction_reasoning_effort);
+                rp.verify_code = bj.at_or_null("verify_code").as_bool(false);
+                rp.tools_enabled = bj.at_or_null("tools_enabled").as_bool(false);
+                rp.max_tool_steps = static_cast<uint32_t>(std::clamp<int64_t>(bj.at_or_null("max_tool_steps").as_int(16), 1, 40));
+                if (bj.at_or_null("enabled_tools").is_array()) {
+                    for (const auto& tv : bj.at_or_null("enabled_tools").as_array()) {
+                        if (tv.is_string() && !tv.as_string().empty()) rp.enabled_tools.push_back(tv.as_string());
+                    }
+                }
+                if (bj.at_or_null("tool_policies").is_object()) {
+                    for (const auto& kv : bj.at_or_null("tool_policies").as_object()) {
+                        if (kv.second.is_string()) rp.tool_policies[kv.first] = kv.second.as_string();
+                    }
+                }
+                SessionRunSummary sum;
+                std::string rerr;
+                int status_code = 200;
+                if (!session_run_mgr_->start_run(std::move(rp), sum, rerr, status_code)) {
+                    JsonObject resp;
+                    resp["error"] = JsonObject{{"message", rerr}, {"type", "invalid_request_error"}, {"code", status_code == 409 ? "run_already_active" : "run_start_failed"}};
+                    if (status_code == 409) {
+                        resp["active_run"] = session_run_summary_to_json(sum);
+                    }
+                    send_json_response(out_fd, status_code, status_code == 409 ? "Conflict" : "Bad Request",
+                                       JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                JsonObject resp = session_run_summary_to_json(sum);
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (session_run_mgr_ && req.method == "GET" && rest.size() > events_suf.size() &&
+                rest.compare(rest.size() - events_suf.size(), events_suf.size(), events_suf) == 0) {
+                const std::string sid = rest.substr(0, rest.size() - events_suf.size());
+                const std::string run_id = query_param_value(req.query, "run_id");
+                const std::string after_s = query_param_value(req.query, "after_seq");
+                const uint64_t after_seq = after_s.empty() ? 0 : static_cast<uint64_t>(std::strtoull(after_s.c_str(), nullptr, 10));
+                if (session_run_mgr_->stream_events_sse(sid, run_id, after_seq, out_fd, stop_requested_, allowed_cors)) {
+                    break;
+                }
+                // Run aged out of memory: emit a single disk snapshot + run_finished + [DONE] (I3).
+                SessionRecord disk_rec;
+                if (!session_store_->get_session(sid, disk_rec)) {
+                    send_openai_error(out_fd, 404, "Not Found", "Session not found",
+                                      "invalid_request_error", "not_found", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                std::ostringstream hdr;
+                hdr << "HTTP/1.1 200 OK\r\n"
+                    << "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    << "Cache-Control: no-cache\r\n";
+                if (!allowed_cors.empty()) {
+                    hdr << "Access-Control-Allow-Origin: " << allowed_cors << "\r\n"
+                        << "Access-Control-Allow-Headers: " << kCorsAllowHeaders << "\r\n";
+                }
+                hdr << "Connection: close\r\n\r\n";
+                JsonObject snap;
+                snap["seq"] = static_cast<int64_t>(1);
+                snap["type"] = "snapshot";
+                snap["session_id"] = sid;
+                snap["run"] = JsonObject{{"status", "completed"}};
+                snap["messages"] = disk_rec.messages;
+                JsonObject fin;
+                fin["seq"] = static_cast<int64_t>(2);
+                fin["type"] = "run_finished";
+                fin["session_id"] = sid;
+                fin["status"] = "completed";
+                std::string body = hdr.str() +
+                                   "data: " + JsonValue(std::move(snap)).dump() + "\n\n" +
+                                   "data: " + JsonValue(std::move(fin)).dump() + "\n\n" +
+                                   "data: [DONE]\n\n";
+                (void)write_all(out_fd, body);
+                break;
+            }
             if (req.method == "POST" && rest.size() > branch_suf.size() &&
                 rest.compare(rest.size() - branch_suf.size(), branch_suf.size(), branch_suf) == 0) {
                 const std::string src_id = rest.substr(0, rest.size() - branch_suf.size());
@@ -5207,13 +5809,21 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
             if (req.method == "GET") {
                 SessionRecord rec;
-                if (!session_store_->get_session(rest, rec)) {
+                SessionRunSummary active_sum;
+                bool has_live = session_run_mgr_ && session_run_mgr_->get_live_session_record(rest, rec, active_sum);
+                if (!has_live && !session_store_->get_session(rest, rec)) {
                     send_openai_error(out_fd, 404, "Not Found", "Session not found",
                                       "invalid_request_error", "not_found", stay_alive, allowed_cors);
                     if (!stay_alive) break;
                     continue;
                 }
-                send_json_response(out_fd, 200, "OK", JsonValue(session_record_to_json(rec)), stay_alive, allowed_cors);
+                JsonObject obj = session_record_to_json(rec);
+                if (has_live) {
+                    obj["active_run"] = session_run_summary_to_json(active_sum);
+                } else {
+                    obj["active_run"] = JsonValue(nullptr);
+                }
+                send_json_response(out_fd, 200, "OK", JsonValue(std::move(obj)), stay_alive, allowed_cors);
                 if (!stay_alive) break;
                 continue;
             }

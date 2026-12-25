@@ -52,6 +52,10 @@ function parseArgs(argv) {
     updateReadmeGif: '',
     fusionTour: false,
     computerUseTour: false,
+    remoteTour: false,
+    remoteName: 'colab-linux',
+    remoteHost: 'colab-host',
+    sshConfig: '/tmp/phollama_colab_ssh_config',
     compareServeArgs: '',
     compareLeftLabel: '',
     compareRightLabel: '',
@@ -77,6 +81,14 @@ function parseArgs(argv) {
       args.fusionTour = true;
     } else if (a === '--computer-use-tour') {
       args.computerUseTour = true;
+    } else if (a === '--remote-tour') {
+      args.remoteTour = true;
+    } else if (a === '--remote-name' && i + 1 < argv.length) {
+      args.remoteName = argv[++i];
+    } else if (a === '--remote-host' && i + 1 < argv.length) {
+      args.remoteHost = argv[++i];
+    } else if (a === '--ssh-config' && i + 1 < argv.length) {
+      args.sshConfig = argv[++i];
     } else if (a === '--compare-serve-args' && i + 1 < argv.length) {
       args.compareServeArgs = argv[++i];
     } else if (a === '--compare-left-label' && i + 1 < argv.length) {
@@ -3893,6 +3905,882 @@ end tell
   }
 }
 
+async function recordRemoteTourSession({
+  binPath,
+  modelPath,
+  modelLabel,
+  serveArgs,
+  port,
+  version,
+  outPath,
+  framesDir,
+  remoteName = 'colab-linux',
+  remoteHost = 'colab-host',
+  sshConfig = '/tmp/phollama_colab_ssh_config',
+  viewportCssW = VIEWPORT_CSS_W,
+  viewportCssH = 740,
+  viewportScale = VIEWPORT_SCALE,
+}) {
+  const chromeBin = resolveChromeBinary();
+  if (!fs.existsSync(binPath)) {
+    throw new Error(`Phollama binary not found: ${binPath}`);
+  }
+  if (sshConfig && !fs.existsSync(sshConfig)) {
+    throw new Error(`SSH config file not found: ${sshConfig}`);
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phollama-remote-demo-'));
+  const sessionsDir = path.join(workDir, 'sessions');
+  const remotesJson = path.join(workDir, 'remotes.json');
+  const tunnelsJson = path.join(workDir, 'tunnels.json');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+
+  const cleanServeArgs = serveArgs.filter((a) => a !== '--tui');
+  const serveCmd = [];
+  if (modelPath) serveCmd.push('--model', modelPath);
+  if (!cleanServeArgs.includes('--parallel')) serveCmd.push('--parallel', '1');
+  if (!cleanServeArgs.includes('--ctx-size')) serveCmd.push('--ctx-size', '4096');
+  if (!cleanServeArgs.includes('--sessions-dir')) serveCmd.push('--sessions-dir', sessionsDir);
+  if (!cleanServeArgs.includes('--host')) serveCmd.push('--host', '127.0.0.1');
+  serveCmd.push(...cleanServeArgs);
+  if (!serveCmd.includes('--port')) serveCmd.push('--port', String(port));
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const serverLogs = [];
+  const pushLog = (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      if (!line) continue;
+      serverLogs.push(line);
+      if (serverLogs.length > 100) serverLogs.shift();
+    }
+  };
+
+  const spawnLocalClient = async (label) => {
+    console.log(`[demo:remote] Starting local client Phollama (${label}) on ${baseUrl}...`);
+    const proc = spawn(binPath, ['serve', ...serveCmd], {
+      env: {
+        ...process.env,
+        PHOLLAMA_REMOTES_CONFIG: remotesJson,
+        PHOLLAMA_REMOTE_TUNNELS_CONFIG: tunnelsJson,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stdout.setEncoding('utf8').on('data', pushLog);
+    proc.stderr.setEncoding('utf8').on('data', pushLog);
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        throw new Error(`Local Phollama (${label}) exited prematurely (${proc.exitCode}):\n${serverLogs.join('\n')}`);
+      }
+      const health = await httpGetJson(`${baseUrl}/health`, 600);
+      if (health) {
+        const models = await httpGetJson(`${baseUrl}/v1/models`, 600);
+        if (models && Array.isArray(models.data) && models.data.length > 0) {
+          return proc;
+        }
+      }
+      await sleep(250);
+    }
+    await stopProcess(proc, `Local Phollama (${label})`);
+    throw new Error(`Timed out waiting for local Phollama (${label}) on ${baseUrl}:\n${serverLogs.join('\n')}`);
+  };
+
+  const waitForUiOnline = async (cdp, timeoutMs = 20_000) => {
+    const dl = Date.now() + timeoutMs;
+    while (Date.now() < dl) {
+      const ok = await evalJs(
+        cdp,
+        `(() => {
+          const b = document.getElementById('statusBadge');
+          const r = document.getElementById('remoteBtn');
+          return Boolean(b && b.classList.contains('online') && r);
+        })()`,
+      ).catch(() => false);
+      if (ok) break;
+      await sleep(120);
+    }
+    await evalJs(
+      cdp,
+      `(() => {
+        if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
+          const st = document.createElement('style');
+          st.id = 'phollamaHeadlessNoTileDrop';
+          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+          document.head.appendChild(st);
+        }
+      })()`,
+    ).catch(() => {});
+  };
+
+  let serverProc = null;
+  let serverRunning = false;
+  let chromeSession = null;
+  let captureActive = false;
+  let telemetryActive = false;
+
+  try {
+    serverProc = await spawnLocalClient('initial');
+    serverRunning = true;
+
+    console.log(`[demo:remote] Launching headless Chrome (${viewportCssW}x${viewportCssH} @ ${viewportScale}x)...`);
+    chromeSession = await launchChromePage(chromeBin, viewportCssW, viewportCssH, viewportScale);
+    const { cdp } = chromeSession;
+    await cdp.call('Page.navigate', { url: `${baseUrl}/` });
+    await waitForUiOnline(cdp, 20_000);
+    await evalJs(cdp, `document.getElementById('presetDisableToolsBtn')?.click()`).catch(() => {});
+    await sleep(250);
+
+    const telemetryState = {
+      live_tps: 0,
+      last_decode_tps: 0,
+      phase: 'idle',
+      target: 'local',
+      remote_state: 'local',
+      version: version || readRepoVersion(),
+      remote_os: '',
+      remote_arch: '',
+      remote_version: '',
+      remote_model: '',
+    };
+
+    telemetryActive = true;
+    const telemetryLoop = (async () => {
+      while (telemetryActive) {
+        if (!serverRunning) {
+          telemetryState.live_tps = 0;
+          telemetryState.phase = 'offline';
+          telemetryState.target = 'offline';
+          await sleep(150);
+          continue;
+        }
+        const rem = await httpGetJson(`${baseUrl}/v1/remotes`, 500);
+        if (rem) {
+          telemetryState.target = String(rem.active_target || 'local');
+          telemetryState.remote_state = String(rem.state || 'local');
+          if (rem.remote_os) telemetryState.remote_os = String(rem.remote_os);
+          if (rem.remote_arch) telemetryState.remote_arch = String(rem.remote_arch);
+          if (rem.remote_version) telemetryState.remote_version = String(rem.remote_version);
+          if (rem.remote_model) telemetryState.remote_model = String(rem.remote_model);
+        }
+        const data = await httpGetJson(`${baseUrl}/v1/telemetry`, 450);
+        if (data) {
+          const eng = data.engine || {};
+          const slots = Array.isArray(eng.slots) ? eng.slots : [];
+          const activeSlot = slots.find((s) => s && (s.phase === 'decode' || s.phase === 'prefill')) || slots[0] || {};
+          const phase = String(activeSlot.phase || 'idle');
+          const curTps = Number(activeSlot.current_tok_per_sec || 0);
+          const lastTps = Number(eng.last_decode_tps || 0);
+          const live = phase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
+          telemetryState.live_tps = Number(live.toFixed(2));
+          telemetryState.last_decode_tps = Number(lastTps.toFixed(2));
+          telemetryState.phase = phase;
+          telemetryState.version = version || String(data.version || telemetryState.version);
+        }
+        await sleep(150);
+      }
+    })();
+
+    fs.rmSync(framesDir, { recursive: true, force: true });
+    fs.mkdirSync(framesDir, { recursive: true });
+
+    const WIN_LEFT = 60;
+    const WIN_TOP = 66;
+    const SCALE = viewportScale;
+    const frames = [];
+    const clickEvents = [];
+    const cameraKeyframes = [];
+    const telopSegments = [];
+    const modeSegments = [];
+    const t0 = performance.now();
+    const nowMs = () => Math.max(0, Math.round(performance.now() - t0));
+
+    const camState = { zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 };
+    const emitCamKey = () => cameraKeyframes.push({ t: nowMs(), ...camState });
+    const setTelop = (badge, text) => telopSegments.push({ t_ms: nowMs(), badge, text });
+
+    const transitionTo = async (patch, moveMs = 240) => {
+      emitCamKey();
+      if (moveMs > 0) await sleep(moveMs);
+      Object.assign(camState, patch);
+      emitCamKey();
+    };
+
+    const getElemPoint = async (selector) => {
+      return await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          return {
+            x: Math.round(${WIN_LEFT} + (r.left + r.width * 0.5) * ${SCALE}),
+            y: Math.round(${WIN_TOP} + (r.top + r.height * 0.5) * ${SCALE}),
+            left: Math.round(${WIN_LEFT} + r.left * ${SCALE}),
+            right: Math.round(${WIN_LEFT} + r.right * ${SCALE}),
+            top: Math.round(${WIN_TOP} + r.top * ${SCALE}),
+            bottom: Math.round(${WIN_TOP} + r.bottom * ${SCALE}),
+          };
+        })()`,
+      );
+    };
+
+    const zoomClick = async (selector, { zoom = 1.48, fx, fy, moveMs = 240, postMs = 240 } = {}) => {
+      const pt = await getElemPoint(selector);
+      if (pt) {
+        await transitionTo({ zoom, fx: fx ?? pt.x, fy: fy ?? pt.y, cx: pt.x, cy: pt.y, op: 1 }, moveMs);
+        clickEvents.push({ t: nowMs(), x: pt.x, y: pt.y });
+        await sleep(120);
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) throw new Error('Element not found: ' + ${JSON.stringify(selector)});
+          el.click();
+        })()`,
+      );
+      if (postMs > 0) await sleep(postMs);
+      return pt;
+    };
+
+    const zoomType = async (selector, text, { zoom = 1.44, clickOffsetX = 28, fx, charDelayMs = 22, postHoldMs = 220 } = {}) => {
+      const pt = await getElemPoint(selector);
+      if (pt) {
+        const clickX = Math.min(pt.right - 16, pt.left + clickOffsetX);
+        const focusX = fx ?? Math.max(520, Math.min(1400, pt.x));
+        await transitionTo({ zoom, fx: focusX, fy: pt.y, cx: clickX, cy: pt.y, op: 1 }, 240);
+        clickEvents.push({ t: nowMs(), x: clickX, y: pt.y });
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) throw new Error('Input not found: ' + ${JSON.stringify(selector)});
+          el.focus();
+          el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`,
+      );
+      // Strictly sequential: cursor and camera remain stationary while typing every character.
+      for (const ch of text) {
+        await evalJs(
+          cdp,
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            el.value += ${JSON.stringify(ch)};
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`,
+        );
+        await sleep(charDelayMs);
+      }
+      if (postHoldMs > 0) await sleep(postHoldMs);
+    };
+
+    let capturePaused = false;
+    captureActive = true;
+    const captureLoop = (async () => {
+      let idx = 0;
+      while (captureActive) {
+        if (capturePaused) {
+          await sleep(40);
+          continue;
+        }
+        const startLoop = performance.now();
+        const tMs = Math.max(0, Math.round(startLoop - t0));
+        try {
+          const shot = await Promise.race([
+            cdp.call('Page.captureScreenshot', { format: 'jpeg', quality: 94 }),
+            sleep(1200).then(() => { throw new Error('screenshot timeout'); }),
+          ]);
+          const fileName = `frame_${String(idx).padStart(5, '0')}.jpg`;
+          fs.writeFileSync(path.join(framesDir, fileName), Buffer.from(shot.data, 'base64'));
+          frames.push({
+            t_ms: tMs,
+            file: fileName,
+            live_tps: telemetryState.live_tps,
+            phase: telemetryState.phase,
+            target: telemetryState.target,
+          });
+          idx += 1;
+        } catch (_) {
+          // Ignore transient screenshot error or timeout during navigation / shutdown transition.
+        }
+        const elapsed = performance.now() - startLoop;
+        const waitMs = CAPTURE_INTERVAL_MS - elapsed;
+        if (waitMs > 2) await sleep(waitMs);
+      }
+    })();
+
+    // ===== SCENE 1: CONNECT REMOTE SSH HOST =====
+    const s1Start = nowMs();
+    emitCamKey();
+    setTelop('1/4 · CONNECT REMOTE SSH HOST', 'Open Remote SSH Hosts in the top bar, add the remote Linux VM, and connect over SSH');
+    await sleep(900);
+
+    await zoomClick('#remoteBtn', { zoom: 1.48, postMs: 320 });
+    await zoomClick('#remTabAdd', { zoom: 1.42, postMs: 260 });
+    await zoomType('#remNameInput', remoteName, { zoom: 1.38, fx: 900, charDelayMs: 35, postHoldMs: 180 });
+    await zoomType('#remHostInput', remoteHost, { zoom: 1.38, fx: 1020, charDelayMs: 35, postHoldMs: 180 });
+    await zoomType('#remConfigInput', sshConfig, { zoom: 1.34, fx: 1020, charDelayMs: 20, postHoldMs: 240 });
+    await zoomClick('#remSaveConnectBtn', { zoom: 1.38, fx: 1020, postMs: 260 });
+
+    await transitionTo({ zoom: 1.24, fx: 960, fy: 450, cx: 960, cy: 450, op: 0 }, 260);
+    const connDeadline = Date.now() + 120_000;
+    let connectedOk = false;
+    while (Date.now() < connDeadline) {
+      const rem = await httpGetJson(`${baseUrl}/v1/remotes`, 800);
+      if (rem && rem.state === 'error') {
+        throw new Error(`Remote SSH connection failed: ${rem.last_error || JSON.stringify(rem)}`);
+      }
+      if (rem && rem.active_target === remoteName && rem.state === 'connected') {
+        connectedOk = true;
+        break;
+      }
+      await sleep(250);
+    }
+    if (!connectedOk) throw new Error(`Timed out waiting for SSH connection to '${remoteName}'.`);
+
+    // Wait for modal auto-close and remote models list to populate.
+    await sleep(750);
+    let remoteModelName = '';
+    const modDeadline = Date.now() + 20_000;
+    while (Date.now() < modDeadline) {
+      const m = await httpGetJson(`${baseUrl}/v1/models`, 1000);
+      if (m && Array.isArray(m.data) && m.data.length > 0) {
+        remoteModelName = String(m.data[0].id || '');
+        break;
+      }
+      await sleep(250);
+    }
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }, 340);
+    await sleep(850);
+    modeSegments.push({
+      key: 'connect',
+      title: '1. Connect Remote SSH Host',
+      status: 'OK',
+      detail: `${remoteName} (${telemetryState.remote_os || 'linux'}/${telemetryState.remote_arch || 'x86_64'}) · ${remoteModelName || 'ready'}`,
+      start_ms: s1Start,
+      end_ms: nowMs(),
+    });
+
+    // ===== SCENE 2: START DETACHED REMOTE RUN =====
+    const s2Start = nowMs();
+    setTelop('2/4 · START DETACHED REMOTE RUN', 'Submit a coding task; execution runs inside a detached session on the remote Linux host');
+    const prompt1 = 'Write a Python function binary_search(arr, target) with type hints, docstring, and 3 example assertions.';
+    await zoomType('#prompt', prompt1, { zoom: 1.48, clickOffsetX: 38, fx: 760, charDelayMs: 18, postHoldMs: 240 });
+    await zoomClick('#sendBtn', { zoom: 1.48, fx: 1220, moveMs: 220, postMs: 100 });
+    await transitionTo({ zoom: 1.22, fx: 840, fy: 460, cx: 1200, cy: 840, op: 0 }, 280);
+
+    let streamedChars = 0;
+    let firstTurnStartedRunning = false;
+    const streamDeadline = Date.now() + 90_000;
+    while (Date.now() < streamDeadline) {
+      const st = await evalJs(
+        cdp,
+        `(() => {
+          const msgs = document.querySelectorAll('#messages .msg.assistant');
+          const last = msgs[msgs.length - 1];
+          const body = last ? (last.querySelector('.rich-body') || last.querySelector('.msg-body')) : null;
+          const stop = document.getElementById('stopBtn');
+          const msgBox = document.getElementById('messages');
+          if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+          return {
+            len: body ? body.innerText.trim().length : 0,
+            running: Boolean(stop && stop.style.display !== 'none'),
+            preview: body ? body.innerText.trim().slice(0, 120) : '',
+          };
+        })()`,
+      ).catch(() => ({ len: 0, running: false, preview: '' }));
+      streamedChars = st.len;
+      if (st.running) firstTurnStartedRunning = true;
+      if (st.len >= 160 && st.running) break;
+      if (firstTurnStartedRunning && !st.running && st.len >= 20) break;
+      await sleep(120);
+    }
+    await sleep(220);
+    console.log(`[demo:remote] Scene 2 mid-stream disconnect at ${streamedChars} chars (startedRunning=${firstTurnStartedRunning})`);
+    modeSegments.push({
+      key: 'detached_start',
+      title: '2. Start Remote Generation',
+      status: 'STREAMING',
+      detail: `Started streaming (${streamedChars} chars) on remote Linux host`,
+      start_ms: s2Start,
+      end_ms: nowMs(),
+    });
+
+    // ===== SCENE 3: DISCONNECT SSH MID-STREAM (REAL UI ONLY) =====
+    const s3Start = nowMs();
+    setTelop('3/4 · DISCONNECT MID-STREAM', 'Click Disconnect in Remote SSH to drop the tunnel mid-run and return to Local');
+    await zoomClick('#remoteBtn', { zoom: 1.44, postMs: 280 });
+    await zoomClick(`button[data-remote-disconnect="${remoteName}"]`, { zoom: 1.40, fx: 1020, postMs: 280 });
+    await zoomClick('#closeRemoteBtn', { zoom: 1.42, postMs: 240 });
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }, 300);
+    await sleep(4000);
+    modeSegments.push({
+      key: 'disconnect',
+      title: '3. Disconnect Mid-Stream',
+      status: 'LOCAL',
+      detail: 'Disconnected SSH tunnel and stayed on Local while remote finished',
+      start_ms: s3Start,
+      end_ms: nowMs(),
+    });
+
+    // ===== SCENE 4: RECONNECT & CONTINUE SESSION (REAL UI ONLY) =====
+    const s4Start = nowMs();
+    setTelop('4/4 · RECONNECT & CONTINUE SESSION', 'Reconnect to the remote SSH host; the remote response resumes or completes automatically');
+    await zoomClick('#remoteBtn', { zoom: 1.44, postMs: 280 });
+    await zoomClick(`button[data-remote-connect="${remoteName}"]`, { zoom: 1.40, fx: 1020, postMs: 260 });
+    await transitionTo({ zoom: 1.24, fx: 960, fy: 450, cx: 960, cy: 450, op: 0 }, 240);
+
+    let reconnected = false;
+    const reconnDeadline = Date.now() + 90_000;
+    while (Date.now() < reconnDeadline) {
+      const rem = await httpGetJson(`${baseUrl}/v1/remotes`, 800);
+      if (rem && rem.state === 'error') {
+        throw new Error(`Remote SSH reconnect failed: ${rem.last_error || JSON.stringify(rem)}`);
+      }
+      if (rem && rem.active_target === remoteName && rem.state === 'connected') {
+        reconnected = true;
+        break;
+      }
+      await sleep(250);
+    }
+    if (!reconnected) throw new Error(`Timed out reconnecting to '${remoteName}'.`);
+
+    // Wait for modal auto-close and remote session hydration / auto-reattached stream completion.
+    let restoredLen = 0;
+    const hydrateDeadline = Date.now() + 90_000;
+    while (Date.now() < hydrateDeadline) {
+      const st = await evalJs(
+        cdp,
+        `(() => {
+          const modal = document.getElementById('remoteModal');
+          const msgs = document.querySelectorAll('#messages .msg.assistant');
+          const last = msgs[msgs.length - 1];
+          const body = last ? (last.querySelector('.rich-body') || last.querySelector('.msg-body')) : null;
+          const send = document.getElementById('sendBtn');
+          const stop = document.getElementById('stopBtn');
+          return {
+            modalHidden: !modal || window.getComputedStyle(modal).display === 'none',
+            len: body ? body.innerText.trim().length : 0,
+            uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+          };
+        })()`,
+      ).catch(() => ({ modalHidden: false, len: 0, uiDone: false }));
+      restoredLen = st.len;
+      if (st.modalHidden && st.len >= 300 && st.uiDone) break;
+      await sleep(250);
+    }
+    console.log(`[demo:remote] Scene 4 restored Turn 1 length=${restoredLen} chars`);
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }, 340);
+    await sleep(900);
+
+    // Send Turn 2 continuing the restored remote session.
+    const prompt2 = 'Add one concise assertion testing an empty list.';
+    console.log('[demo:remote] Scene 4 starting Turn 2...');
+    await zoomType('#prompt', prompt2, { zoom: 1.48, clickOffsetX: 38, fx: 760, charDelayMs: 22, postHoldMs: 240 });
+    await zoomClick('#sendBtn', { zoom: 1.48, fx: 1220, moveMs: 220, postMs: 100 });
+    await transitionTo({ zoom: 1.22, fx: 840, fy: 480, cx: 1200, cy: 840, op: 0 }, 280);
+
+    const t2Deadline = Date.now() + 90_000;
+    let t2Done = false;
+    while (Date.now() < t2Deadline) {
+      const st = await evalJs(
+        cdp,
+        `(() => {
+          const msgs = document.querySelectorAll('#messages .msg.assistant');
+          const send = document.getElementById('sendBtn');
+          const stop = document.getElementById('stopBtn');
+          const msgBox = document.getElementById('messages');
+          if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+          const last = msgs[msgs.length - 1];
+          const body = last ? (last.querySelector('.rich-body') || last.querySelector('.msg-body')) : null;
+          return {
+            count: msgs.length,
+            lastLen: body ? body.innerText.trim().length : 0,
+            uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+          };
+        })()`,
+      ).catch(() => ({ count: 0, lastLen: 0, uiDone: false }));
+      if (st.count >= 2 && st.lastLen >= 10 && st.uiDone) {
+        console.log(`[demo:remote] Scene 4 Turn 2 complete (${st.lastLen} chars)`);
+        t2Done = true;
+        break;
+      }
+      await sleep(180);
+    }
+    if (!t2Done) throw new Error('Timed out waiting for Turn 2 completion after reconnect.');
+
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }, 360);
+    await sleep(1400);
+    modeSegments.push({
+      key: 'resume',
+      title: '4. Reconnect & Resume Session',
+      status: 'RESUMED',
+      detail: `Restored ${restoredLen} chars + completed Turn 2`,
+      start_ms: s4Start,
+      end_ms: nowMs(),
+    });
+
+    const durationMs = nowMs();
+    captureActive = false;
+    telemetryActive = false;
+    await captureLoop;
+    await telemetryLoop;
+
+    const payload = {
+      meta: {
+        mode: 'webui-remote-tour',
+        version: telemetryState.version,
+        model: modelPath,
+        model_label: modelLabel || `${remoteName} (${remoteModelName || 'Remote LLM'})`,
+        remote_name: remoteName,
+        remote_host: remoteHost,
+        remote_os: telemetryState.remote_os || 'linux',
+        remote_arch: telemetryState.remote_arch || 'x86_64',
+        remote_model: remoteModelName,
+        port,
+        frames_dir: path.relative(path.dirname(outPath), framesDir) || '.',
+        duration_ms: durationMs,
+        recorded_at: new Date().toISOString(),
+      },
+      mode_segments: modeSegments,
+      telop_segments: telopSegments,
+      events: {
+        click_events: clickEvents,
+        camera_keyframes: cameraKeyframes,
+      },
+      frames,
+    };
+
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(payload), 'utf8');
+    fs.renameSync(`${outPath}.tmp`, outPath);
+    console.log(`[demo:remote] Saved ${frames.length} frames (${(durationMs / 1000).toFixed(2)}s) to ${outPath}`);
+    return payload;
+  } finally {
+    captureActive = false;
+    telemetryActive = false;
+    if (chromeSession) chromeSession.cleanup();
+    await stopProcess(serverProc, 'Local Phollama client');
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+function buildRemoteTourCompositorHtml(recording, { version, framesDir, noSummary }) {
+  const meta = recording.meta || {};
+  const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const remoteName = String(meta.remote_name || 'colab-linux');
+  const remoteModel = String(meta.remote_model || 'qwen2.5-coder:1.5b');
+  const remotePlat = `${meta.remote_os || 'linux'}/${meta.remote_arch || 'x86_64'}`;
+  const port = Number(meta.port || 11437);
+  const modeSegments = Array.isArray(recording.mode_segments) ? recording.mode_segments : [];
+  const telopSegments = Array.isArray(recording.telop_segments) ? recording.telop_segments : [];
+  const ev = recording.events || {};
+
+  const framesWithUrls = (recording.frames || []).map((f) => ({
+    t_ms: Number(f.t_ms || 0),
+    url: pathToFileURL(path.resolve(framesDir, f.file)).href,
+    live_tps: Number(f.live_tps || 0),
+    phase: String(f.phase || 'idle'),
+    target: String(f.target || 'local'),
+  }));
+
+  const summaryRowsHtml = modeSegments
+    .map(
+      (s) => `<div class="sum-row sum-item highlight">
+        <span>${escapeHtml(s.title || '')}</span>
+        <span class="sum-num">${escapeHtml(s.status || 'OK')}</span>
+        <span class="sum-detail">${escapeHtml(s.detail || '')}</span>
+      </div>`,
+    )
+    .join('\n');
+
+  const payload = {
+    version: ver,
+    durationMs: Math.max(1000, Number(meta.duration_ms || 15000)),
+    fps: VIDEO_FPS,
+    summarySec: noSummary ? 0 : SUMMARY_CARD_SEC,
+    xfadeSec: XFADE_SEC,
+    modeSegments,
+    telopSegments,
+    clickEvents: Array.isArray(ev.click_events) ? ev.click_events : [],
+    cameraKeyframes: Array.isArray(ev.camera_keyframes) ? ev.camera_keyframes : [],
+    frames: framesWithUrls,
+  };
+  const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${fontFaceCss()}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${VIDEO_WIDTH}px; height: ${VIDEO_HEIGHT}px; overflow: hidden;
+    background: #0c1016; color: #e5e7eb;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage { position: relative; width: ${VIDEO_WIDTH}px; height: ${VIDEO_HEIGHT}px; background: #0c1016; transform-origin: 0 0; }
+  .app-window {
+    position: absolute; left: 60px; top: 18px; width: 1800px; height: 973px;
+    border-radius: 14px; background: #0c1118; border: 1px solid #2b3442;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .titlebar {
+    position: relative; height: 48px; flex-shrink: 0;
+    border-bottom: 1px solid #2b3442; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 20px; background: #121821;
+  }
+  .titlebar-left { display: flex; align-items: center; gap: 14px; z-index: 1; }
+  .traffic-group { display: flex; align-items: center; gap: 8px; }
+  .traffic { width: 12px; height: 12px; border-radius: 50%; }
+  .traffic.red { background: #c97a7a; }
+  .traffic.yellow { background: #d6b66f; }
+  .traffic.green { background: #8fb89d; }
+  .addr-chip {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px; color: #9aa5b5; background: #1a2330;
+    border: 1px solid #2b3442; border-radius: 7px; padding: 4px 10px;
+  }
+  .titlebar-center {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 14px; font-weight: 500; color: #cbd5e1; white-space: nowrap;
+  }
+  .titlebar-right { display: flex; align-items: center; gap: 8px; z-index: 1; }
+  .pill {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 12.5px; font-weight: 600; color: #93b4d8;
+    background: #1a2330; border: 1px solid #2e394a; border-radius: 8px;
+    padding: 4px 10px; white-space: nowrap;
+  }
+  .pill-mode { color: #d6b66f; background: rgba(214, 182, 111, 0.12); border-color: rgba(214, 182, 111, 0.34); }
+  .pill-tps { color: #cbd5e1; }
+  .pill-tps.active { color: #8fb89d; background: rgba(143, 184, 157, 0.12); border-color: rgba(143, 184, 157, 0.38); }
+  .pill-tps.offline { color: #d6b66f; background: rgba(214, 182, 111, 0.12); border-color: rgba(214, 182, 111, 0.34); }
+  .window-content { position: relative; width: 1800px; height: 925px; background: #0c1118; overflow: hidden; }
+  #viewport-img { display: block; width: 1800px; height: 925px; object-fit: cover; }
+  .summary-layer {
+    position: absolute; inset: 0; background: #0c1118;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    opacity: 0; pointer-events: none;
+  }
+  .sum-title { font-size: 38px; font-weight: 700; letter-spacing: -0.02em; color: #f1f5f9; margin-bottom: 8px; text-align: center; }
+  .sum-sub { font-size: 18px; color: #9aa5b5; margin-bottom: 24px; text-align: center; }
+  .sum-row {
+    display: grid; grid-template-columns: 520px 220px 680px; align-items: center;
+    width: 1460px; height: 60px; margin-bottom: 10px; padding: 0 28px;
+    border-radius: 12px; background: #141b26; border: 1px solid #2e394a;
+    font-size: 20px; color: #e2e8f0;
+  }
+  .sum-row.head {
+    height: 36px; background: transparent; border-color: transparent;
+    font-size: 14px; font-weight: 600; letter-spacing: 0.05em;
+    text-transform: uppercase; color: #7c8aa0; margin-bottom: 6px;
+  }
+  .sum-row.highlight { background: rgba(143, 184, 157, 0.08); border-color: #4f6f5c; }
+  .sum-num { font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-weight: 700; font-size: 20px; color: #8fb89d; }
+  .sum-detail { font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-size: 17px; color: #9aa5b5; }
+  .sum-install {
+    margin-top: 20px; padding: 12px 24px; border-radius: 10px;
+    background: #141b26; border: 1px solid #2e394a;
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 17px; color: #93b4d8;
+  }
+  .demo-cursor {
+    position: absolute; left: 0; top: 0; width: 26px; height: 26px;
+    pointer-events: none; z-index: 20; opacity: 0;
+  }
+  .demo-ripple {
+    position: absolute; left: 0; top: 0; width: 42px; height: 42px;
+    margin-left: -21px; margin-top: -21px; border-radius: 50%;
+    border: 2px solid #93b4d8; background: rgba(147, 180, 216, 0.18);
+    pointer-events: none; z-index: 19; opacity: 0; transform: scale(0.2);
+  }
+  #telop-overlay {
+    position: fixed; left: 0; right: 0; bottom: 12px; height: 62px; z-index: 40;
+    display: flex; align-items: center; justify-content: center;
+    pointer-events: none; background: #0c1016;
+  }
+  .telop-card {
+    display: inline-flex; align-items: center; gap: 14px; max-width: 1760px;
+    padding: 9px 22px; border-radius: 10px; background: #141b26;
+    border: 1px solid #2e394a;
+  }
+  .telop-badge {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px; font-weight: 700; color: #d6b66f;
+    background: rgba(214, 182, 111, 0.12); border: 1px solid rgba(214, 182, 111, 0.34);
+    border-radius: 7px; padding: 4px 10px; white-space: nowrap;
+  }
+  .telop-text { font-size: 18.5px; font-weight: 600; color: #f1f5f9; letter-spacing: -0.01em; white-space: nowrap; }
+</style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="app-window">
+      <div class="titlebar">
+        <div class="titlebar-left">
+          <div class="traffic-group">
+            <div class="traffic red"></div>
+            <div class="traffic yellow"></div>
+            <div class="traffic green"></div>
+          </div>
+          <div class="addr-chip">http://127.0.0.1:${port}/</div>
+        </div>
+        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · Remote SSH (${escapeHtml(remotePlat)} · ${escapeHtml(remoteModel)})</div>
+        <div class="titlebar-right">
+          <div class="pill pill-mode" id="pill-mode">REMOTE SSH</div>
+          <div class="pill" id="pill-time">1.0x · 00.0s</div>
+          <div class="pill pill-tps" id="pill-tps">LOCAL</div>
+        </div>
+      </div>
+      <div class="window-content">
+        <img id="viewport-img" width="1800" height="925" alt="Phollama Remote SSH Demo" />
+        <div class="summary-layer" id="summary-layer">
+          <div class="sum-title sum-item">Phollama v${escapeHtml(ver)} · Remote SSH Detached Execution</div>
+          <div class="sum-sub sum-item">Mac Client (Apple M1 Pro) -> SSH Tunnel -> Remote ${escapeHtml(remotePlat)} (${escapeHtml(remoteModel)})</div>
+          <div class="sum-row head sum-item"><span>Scene</span><span>Status</span><span>Verified Behavior</span></div>
+          ${summaryRowsHtml}
+          <div class="sum-install sum-item">Phollama remote add ${escapeHtml(remoteName)} user@host   |   Phollama chat --remote ${escapeHtml(remoteName)} --resume</div>
+        </div>
+      </div>
+    </div>
+    <div class="demo-ripple" id="demo-ripple"></div>
+    <svg class="demo-cursor" id="demo-cursor" viewBox="0 0 28 28" aria-hidden="true">
+      <path d="M4 2.5L22.5 14.5L13.8 16.4L18.2 24.4L15.1 26L10.7 17.9L4.5 22.8Z" fill="#121821" stroke="#f1f5f9" stroke-width="1.9" stroke-linejoin="round"/>
+    </svg>
+  </div>
+  <div id="telop-overlay">
+    <div class="telop-card">
+      <span class="telop-badge" id="telop-badge">REMOTE SSH</span>
+      <span class="telop-text" id="telop-text">Connect over SSH and keep remote sessions running after client disconnect</span>
+    </div>
+  </div>
+<script>
+const DATA = ${payloadJson};
+const stage = document.getElementById('stage');
+const demoCursor = document.getElementById('demo-cursor');
+const demoRipple = document.getElementById('demo-ripple');
+const viewportImg = document.getElementById('viewport-img');
+const summaryLayer = document.getElementById('summary-layer');
+const summaryItems = Array.from(document.querySelectorAll('.sum-item'));
+const pillMode = document.getElementById('pill-mode');
+const pillTime = document.getElementById('pill-time');
+const pillTps = document.getElementById('pill-tps');
+const telopOverlay = document.getElementById('telop-overlay');
+const telopBadge = document.getElementById('telop-badge');
+const telopText = document.getElementById('telop-text');
+const VISIBLE_H = 991;
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const easeInOutCubic = (t) => { const x = clamp01(t); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const easeOutCubic = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+const rawCam = Array.isArray(DATA.cameraKeyframes) && DATA.cameraKeyframes.length
+  ? DATA.cameraKeyframes : [{ t: 0, zoom: 1.0, fx: 960, fy: 495, cx: 960, cy: 495, op: 0 }];
+const CAM_KEYS = [];
+for (const k of rawCam) {
+  const t = Math.max(CAM_KEYS.length ? CAM_KEYS[CAM_KEYS.length - 1].t + 1 : 0, Math.round(k.t || 0));
+  CAM_KEYS.push({ t, zoom: Number(k.zoom ?? 1), fx: Number(k.fx ?? 960), fy: Number(k.fy ?? 495), cx: Number(k.cx ?? 960), cy: Number(k.cy ?? 495), op: Number(k.op ?? 0) });
+}
+const CLICKS = Array.isArray(DATA.clickEvents) ? DATA.clickEvents : [];
+const TELOPS = Array.isArray(DATA.telopSegments) ? DATA.telopSegments : [];
+const sampleCamera = (tMs) => {
+  if (tMs <= CAM_KEYS[0].t) return CAM_KEYS[0];
+  const last = CAM_KEYS[CAM_KEYS.length - 1];
+  if (tMs >= last.t) return last;
+  for (let i = 0; i < CAM_KEYS.length - 1; i += 1) {
+    const a = CAM_KEYS[i], b = CAM_KEYS[i + 1];
+    if (tMs >= a.t && tMs <= b.t) {
+      const u = easeInOutCubic((tMs - a.t) / Math.max(1, b.t - a.t));
+      return { zoom: a.zoom + (b.zoom - a.zoom) * u, fx: a.fx + (b.fx - a.fx) * u, fy: a.fy + (b.fy - a.fy) * u, cx: a.cx + (b.cx - a.cx) * u, cy: a.cy + (b.cy - a.cy) * u, op: a.op + (b.op - a.op) * u };
+    }
+  }
+  return last;
+};
+const telopAt = (tMs) => { let c = TELOPS.length ? TELOPS[0] : null; for (const tp of TELOPS) { if (tMs >= tp.t_ms) c = tp; else break; } return c; };
+const frameAt = (tMs) => {
+  const arr = DATA.frames; if (!arr.length) return null;
+  let lo = 0, hi = arr.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (arr[mid].t_ms <= tMs) lo = mid; else hi = mid - 1; }
+  return arr[lo];
+};
+const applySummaryReveal = (sec) => {
+  for (let i = 0; i < summaryItems.length; i += 1) {
+    const local = easeOutCubic((sec - i * 0.06) / 0.28);
+    summaryItems[i].style.opacity = String(local);
+    summaryItems[i].style.transform = 'translateY(' + ((1 - local) * 10).toFixed(2) + 'px)';
+  }
+};
+const termFrames = Math.ceil((DATA.durationMs / 1000) * DATA.fps);
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
+window.__totalFrames = termFrames + summaryFrames;
+let loadedUrl = '';
+window.__renderFrame = async (frameIndex) => {
+  if (frameIndex < termFrames) {
+    const tMs = Math.min(DATA.durationMs, Math.round((frameIndex / DATA.fps) * 1000));
+    const fr = frameAt(tMs);
+    if (fr && fr.url && fr.url !== loadedUrl) {
+      viewportImg.src = fr.url; loadedUrl = fr.url;
+      try { await viewportImg.decode(); } catch (_) {}
+    }
+    const cur = sampleCamera(tMs);
+    if (cur.zoom <= 1.001) stage.style.transform = 'none';
+    else {
+      const rawTx = ${VIDEO_WIDTH} * 0.5 - cur.zoom * cur.fx;
+      const rawTy = VISIBLE_H * 0.5 - cur.zoom * cur.fy;
+      const tx = Math.max(${VIDEO_WIDTH} * (1 - cur.zoom), Math.min(0, rawTx));
+      const ty = Math.max(VISIBLE_H * (1 - cur.zoom), Math.min(0, rawTy));
+      stage.style.transform = 'translate(' + tx.toFixed(2) + 'px, ' + ty.toFixed(2) + 'px) scale(' + cur.zoom.toFixed(4) + ')';
+    }
+    demoCursor.style.opacity = cur.op.toFixed(3);
+    demoCursor.style.transform = 'translate(' + (cur.cx - 4).toFixed(1) + 'px, ' + (cur.cy - 2).toFixed(1) + 'px)';
+    let activeRipple = null;
+    for (let i = 0; i < CLICKS.length; i += 1) {
+      const dt = tMs - CLICKS[i].t;
+      if (dt >= 0 && dt <= 360) { activeRipple = { x: CLICKS[i].x, y: CLICKS[i].y, p: dt / 360 }; break; }
+    }
+    if (activeRipple) {
+      const sc = 0.25 + 1.05 * easeOutCubic(activeRipple.p);
+      demoRipple.style.opacity = Math.max(0, 1 - activeRipple.p).toFixed(3);
+      demoRipple.style.transform = 'translate(' + activeRipple.x.toFixed(1) + 'px, ' + activeRipple.y.toFixed(1) + 'px) scale(' + sc.toFixed(3) + ')';
+    } else demoRipple.style.opacity = '0';
+    const tp = telopAt(tMs);
+    if (tp) { telopBadge.textContent = tp.badge || ''; telopText.textContent = tp.text || ''; }
+    pillTime.textContent = '1.0x · ' + (tMs / 1000).toFixed(1).padStart(4, '0') + 's';
+    const tgt = fr ? String(fr.target || 'local') : 'local';
+    if (tgt !== 'local') {
+      pillMode.textContent = 'SSH: ' + tgt.toUpperCase();
+      const tps = fr ? Number(fr.live_tps || 0) : 0;
+      pillTps.textContent = tps > 0.1 ? (tps.toFixed(1) + ' tok/s') : 'CONNECTED';
+      pillTps.className = 'pill pill-tps active';
+    } else {
+      pillMode.textContent = 'LOCAL';
+      pillTps.textContent = 'LOCAL';
+      pillTps.className = 'pill pill-tps';
+    }
+    if (xfadeFrames > 0 && frameIndex >= termFrames - xfadeFrames) {
+      const alpha = easeOutCubic((frameIndex - (termFrames - xfadeFrames)) / xfadeFrames);
+      summaryLayer.style.opacity = String(alpha); telopOverlay.style.opacity = String(1 - alpha); applySummaryReveal(alpha * 0.25);
+    } else { summaryLayer.style.opacity = '0'; telopOverlay.style.opacity = '1'; }
+    return;
+  }
+  stage.style.transform = 'none';
+  demoCursor.style.opacity = '0'; demoRipple.style.opacity = '0'; telopOverlay.style.opacity = '0';
+  summaryLayer.style.opacity = '1';
+  pillMode.textContent = 'SUMMARY'; pillTime.textContent = '1.0x REAL-TIME';
+  pillTps.textContent = 'VERIFIED'; pillTps.className = 'pill pill-tps active';
+  applySummaryReveal(0.25 + (frameIndex - termFrames) / DATA.fps);
+};
+</script>
+</body>
+</html>`;
+}
+
 function buildComputerUseTourCompositorHtml(recording, { version, framesDir, noSummary }) {
   const meta = recording.meta || {};
   const metrics = recording.metrics || {};
@@ -4619,13 +5507,16 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, m
   const isCompare = recording?.meta?.mode === 'webui-compare';
   const isFusionTour = recording?.meta?.mode === 'webui-fusion-tour';
   const isComputerUseTour = recording?.meta?.mode === 'webui-computer-use-tour';
+  const isRemoteTour = recording?.meta?.mode === 'webui-remote-tour';
   const html = isCompare
     ? buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
     : isFusionTour
       ? buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary })
       : isComputerUseTour
         ? buildComputerUseTourCompositorHtml(recording, { version, framesDir, noSummary })
-        : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
+        : isRemoteTour
+          ? buildRemoteTourCompositorHtml(recording, { version, framesDir, noSummary })
+          : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
   fs.writeFileSync(htmlPath, html, 'utf8');
 
   let chromeSession;
@@ -4836,6 +5727,23 @@ async function main() {
       version: ver,
       outPath,
       framesDir,
+    });
+  } else if (args.remoteTour) {
+    const modelPath = args.model || '/Volumes/SP_SSD_1TB/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf';
+    const modelLabel = args.modelLabel || `${args.remoteName} (Remote SSH)`;
+    const serveArgs = args.serveArgs ? splitShellArgs(args.serveArgs) : [];
+    recording = await recordRemoteTourSession({
+      binPath: path.resolve(args.bin),
+      modelPath,
+      modelLabel,
+      serveArgs,
+      port: args.port,
+      version: ver,
+      outPath,
+      framesDir,
+      remoteName: args.remoteName,
+      remoteHost: args.remoteHost,
+      sshConfig: args.sshConfig,
     });
   } else if (hasCompare) {
     const modelPath = args.model || String(cfg.model || '/Volumes/SP_SSD_1TB/models/Muse-Glimmer-1.5-30B');

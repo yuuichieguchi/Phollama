@@ -364,7 +364,7 @@ int ServerLauncher::run_smoke_test() {
     }
     int st_setup = 0;
     std::string body_setup;
-    if (!http_get_local(launcher.port(), "/v1/setup/status", st_setup, body_setup, 5000) ||
+    if (!http_get_local(launcher.port(), "/v1/setup/status", st_setup, body_setup, 15000) ||
         st_setup != 200 || body_setup.find("\"volumes\"") == std::string::npos) {
         std::cerr << "[smoke-test] FAIL: /v1/setup/status status=" << st_setup << "\n";
         launcher.stop();

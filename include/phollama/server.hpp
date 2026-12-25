@@ -25,6 +25,8 @@ namespace phollama {
 
 class ToolRuntime;
 class WorkspaceFileWatcher;
+class SessionRunManager;
+class RemoteManager;
 
 #ifdef _WIN32
 using StreamHandle = std::intptr_t;
@@ -51,6 +53,7 @@ struct ServerConfig {
     std::string cors_origin;               // Optional explicit CORS origin (empty = CORS headers disabled)
     bool enable_webui = true;              // Serve embedded Phollama Web UI at GET / and GET /ui
     bool desktop_mode = false;             // True when launched by the native PhollamaDesktop shell
+    bool is_daemon_process = false;        // True when running as a detached --daemon server process
 
     // WebUI / Server Tool Calling & MCP Client
     bool enable_web_tools = true;          // Built-in web_search & web_fetch (SSRF-guarded)
@@ -109,7 +112,7 @@ public:
     void stop();
 
     // Async-signal-safe: safe to call from a POSIX signal handler (SIGINT/SIGTERM).
-    void request_stop_async_safe() noexcept;
+    void request_stop_async_safe() const noexcept;
 
     uint16_t bound_port() const { return bound_port_; }
     const std::string& unix_socket_path() const { return cfg_.unix_socket_path; }
@@ -220,11 +223,11 @@ private:
     StreamHandle listen_fd_ = -1;
     bool unix_socket_bound_ = false;
     uint16_t bound_port_ = 0;
-    std::atomic<bool> stop_requested_{false};
-    std::atomic<bool> running_{false};
+    mutable std::atomic<bool> stop_requested_{false};
+    mutable std::atomic<bool> running_{false};
     std::atomic<bool> ever_ran_{false};
     int wake_read_fd_ = -1;
-    std::atomic<int> wake_write_fd_{-1};
+    mutable std::atomic<int> wake_write_fd_{-1};
     mutable std::mutex workers_mutex_;
     std::vector<std::unique_ptr<WorkerEntry>> workers_;
 
@@ -239,6 +242,8 @@ private:
     mutable SystemMetricsSampler sys_sampler_;
     std::unique_ptr<ToolRuntime> tool_runtime_;
     std::unique_ptr<SessionStore> session_store_;
+    std::unique_ptr<SessionRunManager> session_run_mgr_;
+    std::unique_ptr<RemoteManager> remote_mgr_;
     SkillCatalog skill_catalog_;
 
     struct UpdateCacheState {

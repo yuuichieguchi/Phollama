@@ -20,8 +20,21 @@ struct RemoteChatConfig {
     std::string socket_path;
     std::string api_key;
     std::string model;
+    std::string session_id;
+    std::string remote_label;
+    bool resume_latest = false;
+    bool prefer_detached_runs = true;
 
     std::string endpoint_description() const;
+};
+
+struct ChatSessionInfo {
+    std::string id;
+    std::string title;
+    std::string model;
+    std::string run_status; // "idle", "running", "waiting_approval"
+    std::string active_run_id;
+    size_t message_count = 0;
 };
 
 struct ChatSessionOptions {
@@ -117,6 +130,44 @@ public:
         return false;
     }
     virtual bool clear_cache(std::string& err_out) = 0;
+    virtual bool supports_detached_sessions() const { return false; }
+    virtual std::string active_session_id() const { return {}; }
+    virtual void set_active_session_id(const std::string&) {}
+    virtual bool resume_latest_requested() const { return false; }
+    virtual std::vector<ChatSessionInfo> list_sessions(std::string& err_out) {
+        err_out = "Sessions are only supported when attached to `Phollama serve`.";
+        return {};
+    }
+    virtual bool load_session(const std::string& session_id,
+                              std::vector<ChatMessage>& out_history,
+                              std::string& out_run_status,
+                              std::string& out_run_id,
+                              std::string& err_out) {
+        (void)session_id;
+        (void)out_history;
+        (void)out_run_status;
+        (void)out_run_id;
+        err_out = "Sessions are only supported when attached to `Phollama serve`.";
+        return false;
+    }
+    virtual ChatTurnResult attach_session_events(
+        const std::string& session_id,
+        const std::string& run_id,
+        const ChatStreamCallbacks& cb,
+        std::shared_ptr<std::atomic<bool>> cancel_flag) {
+        (void)session_id;
+        (void)run_id;
+        (void)cb;
+        (void)cancel_flag;
+        ChatTurnResult r;
+        r.error = "Detached session streaming is not supported on this backend.";
+        return r;
+    }
+    virtual bool approve_pending_tool(bool approved, std::string& err_out) {
+        (void)approved;
+        err_out = "Tool approval is only supported on detached server sessions.";
+        return false;
+    }
     virtual ChatTurnResult generate_turn(
         const std::vector<ChatMessage>& history,
         const SamplingParams& sp,

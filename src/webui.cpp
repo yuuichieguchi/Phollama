@@ -794,7 +794,8 @@ svg.spark{
 }
 .modal-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;min-width:0;flex-shrink:0}
 .modal-head h2{letter-spacing:-0.02em;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis}
-.modal-head > button{flex-shrink:0;height:30px;padding:0 12px;border-radius:8px;font-size:12px}
+.modal-head > button{flex-shrink:0;width:30px;height:30px;padding:0;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;color:var(--muted);background:transparent;border:1px solid transparent;box-shadow:none;transition:background .12s,color .12s,border-color .12s}
+.modal-head > button:hover{background:var(--panel2-hover);color:var(--text);border-color:var(--border)}
 .modal-sub{font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.5;overflow-wrap:anywhere;flex-shrink:0}
 .modal-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;padding-bottom:2px}
 .modal-scroll::-webkit-scrollbar{width:0;height:0;display:none}
@@ -908,6 +909,48 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   background:var(--panel2);margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;
 }
 .form-grid{display:grid;gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);margin-bottom:12px}
+.remote-btn{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.remote-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex-shrink:0}
+.remote-dot.connected{background:var(--ok)}
+.remote-dot.busy{background:var(--warn)}
+.remote-dot.error{background:var(--danger)}
+.remote-card{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:11px 14px;border:1px solid var(--border);border-radius:12px;
+  background:var(--panel2);margin-bottom:8px;flex-wrap:nowrap;
+}
+.remote-card:last-child{margin-bottom:0}
+.remote-card.active{border-color:var(--accent);background:var(--accent-soft)}
+.remote-card-main{flex:1;min-width:0;overflow:hidden}
+.remote-card-title{font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;min-width:0}
+.remote-card-sub{font-size:11.5px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.remote-card-sub.error{color:var(--danger)}
+.remote-card-actions{display:flex;gap:6px;flex-wrap:nowrap;align-items:center;flex-shrink:0}
+.remote-card-title .thread-badge{margin-left:0}
+#remoteModal .modal{max-width:580px}
+.remote-top-row{display:flex;align-items:center;justify-content:space-between;gap:10px;height:34px;margin-bottom:12px;flex-shrink:0}
+.remote-panel{display:none;min-height:0}
+.remote-panel.active{display:flex;flex-direction:column;gap:8px}
+#remoteHostsList{flex:0 1 auto;min-height:0;overflow-y:auto;scrollbar-width:none}
+#remoteHostsList::-webkit-scrollbar{width:0;height:0;display:none}
+.remote-empty{
+  padding:20px 16px;border:1px dashed var(--border-strong);border-radius:12px;
+  background:var(--panel2);text-align:center;color:var(--muted);font-size:12.5px;
+  display:flex;flex-direction:column;align-items:center;gap:10px;
+}
+#remPanelAdd .form-grid{margin-bottom:0;gap:10px;padding:12px}
+#remPanelAdd .form-grid input[type="text"],#remPanelAdd .form-grid input:not([type]),#remPanelAdd .form-grid input[type="number"]{height:34px;padding:0 10px}
+.remote-form-footer{
+  margin-top:4px;padding-top:12px;border-top:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;flex-shrink:0;
+}
+.thread-badge{
+  font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;
+  border:1px solid var(--border);background:var(--panel2);color:var(--muted);
+  margin-left:6px;flex-shrink:0;
+}
+.thread-badge.running{color:var(--ok);border-color:var(--ok)}
+.thread-badge.waiting{color:var(--warn);border-color:var(--warn)}
 
 @media(max-width:1120px){
   header{padding:0 10px;gap:6px}
@@ -935,6 +978,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <span class="badge" id="statusBadge">Connecting…</span>
     </div>
     <div class="controls">
+      <button id="remoteBtn" class="remote-btn" title="Connect to Remote SSH Host or switch to Local"><span class="remote-dot" id="remoteDot"></span><span id="remoteBtnLabel">Local</span></button>
       <select id="modelSelect" title="Select active model"><option value="">Loading models…</option></select>
       <button id="toolsBtn" title="Tools &amp; MCP settings">Tools</button>
       <button id="compactBtn" title="Compact earlier conversation messages">Compact</button>
@@ -1135,11 +1179,55 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   </div>
 </div>
 
+<div class="modal-bg" id="remoteModal">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 style="margin:0;font-size:16px">Remote SSH</h2>
+      <button id="closeRemoteBtn" type="button" aria-label="Close" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
+    </div>
+    <p class="modal-sub">Run Phollama on a remote Linux, macOS, or Windows host over SSH. Sessions keep running when disconnected.</p>
+    <div class="remote-top-row">
+      <div class="tab-bar" style="margin-bottom:0">
+        <button class="tab-btn active-tab" id="remTabHosts" type="button">Hosts</button>
+        <button class="tab-btn" id="remTabAdd" type="button">Add Host</button>
+      </div>
+    </div>
+    <div id="remPanelHosts" class="remote-panel active">
+      <div id="remoteHostsList"></div>
+    </div>
+    <div id="remPanelAdd" class="remote-panel">
+      <div class="form-grid">
+        <div style="display:grid;grid-template-columns:1fr 1.5fr;gap:10px">
+          <label class="field-label">Name<input id="remNameInput" placeholder="gpu-box"></label>
+          <label class="field-label">SSH Target (user@host[:port])<input id="remHostInput" placeholder="alice@192.168.1.50"></label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field-label">Identity Key (optional)<input id="remIdentityInput" placeholder="~/.ssh/id_ed25519"></label>
+          <label class="field-label">SSH Config File (optional)<input id="remConfigInput" placeholder="~/.ssh/config"></label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field-label">Remote Workdir (optional)<input id="remWorkdirInput" placeholder="/home/alice/project"></label>
+          <label class="field-label">Remote Daemon Port<input id="remPortInput" type="number" min="1" max="65535" value="11435"></label>
+        </div>
+      </div>
+      <div class="remote-form-footer">
+        <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <input id="remBootstrapChk" type="checkbox" checked> Auto-install Phollama on remote
+        </label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button id="remAddBtn" class="sm" type="button">Save Host</button>
+          <button id="remSaveConnectBtn" class="primary sm" type="button">Save &amp; Connect</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal-bg" id="connectModal">
   <div class="modal">
     <div class="modal-head">
       <h2 style="margin:0;font-size:16px">Connect Coding Agents to Phollama</h2>
-      <button id="closeConnectBtn">Close</button>
+      <button id="closeConnectBtn" type="button" aria-label="Close" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
     </div>
     <p class="modal-sub">Keep this Phollama server running. For <b>CLI tools</b>, click <b>Copy</b> and paste into a <b>new terminal tab</b>. For <b>IDEs</b>, paste the Base URL into app/extension settings.</p>
     <div class="modal-scroll">
@@ -1152,7 +1240,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   <div class="modal">
     <div class="modal-head">
       <h2 style="margin:0;font-size:16px">Model Manager &amp; Hardware Fit</h2>
-      <button id="closeModelsBtn">Close</button>
+      <button id="closeModelsBtn" type="button" aria-label="Close" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
     </div>
     <p class="modal-sub" id="hwSummary">Inspecting local hardware…</p>
     <div class="model-search-bar" id="modelsSearchBar">
@@ -1201,7 +1289,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   <div class="modal" style="max-width:740px">
     <div class="modal-head">
       <h2 style="margin:0;font-size:16px;display:flex;align-items:center;gap:8px"><img class="brand-logo-dark" src="/favicon.svg" width="24" height="24" alt="Phollama" style="border-radius:6px"><img class="brand-logo-light" src="/logo-light.svg" width="24" height="24" alt="Phollama" style="border-radius:6px">Phollama Setup</h2>
-      <button id="closeWizardBtn">Close</button>
+      <button id="closeWizardBtn" type="button" aria-label="Close" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
     </div>
     <div class="hw-strip" id="wizHwGrid">Detecting hardware…</div>
     <div class="wiz-steps" id="wizStepBar">
@@ -1257,7 +1345,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   <div class="modal" style="max-width:860px">
     <div class="modal-head">
       <h2 style="margin:0;font-size:16px">Tools, Local Workspace &amp; MCP Manager</h2>
-      <button id="closeToolsBtn">Close</button>
+      <button id="closeToolsBtn" type="button" aria-label="Close" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
     </div>
     <div class="tab-bar" id="toolsTabBar">
       <button class="tab-btn active-tab" data-tab="builtin">Built-in &amp; Local</button>
@@ -1349,7 +1437,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   <div class="modal" style="max-width:780px">
     <div class="modal-head">
       <h2 style="margin:0;font-size:16px">Model Fusion Studio</h2>
-      <button id="closeFusionBtn">Close</button>
+      <button id="closeFusionBtn" type="button" aria-label="Close" title="Close (Esc)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
     </div>
     <p class="modal-sub">Combine multiple models using on-the-fly weight merging, token-level logit fusion / Proxy Tuning, or cross-architecture multi-stage orchestration.</p>
     <div class="tab-bar" id="fusionTabBar">
@@ -1625,8 +1713,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   ];
 
+  let activeRemoteTarget = 'local';
+  let activeRemoteState = 'local';
+  let activeRunInfo = null; // {sessionId, runId, entry}
+  let remotePollTimer = null;
+  let lastConnectedRemoteTarget = 'local';
+  let pendingModalAutoClose = false;
+  let remoteAutoCloseTimer = null;
+
+  function currentStorageKey() {
+    return activeRemoteTarget === 'local' ? STORAGE_KEY : (STORAGE_KEY + '_remote_' + activeRemoteTarget);
+  }
+
   function hasDesktopComputerUse() {
-    return !!(window.phollamaDesktop && window.phollamaDesktop.hasComputerUse);
+    return activeRemoteTarget === 'local' && !!(window.phollamaDesktop && window.phollamaDesktop.hasComputerUse);
   }
   const CU_HOTKEY_HINT = (typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || ''))
     ? 'Cmd+Shift+Esc' : 'Ctrl+Alt+Esc';
@@ -1988,8 +2088,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     return String(id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
   }
 
-  async function ensureThreadLoaded(t) {
-    if (!t || !t._lazy) return;
+  async function ensureThreadLoaded(t, autoAttach) {
+    if (!t) return;
     try {
       const r = await fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(t.id)), {headers: apiHeaders()});
       if (!r.ok) return;
@@ -1997,9 +2097,28 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (rec && Array.isArray(rec.messages)) {
         t.messages = rec.messages;
         if (rec.title) t.title = rec.title;
+        if (rec.updated_at_ms) t.updated_at_ms = rec.updated_at_ms;
         delete t._lazy;
-        if (activeThreadId === t.id) { stickToBottom = true; renderMessages(); }
+        saveThreads();
       }
+      const ar = rec && rec.active_run ? rec.active_run : null;
+      if (ar && (ar.status === 'running' || ar.status === 'waiting_approval')) {
+        t._runStatus = ar.status;
+        t._activeRunId = ar.run_id || '';
+        if (activeThreadId === t.id) {
+          stickToBottom = true;
+          renderThreads();
+          renderMessages();
+          if (autoAttach && (!activeRunInfo || activeRunInfo.runId !== t._activeRunId)) {
+            attachToSessionRun(t, t._activeRunId);
+          }
+        }
+        return;
+      } else {
+        t._runStatus = 'idle';
+        t._activeRunId = '';
+      }
+      if (activeThreadId === t.id) { stickToBottom = true; renderThreads(); renderMessages(); }
     } catch (_) {}
   }
 
@@ -2008,36 +2127,71 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const r = await fetch('/v1/sessions', {headers: apiHeaders()});
       if (!r.ok) return;
       const j = await r.json();
-      const list = Array.isArray(j.sessions) ? j.sessions : [];
-      if (!list.length) return;
-      const known = new Set(threads.map(t => safeSessionId(t.id)));
-      let added = false;
+      const list = Array.isArray(j.sessions) ? j.sessions.slice() : [];
+      list.sort((a, b) => Number((b && b.updated_at_ms) || 0) - Number((a && a.updated_at_ms) || 0));
+      const byId = new Map();
+      threads.forEach(t => { if (t && t.id) byId.set(safeSessionId(t.id), t); });
+      let changed = false;
       list.forEach(s => {
         if (!s || !s.id) return;
         const sid = safeSessionId(s.id);
-        if (known.has(sid)) return;
-        threads.push({id: sid, title: s.title || 'Saved Chat', messages: [], _lazy: true, _msgCount: s.message_count || 0});
-        known.add(sid);
-        added = true;
+        const rstat = s.run_status || 'idle';
+        const rid = s.active_run_id || '';
+        const srvTs = Number(s.updated_at_ms || 0);
+        const msgCount = Number(s.message_count || 0);
+        const existing = byId.get(sid);
+        if (!existing) {
+          const nt = {id: sid, title: s.title || 'Saved Chat', messages: [], _lazy: true, _msgCount: msgCount, _srvUpdatedAt: srvTs, _runStatus: rstat, _activeRunId: rid, updated_at_ms: srvTs};
+          threads.push(nt);
+          byId.set(sid, nt);
+          changed = true;
+        } else {
+          const prevStatus = existing._runStatus || 'idle';
+          const needsRefresh = existing._srvUpdatedAt !== srvTs || msgCount !== (existing.messages || []).length ||
+                               rstat === 'running' || rstat === 'waiting_approval';
+          existing._runStatus = rstat;
+          existing._activeRunId = rid;
+          existing._msgCount = msgCount;
+          if (prevStatus !== rstat) changed = true;
+          if (needsRefresh && !(activeRunInfo && activeRunInfo.sessionId === sid)) {
+            existing._srvUpdatedAt = srvTs;
+            ensureThreadLoaded(existing, activeThreadId === existing.id);
+          }
+        }
       });
-      if (added) renderThreads();
+      const promptEmpty = !($('prompt') && $('prompt').value.trim());
+      let cur = activeThread();
+      if (list.length > 0 && (!cur || !cur.messages || cur.messages.length === 0) && promptEmpty) {
+        if (cur && (!cur.messages || cur.messages.length === 0) && !list.some(s => s && safeSessionId(s.id) === safeSessionId(cur.id))) {
+          threads = threads.filter(t => t.id !== cur.id);
+        }
+        const preferred = list.find(s => s && (s.run_status === 'running' || s.run_status === 'waiting_approval')) || list[0];
+        if (preferred && preferred.id) {
+          const targetId = safeSessionId(preferred.id);
+          activeThreadId = targetId;
+          changed = true;
+          renderThreads();
+          const chosen = activeThread();
+          if (chosen) {
+            await ensureThreadLoaded(chosen, true);
+            return;
+          }
+        }
+      }
+      if (changed) renderThreads();
+      cur = activeThread();
+      if (cur && (cur._runStatus === 'running' || cur._runStatus === 'waiting_approval') &&
+          (!activeRunInfo || activeRunInfo.sessionId !== safeSessionId(cur.id))) {
+        ensureThreadLoaded(cur, true);
+      }
     } catch (_) {}
   }
 
   function loadThreads() {
-    try { threads = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (_) { threads = []; }
+    try { threads = JSON.parse(localStorage.getItem(currentStorageKey()) || '[]'); } catch (_) { threads = []; }
     if (!Array.isArray(threads)) threads = [];
-    threads.forEach(t => {
-      if (!t || !Array.isArray(t.messages)) return;
-      t.messages.forEach(m => {
-        if (!m) return;
-        if (m.meta === 'Streaming…') m.meta = 'Stopped';
-        if (m.a && m.a.meta === 'Streaming…') m.a.meta = 'Stopped';
-        if (m.b && m.b.meta === 'Streaming…') m.b.meta = 'Stopped';
-      });
-    });
     if (!threads.length) {
-      createThread();
+      createThread(true, true);
     } else {
       activeThreadId = threads[0].id;
       stickToBottom = true;
@@ -2063,7 +2217,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
   function saveThreads() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(threads));
+      localStorage.setItem(currentStorageKey(), JSON.stringify(threads));
     } catch (_) {
       try {
         const slim = threads.map(t => ({
@@ -2076,11 +2230,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             return cp;
           })
         }));
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+        localStorage.setItem(currentStorageKey(), JSON.stringify(slim));
       } catch (__) {}
     }
     const cur = activeThread();
-    if (cur && cur.id && !cur._lazy) {
+    if (cur && cur.id && !cur._lazy && !(activeRunInfo && activeRunInfo.sessionId === safeSessionId(cur.id))) {
       fetch('/v1/sessions', {
         method: 'POST',
         headers: apiHeaders(),
@@ -2096,11 +2250,26 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   function activeThread() {
     return threads.find(t => t.id === activeThreadId) || threads[0];
   }
-  function createThread(forceNew) {
+  function detachLocalStreamReaders() {
+    rejectPendingToolPrompts();
+    aborters.forEach(a => a.abort());
+    aborters = [];
+    activeRunInfo = null;
+    liveThinkTargets = [];
+    syncPromptInterjectHint();
+    sendBtn.style.display = '';
+    stopBtn.style.display = 'none';
+  }
+  function createThread(forceNew, skipCancel) {
     if (aborters.length) {
-      rejectPendingToolPrompts();
-      aborters.forEach(a => a.abort());
-      fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
+      // Switching away from a detached run never cancels it on the server (I2).
+      if (activeRunInfo || skipCancel) {
+        detachLocalStreamReaders();
+      } else {
+        rejectPendingToolPrompts();
+        aborters.forEach(a => a.abort());
+        fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
+      }
     }
     resetPromptImeState();
     const cur = threads.find(x => x.id === activeThreadId);
@@ -2110,7 +2279,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       promptEl.focus();
       return;
     }
-    const t = {id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), title: 'New Chat', messages: []};
+    const t = {id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), title: 'New Chat', messages: [], _runStatus: 'idle'};
     threads.unshift(t);
     activeThreadId = t.id;
     stickToBottom = true;
@@ -2129,12 +2298,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const title = document.createElement('span');
       title.className = 'thread-title';
       title.textContent = t.title;
+      let badgeEl = null;
+      if (t._runStatus === 'running') {
+        badgeEl = document.createElement('span');
+        badgeEl.className = 'thread-badge running';
+        badgeEl.textContent = 'Running';
+      } else if (t._runStatus === 'waiting_approval') {
+        badgeEl = document.createElement('span');
+        badgeEl.className = 'thread-badge waiting';
+        badgeEl.textContent = 'Approval';
+      }
       title.onclick = () => {
+        if (activeThreadId !== t.id && aborters.length) {
+          detachLocalStreamReaders();
+        }
         activeThreadId = t.id;
         stickToBottom = true;
         renderThreads();
         renderMessages();
-        if (t._lazy) ensureThreadLoaded(t);
+        if (t._lazy || t._runStatus === 'running' || t._runStatus === 'waiting_approval') {
+          ensureThreadLoaded(t, true);
+        }
       };
       const del = document.createElement('button');
       del.className = 'thread-del';
@@ -2155,6 +2339,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         else { if (activeThreadId === t.id) activeThreadId = threads[0].id; saveThreads(); renderThreads(); renderMessages(); }
       };
       el.appendChild(title);
+      if (badgeEl) el.appendChild(badgeEl);
       el.appendChild(del);
       list.appendChild(el);
     });
@@ -2774,21 +2959,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           appBtn.textContent = 'Approve';
           appBtn.onclick = () => {
             const p = pendingToolPrompts.get(m.promptId);
-            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: true, always: false}); }
+            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: true, always: false}); return; }
+            const cur = activeThread();
+            if (cur) fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(cur.id)) + '/runs/approve', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({tool_call_id: m.tool_call_id || '', approved: true})}).catch(() => {});
           };
           const alwaysBtn = document.createElement('button');
           alwaysBtn.className = 'sm';
           alwaysBtn.textContent = 'Always Allow (this chat)';
           alwaysBtn.onclick = () => {
             const p = pendingToolPrompts.get(m.promptId);
-            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: true, always: true}); }
+            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: true, always: true}); return; }
+            const cur = activeThread();
+            if (cur) fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(cur.id)) + '/runs/approve', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({tool_call_id: m.tool_call_id || '', approved: true})}).catch(() => {});
           };
           const denyBtn = document.createElement('button');
           denyBtn.className = 'sm danger';
           denyBtn.textContent = 'Deny';
           denyBtn.onclick = () => {
             const p = pendingToolPrompts.get(m.promptId);
-            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: false, always: false}); }
+            if (p) { pendingToolPrompts.delete(m.promptId); p.resolve({approved: false, always: false}); return; }
+            const cur = activeThread();
+            if (cur) fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(cur.id)) + '/runs/approve', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({tool_call_id: m.tool_call_id || '', approved: false})}).catch(() => {});
           };
           bar.appendChild(msgSpan);
           bar.appendChild(appBtn);
@@ -3627,9 +3818,67 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         if (serverToolsReady) { try { await serverToolsReady; } catch (_) {} }
         const model = modelSelect.value || 'default';
         const maxSteps = toolPrefs.enabled ? Math.min(40, Math.max(1, toolPrefs.maxSteps || 16)) : 1;
-        for (let step = 0; step < maxSteps; step++) {
+        const {apiTools, byName} = collectActiveTools();
+        const hasClientOnlyTools = toolPrefs.enabled && Array.from(byName.values()).some(r => r && (r.kind === 'browser' || r.kind === 'desktop'));
+        let usedDetached = false;
+        if (!hasClientOnlyTools && !activeLiveFusion) {
+          const sid = safeSessionId(th.id);
+          const enabledTools = [];
+          const toolPolicies = {};
+          if (toolPrefs.enabled) {
+            byName.forEach((reg, tname) => {
+              enabledTools.push(tname);
+              toolPolicies[tname] = (sessionApprovals[th.id] && sessionApprovals[th.id].has(tname)) ? 'auto' : (reg.policy || 'ask');
+            });
+          }
+          const tv = parseFloat($('tempInput').value);
+          const rp = parseFloat($('repPenInput').value);
+          const pp = parseFloat($('presPenInput').value);
+          const mv = parseInt($('maxTokInput').value, 10);
+          const tb = parseInt($('thinkBudget').value, 10);
+          const runPayload = {
+            title: th.title || 'Chat',
+            model,
+            system_prompt: ($('sysPrompt') && $('sysPrompt').value) ? $('sysPrompt').value.trim() : '',
+            messages: serializeSessionMessages(th.messages),
+            temperature: Number.isFinite(tv) ? tv : 0.7,
+            max_tokens: (Number.isFinite(mv) && mv > 0) ? mv : 2048,
+            tools_enabled: !!(toolPrefs.enabled && apiTools.length),
+            enabled_tools: enabledTools,
+            tool_policies: toolPolicies,
+            max_tool_steps: maxSteps
+          };
+          if ((repPenUserEdited && Number.isFinite(rp) && rp >= 1.0) || (Number.isFinite(rp) && rp > 1.0)) runPayload.repeat_penalty = rp;
+          if ((presPenUserEdited && Number.isFinite(pp) && pp >= 0.0) || (Number.isFinite(pp) && pp > 0.0)) runPayload.presence_penalty = pp;
+          if (!Number.isNaN(tb) && tb >= 0) runPayload.reasoning_budget_tokens = tb;
+          if (tb !== 0) runPayload.answer_room = true;
+          if ($('autoCompactChk') && $('autoCompactChk').checked) {
+            runPayload.x_auto_compact = true;
+            runPayload.x_compaction_reasoning_effort = $('compactEffortSel') ? $('compactEffortSel').value : 'off';
+          }
+          if ($('softThinkChk') && $('softThinkChk').checked) runPayload.soft_thinking = true;
+          if ($('verifyCodeChk') && $('verifyCodeChk').checked) runPayload.verify_code = true;
+          try {
+            const rr = await fetch('/v1/sessions/' + encodeURIComponent(sid) + '/runs', {
+              method: 'POST', headers: apiHeaders(), body: JSON.stringify(runPayload)
+            });
+            if (rr.ok) {
+              const rj = await rr.json();
+              usedDetached = true;
+              await attachToSessionRun(th, rj.run_id || '');
+            } else if (rr.status === 409) {
+              const rj = await rr.json().catch(() => ({}));
+              usedDetached = true;
+              await attachToSessionRun(th, (rj.active_run && rj.active_run.run_id) || '');
+            } else if (rr.status !== 404) {
+              throw new Error('HTTP ' + rr.status + ' ' + await rr.text());
+            }
+          } catch (e) {
+            if (usedDetached) throw e;
+          }
+        }
+        if (!usedDetached) for (let step = 0; step < maxSteps; step++) {
           const apiMsgs = buildApiMessages(th);
-          const {apiTools, byName} = collectActiveTools();
           const toolsPayload = (toolPrefs.enabled && apiTools.length)
             ? {tools: apiTools, tool_choice: toolPrefs.toolChoice || 'auto'}
             : null;
@@ -3752,8 +4001,17 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   sendBtn.onclick = send;
   stopBtn.onclick = () => {
     rejectPendingToolPrompts();
+    const runSnap = activeRunInfo;
     aborters.forEach(a => a.abort());
-    fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
+    if (runSnap && runSnap.sessionId) {
+      fetch('/v1/sessions/' + encodeURIComponent(runSnap.sessionId) + '/runs/cancel', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({run_id: runSnap.runId || ''})
+      }).catch(() => {});
+    } else {
+      fetch('/v1/cancel', {method: 'POST', headers: apiHeaders()}).catch(() => {});
+    }
   };
   let imeComposing = false;
   let imeEnterDuringComp = false;
@@ -4843,7 +5101,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     });
     $('wizModelsDirInput').value = wizState.selectedDir || st.models_dir || '';
     syncVolSelection($('wizModelsDirInput').value);
-    const hasNativePicker = !!(window.phollamaDesktop && typeof window.phollamaDesktop.pickFolder === 'function');
+    const hasNativePicker = activeRemoteTarget === 'local' && !!(window.phollamaDesktop && typeof window.phollamaDesktop.pickFolder === 'function');
     $('wizPickFolderBtn').style.display = hasNativePicker ? '' : 'none';
     const hasLocal = (st.local_models || []).length > 0;
     const moveWrap = $('wizMoveExistingWrap');
@@ -5600,6 +5858,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
+      $('remoteModal').classList.remove('open');
       $('connectModal').classList.remove('open');
       $('modelsModal').classList.remove('open');
       $('toolsModal').classList.remove('open');
@@ -5770,9 +6029,383 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
+)HTML";
+    s += R"HTML(  async function attachToSessionRun(th, runId) {
+    const sid = safeSessionId(th.id);
+    const ac = new AbortController();
+    aborters = [ac];
+    activeRunInfo = {sessionId: sid, runId: runId || '', entry: null};
+    th._runStatus = 'running';
+    th._activeRunId = runId || '';
+    sendBtn.style.display = 'none';
+    stopBtn.style.display = '';
+    renderThreads();
+    try {
+      const qs = '?after_seq=0' + (runId ? ('&run_id=' + encodeURIComponent(runId)) : '');
+      const res = await fetch('/v1/sessions/' + encodeURIComponent(sid) + '/events' + qs, {
+        headers: apiHeaders(),
+        signal: ac.signal
+      });
+      if (!res.ok) return false;
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        let dirty = false;
+        for (const line of lines) {
+          const s = line.trim();
+          if (!s.startsWith('data:')) continue;
+          const d = s.slice(5).trim();
+          if (d === '[DONE]') continue;
+          let ev = null;
+          try { ev = JSON.parse(d); } catch (_) { continue; }
+          if (!ev || typeof ev !== 'object') continue;
+          if (ev.run_id && activeRunInfo) activeRunInfo.runId = ev.run_id;
+          const t = ev.type;
+          if (t === 'snapshot') {
+            if (Array.isArray(ev.messages)) th.messages = ev.messages;
+            if (ev.run && ev.run.status) th._runStatus = ev.run.status;
+            const last = th.messages[th.messages.length - 1];
+            if (last && last.role === 'assistant') {
+              liveThinkTargets = [{requestId: last.requestId || (ev.run && ev.run.request_id) || '', inThink: Boolean(ev.run && ev.run.in_think), entry: last}];
+              syncPromptInterjectHint();
+            }
+            dirty = true;
+          } else if (t === 'step_started') {
+            const idx = ev.message_index;
+            const nm = {role: 'assistant', model: ev.model || '', content: '', reasoning: '', interjections: [], tool_calls: [], meta: 'Streaming…', requestId: ev.request_id || ''};
+            if (Number.isInteger(idx) && idx >= 0 && idx < th.messages.length) th.messages[idx] = nm;
+            else th.messages.push(nm);
+            liveThinkTargets = [{requestId: ev.request_id || '', inThink: !!ev.in_think, entry: nm}];
+            syncPromptInterjectHint();
+            dirty = true;
+          } else if (t === 'reasoning_delta') {
+            const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
+            if (m) { m.reasoning = (m.reasoning || '') + (ev.delta || ''); liveThinkTargets = [{requestId: m.requestId || '', inThink: true, entry: m}]; syncPromptInterjectHint(); dirty = true; }
+          } else if (t === 'content_delta') {
+            const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
+            if (m) { m.content = (m.content || '') + (ev.delta || ''); liveThinkTargets = [{requestId: m.requestId || '', inThink: false, entry: m}]; syncPromptInterjectHint(); dirty = true; }
+          } else if (t === 'assistant_done') {
+            const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
+            if (m) {
+              m.content = ev.content !== undefined ? ev.content : m.content;
+              m.reasoning = ev.reasoning !== undefined ? ev.reasoning : m.reasoning;
+              if (Array.isArray(ev.tool_calls)) m.tool_calls = ev.tool_calls;
+              if (ev.meta) m.meta = ev.meta;
+            }
+            liveThinkTargets = [];
+            syncPromptInterjectHint();
+            dirty = true;
+          } else if (t === 'tool_approval_required' || t === 'tool_start' || t === 'tool_done') {
+            const idx = ev.message_index;
+            const st = t === 'tool_approval_required' ? 'pending_approval' : (t === 'tool_start' ? 'running' : (ev.status || 'done'));
+            if (t === 'tool_approval_required') th._runStatus = 'waiting_approval';
+            else th._runStatus = 'running';
+            const tm = (Number.isInteger(idx) && th.messages[idx] && th.messages[idx].role === 'tool') ? th.messages[idx] : {role: 'tool', tool_call_id: ev.tool_call_id || '', name: ev.name || '', arguments: ev.arguments || '{}', content: '', status: st, meta: ''};
+            tm.status = st;
+            if (ev.content !== undefined) tm.content = ev.content;
+            if (ev.meta !== undefined) tm.meta = ev.meta;
+            if (Number.isInteger(idx) && idx >= 0 && idx < th.messages.length) th.messages[idx] = tm;
+            else th.messages.push(tm);
+            renderThreads();
+            dirty = true;
+          } else if (t === 'run_finished') {
+            th._runStatus = 'idle';
+            th._activeRunId = '';
+            liveThinkTargets = [];
+            syncPromptInterjectHint();
+            dirty = true;
+          }
+        }
+        if (dirty && activeThreadId === th.id) renderMessages(true);
+      }
+      return true;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return true;
+      return false;
+    } finally {
+      if (activeRunInfo && activeRunInfo.sessionId === sid) {
+        activeRunInfo = null;
+        aborters = [];
+        liveThinkTargets = [];
+        syncPromptInterjectHint();
+        sendBtn.style.display = '';
+        stopBtn.style.display = 'none';
+      }
+      renderThreads();
+      if (activeThreadId === th.id) renderMessages();
+      try { localStorage.setItem(currentStorageKey(), JSON.stringify(threads)); } catch (_) {}
+      pollTelemetry();
+    }
+  }
+
+)HTML";
+    s += R"HTML(  function updateRemoteUi(info) {
+    if (!info || typeof info !== 'object') return;
+    const prevTarget = lastConnectedRemoteTarget;
+    activeRemoteTarget = info.active_target || 'local';
+    activeRemoteState = info.state || 'local';
+    const dot = $('remoteDot');
+    const lbl = $('remoteBtnLabel');
+    if (dot) {
+      dot.className = 'remote-dot';
+      if (activeRemoteTarget !== 'local') {
+        if (activeRemoteState === 'connected') dot.classList.add('connected');
+        else if (activeRemoteState === 'error') dot.classList.add('error');
+        else dot.classList.add('busy');
+      }
+    }
+    if (lbl) lbl.textContent = activeRemoteTarget === 'local' ? 'Local' : ('SSH: ' + activeRemoteTarget);
+    const listEl = $('remoteHostsList');
+    if (listEl) {
+      listEl.innerHTML = '';
+      const makeCard = (name, sub, isActive, isLocal, hostObj, dotCls, pillText, pillCls, subErr) => {
+        const card = document.createElement('div');
+        card.className = 'remote-card' + (isActive ? ' active' : '');
+        card.dataset.remoteName = name;
+        const main = document.createElement('div');
+        main.className = 'remote-card-main';
+        const title = document.createElement('div');
+        title.className = 'remote-card-title';
+        const rdot = document.createElement('span');
+        rdot.className = 'remote-dot' + (dotCls ? (' ' + dotCls) : '');
+        title.appendChild(rdot);
+        const nameSpan = document.createElement('span');
+        nameSpan.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+        nameSpan.textContent = isLocal ? 'Local Machine' : name;
+        title.appendChild(nameSpan);
+        if (pillText) {
+          const pill = document.createElement('span');
+          pill.className = 'thread-badge' + (pillCls ? (' ' + pillCls) : '');
+          pill.textContent = pillText;
+          title.appendChild(pill);
+        }
+        const sb = document.createElement('div');
+        sb.className = 'remote-card-sub' + (subErr ? ' error' : '');
+        sb.textContent = sub;
+        sb.title = sub;
+        main.appendChild(title);
+        main.appendChild(sb);
+        const acts = document.createElement('div');
+        acts.className = 'remote-card-actions';
+        if (isLocal) {
+          if (!isActive) {
+            const sw = document.createElement('button');
+            sw.className = 'sm';
+            sw.type = 'button';
+            sw.dataset.remoteConnect = 'local';
+            sw.textContent = 'Use Local';
+            sw.onclick = () => selectRemoteTarget('local', false);
+            acts.appendChild(sw);
+          }
+        } else if (isActive) {
+          const db = document.createElement('button');
+          db.className = 'sm';
+          db.type = 'button';
+          db.dataset.remoteDisconnect = name;
+          db.title = 'Disconnect SSH tunnel (remote daemon keeps running)';
+          db.textContent = 'Disconnect';
+          db.onclick = () => disconnectRemote();
+          acts.appendChild(db);
+          const stopD = document.createElement('button');
+          stopD.className = 'sm danger';
+          stopD.type = 'button';
+          stopD.dataset.remoteStop = name;
+          stopD.textContent = 'Stop Remote';
+          stopD.onclick = () => stopRemoteDaemon(name);
+          acts.appendChild(stopD);
+        } else {
+          const sw = document.createElement('button');
+          sw.className = 'sm primary';
+          sw.type = 'button';
+          sw.dataset.remoteConnect = name;
+          sw.textContent = 'Connect';
+          sw.onclick = () => selectRemoteTarget(name, hostObj && hostObj.auto_bootstrap !== false);
+          acts.appendChild(sw);
+          const rm = document.createElement('button');
+          rm.className = 'sm';
+          rm.type = 'button';
+          rm.dataset.remoteRemove = name;
+          rm.textContent = 'Remove';
+          rm.onclick = () => removeRemoteHost(name);
+          acts.appendChild(rm);
+        }
+        card.appendChild(main);
+        card.appendChild(acts);
+        return card;
+      };
+      const localActive = (activeRemoteTarget === 'local');
+      listEl.appendChild(makeCard('local', 'Built-in local Phollama server', localActive, true, null,
+        localActive ? 'connected' : '', localActive ? 'Active' : '', 'running', false));
+      const rems = Array.isArray(info.remotes) ? info.remotes : [];
+      rems.forEach(r => {
+        const isAct = (activeRemoteTarget === r.name);
+        const addr = (r.user ? (r.user + '@') : '') + r.host + (r.ssh_port ? (':' + r.ssh_port) : '');
+        const rport = info.remote_daemon_port || r.remote_port || 11435;
+        let sub = addr + ' · port ' + (r.remote_port || 11435);
+        let dotCls = '';
+        let pillText = '';
+        let pillCls = '';
+        let subErr = false;
+        if (isAct) {
+          if (activeRemoteState === 'connected') {
+            dotCls = 'connected';
+            pillText = 'Connected';
+            pillCls = 'running';
+            const plat = (info.remote_os && info.remote_arch) ? (' · ' + info.remote_os + '/' + info.remote_arch) : '';
+            sub = addr + plat + ' · port ' + rport;
+          } else if (activeRemoteState === 'error') {
+            dotCls = 'error';
+            pillText = 'Error';
+            subErr = true;
+            sub = addr + ' · ' + (info.last_error || 'Connection failed');
+          } else {
+            dotCls = 'busy';
+            pillText = 'Connecting...';
+            pillCls = 'waiting';
+            sub = addr + ' · ' + (info.step_label || activeRemoteState);
+          }
+        }
+        listEl.appendChild(makeCard(r.name, sub, isAct, false, r, dotCls, pillText, pillCls, subErr));
+      });
+      if (rems.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'remote-empty';
+        const msg = document.createElement('div');
+        msg.textContent = 'No remote SSH hosts configured yet.';
+        const addBtn = document.createElement('button');
+        addBtn.className = 'sm primary';
+        addBtn.type = 'button';
+        addBtn.textContent = 'Add SSH Host';
+        addBtn.onclick = () => switchRemoteTab('add');
+        empty.appendChild(msg);
+        empty.appendChild(addBtn);
+        listEl.appendChild(empty);
+      }
+    }
+    if (pendingModalAutoClose && activeRemoteTarget !== 'local' && activeRemoteState === 'connected') {
+      pendingModalAutoClose = false;
+      showToast('Connected to ' + activeRemoteTarget, 'ok');
+      if (remoteAutoCloseTimer) clearTimeout(remoteAutoCloseTimer);
+      remoteAutoCloseTimer = setTimeout(() => {
+        remoteAutoCloseTimer = null;
+        if ($('remoteModal')) $('remoteModal').classList.remove('open');
+      }, 450);
+    } else if (activeRemoteState === 'error') {
+      pendingModalAutoClose = false;
+    }
+    const busy = activeRemoteTarget !== 'local' && (activeRemoteState === 'connecting' || activeRemoteState === 'bootstrapping' || activeRemoteState === 'starting_daemon' || activeRemoteState === 'opening_tunnel' || activeRemoteState === 'reconnecting');
+    if (busy && !remotePollTimer) {
+      remotePollTimer = setInterval(refreshRemotes, 600);
+    } else if (!busy && remotePollTimer) {
+      clearInterval(remotePollTimer);
+      remotePollTimer = null;
+    }
+    const effectiveNow = (activeRemoteTarget === 'local') ? 'local' : (activeRemoteState === 'connected' ? activeRemoteTarget : lastConnectedRemoteTarget);
+    if (effectiveNow !== prevTarget) {
+      lastConnectedRemoteTarget = effectiveNow;
+      detachLocalStreamReaders();
+      loadThreads();
+      refreshModels();
+      serverToolsReady = refreshServerTools();
+      pollTelemetry();
+    }
+  }
+
+  async function refreshRemotes() {
+    try {
+      const r = await fetch('/v1/remotes', {headers: apiHeaders()});
+      if (!r.ok) return;
+      updateRemoteUi(await r.json());
+    } catch (_) {}
+  }
+  async function selectRemoteTarget(target, autoBootstrap) {
+    detachLocalStreamReaders();
+    pendingModalAutoClose = (target !== 'local');
+    if (remoteAutoCloseTimer) { clearTimeout(remoteAutoCloseTimer); remoteAutoCloseTimer = null; }
+    const r = await fetch('/v1/remotes/select', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({target, auto_bootstrap: autoBootstrap !== false})});
+    if (r.ok) updateRemoteUi(await r.json());
+    else { pendingModalAutoClose = false; showToast('Failed to switch target: ' + await r.text(), 'err'); }
+  }
+  async function disconnectRemote() {
+    detachLocalStreamReaders();
+    pendingModalAutoClose = false;
+    if (remoteAutoCloseTimer) { clearTimeout(remoteAutoCloseTimer); remoteAutoCloseTimer = null; }
+    const r = await fetch('/v1/remotes/disconnect', {method: 'POST', headers: apiHeaders()});
+    if (r.ok) updateRemoteUi(await r.json());
+  }
+  async function stopRemoteDaemon(name) {
+    const r = await fetch('/v1/remotes/stop-daemon', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({name})});
+    if (r.ok) { showToast('Stopped remote daemon on ' + name, 'ok'); updateRemoteUi(await r.json()); }
+    else showToast('Stop daemon failed: ' + await r.text(), 'err');
+  }
+  async function removeRemoteHost(name) {
+    const r = await fetch('/v1/remotes/' + encodeURIComponent(name), {method: 'DELETE', headers: apiHeaders()});
+    if (r.ok) updateRemoteUi(await r.json());
+  }
+  function switchRemoteTab(tab) {
+    const isAdd = (tab === 'add');
+    if ($('remTabHosts')) $('remTabHosts').classList.toggle('active-tab', !isAdd);
+    if ($('remTabAdd')) $('remTabAdd').classList.toggle('active-tab', isAdd);
+    if ($('remPanelHosts')) $('remPanelHosts').classList.toggle('active', !isAdd);
+    if ($('remPanelAdd')) $('remPanelAdd').classList.toggle('active', isAdd);
+  }
+  if ($('remTabHosts')) $('remTabHosts').onclick = () => switchRemoteTab('hosts');
+  if ($('remTabAdd')) $('remTabAdd').onclick = () => switchRemoteTab('add');
+  if ($('remoteBtn')) $('remoteBtn').onclick = () => {
+    switchRemoteTab('hosts');
+    $('remoteModal').classList.add('open');
+    refreshRemotes();
+  };
+  if ($('closeRemoteBtn')) $('closeRemoteBtn').onclick = () => $('remoteModal').classList.remove('open');
+  if ($('remoteModal')) $('remoteModal').onclick = e => { if (e.target === $('remoteModal')) $('remoteModal').classList.remove('open'); };
+  async function saveRemoteHostFromForm(connectAfter) {
+    const name = ($('remNameInput').value || '').trim();
+    const rawHost = ($('remHostInput').value || '').trim();
+    if (!name || !rawHost) { showToast('Enter both Name and SSH Target.', 'warn'); return; }
+    let user = '', host = rawHost, ssh_port = 0;
+    const at = host.lastIndexOf('@');
+    if (at > 0) { user = host.slice(0, at); host = host.slice(at + 1); }
+    const col = host.lastIndexOf(':');
+    if (col > 0 && /^\d+$/.test(host.slice(col + 1))) { ssh_port = parseInt(host.slice(col + 1), 10); host = host.slice(0, col); }
+    const payload = {
+      name, host, user, ssh_port,
+      identity_file: ($('remIdentityInput').value || '').trim(),
+      ssh_config_file: ($('remConfigInput').value || '').trim(),
+      remote_workdir: ($('remWorkdirInput').value || '').trim(),
+      remote_port: parseInt($('remPortInput').value || '11435', 10) || 11435,
+      auto_bootstrap: !!$('remBootstrapChk').checked
+    };
+    const r = await fetch('/v1/remotes', {method: 'POST', headers: apiHeaders(), body: JSON.stringify(payload)});
+    if (r.ok) {
+      $('remNameInput').value = '';
+      $('remHostInput').value = '';
+      $('remIdentityInput').value = '';
+      $('remConfigInput').value = '';
+      $('remWorkdirInput').value = '';
+      $('remPortInput').value = '11435';
+      showToast('Saved SSH host ' + name, 'ok');
+      updateRemoteUi(await r.json());
+      switchRemoteTab('hosts');
+      if (connectAfter) {
+        await selectRemoteTarget(name, payload.auto_bootstrap);
+      }
+    } else {
+      showToast('Invalid host: ' + await r.text(), 'err');
+    }
+  }
+  if ($('remAddBtn')) $('remAddBtn').onclick = () => saveRemoteHostFromForm(false);
+  if ($('remSaveConnectBtn')) $('remSaveConnectBtn').onclick = () => saveRemoteHostFromForm(true);
+
   loadUiPrefs();
   loadToolState();
   initCalcSandbox();
+  refreshRemotes();
   loadThreads();
   updateToolsHud();
   refreshModels();

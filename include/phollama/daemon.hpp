@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace phollama {
 
@@ -26,9 +27,23 @@ void remove_daemon_state();
 bool is_process_alive(int64_t pid);
 
 // Wait until the daemon's /health endpoint responds 200 OK or timeout expires.
-bool wait_for_daemon_ready(const DaemonState& st, uint32_t timeout_ms = 15000);
+// Returns false immediately if st.pid > 0 and the process exits.
+bool wait_for_daemon_ready(const DaemonState& st, uint32_t timeout_ms = 60000);
 
-// CLI entrypoints: `Phollama status [--json]` and `Phollama stop [--timeout-ms N]`.
+// Pure helper (exposed for cross-platform unit tests): rebuild Windows CreateProcessW
+// command line excluding --daemon / --tui and appending --daemon-child.
+std::string build_windows_daemon_cmdline(const std::vector<std::string>& args);
+
+// Spawn a detached background Phollama serve child process on Windows.
+bool spawn_windows_detached_daemon(int argc, char** argv, const std::string& log_path,
+                                   int64_t& out_pid, std::string& err_out);
+
+// Spawn a detached background Phollama serve child process on POSIX via fork + setsid + execv
+// so macOS Metal/XPC services start in a clean Mach task context.
+bool spawn_posix_detached_daemon(int argc, char** argv, const std::string& log_path,
+                                 int64_t& out_pid, std::string& err_out);
+
+// CLI entrypoints: `Phollama status [--json] [--include-auth]` and `Phollama stop [--timeout-ms N]`.
 int run_status_cli(int argc, char** argv);
 int run_stop_cli(int argc, char** argv);
 
