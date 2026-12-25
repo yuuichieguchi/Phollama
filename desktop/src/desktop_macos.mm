@@ -4,19 +4,12 @@
 #include "server_launcher.hpp"
 #include "phollama/computer_use.hpp"
 #include "phollama/storage_config.hpp"
+#include "phollama/version.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <string>
-
-#ifndef PHOLLAMA_VERSION
-#define PHOLLAMA_VERSION "0.0.0"
-#endif
-
-#ifndef PHOLLAMA_GIT_SHA
-#define PHOLLAMA_GIT_SHA "unknown"
-#endif
 
 static NSString* const kBridgeName = @"phollamaBridge";
 static NSString* const kRepoURL = @"https://github.com/yuuichieguchi/Phollama";
@@ -149,11 +142,13 @@ static NSString* bridge_js_source() {
     if ([v isKindOfClass:[NSString class]] && v.length > 0) {
         return v;
     }
-    return @PHOLLAMA_VERSION;
+    const std::string_view ver = phollama::version_string();
+    return [[NSString alloc] initWithBytes:ver.data() length:ver.size() encoding:NSUTF8StringEncoding];
 }
 
 - (NSString*)currentBuildSHA {
-    NSString* sha = @PHOLLAMA_GIT_SHA;
+    const std::string_view sha_sv = phollama::git_sha_string();
+    NSString* sha = [[NSString alloc] initWithBytes:sha_sv.data() length:sha_sv.size() encoding:NSUTF8StringEncoding];
     if (sha.length > 0 && ![sha isEqualToString:@"unknown"]) {
         return sha;
     }

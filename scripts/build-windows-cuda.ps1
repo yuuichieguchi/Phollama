@@ -53,55 +53,66 @@ $curlBuild = Join-Path $buildAbs 'curl-build'
 $depsDir = Join-Path $buildAbs 'deps'
 $appDir = Join-Path $buildAbs 'app'
 
-if (-not (Test-Path $curlArchive)) {
-    Write-Host "==> Downloading curl-$curlVersion.tar.xz..."
-    Invoke-WebRequest -UseBasicParsing -Uri "https://curl.se/download/curl-$curlVersion.tar.xz" -OutFile "$curlArchive.part"
-    Move-Item -Force -LiteralPath "$curlArchive.part" -Destination $curlArchive
-}
+$curlConfig = Join-Path $depsDir 'lib\cmake\CURL\CURLConfig.cmake'
+$curlLib = Join-Path $depsDir 'lib\libcurl.lib'
+$depsLicense = Join-Path $depsDir 'LICENSE-curl'
+$outLicense = Join-Path $buildAbs 'LICENSE-curl'
 
-$actualHash = (Get-FileHash -LiteralPath $curlArchive -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actualHash -ne $curlSha256) {
-    throw "SHA-256 mismatch for curl-$curlVersion.tar.xz (expected $curlSha256, got $actualHash)"
-}
-
-if (-not (Test-Path $curlSrc)) {
-    Write-Host "==> Extracting curl-$curlVersion.tar.xz..."
-    Push-Location $buildAbs
-    try {
-        & cmake -E tar xf $curlArchive
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to extract curl source archive.' }
-    } finally {
-        Pop-Location
+if ((Test-Path -LiteralPath $curlConfig) -and (Test-Path -LiteralPath $curlLib) -and (Test-Path -LiteralPath $depsLicense)) {
+    Write-Host "==> Reusing cached static libcurl $curlVersion from $depsDir..."
+    Copy-Item -Force -LiteralPath $depsLicense -Destination $outLicense
+} else {
+    if (-not (Test-Path $curlArchive)) {
+        Write-Host "==> Downloading curl-$curlVersion.tar.xz..."
+        Invoke-WebRequest -UseBasicParsing -Uri "https://curl.se/download/curl-$curlVersion.tar.xz" -OutFile "$curlArchive.part"
+        Move-Item -Force -LiteralPath "$curlArchive.part" -Destination $curlArchive
     }
+
+    $actualHash = (Get-FileHash -LiteralPath $curlArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $curlSha256) {
+        throw "SHA-256 mismatch for curl-$curlVersion.tar.xz (expected $curlSha256, got $actualHash)"
+    }
+
+    if (-not (Test-Path $curlSrc)) {
+        Write-Host "==> Extracting curl-$curlVersion.tar.xz..."
+        Push-Location $buildAbs
+        try {
+            & cmake -E tar xf $curlArchive
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to extract curl source archive.' }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    Write-Host "==> Building static libcurl (Schannel, MSVC)..."
+    & cmake -S $curlSrc -B $curlBuild -G Ninja `
+        -DCMAKE_BUILD_TYPE=Release `
+        "-DCMAKE_INSTALL_PREFIX=$depsDir" `
+        -DBUILD_SHARED_LIBS=OFF `
+        -DBUILD_CURL_EXE=OFF `
+        -DBUILD_TESTING=OFF `
+        -DCURL_USE_SCHANNEL=ON `
+        -DCURL_USE_OPENSSL=OFF `
+        -DCURL_DISABLE_LDAP=ON `
+        -DCURL_DISABLE_LDAPS=ON `
+        -DCURL_USE_LIBPSL=OFF `
+        -DCURL_USE_LIBSSH2=OFF `
+        -DCURL_ZLIB=OFF `
+        -DCURL_BROTLI=OFF `
+        -DCURL_ZSTD=OFF `
+        -DUSE_NGHTTP2=OFF `
+        -DCURL_USE_LIBIDN2=OFF `
+        -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON `
+        -DBUILD_LIBCURL_DOCS=OFF `
+        -DBUILD_MISC_DOCS=OFF
+    if ($LASTEXITCODE -ne 0) { throw 'libcurl CMake configure failed.' }
+
+    & cmake --build $curlBuild --target install --parallel $Jobs
+    if ($LASTEXITCODE -ne 0) { throw 'libcurl build failed.' }
+
+    Copy-Item -Force -LiteralPath (Join-Path $curlSrc 'COPYING') -Destination $depsLicense
+    Copy-Item -Force -LiteralPath $depsLicense -Destination $outLicense
 }
-
-Write-Host "==> Building static libcurl (Schannel, MSVC)..."
-& cmake -S $curlSrc -B $curlBuild -G Ninja `
-    -DCMAKE_BUILD_TYPE=Release `
-    "-DCMAKE_INSTALL_PREFIX=$depsDir" `
-    -DBUILD_SHARED_LIBS=OFF `
-    -DBUILD_CURL_EXE=OFF `
-    -DBUILD_TESTING=OFF `
-    -DCURL_USE_SCHANNEL=ON `
-    -DCURL_USE_OPENSSL=OFF `
-    -DCURL_DISABLE_LDAP=ON `
-    -DCURL_DISABLE_LDAPS=ON `
-    -DCURL_USE_LIBPSL=OFF `
-    -DCURL_USE_LIBSSH2=OFF `
-    -DCURL_ZLIB=OFF `
-    -DCURL_BROTLI=OFF `
-    -DCURL_ZSTD=OFF `
-    -DUSE_NGHTTP2=OFF `
-    -DCURL_USE_LIBIDN2=OFF `
-    -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON `
-    -DBUILD_LIBCURL_DOCS=OFF `
-    -DBUILD_MISC_DOCS=OFF
-if ($LASTEXITCODE -ne 0) { throw 'libcurl CMake configure failed.' }
-
-& cmake --build $curlBuild --target install --parallel $Jobs
-if ($LASTEXITCODE -ne 0) { throw 'libcurl build failed.' }
-
-Copy-Item -Force -LiteralPath (Join-Path $curlSrc 'COPYING') -Destination (Join-Path $buildAbs 'LICENSE-curl')
 
 if (-not $CudaArchs) {
     $nvccVerText = (& nvcc --version 2>$null | Out-String)

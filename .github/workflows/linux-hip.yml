@@ -64,11 +64,11 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3 ccache hipblas-dev rocblas-dev
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.expected_sha }}
           submodules: recursive
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: Configure git safe directory
         run: git config --global --add safe.directory '*'
@@ -99,7 +99,7 @@ jobs:
           ./scripts/package-linux-hip.sh
           file build/linux-hip/Phollama | grep -qE 'ELF 64-bit LSB.*x86-64'
       - name: Upload HIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phollama-linux-x86_64-hip
           path: dist/Phollama-*-linux-x86_64-hip.tar.gz*
@@ -113,7 +113,7 @@ jobs:
       contents: write
     steps:
       - name: Download built artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: phollama-linux-x86_64-hip
           path: dist

@@ -61,11 +61,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.expected_sha }}
           submodules: recursive
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Verify checked-out commit SHA
@@ -79,7 +79,15 @@ jobs:
             throw "Checked-out SHA '$actual' does not match expected '$($env:EXPECTED_SHA)'."
           }
 
+      - name: Cache CUDA 12.4 Toolkit
+        id: cache-cuda
+        uses: actions/cache@v6
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4
+          key: windows-x64-cuda-12.4.131-v1
+
       - name: Install CUDA 12.4 Toolkit
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -114,11 +122,21 @@ jobs:
             if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $name (exit $LASTEXITCODE)" }
             $global:LASTEXITCODE = 0
           }
+          Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Configure CUDA 12.4 environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaDir = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4'
+          $nvccPath = Join-Path $cudaDir 'bin\nvcc.exe'
+          if (-not (Test-Path -LiteralPath $nvccPath)) {
+            throw "Expected CUDA compiler missing: $nvccPath"
+          }
           "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "$cudaDir\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CUDA_PATH_V12_4=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Install Ninja and NSIS
         run: choco install ninja nsis -y --no-progress
@@ -128,6 +146,12 @@ jobs:
         with:
           key: windows-x86_64-cuda-12.4
           max-size: 2G
+
+      - name: Cache static libcurl 8.24.0
+        uses: actions/cache@v6
+        with:
+          path: build/windows-cuda/deps
+          key: windows-cuda-libcurl-8.24.0-msvc-schannel-v1
 
       - name: Build and package Windows x86-64 CUDA
         shell: cmd
@@ -156,7 +180,7 @@ jobs:
           }
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64-cuda
           path: |
@@ -174,7 +198,7 @@ jobs:
       contents: write
     steps:
       - name: Download built artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-x86_64-cuda
           path: dist

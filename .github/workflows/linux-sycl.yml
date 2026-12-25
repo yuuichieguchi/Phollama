@@ -23,11 +23,17 @@ on:
         required: false
         default: ""
         type: string
+      sycl_image:
+        description: "Optional prebuilt SYCL builder Docker image override"
+        required: false
+        default: ""
+        type: string
   release:
     types: [published]
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   check:
@@ -62,12 +68,88 @@ jobs:
       LEVEL_ZERO_VERSION: "1.34.0"
       LEVEL_ZERO_UBUNTU_VERSION: "u24.04"
     steps:
-      - name: Install dependencies
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.expected_sha }}
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify checked-out commit SHA
+        if: inputs.expected_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "ERROR: Checked-out SHA '${ACTUAL_SHA}' does not match expected '${EXPECTED_SHA}'." >&2
+            exit 1
+          fi
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x86_64-sycl-oneapi-2026.2
+          max-size: 2G
+      - name: Pull prebuilt SYCL builder image
+        id: sycl-image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SYCL_IMAGE: ${{ inputs.sycl_image }}
+        run: |
+          set -euo pipefail
+          IMAGE="${INPUT_SYCL_IMAGE:-ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/phollama-sycl-builder:2026.2}"
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
+          if docker pull "${IMAGE}"; then
+            echo "Using prebuilt SYCL builder image: ${IMAGE}"
+            echo "use_docker=true" >> "${GITHUB_OUTPUT}"
+            echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::Could not pull ${IMAGE}; falling back to on-runner Intel oneAPI installation."
+            echo "use_docker=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Build SYCL binary (prebuilt Docker image)
+        if: steps.sycl-image.outputs.use_docker == 'true'
+        shell: bash
+        env:
+          SYCL_IMAGE: ${{ steps.sycl-image.outputs.image }}
+          PHOLLAMA_SYCL_DEVICE_ARCH: ${{ inputs.sycl_device_arch }}
+        run: |
+          set -euo pipefail
+          HOST_CCACHE_DIR="$(ccache -k cache_dir 2>/dev/null || echo "${CCACHE_DIR:-${HOME}/.cache/ccache}")"
+          mkdir -p "${HOST_CCACHE_DIR}"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CCACHE_DIR=/ccache \
+            -e PHOLLAMA_SYCL_DEVICE_ARCH="${PHOLLAMA_SYCL_DEVICE_ARCH:-}" \
+            -v "${PWD}:/work" \
+            -v "${HOST_CCACHE_DIR}:/ccache" \
+            -w /work \
+            "${SYCL_IMAGE}" \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory "*"
+              test -f /opt/intel/oneapi/setvars.sh || { echo "ERROR: /opt/intel/oneapi/setvars.sh not found." >&2; exit 1; }
+              set +u
+              source /opt/intel/oneapi/setvars.sh --force
+              set -u
+              chmod +x scripts/build-linux-sycl.sh scripts/package-linux-sycl.sh
+              ./scripts/build-linux-sycl.sh
+              grep -q "^GGML_SYCL_DNN:BOOL=ON$" build/linux-sycl/CMakeCache.txt
+              build/linux-sycl/Phollama --version
+              ldd build/linux-sycl/Phollama || true
+              ./scripts/package-linux-sycl.sh
+              file build/linux-sycl/Phollama | grep -qE "ELF 64-bit LSB.*x86-64"
+            '
+      - name: Install dependencies (on-runner fallback)
+        if: steps.sycl-image.outputs.use_docker != 'true'
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git build-essential cmake ninja-build pkg-config libcurl4-openssl-dev libssl-dev file python3 wget
-      - name: Install Intel oneAPI, GPU oneDNN, and Level Zero SDK
+          sudo apt-get install -y --no-install-recommends git build-essential cmake ninja-build pkg-config libcurl4-openssl-dev libssl-dev file python3 wget ccache
+      - name: Install Intel oneAPI, GPU oneDNN, and Level Zero SDK (on-runner fallback)
+        if: steps.sycl-image.outputs.use_docker != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -84,24 +166,8 @@ jobs:
           wget -q "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze-dev_${LEVEL_ZERO_VERSION}%2B${LEVEL_ZERO_UBUNTU_VERSION}_amd64.deb" -O libze-dev.deb
           sudo apt-get install -y ./libze1.deb ./libze-dev.deb
           rm -f libze1.deb libze-dev.deb
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.expected_sha }}
-          submodules: recursive
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify checked-out commit SHA
-        if: inputs.expected_sha != ''
-        env:
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-        run: |
-          ACTUAL_SHA="$(git rev-parse HEAD)"
-          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
-            echo "ERROR: Checked-out SHA '${ACTUAL_SHA}' does not match expected '${EXPECTED_SHA}'." >&2
-            exit 1
-          fi
-      - name: Build SYCL binary
+      - name: Build SYCL binary (on-runner fallback)
+        if: steps.sycl-image.outputs.use_docker != 'true'
         shell: bash
         env:
           PHOLLAMA_SYCL_DEVICE_ARCH: ${{ inputs.sycl_device_arch }}
@@ -119,7 +185,7 @@ jobs:
           ./scripts/package-linux-sycl.sh
           file build/linux-sycl/Phollama | grep -qE 'ELF 64-bit LSB.*x86-64'
       - name: Upload SYCL artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phollama-linux-x86_64-sycl
           path: dist/Phollama-*-linux-x86_64-sycl.tar.gz*
@@ -133,7 +199,7 @@ jobs:
       contents: write
     steps:
       - name: Download built artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: phollama-linux-x86_64-sycl
           path: dist

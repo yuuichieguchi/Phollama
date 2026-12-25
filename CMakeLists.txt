@@ -38,15 +38,25 @@ option(PHOLLAMA_BUILD_DESKTOP "Build native PhollamaDesktop WebView shell (WKWeb
 
 find_package(Threads REQUIRED)
 
+add_library(phollama_version STATIC
+    src/version.cpp
+)
+target_include_directories(phollama_version PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(phollama_version PRIVATE
+    PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
+    PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
+)
+if(MSVC)
+    target_compile_options(phollama_version PRIVATE /W3 /utf-8)
+else()
+    target_compile_options(phollama_version PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_library(phollama_computer_use STATIC
     src/computer_use.cpp
 )
 target_include_directories(phollama_computer_use PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(phollama_computer_use PUBLIC Threads::Threads)
-target_compile_definitions(phollama_computer_use PUBLIC
-    PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
-    PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
-)
+target_link_libraries(phollama_computer_use PUBLIC Threads::Threads phollama_version)
 if(APPLE)
     target_sources(phollama_computer_use PRIVATE src/computer_use_macos.mm)
     set_source_files_properties(src/computer_use_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -128,10 +138,6 @@ add_library(phollama_core STATIC
 
 target_include_directories(phollama_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(phollama_core PUBLIC Threads::Threads phollama_computer_use)
-target_compile_definitions(phollama_core PUBLIC
-    PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
-    PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
-)
 if(MSVC)
     target_compile_options(phollama_core PRIVATE /W3 /utf-8 /bigobj /wd4244 /wd4267 /wd4996)
 else()
@@ -250,6 +256,7 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
     endif()
     if(PHOLLAMA_ENABLE_HIP)
         set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        set_target_properties(phollama_version PROPERTIES POSITION_INDEPENDENT_CODE ON)
         set_target_properties(phollama_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
         set_target_properties(phollama_computer_use PROPERTIES POSITION_INDEPENDENT_CODE ON)
         set(GGML_HIP ON CACHE BOOL "" FORCE)
@@ -342,10 +349,6 @@ if(PHOLLAMA_BUILD_DESKTOP)
             ${PHOLLAMA_DESKTOP_COMMON}
         )
         target_include_directories(PhollamaDesktop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/desktop/src)
-        target_compile_definitions(PhollamaDesktop PRIVATE
-            PHOLLAMA_VERSION="${PHOLLAMA_VERSION_STR}"
-            PHOLLAMA_GIT_SHA="${PHOLLAMA_GIT_SHA}"
-        )
         target_compile_options(PhollamaDesktop PRIVATE -fobjc-arc)
         target_link_libraries(PhollamaDesktop PRIVATE
             Threads::Threads

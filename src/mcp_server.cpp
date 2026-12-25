@@ -235,7 +235,7 @@ bool handle_mcp_jsonrpc_message(const JsonValue& req,
         caps["tools"] = JsonObject{};
         JsonObject info;
         info["name"] = "phollama";
-        info["version"] = PHOLLAMA_VERSION;
+        info["version"] = std::string(version_string());
         JsonObject res;
         res["protocolVersion"] = "2024-11-05";
         res["capabilities"] = std::move(caps);

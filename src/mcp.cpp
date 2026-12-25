@@ -1,4 +1,5 @@
 #include "phollama/mcp.hpp"
+#include "phollama/version.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,10 +25,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
-
-#ifndef PHOLLAMA_VERSION
-#define PHOLLAMA_VERSION "0.8.6"
 #endif
 
 namespace phollama {
@@ -642,7 +639,8 @@ JsonValue http_rpc_call(const McpServerConfig& cfg,
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, std::min<long>(timeout_ms, 10000L));
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Phollama-MCP/" PHOLLAMA_VERSION);
+    const std::string ua = "Phollama-MCP/" + std::string(version_string());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, ua.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mcp_curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &cap);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, mcp_curl_header_cb);
@@ -721,7 +719,7 @@ McpServerStatus McpManager::connect_and_list(const std::shared_ptr<ServerEntry>&
 
         JsonObject client_info;
         client_info["name"] = "Phollama";
-        client_info["version"] = std::string(PHOLLAMA_VERSION);
+        client_info["version"] = std::string(version_string());
 
         JsonObject init_params;
         init_params["protocolVersion"] = "2025-03-26";

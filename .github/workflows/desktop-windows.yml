@@ -54,11 +54,11 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.expected_sha }}
           submodules: recursive
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: Verify checked-out commit SHA
         if: inputs.expected_sha != ''
@@ -73,7 +73,14 @@ jobs:
       - name: Install NSIS and Ninja
         shell: pwsh
         run: choco install nsis ninja -y --no-progress
+      - name: Cache static libcurl 8.24.0
+        id: cache-libcurl
+        uses: actions/cache@v6
+        with:
+          path: build/desktop-win/deps
+          key: desktop-windows-libcurl-8.24.0-msvc-schannel-v1
       - name: Download and verify curl source
+        if: steps.cache-libcurl.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -94,7 +101,8 @@ jobs:
           } finally {
             Pop-Location
           }
-      - name: Build static libcurl, Phollama, and PhollamaDesktop
+      - name: Build static libcurl
+        if: steps.cache-libcurl.outputs.cache-hit != 'true'
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -123,7 +131,15 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           cmake --build "%BUILD_ABS%\curl-build" --target install --parallel
           if errorlevel 1 exit /b %errorlevel%
-          copy /Y "%BUILD_ABS%\curl-8.24.0\COPYING" "%BUILD_ABS%\LICENSE-curl"
+          copy /Y "%BUILD_ABS%\curl-8.24.0\COPYING" "%BUILD_ABS%\deps\LICENSE-curl"
+          if errorlevel 1 exit /b %errorlevel%
+      - name: Build Phollama and PhollamaDesktop
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b %errorlevel%
+          set "BUILD_ABS=%CD%\build\desktop-win"
+          copy /Y "%BUILD_ABS%\deps\LICENSE-curl" "%BUILD_ABS%\LICENSE-curl"
           if errorlevel 1 exit /b %errorlevel%
           cmake -B "%BUILD_ABS%\app" -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
@@ -154,7 +170,7 @@ jobs:
         shell: pwsh
         run: ./scripts/package-desktop-windows.ps1 -BuildDir build/desktop-win/app -OutDir dist
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-windows-x64-setup
           path: |
@@ -170,7 +186,7 @@ jobs:
       contents: write
     steps:
       - name: Download built artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: desktop-windows-x64-setup
           path: dist

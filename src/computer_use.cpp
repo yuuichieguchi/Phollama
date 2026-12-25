@@ -1,5 +1,6 @@
 #include "phollama/computer_use.hpp"
 #include "phollama/computer_use_platform.hpp"
+#include "phollama/version.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,10 +21,6 @@
 #include <windows.h>
 #else
 #include <unistd.h>
-#endif
-
-#ifndef PHOLLAMA_VERSION
-#define PHOLLAMA_VERSION "0.17.0"
 #endif
 
 namespace phollama::computer_use {
@@ -2568,7 +2565,7 @@ bool handle_standalone_mcp_line(const std::string& line, std::string& reply_out)
         caps["tools"] = JsonObject{};
         JsonObject info;
         info["name"] = "phollama-computer-use";
-        info["version"] = PHOLLAMA_VERSION;
+        info["version"] = std::string(phollama::version_string());
         JsonObject res;
         res["protocolVersion"] = "2024-11-05";
         res["capabilities"] = std::move(caps);

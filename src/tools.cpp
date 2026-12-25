@@ -1,5 +1,6 @@
 #include "phollama/tools.hpp"
 #include "phollama/computer_use.hpp"
+#include "phollama/version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -32,10 +33,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
-
-#ifndef PHOLLAMA_VERSION
-#define PHOLLAMA_VERSION "0.8.6"
 #endif
 
 namespace phollama {
@@ -449,7 +446,8 @@ HttpFetchOutput perform_http_get_with_ssrf_guard(const std::string& start_url,
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L); // Handle redirects manually for SSRF re-validation
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, tmo);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, std::min<long>(tmo, 10000L));
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (compatible; Phollama/" PHOLLAMA_VERSION ")");
+        const std::string ua = "Mozilla/5.0 (compatible; Phollama/" + std::string(version_string()) + ")";
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, ua.c_str());
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, web_curl_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &cap);
