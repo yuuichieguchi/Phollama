@@ -1,6 +1,7 @@
 #include "phollama/server.hpp"
 #include "phollama/catalog.hpp"
 #include "phollama/code_verifier.hpp"
+#include "phollama/computer_use.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/image_gen.hpp"
@@ -986,6 +987,7 @@ JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
     ds_obj["presence_penalty"] = static_cast<double>(ds.presence_penalty);
     ds_obj["frequency_penalty"] = static_cast<double>(ds.frequency_penalty);
     model_entry["default_sampling"] = std::move(ds_obj);
+    model_entry["supports_vision"] = info.meta.supports_vision;
     model_entry["loaded"] = info.loaded;
     auto fit = info.meta.extra_details.find("fusion");
     if (fit != info.meta.extra_details.end()) {
@@ -1420,6 +1422,7 @@ void prepare_prompt_for_thinking(std::string& prompt_str,
         if ((sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) &&
             ends_with_chatml_ass &&
             engine != nullptr &&
+            engine->metadata().chat_template_has_think &&
             engine->tokenize("<think></think>", false).size() == 2) {
             prompt_str += "<think>\n\n</think>\n\n";
         }
@@ -7460,6 +7463,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                            .as_bool(true);
 
             const bool is_orch = engine->uses_chat_orchestration();
+            if (cfg_.enable_computer_use && !messages.empty() && messages.back().role == "user") {
+                computer_use::shared_computer_use_driver().reset_turn_cursor_baseline();
+            }
             const bool req_auto_compact = body_json.at_or_null("x_auto_compact").as_bool(cfg_.auto_compact);
             const std::string req_compact_effort =
                 body_json.at_or_null("x_compaction_reasoning_effort").as_string_or(cfg_.compaction_reasoning_effort);

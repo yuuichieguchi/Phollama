@@ -2830,6 +2830,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         metadata_.tool_call_format = caps.tool_call_format;
         metadata_.uses_xml_tool_calls = caps.uses_xml_tool_calls;
         metadata_.uses_tool_response_tag = caps.uses_tool_response_tag;
+        metadata_.chat_template_has_think = chat_template_supports_thinking_prompt(chat_template_);
     }
 
     auto try_gguf_float = [&](const char* key, bool& has_flag, float& dst, bool require_positive, bool allow_negative) {
@@ -3266,6 +3267,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                      (vision_init_err.empty() ? "unknown error" : vision_init_err));
         }
         const bool vis_on = (mtmd_ctx_ != nullptr) || vision_available_;
+        metadata_.supports_vision = vis_on;
         extra["vision_enabled"] = vis_on;
         extra["vision_source"] = vision_source_;
         if (!vision_projector_type_.empty()) {
@@ -3278,6 +3280,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             extra["mmproj_path"] = resolved_mmproj_path_;
         }
 #else
+        metadata_.supports_vision = false;
         extra["vision_enabled"] = false;
         extra["vision_source"] = "none";
 #endif

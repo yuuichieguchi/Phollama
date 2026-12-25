@@ -2043,6 +2043,7 @@ int main(int argc, char** argv) {
                     constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
                     if (formatted.size() >= kChatMlAss.size() &&
                         formatted.compare(formatted.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0 &&
+                        eng->metadata().chat_template_has_think &&
                         eng->tokenize("<think></think>", false).size() == 2) {
                         formatted += "<think>\n\n</think>\n\n";
                     }

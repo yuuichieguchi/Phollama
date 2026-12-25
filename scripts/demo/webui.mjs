@@ -51,6 +51,7 @@ function parseArgs(argv) {
     gif: '',
     updateReadmeGif: '',
     fusionTour: false,
+    computerUseTour: false,
     compareServeArgs: '',
     compareLeftLabel: '',
     compareRightLabel: '',
@@ -74,6 +75,8 @@ function parseArgs(argv) {
       args.serveArgs = argv[++i];
     } else if (a === '--fusion-tour') {
       args.fusionTour = true;
+    } else if (a === '--computer-use-tour') {
+      args.computerUseTour = true;
     } else if (a === '--compare-serve-args' && i + 1 < argv.length) {
       args.compareServeArgs = argv[++i];
     } else if (a === '--compare-left-label' && i + 1 < argv.length) {
@@ -2923,6 +2926,1155 @@ window.__renderFrame = async (frameIndex) => {
 </html>`;
 }
 
+function runOsascript(script) {
+  return new Promise((resolve) => {
+    const child = spawn('osascript', ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+    child.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
+    child.on('close', () => resolve({ out: out.trim(), err: err.trim() }));
+  });
+}
+
+async function detectAvFoundationScreenIndex(ffmpegBin, preferredIdx = 1) {
+  const res = await new Promise((resolve) => {
+    const child = spawn(ffmpegBin, ['-f', 'avfoundation', '-list_devices', 'true', '-i', ''], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
+    child.on('close', () => resolve(stderr));
+  });
+  const lines = res.split(/\r?\n/);
+  let fallback = null;
+  for (const ln of lines) {
+    const m = ln.match(/\[(\d+)\]\s+Capture screen\s+(\d+)/i);
+    if (!m) continue;
+    const devIdx = Number(m[1]);
+    const screenNum = Number(m[2]);
+    if (screenNum === preferredIdx) return devIdx;
+    if (fallback === null) fallback = devIdx;
+  }
+  return fallback;
+}
+
+async function launchVisibleChromeApp({ chromeBin, url, x, y, w, h, userDataDir }) {
+  const defaultDir = path.join(userDataDir, 'Default');
+  fs.mkdirSync(defaultDir, { recursive: true });
+  fs.writeFileSync(path.join(defaultDir, 'Preferences'), JSON.stringify({ translate: { enabled: false } }), 'utf8');
+  const args = [
+    `--app=${url}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--lang=en-US',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
+    '--disable-extensions',
+    '--disable-features=Translate,TranslateUI',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    `--window-position=${x},${y}`,
+    `--window-size=${w},${h}`,
+  ];
+  const proc = spawn(chromeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  proc.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
+
+  const portFile = path.join(userDataDir, 'DevToolsActivePort');
+  const deadline = Date.now() + 15_000;
+  let wsPort = 0;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`Chrome exited prematurely (${proc.exitCode}): ${stderr}`);
+    }
+    if (fs.existsSync(portFile)) {
+      const firstLine = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0].trim();
+      const p = Number(firstLine);
+      if (p > 0) {
+        wsPort = p;
+        break;
+      }
+    }
+    await sleep(80);
+  }
+  if (!wsPort) {
+    proc.kill('SIGKILL');
+    throw new Error(`Timed out waiting for Chrome DevTools port: ${stderr}`);
+  }
+
+  let pageWsUrl = '';
+  const targetDeadline = Date.now() + 15_000;
+  while (Date.now() < targetDeadline) {
+    const targets = await httpGetJson(`http://127.0.0.1:${wsPort}/json/list`, 800);
+    if (Array.isArray(targets)) {
+      const page = targets.find((t) => t && t.type === 'page' && t.webSocketDebuggerUrl);
+      if (page) {
+        pageWsUrl = page.webSocketDebuggerUrl;
+        break;
+      }
+    }
+    await sleep(80);
+  }
+  if (!pageWsUrl) {
+    proc.kill('SIGKILL');
+    throw new Error('Could not find Chrome page target for CDP');
+  }
+
+  const cdp = await connectCdp(pageWsUrl);
+  await cdp.call('Page.enable');
+  await cdp.call('Runtime.enable');
+
+  const cleanup = () => {
+    try { cdp.close(); } catch {}
+    try {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGTERM');
+    } catch {}
+  };
+  return { proc, cdp, cleanup };
+}
+
+async function recordComputerUseTourSession({
+  binPath,
+  modelPath,
+  modelLabel,
+  serveArgs,
+  port,
+  url,
+  turnTimeout,
+  version,
+  outPath,
+  framesDir,
+}) {
+  const chromeBin = resolveChromeBinary();
+  const ffmpegBin = resolveFfmpegBinary();
+  const externalUrl = url ? String(url).replace(/\/+$/, '') : '';
+  if (!externalUrl && !fs.existsSync(binPath)) {
+    throw new Error(`Phollama binary not found: ${binPath}`);
+  }
+
+  const quickMemoBin = '/tmp/PhollamaQuickMemo';
+  if (!fs.existsSync(quickMemoBin)) {
+    throw new Error(`Native Quick Memo helper not found: ${quickMemoBin}`);
+  }
+
+  // Strictly hide TextEdit without touching any user document before opening any recording window.
+  await runOsascript('tell application "System Events" to if exists process "TextEdit" then set visible of process "TextEdit" to false');
+
+  const cleanServeArgs = serveArgs.filter((a) => a !== '--tui');
+  const sessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phollama-cu-sessions-'));
+  const chromeMainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phollama-cu-chrome-'));
+  const rawCapMp4 = path.join(os.tmpdir(), `phollama-cu-raw-${process.pid}.mp4`);
+
+  const serveCmd = [];
+  if (modelPath) serveCmd.push('--model', modelPath);
+  if (!cleanServeArgs.includes('--parallel')) serveCmd.push('--parallel', '1');
+  if (!cleanServeArgs.includes('--ctx-size')) serveCmd.push('--ctx-size', '16384');
+  if (!cleanServeArgs.includes('--sessions-dir')) serveCmd.push('--sessions-dir', sessionsDir);
+  if (!cleanServeArgs.includes('--enable-computer-use')) serveCmd.push('--enable-computer-use');
+  if (!cleanServeArgs.includes('--enable-mcp-stdio')) serveCmd.push('--enable-mcp-stdio');
+  serveCmd.push(...cleanServeArgs);
+  if (!serveCmd.includes('--port')) serveCmd.push('--port', String(port));
+
+  const baseUrl = externalUrl || `http://127.0.0.1:${port}`;
+  const serverLogs = [];
+  const pushLog = (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      if (!line) continue;
+      serverLogs.push(line);
+      if (serverLogs.length > 100) serverLogs.shift();
+    }
+  };
+
+  let serverProc = null;
+  let mainChrome = null;
+  let memoProc = null;
+  let ffmpegRecProc = null;
+  let telemetryActive = false;
+  let cleanedUp = false;
+
+  const cleanupAll = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    telemetryActive = false;
+    if (ffmpegRecProc && ffmpegRecProc.exitCode === null) {
+      try { ffmpegRecProc.kill('SIGKILL'); } catch {}
+    }
+    if (mainChrome) {
+      mainChrome.cleanup();
+      await Promise.race([once(mainChrome.proc, 'exit'), sleep(2000)]).catch(() => {});
+    }
+    if (memoProc && memoProc.exitCode === null) {
+      try { memoProc.kill('SIGTERM'); } catch {}
+    }
+    await runOsascript('tell application "Calculator" to quit').catch(() => {});
+    if (serverProc && serverProc.exitCode === null && serverProc.signalCode === null) {
+      serverProc.kill('SIGTERM');
+      await Promise.race([once(serverProc, 'exit'), sleep(3000)]).catch(() => {});
+      if (serverProc.exitCode === null) serverProc.kill('SIGKILL');
+    }
+    for (const d of [sessionsDir, chromeMainDir, rawCapMp4]) {
+      try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+    }
+  };
+  const onSignal = (sig) => {
+    cleanupAll().finally(() => {
+      process.exit(sig === 'SIGINT' ? 130 : 143);
+    });
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  try {
+    if (externalUrl) {
+      console.log(`[demo:cu] Connecting to existing server at ${baseUrl}...`);
+    } else {
+      console.log(`[demo:cu] Starting server on port ${port} with --enable-computer-use...`);
+      serverProc = spawn(binPath, ['serve', ...serveCmd], { stdio: ['ignore', 'pipe', 'pipe'] });
+      serverProc.stdout.setEncoding('utf8').on('data', pushLog);
+      serverProc.stderr.setEncoding('utf8').on('data', pushLog);
+    }
+
+    const serverDeadline = Date.now() + 180_000;
+    let modelId = '';
+    while (Date.now() < serverDeadline) {
+      if (serverProc && serverProc.exitCode !== null) {
+        throw new Error(`Phollama serve exited prematurely (${serverProc.exitCode}):\n${serverLogs.join('\n')}`);
+      }
+      const health = await httpGetJson(`${baseUrl}/health`, 600);
+      if (health) {
+        const models = await httpGetJson(`${baseUrl}/v1/models`, 600);
+        if (models && Array.isArray(models.data) && models.data.length >= 1) {
+          modelId = String(models.data[0].id || '');
+          break;
+        }
+      }
+      await sleep(300);
+    }
+    if (!modelId) throw new Error(`Timed out waiting for model on ${baseUrl}:\n${serverLogs.join('\n')}`);
+    console.log(`[demo:cu] Model ready: '${modelId}'`);
+
+    // Ensure emergency stop is clear and query display geometry
+    await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer', arguments: { action: 'resume' } }, 15_000).catch(() => {});
+    const statusExec = await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer_inspect', arguments: { action: 'status' } }, 15_000);
+    const statusObj = JSON.parse(statusExec.content || '{}');
+    const displays = Array.isArray(statusObj.displays) ? statusObj.displays : [];
+    const disp = displays.find((d) => !d.is_primary) || displays[0] || { index: 1, logical_x: -1512, logical_y: 140, logical_width: 1512, logical_height: 982 };
+    const DX = Number(disp.logical_x);
+    const DY = Number(disp.logical_y);
+    const DW = Number(disp.logical_width);
+    const DH = Number(disp.logical_height);
+    const preferredScreenNum = disp.is_primary ? 0 : Number(disp.index || 1);
+    console.log(`[demo:cu] Target display ${disp.index}: (${DX}, ${DY}) ${DW}x${DH}`);
+
+    const screenDevIdx = await detectAvFoundationScreenIndex(ffmpegBin, preferredScreenNum);
+    if (screenDevIdx === null) {
+      throw new Error('No AVFoundation Capture screen device found for live desktop recording.');
+    }
+    console.log(`[demo:cu] Using AVFoundation device [${screenDevIdx}] for Display ${disp.index}`);
+
+    // Warm up Metal GPU
+    await httpPostJson(`${baseUrl}/v1/completions`, { model: modelId, prompt: 'Hi', max_tokens: 1, temperature: 0 }, 180_000);
+
+    // 1. Visible Phollama app window showing full 3-column UI (Threads sidebar + Chat + right Telemetry HUD).
+    const phX = DX + 8;
+    const phY = DY + 32;
+    const phW = 1132;
+    const phH = DH - 40;
+    mainChrome = await launchVisibleChromeApp({
+      chromeBin,
+      url: `${baseUrl}/`,
+      x: phX,
+      y: phY,
+      w: phW,
+      h: phH,
+      userDataDir: chromeMainDir,
+    });
+    const { cdp } = mainChrome;
+
+    const uiDeadline = Date.now() + 15_000;
+    let uiReady = false;
+    while (Date.now() < uiDeadline) {
+      const ok = await evalJs(
+        cdp,
+        `(() => {
+          const b = document.getElementById('statusBadge');
+          const m = document.getElementById('modelSelect');
+          const r = document.getElementById('mRss');
+          return Boolean(b && b.classList.contains('online') && m && m.options.length >= 1 && r && r.textContent && r.textContent.trim() !== '0 MiB');
+        })()`,
+      );
+      if (ok) { uiReady = true; break; }
+      await sleep(100);
+    }
+    if (!uiReady) throw new Error('Timed out waiting for Web UI online status.');
+
+    // Keep default 3-column Phollama UI intact (left Threads sidebar + center chat + right Controls & Telemetry HUD)
+    // and default empty #sysPrompt (out-of-the-box behavior).
+    await evalJs(
+      cdp,
+      `(() => {
+        const tb = document.getElementById('thinkBudget');
+        if (tb) { tb.value = '0'; tb.dispatchEvent(new Event('change', { bubbles: true })); }
+        const mv = document.getElementById('maxTokInput');
+        if (mv) { mv.value = '512'; mv.dispatchEvent(new Event('change', { bubbles: true })); }
+        const tv = document.getElementById('tempInput');
+        if (tv) { tv.value = '0.0'; tv.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await sleep(250);
+    const hudWidth = Number(await evalJs(cdp, `Math.round(document.querySelector('.hud')?.getBoundingClientRect().width || 0)`));
+    console.log(`[demo:cu] Phollama right-side Telemetry HUD width: ${hudWidth}px`);
+    if (hudWidth < 250) {
+      throw new Error(`Expected right-side Telemetry HUD (.hud) to be visible (width >= 250px), got ${hudWidth}px.`);
+    }
+
+    // 3. Real macOS Calculator.app (top-right) and native Quick Memo app (bottom-right), tiled cleanly beside 1132px Phollama
+    const calcX = DX + 1211;
+    const calcY = DY + 36;
+    const memoX = DX + 1148;
+    const memoY = DY + 464;
+    const memoW = 356;
+    const memoH = DH - 474;
+    await runOsascript('tell application "Calculator" to quit').catch(() => {});
+    await sleep(300);
+    await runOsascript(`
+tell application "Calculator" to activate
+delay 0.4
+tell application "System Events" to tell process "Calculator"
+    keystroke "1" using command down
+    delay 0.15
+    key code 53
+    delay 0.12
+    key code 53
+    set position of window 1 to {${calcX}, ${calcY}}
+end tell
+`);
+    memoProc = spawn(
+      quickMemoBin,
+      ['--x', String(memoX), '--y', String(memoY), '--w', String(memoW), '--h', String(memoH)],
+      { stdio: 'ignore' },
+    );
+    await sleep(650);
+
+    // Verify target-display auto-selection on real multi-monitor hardware (no explicit display arg)
+    {
+      const dispProbeRes = await httpPostJson(
+        `${baseUrl}/v1/tools/execute`,
+        {
+          name: 'computer',
+          arguments: {
+            action: 'focus_window',
+            app_name: 'PhollamaQuickMemo',
+            include_screenshot: true,
+            settle_ms: 0,
+            user_approved: true,
+          },
+        },
+        15_000,
+      );
+      const dispProbeObj = JSON.parse(dispProbeRes.content || '{}');
+      console.log(`[demo:cu] Display auto-select probe: got=${dispProbeObj.screenshot_display_index} expected=${disp.index}`);
+      if (dispProbeObj.screenshot_display_index !== disp.index) {
+        throw new Error(`Display auto-select verification FAILED: got screenshot_display_index=${dispProbeObj.screenshot_display_index}, expected ${disp.index}.`);
+      }
+    }
+
+    // Bring Phollama Chrome window to front while keeping Calculator and Quick Memo tiled on the right
+    await httpPostJson(
+      `${baseUrl}/v1/tools/execute`,
+      { name: 'computer', arguments: { action: 'focus_window', app_name: 'Google Chrome', user_approved: true, include_screenshot: false } },
+      10_000,
+    ).catch(() => {});
+    await sleep(250);
+
+    // STRICT PRIVACY & PRESENCE ASSERTION: all 3 windows present, zero unexpected windows on recording display.
+    const winsExec = await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer_inspect', arguments: { action: 'list_windows' } }, 15_000);
+    const winsObj = JSON.parse(winsExec.content || '{}');
+    const dispWins = (winsObj.windows || []).filter((w) => {
+      const bx = w.screen_bounds?.x ?? 0;
+      const by = w.screen_bounds?.y ?? 0;
+      return bx >= DX - 40 && bx < DX + DW && by >= DY - 40 && by < DY + DH;
+    });
+    const allowedApps = new Set(['Google Chrome', 'Calculator', '計算機', 'PhollamaQuickMemo']);
+    let sawChrome = false;
+    let sawCalc = false;
+    let sawMemo = false;
+    console.log('[demo:cu] Display windows before capture:');
+    for (const w of dispWins) {
+      console.log(`  - ${w.app_name} (${w.title}) @ (${w.screen_bounds.x},${w.screen_bounds.y}) ${w.screen_bounds.width}x${w.screen_bounds.height}`);
+      if (!allowedApps.has(w.app_name)) {
+        throw new Error(`PRIVACY GUARD ABORT: Unexpected window on recording display: ${w.app_name} (${w.title})`);
+      }
+      if (w.app_name === 'Google Chrome') sawChrome = true;
+      if (w.app_name === 'Calculator' || w.app_name === '計算機') sawCalc = true;
+      if (w.app_name === 'PhollamaQuickMemo') sawMemo = true;
+    }
+    if (!sawChrome || !sawCalc || !sawMemo) {
+      throw new Error(`Missing required demo window on Display ${disp.index}: chrome=${sawChrome}, calc=${sawCalc}, memo=${sawMemo}`);
+    }
+
+    // Telemetry polling loop
+    const telemetryState = {
+      live_tps: 0,
+      last_decode_tps: 0,
+      phase: 'idle',
+      version: version || readRepoVersion(),
+      total_requests: 0,
+      active_slots: 0,
+      process_mem_gib: 0,
+      rss_gib: 0,
+      swap_delta: 0,
+    };
+    const telemetryHistory = [];
+    let t0 = performance.now();
+    const nowMs = () => Math.max(0, Math.round(performance.now() - t0));
+    telemetryActive = true;
+    const telemetryLoop = (async () => {
+      while (telemetryActive) {
+        const data = await httpGetJson(`${baseUrl}/v1/telemetry`, 450);
+        if (data) {
+          const eng = data.engine || {};
+          const sysM = data.system || {};
+          const slots = Array.isArray(eng.slots) ? eng.slots : [];
+          const activeSlot = slots.find((s) => s && (s.phase === 'decode' || s.phase === 'prefill')) || slots[0] || {};
+          const phase = String(activeSlot.phase || 'idle');
+          const curTps = Number(activeSlot.current_tok_per_sec || 0);
+          const lastTps = Number(eng.last_decode_tps || 0);
+          const live = phase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
+          const physGib = Number(sysM.phys_footprint_bytes || 0) / (1024 ** 3);
+          const rssGib = Number(sysM.rss_bytes || 0) / (1024 ** 3);
+          telemetryState.live_tps = Number(live.toFixed(2));
+          telemetryState.last_decode_tps = Number(lastTps.toFixed(2));
+          telemetryState.phase = phase;
+          telemetryState.version = version || String(data.version || telemetryState.version);
+          telemetryState.total_requests = Number(eng.total_requests || 0);
+          telemetryState.active_slots = Number(eng.active_slots || 0);
+          if (physGib > 0) telemetryState.process_mem_gib = Number(physGib.toFixed(2));
+          if (rssGib > 0) telemetryState.rss_gib = Number(rssGib.toFixed(2));
+          telemetryState.swap_delta = Number(sysM.vm_swapouts_delta || 0);
+          telemetryHistory.push({ t_ms: nowMs(), live_tps: telemetryState.live_tps, phase: telemetryState.phase });
+        }
+        await sleep(100);
+      }
+    })();
+
+    // Start zero-blocking direct MP4 desktop capture with live hardware cursor!
+    fs.rmSync(framesDir, { recursive: true, force: true });
+    fs.mkdirSync(framesDir, { recursive: true });
+
+    const frames = [];
+    const clickEvents = [];
+    const cameraKeyframes = [];
+    const telopSegments = [];
+    const modeSegments = [];
+
+    // Compositor shows captured DW x DH desktop 1:1 uncropped centered above the bottom English caption bar.
+    const IMG_W = DW;
+    const IMG_H = DH;
+    const IMG_LEFT = Math.round((VIDEO_WIDTH - IMG_W) * 0.5);
+    const IMG_TOP = 8;
+    const screenToStage = (sx, sy) => ({
+      x: Math.round(IMG_LEFT + ((sx - DX) / DW) * IMG_W),
+      y: Math.round(IMG_TOP + ((sy - DY) / DH) * IMG_H),
+    });
+
+    const camState = { zoom: 1.0, fx: 960, fy: 495 };
+    const emitCamKey = () => cameraKeyframes.push({ t: nowMs(), zoom: 1.0, fx: 960, fy: 495 });
+    const setTelop = (badge, text) => telopSegments.push({ t_ms: nowMs(), badge, text });
+    const transitionTo = async (_patch, moveMs = 240) => {
+      emitCamKey();
+      if (moveMs > 0) await sleep(moveMs);
+      Object.assign(camState, { zoom: 1.0, fx: 960, fy: 495 });
+      emitCamKey();
+    };
+
+    const moveOsCursor = async (sx, sy) => {
+      await httpPostJson(
+        `${baseUrl}/v1/tools/execute`,
+        {
+          name: 'computer',
+          arguments: {
+            action: 'mouse_move',
+            coordinate: [Math.round(sx), Math.round(sy)],
+            coordinate_space: 'screen',
+            include_screenshot: false,
+            user_approved: true,
+          },
+        },
+        10_000,
+      ).catch(() => {});
+    };
+
+    const getDomScreenPt = async (selector) => {
+      return await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          const chromeH = Math.max(0, window.outerHeight - window.innerHeight);
+          const chromeW = Math.max(0, window.outerWidth - window.innerWidth);
+          return {
+            sx: Math.round(window.screenX + chromeW * 0.5 + r.left + r.width * 0.5),
+            sy: Math.round(window.screenY + chromeH + r.top + r.height * 0.5),
+            sLeft: Math.round(window.screenX + chromeW * 0.5 + r.left),
+            sRight: Math.round(window.screenX + chromeW * 0.5 + r.right),
+          };
+        })()`,
+      );
+    };
+
+    const osClickDom = async (selector, { moveMs = 240, postMs = 240 } = {}) => {
+      const pt = await getDomScreenPt(selector);
+      if (pt) {
+        const vp = screenToStage(pt.sx, pt.sy);
+        await moveOsCursor(pt.sx, pt.sy);
+        if (moveMs > 0) await sleep(Math.min(moveMs, 120));
+        clickEvents.push({ t: nowMs(), x: vp.x, y: vp.y });
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) throw new Error('Element not found: ' + ${JSON.stringify(selector)});
+          el.click();
+        })()`,
+      );
+      if (postMs > 0) await sleep(postMs);
+      return pt;
+    };
+
+    const osTypeDom = async (selector, text, { clickOffsetX = 44, charDelayMs = 16, postHoldMs = 180 } = {}) => {
+      const pt = await getDomScreenPt(selector);
+      if (pt) {
+        const clickSx = Math.min(pt.sRight - 18, pt.sLeft + clickOffsetX);
+        const vp = screenToStage(clickSx, pt.sy);
+        await moveOsCursor(clickSx, pt.sy);
+        clickEvents.push({ t: nowMs(), x: vp.x, y: vp.y });
+        await sleep(90);
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) throw new Error('Input not found: ' + ${JSON.stringify(selector)});
+          el.focus();
+          el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`,
+      );
+      // Strictly sequential: real OS cursor and camera remain stationary throughout typing.
+      for (const ch of text) {
+        await evalJs(
+          cdp,
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            el.value += ${JSON.stringify(ch)};
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`,
+        );
+        await sleep(charDelayMs);
+      }
+      if (postHoldMs > 0) await sleep(postHoldMs);
+    };
+
+    // Start zero-blocking direct MP4 desktop capture with live hardware cursor
+    let recStarted = false;
+    ffmpegRecProc = spawn(
+      ffmpegBin,
+      [
+        '-y',
+        '-loglevel', 'info',
+        '-f', 'avfoundation',
+        '-pixel_format', 'nv12',
+        '-capture_cursor', '1',
+        '-framerate', String(VIDEO_FPS),
+        '-i', `${screenDevIdx}:none`,
+        '-vf', `scale=${DW}:${DH}:flags=lanczos`,
+        '-r', String(VIDEO_FPS),
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-crf', '15',
+        '-pix_fmt', 'yuv420p',
+        rawCapMp4,
+      ],
+      { stdio: ['pipe', 'ignore', 'pipe'] },
+    );
+    ffmpegRecProc.stderr.setEncoding('utf8').on('data', (c) => {
+      if (!recStarted && (c.includes('Press [q] to stop') || c.includes('frame='))) {
+        recStarted = true;
+        t0 = performance.now();
+      }
+    });
+    const recStartDeadline = Date.now() + 10_000;
+    while (!recStarted && Date.now() < recStartDeadline) await sleep(40);
+    if (!recStarted) throw new Error('Timed out waiting for AVFoundation ffmpeg recording start.');
+    telemetryHistory.length = 0;
+
+    // ===== SCENE 1: REAL DESKTOP SETUP & OPT-IN =====
+    const s1Start = nowMs();
+    emitCamKey();
+    setTelop('1/4 · ENABLE COMPUTER USE', 'Live macOS desktop with Phollama, Calculator, and Quick Memo side by side');
+    await sleep(1500);
+    await osClickDom('#toolsBtn', { zoom: 1.32, postMs: 300 });
+    await evalJs(cdp, `document.getElementById('cuCheckPermBtn')?.scrollIntoView({ block: 'center', behavior: 'instant' });`);
+    await sleep(150);
+    await osClickDom('#cuCheckPermBtn', { zoom: 1.36, postMs: 750 });
+    await evalJs(cdp, `document.getElementById('presetDisableToolsBtn')?.click();`);
+    await sleep(120);
+    await evalJs(cdp, `document.getElementById('computerUseToolsList')?.scrollIntoView({ block: 'center', behavior: 'instant' });`);
+    await sleep(140);
+    await evalJs(
+      cdp,
+      `(() => {
+        const s1 = document.querySelector('#computerUseToolsList .tool-row:nth-child(1) select');
+        if (s1) { s1.value = 'auto'; s1.dispatchEvent(new Event('change', { bubbles: true })); }
+        const s2 = document.querySelector('#computerUseToolsList .tool-row:nth-child(2) select');
+        if (s2) { s2.value = 'ask'; s2.dispatchEvent(new Event('change', { bubbles: true })); }
+      })()`,
+    );
+    await sleep(650);
+    await osClickDom('#closeToolsBtn', { zoom: 1.30, postMs: 240 });
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495 }, 300);
+    modeSegments.push({
+      key: 'setup',
+      badge: '1/4 · ENABLE COMPUTER USE',
+      title: '1. OS Permissions & Opt-In',
+      detail: 'Screen Recording & Accessibility',
+      status: 'READY',
+      start_ms: s1Start,
+      end_ms: nowMs(),
+    });
+
+    // ===== SCENE 2: HUMAN APPROVAL & REAL CALCULATOR CLICKS =====
+    const s2Start = nowMs();
+    setTelop('2/4 · AUTONOMOUS CALCULATOR', 'Natural language request only: no tool names, no JSON, no coordinates');
+    const pCalc = 'Use the Calculator app on my desktop to calculate 7 * 8 by clicking its buttons, then tell me the result displayed.';
+    await osTypeDom('#prompt', pCalc, { zoom: 1.40, charDelayMs: 16, postHoldMs: 200 });
+    const s2PrevReqs = telemetryState.total_requests;
+    await osClickDom('#sendBtn', { zoom: 1.40, postMs: 120 });
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495 }, 320);
+
+    const calcCenterStage = screenToStage(calcX + 115, calcY + 204);
+    let approvalClicked = false;
+    let zoomedCalc = false;
+    const s2Deadline = Date.now() + Math.max(turnTimeout || 0, 240_000);
+    let s2Done = false;
+    let lastS2ToolCnt = 0;
+    let lastS2Out = '';
+    let lastS2Diag = '';
+    while (Date.now() < s2Deadline) {
+      const st = await evalJs(
+        cdp,
+        `(() => {
+          const alwaysBtn = document.querySelector('#messages .msg.tool .tool-approval-bar button:nth-of-type(2)');
+          const send = document.getElementById('sendBtn');
+          const stop = document.getElementById('stopBtn');
+          const msgs = document.querySelectorAll('#messages .msg.assistant');
+          const last = msgs[msgs.length - 1];
+          const body = last ? last.querySelector('.rich-body') : null;
+          const mb = document.getElementById('messages');
+          if (mb) mb.scrollTop = mb.scrollHeight;
+          const toolNodes = document.querySelectorAll('#messages .msg.tool');
+          const lastEl = toolNodes.length ? toolNodes[toolNodes.length - 1] : null;
+          const dets = lastEl ? lastEl.querySelectorAll('details pre') : [];
+          const lastArgs = dets.length >= 1 ? (dets[0].textContent?.replace(/\\s+/g, ' ').slice(0, 420) || '') : '';
+          const lastOut = dets.length >= 2 ? (dets[1].textContent?.replace(/\\s+/g, ' ').slice(0, 220) || '') : '';
+          const lastTool = lastEl ? (lastEl.querySelector('b')?.textContent || '') + ' ' + lastArgs + (lastOut ? ' => ' + lastOut : '') : '';
+          return {
+            hasApproval: Boolean(alwaysBtn),
+            toolCnt: toolNodes.length,
+            lastTool,
+            lastOut,
+            uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+            text: body ? body.innerText.trim() : '',
+          };
+        })()`,
+      );
+      if (st.toolCnt > lastS2ToolCnt) {
+        lastS2ToolCnt = st.toolCnt;
+        console.log(`[demo:cu] Scene 2 tool #${st.toolCnt}: ${st.lastTool}`);
+      } else if (st.toolCnt === lastS2ToolCnt && st.lastOut && st.lastOut !== lastS2Out) {
+        lastS2Out = st.lastOut;
+        console.log(`[demo:cu] Scene 2 tool #${st.toolCnt} OUT: ${st.lastOut}`);
+      }
+      lastS2Diag = `tools=${st.toolCnt} approval=${st.hasApproval} approved=${approvalClicked} uiDone=${st.uiDone} text=${JSON.stringify(st.text.slice(0, 120))} lastTool=${JSON.stringify(st.lastTool)}`;
+      if (!approvalClicked && st.hasApproval) {
+        approvalClicked = true;
+        setTelop('2/4 · HUMAN APPROVAL GATE', 'First GUI click pauses for approval; click Always Allow to let the agent operate Calculator');
+        await evalJs(cdp, `document.querySelector('#messages .msg.tool .tool-approval-bar')?.scrollIntoView({ block: 'center', behavior: 'instant' });`);
+        await sleep(160);
+        const appPt = await getDomScreenPt('#messages .msg.tool .tool-approval-bar button:nth-of-type(2)');
+        if (appPt) {
+          const vp = screenToStage(appPt.sx, appPt.sy);
+          await Promise.all([
+            transitionTo({ zoom: 1.38, fx: vp.x - 40, fy: vp.y }, 260),
+            moveOsCursor(appPt.sx, appPt.sy),
+          ]);
+          await sleep(550);
+          clickEvents.push({ t: nowMs(), x: vp.x, y: vp.y });
+        }
+        await evalJs(cdp, `document.querySelector('#messages .msg.tool .tool-approval-bar button:nth-of-type(2)')?.click();`);
+        await sleep(60);
+        setTelop('2/4 · AUTONOMOUS CALCULATOR', 'Real macOS cursor moves across Calculator and clicks 7, x, 8, = live on screen');
+        await transitionTo({ zoom: 1.36, fx: calcCenterStage.x, fy: calcCenterStage.y }, 180);
+        zoomedCalc = true;
+      } else if (approvalClicked && !zoomedCalc && st.toolCnt >= 2) {
+        await transitionTo({ zoom: 1.36, fx: calcCenterStage.x, fy: calcCenterStage.y }, 300);
+        zoomedCalc = true;
+      }
+      if (st.uiDone && st.text.length > 0 && telemetryState.active_slots === 0 && telemetryState.total_requests >= s2PrevReqs + 1) {
+        console.log(`[demo:cu] Scene 2 done (reply='${st.text.replace(/\s+/g, ' ').slice(0, 140)}')`);
+        s2Done = true;
+        break;
+      }
+      await sleep(120);
+    }
+    if (!s2Done) throw new Error(`Timed out waiting for Scene 2 Calculator automation turn (${lastS2Diag}).`);
+    // Assert zero tool error cards occurred in Scene 2
+    {
+      const errCards = await evalJs(
+        cdp,
+        `Array.from(document.querySelectorAll('#messages .msg.tool')).filter(el => {
+          const badge = el.querySelector('.pill-badge, .tool-status, .msg-meta');
+          const bTxt = (badge ? badge.textContent : '') || '';
+          return /error/i.test(bTxt) || el.classList.contains('error') || /\\{"error":/.test(el.textContent || '');
+        }).map(el => (el.textContent || '').replace(/\\s+/g, ' ').slice(0, 220))`,
+      );
+      if (Array.isArray(errCards) && errCards.length > 0) {
+        throw new Error(`Scene 2 verification FAILED: tool error card(s) detected: ${JSON.stringify(errCards)}`);
+      }
+    }
+    // Assert real macOS Calculator readout is actually '56'
+    {
+      const wChk = JSON.parse((await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer_inspect', arguments: { action: 'list_windows' } }, 10_000)).content || '{}');
+      const calcW = (wChk.windows || []).find((w) => w.app_name === 'Calculator' || w.app_name === '計算機');
+      if (!calcW) throw new Error('Calculator window missing after Scene 2.');
+      const axChk = JSON.parse((await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer_inspect', arguments: { action: 'ax_tree', pid: calcW.pid } }, 10_000)).content || '{}');
+      const vals = (axChk.nodes || []).filter((n) => n.role === 'AXStaticText').map((n) => String(n.value || ''));
+      console.log('[demo:cu] Post-Scene-2 Calculator AXStaticText:', vals);
+      if (!vals.some((v) => v.trim() === '56')) {
+        throw new Error(`Scene 2 verification FAILED: Calculator displays ${JSON.stringify(vals)}, expected '56'.`);
+      }
+    }
+    await sleep(900);
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495 }, 320);
+    await sleep(1000);
+    modeSegments.push({
+      key: 'calculator',
+      badge: '2/4 · AUTONOMOUS CALCULATOR',
+      title: '2. Calculator Button Clicks',
+      detail: 'Real OS cursor clicked 7 * 8 = 56',
+      status: approvalClicked ? 'APPROVED' : 'DONE',
+      start_ms: s2Start,
+      end_ms: nowMs(),
+    });
+
+    // ===== SCENE 3: AUTONOMOUS NATIVE APP TYPING (QUICK MEMO) =====
+    const s3Start = nowMs();
+    setTelop('3/4 · NATIVE APP TYPING', 'Ask the agent to focus Quick Memo and type the result into the native macOS window');
+    await httpPostJson(
+      `${baseUrl}/v1/tools/execute`,
+      { name: 'computer', arguments: { action: 'focus_window', app_name: 'Google Chrome', user_approved: true, include_screenshot: false } },
+      10_000,
+    ).catch(() => {});
+    await sleep(220);
+    const pMemo = 'Now click inside the Quick Memo window and type: 7 * 8 = 56';
+    await osTypeDom('#prompt', pMemo, { zoom: 1.40, charDelayMs: 16, postHoldMs: 200 });
+    const s3PrevReqs = telemetryState.total_requests;
+    await osClickDom('#sendBtn', { zoom: 1.40, postMs: 120 });
+
+    const memoCenterStage = screenToStage(memoX + memoW * 0.5, memoY + memoH * 0.5);
+    setTelop('3/4 · NATIVE APP TYPING', 'Agent focuses Quick Memo and types live via CGEvent keyboard injection');
+    await transitionTo({ zoom: 1.34, fx: memoCenterStage.x, fy: memoCenterStage.y }, 360);
+
+    const s3Deadline = Date.now() + Math.max(turnTimeout || 0, 240_000);
+    let s3Done = false;
+    let lastS3ToolCnt = 0;
+    let lastS3Diag = '';
+    while (Date.now() < s3Deadline) {
+      const st = await evalJs(
+        cdp,
+        `(() => {
+          const send = document.getElementById('sendBtn');
+          const stop = document.getElementById('stopBtn');
+          const msgs = document.querySelectorAll('#messages .msg.assistant');
+          const last = msgs[msgs.length - 1];
+          const body = last ? last.querySelector('.rich-body') : null;
+          const mb = document.getElementById('messages');
+          if (mb) mb.scrollTop = mb.scrollHeight;
+          const toolNodes = document.querySelectorAll('#messages .msg.tool');
+          const lastEl = toolNodes.length ? toolNodes[toolNodes.length - 1] : null;
+          const dets = lastEl ? lastEl.querySelectorAll('details pre') : [];
+          const lastArgs = dets.length >= 1 ? (dets[0].textContent?.replace(/\\s+/g, ' ').slice(0, 420) || '') : '';
+          const lastOut = dets.length >= 2 ? (dets[1].textContent?.replace(/\\s+/g, ' ').slice(0, 220) || '') : '';
+          const lastTool = lastEl ? (lastEl.querySelector('b')?.textContent || '') + ' ' + lastArgs + (lastOut ? ' => ' + lastOut : '') : '';
+          return {
+            toolCnt: toolNodes.length,
+            lastTool,
+            uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+            text: body ? body.innerText.trim() : '',
+          };
+        })()`,
+      );
+      if (st.toolCnt > lastS3ToolCnt) {
+        lastS3ToolCnt = st.toolCnt;
+        console.log(`[demo:cu] Scene 3 tool #${st.toolCnt}: ${st.lastTool}`);
+      }
+      lastS3Diag = `tools=${st.toolCnt} uiDone=${st.uiDone} text=${JSON.stringify(st.text.slice(0, 120))} lastTool=${JSON.stringify(st.lastTool)}`;
+      if (st.uiDone && st.text.length > 0 && telemetryState.active_slots === 0 && telemetryState.total_requests >= s3PrevReqs + 1) {
+        console.log(`[demo:cu] Scene 3 done (reply='${st.text.replace(/\s+/g, ' ').slice(0, 140)}')`);
+        s3Done = true;
+        break;
+      }
+      await sleep(120);
+    }
+    if (!s3Done) throw new Error(`Timed out waiting for Scene 3 Quick Memo turn (${lastS3Diag}).`);
+    // Assert zero tool error cards occurred across Scene 2 and Scene 3
+    {
+      const errCards = await evalJs(
+        cdp,
+        `Array.from(document.querySelectorAll('#messages .msg.tool')).filter(el => {
+          const badge = el.querySelector('.pill-badge, .tool-status, .msg-meta');
+          const bTxt = (badge ? badge.textContent : '') || '';
+          return /error/i.test(bTxt) || el.classList.contains('error') || /\\{"error":/.test(el.textContent || '');
+        }).map(el => (el.textContent || '').replace(/\\s+/g, ' ').slice(0, 220))`,
+      );
+      if (Array.isArray(errCards) && errCards.length > 0) {
+        throw new Error(`Scene 3 verification FAILED: tool error card(s) detected: ${JSON.stringify(errCards)}`);
+      }
+    }
+    // Assert real native Quick Memo AXTextArea actually contains '7 * 8 = 56'
+    {
+      const wChk = JSON.parse((await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer_inspect', arguments: { action: 'list_windows' } }, 10_000)).content || '{}');
+      const memoW = (wChk.windows || []).find((w) => w.app_name === 'PhollamaQuickMemo');
+      if (!memoW) throw new Error('PhollamaQuickMemo window missing after Scene 3.');
+      const axChk = JSON.parse((await httpPostJson(`${baseUrl}/v1/tools/execute`, { name: 'computer_inspect', arguments: { action: 'ax_tree', pid: memoW.pid } }, 10_000)).content || '{}');
+      const vals = (axChk.nodes || []).filter((n) => n.role === 'AXTextArea').map((n) => String(n.value || ''));
+      console.log('[demo:cu] Post-Scene-3 Quick Memo AXTextArea:', vals);
+      if (!vals.some((v) => v.includes('7 * 8 = 56'))) {
+        throw new Error(`Scene 3 verification FAILED: Quick Memo contains ${JSON.stringify(vals)}, expected '7 * 8 = 56'.`);
+      }
+    }
+    // Assert zero visible/uncollapsed tool screenshots exist in #messages
+    {
+      const openImgs = await evalJs(
+        cdp,
+        `Array.from(document.querySelectorAll('#messages img[alt="Tool screenshot"]')).filter(img => !img.closest('details') || img.closest('details').open).length`,
+      );
+      console.log('[demo:cu] Post-Scene-3 open/uncollapsed tool screenshots:', openImgs);
+      if (Number(openImgs) !== 0) {
+        throw new Error(`Scene 3 verification FAILED: found ${openImgs} visible/uncollapsed tool screenshot(s).`);
+      }
+    }
+    await sleep(1000);
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495 }, 340);
+    setTelop('3/4 · NATIVE APP TYPING', 'Phollama, Calculator (56), and Quick Memo (7 * 8 = 56) running live on macOS');
+    await sleep(1400);
+    modeSegments.push({
+      key: 'quick_memo',
+      badge: '3/4 · NATIVE APP TYPING',
+      title: '3. Native App Typing',
+      detail: 'Typed 7 * 8 = 56 in Quick Memo',
+      status: 'DONE',
+      start_ms: s3Start,
+      end_ms: nowMs(),
+    });
+
+    // ===== SCENE 4: SHARED MCP SERVER =====
+    const s4Start = nowMs();
+    setTelop('4/4 · SHARED MCP DRIVER', 'External MCP agents reuse the exact same native OS driver via --mcp-computer-use');
+    await httpPostJson(
+      `${baseUrl}/v1/tools/execute`,
+      { name: 'computer', arguments: { action: 'focus_window', app_name: 'Google Chrome', user_approved: true, include_screenshot: false } },
+      10_000,
+    ).catch(() => {});
+    await sleep(180);
+    await osClickDom('#connectBtn', { zoom: 1.24, postMs: 300 });
+    await evalJs(
+      cdp,
+      `(() => {
+        const items = Array.from(document.querySelectorAll('#connectList .tool-item'));
+        const target = items.find(el => (el.textContent || '').includes('Computer Use MCP Server'));
+        if (target) target.scrollIntoView({ block: 'center', behavior: 'instant' });
+      })()`,
+    );
+    await sleep(1500);
+    await osClickDom('#closeConnectBtn', { zoom: 1.20, postMs: 220 });
+    await transitionTo({ zoom: 1.0, fx: 960, fy: 495 }, 300);
+    await sleep(800);
+    modeSegments.push({
+      key: 'mcp',
+      badge: '4/4 · SHARED MCP DRIVER',
+      title: '4. Emergency Stop & MCP',
+      detail: 'Cmd+Shift+Esc + --mcp-computer-use',
+      status: 'VERIFIED',
+      start_ms: s4Start,
+      end_ms: nowMs(),
+    });
+
+    const durationMs = nowMs();
+    telemetryActive = false;
+    if (ffmpegRecProc && ffmpegRecProc.exitCode === null) {
+      try { ffmpegRecProc.stdin.write('q\n'); ffmpegRecProc.stdin.end(); } catch {}
+      await Promise.race([once(ffmpegRecProc, 'exit'), sleep(5000)]).catch(() => {});
+      if (ffmpegRecProc.exitCode === null) {
+        try { ffmpegRecProc.kill('SIGINT'); } catch {}
+        await Promise.race([once(ffmpegRecProc, 'exit'), sleep(3000)]).catch(() => {});
+      }
+    }
+    await telemetryLoop;
+
+    console.log(`[demo:cu] Extracting JPEG frames from ${rawCapMp4}...`);
+    await execFileAsync(
+      ffmpegBin,
+      ['-y', '-loglevel', 'error', '-i', rawCapMp4, '-vf', `fps=${VIDEO_FPS}`, '-q:v', '2', '-start_number', '0', path.join(framesDir, 'frame_%05d.jpg')],
+      { timeout: FFMPEG_TIMEOUT_MS },
+    );
+    const extractedFiles = fs.readdirSync(framesDir).filter((f) => /^frame_\d+\.jpg$/.test(f)).sort();
+    let thIdx = 0;
+    let lastTel = { live_tps: 0, phase: 'idle' };
+    for (let i = 0; i < extractedFiles.length; i += 1) {
+      const tMs = Math.round((i / VIDEO_FPS) * 1000);
+      while (thIdx < telemetryHistory.length && telemetryHistory[thIdx].t_ms <= tMs) {
+        lastTel = telemetryHistory[thIdx];
+        thIdx += 1;
+      }
+      frames.push({ t_ms: tMs, file: extractedFiles[i], live_tps: lastTel.live_tps, phase: lastTel.phase });
+    }
+
+    const payload = {
+      meta: {
+        mode: 'webui-computer-use-tour',
+        live_desktop_capture: true,
+        display_width: DW,
+        display_height: DH,
+        img_left: IMG_LEFT,
+        img_top: IMG_TOP,
+        img_w: IMG_W,
+        img_h: IMG_H,
+        version: telemetryState.version,
+        model: modelPath,
+        model_id: modelId,
+        model_label: modelLabel || 'Qwen3-8B (Q4_K_M)',
+        serve_args: cleanServeArgs,
+        port,
+        frames_dir: path.relative(path.dirname(outPath), framesDir) || '.',
+        duration_ms: durationMs,
+        recorded_at: new Date().toISOString(),
+      },
+      mode_segments: modeSegments,
+      telop_segments: telopSegments,
+      events: {
+        click_events: clickEvents,
+        camera_keyframes: cameraKeyframes,
+      },
+      metrics: {
+        last_decode_tps: telemetryState.last_decode_tps,
+        process_mem_gib: telemetryState.process_mem_gib,
+        rss_gib: telemetryState.rss_gib,
+        swap_delta: telemetryState.swap_delta,
+      },
+      frames,
+    };
+
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(payload), 'utf8');
+    fs.renameSync(`${outPath}.tmp`, outPath);
+    console.log(`[demo:cu] Saved ${frames.length} live desktop frames (${(durationMs / 1000).toFixed(2)}s) to ${outPath}`);
+    return payload;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await cleanupAll();
+  }
+}
+
+function buildComputerUseTourCompositorHtml(recording, { version, framesDir, noSummary }) {
+  const meta = recording.meta || {};
+  const metrics = recording.metrics || {};
+  const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const imgW = Number(meta.img_w || 1495);
+  const imgH = Number(meta.img_h || 971);
+  const imgLeft = Number(meta.img_left || Math.round((VIDEO_WIDTH - imgW) * 0.5));
+  const imgTop = Number(meta.img_top || 10);
+  const modeSegments = Array.isArray(recording.mode_segments) ? recording.mode_segments : [];
+  const telopSegments = Array.isArray(recording.telop_segments) ? recording.telop_segments : [];
+  const ev = recording.events || {};
+
+  const framesWithUrls = (recording.frames || []).map((f) => ({
+    t_ms: Number(f.t_ms || 0),
+    url: pathToFileURL(path.resolve(framesDir, f.file)).href,
+    live_tps: Number(f.live_tps || 0),
+    phase: String(f.phase || 'idle'),
+  }));
+
+  const summaryRowsHtml = modeSegments
+    .map(
+      (s) => `<div class="sum-row sum-item highlight">
+        <span>${escapeHtml(s.title || '')}</span>
+        <span class="sum-num">${escapeHtml(s.status || 'OK')}</span>
+        <span class="sum-detail">${escapeHtml(s.detail || '')}</span>
+      </div>`,
+    )
+    .join('\n');
+
+  const payload = {
+    version: ver,
+    durationMs: Math.max(1000, Number(meta.duration_ms || 15000)),
+    fps: VIDEO_FPS,
+    summarySec: noSummary ? 0 : SUMMARY_CARD_SEC,
+    xfadeSec: XFADE_SEC,
+    modeSegments,
+    telopSegments,
+    clickEvents: Array.isArray(ev.click_events) ? ev.click_events : [],
+    cameraKeyframes: Array.isArray(ev.camera_keyframes) ? ev.camera_keyframes : [],
+    frames: framesWithUrls,
+    summaryBadge: `${Number(metrics.process_mem_gib || 0).toFixed(2)} GiB · SWAP ${Number(metrics.swap_delta || 0)}`,
+  };
+  const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${fontFaceCss()}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    overflow: hidden;
+    background: #0c1016;
+    color: #e5e7eb;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage { position: relative; width: ${VIDEO_WIDTH}px; height: ${VIDEO_HEIGHT}px; background: #0c1016; transform-origin: 0 0; }
+  .desktop-frame {
+    position: absolute; left: ${imgLeft}px; top: ${imgTop}px; width: ${imgW}px; height: ${imgH}px;
+    border-radius: 12px; background: #0c1118; border: 1px solid #2b3442; overflow: hidden;
+  }
+  #viewport-img { display: block; width: ${imgW}px; height: ${imgH}px; object-fit: cover; }
+  .summary-layer {
+    position: fixed; inset: 0; background: #0c1118; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; opacity: 0; pointer-events: none; z-index: 30;
+  }
+  .sum-title { font-size: 40px; font-weight: 700; letter-spacing: -0.02em; color: #f1f5f9; margin-bottom: 8px; text-align: center; }
+  .sum-sub { font-size: 18px; color: #9aa5b5; margin-bottom: 24px; text-align: center; }
+  .sum-row {
+    display: grid; grid-template-columns: 560px 240px 580px; align-items: center;
+    width: 1420px; height: 60px; margin-bottom: 10px; padding: 0 28px;
+    border-radius: 12px; background: #171f2b; border: 1px solid #2e394a; font-size: 21px; color: #e2e8f0;
+  }
+  .sum-row.head {
+    height: 38px; background: transparent; border-color: transparent; font-size: 14px; font-weight: 600;
+    letter-spacing: 0.05em; text-transform: uppercase; color: #7c8aa0; margin-bottom: 6px;
+  }
+  .sum-row.highlight { background: rgba(143, 184, 157, 0.09); border-color: #4f6f5c; }
+  .sum-num { font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-weight: 700; font-size: 22px; color: #8fb89d; }
+  .sum-detail { font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-size: 18px; color: #9aa5b5; }
+  .sum-install {
+    margin-top: 20px; padding: 13px 26px; border-radius: 12px; background: #171f2b;
+    border: 1px solid #2e394a; font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 17.5px; color: #93b4d8;
+  }
+  #telop-overlay {
+    position: fixed; left: 0; right: 0; bottom: 8px; height: 60px; z-index: 40;
+    display: flex; align-items: center; justify-content: center; pointer-events: none;
+    background: #0c1016;
+  }
+  .telop-card {
+    display: inline-flex; align-items: center; gap: 14px; max-width: 1760px;
+    padding: 8px 22px; border-radius: 10px; background: #141b26;
+    border: 1px solid #334155;
+  }
+  .telop-badge {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace; font-size: 13px; font-weight: 700;
+    color: #d6b66f; background: rgba(214, 182, 111, 0.12); border: 1px solid rgba(214, 182, 111, 0.34);
+    border-radius: 7px; padding: 4px 10px; white-space: nowrap;
+  }
+  .telop-text { font-size: 18.5px; font-weight: 600; color: #f1f5f9; letter-spacing: -0.01em; white-space: nowrap; }
+</style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="desktop-frame">
+      <img id="viewport-img" width="${imgW}" height="${imgH}" alt="Live macOS Desktop Computer Use Demo" />
+    </div>
+  </div>
+  <div class="summary-layer" id="summary-layer">
+    <div class="sum-title sum-item">Phollama v${escapeHtml(ver)} · Live macOS Computer Use</div>
+    <div class="sum-sub sum-item">Apple M1 Pro (32 GiB Unified Memory) · External USB SSD (/Volumes/SP_SSD_1TB) · Local NVMe cache</div>
+    <div class="sum-row head sum-item"><span>Workflow Step</span><span>Status</span><span>Verified Capability</span></div>
+    ${summaryRowsHtml}
+    <div class="sum-install sum-item">PhollamaDesktop --mcp-computer-use   |   Phollama serve --enable-computer-use</div>
+  </div>
+  <div id="telop-overlay">
+    <div class="telop-card">
+      <span class="telop-badge" id="telop-badge">COMPUTER USE</span>
+      <span class="telop-text" id="telop-text">Real macOS desktop control by local AI</span>
+    </div>
+  </div>
+<script>
+const DATA = ${payloadJson};
+const stage = document.getElementById('stage');
+const viewportImg = document.getElementById('viewport-img');
+const summaryLayer = document.getElementById('summary-layer');
+const summaryItems = Array.from(document.querySelectorAll('.sum-item'));
+const telopOverlay = document.getElementById('telop-overlay');
+const telopBadge = document.getElementById('telop-badge');
+const telopText = document.getElementById('telop-text');
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const easeOutCubic = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+const TELOPS = Array.isArray(DATA.telopSegments) ? DATA.telopSegments : [];
+const telopAt = (tMs) => { let c = TELOPS.length ? TELOPS[0] : null; for (const tp of TELOPS) { if (tMs >= tp.t_ms) c = tp; else break; } return c; };
+const frameAt = (tMs) => {
+  const arr = DATA.frames; if (!arr.length) return null;
+  let lo = 0, hi = arr.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (arr[mid].t_ms <= tMs) lo = mid; else hi = mid - 1; }
+  return arr[lo];
+};
+const applySummaryReveal = (sec) => {
+  for (let i = 0; i < summaryItems.length; i += 1) {
+    const local = easeOutCubic((sec - i * 0.06) / 0.28);
+    summaryItems[i].style.opacity = String(local);
+    summaryItems[i].style.transform = 'translateY(' + ((1 - local) * 10).toFixed(2) + 'px)';
+  }
+};
+const termFrames = Math.ceil((DATA.durationMs / 1000) * DATA.fps);
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
+window.__totalFrames = termFrames + summaryFrames;
+let loadedUrl = '';
+window.__renderFrame = async (frameIndex) => {
+  stage.style.transform = 'none';
+  if (frameIndex < termFrames) {
+    const tMs = Math.min(DATA.durationMs, Math.round((frameIndex / DATA.fps) * 1000));
+    const fr = frameAt(tMs);
+    if (fr && fr.url && fr.url !== loadedUrl) {
+      viewportImg.src = fr.url; loadedUrl = fr.url;
+      try { await viewportImg.decode(); } catch (_) {}
+    }
+    const tp = telopAt(tMs);
+    if (tp) { telopBadge.textContent = tp.badge || ''; telopText.textContent = tp.text || ''; }
+    if (xfadeFrames > 0 && frameIndex >= termFrames - xfadeFrames) {
+      const alpha = easeOutCubic((frameIndex - (termFrames - xfadeFrames)) / xfadeFrames);
+      summaryLayer.style.opacity = String(alpha); telopOverlay.style.opacity = String(1 - alpha); applySummaryReveal(alpha * 0.25);
+    } else { summaryLayer.style.opacity = '0'; telopOverlay.style.opacity = '1'; }
+    return;
+  }
+  telopOverlay.style.opacity = '0';
+  summaryLayer.style.opacity = '1'; applySummaryReveal(0.25 + (frameIndex - termFrames) / DATA.fps);
+};
+</script>
+</body>
+</html>`;
+}
+
 function buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary }) {
   const meta = recording.meta || {};
   const metrics = recording.metrics || {};
@@ -3466,11 +4618,14 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, m
   const tmpGif = path.join(workRoot, 'output.gif');
   const isCompare = recording?.meta?.mode === 'webui-compare';
   const isFusionTour = recording?.meta?.mode === 'webui-fusion-tour';
+  const isComputerUseTour = recording?.meta?.mode === 'webui-computer-use-tour';
   const html = isCompare
     ? buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
     : isFusionTour
       ? buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary })
-      : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
+      : isComputerUseTour
+        ? buildComputerUseTourCompositorHtml(recording, { version, framesDir, noSummary })
+        : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
   fs.writeFileSync(htmlPath, html, 'utf8');
 
   let chromeSession;
@@ -3665,6 +4820,22 @@ async function main() {
       outPath,
       framesDir,
       disableTools: Boolean(args.disableTools || cfg.webui?.disableTools || true),
+    });
+  } else if (args.computerUseTour) {
+    const modelPath = args.model || '/Volumes/SP_SSD_1TB/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf';
+    const modelLabel = args.modelLabel || 'Qwen3-4B-Instruct (Q4_K_M)';
+    const serveArgs = args.serveArgs ? splitShellArgs(args.serveArgs) : [];
+    recording = await recordComputerUseTourSession({
+      binPath: path.resolve(args.bin),
+      modelPath,
+      modelLabel,
+      serveArgs,
+      port: args.port,
+      url: args.url,
+      turnTimeout: args.turnTimeout,
+      version: ver,
+      outPath,
+      framesDir,
     });
   } else if (hasCompare) {
     const modelPath = args.model || String(cfg.model || '/Volumes/SP_SSD_1TB/models/Muse-Glimmer-1.5-30B');

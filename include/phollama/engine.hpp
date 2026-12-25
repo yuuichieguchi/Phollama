@@ -506,8 +506,10 @@ struct ModelMetadata {
     uint64_t weight_bytes = 0;
     bool is_photon = false;
     bool supports_prefix_cache = false;
+    bool supports_vision = false;
     bool uses_xml_tool_calls = false;
     bool uses_tool_response_tag = false;
+    bool chat_template_has_think = true;
     ToolCallFormat tool_call_format = ToolCallFormat::Json;
     ModelSamplingDefaults default_sampling;
     JsonObject extra_details;

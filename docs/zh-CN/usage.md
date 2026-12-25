@@ -11,7 +11,7 @@
 - **Arena** 可并排比较两个模型对同一问题的回答。用 `Phollama serve --model ./a.gguf --model ./b.gguf` 注册两个模型，然后在 Arena 中选择。
 - **Fusion**（Model Fusion Studio）支持通过实时权重合并（`linear` / `slerp`）、Logit 合成 / Proxy Tuning、`Think Relay` 与 `Mixture-of-Agents` 组合多个模型进行对话。详见[多模型融合（Model Fusion）](model-fusion.md)。
 - **Controls & Telemetry** 提供 Thinking Budget、Answer Room、2x2 采样网格（`Temp`、`Max Tok`、`Rep Pen`、`Pres Pen`）、`Soft Thinking (F9)` 与 `Verify Code (F6)` 开关、Voice Language、Auto-compact 与 Compaction Effort。监控面板显示内存占用、活动槽位、缓存命中情况和草稿令牌接受率。
-- **Desktop Computer Use（按需启用，macOS / Windows / Linux）**：在 **Tools -> Computer Use** 中启用 `computer_inspect` 和 `computer`。截图采用滑动窗口（仅保留最近 2 张工具截图）以控制 KV 缓存占用，纯文本模型会自动回退为 Accessibility / UI Automation 文本提示。按 `Cmd+Shift+Esc`（macOS）或 `Ctrl+Alt+Esc`（Windows / Linux）或点击 **Emergency Stop** 可立即紧急停止，点击 **Resume** 恢复。外部 MCP 客户端可通过 `PhollamaDesktop --mcp-computer-use`、`Phollama mcp-server --computer-use [--computer-use-only]` 或 `Phollama serve --enable-computer-use` 共用同一原生 OS 驱动。
+- **Desktop Computer Use（按需启用，macOS / Windows / Linux）**：在 **Tools -> Computer Use** 中启用 `computer_inspect` 和 `computer`。工具截图在聊天记录中默认折叠在 `Screenshot` 行内（点击后展开），采用滑动窗口（仅保留最近 2 张工具截图）以控制 KV 缓存占用，并自动选择被操作窗口所在的显示器。选择非视觉模型时会自动跳过操作后的截图采集（仍可显式调用 `screenshot` 动作），纯文本模型会自动回退为 Accessibility / UI Automation 文本提示。按 `Cmd+Shift+Esc`（macOS）或 `Ctrl+Alt+Esc`（Windows / Linux）或点击 **Emergency Stop** 可立即紧急停止，点击 **Resume** 恢复。外部 MCP 客户端可通过 `PhollamaDesktop --mcp-computer-use`、`Phollama mcp-server --computer-use [--computer-use-only]` 或 `Phollama serve --enable-computer-use` 共用同一原生 OS 驱动。
 - **Connect Agents** 提供客户端配置示例。使用 `--no-ui` 可关闭 Web UI。
 
 ## 终端对话与监控

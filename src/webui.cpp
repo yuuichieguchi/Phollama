@@ -1561,7 +1561,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     {
       name: 'computer_inspect',
       display_name: 'Computer Inspect',
-      description: 'Read-only desktop inspection: permissions/display status, screenshots, window list, Accessibility/UI Automation tree, and pointer position.',
+      description: 'Read-only desktop inspection: call list_windows to find window pid/window_id, ax_tree(pid=...) to inspect controls and readouts, screenshot for visual state, status for permissions, or cursor_position.',
       category: 'computer_use',
       source: 'desktop',
       requires_approval: false,
@@ -1585,7 +1585,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     {
       name: 'computer',
       display_name: 'Computer Control',
-      description: 'Native desktop GUI control (mouse clicks, drag, scroll, Unicode typing, key combos, window focus, wait, emergency stop/resume) with post-action screenshot feedback.',
+      description: 'Native desktop GUI control. Prefer list_windows -> ax_tree(pid) -> computer(action="batch", pid=..., include_screenshot=false, actions=[...]) for multi-step flows (such as calculator clicks or focus_window + type). Use left_click with target (element label) or coordinate + coordinate_space="screen".',
       category: 'computer_use',
       source: 'desktop',
       requires_approval: true,
@@ -1593,7 +1593,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       parameters: {
         type: 'object',
         properties: {
-          action: {type: 'string', enum: ['left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'mouse_move', 'left_mouse_down', 'left_mouse_up', 'left_click_drag', 'scroll', 'type', 'key', 'wait', 'focus_window', 'resume', 'emergency_stop', 'screenshot', 'status', 'cursor_position', 'list_windows', 'ax_tree']},
+          action: {type: 'string', enum: ['left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'mouse_move', 'left_mouse_down', 'left_mouse_up', 'left_click_drag', 'scroll', 'type', 'key', 'wait', 'focus_window', 'batch', 'resume', 'emergency_stop', 'screenshot', 'status', 'cursor_position', 'list_windows', 'ax_tree']},
           coordinate: {type: 'array', items: {type: 'number'}},
           start_coordinate: {type: 'array', items: {type: 'number'}},
           x: {type: 'number'},
@@ -1615,7 +1615,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           pid: {type: 'integer'},
           app_name: {type: 'string'},
           title: {type: 'string'},
-          reason: {type: 'string'}
+          reason: {type: 'string'},
+          target: {type: 'string'},
+          actions: {type: 'array', items: {type: 'object'}},
+          step_delay_ms: {type: 'integer'}
         },
         required: ['action']
       }
@@ -1633,7 +1636,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     if (typeof showToast === 'function') showToast('Computer Use halted (' + (src || CU_HOTKEY_HINT) + ')', 'err');
   };
 
-  let toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
+  let toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 16, defaultApproval: 'ask', perTool: {}};
   let serverToolsData = {capabilities: {}, tools: [], mcp_servers: []};
   let serverToolsReady = null;
   let sessionApprovals = {};
@@ -1648,7 +1651,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         toolPrefs = {
           enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
           toolChoice: ['auto', 'required', 'none'].includes(raw.toolChoice) ? raw.toolChoice : 'auto',
-          maxSteps: Number.isFinite(raw.maxSteps) ? Math.min(20, Math.max(1, raw.maxSteps)) : 8,
+          maxSteps: Number.isFinite(raw.maxSteps) ? Math.min(40, Math.max(1, raw.maxSteps)) : 16,
           defaultApproval: raw.defaultApproval === 'auto' ? 'auto' : 'ask',
           perTool: (raw.perTool && typeof raw.perTool === 'object') ? raw.perTool : {}
         };
@@ -2805,21 +2808,32 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           el.appendChild(detOut);
         }
         if (Array.isArray(m.images) && m.images.length) {
-          const imgWrap = document.createElement('div');
-          imgWrap.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:6px';
-          m.images.forEach(im => {
-            if (!im || !im.data) return;
-            const imgEl = document.createElement('img');
-            imgEl.src = 'data:' + (im.mime_type || 'image/png') + ';base64,' + im.data;
-            imgEl.alt = 'Tool screenshot';
-            imgEl.style.cssText = 'max-width:340px;max-height:220px;border-radius:8px;border:1px solid var(--border);cursor:zoom-in;display:block';
-            imgEl.onclick = () => {
-              const w = window.open('', '_blank');
-              if (w) w.document.write('<body style="margin:0;background:#121214;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="' + imgEl.src + '" style="max-width:100%;height:auto"></body>');
-            };
-            imgWrap.appendChild(imgEl);
-          });
-          el.appendChild(imgWrap);
+          const validImgs = m.images.filter(im => im && im.data);
+          if (validImgs.length) {
+            const detImg = document.createElement('details');
+            detImg.className = 'tool-card';
+            const sImg = document.createElement('summary');
+            const first = validImgs[0];
+            sImg.textContent = validImgs.length > 1
+              ? ('Screenshots (' + validImgs.length + ')')
+              : ('Screenshot' + ((first.width && first.height) ? (' (' + first.width + '×' + first.height + ')') : ''));
+            detImg.appendChild(sImg);
+            const imgWrap = document.createElement('div');
+            imgWrap.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;padding:8px 10px 10px';
+            validImgs.forEach(im => {
+              const imgEl = document.createElement('img');
+              imgEl.src = 'data:' + (im.mime_type || 'image/png') + ';base64,' + im.data;
+              imgEl.alt = 'Tool screenshot';
+              imgEl.style.cssText = 'max-width:340px;max-height:220px;border-radius:8px;border:1px solid var(--border);cursor:zoom-in;display:block';
+              imgEl.onclick = () => {
+                const w = window.open('', '_blank');
+                if (w) w.document.write('<body style="margin:0;background:#121214;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="' + imgEl.src + '" style="max-width:100%;height:auto"></body>');
+              };
+              imgWrap.appendChild(imgEl);
+            });
+            detImg.appendChild(imgWrap);
+            el.appendChild(detImg);
+          }
         }
         messagesEl.appendChild(el);
         return;
@@ -3070,7 +3084,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   function buildApiMessages(th) {
     const msgs = [];
-    const sp = ($('sysPrompt').value || '').trim();
+    const cuActive = toolPrefs.enabled && (() => {
+      const {byName} = collectActiveTools();
+      return byName.has('computer') || byName.has('computer_inspect');
+    })();
+    const cuGuide = cuActive ? (
+      'Computer Use guide:\n' +
+      '- Inspect windows with computer_inspect(action="list_windows") and inspect controls/readouts with computer_inspect(action="ax_tree", pid=...) (or action="screenshot").\n' +
+      '- Execute multi-step GUI sequences reliably with computer(action="batch", pid=..., actions=[...]) or single actions (left_click with target or coordinate + coordinate_space="screen", focus_window, type, key).\n' +
+      '- For calculators or forms, clear prior state first (target="Clear" or "AC") and click buttons in exact infix order (for example Clear, 7, *, 8, =), then read ax_tree or a screenshot to verify the actual result before answering.\n' +
+      '- Before typing into another window, focus or click that window first (focus_window or left_click, then type).'
+    ) : '';
+    const spRaw = ($('sysPrompt').value || '').trim();
+    const sp = spRaw ? (cuGuide ? (spRaw + '\n\n' + cuGuide) : spRaw) : cuGuide;
     if (sp) msgs.push({role: 'system', content: sp});
     let lastUserIdx = -1;
     for (let i = th.messages.length - 1; i >= 0; i--) {
@@ -3365,6 +3391,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     throw new Error('Unknown browser tool: ' + name);
   }
 
+  async function activeModelSupportsVision() {
+    const checkId = async id => {
+      if (!id) return false;
+      let m = modelMetaMap[id];
+      if (!m || !m.loaded) {
+        await refreshModels();
+        m = modelMetaMap[id];
+      }
+      if (!m) return false;
+      if (typeof m.supports_vision === 'boolean') return m.supports_vision;
+      return !!(m.gguf && m.gguf.vision_enabled);
+    };
+    if (activeLiveFusion && Array.isArray(activeLiveFusion.models) && activeLiveFusion.models.length) {
+      for (const mid of activeLiveFusion.models) {
+        if (await checkId(mid)) return true;
+      }
+      return false;
+    }
+    return await checkId(modelSelect.value);
+  }
+
   async function executeSingleToolCall(tc, byName, th, aborter) {
     const fn = (tc && tc.function) ? tc.function : {};
     const toolName = fn.name || 'unknown';
@@ -3412,8 +3459,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           return;
         }
         if (ans.always) sessionApprovals[th.id].add(toolName);
+        if (toolName === 'computer') {
+          parsedArgs = Object.assign({}, parsedArgs, {user_approved: true});
+        }
         toolEntry.status = 'running';
         if (activeThreadId === th.id) renderMessages();
+      }
+
+      if (toolName === 'computer') {
+        const actLc = String(parsedArgs.action || '').toLowerCase();
+        if (actLc !== 'screenshot' && typeof parsedArgs.include_screenshot !== 'boolean') {
+          const hasVision = await activeModelSupportsVision();
+          if (!hasVision) {
+            parsedArgs = Object.assign({}, parsedArgs, {include_screenshot: false});
+          }
+        }
       }
 
       if (reg.kind === 'browser') {
@@ -3566,7 +3626,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       } else {
         if (serverToolsReady) { try { await serverToolsReady; } catch (_) {} }
         const model = modelSelect.value || 'default';
-        const maxSteps = toolPrefs.enabled ? Math.min(20, Math.max(1, toolPrefs.maxSteps || 8)) : 1;
+        const maxSteps = toolPrefs.enabled ? Math.min(40, Math.max(1, toolPrefs.maxSteps || 16)) : 1;
         for (let step = 0; step < maxSteps; step++) {
           const apiMsgs = buildApiMessages(th);
           const {apiTools, byName} = collectActiveTools();
@@ -4583,7 +4643,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       ['Cline / Roo Code', 'Extension Settings -> OpenAI Compatible -> Base URL', `${base}/v1`],
       ['Aider', 'Run in a new terminal', `OPENAI_API_BASE="${base}/v1" OPENAI_API_KEY="${key}" aider --model openai/${model}`],
       ['OpenClaw', 'Run in a new terminal', `OPENAI_BASE_URL="${base}/v1" OPENAI_API_KEY="${key}" openclaw --model ${model}`],
-      ['Ollama Clients', 'Run in a new terminal', `export OLLAMA_HOST="${base}"`]
+      ['Ollama Clients', 'Run in a new terminal', `export OLLAMA_HOST="${base}"`],
+      ['Computer Use MCP Server', 'mcpServers JSON (Claude Code / Cursor / Codex)', '{\n  "mcpServers": {\n    "phollama-computer-use": {\n      "command": "/Applications/Phollama.app/Contents/MacOS/PhollamaDesktop",\n      "args": ["--mcp-computer-use"]\n    }\n  }\n}'],
+      ['Phollama MCP Server', 'mcpServers JSON (Server + Computer Use)', '{\n  "mcpServers": {\n    "phollama": {\n      "command": "Phollama",\n      "args": ["mcp-server", "--computer-use", "--url", "' + base + '"]\n    }\n  }\n}']
     ];
     const list = $('connectList');
     list.innerHTML = '';
@@ -5441,7 +5503,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('defaultApprovalSelect').onchange = e => { toolPrefs.defaultApproval = e.target.value === 'auto' ? 'auto' : 'ask'; saveToolState(); renderToolsModalLists(); };
   $('clearSessionApprovalsBtn').onclick = () => { sessionApprovals = {}; showToast('Cleared per-chat tool approvals.', 'ok'); };
   $('resetToolsCfgBtn').onclick = () => {
-    toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
+    toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 16, defaultApproval: 'ask', perTool: {}};
     saveToolState();
     renderToolsModalLists();
     updateToolsHud();

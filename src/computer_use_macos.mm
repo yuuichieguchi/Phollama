@@ -251,7 +251,13 @@ void traverse_ax(AXUIElementRef el,
     info.enabled = ax_copy_bool(el, kAXEnabledAttribute, true);
     info.focused = ax_copy_bool(el, kAXFocusedAttribute, false);
 
-    if (!info.role.empty() || !info.title.empty() || !info.value.empty()) {
+    const bool is_menubar = (info.role == "AXMenuBar");
+    if (is_menubar) return;
+    const bool is_anon_container =
+        (info.role == "AXGroup" || info.role == "AXSplitGroup" ||
+         info.role == "AXLayoutArea" || info.role == "AXScrollArea") &&
+        info.title.empty() && info.description.empty() && info.value.empty();
+    if (!is_anon_container && (!info.role.empty() || !info.title.empty() || !info.value.empty())) {
         out_nodes.push_back(std::move(info));
     }
     if (depth >= max_depth || static_cast<int>(out_nodes.size()) >= max_nodes) return;
@@ -514,6 +520,26 @@ bool mouse_move(int x, int y, std::string& err_out) {
         err_out = "Accessibility permission is required for mouse control.";
         return false;
     }
+    ScreenPoint cur{x, y};
+    std::string gerr;
+    if (get_cursor_position(cur, gerr)) {
+        int dx = x - cur.x;
+        int dy = y - cur.y;
+        if (dx * dx + dy * dy > 24 * 24) {
+            constexpr int kSteps = 6;
+            for (int i = 1; i < kSteps; ++i) {
+                double t = static_cast<double>(i) / static_cast<double>(kSteps);
+                double ix = cur.x + dx * t;
+                double iy = cur.y + dy * t;
+                CGEventRef step = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, CGPointMake(ix, iy), kCGMouseButtonLeft);
+                if (step) {
+                    CGEventPost(kCGHIDEventTap, step);
+                    CFRelease(step);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+            }
+        }
+    }
     CGEventRef ev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
     if (!ev) {
         err_out = "Failed to create CGEventMouseMoved";
@@ -556,10 +582,101 @@ bool mouse_button_up(int x, int y, int button, int click_count, std::string& err
     return true;
 }
 
+void activate_pid_via_ax(pid_t pid) {
+    if (pid <= 0) return;
+    NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (app) {
+        [app activateWithOptions:static_cast<NSApplicationActivationOptions>(0)];
+    }
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef ax_app = AXUIElementCreateApplication(pid);
+        if (ax_app) {
+            AXUIElementSetAttributeValue(ax_app, kAXFrontmostAttribute, kCFBooleanTrue);
+            CFTypeRef wins_ref = nullptr;
+            if (AXUIElementCopyAttributeValue(ax_app, kAXWindowsAttribute, &wins_ref) == kAXErrorSuccess && wins_ref) {
+                if (CFGetTypeID(wins_ref) == CFArrayGetTypeID() && CFArrayGetCount(reinterpret_cast<CFArrayRef>(wins_ref)) > 0) {
+                    AXUIElementRef w0 = reinterpret_cast<AXUIElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(reinterpret_cast<CFArrayRef>(wins_ref), 0)));
+                    if (w0) {
+                        AXUIElementPerformAction(w0, kAXRaiseAction);
+                        AXUIElementSetAttributeValue(w0, kAXMainAttribute, kCFBooleanTrue);
+                    }
+                }
+                CFRelease(wins_ref);
+            }
+            CFRelease(ax_app);
+        }
+    }
+}
+
+pid_t query_live_frontmost_pid() {
+    // 1. Synchronous Accessibility IPC to HIServices (no NSRunLoop dependency).
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (sys) {
+            CFTypeRef focused_app = nullptr;
+            if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &focused_app) == kAXErrorSuccess &&
+                focused_app) {
+                pid_t pid = 0;
+                if (AXUIElementGetPid(reinterpret_cast<AXUIElementRef>(focused_app), &pid) == kAXErrorSuccess &&
+                    pid > 0) {
+                    CFRelease(focused_app);
+                    CFRelease(sys);
+                    return pid;
+                }
+                CFRelease(focused_app);
+            }
+            CFRelease(sys);
+        }
+    }
+    // 2. Fallback: topmost on-screen layer-0 window in WindowServer z-order.
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (list) {
+        CFIndex n = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < n; ++i) {
+            CFDictionaryRef dict = reinterpret_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(list, i));
+            if (!dict) continue;
+            int layer = 0;
+            CFNumberRef layer_num = reinterpret_cast<CFNumberRef>(CFDictionaryGetValue(dict, kCGWindowLayer));
+            if (layer_num) CFNumberGetValue(layer_num, kCFNumberIntType, &layer);
+            if (layer != 0) continue;
+            CFDictionaryRef bdict = reinterpret_cast<CFDictionaryRef>(CFDictionaryGetValue(dict, kCGWindowBounds));
+            CGRect rect = CGRectZero;
+            if (bdict) CGRectMakeWithDictionaryRepresentation(bdict, &rect);
+            if (rect.size.width < 20 || rect.size.height < 20) continue;
+            int64_t pid = 0;
+            CFNumberRef pid_num = reinterpret_cast<CFNumberRef>(CFDictionaryGetValue(dict, kCGWindowOwnerPID));
+            if (pid_num) CFNumberGetValue(pid_num, kCFNumberSInt64Type, &pid);
+            if (pid > 0) {
+                CFRelease(list);
+                return static_cast<pid_t>(pid);
+            }
+        }
+        CFRelease(list);
+    }
+    // 3. Final fallback: cached AppKit frontmostApplication.
+    NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    return front ? front.processIdentifier : -1;
+}
+
 bool mouse_click(int x, int y, int button, int click_count, std::string& err_out) {
     if (!AXIsProcessTrusted()) {
         err_out = "Accessibility permission is required for mouse control.";
         return false;
+    }
+    std::string lerr;
+    auto wins = list_windows(false, 60, lerr);
+    pid_t front_pid = query_live_frontmost_pid();
+    for (const auto& w : wins) {
+        if (x >= w.screen_bounds.x && x < w.screen_bounds.x + w.screen_bounds.width &&
+            y >= w.screen_bounds.y && y < w.screen_bounds.y + w.screen_bounds.height) {
+            if (static_cast<pid_t>(w.pid) != front_pid) {
+                activate_pid_via_ax(static_cast<pid_t>(w.pid));
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            break;
+        }
     }
     mouse_move(x, y, err_out);
     int n = std::clamp(click_count, 1, 3);
@@ -728,8 +845,7 @@ std::vector<WindowInfo> list_windows(bool include_minimized, int max_windows, st
     CFArrayRef list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID);
     if (!list) return out;
 
-    NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    pid_t front_pid = front ? front.processIdentifier : -1;
+    pid_t front_pid = query_live_frontmost_pid();
 
     CFIndex n = CFArrayGetCount(list);
     for (CFIndex i = 0; i < n && static_cast<int>(out.size()) < max_windows; ++i) {
@@ -762,6 +878,21 @@ std::vector<WindowInfo> list_windows(bool include_minimized, int max_windows, st
         wi.app_name = cfstring_to_utf8(owner);
         CFStringRef title = reinterpret_cast<CFStringRef>(CFDictionaryGetValue(dict, kCGWindowName));
         wi.title = cfstring_to_utf8(title);
+
+        bool is_onscreen = true;
+        CFBooleanRef onscreen_ref = reinterpret_cast<CFBooleanRef>(CFDictionaryGetValue(dict, kCGWindowIsOnscreen));
+        if (onscreen_ref && CFGetTypeID(onscreen_ref) == CFBooleanGetTypeID()) {
+            is_onscreen = CFBooleanGetValue(onscreen_ref);
+        } else if (include_minimized) {
+            is_onscreen = false;
+        }
+        if (!is_onscreen) {
+            NSRunningApplication* owner_app =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:static_cast<pid_t>(pid)];
+            if (!owner_app || owner_app.activationPolicy != NSApplicationActivationPolicyRegular || wi.title.empty()) {
+                continue;
+            }
+        }
 
         wi.screen_bounds = {
             static_cast<int>(std::lround(rect.origin.x)),
@@ -808,16 +939,8 @@ bool focus_window(uint64_t window_id,
         err_out = "No matching window found";
         return false;
     }
-    NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:static_cast<pid_t>(out_window.pid)];
-    if (!app) {
-        err_out = "Could not locate running application for PID " + std::to_string(out_window.pid);
-        return false;
-    }
-    BOOL ok = [app activateWithOptions:static_cast<NSApplicationActivationOptions>(0)];
-    if (!ok) {
-        err_out = "Failed to activate application " + out_window.app_name;
-        return false;
-    }
+    activate_pid_via_ax(static_cast<pid_t>(out_window.pid));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
     out_window.is_active = true;
     return true;
 }
@@ -827,20 +950,27 @@ std::vector<AxNodeInfo> inspect_ax_tree(int64_t pid,
                                         int max_depth,
                                         int max_nodes,
                                         std::string& err_out) {
-    (void)window_id;
     std::vector<AxNodeInfo> out;
     if (!AXIsProcessTrusted()) {
         err_out = "Accessibility permission is required to inspect the UI tree.";
         return out;
     }
     pid_t target_pid = static_cast<pid_t>(pid);
-    if (target_pid <= 0) {
-        NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!front) {
-            err_out = "No frontmost application found";
-            return out;
+    if (target_pid <= 0 && window_id != 0) {
+        std::string lerr;
+        for (const auto& w : list_windows(true, 200, lerr)) {
+            if (w.window_id == window_id && w.pid > 0) {
+                target_pid = static_cast<pid_t>(w.pid);
+                break;
+            }
         }
-        target_pid = front.processIdentifier;
+    }
+    if (target_pid <= 0) {
+        target_pid = query_live_frontmost_pid();
+    }
+    if (target_pid <= 0) {
+        err_out = "No frontmost application found";
+        return out;
     }
     AXUIElementRef app_el = AXUIElementCreateApplication(target_pid);
     if (!app_el) {

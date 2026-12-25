@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -569,7 +570,190 @@ uint8_t paeth_predictor(uint8_t a, uint8_t b, uint8_t c) {
     return c;
 }
 
+std::string trim_ascii(std::string_view sv) {
+    size_t b = 0;
+    while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    size_t e = sv.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+    return std::string(sv.substr(b, e - b));
+}
+
+bool is_container_role(std::string_view role_lc) {
+    return role_lc == "axapplication" || role_lc == "axwindow" || role_lc == "axmenubar" ||
+           role_lc == "axtoolbar" || role_lc == "application" || role_lc == "window" ||
+           role_lc == "frame" || role_lc == "root pane";
+}
+
+bool is_interactive_role(std::string_view role_lc) {
+    return role_lc == "axbutton" || role_lc == "button" || role_lc == "push button" ||
+           role_lc == "axtextfield" || role_lc == "axtextarea" || role_lc == "axcheckbox" ||
+           role_lc == "axradiobutton" || role_lc == "axpopupbutton" || role_lc == "axmenuitem" ||
+           role_lc == "axtab" || role_lc == "edit" || role_lc == "check box" ||
+           role_lc == "radio button" || role_lc == "combo box" || role_lc == "menu item";
+}
+
+bool is_static_text_role(std::string_view role_lc) {
+    return role_lc == "axstatictext" || role_lc == "text" || role_lc == "label";
+}
+
+int find_alias_group(std::string_view label_lc) {
+    static constexpr const char* const kMultiply[] = {"*", "×", "✕", "✖", "multiply", "multiplybutton", "乗算", nullptr};
+    static constexpr const char* const kDivide[] = {"/", "÷", "divide", "dividebutton", "除算", nullptr};
+    static constexpr const char* const kAdd[] = {"+", "＋", "add", "plus", "plusbutton", "加算", nullptr};
+    static constexpr const char* const kSubtract[] = {"-", "−", "–", "subtract", "minus", "minusbutton", "減算", nullptr};
+    static constexpr const char* const kEquals[] = {"=", "＝", "equals", "equal", "equalbutton", "計算実行", nullptr};
+    static constexpr const char* const kClear[] = {"ac", "c", "clear", "allclear", "all clear", "clearbutton", "clearentrybutton", "消去", "すべて消去", nullptr};
+    static constexpr const char* const kDelete[] = {"backspace", "delete", "del", "⌫", "backbutton", "削除", nullptr};
+    static constexpr const char* const kPercent[] = {"%", "％", "percent", "percentbutton", "パーセント", nullptr};
+    static constexpr const char* const kDecimal[] = {".", "decimal", "decimalseparatorbutton", "小数点", nullptr};
+    static constexpr const char* const kNegate[] = {"+/-", "±", "negate", "negatebutton", "記号を変更", nullptr};
+    static constexpr const char* const kD0[] = {"0", "zero", "num0button", nullptr};
+    static constexpr const char* const kD1[] = {"1", "one", "num1button", nullptr};
+    static constexpr const char* const kD2[] = {"2", "two", "num2button", nullptr};
+    static constexpr const char* const kD3[] = {"3", "three", "num3button", nullptr};
+    static constexpr const char* const kD4[] = {"4", "four", "num4button", nullptr};
+    static constexpr const char* const kD5[] = {"5", "five", "num5button", nullptr};
+    static constexpr const char* const kD6[] = {"6", "six", "num6button", nullptr};
+    static constexpr const char* const kD7[] = {"7", "seven", "num7button", nullptr};
+    static constexpr const char* const kD8[] = {"8", "eight", "num8button", nullptr};
+    static constexpr const char* const kD9[] = {"9", "nine", "num9button", nullptr};
+    static constexpr const char* const* const kGroups[] = {
+        kMultiply, kDivide, kAdd, kSubtract, kEquals, kClear, kDelete, kPercent, kDecimal, kNegate,
+        kD0, kD1, kD2, kD3, kD4, kD5, kD6, kD7, kD8, kD9
+    };
+    for (size_t g = 0; g < sizeof(kGroups) / sizeof(kGroups[0]); ++g) {
+        for (size_t i = 0; kGroups[g][i] != nullptr; ++i) {
+            if (label_lc == kGroups[g][i]) return static_cast<int>(g);
+        }
+    }
+    return -1;
+}
+
+bool find_ax_target_node_impl(const std::vector<AxNodeInfo>& nodes,
+                              std::string_view target_query,
+                              AxNodeInfo& out_node,
+                              std::vector<std::string>* available_targets_out) {
+    const std::string q_trim = trim_ascii(target_query);
+    if (q_trim.empty()) {
+        if (available_targets_out) available_targets_out->clear();
+        return false;
+    }
+    const std::string q_lc = to_lower_ascii(q_trim);
+    const int q_group = find_alias_group(q_lc);
+
+    auto pick_role_rank = [](const AxNodeInfo& n) -> int {
+        std::string r = to_lower_ascii(n.role);
+        if (is_interactive_role(r)) return 0;
+        if (is_static_text_role(r)) return 2;
+        return 1;
+    };
+
+    const AxNodeInfo* best_node = nullptr;
+    int best_tier = 99;
+    int best_role_rank = 99;
+
+    auto consider = [&](const AxNodeInfo& n, int tier) {
+        int rr = pick_role_rank(n);
+        if (tier < best_tier || (tier == best_tier && rr < best_role_rank)) {
+            best_node = &n;
+            best_tier = tier;
+            best_role_rank = rr;
+        }
+    };
+
+    for (const auto& n : nodes) {
+        if (!n.has_bounds || n.screen_bounds.width <= 0 || n.screen_bounds.height <= 0 || !n.enabled) {
+            continue;
+        }
+        std::string role_lc = to_lower_ascii(n.role);
+        if (is_container_role(role_lc)) continue;
+
+        const std::string* fields[3] = {&n.title, &n.description, &n.automation_id};
+        // Tier 1: Exact match
+        for (const std::string* f : fields) {
+            if (!f->empty() && *f == q_trim) {
+                consider(n, 1);
+                break;
+            }
+        }
+        // Tier 2: Case-insensitive exact match or canonical alias group match
+        for (const std::string* f : fields) {
+            if (f->empty()) continue;
+            std::string flc = to_lower_ascii(*f);
+            if (flc == q_lc || (q_group >= 0 && find_alias_group(flc) == q_group)) {
+                consider(n, 2);
+                break;
+            }
+        }
+        // Tier 3: Substring match only when query has >= 2 bytes
+        if (q_trim.size() >= 2) {
+            for (const std::string* f : fields) {
+                if (f->empty()) continue;
+                std::string flc = to_lower_ascii(*f);
+                if (flc.find(q_lc) != std::string::npos) {
+                    consider(n, 3);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (best_node) {
+        out_node = *best_node;
+        return true;
+    }
+
+    if (available_targets_out) {
+        available_targets_out->clear();
+        for (const auto& n : nodes) {
+            if (!n.has_bounds || n.screen_bounds.width <= 0 || n.screen_bounds.height <= 0 || !n.enabled) {
+                continue;
+            }
+            if (is_container_role(to_lower_ascii(n.role))) continue;
+            const std::string& lbl = !n.description.empty() ? n.description
+                                     : (!n.title.empty() ? n.title : n.automation_id);
+            if (lbl.empty()) continue;
+            if (std::find(available_targets_out->begin(), available_targets_out->end(), lbl) ==
+                available_targets_out->end()) {
+                available_targets_out->push_back(lbl);
+                if (available_targets_out->size() >= 24) break;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+bool find_ax_target_node(const std::vector<AxNodeInfo>& nodes,
+                         std::string_view target_query,
+                         AxNodeInfo& out_node,
+                         std::vector<std::string>* available_targets_out) {
+    return find_ax_target_node_impl(nodes, target_query, out_node, available_targets_out);
+}
+
+int pick_display_for_screen_point(const std::vector<DisplayInfo>& displays, int sx, int sy) {
+    if (displays.empty()) return 0;
+    int best_idx = displays[0].index;
+    int64_t best_dist2 = std::numeric_limits<int64_t>::max();
+    for (const auto& d : displays) {
+        const int64_t max_x = static_cast<int64_t>(d.logical_x) + std::max(1, d.logical_width) - 1;
+        const int64_t max_y = static_cast<int64_t>(d.logical_y) + std::max(1, d.logical_height) - 1;
+        const int64_t dx = (sx < d.logical_x) ? (static_cast<int64_t>(d.logical_x) - sx)
+                                              : (sx > max_x ? static_cast<int64_t>(sx) - max_x : 0);
+        const int64_t dy = (sy < d.logical_y) ? (static_cast<int64_t>(d.logical_y) - sy)
+                                              : (sy > max_y ? static_cast<int64_t>(sy) - max_y : 0);
+        const int64_t dist2 = dx * dx + dy * dy;
+        if (dist2 == 0) {
+            return d.index;
+        }
+        if (dist2 < best_dist2) {
+            best_dist2 = dist2;
+            best_idx = d.index;
+        }
+    }
+    return best_idx;
+}
 
 // ---------------------------------------------------------------------------
 // Public Pure Helpers
@@ -929,6 +1113,9 @@ void ComputerUseDriver::reset_emergency_stop() {
         halt_reason_.clear();
         human_interrupted_ = false;
         has_last_agent_cursor_ = false;
+        last_target_pid_ = 0;
+        last_target_window_id_ = 0;
+        last_target_display_ = -1;
         path = cfg_.halt_sentinel_path;
     }
     if (!path.empty()) {
@@ -936,6 +1123,15 @@ void ComputerUseDriver::reset_emergency_stop() {
         std::filesystem::remove(path, ec);
     }
     emergency_halted_.store(false, std::memory_order_release);
+}
+
+void ComputerUseDriver::reset_turn_cursor_baseline() {
+    std::lock_guard<std::mutex> lk(mu_);
+    human_interrupted_ = false;
+    has_last_agent_cursor_ = false;
+    last_target_pid_ = 0;
+    last_target_window_id_ = 0;
+    last_target_display_ = -1;
 }
 
 bool ComputerUseDriver::is_emergency_halted() const noexcept {
@@ -1260,6 +1456,7 @@ ComputerUseResult ComputerUseDriver::make_list_windows_result_locked(const JsonV
     int max_w = clamp_int(static_cast<int>(args.at_or_null("max_windows").as_int(50)), 1, 200);
     std::string err;
     auto wins = platform::list_windows(include_min, max_w, err);
+    auto displays = platform::list_displays();
     JsonArray arr;
     for (const auto& w : wins) {
         JsonObject o;
@@ -1274,6 +1471,19 @@ ComputerUseResult ComputerUseDriver::make_list_windows_result_locked(const JsonV
         b["width"] = static_cast<int64_t>(w.screen_bounds.width);
         b["height"] = static_cast<int64_t>(w.screen_bounds.height);
         o["screen_bounds"] = std::move(b);
+        int cx = w.screen_bounds.x + w.screen_bounds.width / 2;
+        int cy = w.screen_bounds.y + w.screen_bounds.height / 2;
+        JsonArray cs;
+        cs.emplace_back(static_cast<int64_t>(cx));
+        cs.emplace_back(static_cast<int64_t>(cy));
+        o["center_screen"] = std::move(cs);
+        for (const auto& d : displays) {
+            if (cx >= d.logical_x && cx < d.logical_x + d.logical_width &&
+                cy >= d.logical_y && cy < d.logical_y + d.logical_height) {
+                o["display_index"] = static_cast<int64_t>(d.index);
+                break;
+            }
+        }
         if (last_viewport_.valid) {
             ScreenRect ir = project_screen_rect_to_image(w.screen_bounds, last_viewport_);
             JsonObject ib;
@@ -1297,14 +1507,18 @@ ComputerUseResult ComputerUseDriver::make_ax_tree_result_locked(const JsonValue&
     ComputerUseResult res;
     int64_t pid = args.at_or_null("pid").as_int(0);
     uint64_t wid = static_cast<uint64_t>(std::max<int64_t>(0, args.at_or_null("window_id").as_int(0)));
-    int max_depth = clamp_int(static_cast<int>(args.at_or_null("max_depth").as_int(4)), 1, 10);
-    int max_nodes = clamp_int(static_cast<int>(args.at_or_null("max_nodes").as_int(120)), 1, 500);
+    int max_depth = clamp_int(static_cast<int>(args.at_or_null("max_depth").as_int(10)), 1, 16);
+    int max_nodes = clamp_int(static_cast<int>(args.at_or_null("max_nodes").as_int(160)), 1, 500);
     std::string err;
     auto nodes = platform::inspect_ax_tree(pid, wid, max_depth, max_nodes, err);
     if (nodes.empty() && !err.empty()) {
         res.ok = false;
         res.error = err;
         return res;
+    }
+    if (!nodes.empty()) {
+        if (pid > 0) last_target_pid_ = pid;
+        if (wid > 0) last_target_window_id_ = wid;
     }
     JsonArray arr;
     for (const auto& n : nodes) {
@@ -1324,6 +1538,10 @@ ComputerUseResult ComputerUseDriver::make_ax_tree_result_locked(const JsonValue&
             b["width"] = static_cast<int64_t>(n.screen_bounds.width);
             b["height"] = static_cast<int64_t>(n.screen_bounds.height);
             o["screen_bounds"] = std::move(b);
+            JsonArray cs;
+            cs.emplace_back(static_cast<int64_t>(n.screen_bounds.x + n.screen_bounds.width / 2));
+            cs.emplace_back(static_cast<int64_t>(n.screen_bounds.y + n.screen_bounds.height / 2));
+            o["center_screen"] = std::move(cs);
             if (last_viewport_.valid) {
                 ScreenRect ir = project_screen_rect_to_image(n.screen_bounds, last_viewport_);
                 JsonObject ib;
@@ -1341,7 +1559,7 @@ ComputerUseResult ComputerUseDriver::make_ax_tree_result_locked(const JsonValue&
     out["nodes"] = std::move(arr);
     if (!err.empty()) out["note"] = err;
     res.ok = true;
-    res.content = JsonValue(std::move(out)).dump(2);
+    res.content = JsonValue(std::move(out)).dump();
     return res;
 }
 
@@ -1358,6 +1576,7 @@ void ComputerUseDriver::append_post_action_screenshot_locked(const JsonValue& ar
     }
     ComputerUseResult ss = capture_screenshot_locked(display_index, max_dim, false);
     if (ss.ok && !ss.images.empty()) {
+        payload["screenshot_display_index"] = static_cast<int64_t>(display_index);
         payload["screenshot_width"] = static_cast<int64_t>(ss.images[0].width);
         payload["screenshot_height"] = static_cast<int64_t>(ss.images[0].height);
         result.images.push_back(std::move(ss.images[0]));
@@ -1408,6 +1627,98 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
         ComputerUseResult r;
         r.error = "Missing required 'action' field for computer tool.";
         return finish(std::move(r));
+    }
+
+    // Sequential action batching (executes before locking mu_ so each sub-action re-checks INV-S1..S4 cleanly).
+    if (action == "batch") {
+        const JsonValue& arr_v = args.at_or_null("actions");
+        if (!arr_v.is_array() || arr_v.as_array().empty()) {
+            ComputerUseResult r;
+            r.error = "action='batch' requires a non-empty 'actions' array.";
+            return finish(std::move(r));
+        }
+        const auto& arr = arr_v.as_array();
+        if (arr.size() > 32) {
+            ComputerUseResult r;
+            r.error = "action='batch' supports at most 32 sub-actions.";
+            return finish(std::move(r));
+        }
+        const bool top_approved = args.at_or_null("user_approved").as_bool(false);
+        const bool final_ss = args.at_or_null("include_screenshot").as_bool(true);
+        const int step_delay = clamp_int(static_cast<int>(args.at_or_null("step_delay_ms").as_int(220)), 0, 2000);
+
+        ComputerUseResult br;
+        JsonArray steps_arr;
+        int64_t active_pid = args.at_or_null("pid").as_int(0);
+        int64_t active_wid = std::max<int64_t>(0, args.at_or_null("window_id").as_int(0));
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (!arr[i].is_object()) {
+                br.error = "batch sub-action at index " + std::to_string(i) + " must be an object.";
+                return finish(std::move(br));
+            }
+            JsonObject sub = arr[i].as_object();
+            const std::string sub_act = to_lower_ascii(JsonValue(sub).at_or_null("action").as_string());
+            if (sub_act.empty() || sub_act == "batch") {
+                br.error = "Invalid batch sub-action at index " + std::to_string(i) + " (empty or nested batch).";
+                return finish(std::move(br));
+            }
+            if (!sub.count("pid") && active_pid > 0) {
+                sub["pid"] = active_pid;
+            }
+            if (!sub.count("window_id") && active_wid > 0) {
+                sub["window_id"] = active_wid;
+            }
+            for (const char* k : {"display", "coordinate_space"}) {
+                if (!sub.count(k) && args.contains(k)) {
+                    sub[k] = args.at_or_null(k);
+                }
+            }
+            if (i == 0 && top_approved) {
+                sub["user_approved"] = true;
+            }
+            if (!sub.count("include_screenshot")) {
+                sub["include_screenshot"] = (i + 1 == arr.size()) ? final_ss : false;
+            }
+            ComputerUseResult sr = execute_tool("computer", JsonValue(std::move(sub)));
+            if (!sr.ok) {
+                return finish(std::move(sr));
+            }
+            try {
+                JsonValue step_json = JsonValue::parse(sr.content);
+                if (sub_act == "focus_window") {
+                    int64_t fpid = step_json.at_or_null("pid").as_int(0);
+                    int64_t fwid = std::max<int64_t>(0, step_json.at_or_null("window_id").as_int(0));
+                    if (fpid > 0) active_pid = fpid;
+                    if (fwid > 0) active_wid = fwid;
+                }
+                steps_arr.emplace_back(std::move(step_json));
+            } catch (...) {
+                steps_arr.emplace_back(sr.content);
+            }
+            if (i + 1 == arr.size() && !sr.images.empty()) {
+                br.images = std::move(sr.images);
+            }
+            if (i + 1 < arr.size() && step_delay > 0) {
+                int rem = step_delay;
+                while (rem > 0) {
+                    int sl = std::min(rem, 100);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(sl));
+                    rem -= sl;
+                    if (platform::is_emergency_hotkey_pressed()) {
+                        trigger_emergency_stop("Emergency stop hotkey pressed during batch");
+                        br.error = "Blocked by emergency stop hotkey during batch.";
+                        return finish(std::move(br));
+                    }
+                }
+            }
+        }
+        JsonObject out;
+        out["action"] = "batch";
+        out["completed_steps"] = static_cast<int64_t>(steps_arr.size());
+        out["steps"] = std::move(steps_arr);
+        br.ok = true;
+        br.content = JsonValue(std::move(out)).dump();
+        return finish(std::move(br));
     }
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -1468,6 +1779,10 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
                   ". Call computer(action=\"resume\") or click Resume in Phollama to clear.";
         return finish(std::move(r));
     }
+    if (args.at_or_null("user_approved").as_bool(false)) {
+        human_interrupted_ = false;
+        has_last_agent_cursor_ = false;
+    }
     std::string hi_err;
     if (check_human_interrupt_locked(hi_err)) {
         ComputerUseResult r;
@@ -1476,7 +1791,29 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
         return finish(std::move(r));
     }
 
-    std::string coord_space = to_lower_ascii(args.at_or_null("coordinate_space").as_string_or("image"));
+    const bool has_explicit_cs = args.contains("coordinate_space") && args.at_or_null("coordinate_space").is_string();
+    const bool has_explicit_disp = args.contains("display") && args.at_or_null("display").is_number();
+    if (has_explicit_disp) {
+        last_target_display_ = disp_idx;
+    }
+    auto update_disp_from_point = [&](int sx, int sy) {
+        if (!has_explicit_disp) {
+            auto ds = platform::list_displays();
+            if (!ds.empty()) {
+                disp_idx = pick_display_for_screen_point(ds, sx, sy);
+                last_target_display_ = disp_idx;
+            }
+        }
+    };
+    auto update_disp_from_window = [&](const WindowInfo& w) {
+        if (w.screen_bounds.width > 0 && w.screen_bounds.height > 0) {
+            update_disp_from_point(w.screen_bounds.x + w.screen_bounds.width / 2,
+                                   w.screen_bounds.y + w.screen_bounds.height / 2);
+        }
+    };
+    std::string coord_space = has_explicit_cs
+                                  ? to_lower_ascii(args.at_or_null("coordinate_space").as_string())
+                                  : "image";
     if (coord_space != "image" && coord_space != "normalized_1000" && coord_space != "screen") {
         coord_space = "image";
     }
@@ -1487,13 +1824,64 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
                                  ScreenPoint& out_pt,
                                  std::string& err_out) -> bool {
         double raw_x = 0.0, raw_y = 0.0;
-        if (!parse_coord(args, pair_key, x_key, y_key, raw_x, raw_y)) {
-            err_out = std::string("Missing coordinates (provide ") + pair_key + ": [x, y] or " + x_key + "/" + y_key + ")";
+        std::string eff_cs = coord_space;
+        bool has_coords = parse_coord(args, pair_key, x_key, y_key, raw_x, raw_y);
+        if (!has_coords && std::string(pair_key) == "coordinate") {
+            const std::string target_lbl = args.at_or_null("target").as_string();
+            if (!target_lbl.empty()) {
+                const int64_t req_pid = args.at_or_null("pid").as_int(0);
+                const uint64_t req_wid = static_cast<uint64_t>(std::max<int64_t>(0, args.at_or_null("window_id").as_int(0)));
+                std::string ax_err;
+                auto nodes = platform::inspect_ax_tree(req_pid, req_wid, 12, 240, ax_err);
+                AxNodeInfo matched;
+                std::vector<std::string> avail;
+                bool found = find_ax_target_node(nodes, target_lbl, matched, &avail);
+                if (!found && req_pid <= 0 && req_wid == 0 && (last_target_pid_ > 0 || last_target_window_id_ > 0)) {
+                    std::string fb_err;
+                    auto fb_nodes = platform::inspect_ax_tree(last_target_pid_, last_target_window_id_, 12, 240, fb_err);
+                    std::vector<std::string> fb_avail;
+                    found = find_ax_target_node(fb_nodes, target_lbl, matched, &fb_avail);
+                    if (!found && !fb_avail.empty()) avail = std::move(fb_avail);
+                }
+                if (!found) {
+                    std::string msg = "Could not find UI element matching target '" + target_lbl + "' in ax_tree";
+                    if (!avail.empty()) {
+                        msg += ". Available targets: [";
+                        for (size_t i = 0; i < avail.size(); ++i) {
+                            if (i > 0) msg += ", ";
+                            msg += avail[i];
+                        }
+                        msg += "]";
+                    }
+                    err_out = std::move(msg);
+                    return false;
+                }
+                raw_x = matched.screen_bounds.x + matched.screen_bounds.width * 0.5;
+                raw_y = matched.screen_bounds.y + matched.screen_bounds.height * 0.5;
+                eff_cs = "screen";
+                has_coords = true;
+            }
+        }
+        if (!has_coords) {
+            err_out = std::string("Missing coordinates (provide ") + pair_key + ": [x, y], " + x_key + "/" + y_key + ", or target)";
             return false;
+        }
+        if (!has_explicit_cs && eff_cs != "screen" && (!last_viewport_.valid || raw_x < 0.0 || raw_y < 0.0)) {
+            eff_cs = "screen";
+        }
+        if (eff_cs == "screen" && !has_explicit_disp) {
+            auto displays = platform::list_displays();
+            if (!displays.empty()) {
+                disp_idx = pick_display_for_screen_point(
+                    displays,
+                    static_cast<int>(std::floor(raw_x + 0.5)),
+                    static_cast<int>(std::floor(raw_y + 0.5)));
+                last_target_display_ = disp_idx;
+            }
         }
         ScreenshotViewport vp = ensure_viewport_locked(disp_idx, max_dim, err_out);
         if (!vp.valid) return false;
-        out_pt = map_to_os_point(raw_x, raw_y, coord_space, vp);
+        out_pt = map_to_os_point(raw_x, raw_y, eff_cs, vp);
         return true;
     };
 
@@ -1524,14 +1912,19 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
                action == "double_click" || action == "triple_click") {
         ScreenPoint pt;
         double rx = 0.0, ry = 0.0;
-        if (parse_coord(args, "coordinate", "x", "y", rx, ry)) {
+        if (parse_coord(args, "coordinate", "x", "y", rx, ry) || !args.at_or_null("target").as_string().empty()) {
             if (!resolve_target_pt("coordinate", "x", "y", pt, err)) {
                 res.error = err;
                 return finish(std::move(res));
             }
-        } else if (!platform::get_cursor_position(pt, err)) {
-            res.error = err;
-            return finish(std::move(res));
+            const std::string tlbl = args.at_or_null("target").as_string();
+            if (!tlbl.empty()) payload["target"] = tlbl;
+        } else {
+            if (!platform::get_cursor_position(pt, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            update_disp_from_point(pt.x, pt.y);
         }
         int btn = 0;
         int clicks = 1;
@@ -1549,14 +1942,19 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
     } else if (action == "left_mouse_down" || action == "left_mouse_up") {
         ScreenPoint pt;
         double rx = 0.0, ry = 0.0;
-        if (parse_coord(args, "coordinate", "x", "y", rx, ry)) {
+        if (parse_coord(args, "coordinate", "x", "y", rx, ry) || !args.at_or_null("target").as_string().empty()) {
             if (!resolve_target_pt("coordinate", "x", "y", pt, err)) {
                 res.error = err;
                 return finish(std::move(res));
             }
-        } else if (!platform::get_cursor_position(pt, err)) {
-            res.error = err;
-            return finish(std::move(res));
+            const std::string tlbl = args.at_or_null("target").as_string();
+            if (!tlbl.empty()) payload["target"] = tlbl;
+        } else {
+            if (!platform::get_cursor_position(pt, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            update_disp_from_point(pt.x, pt.y);
         }
         bool ok = (action == "left_mouse_down")
                       ? platform::mouse_button_down(pt.x, pt.y, 0, 1, err)
@@ -1591,14 +1989,19 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
     } else if (action == "scroll") {
         ScreenPoint pt;
         double rx = 0.0, ry = 0.0;
-        if (parse_coord(args, "coordinate", "x", "y", rx, ry)) {
+        if (parse_coord(args, "coordinate", "x", "y", rx, ry) || !args.at_or_null("target").as_string().empty()) {
             if (!resolve_target_pt("coordinate", "x", "y", pt, err)) {
                 res.error = err;
                 return finish(std::move(res));
             }
-        } else if (!platform::get_cursor_position(pt, err)) {
-            res.error = err;
-            return finish(std::move(res));
+            const std::string tlbl = args.at_or_null("target").as_string();
+            if (!tlbl.empty()) payload["target"] = tlbl;
+        } else {
+            if (!platform::get_cursor_position(pt, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            update_disp_from_point(pt.x, pt.y);
         }
         int amount = clamp_int(static_cast<int>(args.at_or_null("scroll_amount").as_int(5)), 1, 100);
         std::string dir = to_lower_ascii(args.at_or_null("scroll_direction").as_string_or("down"));
@@ -1628,6 +2031,68 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
             res.error = "Text too long for type action (max 16384 bytes).";
             return finish(std::move(res));
         }
+        const uint64_t wid = static_cast<uint64_t>(std::max<int64_t>(0, args.at_or_null("window_id").as_int(0)));
+        const int64_t pid = args.at_or_null("pid").as_int(0);
+        std::string query = args.at_or_null("app_name").as_string();
+        if (query.empty()) query = args.at_or_null("title").as_string();
+        bool resolved_win_disp = false;
+        if (wid != 0 || pid != 0 || !query.empty()) {
+            WindowInfo focused_win;
+            if (!platform::focus_window(wid, pid, query, focused_win, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            if (focused_win.pid > 0) last_target_pid_ = focused_win.pid;
+            if (focused_win.window_id > 0) last_target_window_id_ = focused_win.window_id;
+            update_disp_from_window(focused_win);
+            resolved_win_disp = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            payload["pid"] = focused_win.pid;
+            payload["window_id"] = static_cast<int64_t>(focused_win.window_id);
+        }
+        double rx = 0.0, ry = 0.0;
+        bool clicked_pt = false;
+        if (parse_coord(args, "coordinate", "x", "y", rx, ry) || !args.at_or_null("target").as_string().empty()) {
+            ScreenPoint pt;
+            if (!resolve_target_pt("coordinate", "x", "y", pt, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            if (!platform::mouse_click(pt.x, pt.y, 0, 1, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            record_agent_cursor(pt);
+            clicked_pt = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            payload["screen_x"] = static_cast<int64_t>(pt.x);
+            payload["screen_y"] = static_cast<int64_t>(pt.y);
+        }
+        if (!has_explicit_disp && !resolved_win_disp && !clicked_pt) {
+            std::string lerr;
+            auto wins = platform::list_windows(false, 60, lerr);
+            const WindowInfo* chosen = nullptr;
+            if (last_target_window_id_ > 0) {
+                for (const auto& w : wins) {
+                    if (w.window_id == last_target_window_id_) { chosen = &w; break; }
+                }
+            }
+            if (!chosen && last_target_pid_ > 0) {
+                for (const auto& w : wins) {
+                    if (w.pid == last_target_pid_) { chosen = &w; break; }
+                }
+            }
+            if (!chosen) {
+                for (const auto& w : wins) {
+                    if (w.is_active) { chosen = &w; break; }
+                }
+            }
+            if (chosen) {
+                update_disp_from_window(*chosen);
+            } else if (last_target_display_ >= 0) {
+                disp_idx = last_target_display_;
+            }
+        }
         if (!platform::type_text(text, err)) {
             res.error = err;
             return finish(std::move(res));
@@ -1640,12 +2105,59 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
             res.error = "Missing required 'key' (or 'text') argument for key action.";
             return finish(std::move(res));
         }
+        const uint64_t wid = static_cast<uint64_t>(std::max<int64_t>(0, args.at_or_null("window_id").as_int(0)));
+        const int64_t pid = args.at_or_null("pid").as_int(0);
+        std::string query = args.at_or_null("app_name").as_string();
+        if (query.empty()) query = args.at_or_null("title").as_string();
+        bool resolved_win_disp = false;
+        if (wid != 0 || pid != 0 || !query.empty()) {
+            WindowInfo focused_win;
+            if (!platform::focus_window(wid, pid, query, focused_win, err)) {
+                res.error = err;
+                return finish(std::move(res));
+            }
+            if (focused_win.pid > 0) last_target_pid_ = focused_win.pid;
+            if (focused_win.window_id > 0) last_target_window_id_ = focused_win.window_id;
+            update_disp_from_window(focused_win);
+            resolved_win_disp = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            payload["pid"] = focused_win.pid;
+            payload["window_id"] = static_cast<int64_t>(focused_win.window_id);
+        }
+        if (!has_explicit_disp && !resolved_win_disp) {
+            std::string lerr;
+            auto wins = platform::list_windows(false, 60, lerr);
+            const WindowInfo* chosen = nullptr;
+            if (last_target_window_id_ > 0) {
+                for (const auto& w : wins) {
+                    if (w.window_id == last_target_window_id_) { chosen = &w; break; }
+                }
+            }
+            if (!chosen && last_target_pid_ > 0) {
+                for (const auto& w : wins) {
+                    if (w.pid == last_target_pid_) { chosen = &w; break; }
+                }
+            }
+            if (!chosen) {
+                for (const auto& w : wins) {
+                    if (w.is_active) { chosen = &w; break; }
+                }
+            }
+            if (chosen) {
+                update_disp_from_window(*chosen);
+            } else if (last_target_display_ >= 0) {
+                disp_idx = last_target_display_;
+            }
+        }
         if (!platform::press_key_combo(key, err)) {
             res.error = err;
             return finish(std::move(res));
         }
         payload["key"] = key;
     } else if (action == "wait") {
+        if (!has_explicit_disp && last_target_display_ >= 0) {
+            disp_idx = last_target_display_;
+        }
         double secs = args.at_or_null("duration").as_double(1.0);
         int ms = args.at_or_null("duration_ms").is_number()
                      ? static_cast<int>(args.at_or_null("duration_ms").as_int(1000))
@@ -1681,6 +2193,9 @@ ComputerUseResult ComputerUseDriver::execute_tool(std::string_view tool_name, co
             res.error = err;
             return finish(std::move(res));
         }
+        if (target.pid > 0) last_target_pid_ = target.pid;
+        if (target.window_id > 0) last_target_window_id_ = target.window_id;
+        update_disp_from_window(target);
         payload["window_id"] = static_cast<int64_t>(target.window_id);
         payload["pid"] = target.pid;
         payload["app_name"] = target.app_name;
@@ -1739,12 +2254,12 @@ JsonObject computer_inspect_parameters_schema() {
 
     JsonObject md_p;
     md_p["type"] = "integer";
-    md_p["description"] = "Max depth for ax_tree traversal (default 4).";
+    md_p["description"] = "Max depth for ax_tree traversal (default 10).";
     props["max_depth"] = std::move(md_p);
 
     JsonObject mn_p;
     mn_p["type"] = "integer";
-    mn_p["description"] = "Max nodes returned by ax_tree (default 120).";
+    mn_p["description"] = "Max nodes returned by ax_tree (default 160).";
     props["max_nodes"] = std::move(mn_p);
 
     JsonObject inc_min;
@@ -1775,7 +2290,7 @@ JsonObject computer_control_parameters_schema() {
     for (const char* v : {
              "left_click", "right_click", "middle_click", "double_click", "triple_click",
              "mouse_move", "left_mouse_down", "left_mouse_up", "left_click_drag",
-             "scroll", "type", "key", "wait", "focus_window",
+             "scroll", "type", "key", "wait", "focus_window", "batch",
              "resume", "emergency_stop",
              "screenshot", "status", "cursor_position", "list_windows", "ax_tree"}) {
         a_enum.emplace_back(v);
@@ -1823,7 +2338,7 @@ JsonObject computer_control_parameters_schema() {
     cs_enum.emplace_back("normalized_1000");
     cs_enum.emplace_back("screen");
     cs_p["enum"] = std::move(cs_enum);
-    cs_p["description"] = "Coordinate space: image pixels (default), normalized_1000 (0..1000), or OS logical screen.";
+    cs_p["description"] = "Coordinate space: image pixels (default), normalized_1000 (0..1000), or OS logical screen (use 'screen' with center_screen from ax_tree or list_windows).";
     props["coordinate_space"] = std::move(cs_p);
 
     JsonObject text_p;
@@ -1904,6 +2419,24 @@ JsonObject computer_control_parameters_schema() {
     reason_p["description"] = "Optional reason text for emergency_stop.";
     props["reason"] = std::move(reason_p);
 
+    JsonObject target_p;
+    target_p["type"] = "string";
+    target_p["description"] = "UI element title or description from ax_tree to click at its center_screen (alternative to coordinate; pass pid too).";
+    props["target"] = std::move(target_p);
+
+    JsonObject actions_p;
+    actions_p["type"] = "array";
+    JsonObject act_item;
+    act_item["type"] = "object";
+    actions_p["items"] = std::move(act_item);
+    actions_p["description"] = "Ordered sub-actions to execute sequentially when action='batch'.";
+    props["actions"] = std::move(actions_p);
+
+    JsonObject delay_p;
+    delay_p["type"] = "integer";
+    delay_p["description"] = "Delay in ms between batch sub-actions (default 220).";
+    props["step_delay_ms"] = std::move(delay_p);
+
     JsonObject schema;
     schema["type"] = "object";
     schema["properties"] = std::move(props);
@@ -1928,7 +2461,7 @@ JsonArray build_computer_use_mcp_tools_list() {
 
         JsonObject t;
         t["name"] = "computer_inspect";
-        t["description"] = "Read-only desktop inspection: permissions/display status, screenshots, window list, Accessibility/UI Automation tree, and pointer position.";
+        t["description"] = "Read-only desktop inspection: call list_windows to find window pid/window_id, ax_tree(pid=...) to inspect controls and readouts, screenshot for visual state, status for permissions, or cursor_position.";
         t["inputSchema"] = computer_inspect_parameters_schema();
         t["annotations"] = std::move(ann);
         tools.emplace_back(std::move(t));
@@ -1942,7 +2475,7 @@ JsonArray build_computer_use_mcp_tools_list() {
 
         JsonObject t;
         t["name"] = "computer";
-        t["description"] = "Native desktop GUI control (mouse clicks, drag, scroll, Unicode typing, key combos, window focus, wait, emergency stop/resume) with post-action screenshot feedback.";
+        t["description"] = "Native desktop GUI control. Prefer list_windows -> ax_tree(pid) -> computer(action='batch', pid=..., include_screenshot=false, actions=[...]) for multi-step flows (such as calculator clicks or focus_window + type). Use left_click with target (element label) or coordinate + coordinate_space='screen'.";
         t["inputSchema"] = computer_control_parameters_schema();
         t["annotations"] = std::move(ann);
         tools.emplace_back(std::move(t));

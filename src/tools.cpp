@@ -1591,7 +1591,7 @@ std::vector<ToolDefinition> ToolRuntime::build_builtin_definitions() const {
         ToolDefinition d;
         d.name = "computer_inspect";
         d.display_name = "Computer Inspect";
-        d.description = "Read-only desktop inspection: permissions/display status, screenshots, window list, Accessibility/UI Automation tree, and pointer position.";
+        d.description = "Read-only desktop inspection: call list_windows to find window pid/window_id, ax_tree(pid=...) to inspect controls and readouts, screenshot for visual state, status for permissions, or cursor_position.";
         d.category = "computer_use";
         d.source = "builtin";
         d.requires_approval = false;
@@ -1604,7 +1604,7 @@ std::vector<ToolDefinition> ToolRuntime::build_builtin_definitions() const {
         ToolDefinition d;
         d.name = "computer";
         d.display_name = "Computer Control";
-        d.description = "Native desktop GUI control (mouse clicks, drag, scroll, Unicode typing, key combos, window focus, wait, emergency stop/resume) with post-action screenshot feedback.";
+        d.description = "Native desktop GUI control. Prefer list_windows -> ax_tree(pid) -> computer(action='batch', pid=..., include_screenshot=false, actions=[...]) for multi-step flows (such as calculator clicks or focus_window + type). Use left_click with target (element label) or coordinate + coordinate_space='screen'.";
         d.category = "computer_use";
         d.source = "builtin";
         d.requires_approval = true;

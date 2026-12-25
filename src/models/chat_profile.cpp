@@ -122,6 +122,18 @@ const ModelChatProfile& get_model_chat_profile(std::string_view arch) {
     return kDefaultProfile;
 }
 
+bool chat_template_supports_thinking_prompt(std::string_view chat_template) {
+    if (chat_template.empty()) return true;
+    const size_t gen_pos = chat_template.rfind("add_generation_prompt");
+    const std::string_view gen_tail =
+        (gen_pos != std::string_view::npos) ? chat_template.substr(gen_pos) : chat_template;
+    return chat_template.find("enable_thinking") != std::string_view::npos ||
+           chat_template.find("reasoning_effort") != std::string_view::npos ||
+           gen_tail.find("<think>") != std::string_view::npos ||
+           gen_tail.find("[THINK]") != std::string_view::npos ||
+           gen_tail.find("<|channel>thought") != std::string_view::npos;
+}
+
 std::string build_tool_preamble_for_format(const JsonArray& tools, ToolCallFormat format) {
     if (tools.empty()) return {};
     switch (format) {

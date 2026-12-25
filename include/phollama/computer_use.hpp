@@ -130,6 +130,17 @@ ScreenPoint map_to_os_point(double x,
 ScreenRect project_screen_rect_to_image(const ScreenRect& r, const ScreenshotViewport& vp);
 ScreenRect project_screen_rect_to_norm1000(const ScreenRect& r, const ScreenshotViewport& vp);
 
+// Cross-platform AX/UIA/AT-SPI2 target resolution with container exclusion (INV-T1),
+// localized control aliases, and single-char substring guard.
+bool find_ax_target_node(const std::vector<AxNodeInfo>& nodes,
+                         std::string_view target_query,
+                         AxNodeInfo& out_node,
+                         std::vector<std::string>* available_targets_out = nullptr);
+
+// Select the display containing (sx, sy), or the display whose rectangle is closest
+// to (sx, sy) by clamped squared distance (INV-D1).
+int pick_display_for_screen_point(const std::vector<DisplayInfo>& displays, int sx, int sy);
+
 // Default cross-process halt sentinel file path for emergency stop coordination.
 std::string default_halt_sentinel_path();
 
@@ -146,6 +157,7 @@ public:
     // Lock-free emergency stop latch suitable for UI threads and global hotkey handlers.
     void trigger_emergency_stop(std::string_view reason = "Emergency stop triggered");
     void reset_emergency_stop();
+    void reset_turn_cursor_baseline();
     bool is_emergency_halted() const noexcept;
     std::string halt_reason() const;
 
@@ -187,6 +199,9 @@ private:
     bool has_last_agent_cursor_ = false;
     ScreenPoint last_agent_cursor_{};
     ScreenshotViewport last_viewport_{};
+    int64_t last_target_pid_ = 0;
+    uint64_t last_target_window_id_ = 0;
+    int last_target_display_ = -1;
 };
 
 // Shared process-wide driver reused by PhollamaDesktop bridge, MCP server, and ToolRuntime.

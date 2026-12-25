@@ -1,4 +1,5 @@
 #include "phollama/safetensors_gguf.hpp"
+#include "phollama/safetensors_vision.hpp"
 #include "phollama/disk_cache_guard.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/imatrix.hpp"
@@ -4345,6 +4346,11 @@ ModelMetadata probe_safetensors_metadata(const std::string& path, const std::str
         }
     }
     meta.extra_details["is_compact_quant"] = is_compact_quant;
+#if defined(PHOLLAMA_HAS_MTMD)
+    meta.supports_vision = probe_embedded_safetensors_vision(path).has_vision;
+#else
+    meta.supports_vision = false;
+#endif
     return meta;
 }
 

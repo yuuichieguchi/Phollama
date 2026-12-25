@@ -1353,7 +1353,7 @@ bool focus_window(uint64_t window_id,
 }
 
 std::vector<AxNodeInfo> inspect_ax_tree(int64_t pid,
-                                        uint64_t,
+                                        uint64_t window_id,
                                         int max_depth,
                                         int max_nodes,
                                         std::string& err_out) {
@@ -1361,6 +1361,35 @@ std::vector<AxNodeInfo> inspect_ax_tree(int64_t pid,
     if (!tool_in_path("python3")) {
         err_out = "python3 with gi/pyatspi (AT-SPI2) is required for Linux accessibility tree inspection";
         return out;
+    }
+    int64_t target_pid = pid;
+    if (target_pid <= 0) {
+        std::string lerr;
+        auto wins = list_windows(window_id != 0, 200, lerr);
+        if (window_id != 0) {
+            for (const auto& w : wins) {
+                if (w.window_id == window_id && w.pid > 0) {
+                    target_pid = w.pid;
+                    break;
+                }
+            }
+        }
+        if (target_pid <= 0) {
+            for (const auto& w : wins) {
+                if (w.is_active && w.pid > 0) {
+                    target_pid = w.pid;
+                    break;
+                }
+            }
+        }
+        if (target_pid <= 0) {
+            for (const auto& w : wins) {
+                if (w.pid > 0) {
+                    target_pid = w.pid;
+                    break;
+                }
+            }
+        }
     }
     static const char* kAtspiScript = R"PY(
 import json, sys
@@ -1423,7 +1452,7 @@ print(json.dumps({"nodes": nodes}))
     std::string stdout_s;
     int ec = -1;
     if (!run_exec_capture({"python3", "-c", kAtspiScript,
-                           std::to_string(pid), std::to_string(max_depth), std::to_string(max_nodes)},
+                           std::to_string(target_pid), std::to_string(max_depth), std::to_string(max_nodes)},
                           stdout_s, ec, 5000)) {
         err_out = "AT-SPI2 inspection script failed";
         return out;
