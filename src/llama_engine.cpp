@@ -3021,7 +3021,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                         if (bi < 0) break;
                         llama_pos pa[4] = {static_cast<llama_pos>(i), static_cast<llama_pos>(i), static_cast<llama_pos>(i), 0};
                         llama_batch_ext_set_pos(dwarm.batch, bi, pa);
-                        llama_batch_ext_set_output_logits(dwarm.batch, bi, false);
+                        llama_batch_ext_set_output_logits(dwarm.batch, bi, (i >= 1u));
                     }
                     (void)llama_process(draft_ctx_, LLAMA_PROCESS_TYPE_DECODE, dwarm.batch);
                     llama_synchronize(draft_ctx_);
