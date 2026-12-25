@@ -173,6 +173,10 @@ private:
         bool is_point_mass = true;
         float q_selected = 1.0f;
         std::vector<TokenProb> q_probs; // Populated for stochastic speculative sampling (sorted ascending by id)
+        int32_t tree_parent = -1;       // -1 = linear chain; >= 0 = parent index in submitted_tokens [0..15]
+        int32_t tree_depth = 1;         // depth relative to root anchor (0)
+        int32_t sibling_round = 0;      // sequential without-replacement sampling round among siblings at parent
+        float pred_raw_gain = 0.0f;     // uncalibrated expected accepted-token gain for kappa calibration
     };
 
     struct MultimodalSegment {
@@ -210,6 +214,9 @@ private:
         std::vector<uint8_t> ctx_blob;
         std::vector<float> mtp_pending_h;
         std::vector<uint8_t> mtp_blob;
+        std::vector<uint8_t> dflash_blob;
+        size_t dflash_kv_min_pos = 0;
+        bool has_dflash_state = false;
         uint64_t last_used_tick = 0;
     };
 
@@ -318,12 +325,14 @@ private:
         uint32_t spec_pause_remaining = 0;
         uint32_t spec_pause_length = 24;
         std::array<double, 16> dflash_depth_acc_ema = {
-            0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
-            0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+            0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54,
+            0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.38
         };
         double dflash_draft_ms_ema = 0.0;
         double dflash_t0_ms_ema = 0.0;
         double dflash_c_rel_ema = 0.0;
+        double dflash_tree_pred_ema = 0.0;
+        double dflash_tree_acc_ema = 0.0;
         double dflash_tau = 0.0;
         uint32_t dflash_opt_depth = 0;
         uint32_t dflash_last_all_accepted = 0;
@@ -332,6 +341,7 @@ private:
         double dflash_obs_high_m = 0.0;
         double dflash_obs_high_ms = 0.0;
         double dflash_last_propose_ms = 0.0;
+        uint32_t dflash_cal_steps = 0;
         size_t mtp_deferred_start_pos = 0;
         std::vector<uint32_t> mtp_deferred_toks;
         std::vector<float> mtp_deferred_h;

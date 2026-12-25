@@ -657,6 +657,126 @@ llama_sampler* create_think_gated_lazy_grammar_sampler(const llama_vocab* vocab,
     return llama_sampler_init(&g_think_gated_grammar_iface, c);
 }
 
+struct FilterIntrospectCtx {
+    static constexpr size_t kRingCap = 256;
+    llama_token ring[kRingCap]{};
+    size_t head = 0;
+    size_t count = 0;
+    bool has_penalties = false;
+    bool has_grammar = false;
+    bool has_grounding = false;
+
+    void push(llama_token tok) {
+        if (!has_penalties) return;
+        ring[head] = tok;
+        head = (head + 1u) % kRingCap;
+        if (count < kRingCap) ++count;
+    }
+
+    void reset() {
+        head = 0;
+        count = 0;
+    }
+};
+
+const char* filter_introspect_name(const llama_sampler*) {
+    return "phollama-filter-introspect";
+}
+
+void filter_introspect_accept(llama_sampler* smpl, llama_token token) {
+    auto* c = static_cast<FilterIntrospectCtx*>(smpl ? smpl->ctx : nullptr);
+    if (c) c->push(token);
+}
+
+void filter_introspect_apply(llama_sampler*, llama_token_data_array*) {
+    // No-op introspection sampler for exact Top-(K+U) post-penalty candidate reduction.
+}
+
+void filter_introspect_reset(llama_sampler* smpl) {
+    auto* c = static_cast<FilterIntrospectCtx*>(smpl ? smpl->ctx : nullptr);
+    if (c) c->reset();
+}
+
+llama_sampler* filter_introspect_clone(const llama_sampler* smpl);
+
+void filter_introspect_free(llama_sampler* smpl) {
+    delete static_cast<FilterIntrospectCtx*>(smpl ? smpl->ctx : nullptr);
+}
+
+llama_sampler_i g_filter_introspect_iface = []() {
+    llama_sampler_i iface{};
+    iface.name = filter_introspect_name;
+    iface.accept = filter_introspect_accept;
+    iface.apply = filter_introspect_apply;
+    iface.reset = filter_introspect_reset;
+    iface.clone = filter_introspect_clone;
+    iface.free = filter_introspect_free;
+    return iface;
+}();
+
+llama_sampler* filter_introspect_clone(const llama_sampler* smpl) {
+    const auto* c = static_cast<const FilterIntrospectCtx*>(smpl ? smpl->ctx : nullptr);
+    if (!c) return nullptr;
+    auto* n = new FilterIntrospectCtx(*c);
+    return llama_sampler_init(&g_filter_introspect_iface, n);
+}
+
+llama_sampler* create_filter_introspect_sampler(const SamplingParams& params) {
+    auto* c = new FilterIntrospectCtx();
+    c->has_penalties = (params.repeat_penalty != 1.0f ||
+                        params.frequency_penalty != 0.0f ||
+                        params.presence_penalty != 0.0f);
+    c->has_grammar = !params.grammar.empty();
+    c->has_grounding = (params.enable_entity_grounding && !params.tools_root.empty());
+    return llama_sampler_init(&g_filter_introspect_iface, c);
+}
+
+const FilterIntrospectCtx* find_filter_introspect(llama_sampler* chain,
+                                                  bool& grammar_active_out,
+                                                  bool& grounding_active_out) {
+    grammar_active_out = false;
+    grounding_active_out = false;
+    const FilterIntrospectCtx* ic = nullptr;
+    if (!chain) return nullptr;
+    const int n = llama_sampler_chain_n(chain);
+    for (int i = 0; i < n; ++i) {
+        llama_sampler* s = llama_sampler_chain_get(chain, i);
+        if (!s || !s->iface || !s->iface->name) continue;
+        const char* nm = llama_sampler_name(s);
+        if (!nm) continue;
+        if (std::strcmp(nm, "phollama-filter-introspect") == 0) {
+            ic = static_cast<const FilterIntrospectCtx*>(s->ctx);
+        } else if (std::strcmp(nm, "phollama-think-gated-lazy-grammar") == 0) {
+            const auto* tc = static_cast<const ThinkGatedGrammarCtx*>(s->ctx);
+            if (tc && !(tc->in_think && !tc->think_closed) && tc->inner &&
+                llama_sampler_grammar_is_constraining(tc->inner)) {
+                grammar_active_out = true;
+            }
+        } else if (std::strcmp(nm, "phollama_entity_grounding") == 0) {
+            const auto* ec = static_cast<const EntityGroundingCtx*>(s->ctx);
+            if (ec && ec->tracker.is_constraining()) {
+                grounding_active_out = true;
+            }
+        }
+    }
+    if (ic && ic->has_grammar && !grammar_active_out) {
+        // Strict (non-think-gated) grammar has no ThinkGatedGrammarCtx wrapper; detect by checking chain.
+        bool saw_think_gated = false;
+        for (int i = 0; i < n; ++i) {
+            llama_sampler* s = llama_sampler_chain_get(chain, i);
+            const char* nm = (s && s->iface && s->iface->name) ? llama_sampler_name(s) : nullptr;
+            if (nm && std::strcmp(nm, "phollama-think-gated-lazy-grammar") == 0) {
+                saw_think_gated = true;
+                break;
+            }
+        }
+        if (!saw_think_gated) {
+            grammar_active_out = true;
+        }
+    }
+    return ic;
+}
+
 bool add_filters_to_chain(llama_sampler* smpl,
                           const llama_vocab* vocab,
                           const SamplingParams& params,
@@ -786,6 +906,7 @@ llama_sampler* create_filter_only_chain(const llama_vocab* vocab,
         llama_sampler_free(smpl);
         return nullptr;
     }
+    llama_sampler_chain_add(smpl, create_filter_introspect_sampler(params));
     return smpl;
 }
 
@@ -958,78 +1079,199 @@ void compute_sparse_filtered_probs(llama_sampler* filter_smpl,
                                    const SamplingParams& params,
                                    std::vector<llama_token_data>& scratch_candidates,
                                    std::vector<TokenProb>& probs_out,
-                                   llama_token suppressed_tid = LLAMA_TOKEN_NULL) {
+                                   llama_token suppressed_tid = LLAMA_TOKEN_NULL,
+                                   const llama_token* protected_tids = nullptr,
+                                   size_t n_protected_tids = 0) {
     probs_out.clear();
     if (!filter_smpl || !raw_logits || n_vocab <= 0) {
         return;
     }
 
-    const bool use_top_k_heap =
-        !has_stateful_filters(params) &&
-        params.top_k > 0 &&
-        static_cast<int32_t>(params.top_k) < n_vocab;
+    bool grammar_active = false;
+    bool grounding_active = false;
+    const FilterIntrospectCtx* ic = find_filter_introspect(filter_smpl, grammar_active, grounding_active);
+    const bool has_penalties = (params.repeat_penalty != 1.0f ||
+                                params.frequency_penalty != 0.0f ||
+                                params.presence_penalty != 0.0f);
+    const bool can_use_topk_no_mask =
+        !grammar_active && !grounding_active &&
+        params.top_k > 0 && static_cast<int32_t>(params.top_k) < n_vocab;
+    const bool use_top_k_heap = can_use_topk_no_mask && (!has_penalties || (ic != nullptr));
+    const bool can_try_bnb_topk =
+        !use_top_k_heap && (grammar_active || grounding_active) &&
+        params.top_k > 0 && static_cast<int32_t>(params.top_k) < n_vocab &&
+        (!has_penalties || (ic != nullptr));
 
-    if (use_top_k_heap) {
-        const size_t k = static_cast<size_t>(params.top_k);
-        scratch_candidates.resize(k);
-        for (size_t i = 0; i < k; ++i) {
-            const float l = (static_cast<llama_token>(i) == suppressed_tid)
-                                ? -std::numeric_limits<float>::infinity()
-                                : raw_logits[i];
-            scratch_candidates[i] = {static_cast<llama_token>(i), l, 0.0f};
+    int topk_chain_idx = -1;
+    const int filter_chain_n = llama_sampler_chain_n(filter_smpl);
+    if (can_try_bnb_topk) {
+        for (int ci = 0; ci < filter_chain_n; ++ci) {
+            llama_sampler* cs = llama_sampler_chain_get(filter_smpl, ci);
+            const char* cnm = (cs && cs->iface && cs->iface->name) ? llama_sampler_name(cs) : nullptr;
+            if (cnm && std::strcmp(cnm, "top-k") == 0) {
+                topk_chain_idx = ci;
+                break;
+            }
         }
+    }
+    const size_t bnb_m = std::min<size_t>(
+        static_cast<size_t>(n_vocab),
+        std::max<size_t>(128u, 4u * static_cast<size_t>(params.top_k)));
+    const bool try_bnb_topk = can_try_bnb_topk && topk_chain_idx > 0 && static_cast<size_t>(n_vocab) > bnb_m;
+
+    bool bnb_certified = false;
+    llama_token_data_array cur_p = { nullptr, 0, -1, false };
+
+    if (use_top_k_heap || try_bnb_topk) {
+        const size_t k = try_bnb_topk ? bnb_m : static_cast<size_t>(params.top_k);
+        thread_local std::vector<uint32_t> s_seen_stamp;
+        thread_local uint32_t s_cur_stamp = 0;
+        const bool mark_recent = has_penalties && ic != nullptr && ic->count > 0;
+        const bool mark_sup = (suppressed_tid >= 0 && suppressed_tid < n_vocab);
+        const bool mark_prot = (protected_tids != nullptr && n_protected_tids > 0);
+        thread_local std::vector<llama_token> extra_tokens;
+        extra_tokens.clear();
+        if (mark_recent || mark_sup || mark_prot) {
+            if (s_seen_stamp.size() < static_cast<size_t>(n_vocab)) {
+                s_seen_stamp.assign(static_cast<size_t>(n_vocab), 0u);
+                s_cur_stamp = 0u;
+            }
+            ++s_cur_stamp;
+            if (s_cur_stamp == 0u) {
+                std::fill(s_seen_stamp.begin(), s_seen_stamp.end(), 0u);
+                s_cur_stamp = 1u;
+            }
+            if (mark_sup) {
+                s_seen_stamp[static_cast<size_t>(suppressed_tid)] = s_cur_stamp;
+            }
+            if (mark_recent) {
+                extra_tokens.reserve(ic->count + n_protected_tids);
+                for (size_t ri = 0; ri < ic->count; ++ri) {
+                    const llama_token rt = ic->ring[ri];
+                    if (rt >= 0 && rt < n_vocab && s_seen_stamp[static_cast<size_t>(rt)] != s_cur_stamp) {
+                        s_seen_stamp[static_cast<size_t>(rt)] = s_cur_stamp;
+                        extra_tokens.push_back(rt);
+                    }
+                }
+            } else if (mark_prot) {
+                extra_tokens.reserve(n_protected_tids);
+            }
+            if (mark_prot) {
+                for (size_t pi = 0; pi < n_protected_tids; ++pi) {
+                    const llama_token pt = protected_tids[pi];
+                    if (pt >= 0 && pt < n_vocab && s_seen_stamp[static_cast<size_t>(pt)] != s_cur_stamp) {
+                        s_seen_stamp[static_cast<size_t>(pt)] = s_cur_stamp;
+                        extra_tokens.push_back(pt);
+                    }
+                }
+            }
+        }
+        auto is_excluded = [&](int32_t id) -> bool {
+            return (mark_recent || mark_sup || mark_prot) && s_seen_stamp[static_cast<size_t>(id)] == s_cur_stamp;
+        };
+
         auto worse_at_top = [](const llama_token_data& a, const llama_token_data& b) {
             return (a.logit != b.logit) ? (a.logit > b.logit) : (a.id < b.id);
         };
-        std::make_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
-        int32_t i = static_cast<int32_t>(k);
-        float thresh = scratch_candidates[0].logit;
+        scratch_candidates.clear();
+        scratch_candidates.reserve(k + extra_tokens.size() + (mark_sup ? 1u : 0u));
+        int32_t i = 0;
+        while (i < n_vocab && scratch_candidates.size() < k) {
+            if (!is_excluded(i)) {
+                scratch_candidates.push_back({i, raw_logits[i], 0.0f});
+            }
+            ++i;
+        }
+        if (scratch_candidates.size() == k) {
+            std::make_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+            float thresh = scratch_candidates[0].logit;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        float32x4_t vthresh = vdupq_n_f32(thresh);
-        for (; i + 16 <= n_vocab; i += 16) {
-            uint32x4_t m0 = vcgtq_f32(vld1q_f32(raw_logits + i),      vthresh);
-            uint32x4_t m1 = vcgtq_f32(vld1q_f32(raw_logits + i + 4),  vthresh);
-            uint32x4_t m2 = vcgtq_f32(vld1q_f32(raw_logits + i + 8),  vthresh);
-            uint32x4_t m3 = vcgtq_f32(vld1q_f32(raw_logits + i + 12), vthresh);
-            if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0u) {
-                for (int32_t j = i; j < i + 16; ++j) {
-                    if (j == suppressed_tid) continue;
-                    const float l = raw_logits[j];
-                    if (l > thresh) {
-                        std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
-                        scratch_candidates[k - 1] = {j, l, 0.0f};
-                        std::push_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
-                        thresh = scratch_candidates[0].logit;
+            float32x4_t vthresh = vdupq_n_f32(thresh);
+            for (; i + 16 <= n_vocab; i += 16) {
+                uint32x4_t m0 = vcgtq_f32(vld1q_f32(raw_logits + i),      vthresh);
+                uint32x4_t m1 = vcgtq_f32(vld1q_f32(raw_logits + i + 4),  vthresh);
+                uint32x4_t m2 = vcgtq_f32(vld1q_f32(raw_logits + i + 8),  vthresh);
+                uint32x4_t m3 = vcgtq_f32(vld1q_f32(raw_logits + i + 12), vthresh);
+                if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0u) {
+                    for (int32_t j = i; j < i + 16; ++j) {
+                        if (is_excluded(j)) continue;
+                        const float l = raw_logits[j];
+                        if (l > thresh) {
+                            std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                            scratch_candidates[k - 1] = {j, l, 0.0f};
+                            std::push_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                            thresh = scratch_candidates[0].logit;
+                        }
+                    }
+                    vthresh = vdupq_n_f32(thresh);
+                }
+            }
+#endif
+            for (; i < n_vocab; ++i) {
+                if (is_excluded(i)) continue;
+                const float l = raw_logits[i];
+                if (l > thresh) {
+                    std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                    scratch_candidates[k - 1] = {i, l, 0.0f};
+                    std::push_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
+                    thresh = scratch_candidates[0].logit;
+                }
+            }
+            const float thresh_M = scratch_candidates[0].logit;
+            for (const llama_token rt : extra_tokens) {
+                scratch_candidates.push_back({rt, raw_logits[rt], 0.0f});
+            }
+            if (mark_sup) {
+                scratch_candidates.push_back({suppressed_tid, -std::numeric_limits<float>::infinity(), 0.0f});
+            }
+            if (try_bnb_topk && std::isfinite(thresh_M)) {
+                llama_token_data_array sub_p = {
+                    scratch_candidates.data(),
+                    scratch_candidates.size(),
+                    -1,
+                    false
+                };
+                for (int ci = 0; ci < topk_chain_idx; ++ci) {
+                    llama_sampler_apply(llama_sampler_chain_get(filter_smpl, ci), &sub_p);
+                }
+                size_t surviving_gt = 0;
+                for (size_t j = 0; j < sub_p.size; ++j) {
+                    if (std::isfinite(sub_p.data[j].logit) && sub_p.data[j].logit > thresh_M) {
+                        ++surviving_gt;
                     }
                 }
-                vthresh = vdupq_n_f32(thresh);
+                if (surviving_gt >= static_cast<size_t>(params.top_k)) {
+                    for (int ci = topk_chain_idx; ci < filter_chain_n; ++ci) {
+                        llama_sampler_apply(llama_sampler_chain_get(filter_smpl, ci), &sub_p);
+                    }
+                    cur_p = sub_p;
+                    bnb_certified = true;
+                }
             }
-        }
-#endif
-        for (; i < n_vocab; ++i) {
-            if (i == suppressed_tid) continue;
-            const float l = raw_logits[i];
-            if (l > thresh) {
-                std::pop_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
-                scratch_candidates[k - 1] = {i, l, 0.0f};
-                std::push_heap(scratch_candidates.begin(), scratch_candidates.end(), worse_at_top);
-                thresh = scratch_candidates[0].logit;
+        } else if (use_top_k_heap) {
+            // Fewer than k unexcluded tokens (tiny synthetic vocab edge case): fall back to full vocab.
+            scratch_candidates.resize(static_cast<size_t>(n_vocab));
+            for (int32_t j = 0; j < n_vocab; ++j) {
+                scratch_candidates[static_cast<size_t>(j)] = {j, raw_logits[j], 0.0f};
             }
-        }
-    } else {
-        scratch_candidates.resize(static_cast<size_t>(n_vocab));
-        for (int32_t i = 0; i < n_vocab; ++i) {
-            scratch_candidates[static_cast<size_t>(i)] = {i, raw_logits[i], 0.0f};
         }
     }
 
-    llama_token_data_array cur_p = {
-        scratch_candidates.data(),
-        scratch_candidates.size(),
-        -1,
-        false
-    };
-    llama_sampler_apply(filter_smpl, &cur_p);
+    if (!bnb_certified) {
+        if (!use_top_k_heap) {
+            scratch_candidates.resize(static_cast<size_t>(n_vocab));
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                scratch_candidates[static_cast<size_t>(i)] = {i, raw_logits[i], 0.0f};
+            }
+        }
+        cur_p = {
+            scratch_candidates.data(),
+            scratch_candidates.size(),
+            -1,
+            false
+        };
+        llama_sampler_apply(filter_smpl, &cur_p);
+    }
     if (cur_p.size == 0) {
         return;
     }
@@ -1565,7 +1807,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
                 if (cap_mib >= 512) {
                     const uint64_t cap_b = cap_mib * 1024ULL * 1024ULL;
-                    const uint64_t cap_avail = (cap_b * 3ULL) / 4ULL;
+                    const uint64_t cap_avail = (cap_b * 4ULL) / 5ULL;
                     gpu_total = std::min<size_t>(gpu_total, static_cast<size_t>(cap_avail));
                     gpu_free = std::min<size_t>(gpu_free, gpu_total);
                     swap_free_ram = (swap_free_ram > 0) ? std::min(swap_free_ram, cap_avail) : cap_avail;
@@ -1893,7 +2135,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         if (!want_spec) return 0u;
         if (!llama_model_is_recurrent(mdl) && !llama_model_is_hybrid(mdl)) return 0u;
         uint32_t rs = std::max<uint32_t>(
-            want_l1_spec ? (l1_self_spec_draft_max_ + 2u) : 8u,
+            want_l1_spec ? (l1_self_spec_draft_max_ + 2u) : ((!opts_.draft_model_path.empty()) ? 16u : 8u),
             std::min<uint32_t>(32u, opts_.spec_draft_max + 2u));
         if (target_batch <= rs + 1u) {
             rs = (target_batch > 2u) ? (target_batch - 2u) : 0u;
@@ -2073,12 +2315,21 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 #endif
 
-    if (opts_.moe_cache_aware && active_moe_bytes > 0 && std::getenv("PHOLLAMA_MOE_CACHE_AWARE") == nullptr) {
+    static const bool user_env_moe_ca = (std::getenv("PHOLLAMA_MOE_CACHE_AWARE") != nullptr);
+    if (!user_env_moe_ca) {
+        if (opts_.moe_cache_aware && active_moe_bytes > 0) {
 #ifdef _WIN32
-        _putenv_s("PHOLLAMA_MOE_CACHE_AWARE", "4");
+            _putenv_s("PHOLLAMA_MOE_CACHE_AWARE", "4");
 #else
-        ::setenv("PHOLLAMA_MOE_CACHE_AWARE", "4", 0);
+            ::setenv("PHOLLAMA_MOE_CACHE_AWARE", "4", 1);
 #endif
+        } else {
+#ifdef _WIN32
+            _putenv_s("PHOLLAMA_MOE_CACHE_AWARE", "");
+#else
+            ::unsetenv("PHOLLAMA_MOE_CACHE_AWARE");
+#endif
+        }
     }
 
     report_load_progress("initializing context", 0.99);
@@ -2499,9 +2750,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
             auto try_init_draft = [&](size_t moe_sz, bool gpu_on) -> llama_context* {
                 llama_context_params dcp = make_ctx_params(
-                    d_total_ctx, draft_n_batch_, draft_n_batch_, opts_.flash_attn, gpu_on, active_tk, active_tv, moe_sz, 0);
-                dcp.type_k = GGML_TYPE_F16;
-                dcp.type_v = GGML_TYPE_F16;
+                    d_total_ctx, draft_n_batch_, draft_n_batch_, opts_.flash_attn || gpu_on, gpu_on, GGML_TYPE_F16, GGML_TYPE_F16, moe_sz, 0);
                 if (draft_is_dflash_family_) {
                     dcp.ctx_other = ctx_;
                 }
@@ -2578,7 +2827,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 ple_stream_active_ = (model_ != nullptr) && llama_model_has_ple_stream(model_);
 
                 if (draft_is_dflash_family_) {
-                    const bool heavy_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
                     char meta_buf[32] = {};
                     dspark_block_size_ = draft_is_dspark_ ? 5u : 16u;
                     if (llama_model_meta_val_str(draft_model_, "dflash.block_size", meta_buf, sizeof(meta_buf)) >= 0) {
@@ -2587,8 +2835,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     }
                     if (!draft_is_dspark_ && !opts_.spec_draft_max_explicit) {
                         if (draft_is_dflash2_) {
-                            const uint32_t dflash2_cap = heavy_verify_io ? 5u : 7u;
-                            opts_.spec_draft_max = std::min<uint32_t>(dflash2_cap, std::max<uint32_t>(1u, dspark_block_size_ - 1u));
+                            if (metadata_.architecture == "qwen4exp") {
+                                opts_.spec_draft_max = 15u;
+                            } else {
+                                constexpr uint32_t dflash2_cap = 7u;
+                                opts_.spec_draft_max = std::min<uint32_t>(dflash2_cap, std::max<uint32_t>(1u, dspark_block_size_ - 1u));
+                            }
                         } else if (dspark_block_size_ > 13u) {
                             opts_.spec_draft_max = dspark_block_size_ - 1u;
                         }
@@ -2662,6 +2914,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             llama_set_embeddings_layer_inp(ctx_, static_cast<uint32_t>(lid), true);
                         }
                     }
+                    char target_feat_buf[64] = {};
+                    const bool target_feat_hc_mixed =
+                        (llama_model_meta_val_str(draft_model_, "dflash.target_feature", target_feat_buf, sizeof(target_feat_buf)) >= 0) &&
+                        (std::strcmp(target_feat_buf, "hc_mixed") == 0);
+                    const char* env_hcm = std::getenv("PHOLLAMA_DFLASH_HC_MIXED");
+                    const bool use_hc_mixed = (env_hcm != nullptr && *env_hcm != '\0') ? (std::atoi(env_hcm) != 0) : target_feat_hc_mixed;
+                    llama_set_embeddings_layer_inp_hc_mixed(ctx_, use_hc_mixed);
 
                     const bool ascending = !dspark_target_layer_ids_.empty() &&
                         std::adjacent_find(dspark_target_layer_ids_.begin(), dspark_target_layer_ids_.end(),
@@ -2724,6 +2983,52 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 llama_synchronize(ctx_);
             }
             llama_memory_clear(llama_get_memory(ctx_), true);
+
+            if (draft_is_dflash2_ && draft_ctx_ && dspark_block_size_ >= 8u &&
+                n_batch_ >= 8u && n_ctx_total_ >= 8u) {
+                for (uint32_t wn : {4u, 8u}) {
+                    llama_memory_clear(llama_get_memory(ctx_), true);
+                    llama_batch_ext_clear(warm_batch.batch);
+                    for (uint32_t i = 0; i < wn; ++i) {
+                        int32_t bi = llama_batch_ext_add_token(warm_batch.batch, 0, wtok);
+                        if (bi < 0) break;
+                        llama_pos pa[4] = {static_cast<llama_pos>(i), static_cast<llama_pos>(i), static_cast<llama_pos>(i), 0};
+                        llama_batch_ext_set_pos(warm_batch.batch, bi, pa);
+                        llama_batch_ext_set_output_logits(warm_batch.batch, bi, true);
+                    }
+                    (void)llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, warm_batch.batch);
+                    llama_synchronize(ctx_);
+                }
+                llama_set_verify_tree_parents(ctx_, nullptr, 0);
+
+                BatchExtGuard dwarm(draft_ctx_);
+                if (dwarm.batch) {
+                    if (dspark_use_dev_features_) {
+                        llama_batch_ext_clear(dwarm.batch);
+                        int32_t bi = llama_batch_ext_add_embd_row(dwarm.batch, 0, 0);
+                        if (bi >= 0) {
+                            llama_pos pa[4] = {0, 0, 0, 0};
+                            llama_batch_ext_set_pos(dwarm.batch, bi, pa);
+                            llama_batch_ext_set_output_logits(dwarm.batch, bi, false);
+                            (void)llama_process(draft_ctx_, LLAMA_PROCESS_TYPE_DECODE, dwarm.batch);
+                            llama_synchronize(draft_ctx_);
+                        }
+                    }
+                    llama_batch_ext_clear(dwarm.batch);
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        const llama_token dt = (i == 0u) ? wtok : dspark_mask_token_;
+                        int32_t bi = llama_batch_ext_add_token(dwarm.batch, 0, dt);
+                        if (bi < 0) break;
+                        llama_pos pa[4] = {static_cast<llama_pos>(i), static_cast<llama_pos>(i), static_cast<llama_pos>(i), 0};
+                        llama_batch_ext_set_pos(dwarm.batch, bi, pa);
+                        llama_batch_ext_set_output_logits(dwarm.batch, bi, false);
+                    }
+                    (void)llama_process(draft_ctx_, LLAMA_PROCESS_TYPE_DECODE, dwarm.batch);
+                    llama_synchronize(draft_ctx_);
+                    llama_memory_clear(llama_get_memory(draft_ctx_), true);
+                }
+                llama_memory_clear(llama_get_memory(ctx_), true);
+            }
         }
     }
 
@@ -2813,13 +3118,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         uint64_t avail_ram = 0;
         uint64_t total_ram = 0;
         query_system_ram_bytes(avail_ram, total_ram);
+        constexpr uint64_t k28GiB = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         constexpr uint64_t k36GiB = 36ULL * 1024ULL * 1024ULL * 1024ULL;
-        if (total_ram > 0 && total_ram <= k36GiB) {
+        if (total_ram > 0 && total_ram < k28GiB) {
             hybrid_radix_capacity_ = 4u;
             hybrid_radix_max_bytes_ = 512ULL * 1024ULL * 1024ULL;
+        } else if (total_ram > 0 && total_ram <= k36GiB) {
+            hybrid_radix_capacity_ = 4u;
+            hybrid_radix_max_bytes_ = 640ULL * 1024ULL * 1024ULL;
         } else {
             hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(opts_.radix_cache_sequences, 2u), 4u);
-            hybrid_radix_max_bytes_ = 512ULL * 1024ULL * 1024ULL;
+            hybrid_radix_max_bytes_ = 640ULL * 1024ULL * 1024ULL;
         }
     }
 
@@ -2897,6 +3206,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     try_gguf_float("general.sampling.penalty_freq", loaded_sampling_defaults.has_frequency_penalty, loaded_sampling_defaults.frequency_penalty, false, true);
     if (is_low_bit_moe_quant(resolved_moe_quant)) {
         apply_low_bit_moe_sampling_guard(loaded_sampling_defaults, resolved_moe_quant);
+    } else if ((input_fmt == ModelFormat::OllamaManifest || moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) &&
+               loaded_sampling_defaults.has_temperature &&
+               loaded_sampling_defaults.temperature >= 0.9f &&
+               (!loaded_sampling_defaults.has_repeat_penalty || loaded_sampling_defaults.repeat_penalty == 1.0f) &&
+               (!loaded_sampling_defaults.has_presence_penalty || loaded_sampling_defaults.presence_penalty == 0.0f) &&
+               (!loaded_sampling_defaults.has_frequency_penalty || loaded_sampling_defaults.frequency_penalty == 0.0f) &&
+               (!loaded_sampling_defaults.has_min_p || loaded_sampling_defaults.min_p <= 0.0f)) {
+        loaded_sampling_defaults.has_presence_penalty = true;
+        loaded_sampling_defaults.presence_penalty = 0.25f;
+        loaded_sampling_defaults.has_min_p = true;
+        loaded_sampling_defaults.min_p = 0.02f;
     }
     metadata_.default_sampling = loaded_sampling_defaults;
 
@@ -5234,9 +5554,18 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
         !sl.req || !sl.has_next_token || !sl.dspark_synced) {
         return proposals;
     }
-    const uint32_t max_slots = std::max<uint32_t>(1u, dspark_block_size_ - 1u);
+    static const bool env_tree_enabled = []() {
+        const char* e = std::getenv("PHOLLAMA_DFLASH_TREE");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const uint32_t max_linear_slots = std::max<uint32_t>(1u, dspark_block_size_ - 1u);
+    const bool can_use_tree = env_tree_enabled && draft_is_dflash2_ &&
+                              metadata_.architecture == "qwen4exp" && dspark_block_size_ >= 3u;
+    const bool want_stochastic_tree =
+        can_use_tree && sl.req->params.temperature > 0.0f && sl.filter_sampler != nullptr;
+    const uint32_t max_slots = can_use_tree ? (want_stochastic_tree ? 7u : 15u) : max_linear_slots;
     const uint32_t n_draft = std::min(max_draft, max_slots);
-    const uint32_t n_block = std::min<uint32_t>(dspark_block_size_, n_draft + 1u);
+    const uint32_t n_block = std::min<uint32_t>(dspark_block_size_, std::min(n_draft, max_linear_slots) + 1u);
     if (n_draft == 0 || n_block < 2 || sl.n_pos + n_block > draft_n_ctx_per_slot_ || n_block > draft_n_batch_) {
         return proposals;
     }
@@ -5276,54 +5605,679 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 static_cast<size_t>(dspark_n_embd_dec_)) {
             return proposals;
         }
-        const bool want_greedy = (params.temperature <= 0.0f) || stateful || !sl.filter_sampler;
-        const float temp = want_greedy ? 1.0f : params.temperature;
+        const llama_token sup_tid =
+            (sl.suppress_think_open && think_token_id_ >= 0 &&
+             (draft_vocab_ == nullptr || draft_vocab_ == vocab_))
+                ? static_cast<llama_token>(think_token_id_)
+                : LLAMA_TOKEN_NULL;
+
+        auto compute_dflash2_filtered_q = [&](const float* row,
+                                              int32_t prev_k,
+                                              int32_t cand_top_k,
+                                              const int32_t* excluded_tids,
+                                              size_t n_excluded,
+                                              std::vector<TokenProb>& out_q_probs,
+                                              std::vector<float>& out_k_probs,
+                                              float& out_p_max_t1,
+                                              float& out_top_q,
+                                              float& out_p1_tail) -> bool {
+            out_q_probs.clear();
+            out_k_probs.clear();
+            out_p_max_t1 = 0.0f;
+            out_top_q = 0.0f;
+            out_p1_tail = 0.0f;
+            if (!row || cand_top_k <= 0) return false;
+            const float* scores = row + cand_top_k + static_cast<size_t>(prev_k) * static_cast<size_t>(cand_top_k);
+            struct Cand {
+                int32_t k;
+                int32_t tid;
+                float score;
+            };
+            std::vector<Cand> cands;
+            cands.reserve(static_cast<size_t>(cand_top_k));
+            for (int32_t k = 0; k < cand_top_k; ++k) {
+                const int32_t tid = static_cast<int32_t>(row[k]);
+                const float s = scores[k];
+                if (tid < 0 || tid >= n_vocab || tid == sup_tid || !std::isfinite(s)) continue;
+                bool dup = false;
+                for (auto& existing : cands) {
+                    if (existing.tid == tid) {
+                        if (s > existing.score) {
+                            existing.score = s;
+                            existing.k = k;
+                        }
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    cands.push_back(Cand{k, tid, s});
+                }
+            }
+            if (cands.empty()) return false;
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                if (a.score != b.score) return a.score > b.score;
+                return a.k < b.k;
+            });
+            if (params.top_k > 0 && cands.size() > static_cast<size_t>(params.top_k)) {
+                cands.resize(static_cast<size_t>(params.top_k));
+            }
+            const float max_s1 = cands[0].score;
+            std::vector<double> p1(cands.size(), 0.0);
+            double sum_s1 = 0.0;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const double e = std::exp(static_cast<double>(cands[i].score - max_s1));
+                p1[i] = e;
+                sum_s1 += e;
+            }
+            if (sum_s1 <= 0.0 || !std::isfinite(sum_s1)) return false;
+            for (double& v : p1) {
+                v /= sum_s1;
+            }
+            out_p_max_t1 = static_cast<float>(p1[0]);
+
+            size_t keep_n = cands.size();
+            if (params.top_p > 0.0f && params.top_p < 1.0f) {
+                double cum = 0.0;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    cum += p1[i];
+                    if (cum >= static_cast<double>(params.top_p)) {
+                        keep_n = i + 1u;
+                        break;
+                    }
+                }
+                keep_n = std::max<size_t>(1u, std::min(keep_n, cands.size()));
+            }
+            cands.resize(keep_n);
+            p1.resize(keep_n);
+
+            if (params.min_p > 0.0f) {
+                const double min_thr = p1[0] * static_cast<double>(params.min_p);
+                size_t widx = 1u;
+                for (size_t i = 1u; i < cands.size(); ++i) {
+                    if (p1[i] >= min_thr) {
+                        cands[widx] = cands[i];
+                        p1[widx] = p1[i];
+                        ++widx;
+                    }
+                }
+                cands.resize(widx);
+                p1.resize(widx);
+            }
+
+            if (excluded_tids && n_excluded > 0) {
+                size_t widx = 0;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    bool excluded = false;
+                    for (size_t ei = 0; ei < n_excluded; ++ei) {
+                        if (cands[i].tid == excluded_tids[ei]) {
+                            excluded = true;
+                            break;
+                        }
+                    }
+                    if (!excluded) {
+                        cands[widx] = cands[i];
+                        p1[widx] = p1[i];
+                        ++widx;
+                    }
+                }
+                cands.resize(widx);
+                p1.resize(widx);
+            }
+            if (cands.empty()) return false;
+            double p1_tail = 0.0;
+            for (double pv : p1) {
+                p1_tail += pv;
+            }
+            out_p1_tail = static_cast<float>(std::clamp(p1_tail, 0.0, 1.0));
+
+            const float max_rem = cands[0].score;
+            const double inv_t = 1.0 / std::max(static_cast<double>(params.temperature), 1e-5);
+            std::vector<double> w(cands.size(), 0.0);
+            double sum_w = 0.0;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const double e = std::exp(static_cast<double>(cands[i].score - max_rem) * inv_t);
+                w[i] = e;
+                sum_w += e;
+            }
+            if (sum_w <= 0.0 || !std::isfinite(sum_w)) return false;
+
+            out_k_probs.assign(static_cast<size_t>(cand_top_k), 0.0f);
+            out_q_probs.reserve(cands.size());
+            float top_q = 0.0f;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const float q = static_cast<float>(w[i] / sum_w);
+                if (q > 0.0f && std::isfinite(q)) {
+                    out_k_probs[static_cast<size_t>(cands[i].k)] = q;
+                    out_q_probs.push_back(TokenProb{cands[i].tid, q});
+                    if (q > top_q) top_q = q;
+                }
+            }
+            if (out_q_probs.empty()) return false;
+            out_top_q = top_q;
+            std::sort(out_q_probs.begin(), out_q_probs.end(),
+                      [](const TokenProb& a, const TokenProb& b) { return a.id < b.id; });
+            return true;
+        };
+
+        const bool use_tree = can_use_tree && n_draft >= 2 && n_block >= 3;
+        if (use_tree && want_stochastic_tree) {
+            const uint32_t max_nodes = std::min<uint32_t>(n_draft, 7u);
+            const bool moe_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_);
+            std::vector<const float*> depth_rows(n_block, nullptr);
+            uint32_t eff_block = 1;
+            for (uint32_t i = 1; i < n_block; ++i) {
+                const float* row = llama_get_embeddings_nextn_ith(draft_ctx_, blk_bidxs[i]);
+                if (!row) break;
+                depth_rows[i] = row;
+                eff_block = i + 1;
+            }
+            if (eff_block >= 2) {
+                struct StochTreeNode {
+                    int32_t parent = -1;
+                    int32_t depth = 0;
+                    int32_t cand_k = 0;
+                    int32_t token = 0;
+                    int32_t sibling_round = 0;
+                    float q_selected = 1.0f;
+                    float pred_raw_gain = 0.0f;
+                    std::vector<TokenProb> q_probs;
+                    float reach_prob = 1.0f;
+                    float rem_reach_prob = 1.0f;
+                    int32_t next_round = 0;
+                    int32_t subtree_size = 1;
+                    bool is_eog = false;
+                    std::vector<int32_t> children;
+                    std::vector<int32_t> sampled_child_tids;
+                    bool round_ready = false;
+                    bool round_valid = false;
+                    float round_p_max_t1 = 0.0f;
+                    float round_top_q = 0.0f;
+                    float round_p1_tail = 0.0f;
+                    float round_raw_gain = -1.0f;
+                    float round_expected_gain = -1.0f;
+                    std::vector<TokenProb> round_q_probs;
+                    std::vector<float> round_k_probs;
+                };
+
+                std::vector<StochTreeNode> sel;
+                sel.reserve(max_nodes + 1u);
+                StochTreeNode root;
+                root.parent = -1;
+                root.depth = 0;
+                root.cand_k = 0;
+                root.token = static_cast<int32_t>(sl.next_token);
+                root.sibling_round = 0;
+                root.reach_prob = 1.0f;
+                root.rem_reach_prob = 1.0f;
+                sel.push_back(std::move(root));
+
+                const bool io_heavy = moe_verify_io || ple_stream_active_;
+                const double kappa = (sl.dflash_tree_pred_ema > 0.05)
+                                         ? std::clamp(sl.dflash_tree_acc_ema / sl.dflash_tree_pred_ema, 0.45, 1.45)
+                                         : 0.90;
+                const double default_crel = io_heavy ? 0.075 : 0.055;
+                const double c_rel = (sl.dflash_c_rel_ema > 0.0)
+                                         ? std::clamp(sl.dflash_c_rel_ema, 0.035, 0.135)
+                                         : default_crel;
+                const double t_d = (sl.dflash_draft_ms_ema > 0.0)
+                                       ? std::clamp(sl.dflash_draft_ms_ema, 4.0, 20.0)
+                                       : 10.0;
+                const double t_0 = (sl.dflash_t0_ms_ema > 0.0)
+                                       ? std::clamp(sl.dflash_t0_ms_ema, 24.0, 62.0)
+                                       : 38.0;
+                const double min_thr = io_heavy ? 0.085 : 0.060;
+
+                auto prepare_next_round = [&](int32_t u_idx) {
+                    StochTreeNode& u = sel[static_cast<size_t>(u_idx)];
+                    if (u.round_ready) return;
+                    u.round_ready = true;
+                    u.round_valid = false;
+                    u.round_raw_gain = -1.0f;
+                    u.round_expected_gain = -1.0f;
+                    if (u.is_eog) return;
+                    const uint32_t nd = static_cast<uint32_t>(u.depth + 1);
+                    if (nd >= eff_block) return;
+                    const float* row = depth_rows[nd];
+                    const int32_t prev_k = (u.depth == 0) ? 0 : u.cand_k;
+                    if (!compute_dflash2_filtered_q(
+                            row, prev_k, top_k,
+                            u.sampled_child_tids.data(), u.sampled_child_tids.size(),
+                            u.round_q_probs, u.round_k_probs,
+                            u.round_p_max_t1, u.round_top_q, u.round_p1_tail)) {
+                        return;
+                    }
+                    if (u.next_round == 0) {
+                        if (dspark_p_min_explicit_) {
+                            if (dspark_p_min_ > 0.0f && u.round_p_max_t1 < dspark_p_min_) {
+                                return;
+                            }
+                        } else {
+                            const float min_pmax = (max_nodes >= 7u)
+                                                   ? ((sel.size() == 1u) ? 0.05f : 0.005f)
+                                                   : ((sel.size() >= 5u) ? 0.005f
+                                                      : ((u.depth == 0) ? 0.05f : (moe_verify_io ? 0.09f : 0.06f)));
+                            if (u.round_p_max_t1 < min_pmax) {
+                                return;
+                            }
+                        }
+                    }
+                    const float est_acc = std::clamp(0.06f + 0.90f * u.round_top_q, 0.02f, 0.96f);
+                    u.round_raw_gain = u.rem_reach_prob * est_acc;
+                    u.round_expected_gain = static_cast<float>(kappa) * u.round_raw_gain;
+                    u.round_valid = true;
+                };
+
+                std::vector<int32_t> sorted_idx(static_cast<size_t>(top_k), 0);
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                double sum_expected_gain = 0.0;
+
+                while (sel.size() - 1u < max_nodes) {
+                    int32_t best_u = -1;
+                    float best_gain = -1.0f;
+                    for (int32_t u_idx = 0; u_idx < static_cast<int32_t>(sel.size()); ++u_idx) {
+                        prepare_next_round(u_idx);
+                        const StochTreeNode& u = sel[static_cast<size_t>(u_idx)];
+                        if (u.round_valid && u.round_expected_gain > best_gain) {
+                            best_gain = u.round_expected_gain;
+                            best_u = u_idx;
+                        }
+                    }
+                    if (best_u < 0) break;
+                    if (sel.size() == 1u && best_gain < 0.05f) break;
+                    if (max_nodes >= 7u) {
+                        if (sel.size() == 4u) {
+                            const double e4 = 1.0 + sum_expected_gain;
+                            static const double env_b8_min = []() {
+                                const char* e = std::getenv("PHOLLAMA_B8_MIN_GAIN");
+                                return (e && *e) ? std::atof(e) : -1.0;
+                            }();
+                            static const double env_b8_rel = []() {
+                                const char* e = std::getenv("PHOLLAMA_B8_REL_E4");
+                                return (e && *e) ? std::atof(e) : 0.15;
+                            }();
+                            const double min_g = (env_b8_min > 0.0) ? env_b8_min : (io_heavy ? 0.32 : 0.22);
+                            const double bucket8_thr = std::max(min_g, env_b8_rel * e4);
+                            if (static_cast<double>(best_gain) < bucket8_thr) {
+                                break;
+                            }
+                        }
+                    } else if (sel.size() >= 2u) {
+                        const double cur_m = static_cast<double>(sel.size() - 1u);
+                        const double cur_rate = (1.0 + sum_expected_gain) / (t_d + t_0 * (1.0 + c_rel * cur_m));
+                        const double dinkelbach_thr = cur_rate * (c_rel * t_0);
+                        if (static_cast<double>(best_gain) < std::max(min_thr, dinkelbach_thr)) {
+                            break;
+                        }
+                    }
+
+                    StochTreeNode& u = sel[static_cast<size_t>(best_u)];
+                    const int32_t child_depth = u.depth + 1;
+                    const float* row = depth_rows[static_cast<size_t>(child_depth)];
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        sorted_idx[static_cast<size_t>(k)] = k;
+                    }
+                    std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) {
+                        if (row[a] != row[b]) return row[a] < row[b];
+                        return a < b;
+                    });
+                    int32_t picked_k = -1;
+                    int32_t last_nonzero_k = -1;
+                    double draw = udist(sl.spec_rng);
+                    for (const int32_t k : sorted_idx) {
+                        const float pk = u.round_k_probs[static_cast<size_t>(k)];
+                        if (pk <= 0.0f) continue;
+                        last_nonzero_k = k;
+                        draw -= static_cast<double>(pk);
+                        if (draw < 0.0) {
+                            picked_k = k;
+                            break;
+                        }
+                    }
+                    if (picked_k < 0) picked_k = last_nonzero_k;
+                    if (picked_k < 0) {
+                        u.round_valid = false;
+                        u.round_expected_gain = -1.0f;
+                        continue;
+                    }
+
+                    const float q_sel = u.round_k_probs[static_cast<size_t>(picked_k)];
+                    const int32_t r = u.next_round;
+                    const int32_t tok = static_cast<int32_t>(row[picked_k]);
+                    const float child_acc = std::clamp(0.05f + 0.91f * q_sel, 0.02f, 0.96f);
+                    const float child_reach = u.rem_reach_prob * child_acc;
+
+                    StochTreeNode child;
+                    child.parent = best_u;
+                    child.depth = child_depth;
+                    child.cand_k = picked_k;
+                    child.token = tok;
+                    child.sibling_round = r;
+                    child.q_selected = q_sel;
+                    child.pred_raw_gain = std::max(0.0f, u.round_raw_gain);
+                    child.q_probs = std::move(u.round_q_probs);
+                    child.reach_prob = child_reach;
+                    child.rem_reach_prob = child_reach;
+                    child.is_eog = llama_vocab_is_eog(vocab_, tok);
+
+                    sum_expected_gain += static_cast<double>(best_gain);
+                    u.rem_reach_prob *= (1.0f - child_acc);
+                    u.next_round = r + 1;
+                    u.sampled_child_tids.push_back(tok);
+                    u.round_ready = false;
+                    u.round_valid = false;
+                    u.round_raw_gain = -1.0f;
+                    u.round_k_probs.clear();
+
+                    const int32_t new_idx = static_cast<int32_t>(sel.size());
+                    sel.push_back(std::move(child));
+                    sel[static_cast<size_t>(best_u)].children.push_back(new_idx);
+                }
+
+                // Enforce {1, 4, 8} verify bucket sizes when max_nodes >= 7 so ctx_ hits either
+                // sched_tg_short (n_tokens=4) or sched (n_tokens=8) with zero graph rebuilds.
+                if (max_nodes >= 7u) {
+                    if (sel.size() > 4u && sel.size() < 8u) {
+                        sel.resize(4u);
+                        for (auto& node : sel) {
+                            node.children.erase(
+                                std::remove_if(node.children.begin(), node.children.end(),
+                                               [](int32_t c) { return c >= 4; }),
+                                node.children.end());
+                        }
+                    } else if (sel.size() > 1u && sel.size() < 4u) {
+                        sel.resize(1u);
+                        sel[0].children.clear();
+                    }
+                }
+
+                if (sel.size() >= 2u) {
+                    // Horton-Strahler ordering: keep max_live_regs <= floor(log2(N)).
+                    for (int32_t u = static_cast<int32_t>(sel.size()) - 1; u >= 0; --u) {
+                        int32_t sz = 1;
+                        for (const int32_t ch : sel[static_cast<size_t>(u)].children) {
+                            sz += sel[static_cast<size_t>(ch)].subtree_size;
+                        }
+                        sel[static_cast<size_t>(u)].subtree_size = sz;
+                    }
+                    for (auto& node : sel) {
+                        std::sort(node.children.begin(), node.children.end(),
+                                  [&sel](int32_t a, int32_t b) {
+                                      const auto& na = sel[static_cast<size_t>(a)];
+                                      const auto& nb = sel[static_cast<size_t>(b)];
+                                      if (na.subtree_size != nb.subtree_size) {
+                                          return na.subtree_size < nb.subtree_size;
+                                      }
+                                      return na.q_selected < nb.q_selected;
+                                  });
+                    }
+                    proposals.reserve(sel.size() - 1u);
+                    std::function<void(int32_t, int32_t)> dfs = [&](int32_t u_idx, int32_t dfs_parent_idx) {
+                        StochTreeNode& u = sel[static_cast<size_t>(u_idx)];
+                        int32_t my_dfs_idx = 0;
+                        if (u_idx != 0) {
+                            my_dfs_idx = static_cast<int32_t>(proposals.size() + 1u);
+                            DraftProposal prop;
+                            prop.token = u.token;
+                            prop.is_point_mass = false;
+                            prop.q_selected = u.q_selected;
+                            prop.q_probs = std::move(u.q_probs);
+                            prop.tree_parent = dfs_parent_idx;
+                            prop.tree_depth = u.depth;
+                            prop.sibling_round = u.sibling_round;
+                            prop.pred_raw_gain = u.pred_raw_gain;
+                            proposals.push_back(std::move(prop));
+                        }
+                        for (const int32_t ch : u.children) {
+                            dfs(ch, my_dfs_idx);
+                        }
+                    };
+                    dfs(0, -1);
+                    return proposals;
+                }
+            }
+        } else if (use_tree) {
+            const uint32_t max_nodes = std::min<uint32_t>(n_draft, 15u);
+            const float eff_temp = (params.temperature <= 0.0f) ? 0.5f : std::clamp(params.temperature, 0.5f, 1.2f);
+            const double kappa = (sl.dflash_tree_pred_ema > 0.05)
+                                     ? std::clamp(sl.dflash_tree_acc_ema / sl.dflash_tree_pred_ema, 0.55, 1.35)
+                                     : 0.85;
+            const double td = (sl.dflash_draft_ms_ema > 0.0) ? std::clamp(sl.dflash_draft_ms_ema, 4.0, 18.0) : 10.5;
+            const double t0 = (sl.dflash_t0_ms_ema > 0.0) ? std::clamp(sl.dflash_t0_ms_ema, 30.0, 62.0) : 44.0;
+            std::vector<const float*> depth_rows(n_block, nullptr);
+            uint32_t eff_block = 1;
+            for (uint32_t i = 1; i < n_block; ++i) {
+                const float* row = llama_get_embeddings_nextn_ith(draft_ctx_, blk_bidxs[i]);
+                if (!row) break;
+                depth_rows[i] = row;
+                eff_block = i + 1;
+            }
+            if (eff_block >= 2) {
+                struct TreeNode {
+                    int32_t parent = -1;
+                    int32_t depth = 0;
+                    int32_t cand_k = 0;
+                    int32_t token = 0;
+                    float edge_prob = 1.0f;
+                    float utility = 1.0f;
+                    int32_t subtree_size = 1;
+                    bool is_eog = false;
+                    std::vector<int32_t> children;
+                };
+                struct FrontierEdge {
+                    int32_t parent = 0;
+                    int32_t depth = 1;
+                    int32_t cand_k = 0;
+                    int32_t token = 0;
+                    float edge_prob = 0.0f;
+                    float utility = 0.0f;
+                };
+                std::vector<TreeNode> sel;
+                sel.reserve(max_nodes + 1u);
+                sel.push_back(TreeNode{-1, 0, 0, static_cast<int32_t>(sl.next_token), 1.0f, 1.0f, 1, false, {}});
+
+                std::vector<FrontierEdge> frontier;
+                frontier.reserve(static_cast<size_t>(top_k) * 4u);
+                std::vector<float> p_buf(static_cast<size_t>(top_k), 0.0f);
+
+                auto expand_node = [&](int32_t u_idx) {
+                    const TreeNode& u = sel[static_cast<size_t>(u_idx)];
+                    if (u.is_eog) return;
+                    const uint32_t nd = static_cast<uint32_t>(u.depth + 1);
+                    if (nd >= eff_block) return;
+                    const float* row = depth_rows[nd];
+                    const int32_t prev_k = (u.depth == 0) ? 0 : u.cand_k;
+                    const float* scores = row + top_k + static_cast<size_t>(prev_k) * static_cast<size_t>(top_k);
+                    float max_s = -std::numeric_limits<float>::infinity();
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        const int32_t tid = static_cast<int32_t>(row[k]);
+                        if (tid < 0 || tid >= n_vocab || tid == sup_tid) continue;
+                        if (std::isfinite(scores[k]) && scores[k] > max_s) {
+                            max_s = scores[k];
+                        }
+                    }
+                    if (!std::isfinite(max_s)) return;
+                    float sum = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        const int32_t tid = static_cast<int32_t>(row[k]);
+                        if (tid < 0 || tid >= n_vocab || tid == sup_tid || !std::isfinite(scores[k])) {
+                            p_buf[static_cast<size_t>(k)] = 0.0f;
+                            continue;
+                        }
+                        const float w = std::exp((scores[k] - max_s) / eff_temp);
+                        p_buf[static_cast<size_t>(k)] = w;
+                        sum += w;
+                    }
+                    if (sum <= 0.0f || !std::isfinite(sum)) return;
+                    const float inv_sum = 1.0f / sum;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        const float p = p_buf[static_cast<size_t>(k)] * inv_sum;
+                        if (p <= 0.0f) continue;
+                        const int32_t tid = static_cast<int32_t>(row[k]);
+                        const float util = u.utility * p;
+                        if (util >= 0.01f) {
+                            frontier.push_back(FrontierEdge{u_idx, static_cast<int32_t>(nd), k, tid, p, util});
+                        }
+                    }
+                };
+
+                expand_node(0);
+                double cur_E = 1.0;
+                std::vector<double> cum_E;
+                cum_E.reserve(max_nodes + 1u);
+                cum_E.push_back(cur_E);
+                while (sel.size() - 1u < max_nodes && !frontier.empty()) {
+                    size_t best_fi = 0;
+                    for (size_t fi = 1; fi < frontier.size(); ++fi) {
+                        if (frontier[fi].utility > frontier[best_fi].utility) {
+                            best_fi = fi;
+                        }
+                    }
+                    const FrontierEdge best = frontier[best_fi];
+                    frontier[best_fi] = frontier.back();
+                    frontier.pop_back();
+                    const double gain = kappa * static_cast<double>(best.utility);
+                    if (sel.size() == 1u) {
+                        if (gain < 0.08) {
+                            break;
+                        }
+                    } else if (gain < 0.075) {
+                        break;
+                    }
+                    bool dup = false;
+                    for (const int32_t ch : sel[static_cast<size_t>(best.parent)].children) {
+                        if (sel[static_cast<size_t>(ch)].token == best.token) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    const int32_t new_idx = static_cast<int32_t>(sel.size());
+                    const bool is_eog = llama_vocab_is_eog(vocab_, best.token);
+                    sel.push_back(TreeNode{best.parent, best.depth, best.cand_k, best.token, best.edge_prob, best.utility, 1, is_eog, {}});
+                    sel[static_cast<size_t>(best.parent)].children.push_back(new_idx);
+                    cur_E += gain;
+                    cum_E.push_back(cur_E);
+                    expand_node(new_idx);
+                }
+
+                if (sel.size() >= 2u) {
+                    // Global rate maximization over Apple Silicon 8x8 MMA 2-tile cost curve.
+                    const size_t max_m = sel.size() - 1u;
+                    size_t m_star = 1u;
+                    double best_rate = -1.0;
+                    for (size_t M = 1u; M <= max_m; ++M) {
+                        const double rel_extra =
+                            0.115 * static_cast<double>(M) + (M >= 8u ? 0.72 : 0.0);
+                        const double cost_M = td + t0 * (1.0 + rel_extra);
+                        const double rate_M = cum_E[M] / cost_M;
+                        if (rate_M > best_rate) {
+                            best_rate = rate_M;
+                            m_star = M;
+                        }
+                    }
+                    sel.resize(1u + m_star);
+                    const int32_t keep_sz = static_cast<int32_t>(sel.size());
+                    for (auto& node : sel) {
+                        node.children.erase(
+                            std::remove_if(node.children.begin(), node.children.end(),
+                                           [keep_sz](int32_t ch) { return ch >= keep_sz; }),
+                            node.children.end());
+                    }
+
+                    // Horton-Strahler ordering: compute subtree_size bottom-up and sort children by
+                    // ascending subtree_size (tie-break ascending edge_prob) so the heaviest subtree
+                    // is visited LAST in pre-order DFS. Guarantees max_live_regs(N) <= floor(log2(N)) = 4
+                    // for all N <= 16 trees.
+                    for (int32_t u = static_cast<int32_t>(sel.size()) - 1; u >= 0; --u) {
+                        int32_t sz = 1;
+                        for (const int32_t ch : sel[static_cast<size_t>(u)].children) {
+                            sz += sel[static_cast<size_t>(ch)].subtree_size;
+                        }
+                        sel[static_cast<size_t>(u)].subtree_size = sz;
+                    }
+                    for (auto& node : sel) {
+                        std::sort(node.children.begin(), node.children.end(),
+                                  [&sel](int32_t a, int32_t b) {
+                                      const auto& na = sel[static_cast<size_t>(a)];
+                                      const auto& nb = sel[static_cast<size_t>(b)];
+                                      if (na.subtree_size != nb.subtree_size) {
+                                          return na.subtree_size < nb.subtree_size;
+                                      }
+                                      return na.edge_prob < nb.edge_prob;
+                                  });
+                    }
+                    proposals.reserve(sel.size() - 1u);
+                    std::function<void(int32_t, int32_t)> dfs = [&](int32_t u_idx, int32_t dfs_parent_idx) {
+                        const TreeNode& u = sel[static_cast<size_t>(u_idx)];
+                        int32_t my_dfs_idx = 0;
+                        if (u_idx != 0) {
+                            my_dfs_idx = static_cast<int32_t>(proposals.size() + 1u);
+                            DraftProposal prop;
+                            prop.token = u.token;
+                            prop.is_point_mass = true;
+                            prop.q_selected = u.edge_prob;
+                            prop.tree_parent = dfs_parent_idx;
+                            prop.tree_depth = u.depth;
+                            proposals.push_back(std::move(prop));
+                        }
+                        for (const int32_t ch : u.children) {
+                            dfs(ch, my_dfs_idx);
+                        }
+                    };
+                    dfs(0, -1);
+                    return proposals;
+                }
+            }
+        }
+        const bool want_greedy = (params.temperature <= 0.0f) || !sl.filter_sampler;
         std::vector<float> probs(static_cast<size_t>(top_k), 0.0f);
+        std::vector<TokenProb> filtered_q;
         std::vector<int32_t> sorted_idx(static_cast<size_t>(top_k), 0);
         std::uniform_real_distribution<double> udist(0.0, 1.0);
 
         int32_t predecessor = 0;
-        float cum_surv = 1.0f;
-        const float default_tau = (sl.dflash_tau > 0.0)
-            ? static_cast<float>(sl.dflash_tau)
-            : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_) ? 0.24f : 0.15f);
-        for (uint32_t i = 1; i < n_block && proposals.size() < n_draft; ++i) {
+        const bool moe_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_);
+        for (uint32_t i = 1; i < n_block && proposals.size() < std::min(n_draft, max_linear_slots); ++i) {
             const float* row = llama_get_embeddings_nextn_ith(draft_ctx_, blk_bidxs[i]);
             if (!row) break;
             const float* scores = row + top_k + static_cast<size_t>(predecessor) * static_cast<size_t>(top_k);
+            const int32_t prev_k = predecessor;
             predecessor = static_cast<int32_t>(
                 std::distance(scores, std::max_element(scores, scores + top_k)));
 
-            float p_max = 1.0f;
-            const float depth_emp = static_cast<float>(sl.dflash_depth_acc_ema[std::min<size_t>(i - 1, 15)]);
-            if (dspark_p_min_ > 0.0f || !want_greedy || !dspark_p_min_explicit_) {
-                float sum = 0.0f;
-                for (int32_t k = 0; k < top_k; ++k) {
-                    probs[static_cast<size_t>(k)] = std::exp((scores[k] - scores[predecessor]) / temp);
-                    sum += probs[static_cast<size_t>(k)];
-                }
-                if (sum <= 0.0f || !std::isfinite(sum)) {
+            float p_max_t1 = 1.0f;
+            float top_q_unused = 0.0f;
+            float p1_tail_unused = 0.0f;
+            if (!want_greedy) {
+                if (!compute_dflash2_filtered_q(
+                        row, prev_k, top_k, nullptr, 0,
+                        filtered_q, probs, p_max_t1, top_q_unused, p1_tail_unused)) {
                     break;
                 }
-                p_max = 1.0f / sum;
                 if (dspark_p_min_explicit_) {
-                    if (dspark_p_min_ > 0.0f && p_max < dspark_p_min_) {
+                    if (dspark_p_min_ > 0.0f && p_max_t1 < dspark_p_min_) {
                         break;
                     }
-                } else {
-                    const float pred_step = std::sqrt(std::max(0.0f, p_max * depth_emp));
-                    if (i == 1) {
-                        if (p_max < 0.18f) {
-                            break;
-                        }
-                    } else if ((cum_surv * pred_step) < default_tau) {
-                        break;
-                    }
+                } else if (p_max_t1 < (i == 1 ? 0.06f : (moe_verify_io ? 0.10f : 0.07f))) {
+                    break;
                 }
-                if (!want_greedy) {
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[static_cast<size_t>(k)] /= sum;
+            } else if (dspark_p_min_ > 0.0f || !dspark_p_min_explicit_) {
+                float sum_t1 = 0.0f;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    const float diff = scores[k] - scores[predecessor];
+                    sum_t1 += std::exp(diff);
+                }
+                if (sum_t1 <= 0.0f || !std::isfinite(sum_t1)) {
+                    break;
+                }
+                p_max_t1 = 1.0f / sum_t1;
+                if (dspark_p_min_explicit_) {
+                    if (dspark_p_min_ > 0.0f && p_max_t1 < dspark_p_min_) {
+                        break;
                     }
+                } else if (p_max_t1 < (i == 1 ? 0.06f : (moe_verify_io ? 0.10f : 0.07f))) {
+                    break;
                 }
             }
 
@@ -5336,25 +6290,29 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 for (int32_t k = 0; k < top_k; ++k) {
                     sorted_idx[static_cast<size_t>(k)] = k;
                 }
-                std::sort(sorted_idx.begin(), sorted_idx.end(),
-                          [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+                std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) {
+                    if (row[a] != row[b]) return row[a] < row[b];
+                    return a < b;
+                });
+                int32_t picked_k = -1;
+                int32_t last_nonzero_k = -1;
                 double u = udist(sl.spec_rng);
                 for (const int32_t k : sorted_idx) {
-                    u -= static_cast<double>(probs[static_cast<size_t>(k)]);
+                    const float pk = probs[static_cast<size_t>(k)];
+                    if (pk <= 0.0f) continue;
+                    last_nonzero_k = k;
+                    u -= static_cast<double>(pk);
                     if (u < 0.0) {
-                        predecessor = k;
+                        picked_k = k;
                         break;
                     }
                 }
+                if (picked_k < 0) picked_k = last_nonzero_k;
+                if (picked_k < 0) break;
+                predecessor = picked_k;
                 prop.token = static_cast<int32_t>(row[predecessor]);
                 prop.is_point_mass = false;
-                prop.q_probs.reserve(static_cast<size_t>(top_k));
-                for (const int32_t k : sorted_idx) {
-                    const float p = probs[static_cast<size_t>(k)];
-                    if (p > 0.0f) {
-                        prop.q_probs.emplace_back(static_cast<int32_t>(row[k]), p);
-                    }
-                }
+                prop.q_probs = std::move(filtered_q);
                 prop.q_selected = probs[static_cast<size_t>(predecessor)];
             }
             if (prop.token < 0 || prop.token >= n_vocab) {
@@ -5362,15 +6320,6 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
             }
             proposals.push_back(std::move(prop));
             if (llama_vocab_is_eog(vocab_, proposals.back().token)) {
-                break;
-            }
-            // Post-sample filtration-adapted stopping: only gates step i+1 while keeping x_i unbiased.
-            const float q_sel = want_greedy ? p_max : proposals.back().q_selected;
-            const float step_surv = std::min(
-                1.0f,
-                depth_emp * std::sqrt(std::clamp(q_sel / std::max(p_max, 1e-6f), 0.0f, 1.0f)));
-            cum_surv *= step_surv;
-            if (!dspark_p_min_explicit_ && cum_surv < default_tau) {
                 break;
             }
         }
@@ -5994,26 +6943,36 @@ void LlamaEngine::scheduler_loop() const {
                                       std::vector<uint8_t> ctx_blob,
                                       std::vector<float> pend_h,
                                       std::vector<uint8_t> mtp_blob,
-                                      std::vector<int32_t> cell_next_pos = {}) {
+                                      std::vector<int32_t> cell_next_pos = {},
+                                      std::vector<uint8_t> dflash_blob = {},
+                                      size_t dflash_kv_min_pos = 0,
+                                      bool has_dflash_state = false) {
         if (!opts_.enable_prefix_cache || supports_partial_seq_rm_ || hybrid_radix_capacity_ == 0 ||
-            tokens.size() < 8 || ctx_blob.empty() || ctx_blob.size() > hybrid_radix_max_bytes_) {
+            tokens.size() < 8 || ctx_blob.empty() ||
+            ctx_blob.size() + dflash_blob.size() > hybrid_radix_max_bytes_) {
             if (prof_decode) {
-                std::fprintf(stderr, "[prefix-ckpt] skip save: toks=%zu blob=%zu max=%zu cap=%zu\n",
-                             tokens.size(), ctx_blob.size(), hybrid_radix_max_bytes_, hybrid_radix_capacity_);
+                std::fprintf(stderr, "[prefix-ckpt] skip save: toks=%zu blob=%zu df=%zu max=%zu cap=%zu\n",
+                             tokens.size(), ctx_blob.size(), dflash_blob.size(),
+                             hybrid_radix_max_bytes_, hybrid_radix_capacity_);
             }
             return;
         }
         for (auto& e : hybrid_radix_entries_) {
             if (e.tokens == tokens) {
                 e.last_used_tick = ++radix_tick_;
+                if (!e.has_dflash_state && has_dflash_state && !dflash_blob.empty()) {
+                    e.dflash_blob = std::move(dflash_blob);
+                    e.dflash_kv_min_pos = dflash_kv_min_pos;
+                    e.has_dflash_state = true;
+                }
                 return;
             }
         }
-        const size_t new_bytes = ctx_blob.size() + mtp_blob.size();
+        const size_t new_bytes = ctx_blob.size() + mtp_blob.size() + dflash_blob.size();
         auto calc_total_bytes = [&]() {
             size_t tot = 0;
             for (const auto& e : hybrid_radix_entries_) {
-                tot += e.ctx_blob.size() + e.mtp_blob.size();
+                tot += e.ctx_blob.size() + e.mtp_blob.size() + e.dflash_blob.size();
             }
             return tot;
         };
@@ -6030,12 +6989,14 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         const size_t saved_sz = ctx_blob.size();
+        const size_t saved_df = dflash_blob.size();
         hybrid_radix_entries_.push_back(HybridRadixEntry{
-            tokens, std::move(cell_next_pos), std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob), ++radix_tick_});
+            tokens, std::move(cell_next_pos), std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob),
+            std::move(dflash_blob), dflash_kv_min_pos, has_dflash_state, ++radix_tick_});
         radix_entry_count_atomic_.store(hybrid_radix_entries_.size(), std::memory_order_relaxed);
         if (prof_decode) {
-            std::fprintf(stderr, "[prefix-ckpt] saved hybrid entry: toks=%zu blob=%zu bytes entries=%zu\n",
-                         tokens.size(), saved_sz, hybrid_radix_entries_.size());
+            std::fprintf(stderr, "[prefix-ckpt] saved hybrid entry: toks=%zu blob=%zu df=%zu bytes entries=%zu\n",
+                         tokens.size(), saved_sz, saved_df, hybrid_radix_entries_.size());
         }
     };
 
@@ -6131,23 +7092,49 @@ void LlamaEngine::scheduler_loop() const {
             }
         }
 
+        std::vector<uint8_t> dflash_blob;
+        size_t dflash_min_pos = 0;
+        bool has_dflash_state = false;
+        const bool dflash_swa_cov_ok =
+            (dspark_swa_win_ == 0) ||
+            (sl.dspark_kv_min_pos == 0) ||
+            (tokens.size() >= sl.dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
+        if (draft_is_dflash_family_ && draft_ctx_ && sl.dspark_synced && dflash_swa_cov_ok &&
+            sl.draft_cached_tokens.size() == tokens.size() &&
+            std::equal(tokens.begin(), tokens.end(), sl.draft_cached_tokens.begin())) {
+            const size_t df_sz = llama_state_seq_get_size(draft_ctx_, sl.seq_id);
+            if (df_sz > 0) {
+                dflash_blob.resize(df_sz);
+                const size_t df_got = llama_state_seq_get_data(draft_ctx_, dflash_blob.data(), df_sz, sl.seq_id);
+                if (df_got == df_sz) {
+                    dflash_min_pos = sl.dspark_kv_min_pos;
+                    has_dflash_state = true;
+                } else {
+                    dflash_blob.clear();
+                }
+            }
+        }
+
         if (need_disk) {
+            std::vector<uint8_t> disk_payload;
             if (mtp_synced_ok) {
-                enqueue_kv_disk_save(
-                    tokens,
-                    encode_disk_kv_with_mtp(ctx_blob, sl.mtp_pending_h, mtp_blob),
-                    !supports_partial_seq_rm_);
+                disk_payload = encode_disk_kv_with_mtp(ctx_blob, sl.mtp_pending_h, mtp_blob);
             } else if (!need_hybrid || seq_sz > hybrid_radix_max_bytes_) {
-                enqueue_kv_disk_save(tokens, std::move(ctx_blob), !supports_partial_seq_rm_);
+                disk_payload = std::move(ctx_blob);
                 ctx_blob.clear();
             } else {
-                enqueue_kv_disk_save(tokens, ctx_blob, !supports_partial_seq_rm_);
+                disk_payload = ctx_blob;
             }
+            if (has_dflash_state && !dflash_blob.empty()) {
+                disk_payload = encode_disk_kv_with_dflash(
+                    disk_payload, static_cast<uint64_t>(dflash_min_pos), dflash_blob);
+            }
+            enqueue_kv_disk_save(tokens, std::move(disk_payload), !supports_partial_seq_rm_);
         }
 
         if (need_hybrid) {
             save_hybrid_radix_blob(tokens, std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob),
-                                   sl.cached_cell_next_pos);
+                                   sl.cached_cell_next_pos, std::move(dflash_blob), dflash_min_pos, has_dflash_state);
         }
     };
 
@@ -6348,12 +7335,14 @@ void LlamaEngine::scheduler_loop() const {
             sl.spec_pause_remaining = 0;
             sl.spec_pause_length = 12;
             sl.dflash_depth_acc_ema = {
-                0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
-                0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+                0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54,
+                0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.38
             };
             sl.dflash_draft_ms_ema = 0.0;
             sl.dflash_t0_ms_ema = 0.0;
             sl.dflash_c_rel_ema = 0.0;
+            sl.dflash_tree_pred_ema = 0.0;
+            sl.dflash_tree_acc_ema = 0.0;
             sl.dflash_tau = 0.0;
             sl.dflash_opt_depth = 0;
             sl.dflash_last_all_accepted = 0;
@@ -6362,6 +7351,7 @@ void LlamaEngine::scheduler_loop() const {
             sl.dflash_obs_high_m = 0.0;
             sl.dflash_obs_high_ms = 0.0;
             sl.dflash_last_propose_ms = 0.0;
+            sl.dflash_cal_steps = 0;
             req->error_msg = err_msg;
         }
 
@@ -6509,8 +7499,9 @@ void LlamaEngine::scheduler_loop() const {
         const size_t common = sl.prompt_cursor;
         if (prompt.size() < common + 48 || prompt.size() < 2) return;
         const bool mod_has_dflash = (draft_is_dflash_family_ && draft_mem != nullptr);
+        constexpr size_t kDFlashPreThinkSwaPad = 8u;
         const size_t mod_swa_keep =
-            (mod_has_dflash && dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+            (mod_has_dflash && dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + kDFlashPreThinkSwaPad) : 0u;
         const size_t max_compose_end =
             (!mod_has_dflash)
                 ? (prompt.size() - 1)
@@ -6687,7 +7678,8 @@ void LlamaEngine::scheduler_loop() const {
             llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
             sl.draft_cached_tokens.clear();
             sl.dspark_kv_min_pos = 0;
-            const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+            constexpr size_t kDFlashPreThinkSwaPad = 8u;
+            const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + kDFlashPreThinkSwaPad) : 0u;
             sl.dspark_synced = (swa_keep > 0 && prompt.size() >= compose_end + swa_keep);
         }
         req->result.stats.modular_kv_cache_hit = true;
@@ -8228,12 +9220,14 @@ void LlamaEngine::scheduler_loop() const {
                         sl.spec_pause_remaining = 0;
                         sl.spec_pause_length = 12;
                         sl.dflash_depth_acc_ema = {
-                            0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
-                            0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+                            0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54,
+                            0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.38
                         };
                         sl.dflash_draft_ms_ema = 0.0;
                         sl.dflash_t0_ms_ema = 0.0;
                         sl.dflash_c_rel_ema = 0.0;
+                        sl.dflash_tree_pred_ema = 0.0;
+                        sl.dflash_tree_acc_ema = 0.0;
                         sl.dflash_tau = 0.0;
                         sl.dflash_opt_depth = 0;
                         sl.dflash_last_all_accepted = 0;
@@ -8242,6 +9236,7 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dflash_obs_high_m = 0.0;
                         sl.dflash_obs_high_ms = 0.0;
                         sl.dflash_last_propose_ms = 0.0;
+                        sl.dflash_cal_steps = 0;
                     }
                 }
                 for (const auto& entry : radix_entries_) {
@@ -8313,9 +9308,10 @@ void LlamaEngine::scheduler_loop() const {
                 }
 
                 const bool has_dflash_draft_mem = (draft_is_dflash_family_ && draft_mem != nullptr);
+                constexpr size_t kDFlashPreThinkSwaPad = 8u;
                 const size_t dflash_swa_keep =
                     (has_dflash_draft_mem && dspark_swa_win_ > 0)
-                        ? (static_cast<size_t>(dspark_swa_win_) + 1u)
+                        ? (static_cast<size_t>(dspark_swa_win_) + kDFlashPreThinkSwaPad)
                         : 0u;
                 // Donor-less target-KV reuse (Disk, Radix, Spill, Modular, or unsynced slot) drops draft KV.
                 // Preserve DFlash/DFlash-2 sync by capping donor-less prefix length so the remaining suffix
@@ -8465,14 +9461,22 @@ void LlamaEngine::scheduler_loop() const {
                         }
                     }
                     for (size_t r = 0; r < hybrid_radix_entries_.size(); ++r) {
-                        if (has_dflash_draft_mem &&
+                        const bool entry_has_dflash =
+                            hybrid_radix_entries_[r].has_dflash_state &&
+                            !hybrid_radix_entries_[r].dflash_blob.empty() &&
+                            ((dspark_swa_win_ == 0) ||
+                             (hybrid_radix_entries_[r].dflash_kv_min_pos == 0) ||
+                             (hybrid_radix_entries_[r].tokens.size() >=
+                              hybrid_radix_entries_[r].dflash_kv_min_pos + static_cast<size_t>(dspark_swa_win_)));
+                        if (has_dflash_draft_mem && !entry_has_dflash &&
                             hybrid_radix_entries_[r].tokens.size() > max_donorless_dflash_lcp) {
                             continue;
                         }
                         size_t lcp = longest_common_prefix(hybrid_radix_entries_[r].tokens, next_req->prompt);
                         if (prof_decode) {
-                            std::fprintf(stderr, "[prefix-ckpt] check hybrid[%zu]: entry_toks=%zu prompt_toks=%zu lcp=%zu\n",
-                                         r, hybrid_radix_entries_[r].tokens.size(), next_req->prompt.size(), lcp);
+                            std::fprintf(stderr, "[prefix-ckpt] check hybrid[%zu]: entry_toks=%zu prompt_toks=%zu lcp=%zu has_df=%d\n",
+                                         r, hybrid_radix_entries_[r].tokens.size(), next_req->prompt.size(), lcp,
+                                         entry_has_dflash ? 1 : 0);
                         }
                         if (lcp == hybrid_radix_entries_[r].tokens.size() &&
                             lcp < next_req->prompt.size() &&
@@ -8490,23 +9494,39 @@ void LlamaEngine::scheduler_loop() const {
                 DiskKvEntryMeta disk_entry;
                 size_t disk_lcp = 0;
                 bool use_disk_cache = false;
-                if (opts_.enable_prefix_cache && !next_req->is_multimodal && kv_disk_cache_ &&
-                    (!has_dflash_draft_mem || max_donorless_dflash_lcp >= 64)) {
-                    if (kv_disk_cache_->find_best_match(
-                            next_req->prompt, supports_partial_seq_rm_, 64, disk_entry, disk_lcp)) {
-                        if (supports_partial_seq_rm_ && disk_lcp >= next_req->prompt.size() && disk_lcp > 0) {
+                if (opts_.enable_prefix_cache && !next_req->is_multimodal && kv_disk_cache_) {
+                    bool found_disk = kv_disk_cache_->find_best_match(
+                        next_req->prompt, supports_partial_seq_rm_, 64, disk_entry, disk_lcp);
+                    if (found_disk && supports_partial_seq_rm_) {
+                        if (disk_lcp >= next_req->prompt.size() && disk_lcp > 0) {
                             disk_lcp = next_req->prompt.size() - 1;
                         }
-                        if (supports_partial_seq_rm_ && has_dflash_draft_mem) {
+                        const bool exact_entry_prefix =
+                            (disk_lcp == disk_entry.tokens.size()) && (disk_lcp < next_req->prompt.size());
+                        if (has_dflash_draft_mem && !exact_entry_prefix) {
                             disk_lcp = std::min(disk_lcp, max_donorless_dflash_lcp);
+                            if (disk_lcp < 64) {
+                                DiskKvEntryMeta exact_entry;
+                                size_t exact_lcp = 0;
+                                if (kv_disk_cache_->find_best_match(
+                                        next_req->prompt, /*allow_partial=*/false, 64, exact_entry, exact_lcp) &&
+                                    exact_lcp == exact_entry.tokens.size() && exact_lcp < next_req->prompt.size()) {
+                                    disk_entry = std::move(exact_entry);
+                                    disk_lcp = exact_lcp;
+                                } else {
+                                    found_disk = false;
+                                }
+                            }
                         }
-                        if (disk_lcp >= 64 &&
-                            disk_lcp > best_prefix &&
-                            (best_prefix == 0 || disk_lcp >= best_prefix + 64) &&
-                            (!has_dflash_draft_mem || disk_lcp <= max_donorless_dflash_lcp) &&
-                            (supports_partial_seq_rm_ || disk_lcp < next_req->prompt.size())) {
-                            use_disk_cache = true;
-                        }
+                    }
+                    if (found_disk &&
+                        disk_lcp >= 64 &&
+                        disk_lcp > best_prefix &&
+                        (best_prefix == 0 || disk_lcp >= best_prefix + 64) &&
+                        (supports_partial_seq_rm_ || disk_lcp < next_req->prompt.size()) &&
+                        (!has_dflash_draft_mem || disk_lcp <= max_donorless_dflash_lcp ||
+                         disk_lcp == disk_entry.tokens.size())) {
+                        use_disk_cache = true;
                     }
                 }
 
@@ -8559,6 +9579,7 @@ void LlamaEngine::scheduler_loop() const {
                 bool used_disk_cache = false;
                 bool used_hybrid_radix = false;
                 bool used_branch_blob = false;
+                bool restored_dflash_from_cache = false;
                 if (opts_.enable_prefix_cache && best_from_branch && best_src_seq_id < 0 && !matched_branch_blob.empty()) {
                     if (!sl.cached_tokens.empty()) {
                         snapshot_to_radix(sl.seq_id, sl.cached_tokens);
@@ -8598,12 +9619,18 @@ void LlamaEngine::scheduler_loop() const {
                     sl.cached_tokens.clear();
 
                     std::vector<uint32_t> loaded_toks;
+                    std::vector<uint8_t> raw_payload;
                     std::vector<uint8_t> payload;
                     std::vector<uint8_t> ctx_blob;
                     std::vector<float> restored_h;
                     std::vector<uint8_t> restored_mtp_seq;
+                    std::vector<uint8_t> restored_dflash_blob;
+                    uint64_t restored_dflash_min_pos = 0;
                     bool has_phmt = false;
-                    if (kv_disk_cache_->load_payload(disk_entry.filename, loaded_toks, payload) &&
+                    bool has_phdf = false;
+                    bool can_use_phdf = false;
+                    if (kv_disk_cache_->load_payload(disk_entry.filename, loaded_toks, raw_payload) &&
+                        decode_disk_kv_with_dflash(raw_payload, payload, restored_dflash_min_pos, restored_dflash_blob, has_phdf) &&
                         decode_disk_kv_with_mtp(payload, ctx_blob, restored_h, restored_mtp_seq, has_phmt) &&
                         !ctx_blob.empty()) {
                         std::vector<uint8_t> raw_kvz;
@@ -8617,6 +9644,26 @@ void LlamaEngine::scheduler_loop() const {
                                 best_is_kvzip = true;
                                 best_kvzip_phys_cells = std::min<size_t>(kvz_phys, disk_lcp);
                                 best_kvzip_log_len = disk_lcp;
+                            }
+                        }
+                        const bool phdf_swa_cov_ok =
+                            (dspark_swa_win_ == 0) ||
+                            (restored_dflash_min_pos == 0) ||
+                            (disk_lcp >= static_cast<size_t>(restored_dflash_min_pos) +
+                                             static_cast<size_t>(dspark_swa_win_));
+                        can_use_phdf =
+                            !is_kvz_disk && has_phdf && !restored_dflash_blob.empty() &&
+                            (disk_lcp == loaded_toks.size()) &&
+                            (disk_lcp < req->prompt.size()) &&
+                            phdf_swa_cov_ok;
+                        if (!ctx_blob.empty() && has_dflash_draft_mem && !can_use_phdf) {
+                            if (supports_partial_seq_rm_) {
+                                disk_lcp = std::min(disk_lcp, max_donorless_dflash_lcp);
+                                if (disk_lcp < 64) {
+                                    ctx_blob.clear();
+                                }
+                            } else if (disk_lcp > max_donorless_dflash_lcp) {
+                                ctx_blob.clear();
                             }
                         }
                     }
@@ -8637,6 +9684,21 @@ void LlamaEngine::scheduler_loop() const {
                             sl.cached_tokens.assign(req->prompt.begin(),
                                                     req->prompt.begin() + static_cast<ptrdiff_t>(common));
                             used_disk_cache = true;
+                            if (has_dflash_draft_mem && can_use_phdf && common == loaded_toks.size()) {
+                                llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+                                if (llama_state_seq_set_data(draft_ctx_, restored_dflash_blob.data(),
+                                                             restored_dflash_blob.size(), sl.seq_id) > 0) {
+                                    sl.draft_cached_tokens.assign(req->prompt.begin(),
+                                                                  req->prompt.begin() + static_cast<ptrdiff_t>(common));
+                                    sl.dspark_kv_min_pos = static_cast<size_t>(restored_dflash_min_pos);
+                                    sl.dspark_synced = true;
+                                    restored_dflash_from_cache = true;
+                                } else {
+                                    llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+                                    sl.draft_cached_tokens.clear();
+                                    sl.dspark_kv_min_pos = 0;
+                                }
+                            }
                             if (mtp_mem) {
                                 llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
                                 if (has_phmt && !restored_mtp_seq.empty() &&
@@ -8834,6 +9896,19 @@ void LlamaEngine::scheduler_loop() const {
                         sl.cached_cell_next_pos = hentry.cell_next_pos;
                         hentry.last_used_tick = ++radix_tick_;
                         used_hybrid_radix = true;
+                        if (has_dflash_draft_mem && hentry.has_dflash_state && !hentry.dflash_blob.empty()) {
+                            llama_memory_seq_rm(draft_mem, sl.seq_id, -1, -1);
+                            if (llama_state_seq_set_data(draft_ctx_, hentry.dflash_blob.data(),
+                                                         hentry.dflash_blob.size(), sl.seq_id) > 0) {
+                                sl.draft_cached_tokens = hentry.tokens;
+                                sl.dspark_kv_min_pos = hentry.dflash_kv_min_pos;
+                                sl.dspark_synced = true;
+                                restored_dflash_from_cache = true;
+                            } else {
+                                sl.draft_cached_tokens.clear();
+                                sl.dspark_kv_min_pos = 0;
+                            }
+                        }
                         if (mtp_mem) {
                             llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
                             if (!hentry.mtp_blob.empty() &&
@@ -8915,10 +9990,11 @@ void LlamaEngine::scheduler_loop() const {
                     !req->capture_logits_only &&
                     req->prompt.size() >= common + 48;
                 if (draft_is_dflash_family_ && draft_mem) {
-                    if (forked_across_seq) {
-                        // Cross-slot fork already synchronized draft_mem and draft_cached_tokens above.
+                    if (forked_across_seq || restored_dflash_from_cache) {
+                        // Cross-slot fork or PHDF/HybridRadix restore already synchronized draft_mem and draft_cached_tokens.
                     } else {
-                        const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+                        constexpr size_t kDFlashPreThinkSwaPad = 8u;
+                        const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + kDFlashPreThinkSwaPad) : 0u;
                         const bool swa_cov_ok = (dspark_swa_win_ == 0) || (sl.dspark_kv_min_pos == 0) ||
                                                 (common >= sl.dspark_kv_min_pos + static_cast<size_t>(dspark_swa_win_));
                         if (!used_disk_cache && !used_hybrid_radix && !used_branch_blob &&
@@ -9032,12 +10108,14 @@ void LlamaEngine::scheduler_loop() const {
                 sl.spec_pause_remaining = 0;
                 sl.spec_pause_length = 12;
                 sl.dflash_depth_acc_ema = {
-                    0.68, 0.54, 0.44, 0.36, 0.30, 0.25, 0.22, 0.20,
-                    0.18, 0.16, 0.15, 0.14, 0.13, 0.12, 0.11, 0.10
+                    0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54,
+                    0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.38
                 };
                 sl.dflash_draft_ms_ema = 0.0;
                 sl.dflash_t0_ms_ema = 0.0;
                 sl.dflash_c_rel_ema = 0.0;
+                sl.dflash_tree_pred_ema = 0.0;
+                sl.dflash_tree_acc_ema = 0.0;
                 sl.dflash_tau = 0.0;
                 sl.dflash_opt_depth = 0;
                 sl.dflash_last_all_accepted = 0;
@@ -9046,6 +10124,7 @@ void LlamaEngine::scheduler_loop() const {
                 sl.dflash_obs_high_m = 0.0;
                 sl.dflash_obs_high_ms = 0.0;
                 sl.dflash_last_propose_ms = 0.0;
+                sl.dflash_cal_steps = 0;
                 sl.mtp_deferred_start_pos = 0;
                 sl.mtp_deferred_toks.clear();
                 sl.mtp_deferred_h.clear();
@@ -9181,6 +10260,8 @@ void LlamaEngine::scheduler_loop() const {
             bool snapshot_hybrid_at_chunk_end = false;
             bool spec_enabled_for_step = false;
             bool spec_paused_for_step = false;
+            bool is_tree_verify = false;
+            std::array<int32_t, 16> tree_parents = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
             std::chrono::steady_clock::time_point step_t0{};
         };
 
@@ -9360,15 +10441,24 @@ void LlamaEngine::scheduler_loop() const {
                  l1_self_spec_enabled_ || opts_.spec_ngram || sl.req->params.spec_ngram_override);
             if (spec_enabled && sl.generated_count + 1 < sl.req->params.max_tokens) {
                 uint32_t wanted = effective_wanted_draft(*sl.req);
-                const bool heavy_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
+                const bool moe_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_);
                 uint32_t active_window = wanted;
+                static const bool env_dflash_tree_enabled = []() {
+                    const char* e = std::getenv("PHOLLAMA_DFLASH_TREE");
+                    return !(e && e[0] == '0' && e[1] == '\0');
+                }();
+                const bool dflash_tree_active =
+                    env_dflash_tree_enabled && draft_is_dflash2_ && metadata_.architecture == "qwen4exp";
                 if (wanted == 0) {
                     active_window = 0u;
+                } else if (dflash_tree_active) {
+                    active_window = std::min<uint32_t>(wanted, 15u);
+                    sl.dflash_opt_depth = active_window;
                 } else if (draft_is_dflash_family_ && !opts_.spec_draft_max_explicit && sl.req->params.spec_n_draft < 0) {
                     if (sl.dflash_t0_ms_ema > 0.0) {
                         const double c_rel = (sl.dflash_c_rel_ema > 0.0)
                                                  ? sl.dflash_c_rel_ema
-                                                 : (heavy_verify_io ? 0.34 : 0.13);
+                                                 : (moe_verify_io ? 0.11 : 0.065);
                         const double td = std::max(0.15, sl.dflash_draft_ms_ema);
                         const double t0 = std::max(0.5, sl.dflash_t0_ms_ema);
                         const double r0 = 1.0 / t0;
@@ -9392,14 +10482,22 @@ void LlamaEngine::scheduler_loop() const {
                             }
                         }
                         sl.dflash_opt_depth = k_star;
-                        sl.dflash_tau = std::clamp(best_rate * (c_rel * t0), 0.12, 0.65);
+                        sl.dflash_tau = std::clamp(best_rate * (c_rel * t0), 0.06, 0.26);
                         active_window = (sl.dflash_last_all_accepted > 0)
                                             ? std::min<uint32_t>(wanted, k_star + 1u)
                                             : k_star;
                     } else {
-                        active_window = std::min<uint32_t>(wanted, heavy_verify_io ? 3u : 4u);
+                        active_window = std::min<uint32_t>(wanted, moe_verify_io ? 5u : 7u);
                         sl.dflash_opt_depth = active_window;
-                        sl.dflash_tau = heavy_verify_io ? 0.24 : 0.15;
+                        sl.dflash_tau = moe_verify_io ? 0.13 : 0.08;
+                    }
+                    if (sl.dflash_cal_steps < 6u) {
+                        if (sl.dflash_obs_high_ms <= 0.0 && wanted >= 4u) {
+                            active_window = std::min<uint32_t>(wanted, std::max<uint32_t>(4u, active_window));
+                            sl.dflash_tau = std::min(sl.dflash_tau, 0.05);
+                        } else if (sl.dflash_obs_low_ms <= 0.0) {
+                            active_window = std::min<uint32_t>(active_window, 2u);
+                        }
                     }
                 } else if (use_l1_only || draft_is_dflash_family_) {
                     active_window = wanted;
@@ -9443,6 +10541,9 @@ void LlamaEngine::scheduler_loop() const {
             }
             const auto step_t0 = std::chrono::steady_clock::now();
             if (max_draft > 0) {
+                if (draft_is_dflash_family_ && sl.has_next_token) {
+                    prefetch_ple_for_slot_next_token(sl);
+                }
                 if (prof_decode || draft_is_dflash_family_) {
                     const auto tp0 = std::chrono::steady_clock::now();
                     drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft, l1_batch);
@@ -9458,17 +10559,48 @@ void LlamaEngine::scheduler_loop() const {
                 } else {
                     drafts = propose_draft_tokens(sl, draft_batch, mtp_batch, max_draft, l1_batch);
                 }
-                if ((draft_is_dflash_family_ ||
+                static const bool env_post_prop_ple = []() {
+                    const char* e = std::getenv("PHOLLAMA_PLE_POST_PROPOSE_PREFETCH");
+                    return !(e && e[0] == '0');
+                }();
+                if ((!draft_is_dflash_family_ || env_post_prop_ple) &&
+                    (draft_is_dflash_family_ ||
                      (draft_ctx_ != nullptr && mtp_ctx_ == nullptr && !sl.last_draft_was_pure_ngram)) &&
                     model_ && !drafts.empty()) {
                     std::vector<int32_t> ple_window;
                     build_ple_tail_window(sl, ple_window, drafts.size());
                     if (!ple_window.empty()) {
-                        for (const auto& d : drafts) {
-                            ple_window.push_back(d.token);
+                        if (drafts[0].tree_parent >= 0 && 1u + drafts.size() <= 16u) {
+                            // Prefetch each tree node's exact 3-gram ancestor chain (prev2, prev1, node_tok).
+                            const size_t base_len = ple_window.size();
+                            const int32_t anc_base_1 = (base_len >= 2u) ? ple_window[base_len - 2u] : -1;
+                            const int32_t anc_base_2 = (base_len >= 3u) ? ple_window[base_len - 3u] : -1;
+                            auto tok_of = [&](int32_t idx) -> int32_t {
+                                return (idx == 0) ? static_cast<int32_t>(sl.next_token) : drafts[static_cast<size_t>(idx - 1)].token;
+                            };
+                            auto par_of = [&](int32_t idx) -> int32_t {
+                                return (idx == 0) ? -1 : drafts[static_cast<size_t>(idx - 1)].tree_parent;
+                            };
+                            for (size_t d = 0; d < drafts.size(); ++d) {
+                                const int32_t u = static_cast<int32_t>(d + 1u);
+                                const int32_t p1 = par_of(u);
+                                const int32_t p2 = (p1 >= 0) ? par_of(p1) : -1;
+                                const int32_t t1 = (p1 >= 0) ? tok_of(p1) : anc_base_1;
+                                const int32_t t2 = (p2 >= 0) ? tok_of(p2) : ((p1 == 0) ? anc_base_1 : anc_base_2);
+                                int32_t tri[3];
+                                size_t tn = 0;
+                                if (t2 >= 0) tri[tn++] = t2;
+                                if (t1 >= 0) tri[tn++] = t1;
+                                tri[tn++] = tok_of(u);
+                                llama_model_prefetch_ple_ngrams(model_, tri, tn, 1);
+                            }
+                        } else {
+                            for (const auto& d : drafts) {
+                                ple_window.push_back(d.token);
+                            }
+                            llama_model_prefetch_ple_ngrams(
+                                model_, ple_window.data(), ple_window.size(), 1 + drafts.size());
                         }
-                        llama_model_prefetch_ple_ngrams(
-                            model_, ple_window.data(), ple_window.size(), 1 + drafts.size());
                     }
                 }
             }
@@ -9480,6 +10612,32 @@ void LlamaEngine::scheduler_loop() const {
             plan.spec_enabled_for_step = spec_enabled_for_step;
             plan.spec_paused_for_step = spec_paused_for_step;
             plan.step_t0 = step_t0;
+
+            const bool drafts_are_tree =
+                !drafts.empty() && drafts[0].tree_parent >= 0 && (1u + drafts.size() <= 16u);
+            const bool allow_tree_batch = drafts_are_tree && plans.empty();
+            if (drafts_are_tree && !allow_tree_batch) {
+                // Multi-slot concurrent batching: linearize to primary spine per slot (single-slot uses full 16-node tree).
+                std::vector<DraftProposal> chain;
+                int32_t cur = 0;
+                for (size_t d = 0; d < drafts.size(); ++d) {
+                    if (drafts[d].tree_parent == cur && drafts[d].sibling_round == 0) {
+                        DraftProposal p = std::move(drafts[d]);
+                        p.tree_parent = -1;
+                        p.tree_depth = static_cast<int32_t>(chain.size() + 1u);
+                        chain.push_back(std::move(p));
+                        cur = static_cast<int32_t>(d + 1u);
+                    }
+                }
+                drafts = std::move(chain);
+            }
+            if (allow_tree_batch) {
+                plan.is_tree_verify = true;
+                plan.tree_parents = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                for (size_t d = 0; d < drafts.size(); ++d) {
+                    plan.tree_parents[d + 1u] = drafts[d].tree_parent;
+                }
+            }
 
             // Position 0 of verification block is always `sl.next_token`
             int32_t bidx0 = llama_batch_ext_add_token(batch, sl.seq_id, static_cast<llama_token>(sl.next_token));
@@ -9496,7 +10654,9 @@ void LlamaEngine::scheduler_loop() const {
             for (size_t d = 0; d < drafts.size() && batch_count < n_batch_; ++d) {
                 int32_t dbidx = llama_batch_ext_add_token(batch, sl.seq_id, drafts[d].token);
                 if (dbidx < 0) break;
-                llama_pos pd = static_cast<llama_pos>(sl.n_pos + 1 + d);
+                const llama_pos pd = allow_tree_batch
+                                         ? static_cast<llama_pos>(sl.n_pos + static_cast<size_t>(drafts[d].tree_depth))
+                                         : static_cast<llama_pos>(sl.n_pos + 1 + d);
                 llama_pos posd[4] = {pd, pd, pd, 0};
                 llama_batch_ext_set_pos(batch, dbidx, posd);
                 llama_batch_ext_set_output_logits(batch, dbidx, true);
@@ -9505,6 +10665,9 @@ void LlamaEngine::scheduler_loop() const {
                 plan.output_batch_indices.push_back(dbidx);
                 plan.drafts.push_back(std::move(drafts[d]));
                 ++batch_count;
+            }
+            if (plan.is_tree_verify && plan.drafts.empty()) {
+                plan.is_tree_verify = false;
             }
 
             if (!plan.drafts.empty()) {
@@ -9741,7 +10904,7 @@ void LlamaEngine::scheduler_loop() const {
             (hybrid_radix_capacity_ > 0 || kv_disk_cache_) &&
             plans.size() == 1 && plans[0].kind == StepKind::PrefillChunk &&
             !slots_[plans[0].slot_idx].req->is_multimodal &&
-            !plans[0].snapshot_hybrid_at_chunk_end && plans[0].submitted_tokens.size() > 256) {
+            !plans[0].snapshot_hybrid_at_chunk_end && slots_[plans[0].slot_idx].req->prompt.size() > 128) {
             Slot& csl = slots_[plans[0].slot_idx];
             if (csl.req && !csl.req->capture_logits_only) {
                 size_t chunk_start = csl.prompt_cursor;
@@ -9863,6 +11026,13 @@ void LlamaEngine::scheduler_loop() const {
             } non_causal_bind(ctx_, ran_media_batch && batch_non_causal);
             ScopedReqCancelBind bind(&abort_ctx_, active_cancel_guard.get());
             ScopedPrefillProgressBind pf_bind(&prefill_eval_ctx_, track_prefill_layers, pf_slot_id, pf_base_tok, pf_chunk_tok);
+            const bool has_tree_plan = (plans.size() == 1 && plans[0].kind == StepKind::DecodeVerify && plans[0].is_tree_verify);
+            if (has_tree_plan) {
+                llama_set_verify_tree_parents(
+                    ctx_, plans[0].tree_parents.data(), static_cast<int32_t>(1 + plans[0].drafts.size()));
+            } else {
+                llama_set_verify_tree_parents(ctx_, nullptr, 0);
+            }
             if (prof_decode) {
                 const auto ts0 = std::chrono::steady_clock::now();
                 rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
@@ -9923,6 +11093,9 @@ void LlamaEngine::scheduler_loop() const {
                     rc = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
                 }
                 if (draft_is_dflash_family_) {
+                    if (rc == 0) {
+                        llama_synchronize(ctx_);
+                    }
                     batch_target_ms = std::chrono::duration<double, std::milli>(
                                           std::chrono::steady_clock::now() - ts0)
                                           .count();
@@ -9945,6 +11118,7 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         if (rc != 0) {
+            llama_set_verify_tree_parents(ctx_, nullptr, 0);
             std::lock_guard<std::mutex> lock(sched_mutex_);
             const bool global_abort = abort_requested_.load(std::memory_order_acquire);
             if (!global_abort && cancel_fired()) {
@@ -10115,7 +11289,8 @@ void LlamaEngine::scheduler_loop() const {
                     }
                 }
                 if (draft_is_dflash_family_ && draft_ctx_ && draft_batch && sl.dspark_synced) {
-                    const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + 1u) : 0u;
+                    constexpr size_t kDFlashPreThinkSwaPad = 8u;
+                    const size_t swa_keep = (dspark_swa_win_ > 0) ? (static_cast<size_t>(dspark_swa_win_) + kDFlashPreThinkSwaPad) : 0u;
                     const size_t keep_from = (swa_keep > 0 && req->prompt.size() > swa_keep)
                                                  ? (req->prompt.size() - swa_keep)
                                                  : 0u;
@@ -10329,7 +11504,7 @@ void LlamaEngine::scheduler_loop() const {
                     }
                     if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, next_id);
                 } else if (req->params.temperature > 0.0f && sl.filter_sampler &&
-                           !has_stateful_filters(req->params) && req->params.top_k > 0) {
+                           req->params.top_k > 0) {
                     const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                     compute_sparse_filtered_probs(
                         sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch, slot_sup_tid);
@@ -10603,6 +11778,8 @@ void LlamaEngine::scheduler_loop() const {
             const size_t m = plan.drafts.size();
             size_t accepted_in_step = 0;
             size_t committed_count = 1;
+            std::array<int32_t, 16> tree_accepted_nodes{};
+            size_t tree_accepted_len = 0;
             {
                 // `plan.submitted_tokens[0]` (`sl.next_token`) is unconditionally committed at `sl.n_pos`
                 std::lock_guard<std::mutex> lock(sched_mutex_);
@@ -10615,7 +11792,303 @@ void LlamaEngine::scheduler_loop() const {
                 }
             }
 
-            for (size_t k = 0; k <= m; ++k) {
+            if (plan.is_tree_verify) {
+                // Multi-branch SpecInfer verification over pre-order DFS speculative tree (Property 6).
+                const int32_t total_nodes = static_cast<int32_t>(1 + m);
+                tree_accepted_nodes[tree_accepted_len++] = 0;
+                int32_t cur_u = 0;
+                std::array<int32_t, 16> children{};
+                std::array<llama_token, 16> child_tids{};
+                bool alive = true;
+                bool interrupt_drafts = false;
+
+                while (alive && !interrupt_drafts) {
+                    size_t n_ch = 0;
+                    for (int32_t c = cur_u + 1; c < total_nodes && n_ch < children.size(); ++c) {
+                        if (plan.tree_parents[static_cast<size_t>(c)] == cur_u) {
+                            children[n_ch] = c;
+                            ++n_ch;
+                        }
+                    }
+                    if (n_ch > 1) {
+                        std::sort(children.begin(), children.begin() + static_cast<ptrdiff_t>(n_ch),
+                                  [&plan](int32_t a, int32_t b) {
+                                      const DraftProposal& da = plan.drafts[static_cast<size_t>(a - 1)];
+                                      const DraftProposal& db = plan.drafts[static_cast<size_t>(b - 1)];
+                                      if (da.sibling_round != db.sibling_round) {
+                                          return da.sibling_round < db.sibling_round;
+                                      }
+                                      return da.q_selected > db.q_selected;
+                                  });
+                    }
+                    for (size_t ci = 0; ci < n_ch; ++ci) {
+                        child_tids[ci] = static_cast<llama_token>(plan.submitted_tokens[static_cast<size_t>(children[ci])]);
+                    }
+
+                    const int32_t bidx = plan.output_batch_indices[static_cast<size_t>(cur_u)];
+                    const llama_token slot_sup_tid =
+                        (has_think_tid && sl.suppress_think_open) ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
+
+                    if (n_ch == 0) {
+                        // Leaf node reached: sample 1 bonus token
+                        llama_token bonus_id = 0;
+                        if (req->params.temperature <= 0.0f && !has_stateful_filters(req->params)) {
+                            const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                            if (raw_logits && n_vocab > 0) {
+                                bonus_id = fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid);
+                                llama_sampler_accept(sl.sampler, bonus_id);
+                            } else {
+                                bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                            }
+                            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
+                        } else if (req->params.temperature > 0.0f && sl.filter_sampler && req->params.top_k > 0) {
+                            const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                            compute_sparse_filtered_probs(
+                                sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch, slot_sup_tid);
+                            if (!target_probs_scratch.empty()) {
+                                bonus_id = sample_from_sparse_weights(target_probs_scratch, sl.spec_rng);
+                                llama_sampler_accept(sl.sampler, bonus_id);
+                                llama_sampler_accept(sl.filter_sampler, bonus_id);
+                            } else {
+                                bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                                llama_sampler_accept(sl.filter_sampler, bonus_id);
+                            }
+                        } else {
+                            bonus_id = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(sched_mutex_);
+                            alive = emit_and_track_token(sl, bonus_id, /*is_forced_wrapup=*/false);
+                        }
+                        if (alive) {
+                            sl.has_next_token = true;
+                            sl.next_token = bonus_id;
+                        }
+                        if (prof_decode) {
+                            ++sl.prof_tokens_committed;
+                        }
+                        break;
+                    }
+
+                    if (req->params.temperature <= 0.0f || !sl.filter_sampler) {
+                        llama_token target_tok = 0;
+                        if (!has_stateful_filters(req->params)) {
+                            const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                            if (raw_logits && n_vocab > 0) {
+                                target_tok = fast_greedy_argmax(raw_logits, n_vocab, slot_sup_tid);
+                                llama_sampler_accept(sl.sampler, target_tok);
+                            } else {
+                                target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                            }
+                            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, target_tok);
+                        } else {
+                            target_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                            if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, target_tok);
+                        }
+                        int32_t c_win = -1;
+                        for (size_t ci = 0; ci < n_ch; ++ci) {
+                            if (child_tids[ci] == target_tok) {
+                                c_win = children[ci];
+                                break;
+                            }
+                        }
+                        if (c_win >= 0) {
+                            ++accepted_in_step;
+                            {
+                                std::lock_guard<std::mutex> lock(sched_mutex_);
+                                ++req->result.stats.accepted_draft_tokens;
+                                if (prof_decode) ++sl.prof_accepted;
+                                alive = emit_and_track_token(sl, target_tok, /*is_forced_wrapup=*/false);
+                                interrupt_drafts =
+                                    !sl.forced_tokens.empty() ||
+                                    (!sl.think_closed && req->params.live_control &&
+                                     req->params.live_control->has_pending()) ||
+                                    (req->params.rewind_control &&
+                                     req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire));
+                                if (alive && !interrupt_drafts) {
+                                    ++sl.n_pos;
+                                    ++committed_count;
+                                    tree_accepted_nodes[tree_accepted_len++] = c_win;
+                                    if (prof_decode) ++sl.prof_tokens_committed;
+                                    if (opts_.enable_prefix_cache) {
+                                        sl.cached_tokens.push_back(static_cast<uint32_t>(target_tok));
+                                        if (!sl.cached_cell_next_pos.empty()) {
+                                            sl.cached_cell_next_pos.push_back(static_cast<int32_t>(sl.n_pos));
+                                        }
+                                    }
+                                }
+                            }
+                            if (!alive) break;
+                            if (interrupt_drafts) {
+                                sl.has_next_token = true;
+                                sl.next_token = target_tok;
+                                break;
+                            }
+                            cur_u = c_win;
+                            continue;
+                        } else {
+                            {
+                                std::lock_guard<std::mutex> lock(sched_mutex_);
+                                alive = emit_and_track_token(sl, target_tok, /*is_forced_wrapup=*/false);
+                            }
+                            if (alive) {
+                                sl.has_next_token = true;
+                                sl.next_token = target_tok;
+                            }
+                            if (prof_decode) ++sl.prof_tokens_committed;
+                            break;
+                        }
+                    } else {
+                        // Exact sequential multi-round SpecInfer (stochastic Leviathan-Chen & point-mass, TV = 0).
+                        const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
+                        compute_sparse_filtered_probs(
+                            sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch,
+                            target_probs_scratch, slot_sup_tid, child_tids.data(), n_ch);
+
+                        std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+                        int32_t c_win = -1;
+                        llama_token win_tok = 0;
+                        for (size_t ci = 0; ci < n_ch; ++ci) {
+                            if (target_probs_scratch.empty()) break;
+                            const DraftProposal& cprop = plan.drafts[static_cast<size_t>(children[ci] - 1)];
+                            const llama_token ctok = child_tids[ci];
+                            const float p_c = lookup_sparse_prob(target_probs_scratch, ctok);
+                            if (cprop.is_point_mass) {
+                                if (p_c > 0.0f) {
+                                    const float u = udist(sl.spec_rng);
+                                    if (u < std::min(1.0f, p_c)) {
+                                        c_win = children[ci];
+                                        win_tok = ctok;
+                                        break;
+                                    }
+                                    double rem_sum = 0.0;
+                                    for (auto& tp : target_probs_scratch) {
+                                        if (tp.id == ctok) {
+                                            tp.p = 0.0f;
+                                        } else if (tp.p > 0.0f) {
+                                            rem_sum += static_cast<double>(tp.p);
+                                        }
+                                    }
+                                    if (rem_sum <= 1e-12) {
+                                        target_probs_scratch.clear();
+                                        break;
+                                    }
+                                    const float inv_rem = static_cast<float>(1.0 / rem_sum);
+                                    for (auto& tp : target_probs_scratch) {
+                                        if (tp.p > 0.0f) {
+                                            tp.p *= inv_rem;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const float q_c = cprop.q_selected;
+                                const bool acc = (p_c > 0.0f) &&
+                                                 (q_c <= 0.0f || udist(sl.spec_rng) <= std::min(1.0f, p_c / q_c));
+                                if (acc) {
+                                    c_win = children[ci];
+                                    win_tok = ctok;
+                                    break;
+                                }
+                                size_t qj = 0;
+                                const size_t qn = cprop.q_probs.size();
+                                double rem_sum = 0.0;
+                                size_t out_w = 0;
+                                for (size_t ti = 0; ti < target_probs_scratch.size(); ++ti) {
+                                    const int32_t tid = target_probs_scratch[ti].id;
+                                    while (qj < qn && cprop.q_probs[qj].id < tid) {
+                                        ++qj;
+                                    }
+                                    const float qv = (qj < qn && cprop.q_probs[qj].id == tid)
+                                                         ? cprop.q_probs[qj].p
+                                                         : 0.0f;
+                                    const float w = std::max(0.0f, target_probs_scratch[ti].p - qv);
+                                    if (w > 0.0f) {
+                                        target_probs_scratch[out_w++] = {tid, w};
+                                        rem_sum += static_cast<double>(w);
+                                    }
+                                }
+                                target_probs_scratch.resize(out_w);
+                                if (rem_sum <= 1e-12) {
+                                    target_probs_scratch.clear();
+                                    break;
+                                }
+                                const float inv_rem = static_cast<float>(1.0 / rem_sum);
+                                for (auto& tp : target_probs_scratch) {
+                                    tp.p *= inv_rem;
+                                }
+                            }
+                        }
+
+                        if (c_win >= 0) {
+                            llama_sampler_accept(sl.sampler, win_tok);
+                            llama_sampler_accept(sl.filter_sampler, win_tok);
+                            ++accepted_in_step;
+                            {
+                                std::lock_guard<std::mutex> lock(sched_mutex_);
+                                ++req->result.stats.accepted_draft_tokens;
+                                if (prof_decode) ++sl.prof_accepted;
+                                alive = emit_and_track_token(sl, win_tok, /*is_forced_wrapup=*/false);
+                                interrupt_drafts =
+                                    !sl.forced_tokens.empty() ||
+                                    (!sl.think_closed && req->params.live_control &&
+                                     req->params.live_control->has_pending()) ||
+                                    (req->params.rewind_control &&
+                                     req->params.rewind_control->has_pending_rewind.load(std::memory_order_acquire));
+                                if (alive && !interrupt_drafts) {
+                                    ++sl.n_pos;
+                                    ++committed_count;
+                                    tree_accepted_nodes[tree_accepted_len++] = c_win;
+                                    if (prof_decode) ++sl.prof_tokens_committed;
+                                    if (opts_.enable_prefix_cache) {
+                                        sl.cached_tokens.push_back(static_cast<uint32_t>(win_tok));
+                                        if (!sl.cached_cell_next_pos.empty()) {
+                                            sl.cached_cell_next_pos.push_back(static_cast<int32_t>(sl.n_pos));
+                                        }
+                                    }
+                                }
+                            }
+                            if (!alive) break;
+                            if (interrupt_drafts) {
+                                sl.has_next_token = true;
+                                sl.next_token = win_tok;
+                                break;
+                            }
+                            cur_u = c_win;
+                            continue;
+                        } else {
+                            llama_token res_tok = 0;
+                            if (!target_probs_scratch.empty()) {
+                                res_tok = sample_from_sparse_weights(target_probs_scratch, sl.spec_rng);
+                                llama_sampler_accept(sl.sampler, res_tok);
+                            } else {
+                                res_tok = llama_sampler_sample(sl.sampler, ctx_, bidx);
+                            }
+                            llama_sampler_accept(sl.filter_sampler, res_tok);
+                            {
+                                std::lock_guard<std::mutex> lock(sched_mutex_);
+                                alive = emit_and_track_token(sl, res_tok, /*is_forced_wrapup=*/false);
+                            }
+                            if (alive) {
+                                sl.has_next_token = true;
+                                sl.next_token = res_tok;
+                            }
+                            if (prof_decode) ++sl.prof_tokens_committed;
+                            break;
+                        }
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(sched_mutex_);
+                    if (!llama_commit_verify_tree_path(
+                            ctx_, sl.seq_id, static_cast<llama_pos>(plan.step_start_pos),
+                            tree_accepted_nodes.data(), static_cast<int32_t>(tree_accepted_len))) {
+                        llama_set_verify_tree_parents(ctx_, nullptr, 0);
+                        llama_memory_seq_rm(mem, sl.seq_id, static_cast<llama_pos>(sl.n_pos), -1);
+                    }
+                }
+            } else for (size_t k = 0; k <= m; ++k) {
                 int32_t bidx = plan.output_batch_indices[k];
                 const llama_token slot_sup_tid =
                     (has_think_tid && sl.suppress_think_open) ? static_cast<llama_token>(think_tid) : LLAMA_TOKEN_NULL;
@@ -10633,7 +12106,7 @@ void LlamaEngine::scheduler_loop() const {
                         }
                         if (sl.filter_sampler) llama_sampler_accept(sl.filter_sampler, bonus_id);
                     } else if (req->params.temperature > 0.0f && sl.filter_sampler &&
-                               !has_stateful_filters(req->params) && req->params.top_k > 0) {
+                               req->params.top_k > 0) {
                         const float* raw_logits = llama_get_logits_ith(ctx_, bidx);
                         compute_sparse_filtered_probs(
                             sl.filter_sampler, raw_logits, n_vocab, req->params, cand_scratch, target_probs_scratch, slot_sup_tid);
@@ -10852,16 +12325,37 @@ void LlamaEngine::scheduler_loop() const {
             if (keep_draft_prefix_verify && draft_is_dflash_family_ && draft_ctx_ && draft_batch &&
                 sl.dspark_synced && committed_count > 0) {
                 const auto td0 = std::chrono::steady_clock::now();
-                if (dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
-                                       plan.step_start_pos, committed_count)) {
-                    if (sl.draft_cached_tokens.size() > plan.step_start_pos) {
-                        sl.draft_cached_tokens.resize(plan.step_start_pos);
+                bool inj_ok = false;
+                if (plan.is_tree_verify && tree_accepted_len > 0) {
+                    const size_t n_inj = std::min(committed_count, tree_accepted_len);
+                    std::array<int32_t, 16> acc_bidxs{};
+                    for (size_t r = 0; r < n_inj; ++r) {
+                        acc_bidxs[r] = plan.submitted_batch_indices[static_cast<size_t>(tree_accepted_nodes[r])];
                     }
-                    sl.draft_cached_tokens.insert(
-                        sl.draft_cached_tokens.end(),
-                        plan.submitted_tokens.begin(),
-                        plan.submitted_tokens.begin() + static_cast<ptrdiff_t>(committed_count));
+                    inj_ok = dspark_inject_rows(sl, draft_batch, acc_bidxs.data(), plan.step_start_pos, n_inj);
+                    if (inj_ok) {
+                        if (sl.draft_cached_tokens.size() > plan.step_start_pos) {
+                            sl.draft_cached_tokens.resize(plan.step_start_pos);
+                        }
+                        for (size_t r = 0; r < n_inj; ++r) {
+                            sl.draft_cached_tokens.push_back(
+                                plan.submitted_tokens[static_cast<size_t>(tree_accepted_nodes[r])]);
+                        }
+                    }
                 } else {
+                    inj_ok = dspark_inject_rows(sl, draft_batch, plan.submitted_batch_indices.data(),
+                                                plan.step_start_pos, committed_count);
+                    if (inj_ok) {
+                        if (sl.draft_cached_tokens.size() > plan.step_start_pos) {
+                            sl.draft_cached_tokens.resize(plan.step_start_pos);
+                        }
+                        sl.draft_cached_tokens.insert(
+                            sl.draft_cached_tokens.end(),
+                            plan.submitted_tokens.begin(),
+                            plan.submitted_tokens.begin() + static_cast<ptrdiff_t>(committed_count));
+                    }
+                }
+                if (!inj_ok) {
                     sl.dspark_synced = false;
                 }
                 inject_ms = std::chrono::duration<double, std::milli>(
@@ -10873,7 +12367,7 @@ void LlamaEngine::scheduler_loop() const {
             }
 
             if (draft_is_dflash_family_ && sl.req && !sl.stop_triggered && sl.forced_tokens.empty()) {
-                const bool heavy_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
+                const bool moe_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_);
                 if (m > 0 && sl.dflash_last_propose_ms > 0.0) {
                     sl.dflash_draft_ms_ema = (sl.dflash_draft_ms_ema <= 0.0)
                                                  ? sl.dflash_last_propose_ms
@@ -10883,14 +12377,15 @@ void LlamaEngine::scheduler_loop() const {
                     (plans.size() > 0 ? (batch_target_ms / static_cast<double>(plans.size())) : batch_target_ms) +
                     inject_ms;
                 if (verify_total_ms > 0.0) {
+                    const bool io_heavy = moe_verify_io || ple_stream_active_;
                     const double cur_crel = (sl.dflash_c_rel_ema > 0.0)
                                                 ? sl.dflash_c_rel_ema
-                                                : (heavy_verify_io ? 0.34 : 0.13);
+                                                : (io_heavy ? 0.085 : 0.055);
                     const double est_t0 = verify_total_ms / (1.0 + cur_crel * static_cast<double>(m));
                     sl.dflash_t0_ms_ema = (sl.dflash_t0_ms_ema <= 0.0)
                                               ? est_t0
                                               : (0.82 * sl.dflash_t0_ms_ema + 0.18 * est_t0);
-                    if (m <= 2u) {
+                    if (m <= 4u) {
                         const double md = static_cast<double>(m);
                         sl.dflash_obs_low_m = (sl.dflash_obs_low_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_low_m + 0.15 * md);
                         sl.dflash_obs_low_ms = (sl.dflash_obs_low_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_low_ms + 0.15 * verify_total_ms);
@@ -10903,10 +12398,13 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5) {
                         const double slope = (sl.dflash_obs_high_ms - sl.dflash_obs_low_ms) /
                                              ((sl.dflash_obs_high_m - sl.dflash_obs_low_m) * std::max(1.0, sl.dflash_t0_ms_ema));
-                        sl.dflash_c_rel_ema = std::clamp(slope, heavy_verify_io ? 0.18 : 0.06, 0.95);
+                        sl.dflash_c_rel_ema = std::clamp(slope, 0.035, 0.135);
                     }
                 }
                 if (m > 0) {
+                    if (sl.dflash_cal_steps < 6u) {
+                        ++sl.dflash_cal_steps;
+                    }
                     const size_t tested_max = std::min<size_t>(m, 16u);
                     for (size_t j = 0; j < tested_max; ++j) {
                         if (j < accepted_in_step) {
@@ -10919,6 +12417,35 @@ void LlamaEngine::scheduler_loop() const {
                         }
                     }
                     sl.dflash_last_all_accepted = (accepted_in_step == m) ? 1u : 0u;
+                    if (plan.is_tree_verify) {
+                        double step_pred = 0.0;
+                        bool has_raw_gain = false;
+                        for (size_t d = 0; d < m && d + 1u < 16u; ++d) {
+                            if (plan.drafts[d].pred_raw_gain > 0.0f) {
+                                has_raw_gain = true;
+                                step_pred += static_cast<double>(plan.drafts[d].pred_raw_gain);
+                            }
+                        }
+                        if (!has_raw_gain) {
+                            std::array<double, 16> u_prob{};
+                            u_prob[0] = 1.0;
+                            for (size_t d = 0; d < m && d + 1u < 16u; ++d) {
+                                const int32_t par = plan.tree_parents[d + 1u];
+                                const double pp = (par >= 0 && par <= static_cast<int32_t>(d)) ? u_prob[static_cast<size_t>(par)] : 0.0;
+                                const double qp = std::clamp(static_cast<double>(plan.drafts[d].q_selected), 0.0, 1.0);
+                                u_prob[d + 1u] = pp * qp;
+                                step_pred += u_prob[d + 1u];
+                            }
+                        }
+                        const double step_acc = static_cast<double>(accepted_in_step);
+                        const bool first_tree = (sl.dflash_tree_pred_ema <= 0.0);
+                        sl.dflash_tree_pred_ema = first_tree
+                                                      ? std::max(0.05, step_pred)
+                                                      : (0.85 * sl.dflash_tree_pred_ema + 0.15 * step_pred);
+                        sl.dflash_tree_acc_ema = first_tree
+                                                     ? step_acc
+                                                     : (0.85 * sl.dflash_tree_acc_ema + 0.15 * step_acc);
+                    }
                 } else {
                     sl.dflash_last_all_accepted = 0u;
                 }

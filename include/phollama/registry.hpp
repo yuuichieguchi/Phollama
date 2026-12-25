@@ -34,7 +34,8 @@ public:
 
     std::string register_model(const std::string& path,
                                const std::string& alias = "",
-                               bool preload = false);
+                               bool preload = false,
+                               bool smart_defaults_applied = false);
 
     std::string register_external_engine(std::shared_ptr<InferenceEngine> engine,
                                          const std::string& alias = "",
@@ -71,6 +72,7 @@ private:
         ModelMetadata meta;
         std::shared_ptr<InferenceEngine> engine;
         bool evictable = true;
+        bool smart_defaults_applied = false;
         uint64_t last_used_tick = 0;
     };
 

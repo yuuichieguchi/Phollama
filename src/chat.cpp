@@ -987,8 +987,8 @@ public:
         payload["stream_options"] = std::move(stream_opts);
         payload["max_tokens"] = static_cast<int64_t>(sp.max_tokens);
         payload["temperature"] = static_cast<double>(sp.temperature);
-        payload["top_p"] = static_cast<double>(sp.top_p);
-        payload["top_k"] = static_cast<int64_t>(sp.top_k);
+        if (!sp.omit_top_p) payload["top_p"] = static_cast<double>(sp.top_p);
+        if (!sp.omit_top_k) payload["top_k"] = static_cast<int64_t>(sp.top_k);
         if (sp.min_p > 0.0f) payload["min_p"] = static_cast<double>(sp.min_p);
         if (sp.repeat_penalty != 1.0f) payload["repeat_penalty"] = static_cast<double>(sp.repeat_penalty);
         if (sp.presence_penalty != 0.0f) payload["presence_penalty"] = static_cast<double>(sp.presence_penalty);

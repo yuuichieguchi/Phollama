@@ -241,6 +241,17 @@ bool decode_disk_kv_with_mtp(const std::vector<uint8_t>& payload,
                              std::vector<uint8_t>& out_mtp_seq_blob,
                              bool& out_has_mtp);
 
+// Append / extract optional DFlash / DFlash2 SWA sequence state footer ('PHDF') outside PHMT / raw KV blobs.
+std::vector<uint8_t> encode_disk_kv_with_dflash(const std::vector<uint8_t>& inner_payload,
+                                                uint64_t dflash_kv_min_pos,
+                                                const std::vector<uint8_t>& dflash_seq_blob);
+
+bool decode_disk_kv_with_dflash(const std::vector<uint8_t>& payload,
+                                std::vector<uint8_t>& out_inner_payload,
+                                uint64_t& out_dflash_kv_min_pos,
+                                std::vector<uint8_t>& out_dflash_seq_blob,
+                                bool& out_has_dflash);
+
 // Active long-context KV / session spill store for offloading evicted slot KV snapshots
 // to disk so long conversations survive slot reclamation without full re-prefill.
 class KvSpillStore {

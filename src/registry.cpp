@@ -91,11 +91,13 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
         const int64_t kb = it->second.as_int(0);
         if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
     }
-    if (registered_count >= 2) {
-        if (!eo.n_parallel) opts.n_parallel = 1u;
-        if (!eo.context_size) opts.context_size = 4096u;
+    if (registered_count >= 2 && !eo.n_parallel) {
+        opts.n_parallel = 1u;
     }
     auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram, meta.architecture, hints);
+    if (registered_count >= 2 && !eo.context_size && opts.context_size == 0) {
+        opts.context_size = 4096u;
+    }
     if (tr.applied && opts.verbose) {
         std::cerr << tr.summary << "\n";
     }
@@ -258,7 +260,8 @@ void ModelRegistry::evict_if_needed_locked(int protected_idx) {
 
 std::string ModelRegistry::register_model(const std::string& path,
                                           const std::string& alias,
-                                          bool preload) {
+                                          bool preload,
+                                          bool smart_defaults_applied) {
     ModelMetadata probed = probe_model_metadata(path, alias);
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -280,11 +283,18 @@ std::string ModelRegistry::register_model(const std::string& path,
     }
     entry.meta = std::move(probed);
     entry.evictable = true;
+    entry.smart_defaults_applied = smart_defaults_applied;
 
     if (preload) {
         evict_if_needed_locked(-1);
-        std::shared_ptr<InferenceEngine> eng(
-            load_with_smart_defaults(path, entry.meta, default_opts_, entry.id, entries_.size() + 1).release());
+        std::shared_ptr<InferenceEngine> eng;
+        if (smart_defaults_applied) {
+            EngineLoadOptions opts = default_opts_;
+            opts.model_alias = entry.id;
+            eng.reset(load_engine(path, opts).release());
+        } else {
+            eng.reset(load_with_smart_defaults(path, entry.meta, default_opts_, entry.id, entries_.size() + 1).release());
+        }
         entry.meta = eng->metadata();
         entry.engine = std::move(eng);
         entry.last_used_tick = ++tick_;
@@ -408,6 +418,7 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
     const std::string load_path = entries_[static_cast<size_t>(idx)].path;
     const ModelMetadata load_meta = entries_[static_cast<size_t>(idx)].meta;
     const std::string load_id = entries_[static_cast<size_t>(idx)].id;
+    const bool load_smart_applied = entries_[static_cast<size_t>(idx)].smart_defaults_applied;
     const EngineLoadOptions load_opts = default_opts_;
     const size_t reg_count = entries_.size();
     load_progress_ = ModelLoadProgress{true, load_id, "preparing", 0.0};
@@ -432,8 +443,14 @@ std::shared_ptr<InferenceEngine> ModelRegistry::acquire(const std::string& reque
             }
         });
 
-        loaded.reset(
-            load_with_smart_defaults(load_path, load_meta, load_opts, load_id, reg_count).release());
+        if (load_smart_applied) {
+            EngineLoadOptions opts = load_opts;
+            opts.model_alias = load_id;
+            loaded.reset(load_engine(load_path, opts).release());
+        } else {
+            loaded.reset(
+                load_with_smart_defaults(load_path, load_meta, load_opts, load_id, reg_count).release());
+        }
     }
 
     lock.lock();

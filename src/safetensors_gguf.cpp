@@ -3806,14 +3806,36 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
     std::vector<std::string> applied_items;
 
     constexpr uint64_t kGiBBytes = 1024ULL * 1024ULL * 1024ULL;
+    const bool is_hybrid_sparse_kv_arch =
+        (arch == "qwen4exp" || arch == "nemotron_h" || arch == "nemotron_h_moe" ||
+         arch == "qwen3next" || arch == "qwen35moe");
+    const uint64_t kv_bytes_per_extra_tok = is_hybrid_sparse_kv_arch ? (24ULL * 1024ULL) : (128ULL * 1024ULL);
+    auto default_agent_ctx = [&]() -> uint32_t {
+        constexpr uint64_t k14GiB = 14ULL * 1024ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t k24GiB = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (is_hybrid_sparse_kv_arch) {
+            return (total_ram_bytes >= k14GiB) ? 32768u : 16384u;
+        }
+        if (lopts.kv_grow && total_ram_bytes >= k14GiB) {
+            return (total_ram_bytes >= k24GiB) ? 16384u : 8192u;
+        }
+        return 4096u;
+    };
     const uint64_t non_ple_bytes =
         (hints.ple_weight_bytes > 0 && hints.ple_weight_bytes < weight_bytes)
             ? (weight_bytes - hints.ple_weight_bytes)
             : weight_bytes;
     const uint64_t effective_kv_bpt = (hints.kv_q8_bytes_per_token > 0)
         ? std::clamp<uint64_t>((hints.kv_q8_bytes_per_token * 5ULL) / 4ULL, 4096ULL, 131072ULL)
-        : (128ULL * 1024ULL);
+        : kv_bytes_per_extra_tok;
     uint64_t os_and_kv_reserve = std::max<uint64_t>(2560ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
+    if (!is_safetensors_origin &&
+        (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+        is_hybrid_sparse_kv_arch &&
+        hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL)) {
+        // Zero-copy mmap GGUF trunk pages are clean/reclaimable; lazy PLE shard stays on disk cache.
+        os_and_kv_reserve = std::max<uint64_t>(4608ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
+    }
     if (explicit_opts.context_size && lopts.context_size > 4096u) {
         os_and_kv_reserve += static_cast<uint64_t>(lopts.context_size - 4096u) * effective_kv_bpt;
     }
@@ -3859,7 +3881,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint64_t dense_b = (non_ple_bytes > moe_b) ? (non_ple_bytes - moe_b) : (non_ple_bytes / 5ULL);
         const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
         const uint64_t draft_res_b = (arch == "qwen4exp") ? (900ULL << 20) : 0ULL;
-        const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : 4096u;
+        const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : default_agent_ctx();
         const uint64_t kv_comp_b = (1280ULL << 20) +
             ((eff_ctx > 4096u) ? static_cast<uint64_t>(eff_ctx - 4096u) * effective_kv_bpt : 0ULL);
         const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
@@ -3905,8 +3927,12 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
         }
         if (!explicit_opts.moe_cache_aware && !lopts.moe_cache_aware) {
-            lopts.moe_cache_aware = true;
-            applied_items.push_back("--moe-cache-aware");
+            const bool high_l1_dflash = (arch == "qwen4exp") && (hints.moe_weight_bytes > 0) &&
+                (static_cast<uint64_t>(lopts.moe_cache_mib) * 1024ULL * 1024ULL * 100ULL >= hints.moe_weight_bytes * 45ULL);
+            if (!high_l1_dflash) {
+                lopts.moe_cache_aware = true;
+                applied_items.push_back("--moe-cache-aware");
+            }
         }
         if (!explicit_opts.moe_cache_cpu_share) {
             lopts.moe_cache_cpu_share = 0.5f;
@@ -3930,8 +3956,8 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--parallel 1");
         }
         if (!explicit_opts.context_size && lopts.context_size == 0) {
-            lopts.context_size = 4096u;
-            applied_items.push_back("--ctx-size 4096");
+            lopts.context_size = default_agent_ctx();
+            applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
         }
         if (!explicit_opts.n_batch && lopts.n_batch > 256) {
             lopts.n_batch = 256u;
@@ -3978,12 +4004,15 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--parallel 1");
         }
         if (!explicit_opts.context_size && lopts.context_size == 0) {
-            lopts.context_size = (weight_bytes * 100ULL >= total_ram_bytes * 70ULL) ? 4096u : 8192u;
+            lopts.context_size = (weight_bytes * 100ULL >= total_ram_bytes * 70ULL)
+                                     ? default_agent_ctx()
+                                     : std::max<uint32_t>(8192u, default_agent_ctx());
             applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
         }
     } else if (!is_safetensors_origin &&
                (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
-               weight_bytes * 100ULL >= total_ram_bytes * 70ULL) {
+               (weight_bytes * 100ULL >= total_ram_bytes * 60ULL ||
+                hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL))) {
         if (gguf_ultra_moe) {
             if (!explicit_opts.cpu_moe && !explicit_opts.n_cpu_moe && !explicit_opts.tensor_buft_overrides &&
                 !lopts.cpu_moe && lopts.n_cpu_moe <= 0) {
@@ -4004,8 +4033,12 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
             }
             if (!explicit_opts.moe_cache_aware && !lopts.moe_cache_aware) {
-                lopts.moe_cache_aware = true;
-                applied_items.push_back("--moe-cache-aware");
+                const bool high_l1_dflash = (arch == "qwen4exp") && (hints.moe_weight_bytes > 0) &&
+                    (static_cast<uint64_t>(lopts.moe_cache_mib) * 1024ULL * 1024ULL * 100ULL >= hints.moe_weight_bytes * 45ULL);
+                if (!high_l1_dflash) {
+                    lopts.moe_cache_aware = true;
+                    applied_items.push_back("--moe-cache-aware");
+                }
             }
             if (!explicit_opts.moe_cache_cpu_share) {
                 lopts.moe_cache_cpu_share = 0.5f;
@@ -4039,8 +4072,8 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--parallel 1");
         }
         if (!explicit_opts.context_size && lopts.context_size == 0) {
-            lopts.context_size = 4096u;
-            applied_items.push_back("--ctx-size 4096");
+            lopts.context_size = default_agent_ctx();
+            applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
         }
     }
 
@@ -4067,8 +4100,8 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--parallel 1");
         }
         if (!explicit_opts.context_size && lopts.context_size == 0) {
-            lopts.context_size = 4096u;
-            applied_items.push_back("--ctx-size 4096");
+            lopts.context_size = default_agent_ctx();
+            applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
         }
     }
 
@@ -10048,19 +10081,42 @@ UmaDenseBudgetResult compute_uma_dense_gpu_layers_from_gguf_and_tensors(
     kv_in.head_dim_k = head_dim_k;
     kv_in.vocab_size = vocab_size;
     kv_in.indexer_head_dim = indexer_head_dim;
+    auto has_tensor = [&](const std::string& target) -> bool {
+        for (const auto& [name, _] : tensor_sizes) {
+            if (name == target) return true;
+        }
+        return false;
+    };
+    const uint32_t full_attn_interval = gguf_get_u32_any(gctx, arch + ".attention.full_attention_interval", 0u);
     kv_in.layers.reserve(n_active_blocks);
+    uint64_t recurrent_state_bytes = 0ULL;
     for (uint32_t il = 0; il < n_active_blocks; ++il) {
+        const std::string pfx = "blk." + std::to_string(il) + ".";
+        const bool has_attn_k =
+            has_tensor(pfx + "attn_k.weight") ||
+            has_tensor(pfx + "attn_k_b.weight");
+        const bool has_recurrent_tensor =
+            has_tensor(pfx + "ssm_a") ||
+            has_tensor(pfx + "ssm_out.weight") ||
+            has_tensor(pfx + "ssm_conv1d.weight") ||
+            has_tensor(pfx + "linear_attn.conv1d.weight");
+        const bool is_recurrent_layer =
+            (!has_attn_k && has_recurrent_tensor) ||
+            (!has_attn_k && full_attn_interval > 0u && (((il + 1u) % full_attn_interval) != 0u));
         UmaKvLayerSpec sp;
-        sp.n_head_kv = head_kv_arr[il];
+        sp.n_head_kv = is_recurrent_layer ? 0u : head_kv_arr[il];
         sp.head_dim_k = head_dim_k;
         sp.head_dim_v = head_dim_v;
         sp.swa_window = (swa_window > 0 && swa_pattern[il] != 0) ? swa_window : 0u;
         sp.has_indexer = (indexer_head_dim > 0 && sp.n_head_kv > 0);
         kv_in.layers.push_back(sp);
+        if (is_recurrent_layer) {
+            recurrent_state_bytes += 3ULL * 1024ULL * 1024ULL * static_cast<uint64_t>(n_slots);
+        }
     }
 
     const UmaKvComputeReserveResult resv = estimate_uma_kv_and_compute_bytes(kv_in);
-    bud.kv_cache_bytes = resv.kv_cache_bytes;
+    bud.kv_cache_bytes = resv.kv_cache_bytes + recurrent_state_bytes;
     bud.compute_buffer_bytes = resv.compute_buffer_bytes;
     return compute_uma_dense_gpu_layers(bud);
 }
@@ -10481,7 +10537,9 @@ bool is_qwen4_35b_a3b_target(const std::string& path_or_manifest) {
         return false;
     }
     return low.find("qwen4-35b-a3b") != std::string::npos ||
-           low.find("qwen4_35b_a3b") != std::string::npos;
+           low.find("qwen4_35b_a3b") != std::string::npos ||
+           low.find("qwen4:35b-a3b") != std::string::npos ||
+           low.find("qwen4/35b-a3b") != std::string::npos;
 }
 
 std::string resolve_hyper_fast_companion_draft(const std::string& target_model_path,
@@ -10505,8 +10563,10 @@ std::string resolve_hyper_fast_companion_draft(const std::string& target_model_p
 
     if (is_qwen4) {
         static constexpr const char* kQwen4DraftFiles[] = {
-            "Qwen4-35B-A3B-DFlash2-BF16.gguf",
+            "dflash-Qwen4-35B-A3B-Q8_0.gguf",
             "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+            "Qwen4-35B-A3B-DFlash2-BF16.gguf",
+            "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
             "dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
             "Qwen4-35B-A3B-DFlash2",
         };
@@ -10523,6 +10583,25 @@ std::string resolve_hyper_fast_companion_draft(const std::string& target_model_p
         if (env_draft_dir && env_draft_dir[0] != '\0') push_dir(env_draft_dir);
         if (env_home && env_home[0] != '\0') push_dir(join_path(env_home, ".phollama/drafts"));
         if (env_models_dir && env_models_dir[0] != '\0') push_dir(env_models_dir);
+        // Check local Hugging Face hub cache snapshots before network auto-pull.
+        if (env_home && env_home[0] != '\0') {
+            const std::string hf_hub = join_path(env_home, ".cache/huggingface/hub");
+            std::error_code ec;
+            if (std::filesystem::is_directory(hf_hub, ec)) {
+                for (const auto& ent : std::filesystem::directory_iterator(hf_hub, ec)) {
+                    if (!ent.is_directory(ec)) continue;
+                    const std::string bn = ascii_lower(ent.path().filename().string());
+                    if (bn.find("qwen4-35b-a3b") == std::string::npos) continue;
+                    const std::string snaps = join_path(ent.path().string(), "snapshots");
+                    if (!std::filesystem::is_directory(snaps, ec)) continue;
+                    for (const auto& sn : std::filesystem::directory_iterator(snaps, ec)) {
+                        if (!sn.is_directory(ec)) continue;
+                        push_dir(sn.path().string());
+                        push_dir(join_path(sn.path().string(), "MTP"));
+                    }
+                }
+            }
+        }
 
         for (const auto& cand : q_cands) {
             if (is_valid_local_dflash_draft(cand)) {
@@ -10533,7 +10612,63 @@ std::string resolve_hyper_fast_companion_draft(const std::string& target_model_p
                 return cand;
             }
         }
-        return "";
+        if (!allow_pull || !has_pull_support()) {
+            return "";
+        }
+        if (const char* nap = std::getenv("PHOLLAMA_NO_AUTO_PULL"); nap != nullptr && std::atoi(nap) != 0) {
+            return "";
+        }
+        constexpr const char* kQwen4DraftPullSpec =
+            "hf:unsloth/Qwen4-35B-A3B-GGUF/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf";
+        constexpr uint64_t kQwen4MinPullFreeBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        std::vector<std::string> q_dl_dirs;
+        if (env_draft_dir && env_draft_dir[0] != '\0') q_dl_dirs.emplace_back(env_draft_dir);
+        if (env_home && env_home[0] != '\0') q_dl_dirs.push_back(join_path(env_home, ".phollama/drafts"));
+        if (!target_parent.empty()) q_dl_dirs.push_back(join_path(target_parent, ".phollama-drafts"));
+        if (env_models_dir && env_models_dir[0] != '\0') q_dl_dirs.push_back(join_path(env_models_dir, ".phollama-drafts"));
+        std::string q_chosen_dir;
+        for (const auto& dir : q_dl_dirs) {
+            if (!mkdir_p(dir)) continue;
+#ifdef _WIN32
+            if (::_access(dir.c_str(), 2) != 0) continue;
+#else
+            if (::access(dir.c_str(), W_OK | X_OK) != 0) continue;
+#endif
+            if (dir_free_bytes(dir) >= kQwen4MinPullFreeBytes) {
+                q_chosen_dir = dir;
+                break;
+            }
+        }
+        if (q_chosen_dir.empty()) {
+            std::fprintf(stderr,
+                         "[phollama] WARNING: --hyper-fast needs >= 2.0 GiB free to download Qwen4 DFlash2 draft; continuing with --fast\n");
+            std::fflush(stderr);
+            return "";
+        }
+        std::fprintf(stderr,
+                     "[phollama] --hyper-fast: downloading Qwen4 companion DFlash2 draft (~411 MiB) -> %s\n",
+                     q_chosen_dir.c_str());
+        std::fflush(stderr);
+        PullOptions popts;
+        popts.models_dir = q_chosen_dir;
+        popts.allow_resume = true;
+        popts.verify_magic = true;
+        try {
+            PullResult res = pull_model(kQwen4DraftPullSpec, popts, [&](const PullProgress& p) {
+                if (p.status == "downloading" && p.total_bytes > 0) {
+                    const double ratio = static_cast<double>(p.completed_bytes) / static_cast<double>(p.total_bytes);
+                    report_load_progress("downloading companion draft", std::clamp(ratio, 0.0, 1.0));
+                }
+                return true;
+            });
+            return res.saved_path;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[phollama] WARNING: --hyper-fast Qwen4 companion draft download failed (%s); continuing with --fast\n",
+                         e.what());
+            std::fflush(stderr);
+            return "";
+        }
     }
 
     constexpr const char* kDraftFilename = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";

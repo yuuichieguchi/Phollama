@@ -232,6 +232,8 @@ struct SamplingParams {
     float temperature = 0.7f;
     float top_p = 0.9f;
     uint32_t top_k = 40;
+    bool omit_top_p = false;
+    bool omit_top_k = false;
     float min_p = 0.0f;
     float repeat_penalty = 1.0f;
     float presence_penalty = 0.0f;

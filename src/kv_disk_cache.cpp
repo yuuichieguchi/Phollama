@@ -574,7 +574,67 @@ std::vector<DiskKvEntryMeta> KvDiskCache::list_entries(size_t max_entries) const
 namespace {
 constexpr uint32_t kPhmtFooterMagic = 0x544D4850u; // 'PHMT' little-endian
 constexpr size_t kPhmtFooterTailBytes = sizeof(uint64_t) * 2 + sizeof(uint32_t);
+constexpr uint32_t kPhdfFooterMagic = 0x46444850u; // 'PHDF' little-endian
+constexpr size_t kPhdfFooterTailBytes = sizeof(uint64_t) * 2 + sizeof(uint32_t);
 } // namespace
+
+std::vector<uint8_t> encode_disk_kv_with_dflash(const std::vector<uint8_t>& inner_payload,
+                                                uint64_t dflash_kv_min_pos,
+                                                const std::vector<uint8_t>& dflash_seq_blob) {
+    const uint64_t df_bytes = static_cast<uint64_t>(dflash_seq_blob.size());
+    std::vector<uint8_t> out;
+    out.resize(inner_payload.size() + df_bytes + kPhdfFooterTailBytes);
+    size_t off = 0;
+    if (!inner_payload.empty()) {
+        std::memcpy(out.data() + off, inner_payload.data(), inner_payload.size());
+        off += inner_payload.size();
+    }
+    if (df_bytes > 0) {
+        std::memcpy(out.data() + off, dflash_seq_blob.data(), static_cast<size_t>(df_bytes));
+        off += static_cast<size_t>(df_bytes);
+    }
+    std::memcpy(out.data() + off, &dflash_kv_min_pos, sizeof(dflash_kv_min_pos));
+    off += sizeof(dflash_kv_min_pos);
+    std::memcpy(out.data() + off, &df_bytes, sizeof(df_bytes));
+    off += sizeof(df_bytes);
+    std::memcpy(out.data() + off, &kPhdfFooterMagic, sizeof(kPhdfFooterMagic));
+    return out;
+}
+
+bool decode_disk_kv_with_dflash(const std::vector<uint8_t>& payload,
+                                std::vector<uint8_t>& out_inner_payload,
+                                uint64_t& out_dflash_kv_min_pos,
+                                std::vector<uint8_t>& out_dflash_seq_blob,
+                                bool& out_has_dflash) {
+    out_has_dflash = false;
+    out_dflash_kv_min_pos = 0;
+    out_dflash_seq_blob.clear();
+    if (payload.size() < kPhdfFooterTailBytes) {
+        out_inner_payload = payload;
+        return !payload.empty();
+    }
+    uint32_t magic = 0;
+    std::memcpy(&magic, payload.data() + payload.size() - sizeof(uint32_t), sizeof(uint32_t));
+    if (magic != kPhdfFooterMagic) {
+        out_inner_payload = payload;
+        return true;
+    }
+    uint64_t min_pos = 0;
+    uint64_t df_bytes = 0;
+    std::memcpy(&min_pos, payload.data() + payload.size() - kPhdfFooterTailBytes, sizeof(uint64_t));
+    std::memcpy(&df_bytes, payload.data() + payload.size() - kPhdfFooterTailBytes + sizeof(uint64_t), sizeof(uint64_t));
+    if (df_bytes > payload.size() - kPhdfFooterTailBytes) {
+        return false;
+    }
+    const size_t inner_size = payload.size() - kPhdfFooterTailBytes - static_cast<size_t>(df_bytes);
+    out_inner_payload.assign(payload.begin(), payload.begin() + static_cast<ptrdiff_t>(inner_size));
+    out_dflash_seq_blob.assign(
+        payload.begin() + static_cast<ptrdiff_t>(inner_size),
+        payload.begin() + static_cast<ptrdiff_t>(inner_size + df_bytes));
+    out_dflash_kv_min_pos = min_pos;
+    out_has_dflash = true;
+    return true;
+}
 
 std::vector<uint8_t> encode_disk_kv_with_mtp(const std::vector<uint8_t>& ctx_blob,
                                              const std::vector<float>& mtp_pending_h,

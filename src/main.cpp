@@ -1166,8 +1166,9 @@ int main(int argc, char** argv) {
             bool max_tokens_explicit = false;
             std::string remote_spec, ssh_cfg, id_file;
             bool auto_boot = true;
+            ExplicitSamplingOptions explicit_sampling;
             for (int i = 2; i < argc; ++i) {
-                if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit)) continue;
+                if (try_parse_chat_sampling_opt(i, argc, argv, copts, max_tokens_explicit, &explicit_sampling)) continue;
                 std::string arg = argv[i];
                 if (arg == "--host" && i + 1 < argc) rcfg.host = argv[++i];
                 else if (arg == "--port" && i + 1 < argc) rcfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
@@ -1201,6 +1202,8 @@ int main(int argc, char** argv) {
                 rcfg.remote_label = trec.name;
                 if (rcfg.api_key.empty()) rcfg.api_key = trec.api_key;
             }
+            copts.sampling.omit_top_p = !explicit_sampling.top_p;
+            copts.sampling.omit_top_k = !explicit_sampling.top_k;
             copts.interactive_tty = (phollama::phollama_isatty(STDIN_FILENO) != 0 && phollama::phollama_isatty(STDOUT_FILENO) != 0);
             copts.use_color = (phollama::phollama_isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr);
             auto backend = phollama::make_remote_chat_backend(rcfg);
@@ -1810,13 +1813,15 @@ int main(int argc, char** argv) {
                 return ready ? 0 : 1;
             }
 
+            bool cli_smart_tuned = false;
             if (model_paths.size() == 1 && models_dir.empty() && !fopts.active) {
                 apply_cli_smart_tuning(model_paths[0], lopts, explicit_opts);
+                cli_smart_tuned = true;
             } else if (model_paths.size() >= 2 || !models_dir.empty() || fopts.active) {
                 if (!explicit_opts.n_parallel) {
                     lopts.n_parallel = 1u;
                 }
-                if (!explicit_opts.context_size) {
+                if (fopts.active && !explicit_opts.context_size) {
                     lopts.context_size = 4096u;
                 }
             }
@@ -1825,7 +1830,7 @@ int main(int argc, char** argv) {
             std::vector<std::string> registered_ids;
             for (size_t i = 0; i < model_paths.size(); ++i) {
                 bool preload = (!fopts.active && model_paths.size() == 1 && models_dir.empty());
-                registered_ids.push_back(registry.register_model(model_paths[i], "", preload));
+                registered_ids.push_back(registry.register_model(model_paths[i], "", preload, cli_smart_tuned && preload));
             }
             if (!models_dir.empty()) {
                 std::error_code ec;
