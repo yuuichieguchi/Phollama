@@ -100,11 +100,20 @@ std::string ServerLauncher::find_phollama_binary() {
         self_dir.parent_path() / "Phollama.exe",
     };
 #else
+#if defined(__APPLE__)
+    const std::vector<fs::path> cands = {
+        self_dir / "Phollama",
+        self_dir.parent_path() / "Resources" / "Phollama",
+        self_dir.parent_path() / "bin" / "Phollama",
+        self_dir.parent_path().parent_path().parent_path() / "Phollama",
+    };
+#else
     const std::vector<fs::path> cands = {
         self_dir / "Phollama",
         self_dir.parent_path() / "Resources" / "Phollama",
         self_dir.parent_path() / "bin" / "Phollama",
     };
+#endif
 #endif
     for (const auto& c : cands) {
         if (is_exec_file(c)) return c.string();

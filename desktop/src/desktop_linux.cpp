@@ -168,6 +168,16 @@ void on_bridge_message(WebKitUserContentManager*, WebKitJavascriptResult* js_res
         }
         g_free(url_s);
         if (url_v) g_object_unref(url_v);
+    } else if (action == "copyText") {
+        JSCValue* txt_v = jsc_value_object_get_property(val, "text");
+        gchar* txt_s = (txt_v && jsc_value_is_string(txt_v)) ? jsc_value_to_string(txt_v) : nullptr;
+        GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+        if (cb) {
+            gtk_clipboard_set_text(cb, txt_s ? txt_s : "", -1);
+            gtk_clipboard_store(cb);
+        }
+        g_free(txt_s);
+        if (txt_v) g_object_unref(txt_v);
     }
 }
 
@@ -222,6 +232,10 @@ const char* kBridgeScript =
     "  },"
     "  openExternal:function(url){"
     "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'openExternal',url:url||''});"
+    "  },"
+    "  copyText:function(text){"
+    "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'copyText',text:String(text||'')});"
+    "    return true;"
     "  }"
     "};"
     "})();";

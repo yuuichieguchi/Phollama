@@ -113,6 +113,10 @@ static NSString* bridge_js_source() {
             "  },"
             "  revealPath:function(path){"
             "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'revealPath',path:path||''});"
+            "  },"
+            "  copyText:function(text){"
+            "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'copyText',text:String(text||'')});"
+            "    return true;"
             "  }"
             "};"
             "})();";
@@ -715,6 +719,11 @@ static NSString* bridge_js_source() {
         if ([path isKindOfClass:[NSString class]] && path.length > 0) {
             [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path isDirectory:YES]];
         }
+    } else if ([action isEqualToString:@"copyText"]) {
+        NSString* text = [dict[@"text"] isKindOfClass:[NSString class]] ? dict[@"text"] : @"";
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:text forType:NSPasteboardTypeString];
     }
 }
 

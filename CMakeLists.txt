@@ -363,6 +363,16 @@ if(PHOLLAMA_BUILD_DESKTOP)
             MACOSX_BUNDLE_BUNDLE_VERSION "${PHOLLAMA_VERSION_STR}"
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/desktop/packaging/macos/Info.plist.in"
         )
+        if(TARGET Phollama)
+            add_dependencies(PhollamaDesktop Phollama)
+            add_custom_command(TARGET Phollama POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PhollamaDesktop>"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Phollama>" "$<TARGET_FILE_DIR:PhollamaDesktop>/Phollama"
+            )
+            add_custom_command(TARGET PhollamaDesktop POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Phollama>" "$<TARGET_FILE_DIR:PhollamaDesktop>/Phollama"
+            )
+        endif()
     elseif(WIN32)
         add_executable(PhollamaDesktop WIN32
             desktop/src/desktop_windows.cpp

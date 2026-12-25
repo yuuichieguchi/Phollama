@@ -319,6 +319,33 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
                                                     std::wstring wu = utf8_to_wide(u);
                                                     ShellExecuteW(hwnd, L"open", wu.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                                                 }
+                                            } else if (action == "copyText") {
+                                                std::string text;
+                                                try {
+                                                    phollama::JsonValue mv = phollama::JsonValue::parse(msg);
+                                                    text = mv.at_or_null("text").as_string();
+                                                } catch (...) {
+                                                    text = extract_json_string_field(msg, "text");
+                                                }
+                                                std::wstring wtext = utf8_to_wide(text);
+                                                if (OpenClipboard(hwnd)) {
+                                                    EmptyClipboard();
+                                                    const size_t bytes = (wtext.size() + 1) * sizeof(wchar_t);
+                                                    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                                                    if (hmem) {
+                                                        void* dst = GlobalLock(hmem);
+                                                        if (dst) {
+                                                            std::memcpy(dst, wtext.c_str(), bytes);
+                                                            GlobalUnlock(hmem);
+                                                            if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+                                                                GlobalFree(hmem);
+                                                            }
+                                                        } else {
+                                                            GlobalFree(hmem);
+                                                        }
+                                                    }
+                                                    CloseClipboard();
+                                                }
                                             }
                                             return S_OK;
                                         }).Get(), &token);
@@ -357,6 +384,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
                                     L"    if(window.chrome&&window.chrome.webview){"
                                     L"      window.chrome.webview.postMessage(JSON.stringify({action:'openExternal',url:url||''}));"
                                     L"    }"
+                                    L"  },"
+                                    L"  copyText:function(text){"
+                                    L"    if(window.chrome&&window.chrome.webview){"
+                                    L"      window.chrome.webview.postMessage(JSON.stringify({action:'copyText',text:String(text||'')}));"
+                                    L"      return true;"
+                                    L"    }"
+                                    L"    return false;"
                                     L"  }"
                                     L"};"
                                     L"})();", nullptr);

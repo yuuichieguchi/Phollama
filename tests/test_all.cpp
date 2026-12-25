@@ -7692,6 +7692,11 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("Phollama") != std::string::npos);
     CHECK(phollama::webui_index_html().find("function renderMarkdown(src)") != std::string::npos);
     CHECK(phollama::webui_index_html().find("span.innerHTML = renderMarkdown(") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("function parseFencedBlocks(") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("function highlightCode(") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("function copyTextToClipboard(") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("tok-kw") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("code-wrap") != std::string::npos);
     CHECK(phollama::webui_index_html().find("gpuBadge") != std::string::npos);
     CHECK(phollama::webui_index_html().find("ctxHint") != std::string::npos);
     CHECK(phollama::webui_index_html().find("hit_context_limit") != std::string::npos);

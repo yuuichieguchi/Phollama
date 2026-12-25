@@ -29,7 +29,7 @@ const std::string& webui_logo_light_svg() {
 const std::string& webui_index_html() {
   static const std::string kHtml = []() {
     std::string s;
-    s.reserve(136000);
+    s.reserve(360000);
     s += R"HTML(<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -69,7 +69,21 @@ const std::string& webui_index_html() {
   --warn-soft:rgba(255,214,10,.14);
   --danger:#ff453a;
   --danger-soft:rgba(255,69,58,.14);
-  --code:#0d0d10;
+  --code:#16171c;
+  --code-head-bg:#1e2027;
+  --code-border:rgba(255,255,255,.11);
+  --tok-kw:#e08c79;
+  --tok-str:#98c379;
+  --tok-com:#7d8491;
+  --tok-num:#d9a96c;
+  --tok-fn:#7eb6e6;
+  --tok-type:#b4a2d9;
+  --tok-meta:#c99a7e;
+  --tok-attr:#8fb8de;
+  --tok-add:#7bc88f;
+  --tok-add-bg:rgba(48,209,88,.11);
+  --tok-del:#e58882;
+  --tok-del-bg:rgba(255,69,58,.11);
   --composer-bg:rgba(36,36,40,.78);
   --composer-fade:linear-gradient(to top,rgba(18,18,20,.96) 55%,rgba(18,18,20,0));
   --shadow-sm:0 1px 2px rgba(0,0,0,.35);
@@ -109,7 +123,21 @@ const std::string& webui_index_html() {
   --warn-soft:rgba(255,159,10,.13);
   --danger:#ff3b30;
   --danger-soft:rgba(255,59,48,.11);
-  --code:#f1f1f4;
+  --code:#f6f7f9;
+  --code-head-bg:#eceef3;
+  --code-border:rgba(0,0,0,.10);
+  --tok-kw:#9f2d47;
+  --tok-str:#24663b;
+  --tok-com:#6e7781;
+  --tok-num:#955812;
+  --tok-fn:#1d5bbf;
+  --tok-type:#5b3fa8;
+  --tok-meta:#82491b;
+  --tok-attr:#215a9e;
+  --tok-add:#1f6f38;
+  --tok-add-bg:rgba(40,205,65,.11);
+  --tok-del:#a82820;
+  --tok-del-bg:rgba(255,59,48,.10);
   --composer-bg:rgba(255,255,255,.86);
   --composer-fade:linear-gradient(to top,rgba(245,245,247,.96) 55%,rgba(245,245,247,0));
   --shadow-sm:0 1px 2px rgba(0,0,0,.06);
@@ -509,18 +537,53 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
 .fusion-ok{color:var(--ok);font-weight:600}
 .fusion-err{color:var(--danger);font-weight:500}
 
-/* Code Block (Xcode / Terminal inspired) */
+/* Code Block (Xcode / GitHub Dimmed inspired, zero neon) */
+.rich-body{white-space:normal}
 .code-wrap{
-  margin:12px 0;border:1px solid var(--border);border-radius:12px;
+  margin:12px 0;border:1px solid var(--code-border);border-radius:12px;
   overflow:hidden;background:var(--code);box-shadow:var(--shadow-sm);
 }
 .code-head{
-  display:flex;justify-content:space-between;align-items:center;
-  padding:6px 12px;background:var(--panel2);border-bottom:1px solid var(--border);
-  font-size:11px;font-weight:500;color:var(--muted);
+  display:flex;justify-content:space-between;align-items:center;gap:8px;
+  padding:6px 10px 6px 12px;background:var(--code-head-bg);border-bottom:1px solid var(--code-border);
+  font-size:11.5px;font-weight:500;color:var(--muted);
   font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
 }
-.code-wrap pre{margin:0;padding:13px 14px;overflow-x:auto;font:12.5px/1.55 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;color:var(--text)}
+.code-lang-group{display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden}
+.code-lang{font-weight:600;color:var(--text-soft);white-space:nowrap}
+.code-file{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+.code-live-pill{
+  display:inline-flex;align-items:center;gap:4px;font-size:10px;padding:1px 6px;border-radius:999px;
+  background:var(--accent-soft);color:var(--accent);border:1px solid rgba(10,132,255,.25);
+  font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;white-space:nowrap;flex-shrink:0;
+}
+.code-btns{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.code-head button.sm{
+  height:24px;padding:0 9px;font-size:11px;border-radius:6px;line-height:1;
+  background:var(--panel2);border:1px solid var(--border);color:var(--text-soft);
+}
+.code-head button.sm:hover{background:var(--panel2-hover);color:var(--text);border-color:var(--border-strong)}
+.code-head button.sm.is-active{background:var(--accent-soft);color:var(--accent);border-color:rgba(10,132,255,.32)}
+.code-head button.sm.copied{color:var(--ok);border-color:rgba(48,209,88,.35);background:var(--ok-soft)}
+.code-wrap pre{
+  margin:0;padding:13px 14px;overflow-x:auto;
+  white-space:pre;word-break:normal;overflow-wrap:normal;tab-size:4;
+  font:12.5px/1.58 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;color:var(--text);
+}
+.code-wrap pre code{
+  font:inherit;color:inherit;background:transparent;border:0;padding:0;border-radius:0;white-space:inherit;
+}
+.code-wrap.is-wrapped pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow-x:hidden}
+.tok-kw{color:var(--tok-kw);font-weight:500}
+.tok-str{color:var(--tok-str)}
+.tok-com{color:var(--tok-com);font-style:italic}
+.tok-num{color:var(--tok-num)}
+.tok-fn{color:var(--tok-fn)}
+.tok-type{color:var(--tok-type)}
+.tok-meta{color:var(--tok-meta)}
+.tok-attr{color:var(--tok-attr)}
+.tok-add{color:var(--tok-add);background:var(--tok-add-bg);display:inline-block;min-width:100%}
+.tok-del{color:var(--tok-del);background:var(--tok-del-bg);display:inline-block;min-width:100%}
 
 /* Floating Glass Composer */
 .attach-bar{display:flex;flex-wrap:wrap;gap:6px;padding:0 28px 6px;max-width:836px;width:100%;margin:0 auto}
@@ -1940,12 +2003,56 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     s += R"HTML(  function esc(s) {
     return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   }
+  async function copyTextToClipboard(text) {
+    const str = String(text == null ? '' : text);
+    try {
+      if (window.phollamaDesktop && typeof window.phollamaDesktop.copyText === 'function') {
+        window.phollamaDesktop.copyText(str);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(str);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      const prevRanges = [];
+      if (sel) {
+        for (let i = 0; i < sel.rangeCount; i++) prevRanges.push(sel.getRangeAt(i).cloneRange());
+      }
+      const prevActive = document.activeElement;
+      const ta = document.createElement('textarea');
+      ta.value = str;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand && document.execCommand('copy');
+      ta.remove();
+      if (sel) {
+        sel.removeAllRanges();
+        prevRanges.forEach(r => sel.addRange(r));
+      }
+      if (prevActive && typeof prevActive.focus === 'function') prevActive.focus();
+      return !!ok;
+    } catch (_) {
+      return false;
+    }
+  }
   // Inline Markdown on text already HTML-escaped by esc().
   function mdInline(s) {
     const codes = [];
     s = s.replace(/[\uE000\uE001]/g, '')
-         .replace(/`([^`\n]+)`/g, (_, c) => {
-           codes.push(c);
+         .replace(/(`+)([^\n]*?)\1(?!`)/g, (m, ticks, inner) => {
+           if (!inner.length || inner.startsWith('`') || inner.endsWith('`')) return m;
+           let body = inner;
+           if (body.length >= 2 && body.startsWith(' ') && body.endsWith(' ') && body.trim().length > 0) {
+             body = body.slice(1, -1);
+           }
+           codes.push(body);
            return '\uE000' + (codes.length - 1) + '\uE001';
          });
     s = s.replace(/\*\*\*((?:(?!\*\*\*)[^\n])+?)\*\*\*/g, '<strong><em>$1</em></strong>')
@@ -1959,9 +2066,648 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
              : '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + txt + '</a>');
     return s.replace(/\uE000(\d+)\uE001/g, (_, i) => '<code>' + codes[+i] + '</code>');
   }
-  // Dependency-free block Markdown renderer (headings, lists, tables, quotes, rules, paragraphs).
+)HTML";
+    s += R"HTML(  const CODE_LANG_ALIAS = {
+    'c++':'cpp', cpp:'cpp', cc:'cpp', cxx:'cpp', hpp:'cpp', hh:'cpp', hxx:'cpp', ino:'cpp',
+    metal:'cpp', hlsl:'cpp', glsl:'cpp', wgsl:'cpp', cuda:'cpp', cu:'cpp', cuh:'cpp',
+    c:'c', h:'c',
+    'c#':'csharp', cs:'csharp', csharp:'csharp',
+    'f#':'fsharp', fs:'fsharp', fsharp:'fsharp',
+    objc:'objc', 'obj-c':'objc', 'objective-c':'objc', 'objective-c++':'objc', 'obj-c++':'objc', mm:'objc',
+    py:'python', python:'python', python3:'python', pyw:'python',
+    js:'javascript', javascript:'javascript', mjs:'javascript', cjs:'javascript', jsx:'javascript',
+    ts:'typescript', typescript:'typescript', mts:'typescript', cts:'typescript', tsx:'typescript',
+    sh:'bash', bash:'bash', zsh:'bash', shell:'bash', console:'bash', terminal:'bash', fish:'bash',
+    pwsh:'powershell', powershell:'powershell', ps1:'powershell',
+    rs:'rust', rust:'rust',
+    go:'go', golang:'go',
+    swift:'swift',
+    java:'java', kt:'java', kotlin:'java', scala:'java',
+    rb:'ruby', ruby:'ruby',
+    php:'php',
+    lua:'lua',
+    html:'html', htm:'html', xml:'html', xhtml:'html', vue:'html', svelte:'html',
+    svg:'svg',
+    css:'css', scss:'css', less:'css',
+    json:'json', jsonc:'json', jsonl:'json',
+    yaml:'yaml', yml:'yaml', toml:'yaml', ini:'yaml', conf:'yaml', cfg:'yaml',
+    sql:'sql', sqlite:'sql', postgres:'sql', postgresql:'sql', mysql:'sql',
+    diff:'diff', patch:'diff',
+    cmake:'cmake', dockerfile:'dockerfile', makefile:'makefile', make:'makefile',
+    md:'markdown', markdown:'markdown',
+    text:'text', txt:'text', plaintext:'text', plain:'text', raw:'text', log:'text', output:'text', ascii:'text'
+  };
+  const CODE_FILE_LANG = {
+    'cmakelists.txt':'cmake', 'dockerfile':'dockerfile', 'makefile':'makefile', 'gnumakefile':'makefile',
+    'gemfile':'ruby', 'rakefile':'ruby', 'cargo.toml':'yaml', 'package.json':'json', 'tsconfig.json':'json'
+  };
+  const CODE_EXT_LANG = {
+    cpp:'cpp', cc:'cpp', cxx:'cpp', hpp:'cpp', hh:'cpp', hxx:'cpp', ino:'cpp', cu:'cpp', cuh:'cpp', metal:'cpp', glsl:'cpp', hlsl:'cpp', wgsl:'cpp',
+    c:'c', h:'c', cs:'csharp', fs:'fsharp', m:'objc', mm:'objc',
+    py:'python', pyw:'python', js:'javascript', mjs:'javascript', cjs:'javascript', jsx:'javascript',
+    ts:'typescript', mts:'typescript', cts:'typescript', tsx:'typescript',
+    sh:'bash', bash:'bash', zsh:'bash', fish:'bash', ps1:'powershell',
+    rs:'rust', go:'go', swift:'swift', java:'java', kt:'java', scala:'java', rb:'ruby', php:'php', lua:'lua',
+    html:'html', htm:'html', xml:'html', vue:'html', svelte:'html', svg:'svg',
+    css:'css', scss:'css', less:'css', json:'json', jsonc:'json', jsonl:'json',
+    yaml:'yaml', yml:'yaml', toml:'yaml', ini:'yaml', conf:'yaml', sql:'sql',
+    diff:'diff', patch:'diff', cmake:'cmake', md:'markdown', markdown:'markdown', txt:'text', log:'text'
+  };
+  function inferLangFromFilename(fn) {
+    const base = String(fn || '').split('/').pop().split('\\').pop().toLowerCase();
+    if (!base) return '';
+    if (CODE_FILE_LANG[base]) return CODE_FILE_LANG[base];
+    const dot = base.lastIndexOf('.');
+    if (dot > 0 && dot + 1 < base.length) {
+      return CODE_EXT_LANG[base.slice(dot + 1)] || '';
+    }
+    return '';
+  }
+  function parseFenceInfo(infoRaw) {
+    const info = String(infoRaw || '').trim();
+    if (!info) return {lang: 'text', normLang: 'text', filename: ''};
+    const sp = info.search(/\s/);
+    const first = sp === -1 ? info : info.slice(0, sp);
+    const rest = sp === -1 ? '' : info.slice(sp + 1);
+    let rawLang = first;
+    let filename = '';
+    const colon = first.indexOf(':');
+    if (colon > 0 && colon + 1 < first.length) {
+      rawLang = first.slice(0, colon);
+      filename = first.slice(colon + 1).replace(/^["']|["']$/g, '');
+    }
+    if (!filename && rest) {
+      const fm = /(?:title|file|filename)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i.exec(rest);
+      if (fm) filename = fm[1] || fm[2] || fm[3] || '';
+      else {
+        const bare = /\b([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,12})\b/.exec(rest);
+        if (bare) filename = bare[1];
+      }
+    }
+    const rawLc = rawLang.toLowerCase();
+    let normLang = CODE_LANG_ALIAS[rawLc] || '';
+    let displayLang = rawLc || 'text';
+    if (!normLang) {
+      const fromSelf = inferLangFromFilename(rawLang);
+      if (fromSelf) {
+        if (!filename) filename = rawLang;
+        normLang = fromSelf;
+        displayLang = fromSelf;
+      } else if (rawLang.includes('.') || rawLang.includes('/')) {
+        if (!filename) filename = rawLang;
+        normLang = 'text';
+        displayLang = 'text';
+      } else {
+        normLang = 'text';
+        displayLang = rawLc;
+      }
+    }
+    return {lang: displayLang, normLang, filename};
+  }
+  function stripIndentCols(line, maxCols) {
+    if (maxCols <= 0) return line;
+    let idx = 0, cols = 0;
+    while (idx < line.length && cols < maxCols) {
+      const ch = line.charCodeAt(idx);
+      if (ch === 32) { cols += 1; idx += 1; }
+      else if (ch === 9) { cols += 4; idx += 1; }
+      else break;
+    }
+    return idx > 0 ? line.slice(idx) : line;
+  }
+  function indentWidthCols(ws) {
+    let cols = 0;
+    for (let i = 0; i < ws.length; i++) cols += (ws.charCodeAt(i) === 9 ? 4 : 1);
+    return cols;
+  }
+  // CommonMark-aware streaming fenced code block splitter (handles unclosed fences, ~~~, 4+ backticks, c++/c#, filenames, list indent).
+  function parseFencedBlocks(src) {
+    const norm = String(src || '').replace(/\r\n?/g, '\n');
+    if (!norm.length) return [];
+    const lines = norm.split('\n');
+    const segs = [];
+    let mdLines = [];
+    let codeLines = [];
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let fenceIndent = 0;
+    let fenceMeta = null;
+    const openRe = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+    const closeRe = /^([ \t]*)(`{3,}|~{3,})[ \t]*$/;
+    const flushMd = () => {
+      if (mdLines.length) {
+        segs.push({type: 'md', text: mdLines.join('\n')});
+        mdLines = [];
+      }
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!inFence) {
+        const m = openRe.exec(line);
+        if (m) {
+          const fc = m[2][0];
+          const info = m[3];
+          const inlineBacktick = fc === '`' && info.includes('`');
+          const inlineTilde = fc === '~' && /\S.*~{3,}[ \t]*$/.test(info);
+          if (!inlineBacktick && !inlineTilde) {
+            flushMd();
+            inFence = true;
+            fenceChar = fc;
+            fenceLen = m[2].length;
+            fenceIndent = indentWidthCols(m[1]);
+            fenceMeta = parseFenceInfo(info);
+            codeLines = [];
+            continue;
+          }
+        }
+        mdLines.push(line);
+      } else {
+        const cm = closeRe.exec(line);
+        if (cm && cm[2][0] === fenceChar && cm[2].length >= fenceLen) {
+          segs.push({type: 'code', lang: fenceMeta.lang, normLang: fenceMeta.normLang, filename: fenceMeta.filename, code: codeLines.join('\n'), closed: true});
+          inFence = false;
+          codeLines = [];
+          fenceMeta = null;
+          continue;
+        }
+        codeLines.push(stripIndentCols(line, fenceIndent));
+      }
+    }
+    if (inFence) {
+      segs.push({type: 'code', lang: fenceMeta.lang, normLang: fenceMeta.normLang, filename: fenceMeta.filename, code: codeLines.join('\n'), closed: false});
+    } else {
+      flushMd();
+    }
+    return segs;
+  }
+)HTML";
+    s += R"HTML(  const HL_MAX_CHARS = 60000;
+  const HL_COMMON_TYPES = new Set([
+    'int','float','double','bool','boolean','char','byte','short','long','void','auto','size_t','ssize_t',
+    'int8_t','int16_t','int32_t','int64_t','uint8_t','uint16_t','uint32_t','uint64_t','uintptr_t','intptr_t',
+    'i8','i16','i32','i64','i128','u8','u16','u32','u64','u128','isize','usize','f32','f64',
+    'string','str','bytes','list','dict','tuple','set','any','never','unknown','object','number',
+    'Option','Result','Vec','String','Box','Arc','Rc','HashMap','BTreeMap','HashSet','Promise','Array','Map','Set','Error'
+  ]);
+  const HL_KW = {
+    cpp: new Set(['alignas','alignof','and','asm','break','case','catch','class','concept','const','consteval','constexpr','constinit','const_cast','continue','co_await','co_return','co_yield','decltype','default','delete','do','dynamic_cast','else','enum','explicit','export','extern','false','for','friend','goto','if','inline','mutable','namespace','new','noexcept','not','nullptr','operator','or','private','protected','public','register','reinterpret_cast','requires','return','sizeof','static','static_assert','static_cast','struct','switch','template','this','thread_local','throw','true','try','typedef','typeid','typename','union','unsigned','signed','using','virtual','volatile','while','NULL','override','final','no_unique_address']),
+    c: new Set(['auto','break','case','const','continue','default','do','else','enum','extern','for','goto','if','inline','register','restrict','return','sizeof','static','struct','switch','typedef','union','unsigned','signed','volatile','while','_Alignas','_Alignof','_Atomic','_Bool','_Generic','_Noreturn','_Static_assert','true','false','NULL']),
+    objc: new Set(['@interface','@implementation','@end','@protocol','@property','@synthesize','@dynamic','@selector','@class','@autoreleasepool','@try','@catch','@finally','@throw','auto','break','case','const','continue','default','do','else','enum','extern','for','goto','if','inline','namespace','new','delete','nil','Nil','NULL','NO','YES','nullptr','return','self','super','sizeof','static','struct','switch','template','this','true','false','typedef','typename','using','virtual','while','id','instancetype','nonatomic','atomic','strong','weak','copy','assign','readonly']),
+    csharp: new Set(['abstract','as','base','break','case','catch','checked','class','const','continue','decimal','default','delegate','do','else','enum','event','explicit','extern','false','finally','fixed','for','foreach','goto','if','implicit','in','interface','internal','is','lock','namespace','new','null','operator','out','override','params','private','protected','public','readonly','record','ref','return','sealed','sizeof','stackalloc','static','struct','switch','this','throw','true','try','typeof','unchecked','unsafe','using','var','virtual','volatile','while','async','await','yield']),
+    fsharp: new Set(['abstract','and','as','assert','base','begin','class','default','delegate','do','done','downcast','downto','elif','else','end','exception','extern','false','finally','for','fun','function','global','if','in','inherit','inline','interface','internal','lazy','let','match','member','module','mutable','namespace','new','null','of','open','or','override','private','public','rec','return','select','static','struct','then','to','true','try','type','upcast','use','val','virtual','when','while','with','yield']),
+    python: new Set(['and','as','assert','async','await','break','class','continue','def','del','elif','else','except','False','finally','for','from','global','if','import','in','is','lambda','None','nonlocal','not','or','pass','raise','return','True','try','while','with','yield','match','case','self','cls']),
+    javascript: new Set(['async','await','break','case','catch','class','const','continue','debugger','default','delete','do','else','export','extends','false','finally','for','from','function','get','if','import','in','instanceof','let','new','null','of','return','set','static','super','switch','this','throw','true','try','typeof','undefined','var','void','while','with','yield','NaN','Infinity']),
+    typescript: new Set(['abstract','as','async','await','break','case','catch','class','const','continue','debugger','declare','default','delete','do','else','enum','export','extends','false','finally','for','from','function','get','if','implements','import','in','infer','instanceof','interface','is','keyof','let','module','namespace','new','null','of','override','private','protected','public','readonly','return','satisfies','set','static','super','switch','this','throw','true','try','type','typeof','undefined','var','void','while','with','yield','NaN','Infinity']),
+    rust: new Set(['as','async','await','break','const','continue','crate','dyn','else','enum','extern','false','fn','for','if','impl','in','let','loop','match','mod','move','mut','pub','ref','return','self','Self','static','struct','super','trait','true','type','unsafe','use','where','while']),
+    go: new Set(['break','case','chan','const','continue','default','defer','else','fallthrough','false','for','func','go','goto','if','import','interface','map','nil','package','range','return','select','struct','switch','true','type','var','iota']),
+    swift: new Set(['actor','as','associatedtype','async','await','break','case','catch','class','continue','default','defer','deinit','do','else','enum','extension','fallthrough','false','fileprivate','final','for','func','guard','if','import','in','init','inout','internal','is','let','mutating','nil','nonmutating','open','operator','override','private','protocol','public','repeat','rethrows','return','self','Self','some','static','struct','subscript','super','switch','throw','throws','true','try','typealias','var','weak','where','while']),
+    java: new Set(['abstract','assert','break','case','catch','class','const','continue','default','do','else','enum','extends','false','final','finally','for','fun','if','implements','import','in','instanceof','interface','native','new','null','object','override','package','private','protected','public','record','return','sealed','static','super','switch','synchronized','this','throw','throws','transient','true','try','val','var','volatile','when','while']),
+    ruby: new Set(['alias','and','begin','break','case','class','def','defined','do','else','elsif','end','ensure','false','for','if','in','module','next','nil','not','or','redo','rescue','retry','return','self','super','then','true','undef','unless','until','when','while','yield']),
+    php: new Set(['abstract','and','array','as','break','callable','case','catch','class','clone','const','continue','declare','default','do','echo','else','elseif','empty','enddeclare','endfor','endforeach','endif','endswitch','endwhile','enum','extends','false','final','finally','fn','for','foreach','function','global','goto','if','implements','include','include_once','instanceof','interface','isset','list','match','namespace','new','null','or','print','private','protected','public','readonly','require','require_once','return','static','switch','throw','trait','true','try','unset','use','var','while','xor','yield']),
+    lua: new Set(['and','break','do','else','elseif','end','false','for','function','goto','if','in','local','nil','not','or','repeat','return','then','true','until','while'])
+  };
+  const HL_SHELL_KW = new Set(['if','then','else','elif','fi','for','in','do','done','case','esac','while','until','function','export','local','readonly','return','exit','break','continue','set','unset','source','eval','exec','sudo','FROM','RUN','COPY','ADD','ENV','ARG','WORKDIR','ENTRYPOINT','CMD','EXPOSE','LABEL','USER','VOLUME','AS','project','cmake_minimum_required','add_executable','add_library','target_link_libraries','target_include_directories','target_compile_definitions','target_compile_options','set_target_properties','find_package','if','elseif','else','endif','foreach','endforeach','function','endfunction','option','message','install','param','foreach','try','catch','finally','throw']);
+  const HL_SQL_KW = new Set(['SELECT','FROM','WHERE','JOIN','LEFT','RIGHT','INNER','OUTER','FULL','CROSS','ON','GROUP','BY','ORDER','ASC','DESC','HAVING','LIMIT','OFFSET','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','ALTER','DROP','TABLE','INDEX','VIEW','PRIMARY','KEY','FOREIGN','REFERENCES','UNIQUE','CHECK','NOT','NULL','DEFAULT','AS','AND','OR','IN','IS','LIKE','ILIKE','BETWEEN','EXISTS','DISTINCT','UNION','ALL','CASE','WHEN','THEN','ELSE','END','WITH','RECURSIVE','RETURNING','BEGIN','COMMIT','ROLLBACK','EXPLAIN','ANALYZE','TRUE','FALSE','PRAGMA']);
+  const HL_SQL_TYPES = new Set(['INT','INTEGER','BIGINT','SMALLINT','TINYINT','TEXT','VARCHAR','CHAR','BOOL','BOOLEAN','TIMESTAMP','DATE','TIME','FLOAT','DOUBLE','REAL','NUMERIC','DECIMAL','JSON','JSONB','UUID','BLOB','BYTEA']);
+  function hlSpan(cls, raw) { return '<span class="tok-' + cls + '">' + esc(raw) + '</span>'; }
+  function hlIdentChar(cc) {
+    return (cc >= 48 && cc <= 57) || (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36;
+  }
+  function hlIdentStart(cc) {
+    return (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36;
+  }
+  function hlIsDigit(cc) { return cc >= 48 && cc <= 57; }
+  function hlIsHex(cc) { return hlIsDigit(cc) || (cc >= 65 && cc <= 70) || (cc >= 97 && cc <= 102); }
+  function hlScanQuoted(s, start, quote, allowNewline, allowEscape) {
+    const n = s.length;
+    let i = start + 1;
+    while (i < n) {
+      const c = s[i];
+      if (allowEscape && c === '\\') { i += (i + 1 < n ? 2 : 1); continue; }
+      if (c === quote) return i + 1;
+      if (!allowNewline && c === '\n') return i;
+      i++;
+    }
+    return n;
+  }
+  function hlScanNumber(s, i) {
+    const n = s.length;
+    if (s[i] === '0' && i + 1 < n && (s[i + 1] === 'x' || s[i + 1] === 'X')) {
+      i += 2; while (i < n && (hlIsHex(s.charCodeAt(i)) || s[i] === '_')) i++;
+    } else if (s[i] === '0' && i + 1 < n && (s[i + 1] === 'b' || s[i + 1] === 'B')) {
+      i += 2; while (i < n && (s[i] === '0' || s[i] === '1' || s[i] === '_')) i++;
+    } else if (s[i] === '0' && i + 1 < n && (s[i + 1] === 'o' || s[i + 1] === 'O')) {
+      i += 2; while (i < n && ((s[i] >= '0' && s[i] <= '7') || s[i] === '_')) i++;
+    } else {
+      while (i < n && (hlIsDigit(s.charCodeAt(i)) || s[i] === '_')) i++;
+      if (i < n && s[i] === '.' && i + 1 < n && hlIsDigit(s.charCodeAt(i + 1))) {
+        i++; while (i < n && (hlIsDigit(s.charCodeAt(i)) || s[i] === '_')) i++;
+      }
+      if (i < n && (s[i] === 'e' || s[i] === 'E')) {
+        let j = i + 1;
+        if (j < n && (s[j] === '+' || s[j] === '-')) j++;
+        if (j < n && hlIsDigit(s.charCodeAt(j))) {
+          i = j; while (i < n && (hlIsDigit(s.charCodeAt(i)) || s[i] === '_')) i++;
+        }
+      }
+    }
+    while (i < n && /[uUlLfFiIn]/.test(s[i])) i++;
+    return i;
+  }
+)HTML";
+    s += R"HTML(  // Single-pass O(N) syntax highlighter. Every emitted character passes through esc() for XSS safety and lossless round-trip.
+  function highlightCode(code, normLang) {
+    const src = String(code == null ? '' : code);
+    const lang = normLang || 'text';
+    if (!src.length || lang === 'text' || src.length > HL_MAX_CHARS) return esc(src);
+    const n = src.length;
+    if (lang === 'diff') {
+      return src.split('\n').map(line => {
+        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) return hlSpan('meta', line);
+        if (line.startsWith('@@')) return hlSpan('fn', line);
+        if (line.startsWith('+')) return hlSpan('add', line);
+        if (line.startsWith('-')) return hlSpan('del', line);
+        return esc(line);
+      }).join('\n');
+    }
+    if (lang === 'markdown') {
+      return src.split('\n').map(line => {
+        if (/^[ \t]*#{1,6}\s/.test(line)) return hlSpan('kw', line);
+        if (/^[ \t]*(`{3,}|~{3,})/.test(line)) return hlSpan('meta', line);
+        if (/^[ \t]*>/.test(line)) return hlSpan('com', line);
+        return esc(line);
+      }).join('\n');
+    }
+    let out = '';
+    let i = 0;
+    if (lang === 'html' || lang === 'svg') {
+      while (i < n) {
+        if (src.startsWith('<!--', i)) {
+          const end = src.indexOf('-->', i + 4);
+          const j = end === -1 ? n : end + 3;
+          out += hlSpan('com', src.slice(i, j));
+          i = j;
+          continue;
+        }
+        if (src[i] === '<' && i + 1 < n && src[i + 1] === '!') {
+          const end = src.indexOf('>', i + 2);
+          const j = end === -1 ? n : end + 1;
+          out += hlSpan('meta', src.slice(i, j));
+          i = j;
+          continue;
+        }
+        if (src[i] === '<' && i + 1 < n && (src[i + 1] === '/' || /[a-zA-Z]/.test(src[i + 1]))) {
+          const isClose = src[i + 1] === '/';
+          out += esc(isClose ? '</' : '<');
+          i += isClose ? 2 : 1;
+          let tStart = i;
+          while (i < n && /[a-zA-Z0-9_:-]/.test(src[i])) i++;
+          if (i > tStart) out += hlSpan('kw', src.slice(tStart, i));
+          while (i < n) {
+            const c = src[i];
+            if (c === '>') { out += esc('>'); i++; break; }
+            if (c === '/' && i + 1 < n && src[i + 1] === '>') { out += esc('/>'); i += 2; break; }
+            if (c === '"' || c === "'") {
+              const j = hlScanQuoted(src, i, c, true, false);
+              out += hlSpan('str', src.slice(i, j));
+              i = j;
+              continue;
+            }
+            if (/[a-zA-Z_:@]/.test(c)) {
+              const aStart = i;
+              while (i < n && /[a-zA-Z0-9_.:@-]/.test(src[i])) i++;
+              out += hlSpan('attr', src.slice(aStart, i));
+              continue;
+            }
+            out += esc(c);
+            i++;
+          }
+          continue;
+        }
+        const nextLt = src.indexOf('<', i + 1);
+        const j = nextLt === -1 ? n : nextLt;
+        out += esc(src.slice(i, j));
+        i = j;
+      }
+      return out;
+    }
+    if (lang === 'json') {
+      while (i < n) {
+        const c = src[i];
+        if (c === '/' && i + 1 < n && src[i + 1] === '/') {
+          const nl = src.indexOf('\n', i + 2); const j = nl === -1 ? n : nl;
+          out += hlSpan('com', src.slice(i, j)); i = j; continue;
+        }
+        if (c === '/' && i + 1 < n && src[i + 1] === '*') {
+          const end = src.indexOf('*/', i + 2); const j = end === -1 ? n : end + 2;
+          out += hlSpan('com', src.slice(i, j)); i = j; continue;
+        }
+        if (c === '"') {
+          const j = hlScanQuoted(src, i, '"', false, true);
+          let k = j; while (k < n && (src[k] === ' ' || src[k] === '\t')) k++;
+          out += hlSpan((k < n && src[k] === ':') ? 'attr' : 'str', src.slice(i, j));
+          i = j; continue;
+        }
+        if (c === '-' && i + 1 < n && hlIsDigit(src.charCodeAt(i + 1))) {
+          const j = hlScanNumber(src, i + 1); out += hlSpan('num', src.slice(i, j)); i = j; continue;
+        }
+        if (hlIsDigit(src.charCodeAt(i))) {
+          const j = hlScanNumber(src, i); out += hlSpan('num', src.slice(i, j)); i = j; continue;
+        }
+        if (hlIdentStart(src.charCodeAt(i))) {
+          const st = i; while (i < n && hlIdentChar(src.charCodeAt(i))) i++;
+          const w = src.slice(st, i);
+          out += (w === 'true' || w === 'false' || w === 'null') ? hlSpan('kw', w) : esc(w);
+          continue;
+        }
+        out += esc(c); i++;
+      }
+      return out;
+    }
+    if (lang === 'css') {
+      let braceDepth = 0;
+      let lineStart = true;
+      while (i < n) {
+        const c = src[i];
+        if (c === '/' && i + 1 < n && src[i + 1] === '*') {
+          const end = src.indexOf('*/', i + 2); const j = end === -1 ? n : end + 2;
+          out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '"' || c === "'") {
+          const j = hlScanQuoted(src, i, c, false, true);
+          out += hlSpan('str', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '@' && i + 1 < n && /[a-zA-Z-]/.test(src[i + 1])) {
+          const st = i; i++; while (i < n && /[a-zA-Z0-9_-]/.test(src[i])) i++;
+          out += hlSpan('kw', src.slice(st, i)); lineStart = false; continue;
+        }
+        if (c === '#' && braceDepth > 0 && i + 1 < n && hlIsHex(src.charCodeAt(i + 1))) {
+          const st = i; i++; while (i < n && hlIsHex(src.charCodeAt(i))) i++;
+          out += hlSpan('num', src.slice(st, i)); lineStart = false; continue;
+        }
+        if (c === '{') { braceDepth++; out += esc(c); lineStart = false; i++; continue; }
+        if (c === '}') { if (braceDepth > 0) braceDepth--; out += esc(c); lineStart = false; i++; continue; }
+        if (hlIsDigit(src.charCodeAt(i)) && braceDepth > 0) {
+          const st = i; let j = hlScanNumber(src, i);
+          while (j < n && /[a-zA-Z%]/.test(src[j])) j++;
+          out += hlSpan('num', src.slice(st, j)); lineStart = false; i = j; continue;
+        }
+        if (braceDepth > 0 && /[a-zA-Z-]/.test(c) && (lineStart || (i > 0 && (src[i - 1] === ';' || src[i - 1] === '{')))) {
+          const st = i; while (i < n && /[a-zA-Z0-9_-]/.test(src[i])) i++;
+          let k = i; while (k < n && (src[k] === ' ' || src[k] === '\t')) k++;
+          const w = src.slice(st, i);
+          out += (k < n && src[k] === ':') ? hlSpan('attr', w) : esc(w);
+          lineStart = false; continue;
+        }
+        if (c === '\n') lineStart = true;
+        else if (c !== ' ' && c !== '\t') lineStart = false;
+        out += esc(c); i++;
+      }
+      return out;
+    }
+    if (lang === 'yaml') {
+      let lineStart = true;
+      while (i < n) {
+        const c = src[i];
+        if (c === '#') {
+          const nl = src.indexOf('\n', i + 1); const j = nl === -1 ? n : nl;
+          out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '"' || c === "'") {
+          const j = hlScanQuoted(src, i, c, false, c === '"');
+          out += hlSpan('str', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (lineStart && /[a-zA-Z0-9_.-]/.test(c)) {
+          const st = i; while (i < n && /[a-zA-Z0-9_.-]/.test(src[i])) i++;
+          let k = i; while (k < n && (src[k] === ' ' || src[k] === '\t')) k++;
+          const w = src.slice(st, i);
+          if (k < n && src[k] === ':') out += hlSpan('attr', w);
+          else if (w === 'true' || w === 'false' || w === 'null' || w === 'yes' || w === 'no') out += hlSpan('kw', w);
+          else if (/^-?\d+(\.\d+)?$/.test(w)) out += hlSpan('num', w);
+          else out += esc(w);
+          lineStart = false; continue;
+        }
+        if (hlIdentStart(src.charCodeAt(i))) {
+          const st = i; while (i < n && (hlIdentChar(src.charCodeAt(i)) || src[i] === '-')) i++;
+          const w = src.slice(st, i);
+          out += (w === 'true' || w === 'false' || w === 'null' || w === 'yes' || w === 'no') ? hlSpan('kw', w) : esc(w);
+          lineStart = false; continue;
+        }
+        if (hlIsDigit(src.charCodeAt(i))) {
+          const j = hlScanNumber(src, i); out += hlSpan('num', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '\n') lineStart = true;
+        else if (c !== ' ' && c !== '\t' && c !== '-') lineStart = false;
+        out += esc(c); i++;
+      }
+      return out;
+    }
+    if (lang === 'bash' || lang === 'dockerfile' || lang === 'makefile' || lang === 'cmake' || lang === 'powershell') {
+      let lineStart = true;
+      while (i < n) {
+        const c = src[i];
+        if (c === '#' && (lineStart || (i > 0 && /\s/.test(src[i - 1])) || lang === 'dockerfile')) {
+          const nl = src.indexOf('\n', i + 1); const j = nl === -1 ? n : nl;
+          out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '"' || c === "'") {
+          const j = hlScanQuoted(src, i, c, false, c === '"');
+          out += hlSpan('str', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '$') {
+          let j = i + 1;
+          if (j < n && src[j] === '{') {
+            const cb = src.indexOf('}', j + 1);
+            j = (cb === -1 || (src.indexOf('\n', j + 1) !== -1 && src.indexOf('\n', j + 1) < cb)) ? n : cb + 1;
+            const nl = src.indexOf('\n', i + 1);
+            if (cb === -1 && nl !== -1) j = nl;
+          } else {
+            while (j < n && hlIdentChar(src.charCodeAt(j))) j++;
+          }
+          if (j > i + 1) { out += hlSpan('meta', src.slice(i, j)); lineStart = false; i = j; continue; }
+        }
+        if (c === '-' && (i === 0 || /\s/.test(src[i - 1])) && i + 1 < n && (src[i + 1] === '-' || /[a-zA-Z]/.test(src[i + 1]))) {
+          const st = i; i++; while (i < n && /[a-zA-Z0-9_-]/.test(src[i])) i++;
+          out += hlSpan('attr', src.slice(st, i)); lineStart = false; continue;
+        }
+        if (hlIdentStart(src.charCodeAt(i))) {
+          const st = i; while (i < n && (hlIdentChar(src.charCodeAt(i)) || src[i] === '-')) i++;
+          const w = src.slice(st, i);
+          out += HL_SHELL_KW.has(w) ? hlSpan('kw', w) : esc(w);
+          lineStart = false; continue;
+        }
+        if (hlIsDigit(src.charCodeAt(i)) && (i === 0 || !hlIdentChar(src.charCodeAt(i - 1)))) {
+          const j = hlScanNumber(src, i); out += hlSpan('num', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        if (c === '\n') lineStart = true;
+        else if (c !== ' ' && c !== '\t') lineStart = false;
+        out += esc(c); i++;
+      }
+      return out;
+    }
+)HTML";
+    s += R"HTML(    if (lang === 'sql') {
+      while (i < n) {
+        const c = src[i];
+        if (c === '-' && i + 1 < n && src[i + 1] === '-') {
+          const nl = src.indexOf('\n', i + 2); const j = nl === -1 ? n : nl;
+          out += hlSpan('com', src.slice(i, j)); i = j; continue;
+        }
+        if (c === '/' && i + 1 < n && src[i + 1] === '*') {
+          const end = src.indexOf('*/', i + 2); const j = end === -1 ? n : end + 2;
+          out += hlSpan('com', src.slice(i, j)); i = j; continue;
+        }
+        if (c === "'" || c === '"') {
+          const j = hlScanQuoted(src, i, c, true, false);
+          out += hlSpan('str', src.slice(i, j)); i = j; continue;
+        }
+        if (hlIdentStart(src.charCodeAt(i))) {
+          const st = i; while (i < n && hlIdentChar(src.charCodeAt(i))) i++;
+          const w = src.slice(st, i);
+          const up = w.toUpperCase();
+          if (HL_SQL_KW.has(up)) out += hlSpan('kw', w);
+          else if (HL_SQL_TYPES.has(up)) out += hlSpan('type', w);
+          else out += esc(w);
+          continue;
+        }
+        if (hlIsDigit(src.charCodeAt(i))) {
+          const j = hlScanNumber(src, i); out += hlSpan('num', src.slice(i, j)); i = j; continue;
+        }
+        out += esc(c); i++;
+      }
+      return out;
+    }
+    const kwSet = HL_KW[lang] || HL_KW.cpp;
+    const isHashCom = lang === 'python' || lang === 'ruby' || lang === 'php';
+    const isPreproc = lang === 'c' || lang === 'cpp' || lang === 'objc' || lang === 'csharp';
+    const isLua = lang === 'lua';
+    const isRust = lang === 'rust';
+    const hasTriple = lang === 'python' || lang === 'swift' || lang === 'java';
+    const hasBacktick = lang === 'javascript' || lang === 'typescript' || lang === 'go';
+    let lineStart = true;
+    while (i < n) {
+      const c = src[i];
+      if (isLua && c === '-' && i + 1 < n && src[i + 1] === '-') {
+        if (src.startsWith('--[[', i)) {
+          const end = src.indexOf(']]', i + 4); const j = end === -1 ? n : end + 2;
+          out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+        const nl = src.indexOf('\n', i + 2); const j = nl === -1 ? n : nl;
+        out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (!isHashCom && !isLua && c === '/' && i + 1 < n && src[i + 1] === '/') {
+        const nl = src.indexOf('\n', i + 2); const j = nl === -1 ? n : nl;
+        out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (!isHashCom && !isLua && c === '/' && i + 1 < n && src[i + 1] === '*') {
+        const end = src.indexOf('*/', i + 2); const j = end === -1 ? n : end + 2;
+        out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (isRust && c === '#' && (src[i + 1] === '[' || (src[i + 1] === '!' && src[i + 2] === '['))) {
+        let j = i + (src[i + 1] === '!' ? 3 : 2);
+        let depth = 1;
+        while (j < n && depth > 0 && src[j] !== '\n') {
+          if (src[j] === '[') depth++;
+          else if (src[j] === ']') depth--;
+          j++;
+        }
+        out += hlSpan('meta', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (isHashCom && c === '#') {
+        const nl = src.indexOf('\n', i + 1); const j = nl === -1 ? n : nl;
+        out += hlSpan('com', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (isPreproc && lineStart && c === '#' && i + 1 < n) {
+        let j = i + 1; while (j < n && (src[j] === ' ' || src[j] === '\t')) j++;
+        while (j < n && hlIdentChar(src.charCodeAt(j))) j++;
+        if (j > i + 1) {
+          const dir = src.slice(i, j);
+          out += hlSpan('meta', dir);
+          lineStart = false;
+          i = j;
+          if (/^#\s*include$/.test(dir)) {
+            let k = i; while (k < n && (src[k] === ' ' || src[k] === '\t')) k++;
+            if (k < n && src[k] === '<') {
+              const gt = src.indexOf('>', k + 1);
+              const nl = src.indexOf('\n', k + 1);
+              if (gt !== -1 && (nl === -1 || gt < nl)) {
+                out += esc(src.slice(i, k)) + hlSpan('str', src.slice(k, gt + 1));
+                i = gt + 1;
+              }
+            }
+          }
+          continue;
+        }
+      }
+      if (c === '@' && i + 1 < n && /[a-zA-Z_]/.test(src[i + 1])) {
+        let j = i + 1; while (j < n && /[a-zA-Z0-9_.]/.test(src[j])) j++;
+        const tok = src.slice(i, j);
+        out += hlSpan(lang === 'objc' && kwSet.has(tok) ? 'kw' : 'meta', tok);
+        lineStart = false; i = j; continue;
+      }
+      if (isRust && c === 'r' && i + 1 < n && (src[i + 1] === '"' || src[i + 1] === '#') && (i === 0 || !hlIdentChar(src.charCodeAt(i - 1)))) {
+        let hashes = 0, j = i + 1;
+        while (j < n && src[j] === '#') { hashes++; j++; }
+        if (j < n && src[j] === '"') {
+          const closer = '"' + '#'.repeat(hashes);
+          const end = src.indexOf(closer, j + 1);
+          const k = end === -1 ? n : end + closer.length;
+          out += hlSpan('str', src.slice(i, k)); lineStart = false; i = k; continue;
+        }
+      }
+      if (hasTriple && (src.startsWith('"""', i) || (lang === 'python' && src.startsWith("'''", i)))) {
+        const delim = src.slice(i, i + 3);
+        let j = i + 3;
+        while (j < n) {
+          if (src[j] === '\\') { j += (j + 1 < n ? 2 : 1); continue; }
+          if (src.startsWith(delim, j)) { j += 3; break; }
+          j++;
+        }
+        out += hlSpan('str', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (hasBacktick && c === '`') {
+        const j = hlScanQuoted(src, i, '`', true, lang !== 'go');
+        out += hlSpan('str', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (isRust && c === "'" && i + 1 < n && /[a-zA-Z_]/.test(src[i + 1])) {
+        let j = i + 1; while (j < n && hlIdentChar(src.charCodeAt(j))) j++;
+        if (j >= n || src[j] !== "'") {
+          out += hlSpan('meta', src.slice(i, j)); lineStart = false; i = j; continue;
+        }
+      }
+      if (c === '"' || c === "'") {
+        const j = hlScanQuoted(src, i, c, false, true);
+        out += hlSpan('str', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (hlIsDigit(src.charCodeAt(i)) && (i === 0 || !hlIdentChar(src.charCodeAt(i - 1)))) {
+        const j = hlScanNumber(src, i); out += hlSpan('num', src.slice(i, j)); lineStart = false; i = j; continue;
+      }
+      if (hlIdentStart(src.charCodeAt(i))) {
+        const st = i; while (i < n && hlIdentChar(src.charCodeAt(i))) i++;
+        const w = src.slice(st, i);
+        if (kwSet.has(w)) {
+          out += hlSpan('kw', w);
+        } else if (HL_COMMON_TYPES.has(w)) {
+          out += hlSpan('type', w);
+        } else {
+          let k = i; while (k < n && (src[k] === ' ' || src[k] === '\t')) k++;
+          if (k < n && src[k] === '(') out += hlSpan('fn', w);
+          else if (/^[A-Z][A-Za-z0-9_]*$/.test(w) && /[a-z]/.test(w)) out += hlSpan('type', w);
+          else out += esc(w);
+        }
+        lineStart = false; continue;
+      }
+      if (c === '\n') lineStart = true;
+      else if (c !== ' ' && c !== '\t') lineStart = false;
+      out += esc(c); i++;
+    }
+    return out;
+  }
+)HTML";
+    s += R"HTML(  // Dependency-free block Markdown renderer (headings, lists, tables, quotes, rules, paragraphs).
   // Calls esc() first so model output cannot produce live HTML.
-  function renderMarkdown(src) {
+  function renderMarkdownBlocks(src) {
     const lines = esc(src).split('\n');
     const isSep = l => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(l);
     const isTableStart = k => lines[k].includes('|') && k + 1 < lines.length && isSep(lines[k + 1]);
@@ -1991,8 +2737,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           html += '<tr>' + cells(lines[i]).map(c => `<td>${mdInline(c)}</td>`).join('') + '</tr>';
           i++;
         }
-)HTML";
-    s += R"HTML(        out.push(html + '</tbody></table></div>');
+        out.push(html + '</tbody></table></div>');
         continue;
       }
       if (quoteRe.test(line)) {
@@ -2019,7 +2764,22 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     return out.join('');
   }
-  function apiHeaders() {
+  function renderMarkdown(src) {
+    const raw = String(src || '');
+    if (raw.includes('```') || raw.includes('~~~')) {
+      const segs = parseFencedBlocks(raw);
+      if (segs.some(sg => sg.type === 'code')) {
+        return segs.map(sg => {
+          if (sg.type === 'md') return renderMarkdownBlocks(sg.text);
+          const fileHtml = sg.filename ? `<span class="code-file">${esc(sg.filename)}</span>` : '';
+          return `<div class="code-wrap"><div class="code-head"><div class="code-lang-group"><span class="code-lang">${esc(sg.lang)}</span>${fileHtml}</div></div><pre><code class="language-${esc(sg.normLang)}">${highlightCode(sg.code, sg.normLang)}</code></pre></div>`;
+        }).join('');
+      }
+    }
+    return renderMarkdownBlocks(raw);
+  }
+)HTML";
+    s += R"HTML(  function apiHeaders() {
     const h = {'Content-Type': 'application/json'};
     const k = sessionStorage.getItem('phollama_api_key');
     if (k) h['Authorization'] = 'Bearer ' + k;
@@ -2438,7 +3198,96 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     stickToBottom = (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) <= 8;
   }
 
-  function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit, toolCalls, stateObj) {
+  function createCodeBlockNode(seg, liveOpen) {
+    const wrap = document.createElement('div');
+    wrap.className = 'code-wrap';
+    wrap._rawCode = seg.code;
+    wrap._normLang = seg.normLang;
+    const head = document.createElement('div');
+    head.className = 'code-head';
+    const langGroup = document.createElement('div');
+    langGroup.className = 'code-lang-group';
+    const langEl = document.createElement('span');
+    langEl.className = 'code-lang';
+    langGroup.appendChild(langEl);
+    const fileEl = document.createElement('span');
+    fileEl.className = 'code-file';
+    langGroup.appendChild(fileEl);
+    const liveEl = document.createElement('span');
+    liveEl.className = 'code-live-pill';
+    liveEl.textContent = 'Streaming';
+    langGroup.appendChild(liveEl);
+    const btns = document.createElement('div');
+    btns.className = 'code-btns';
+    const wrapBtn = document.createElement('button');
+    wrapBtn.type = 'button';
+    wrapBtn.className = 'sm';
+    wrapBtn.textContent = 'Wrap';
+    wrapBtn.onclick = () => {
+      const wrapped = wrap.classList.toggle('is-wrapped');
+      wrapBtn.classList.toggle('is-active', wrapped);
+    };
+    btns.appendChild(wrapBtn);
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'sm code-prev-btn';
+    prevBtn.textContent = 'Preview';
+    prevBtn.onclick = () => {
+      shell.classList.add('has-preview');
+      const nl = wrap._normLang;
+      const raw = wrap._rawCode || '';
+      previewFrame.srcdoc = (nl === 'javascript')
+        ? `<!doctype html><html><body><div id="app"></div><script>${raw}<\/script></body></html>`
+        : raw;
+    };
+    btns.appendChild(prevBtn);
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'sm code-copy-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.onclick = () => {
+      copyTextToClipboard(wrap._rawCode || '');
+      copyBtn.textContent = 'Copied!';
+      copyBtn.classList.add('copied');
+      if (copyBtn._copyTimer) clearTimeout(copyBtn._copyTimer);
+      copyBtn._copyTimer = setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+        copyBtn.classList.remove('copied');
+        copyBtn._copyTimer = null;
+      }, 1200);
+    };
+    btns.appendChild(copyBtn);
+    head.appendChild(langGroup);
+    head.appendChild(btns);
+    const pre = document.createElement('pre');
+    const codeEl = document.createElement('code');
+    pre.appendChild(codeEl);
+    wrap.appendChild(head);
+    wrap.appendChild(pre);
+    wrap._langEl = langEl;
+    wrap._fileEl = fileEl;
+    wrap._liveEl = liveEl;
+    wrap._prevBtn = prevBtn;
+    wrap._preEl = pre;
+    wrap._codeEl = codeEl;
+    updateCodeBlockNode(wrap, seg, liveOpen);
+    return wrap;
+  }
+  function updateCodeBlockNode(wrap, seg, liveOpen) {
+    wrap._rawCode = seg.code;
+    wrap._normLang = seg.normLang;
+    wrap._langEl.textContent = seg.lang;
+    wrap._fileEl.textContent = seg.filename || '';
+    wrap._fileEl.style.display = seg.filename ? '' : 'none';
+    wrap._liveEl.style.display = liveOpen ? '' : 'none';
+    wrap._prevBtn.style.display = ['html', 'svg', 'javascript'].includes(seg.normLang) ? '' : 'none';
+    const prevScroll = wrap._preEl.scrollLeft;
+    wrap._codeEl.className = 'language-' + seg.normLang;
+    wrap._codeEl.innerHTML = highlightCode(seg.code, seg.normLang);
+    if (prevScroll > 0) wrap._preEl.scrollLeft = prevScroll;
+  }
+)HTML";
+    s += R"HTML(  function renderRichContent(container, text, reasoning, finishReason, isStreaming, hitContextLimit, toolCalls, stateObj) {
     const parsed = splitThink(text);
     const thinkText = (reasoning ? reasoning + (parsed.think ? '\n' + parsed.think : '') : parsed.think).trim();
     const hasTools = Array.isArray(toolCalls) && toolCalls.length > 0;
@@ -2529,9 +3378,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     rest.querySelectorAll('details.tool-card').forEach((d, idx) => {
       if (d.open) openCards.add(idx);
     });
-    rest.innerHTML = '';
 
     if (isStreaming && !thinkText && !body.trim() && !hasTools) {
+      rest.innerHTML = '';
       const wrap = document.createElement('div');
       wrap.className = 'wait-wrap';
       const wait = document.createElement('div');
@@ -2559,6 +3408,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       return;
     }
     if (!isStreaming && thinkText && !body.trim() && !hasTools) {
+      rest.innerHTML = '';
       const note = document.createElement('div');
       note.style.cssText = 'font-size:12px;color:var(--warn);margin-top:4px';
       if (finishReason === 'length' && hitContextLimit) {
@@ -2574,81 +3424,82 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       rest.appendChild(note);
       return;
     }
-    const re = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-    let last = 0, match;
-    while ((match = re.exec(body)) !== null) {
-      if (match.index > last) {
-        const span = document.createElement('div');
-        span.className = 'md';
-        span.innerHTML = renderMarkdown(body.slice(last, match.index));
-        rest.appendChild(span);
-      }
-      const lang = (match[1] || 'text').toLowerCase();
-      const code = match[2];
-      const wrap = document.createElement('div');
-      wrap.className = 'code-wrap';
-      const head = document.createElement('div');
-      head.className = 'code-head';
-      head.innerHTML = `<span>${esc(lang)}</span>`;
-      const btns = document.createElement('div');
-      btns.style.display = 'flex';
-      btns.style.gap = '6px';
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'sm';
-      copyBtn.textContent = 'Copy';
-      copyBtn.onclick = () => {
-        navigator.clipboard.writeText(code);
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
-      };
-      btns.appendChild(copyBtn);
-      if (['html','svg','javascript','js'].includes(lang)) {
-        const prevBtn = document.createElement('button');
-        prevBtn.className = 'sm';
-        prevBtn.textContent = 'Preview';
-        prevBtn.onclick = () => {
-          shell.classList.add('has-preview');
-          previewFrame.srcdoc = (lang === 'js' || lang === 'javascript')
-            ? `<!doctype html><html><body><div id="app"></div><script>${code}<\/script></body></html>`
-            : code;
-        };
-        btns.appendChild(prevBtn);
-      }
-      head.appendChild(btns);
-      const pre = document.createElement('pre');
-      pre.textContent = code;
-      wrap.appendChild(head);
-      wrap.appendChild(pre);
-      rest.appendChild(wrap);
-      last = re.lastIndex;
+    let segWrap = rest.querySelector(':scope > .rich-segments');
+    let toolWrap = rest.querySelector(':scope > .rich-tools');
+    if (!segWrap) {
+      rest.innerHTML = '';
+      segWrap = document.createElement('div');
+      segWrap.className = 'rich-segments';
+      rest.appendChild(segWrap);
     }
-    if (last < body.length) {
-      const tail = document.createElement('div');
-      tail.className = 'md';
-      tail.innerHTML = renderMarkdown(body.slice(last));
-      rest.appendChild(tail);
+    const segments = parseFencedBlocks(body);
+    for (let si = 0; si < segments.length; si++) {
+      const seg = segments[si];
+      const existing = segWrap.children[si] || null;
+      if (seg.type === 'md') {
+        const segKey = 'md:' + seg.text;
+        if (existing && existing.classList.contains('md') && existing._segKey === segKey) {
+          continue;
+        }
+        const span = (existing && existing.classList.contains('md')) ? existing : document.createElement('div');
+        if (span !== existing) {
+          span.className = 'md';
+          if (existing) segWrap.replaceChild(span, existing);
+          else segWrap.appendChild(span);
+        }
+        span.innerHTML = renderMarkdown(seg.text);
+        span._segKey = segKey;
+      } else {
+        const liveOpen = Boolean(isStreaming && !seg.closed);
+        const segKey = 'code:' + seg.lang + '|' + seg.normLang + '|' + seg.filename + '|' + (liveOpen ? '1' : '0') + '|' + seg.code;
+        if (existing && existing.classList.contains('code-wrap') && existing._segKey === segKey) {
+          continue;
+        }
+        if (existing && existing.classList.contains('code-wrap')) {
+          updateCodeBlockNode(existing, seg, liveOpen);
+          existing._segKey = segKey;
+        } else {
+          const card = createCodeBlockNode(seg, liveOpen);
+          card._segKey = segKey;
+          if (existing) segWrap.replaceChild(card, existing);
+          else segWrap.appendChild(card);
+        }
+      }
+    }
+    while (segWrap.children.length > segments.length) {
+      segWrap.removeChild(segWrap.lastElementChild);
     }
     if (hasTools) {
-      toolCalls.forEach(tc => {
-        const fn = tc && tc.function ? tc.function : {};
-        const det = document.createElement('details');
-        det.className = 'tool-card';
-        const sum = document.createElement('summary');
-        sum.innerHTML = `<span>Tool Call: <code>${esc(fn.name || 'unknown')}</code></span><span class="pill-badge">${esc(tc.id || '')}</span>`;
-        const pre = document.createElement('pre');
-        let prettyArgs = String(fn.arguments || '{}');
-        try { prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2); } catch (_) {}
-        pre.textContent = prettyArgs;
-        det.appendChild(sum);
-        det.appendChild(pre);
-        rest.appendChild(det);
-      });
-    }
-)HTML";
-    s += R"HTML(    if (openCards.size) {
-      rest.querySelectorAll('details.tool-card').forEach((d, idx) => {
-        if (openCards.has(idx)) d.open = true;
-      });
+      if (!toolWrap) {
+        toolWrap = document.createElement('div');
+        toolWrap.className = 'rich-tools';
+        rest.appendChild(toolWrap);
+      }
+      if (toolWrap._tcKey !== tcKey) {
+        toolWrap.innerHTML = '';
+        toolCalls.forEach(tc => {
+          const fn = tc && tc.function ? tc.function : {};
+          const det = document.createElement('details');
+          det.className = 'tool-card';
+          const sum = document.createElement('summary');
+          sum.innerHTML = `<span>Tool Call: <code>${esc(fn.name || 'unknown')}</code></span><span class="pill-badge">${esc(tc.id || '')}</span>`;
+          const pre = document.createElement('pre');
+          let prettyArgs = String(fn.arguments || '{}');
+          try { prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2); } catch (_) {}
+          pre.textContent = prettyArgs;
+          det.appendChild(sum);
+          det.appendChild(pre);
+          toolWrap.appendChild(det);
+        });
+        toolWrap._tcKey = tcKey;
+      }
+      if (openCards.size) {
+        toolWrap.querySelectorAll('details.tool-card').forEach((d, idx) => {
+          if (openCards.has(idx)) d.open = true;
+        });
+      }
+    } else if (toolWrap) {
+      toolWrap.remove();
     }
   }
 
@@ -2797,7 +3648,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     uCopy.setAttribute('aria-label', 'Copy');
     uCopy.innerHTML = ACT_COPY_SVG;
     uCopy.onclick = () => {
-      navigator.clipboard.writeText(seg.note);
+      copyTextToClipboard(seg.note);
       uCopy.innerHTML = ACT_CHECK_SVG;
       uCopy.classList.add('copied');
       setTimeout(() => { uCopy.innerHTML = ACT_COPY_SVG; uCopy.classList.remove('copied'); }, 1400);
@@ -3064,7 +3915,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         cpBtn.onclick = ev => {
           ev.preventDefault();
           ev.stopPropagation();
-          navigator.clipboard.writeText(m.content || '');
+          copyTextToClipboard(m.content || '');
           cpBtn.innerHTML = ACT_CHECK_SVG;
           cpBtn.classList.add('copied');
           setTimeout(() => { cpBtn.innerHTML = ACT_COPY_SVG; cpBtn.classList.remove('copied'); }, 1400);
@@ -3133,7 +3984,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       copyB.setAttribute('aria-label', 'Copy');
       copyB.innerHTML = ACT_COPY_SVG;
       copyB.onclick = () => {
-        navigator.clipboard.writeText(m.content || '');
+        copyTextToClipboard(m.content || '');
         copyB.innerHTML = ACT_CHECK_SVG;
         copyB.classList.add('copied');
 )HTML";
@@ -4779,7 +5630,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   if ($('wsCopyBtn')) {
     $('wsCopyBtn').onclick = () => {
       if (!_wsPreviewText) return;
-      navigator.clipboard.writeText(_wsPreviewText);
+      copyTextToClipboard(_wsPreviewText);
       showToast('Copied ' + _wsActivePath, 'ok');
     };
   }
@@ -4883,7 +5734,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     } catch (_) {}
   }
   $('copyUpdateCmdBtn').onclick = () => {
-    navigator.clipboard.writeText(latestUpdateCmd);
+    copyTextToClipboard(latestUpdateCmd);
     const b = $('copyUpdateCmdBtn');
     b.textContent = 'Copied!';
     setTimeout(() => { b.textContent = 'Copy cmd'; }, 1400);
@@ -4917,7 +5768,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       btn.className = 'sm';
       btn.textContent = 'Copy';
       btn.onclick = () => {
-        navigator.clipboard.writeText(cmd);
+        copyTextToClipboard(cmd);
         btn.textContent = 'Copied!';
         setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
       };
