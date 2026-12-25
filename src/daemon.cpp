@@ -510,8 +510,26 @@ bool is_process_alive(int64_t pid) {
     CloseHandle(h);
     return ok && code == STILL_ACTIVE;
 #else
-    if (::kill(static_cast<pid_t>(pid), 0) == 0) return true;
-    return errno == EPERM;
+    if (::kill(static_cast<pid_t>(pid), 0) != 0) {
+        return errno == EPERM;
+    }
+#if defined(__linux__)
+    std::ifstream st_ifs("/proc/" + std::to_string(pid) + "/status");
+    if (st_ifs) {
+        std::string line;
+        while (std::getline(st_ifs, line)) {
+            if (line.rfind("State:", 0) == 0) {
+                size_t p = 6;
+                while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+                if (p < line.size() && (line[p] == 'Z' || line[p] == 'X')) {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+#endif
+    return true;
 #endif
 }
 
