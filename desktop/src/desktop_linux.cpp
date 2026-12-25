@@ -1,4 +1,6 @@
 #include "server_launcher.hpp"
+#include "phollama/computer_use.hpp"
+#include "phollama/json.hpp"
 
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
@@ -8,6 +10,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -100,6 +103,63 @@ void on_bridge_message(WebKitUserContentManager*, WebKitJavascriptResult* js_res
         gtk_widget_destroy(dlg);
         g_free(id_s);
         webkit_web_view_run_javascript(g_webview, js.c_str(), nullptr, nullptr, nullptr);
+    } else if (action == "computerUse") {
+        JSCValue* id_v = jsc_value_object_get_property(val, "id");
+        gchar* id_s = id_v ? jsc_value_to_string(id_v) : g_strdup("0");
+        if (id_v) g_object_unref(id_v);
+        JSCValue* name_v = jsc_value_object_get_property(val, "name");
+        gchar* name_s = (name_v && jsc_value_is_string(name_v)) ? jsc_value_to_string(name_v) : nullptr;
+        if (name_v) g_object_unref(name_v);
+        JSCValue* args_v = jsc_value_object_get_property(val, "argsJson");
+        gchar* args_s = (args_v && jsc_value_is_string(args_v)) ? jsc_value_to_string(args_v) : nullptr;
+        if (args_v) g_object_unref(args_v);
+
+        std::string call_id = id_s ? id_s : "0";
+        std::string tname = name_s ? name_s : "";
+        std::string args_json = args_s ? args_s : "{}";
+        g_free(id_s);
+        g_free(name_s);
+        g_free(args_s);
+
+        std::thread([call_id = std::move(call_id), tname = std::move(tname), args_json = std::move(args_json)]() {
+            phollama::JsonValue parsed;
+            try {
+                parsed = phollama::JsonValue::parse(args_json);
+            } catch (...) {
+                parsed = phollama::JsonValue(phollama::JsonObject{});
+            }
+            auto res = phollama::computer_use::shared_computer_use_driver().execute_tool(tname, parsed);
+            phollama::JsonObject ro;
+            ro["ok"] = res.ok;
+            ro["content"] = res.content;
+            ro["error"] = res.error;
+            ro["duration_ms"] = res.duration_ms;
+            if (!res.images.empty()) {
+                phollama::JsonArray imgs;
+                for (const auto& im : res.images) {
+                    phollama::JsonObject io;
+                    io["mime_type"] = im.mime_type;
+                    io["data"] = im.data_base64;
+                    io["width"] = static_cast<int64_t>(im.width);
+                    io["height"] = static_cast<int64_t>(im.height);
+                    imgs.emplace_back(std::move(io));
+                }
+                ro["images"] = std::move(imgs);
+            }
+            std::string* js = new std::string(
+                "window.__phollamaBridgeReply(" + json_escape(call_id) + "," +
+                phollama::JsonValue(std::move(ro)).dump() + ");");
+            g_idle_add([](gpointer data) -> gboolean {
+                std::string* js_ptr = static_cast<std::string*>(data);
+                if (g_webview) {
+                    webkit_web_view_run_javascript(g_webview, js_ptr->c_str(), nullptr, nullptr, nullptr);
+                }
+                delete js_ptr;
+                return G_SOURCE_REMOVE;
+            }, js);
+        }).detach();
+    } else if (action == "emergencyStopComputerUse") {
+        phollama::computer_use::shared_computer_use_driver().trigger_emergency_stop("Emergency stop triggered from UI");
     } else if (action == "openExternal") {
         JSCValue* url_v = jsc_value_object_get_property(val, "url");
         gchar* url_s = url_v ? jsc_value_to_string(url_v) : nullptr;
@@ -109,6 +169,23 @@ void on_bridge_message(WebKitUserContentManager*, WebKitJavascriptResult* js_res
         g_free(url_s);
         if (url_v) g_object_unref(url_v);
     }
+}
+
+gboolean on_window_key_press(GtkWidget*, GdkEventKey* ev, gpointer) {
+    if (!ev) return FALSE;
+    const guint mods = ev->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SHIFT_MASK);
+    if (ev->keyval == GDK_KEY_Escape &&
+        (mods & GDK_CONTROL_MASK) && (mods & GDK_MOD1_MASK)) {
+        phollama::computer_use::shared_computer_use_driver().trigger_emergency_stop("Emergency stop triggered via Ctrl+Alt+Esc");
+        if (g_webview) {
+            webkit_web_view_run_javascript(
+                g_webview,
+                "if(window.phollamaOnComputerUseHalted)window.phollamaOnComputerUseHalted('Ctrl+Alt+Esc');",
+                nullptr, nullptr, nullptr);
+        }
+        return TRUE;
+    }
+    return FALSE;
 }
 
 void on_destroy(GtkWidget*, gpointer) {
@@ -125,12 +202,23 @@ const char* kBridgeScript =
     "};"
     "window.phollamaDesktop={"
     "  isDesktop:true,"
+    "  hasComputerUse:true,"
     "  pickFolder:function(initialPath){"
     "    return new Promise(function(resolve){"
     "      var id=String(seq++);"
     "      pending[id]=resolve;"
     "      window.webkit.messageHandlers.phollamaBridge.postMessage({action:'pickFolder',id:id,initialPath:initialPath||''});"
     "    });"
+    "  },"
+    "  computerUse:function(name,args){"
+    "    return new Promise(function(resolve){"
+    "      var id=String(seq++);"
+    "      pending[id]=resolve;"
+    "      window.webkit.messageHandlers.phollamaBridge.postMessage({action:'computerUse',id:id,name:name||'',argsJson:JSON.stringify(args||{})});"
+    "    });"
+    "  },"
+    "  emergencyStopComputerUse:function(){"
+    "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'emergencyStopComputerUse'});"
     "  },"
     "  openExternal:function(url){"
     "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'openExternal',url:url||''});"
@@ -145,6 +233,9 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) {
             return phollama_desktop::ServerLauncher::run_smoke_test();
         }
+        if (std::strcmp(argv[i], "--mcp-computer-use") == 0) {
+            return phollama::computer_use::run_computer_use_mcp_stdio(argc, argv);
+        }
     }
 
     std::string err;
@@ -158,6 +249,7 @@ int main(int argc, char** argv) {
     gtk_window_set_title(GTK_WINDOW(g_window), "Phollama");
     gtk_window_set_default_size(GTK_WINDOW(g_window), 1280, 820);
     g_signal_connect(g_window, "destroy", G_CALLBACK(on_destroy), nullptr);
+    g_signal_connect(g_window, "key-press-event", G_CALLBACK(on_window_key_press), nullptr);
 
     WebKitUserContentManager* ucm = webkit_user_content_manager_new();
     WebKitUserScript* script = webkit_user_script_new(

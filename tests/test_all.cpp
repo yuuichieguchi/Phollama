@@ -1,6 +1,7 @@
 #include "phollama/catalog.hpp"
 #include "phollama/chat.hpp"
 #include "phollama/code_verifier.hpp"
+#include "phollama/computer_use.hpp"
 #include "phollama/connect.hpp"
 #include "phollama/daemon.hpp"
 #include "phollama/disk_cache_guard.hpp"
@@ -66,6 +67,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <netinet/in.h>
 #include <queue>
 #include <random>
@@ -8694,6 +8696,7 @@ public:
     }
 
     const phollama::ModelMetadata& metadata() const override { return meta_; }
+    void set_chat_template_has_think(bool v) { meta_.chat_template_has_think = v; }
     std::vector<uint32_t> tokenize(std::string_view text, bool) const override {
         if (text == "<think></think>") {
             return {248068, 248069};
@@ -8870,6 +8873,44 @@ void test_sampling_defaults_and_chatml_think(const std::string& tmp_dir) {
         CHECK(std::abs(meng->last_sp.top_p - 0.95f) < 1e-4f);
         CHECK(meng->last_sp.prompt_opens_think == false);
         CHECK(meng->last_prompt.rfind("<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos);
+
+        // Non-thinking Instruct templates (like Qwen3-4B-Instruct-2507) mention <think> when parsing history
+        // but emit only <|im_start|>assistant\n in add_generation_prompt and have no enable_thinking switch.
+        const std::string qwen3_instruct_tmpl =
+            "{%- elif message.role == \"assistant\" %}\n"
+            "  {%- if '</think>' in content %}\n"
+            "    {%- set reasoning_content = ((content.split('</think>')|first).rstrip('\\n').split('<think>')|last).lstrip('\\n') %}\n"
+            "  {%- endif %}\n"
+            "{%- endif %}\n"
+            "{%- if add_generation_prompt %}\n"
+            "  {{- '<|im_start|>assistant\\n' }}\n"
+            "{%- endif %}\n";
+        const std::string qwen3_hybrid_tmpl =
+            "{%- if add_generation_prompt %}\n"
+            "  {{- '<|im_start|>assistant\\n' }}\n"
+            "  {%- if enable_thinking is defined and enable_thinking is false %}\n"
+            "    {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+            "  {%- endif %}\n"
+            "{%- endif %}\n";
+        const std::string qwen3_thinking_tmpl =
+            "{%- if add_generation_prompt %}\n"
+            "  {{- '<|im_start|>assistant\\n<think>\\n' }}\n"
+            "{%- endif %}\n";
+        CHECK(!phollama::chat_template_supports_thinking_prompt(qwen3_instruct_tmpl));
+        CHECK(phollama::chat_template_supports_thinking_prompt(qwen3_hybrid_tmpl));
+        CHECK(phollama::chat_template_supports_thinking_prompt(qwen3_thinking_tmpl));
+        CHECK(phollama::chat_template_supports_thinking_prompt(""));
+
+        // Server must NOT inject <think>\n\n</think>\n\n when chat_template_has_think is false even with budget=0
+        meng->set_chat_template_has_think(false);
+        std::string b3 = R"({"model":"mock-sampling-defaults","messages":[{"role":"user","content":"Hi"}],"reasoning_budget_tokens":0,"stream":false})";
+        std::string r3 = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                         std::to_string(b3.size()) + "\r\n\r\n" + b3;
+        (void)http_request_socketpair(srv, r3);
+        CHECK(meng->last_sp.prompt_opens_think == false);
+        CHECK(meng->last_prompt.rfind("<|im_start|>assistant\n<think>\n\n</think>\n\n") == std::string::npos);
+        CHECK(meng->last_prompt.rfind("<|im_start|>assistant\n") == meng->last_prompt.size() - std::string("<|im_start|>assistant\n").size());
+        meng->set_chat_template_has_think(true);
     }
 
     // 3b. Low-bit MoE anti-loop sampling guard
@@ -14482,6 +14523,489 @@ int main(int argc, char** argv) {
         }
 #endif
         std::cout << "  [NemoChonkGgufFix] PASS\n";
+    }
+
+    // Computer Use shared library, safety FSM, PNG codec, coordinates, MCP server, and non-vision fallback.
+    {
+        namespace cu = phollama::computer_use;
+
+        // 1. PNG encode -> decode pixel-exact round-trip + box downscale + crosshair bounds
+        cu::RgbaImage src;
+        src.width = 48;
+        src.height = 36;
+        src.pixels.resize(static_cast<size_t>(src.width) * static_cast<size_t>(src.height) * 4u);
+        for (int y = 0; y < src.height; ++y) {
+            for (int x = 0; x < src.width; ++x) {
+                size_t off = (static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4u;
+                src.pixels[off + 0] = static_cast<uint8_t>((x * 5 + y * 3) & 0xFF);
+                src.pixels[off + 1] = static_cast<uint8_t>((x * 2 + y * 7) & 0xFF);
+                src.pixels[off + 2] = static_cast<uint8_t>((x * 11 ^ y * 13) & 0xFF);
+                src.pixels[off + 3] = 255;
+            }
+        }
+        auto png = cu::encode_rgba_to_png(src);
+        CHECK(png.size() > 33);
+        cu::RgbaImage dec;
+        std::string derr;
+        CHECK(cu::decode_png_to_rgba(png.data(), png.size(), dec, derr));
+        CHECK(dec.width == src.width && dec.height == src.height);
+        CHECK(dec.pixels == src.pixels);
+
+        cu::RgbaImage down = cu::downscale_rgba_box(src, 24);
+        CHECK(down.width == 24 && down.height == 18);
+        cu::draw_cursor_crosshair(down, 0, 0);
+        cu::draw_cursor_crosshair(down, 23, 17);
+        cu::draw_cursor_crosshair(down, -10, 999); // safe no-op
+
+        // 2. Multi-monitor and Retina coordinate mapping invariants (INV-C1..C3)
+        cu::ScreenshotViewport vp_neg{true, 1, -1920, -1080, 1920, 1080, 1280, 720};
+        auto p0 = cu::map_to_os_point(0, 0, "image", vp_neg);
+        CHECK(p0.x == -1920 && p0.y == -1080);
+        auto p1 = cu::map_to_os_point(1279, 719, "image", vp_neg);
+        CHECK(p1.x == -1 && p1.y == -1);
+        auto p_nan = cu::map_to_os_point(std::numeric_limits<double>::quiet_NaN(),
+                                         std::numeric_limits<double>::infinity(),
+                                         "normalized_1000", vp_neg);
+        CHECK(p_nan.x >= -1920 && p_nan.x <= -1 && p_nan.y >= -1080 && p_nan.y <= -1);
+        auto p_oob = cu::map_to_os_point(99999, -99999, "screen", vp_neg);
+        CHECK(p_oob.x == -1 && p_oob.y == -1080);
+        auto r_img = cu::project_screen_rect_to_image({-960, -540, 100, 50}, vp_neg);
+        CHECK(r_img.x >= 0 && r_img.y >= 0 && r_img.x + r_img.width <= 1280 && r_img.y + r_img.height <= 720);
+        auto r_n = cu::project_screen_rect_to_norm1000({-960, -540, 192, 108}, vp_neg);
+        CHECK(r_n.x >= 490 && r_n.x <= 510 && r_n.y >= 490 && r_n.y <= 510);
+
+        // 3. Safety FSM: emergency stop blocks mutating calls while read-only status succeeds
+        cu::ComputerUseConfig ccfg;
+        ccfg.halt_sentinel_path = tmp_dir + "/test_cu.halt";
+        cu::ComputerUseDriver drv(ccfg);
+        drv.trigger_emergency_stop("unit test halt");
+        CHECK(drv.is_emergency_halted());
+        auto st_halted = drv.execute_tool("computer_inspect", phollama::JsonValue::parse(R"({"action":"status"})"));
+        CHECK(st_halted.ok);
+        CHECK(st_halted.content.find("\"emergency_halted\": true") != std::string::npos);
+        auto blocked_click = drv.execute_tool("computer", phollama::JsonValue::parse(R"({"action":"left_click","coordinate":[10,10]})"));
+        CHECK(!blocked_click.ok);
+        CHECK(blocked_click.error.find("emergency stop") != std::string::npos);
+        auto resumed = drv.execute_tool("computer", phollama::JsonValue::parse(R"({"action":"resume"})"));
+        CHECK(resumed.ok);
+        CHECK(!drv.is_emergency_halted());
+
+        // 4. MCP server JSON-RPC: default 8 tools, --computer-use 10 tools, --computer-use-only 2 tools
+        {
+            phollama::McpServerCliConfig m_def;
+            phollama::JsonValue resp;
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})"), m_def, resp));
+            CHECK(resp.at_or_null("result").at_or_null("tools").as_array().size() == 8);
+
+            phollama::McpServerCliConfig m_cu;
+            m_cu.enable_computer_use = true;
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})"), m_cu, resp));
+            CHECK(resp.at_or_null("result").at_or_null("tools").as_array().size() == 10);
+
+            phollama::McpServerCliConfig m_only;
+            m_only.computer_use_only = true;
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})"), m_only, resp));
+            const auto& tarr = resp.at_or_null("result").at_or_null("tools").as_array();
+            CHECK(tarr.size() == 2);
+            CHECK(tarr[0].at_or_null("name").as_string() == "computer_inspect");
+            CHECK(tarr[0].at_or_null("annotations").at_or_null("readOnlyHint").as_bool(false) == true);
+            CHECK(tarr[1].at_or_null("name").as_string() == "computer");
+            CHECK(tarr[1].at_or_null("annotations").at_or_null("destructiveHint").as_bool(false) == true);
+
+            CHECK(phollama::handle_mcp_jsonrpc_message(
+                phollama::JsonValue::parse(R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"computer_inspect","arguments":{"action":"status"}}})"),
+                m_only, resp));
+            CHECK(!resp.at_or_null("result").at_or_null("isError").as_bool(true));
+        }
+
+        // 5. Connect snippet exposes computer-use-mcp
+        {
+            phollama::ConnectOptions copts;
+            bool found_cu_mcp = false;
+            for (const auto& t : phollama::list_connect_tools(copts)) {
+                if (t.id == "computer-use-mcp") found_cu_mcp = true;
+            }
+            CHECK(found_cu_mcp);
+        }
+
+        // 6. ToolRuntime speculatable check excludes computer_use tools
+        {
+            phollama::ServerConfig scfg;
+            scfg.enable_computer_use = true;
+            phollama::ToolRuntime tr(scfg);
+            CHECK(!tr.is_speculatable_readonly_tool("computer_inspect"));
+            CHECK(!tr.is_speculatable_readonly_tool("computer"));
+            auto tj = tr.list_tools_json();
+            CHECK(tj.at_or_null("capabilities").at_or_null("computer_use").as_bool(false) == true);
+        }
+
+        // 7. End-to-end HTTP checks on temporary PHUF model: /v1/tools/execute, /v1/messages, /v1/responses non-vision tool-image fallback
+        {
+            std::string cu_phuf = tmp_dir + "/cu_toy.phuf";
+            phollama::create_toy_phuf_model(cu_phuf, phollama::DType::F32, 4242);
+            phollama::ModelRegistry reg;
+            reg.register_model(cu_phuf, "toy");
+            phollama::ServerConfig scfg;
+            scfg.enable_computer_use = true;
+            phollama::HttpServer srv(reg, scfg);
+
+            std::string b64_png = cu::base64_encode_bytes(png.data(), png.size());
+
+            // /v1/tools/execute computer_inspect status
+            {
+                std::string body = R"({"name":"computer_inspect","arguments":{"action":"status"}})";
+                std::string req = "POST /v1/tools/execute HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                std::string resp = http_request_socketpair(srv, req);
+                CHECK(resp.find("200 OK") != std::string::npos);
+                CHECK(resp.find("\"ok\":true") != std::string::npos || resp.find("\"ok\": true") != std::string::npos);
+            }
+            // /v1/messages tool_result with image falls back cleanly on non-vision model
+            {
+                std::string body = R"({"model":"toy","max_tokens":8,"messages":[{"role":"user","content":"Check screen"},{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"computer_inspect","input":{"action":"screenshot"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":[{"type":"text","text":"captured"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + b64_png + R"("}}]}]}]})";
+                std::string req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                std::string resp = http_request_socketpair(srv, req);
+                CHECK(resp.find("200 OK") != std::string::npos);
+            }
+            // /v1/responses computer_call_output with image falls back cleanly on non-vision model
+            {
+                std::string body = R"({"model":"toy","max_output_tokens":8,"input":[{"role":"user","content":"Check screen"},{"type":"computer_call","call_id":"cc1","action":{"type":"screenshot"}},{"type":"computer_call_output","call_id":"cc1","output":{"type":"input_image","image_url":"data:image/png;base64,)" + b64_png + R"("}}]})";
+                std::string req = "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                  std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                std::string resp = http_request_socketpair(srv, req);
+                CHECK(resp.find("200 OK") != std::string::npos);
+            }
+        }
+
+        // 8. MCP stdio subprocess round-trip for Phollama mcp-server --computer-use-only
+        {
+            const std::string bin_path = (argc > 1) ? std::string(argv[1]) : "./build/Phollama";
+            int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
+            CHECK(::pipe(in_p) == 0 && ::pipe(out_p) == 0);
+            pid_t pid = ::fork();
+            CHECK(pid >= 0);
+            if (pid == 0) {
+                ::dup2(in_p[0], STDIN_FILENO);
+                ::dup2(out_p[1], STDOUT_FILENO);
+                ::close(in_p[0]); ::close(in_p[1]);
+                ::close(out_p[0]); ::close(out_p[1]);
+                ::execl(bin_path.c_str(), bin_path.c_str(), "mcp-server", "--computer-use-only", static_cast<char*>(nullptr));
+                ::_exit(127);
+            }
+            ::close(in_p[0]); ::close(out_p[1]);
+            std::string reqs =
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+            CHECK(::write(in_p[1], reqs.data(), reqs.size()) == static_cast<ssize_t>(reqs.size()));
+            ::close(in_p[1]);
+            std::string out = read_all_fd(out_p[0]);
+            ::close(out_p[0]);
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            CHECK(out.find("computer_inspect") != std::string::npos);
+            CHECK(out.find("\"computer\"") != std::string::npos);
+        }
+
+        // 9. McpManager (stdio) + ToolRuntime + POST /v1/tools/execute preserve MCP image blocks verbatim
+        {
+            std::string b64_png = cu::base64_encode_bytes(png.data(), png.size());
+            std::string mock_py = tmp_dir + "/mock_img_mcp.py";
+            {
+                std::ofstream f(mock_py);
+                f << "import json, sys\n";
+                f << "B64 = '" << b64_png << "'\n";
+                f << "for line in sys.stdin:\n";
+                f << "    line = line.strip()\n";
+                f << "    if not line: continue\n";
+                f << "    msg = json.loads(line)\n";
+                f << "    mid = msg.get('id')\n";
+                f << "    m = msg.get('method', '')\n";
+                f << "    if mid is None or m.startswith('notifications/'): continue\n";
+                f << "    if m == 'initialize':\n";
+                f << "        res = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'imgmock', 'version': '1.0'}}\n";
+                f << "    elif m == 'tools/list':\n";
+                f << "        res = {'tools': [{'name': 'snap', 'description': 'returns image', 'inputSchema': {'type': 'object', 'properties': {}}}]}\n";
+                f << "    elif m == 'tools/call':\n";
+                f << "        res = {'content': [{'type': 'text', 'text': 'snap'}, {'type': 'image', 'mimeType': 'image/png', 'data': B64}], 'isError': False}\n";
+                f << "    else:\n";
+                f << "        res = {}\n";
+                f << "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}) + '\\n')\n";
+                f << "    sys.stdout.flush()\n";
+            }
+            phollama::ServerConfig scfg;
+            scfg.enable_mcp = true;
+            scfg.enable_mcp_stdio = true;
+            scfg.tool_max_output_bytes = 256; // ensure image data is NOT truncated by text cap
+            phollama::ToolRuntime tr(scfg);
+            phollama::JsonObject add_obj;
+            add_obj["id"] = "imgmock";
+            add_obj["transport"] = "stdio";
+            add_obj["command"] = "python3";
+            phollama::JsonArray py_args;
+            py_args.emplace_back(mock_py);
+            add_obj["args"] = std::move(py_args);
+            auto status = tr.add_mcp_server(phollama::JsonValue(std::move(add_obj)));
+            CHECK(status.status == "connected");
+            auto tres = tr.execute_tool("mcp__imgmock__snap", phollama::JsonValue(phollama::JsonObject{}));
+            CHECK(tres.ok);
+            CHECK(tres.images.size() == 1);
+            CHECK(tres.images[0].mime_type == "image/png");
+            CHECK(tres.images[0].data_base64 == b64_png);
+        }
+
+        // Batch safety invariant check (INV-S1..S3 preserved across batch sub-actions)
+        {
+            phollama::computer_use::ComputerUseConfig bcfg;
+            bcfg.halt_sentinel_path = tmp_dir + "/cu_batch_test.halt";
+            phollama::computer_use::ComputerUseDriver bdrv(bcfg);
+            bdrv.reset_emergency_stop();
+            bdrv.trigger_emergency_stop("batch halt test");
+
+            phollama::JsonArray bad_acts;
+            phollama::JsonObject w0;
+            w0["action"] = "wait";
+            w0["duration_ms"] = 5;
+            bad_acts.emplace_back(w0);
+            phollama::JsonObject bargs;
+            bargs["action"] = "batch";
+            bargs["actions"] = bad_acts;
+            bargs["include_screenshot"] = false;
+            auto blocked = bdrv.execute_tool("computer", phollama::JsonValue(bargs));
+            CHECK(!blocked.ok);
+            CHECK(blocked.error.find("Blocked by emergency stop") != std::string::npos);
+
+            bdrv.reset_emergency_stop();
+            phollama::JsonArray ok_acts;
+            ok_acts.emplace_back(w0);
+            phollama::JsonObject s0;
+            s0["action"] = "status";
+            ok_acts.emplace_back(s0);
+            phollama::JsonObject ok_args;
+            ok_args["action"] = "batch";
+            ok_args["actions"] = std::move(ok_acts);
+            ok_args["step_delay_ms"] = 0;
+            ok_args["include_screenshot"] = false;
+            auto ok_res = bdrv.execute_tool("computer", phollama::JsonValue(std::move(ok_args)));
+            CHECK(ok_res.ok);
+            auto bj = phollama::JsonValue::parse(ok_res.content);
+            CHECK(bj.at_or_null("completed_steps").as_int() == 2);
+        }
+
+        // Schema parity check: WebUI DESKTOP_COMPUTER_TOOLS must match C++ computer_control_parameters_schema()
+        {
+            const std::string& html = phollama::webui_index_html();
+            const size_t pos = html.find("const DESKTOP_COMPUTER_TOOLS");
+            CHECK(pos != std::string::npos);
+            const std::string desktop_block = html.substr(pos, std::min<size_t>(3000, html.size() - pos));
+            CHECK(desktop_block.find("'batch'") != std::string::npos);
+            CHECK(desktop_block.find("target:") != std::string::npos);
+            CHECK(desktop_block.find("actions:") != std::string::npos);
+            CHECK(desktop_block.find("step_delay_ms:") != std::string::npos);
+
+            auto cpp_schema = cu::computer_control_parameters_schema();
+            const auto& props = cpp_schema.at("properties").as_object();
+            CHECK(props.count("target") == 1);
+            CHECK(props.count("actions") == 1);
+            CHECK(props.count("step_delay_ms") == 1);
+        }
+
+        // Real Japanese macOS Sequoia Calculator (計算機) 30-node AX tree resolution test
+        {
+            auto mk = [](int depth, const char* role, const char* title, const char* desc,
+                         const char* value, const char* aid, bool enabled, bool has_b,
+                         int x, int y, int w, int h) {
+                cu::AxNodeInfo n;
+                n.depth = depth;
+                n.role = role;
+                n.title = title;
+                n.description = desc;
+                n.value = value;
+                n.automation_id = aid;
+                n.enabled = enabled;
+                n.has_bounds = has_b;
+                n.screen_bounds = {x, y, w, h};
+                return n;
+            };
+            std::vector<cu::AxNodeInfo> calc_nodes = {
+                mk(0, "AXApplication", "計算機", "", "", "", true, false, 0, 0, 0, 0),
+                mk(1, "AXWindow", "計算機", "", "", "main", true, true, -395, 178, 230, 408),
+                mk(4, "AXSplitter", "", "", "", "", false, true, -396, 230, 1, 356),
+                mk(7, "AXStaticText", "", "フィールドを編集", "自然対数 (, 不適切 )", "", true, true, -219, 265, 44, 38),
+                mk(6, "AXButton", "", "削除", "", "Delete", true, true, -385, 311, 48, 48),
+                mk(6, "AXButton", "", "消去", "", "Clear", true, true, -331, 311, 48, 48),
+                mk(6, "AXButton", "", "パーセント", "", "Percent", true, true, -277, 311, 48, 48),
+                mk(6, "AXButton", "", "除算", "", "Divide", true, true, -223, 311, 48, 48),
+                mk(6, "AXButton", "", "7", "", "Seven", true, true, -385, 365, 48, 48),
+                mk(6, "AXButton", "", "8", "", "Eight", true, true, -331, 365, 48, 48),
+                mk(6, "AXButton", "", "9", "", "Nine", true, true, -277, 365, 48, 48),
+                mk(6, "AXButton", "", "乗算", "", "Multiply", true, true, -223, 365, 48, 48),
+                mk(6, "AXButton", "", "4", "", "Four", true, true, -385, 419, 48, 48),
+                mk(6, "AXButton", "", "5", "", "Five", true, true, -331, 419, 48, 48),
+                mk(6, "AXButton", "", "6", "", "Six", true, true, -277, 419, 48, 48),
+                mk(6, "AXButton", "", "減算", "", "Subtract", true, true, -223, 419, 48, 48),
+                mk(6, "AXButton", "", "1", "", "One", true, true, -385, 473, 48, 48),
+                mk(6, "AXButton", "", "2", "", "Two", true, true, -331, 473, 48, 48),
+                mk(6, "AXButton", "", "3", "", "Three", true, true, -277, 473, 48, 48),
+                mk(6, "AXButton", "", "加算", "", "Add", true, true, -223, 473, 48, 48),
+                mk(6, "AXButton", "", "記号を変更", "", "Negate", true, true, -385, 527, 48, 48),
+                mk(6, "AXButton", "", "0", "", "Zero", true, true, -331, 527, 48, 48),
+                mk(6, "AXButton", "", "小数点", "", "Decimal", true, true, -277, 527, 48, 48),
+                mk(6, "AXButton", "", "計算実行", "", "Equals", true, true, -223, 527, 48, 48),
+                mk(2, "AXToolbar", "", "", "", "", true, true, -395, 178, 230, 52),
+                mk(3, "AXButton", "", "サイドバーを表示", "", "", true, true, -303, 178, 44, 52),
+                mk(3, "AXButton", "", "モード", "", "Mode: basic; unitConversion: false", true, true, -209, 178, 40, 52),
+                mk(2, "AXButton", "", "", "", "", true, true, -377, 196, 16, 16),
+                mk(2, "AXButton", "", "", "", "", false, true, -331, 196, 16, 16),
+                mk(2, "AXButton", "", "", "", "", true, true, -354, 196, 16, 16),
+            };
+            CHECK(calc_nodes.size() == 30);
+
+            auto check_center = [&](const char* q, int ex, int ey) {
+                cu::AxNodeInfo hit;
+                CHECK(cu::find_ax_target_node(calc_nodes, q, hit));
+                CHECK(hit.screen_bounds.x + hit.screen_bounds.width / 2 == ex);
+                CHECK(hit.screen_bounds.y + hit.screen_bounds.height / 2 == ey);
+            };
+            check_center("7", -361, 389);
+            check_center("*", -199, 389);
+            check_center("×", -199, 389);
+            check_center("Multiply", -199, 389);
+            check_center("乗算", -199, 389);
+            check_center("8", -307, 389);
+            check_center("=", -199, 551);
+            check_center("Equals", -199, 551);
+            check_center("計算実行", -199, 551);
+            check_center("AC", -307, 335);
+            check_center("Clear", -307, 335);
+            check_center("消去", -307, 335);
+        }
+
+        // Adversarial collision, single-char guard, disabled-node skip & missing-target diagnostics
+        {
+            std::vector<cu::AxNodeInfo> adv;
+            cu::AxNodeInfo win;
+            win.role = "AXWindow";
+            win.title = "7 * 8";
+            win.has_bounds = true;
+            win.enabled = true;
+            win.screen_bounds = {0, 0, 400, 400};
+            adv.push_back(win);
+
+            cu::AxNodeInfo st;
+            st.role = "AXStaticText";
+            st.description = "7 * 8";
+            st.has_bounds = true;
+            st.enabled = true;
+            st.screen_bounds = {10, 10, 100, 30};
+            adv.push_back(st);
+
+            cu::AxNodeInfo dis;
+            dis.role = "AXButton";
+            dis.description = "7";
+            dis.automation_id = "SevenDisabled";
+            dis.has_bounds = true;
+            dis.enabled = false;
+            dis.screen_bounds = {20, 50, 40, 40};
+            adv.push_back(dis);
+
+            cu::AxNodeInfo num_lbl;
+            num_lbl.role = "AXButton";
+            num_lbl.description = "1920";
+            num_lbl.has_bounds = true;
+            num_lbl.enabled = true;
+            num_lbl.screen_bounds = {200, 50, 80, 30};
+            adv.push_back(num_lbl);
+
+            cu::AxNodeInfo btn7;
+            btn7.role = "AXButton";
+            btn7.description = "7";
+            btn7.automation_id = "SevenBtn";
+            btn7.has_bounds = true;
+            btn7.enabled = true;
+            btn7.screen_bounds = {80, 50, 40, 40};
+            adv.push_back(btn7);
+
+            cu::AxNodeInfo hit;
+            CHECK(cu::find_ax_target_node(adv, "7", hit));
+            CHECK(hit.automation_id == "SevenBtn");
+
+            std::vector<std::string> avail;
+            CHECK(!cu::find_ax_target_node(adv, "9", hit, &avail));
+            CHECK(!avail.empty());
+            CHECK(std::find(avail.begin(), avail.end(), "7") != avail.end());
+            CHECK(std::find(avail.begin(), avail.end(), "1920") != avail.end());
+        }
+
+        // Display auto-selection invariant (INV-D1) on real dual-monitor geometry
+        {
+            std::vector<cu::DisplayInfo> dual;
+            cu::DisplayInfo d0;
+            d0.index = 0; d0.logical_x = 0; d0.logical_y = 0; d0.logical_width = 3440; d0.logical_height = 1440;
+            cu::DisplayInfo d1;
+            d1.index = 1; d1.logical_x = -1512; d1.logical_y = 140; d1.logical_width = 1512; d1.logical_height = 982;
+            dual.push_back(d0);
+            dual.push_back(d1);
+            CHECK(cu::pick_display_for_screen_point(dual, 10, -5) == 0);
+            CHECK(cu::pick_display_for_screen_point(dual, 1720, 720) == 0);
+            CHECK(cu::pick_display_for_screen_point(dual, -532, 602) == 1);
+            CHECK(cu::pick_display_for_screen_point(dual, -395, 178) == 1);
+            CHECK(cu::pick_display_for_screen_point(dual, -1520, 200) == 1);
+        }
+
+        // /v1/models exposes supports_vision and WebUI collapses tool screenshots + checks vision
+        {
+            std::string vis_phuf = tmp_dir + "/vis_toy.phuf";
+            phollama::create_toy_phuf_model(vis_phuf, phollama::DType::F32, 4343);
+            phollama::ModelRegistry reg;
+            reg.register_model(vis_phuf, "toy");
+            phollama::ServerConfig scfg;
+            phollama::HttpServer srv(reg, scfg);
+            std::string resp = http_request_socketpair(
+                srv, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            CHECK(resp.find("200 OK") != std::string::npos);
+            CHECK(resp.find("\"supports_vision\":false") != std::string::npos ||
+                  resp.find("\"supports_vision\": false") != std::string::npos);
+
+            const std::string& html = phollama::webui_index_html();
+            CHECK(html.find("async function activeModelSupportsVision()") != std::string::npos);
+            CHECK(html.find("sImg.textContent = validImgs.length > 1") != std::string::npos);
+            CHECK(html.find("detImg.appendChild(imgWrap);") != std::string::npos);
+            CHECK(html.find("el.appendChild(imgWrap);") == std::string::npos);
+        }
+
+        // Live non-RunLoop OS backend test (never moves or focuses any user window)
+        {
+            cu::ComputerUseDriver ldrv;
+            auto st_res = ldrv.execute_tool("computer_inspect", phollama::JsonValue::parse(R"({"action":"status"})"));
+            CHECK(st_res.ok);
+            auto st_j = phollama::JsonValue::parse(st_res.content);
+            auto lw_res = ldrv.execute_tool("computer_inspect", phollama::JsonValue::parse(R"({"action":"list_windows"})"));
+            CHECK(lw_res.ok);
+            auto lw_j = phollama::JsonValue::parse(lw_res.content);
+            const auto& wins = lw_j.at_or_null("windows").as_array();
+            if (st_j.at_or_null("accessibility_granted").as_bool(false) && !wins.empty()) {
+                auto ax0 = ldrv.execute_tool("computer_inspect", phollama::JsonValue::parse(R"({"action":"ax_tree"})"));
+                CHECK(ax0.ok);
+                CHECK(phollama::JsonValue::parse(ax0.content).at_or_null("count").as_int(0) > 0);
+
+                int64_t wid0 = wins[0].at_or_null("window_id").as_int(0);
+                if (wid0 > 0) {
+                    phollama::JsonObject wargs;
+                    wargs["action"] = "ax_tree";
+                    wargs["window_id"] = wid0;
+                    auto axw = ldrv.execute_tool("computer_inspect", phollama::JsonValue(std::move(wargs)));
+                    CHECK(axw.ok);
+                    CHECK(phollama::JsonValue::parse(axw.content).at_or_null("count").as_int(0) > 0);
+                }
+            }
+        }
+
+        std::cout << "  [ComputerUse] PASS\n";
     }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";

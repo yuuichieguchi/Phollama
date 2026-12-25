@@ -1278,6 +1278,16 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       </div>
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:8px 0 6px">Browser Built-in Tools</div>
       <div id="browserToolsList"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:12px 0 6px">
+        <span style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)">Computer Use (Desktop GUI &amp; Accessibility)</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="cuCheckPermBtn" class="sm">Check OS Permissions</button>
+          <button id="cuEmergencyStopBtn" class="sm danger">Emergency Stop</button>
+          <button id="cuResumeBtn" class="sm">Resume</button>
+        </div>
+      </div>
+      <div id="cuStatusLine" style="font-size:12px;color:var(--muted);margin-bottom:6px">Opt-in native desktop control shared with MCP agents.</div>
+      <div id="computerUseToolsList"></div>
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Server Tools (Web Search/Fetch &amp; Local Workspace)</div>
       <div id="serverToolsList"></div>
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:12px 0 6px">Local Skills (SKILL.md)</div>
@@ -1547,7 +1557,86 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   ];
 
-  let toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
+  const DESKTOP_COMPUTER_TOOLS = [
+    {
+      name: 'computer_inspect',
+      display_name: 'Computer Inspect',
+      description: 'Read-only desktop inspection: call list_windows to find window pid/window_id, ax_tree(pid=...) to inspect controls and readouts, screenshot for visual state, status for permissions, or cursor_position.',
+      category: 'computer_use',
+      source: 'desktop',
+      requires_approval: false,
+      default_enabled: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {type: 'string', enum: ['status', 'screenshot', 'list_windows', 'ax_tree', 'cursor_position']},
+          display: {type: 'integer'},
+          max_image_dim: {type: 'integer'},
+          pid: {type: 'integer'},
+          window_id: {type: 'integer'},
+          max_depth: {type: 'integer'},
+          max_nodes: {type: 'integer'},
+          include_minimized: {type: 'boolean'},
+          request_permissions: {type: 'boolean'}
+        },
+        required: ['action']
+      }
+    },
+    {
+      name: 'computer',
+      display_name: 'Computer Control',
+      description: 'Native desktop GUI control. Prefer list_windows -> ax_tree(pid) -> computer(action="batch", pid=..., include_screenshot=false, actions=[...]) for multi-step flows (such as calculator clicks or focus_window + type). Use left_click with target (element label) or coordinate + coordinate_space="screen".',
+      category: 'computer_use',
+      source: 'desktop',
+      requires_approval: true,
+      default_enabled: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {type: 'string', enum: ['left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'mouse_move', 'left_mouse_down', 'left_mouse_up', 'left_click_drag', 'scroll', 'type', 'key', 'wait', 'focus_window', 'batch', 'resume', 'emergency_stop', 'screenshot', 'status', 'cursor_position', 'list_windows', 'ax_tree']},
+          coordinate: {type: 'array', items: {type: 'number'}},
+          start_coordinate: {type: 'array', items: {type: 'number'}},
+          x: {type: 'number'},
+          y: {type: 'number'},
+          start_x: {type: 'number'},
+          start_y: {type: 'number'},
+          coordinate_space: {type: 'string', enum: ['image', 'normalized_1000', 'screen']},
+          text: {type: 'string'},
+          key: {type: 'string'},
+          scroll_direction: {type: 'string', enum: ['up', 'down', 'left', 'right']},
+          scroll_amount: {type: 'integer'},
+          duration: {type: 'number'},
+          duration_ms: {type: 'integer'},
+          display: {type: 'integer'},
+          max_image_dim: {type: 'integer'},
+          include_screenshot: {type: 'boolean'},
+          settle_ms: {type: 'integer'},
+          window_id: {type: 'integer'},
+          pid: {type: 'integer'},
+          app_name: {type: 'string'},
+          title: {type: 'string'},
+          reason: {type: 'string'},
+          target: {type: 'string'},
+          actions: {type: 'array', items: {type: 'object'}},
+          step_delay_ms: {type: 'integer'}
+        },
+        required: ['action']
+      }
+    }
+  ];
+
+  function hasDesktopComputerUse() {
+    return !!(window.phollamaDesktop && window.phollamaDesktop.hasComputerUse);
+  }
+  const CU_HOTKEY_HINT = (typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || ''))
+    ? 'Cmd+Shift+Esc' : 'Ctrl+Alt+Esc';
+  window.phollamaOnComputerUseHalted = function(src) {
+    const el = $('cuStatusLine');
+    if (el) el.textContent = 'Emergency stop active (' + (src || CU_HOTKEY_HINT) + '). Click Resume to re-enable.';
+    if (typeof showToast === 'function') showToast('Computer Use halted (' + (src || CU_HOTKEY_HINT) + ')', 'err');
+  };
+
+  let toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 16, defaultApproval: 'ask', perTool: {}};
   let serverToolsData = {capabilities: {}, tools: [], mcp_servers: []};
   let serverToolsReady = null;
   let sessionApprovals = {};
@@ -1562,7 +1651,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         toolPrefs = {
           enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
           toolChoice: ['auto', 'required', 'none'].includes(raw.toolChoice) ? raw.toolChoice : 'auto',
-          maxSteps: Number.isFinite(raw.maxSteps) ? Math.min(20, Math.max(1, raw.maxSteps)) : 8,
+          maxSteps: Number.isFinite(raw.maxSteps) ? Math.min(40, Math.max(1, raw.maxSteps)) : 16,
           defaultApproval: raw.defaultApproval === 'auto' ? 'auto' : 'ask',
           perTool: (raw.perTool && typeof raw.perTool === 'object') ? raw.perTool : {}
         };
@@ -1621,6 +1710,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     BROWSER_TOOLS.forEach(t => {
       toolPrefs.perTool[t.name] = Object.assign({}, toolPrefs.perTool[t.name], {enabled: false});
     });
+    DESKTOP_COMPUTER_TOOLS.forEach(t => {
+      toolPrefs.perTool[t.name] = Object.assign({}, toolPrefs.perTool[t.name], {enabled: false});
+    });
     (serverToolsData.tools || []).forEach(t => {
       toolPrefs.perTool[t.name] = Object.assign({}, toolPrefs.perTool[t.name], {enabled: false});
     });
@@ -1669,9 +1761,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       apiTools.push({type: 'function', function: {name: t.name, description: t.description, parameters: t.parameters}});
     });
 
+    if (hasDesktopComputerUse()) {
+      DESKTOP_COMPUTER_TOOLS.forEach(t => {
+        const defPol = t.requires_approval ? toolPrefs.defaultApproval : 'auto';
+        const pref = getToolPref(t.name, t.default_enabled, defPol);
+        if (!pref.enabled) return;
+        counts.local++;
+        byName.set(t.name, {kind: 'desktop', def: t, policy: pref.policy});
+        apiTools.push({type: 'function', function: {name: t.name, description: t.description, parameters: t.parameters}});
+      });
+    }
+
     (serverToolsData.tools || []).forEach(t => {
       if (!t.enabled) return;
-      const defEnabled = true;
+      if (hasDesktopComputerUse() && t.category === 'computer_use') return;
+      const defEnabled = t.category === 'computer_use' ? false : true;
       const defPolicy = t.requires_approval ? toolPrefs.defaultApproval : 'auto';
       const pref = getToolPref(t.name, defEnabled, defPolicy);
       if (!pref.enabled) return;
@@ -2703,6 +2807,34 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           detOut.appendChild(pOut);
           el.appendChild(detOut);
         }
+        if (Array.isArray(m.images) && m.images.length) {
+          const validImgs = m.images.filter(im => im && im.data);
+          if (validImgs.length) {
+            const detImg = document.createElement('details');
+            detImg.className = 'tool-card';
+            const sImg = document.createElement('summary');
+            const first = validImgs[0];
+            sImg.textContent = validImgs.length > 1
+              ? ('Screenshots (' + validImgs.length + ')')
+              : ('Screenshot' + ((first.width && first.height) ? (' (' + first.width + '×' + first.height + ')') : ''));
+            detImg.appendChild(sImg);
+            const imgWrap = document.createElement('div');
+            imgWrap.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;padding:8px 10px 10px';
+            validImgs.forEach(im => {
+              const imgEl = document.createElement('img');
+              imgEl.src = 'data:' + (im.mime_type || 'image/png') + ';base64,' + im.data;
+              imgEl.alt = 'Tool screenshot';
+              imgEl.style.cssText = 'max-width:340px;max-height:220px;border-radius:8px;border:1px solid var(--border);cursor:zoom-in;display:block';
+              imgEl.onclick = () => {
+                const w = window.open('', '_blank');
+                if (w) w.document.write('<body style="margin:0;background:#121214;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="' + imgEl.src + '" style="max-width:100%;height:auto"></body>');
+              };
+              imgWrap.appendChild(imgEl);
+            });
+            detImg.appendChild(imgWrap);
+            el.appendChild(detImg);
+          }
+        }
         messagesEl.appendChild(el);
         return;
       }
@@ -2952,7 +3084,19 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   function buildApiMessages(th) {
     const msgs = [];
-    const sp = ($('sysPrompt').value || '').trim();
+    const cuActive = toolPrefs.enabled && (() => {
+      const {byName} = collectActiveTools();
+      return byName.has('computer') || byName.has('computer_inspect');
+    })();
+    const cuGuide = cuActive ? (
+      'Computer Use guide:\n' +
+      '- Inspect windows with computer_inspect(action="list_windows") and inspect controls/readouts with computer_inspect(action="ax_tree", pid=...) (or action="screenshot").\n' +
+      '- Execute multi-step GUI sequences reliably with computer(action="batch", pid=..., actions=[...]) or single actions (left_click with target or coordinate + coordinate_space="screen", focus_window, type, key).\n' +
+      '- For calculators or forms, clear prior state first (target="Clear" or "AC") and click buttons in exact infix order (for example Clear, 7, *, 8, =), then read ax_tree or a screenshot to verify the actual result before answering.\n' +
+      '- Before typing into another window, focus or click that window first (focus_window or left_click, then type).'
+    ) : '';
+    const spRaw = ($('sysPrompt').value || '').trim();
+    const sp = spRaw ? (cuGuide ? (spRaw + '\n\n' + cuGuide) : spRaw) : cuGuide;
     if (sp) msgs.push({role: 'system', content: sp});
     let lastUserIdx = -1;
     for (let i = th.messages.length - 1; i >= 0; i--) {
@@ -2971,6 +3115,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         }
       }
     };
+    const toolImgIndices = [];
+    th.messages.forEach((m, idx) => {
+      if (m.role === 'tool' && m.status !== 'pending_approval' && m.status !== 'running' && Array.isArray(m.images) && m.images.length) {
+        toolImgIndices.push(idx);
+      }
+    });
+    const keptToolImgSet = new Set(toolImgIndices.slice(-2));
     let stepInterjectNotes = [];
     th.messages.forEach((m, idx) => {
       if (m.role === 'user') {
@@ -3004,12 +3155,30 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         msgs.push(out);
       } else if (m.role === 'tool') {
         if (m.status === 'pending_approval' || m.status === 'running') return;
-        msgs.push({
-          role: 'tool',
-          tool_call_id: m.tool_call_id || 'call_0',
-          name: m.name || 'tool',
-          content: m.content || ''
-        });
+        const hasImgs = Array.isArray(m.images) && m.images.length > 0;
+        if (hasImgs && keptToolImgSet.has(idx)) {
+          const parts = [];
+          if (m.content) parts.push({type: 'text', text: m.content});
+          m.images.forEach(im => {
+            if (im && im.data) {
+              parts.push({type: 'image_url', image_url: {url: 'data:' + (im.mime_type || 'image/png') + ';base64,' + im.data}});
+            }
+          });
+          msgs.push({
+            role: 'tool',
+            tool_call_id: m.tool_call_id || 'call_0',
+            name: m.name || 'tool',
+            content: parts
+          });
+        } else {
+          const textContent = hasImgs ? ((m.content || '') + '\n[older screenshot omitted]') : (m.content || '');
+          msgs.push({
+            role: 'tool',
+            tool_call_id: m.tool_call_id || 'call_0',
+            name: m.name || 'tool',
+            content: textContent
+          });
+        }
       } else if (m.role === 'system' && m.content) {
         msgs.push({role: 'system', content: m.content});
       } else if (m.role === 'arena' && m.a && m.a.content) {
@@ -3222,6 +3391,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     throw new Error('Unknown browser tool: ' + name);
   }
 
+  async function activeModelSupportsVision() {
+    const checkId = async id => {
+      if (!id) return false;
+      let m = modelMetaMap[id];
+      if (!m || !m.loaded) {
+        await refreshModels();
+        m = modelMetaMap[id];
+      }
+      if (!m) return false;
+      if (typeof m.supports_vision === 'boolean') return m.supports_vision;
+      return !!(m.gguf && m.gguf.vision_enabled);
+    };
+    if (activeLiveFusion && Array.isArray(activeLiveFusion.models) && activeLiveFusion.models.length) {
+      for (const mid of activeLiveFusion.models) {
+        if (await checkId(mid)) return true;
+      }
+      return false;
+    }
+    return await checkId(modelSelect.value);
+  }
+
   async function executeSingleToolCall(tc, byName, th, aborter) {
     const fn = (tc && tc.function) ? tc.function : {};
     const toolName = fn.name || 'unknown';
@@ -3269,14 +3459,43 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           return;
         }
         if (ans.always) sessionApprovals[th.id].add(toolName);
+        if (toolName === 'computer') {
+          parsedArgs = Object.assign({}, parsedArgs, {user_approved: true});
+        }
         toolEntry.status = 'running';
         if (activeThreadId === th.id) renderMessages();
+      }
+
+      if (toolName === 'computer') {
+        const actLc = String(parsedArgs.action || '').toLowerCase();
+        if (actLc !== 'screenshot' && typeof parsedArgs.include_screenshot !== 'boolean') {
+          const hasVision = await activeModelSupportsVision();
+          if (!hasVision) {
+            parsedArgs = Object.assign({}, parsedArgs, {include_screenshot: false});
+          }
+        }
       }
 
       if (reg.kind === 'browser') {
         toolEntry.content = await runBrowserTool(toolName, parsedArgs, th);
         toolEntry.status = 'done';
         toolEntry.meta = Math.round(performance.now() - t0) + ' ms';
+        return;
+      }
+
+      if (reg.kind === 'desktop') {
+        const dres = await window.phollamaDesktop.computerUse(toolName, parsedArgs);
+        if (!dres || typeof dres !== 'object') {
+          toolEntry.status = 'error';
+          toolEntry.content = JSON.stringify({error: 'Desktop Computer Use bridge returned invalid response'});
+          return;
+        }
+        toolEntry.status = dres.ok ? 'done' : 'error';
+        toolEntry.content = dres.ok ? String(dres.content || '') : JSON.stringify({error: dres.error || 'Desktop action failed', output: dres.content || ''});
+        if (Array.isArray(dres.images) && dres.images.length) {
+          toolEntry.images = dres.images;
+        }
+        toolEntry.meta = (dres.duration_ms ? Math.round(dres.duration_ms) : Math.round(performance.now() - t0)) + ' ms';
         return;
       }
 
@@ -3295,6 +3514,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       }
       toolEntry.status = data.ok ? 'done' : 'error';
       toolEntry.content = data.ok ? String(data.content || '') : JSON.stringify({error: data.error || 'Tool failed', output: data.content || ''});
+      if (Array.isArray(data.images) && data.images.length) {
+        toolEntry.images = data.images;
+      }
       toolEntry.meta = (data.duration_ms ? Math.round(data.duration_ms) : Math.round(performance.now() - t0)) + ' ms' + (data.truncated ? ' · truncated' : '');
     } catch (e) {
       if (e.name === 'AbortError') throw e;
@@ -3404,7 +3626,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       } else {
         if (serverToolsReady) { try { await serverToolsReady; } catch (_) {} }
         const model = modelSelect.value || 'default';
-        const maxSteps = toolPrefs.enabled ? Math.min(20, Math.max(1, toolPrefs.maxSteps || 8)) : 1;
+        const maxSteps = toolPrefs.enabled ? Math.min(40, Math.max(1, toolPrefs.maxSteps || 16)) : 1;
         for (let step = 0; step < maxSteps; step++) {
           const apiMsgs = buildApiMessages(th);
           const {apiTools, byName} = collectActiveTools();
@@ -4421,7 +4643,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       ['Cline / Roo Code', 'Extension Settings -> OpenAI Compatible -> Base URL', `${base}/v1`],
       ['Aider', 'Run in a new terminal', `OPENAI_API_BASE="${base}/v1" OPENAI_API_KEY="${key}" aider --model openai/${model}`],
       ['OpenClaw', 'Run in a new terminal', `OPENAI_BASE_URL="${base}/v1" OPENAI_API_KEY="${key}" openclaw --model ${model}`],
-      ['Ollama Clients', 'Run in a new terminal', `export OLLAMA_HOST="${base}"`]
+      ['Ollama Clients', 'Run in a new terminal', `export OLLAMA_HOST="${base}"`],
+      ['Computer Use MCP Server', 'mcpServers JSON (Claude Code / Cursor / Codex)', '{\n  "mcpServers": {\n    "phollama-computer-use": {\n      "command": "/Applications/Phollama.app/Contents/MacOS/PhollamaDesktop",\n      "args": ["--mcp-computer-use"]\n    }\n  }\n}'],
+      ['Phollama MCP Server', 'mcpServers JSON (Server + Computer Use)', '{\n  "mcpServers": {\n    "phollama": {\n      "command": "Phollama",\n      "args": ["mcp-server", "--computer-use", "--url", "' + base + '"]\n    }\n  }\n}']
     ];
     const list = $('connectList');
     list.innerHTML = '';
@@ -5096,6 +5320,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     if (banner) {
       banner.textContent = 'Web: ' + (caps.web_tools ? 'on' : 'off') +
         ' · Local: ' + (caps.local_tools ? (caps.tools_workdir || 'on') + (caps.shell_tool ? ' (shell on)' : ' (shell off)') : 'off (--enable-local-tools)') +
+        ' · Computer Use: ' + (hasDesktopComputerUse() ? 'desktop-native' : (caps.computer_use ? 'server-on' : 'off')) +
         ' · MCP: ' + (caps.mcp ? (caps.mcp_stdio ? 'http+stdio' : 'http') : 'off');
     }
 )HTML";
@@ -5119,10 +5344,30 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       });
     }
 
+    const cuList = $('computerUseToolsList');
+    if (cuList) {
+      cuList.innerHTML = '';
+      const cuDefs = hasDesktopComputerUse()
+        ? DESKTOP_COMPUTER_TOOLS.map(t => Object.assign({}, t, {enabled: true, disabled_reason: ''}))
+        : (serverToolsData.tools || []).filter(t => t.category === 'computer_use');
+      cuDefs.forEach(t => {
+        const defPol = t.requires_approval ? toolPrefs.defaultApproval : 'auto';
+        const pref = getToolPref(t.name, false, defPol);
+        cuList.appendChild(makeToolRow({
+          name: t.name, category: 'computer_use',
+          badge: hasDesktopComputerUse() ? 'desktop' : 'server',
+          description: t.description || '',
+          enabled: pref.enabled, policy: pref.policy, disabled: !t.enabled,
+          disabledReason: t.enabled ? '' : (t.disabled_reason || ''),
+          onChange: patch => setToolPref(t.name, patch)
+        }));
+      });
+    }
+
     const sList = $('serverToolsList');
     if (sList) {
       sList.innerHTML = '';
-      (serverToolsData.tools || []).filter(t => t.source === 'builtin').forEach(t => {
+      (serverToolsData.tools || []).filter(t => t.source === 'builtin' && t.category !== 'computer_use').forEach(t => {
         const defEnabled = true;
         const defPolicy = t.requires_approval ? toolPrefs.defaultApproval : 'auto';
         const pref = getToolPref(t.name, defEnabled, defPolicy);
@@ -5212,10 +5457,53 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   $('closeToolsBtn').onclick = () => $('toolsModal').classList.remove('open');
   $('toolsModal').onclick = e => { if (e.target === $('toolsModal')) $('toolsModal').classList.remove('open'); };
   $('refreshToolsBtn').onclick = refreshServerTools;
+  const runCuControl = async (toolName, args) => {
+    const stLine = $('cuStatusLine');
+    try {
+      let res;
+      if (hasDesktopComputerUse()) {
+        res = await window.phollamaDesktop.computerUse(toolName, args);
+      } else {
+        const r = await fetch('/v1/tools/execute', {method: 'POST', headers: apiHeaders(), body: JSON.stringify({name: toolName, arguments: args})});
+        res = await r.json().catch(() => ({ok: false, error: 'HTTP ' + r.status}));
+      }
+      if (stLine) {
+        if (res && res.ok) {
+          let summary = 'OK';
+          try {
+            const parsed = JSON.parse(res.content || '{}');
+            if (parsed.os) {
+              summary = parsed.os + ' (' + (parsed.backend || '') + ') · Screen Recording: ' +
+                (parsed.screen_recording_granted ? 'yes' : 'no') + ' · Accessibility: ' +
+                (parsed.accessibility_granted ? 'yes' : 'no') + ' · Halted: ' +
+                (parsed.emergency_halted ? 'yes' : 'no') + ' · Hotkey: ' + (parsed.emergency_hotkey || CU_HOTKEY_HINT);
+            } else if (parsed.emergency_halted === true) {
+              summary = 'Emergency stop active. Click Resume to re-enable.';
+            } else if (parsed.emergency_halted === false) {
+              summary = 'Computer Use resumed.';
+            }
+          } catch (_) {
+            summary = String(res.content || 'OK').slice(0, 140);
+          }
+          stLine.textContent = summary;
+        } else {
+          stLine.textContent = (res && res.error) ? res.error : 'Unavailable (use PhollamaDesktop or --enable-computer-use).';
+        }
+      }
+    } catch (e) {
+      if (stLine) stLine.textContent = e && e.message ? e.message : String(e);
+    }
+  };
+  if ($('cuCheckPermBtn')) $('cuCheckPermBtn').onclick = () => runCuControl('computer_inspect', {action: 'status', request_permissions: true});
+  if ($('cuEmergencyStopBtn')) $('cuEmergencyStopBtn').onclick = () => {
+    if (hasDesktopComputerUse()) window.phollamaDesktop.emergencyStopComputerUse();
+    runCuControl('computer', {action: 'emergency_stop', reason: 'Emergency stop clicked in WebUI'});
+  };
+  if ($('cuResumeBtn')) $('cuResumeBtn').onclick = () => runCuControl('computer', {action: 'resume'});
   $('defaultApprovalSelect').onchange = e => { toolPrefs.defaultApproval = e.target.value === 'auto' ? 'auto' : 'ask'; saveToolState(); renderToolsModalLists(); };
   $('clearSessionApprovalsBtn').onclick = () => { sessionApprovals = {}; showToast('Cleared per-chat tool approvals.', 'ok'); };
   $('resetToolsCfgBtn').onclick = () => {
-    toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 8, defaultApproval: 'ask', perTool: {}};
+    toolPrefs = {enabled: true, toolChoice: 'auto', maxSteps: 16, defaultApproval: 'ask', perTool: {}};
     saveToolState();
     renderToolsModalLists();
     updateToolsHud();

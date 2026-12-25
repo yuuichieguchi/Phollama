@@ -1,4 +1,5 @@
 #include "phollama/tools.hpp"
+#include "phollama/computer_use.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1053,6 +1054,7 @@ bool ToolRuntime::is_speculatable_readonly_tool(const std::string& name) const {
     if (name == "read_file" || name == "list_dir" || name == "search_files") return cfg_.enable_local_tools;
     if (name == "web_fetch" || name == "web_search") return cfg_.enable_web_tools;
     if (name == "write_file" || name == "edit_file" || name == "run_shell") return false;
+    if (computer_use::is_computer_use_tool_name(name)) return false;
     return cfg_.enable_mcp && mcp_ && mcp_->is_read_only_tool(name);
 }
 
@@ -1580,6 +1582,37 @@ std::vector<ToolDefinition> ToolRuntime::build_builtin_definitions() const {
             {"command"});
         defs.push_back(std::move(d));
     }
+
+    const bool cu_ok = cfg_.enable_computer_use;
+    const std::string cu_reason = cu_ok
+                                      ? ""
+                                      : "Disabled on server (use PhollamaDesktop or pass --enable-computer-use)";
+    {
+        ToolDefinition d;
+        d.name = "computer_inspect";
+        d.display_name = "Computer Inspect";
+        d.description = "Read-only desktop inspection: call list_windows to find window pid/window_id, ax_tree(pid=...) to inspect controls and readouts, screenshot for visual state, status for permissions, or cursor_position.";
+        d.category = "computer_use";
+        d.source = "builtin";
+        d.requires_approval = false;
+        d.enabled = cu_ok;
+        d.disabled_reason = cu_reason;
+        d.parameters = computer_use::computer_inspect_parameters_schema();
+        defs.push_back(std::move(d));
+    }
+    {
+        ToolDefinition d;
+        d.name = "computer";
+        d.display_name = "Computer Control";
+        d.description = "Native desktop GUI control. Prefer list_windows -> ax_tree(pid) -> computer(action='batch', pid=..., include_screenshot=false, actions=[...]) for multi-step flows (such as calculator clicks or focus_window + type). Use left_click with target (element label) or coordinate + coordinate_space='screen'.";
+        d.category = "computer_use";
+        d.source = "builtin";
+        d.requires_approval = true;
+        d.enabled = cu_ok;
+        d.disabled_reason = cu_reason;
+        d.parameters = computer_use::computer_control_parameters_schema();
+        defs.push_back(std::move(d));
+    }
     return defs;
 }
 
@@ -1589,6 +1622,7 @@ JsonValue ToolRuntime::list_tools_json() const {
     caps["web_search_backend"] = cfg_.web_search_url.empty() ? "duckduckgo_html" : "custom_searxng";
     caps["local_tools"] = cfg_.enable_local_tools;
     caps["shell_tool"] = (cfg_.enable_local_tools && cfg_.enable_shell_tool);
+    caps["computer_use"] = cfg_.enable_computer_use;
     caps["tools_workdir"] = cfg_.enable_local_tools ? cfg_.tools_workdir : "";
     caps["mcp"] = cfg_.enable_mcp;
     caps["mcp_stdio"] = (cfg_.enable_mcp && cfg_.enable_mcp_stdio);
@@ -1782,6 +1816,7 @@ ToolExecutionResult ToolRuntime::dispatch_tool_object(const std::string& name, c
         else if (name == "read_file" || name == "list_dir" || name == "search_files") cat = "local_read";
         else if (name == "write_file" || name == "edit_file") cat = "local_write";
         else if (name == "run_shell") cat = "local_exec";
+        else if (computer_use::is_computer_use_tool_name(name)) cat = "computer_use";
         else if (cfg_.enable_mcp && mcp_->has_tool(name)) cat = "mcp";
 
         bool approved = false;
@@ -1805,10 +1840,37 @@ ToolExecutionResult ToolRuntime::dispatch_tool_object(const std::string& name, c
     if (name == "write_file") return exec_write_file(args);
     if (name == "edit_file") return exec_edit_file(args);
     if (name == "run_shell") return exec_run_shell(args);
+    if (computer_use::is_computer_use_tool_name(name)) {
+        if (!cfg_.enable_computer_use) {
+            return {false, "", "Computer Use is disabled on server (use PhollamaDesktop or pass --enable-computer-use)", 403, elapsed(), false};
+        }
+        auto cu = computer_use::shared_computer_use_driver().execute_tool(name, JsonValue(args));
+        ToolExecutionResult out;
+        out.ok = cu.ok;
+        out.content = std::move(cu.content);
+        out.error = std::move(cu.error);
+        out.http_status = 200;
+        out.duration_ms = cu.duration_ms;
+        out.truncated = false;
+        for (auto& img : cu.images) {
+            out.images.push_back({std::move(img.mime_type), std::move(img.data_base64)});
+        }
+        return out;
+    }
 
     if (cfg_.enable_mcp && mcp_->has_tool(name)) {
         auto r = mcp_->call_tool(name, args);
-        return {r.ok, std::move(r.content), std::move(r.error), 200, r.duration_ms, r.truncated};
+        ToolExecutionResult out;
+        out.ok = r.ok;
+        out.content = std::move(r.content);
+        out.error = std::move(r.error);
+        out.http_status = 200;
+        out.duration_ms = r.duration_ms;
+        out.truncated = r.truncated;
+        for (auto& img : r.images) {
+            out.images.push_back({std::move(img.mime_type), std::move(img.data_base64)});
+        }
+        return out;
     }
 
     return {false, "", "Unknown tool: " + name, 404, elapsed(), false};

@@ -1,6 +1,7 @@
 #include "phollama/server.hpp"
 #include "phollama/catalog.hpp"
 #include "phollama/code_verifier.hpp"
+#include "phollama/computer_use.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/image_gen.hpp"
@@ -644,7 +645,7 @@ std::string extract_message_text_and_media(const JsonValue& content_val,
                 std::string ptype = part.at_or_null("type").as_string();
                 if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
                     out += part.at_or_null("text").as_string();
-                } else if (ptype == "image_url" && media_out) {
+                } else if ((ptype == "image_url" || ptype == "input_image") && media_out) {
                     const auto& iu = part.at_or_null("image_url");
                     std::string url = iu.is_object() ? iu.at_or_null("url").as_string()
                                                      : (iu.is_string() ? iu.as_string() : "");
@@ -673,6 +674,39 @@ std::string extract_message_text_and_media(const JsonValue& content_val,
 
 std::string extract_message_text(const JsonValue& content_val) {
     return extract_message_text_and_media(content_val, nullptr);
+}
+
+void strip_tool_only_media_if_no_vision(std::vector<ChatMessage>& messages, bool supports_vision) {
+    if (supports_vision) return;
+    bool has_non_tool_media = false;
+    bool has_tool_media = false;
+    for (const auto& cm : messages) {
+        if (!cm.media.empty()) {
+            if (cm.role == "tool") has_tool_media = true;
+            else has_non_tool_media = true;
+        }
+    }
+    if (!has_tool_media || has_non_tool_media) return;
+    constexpr std::string_view kMarker = "<__media__>";
+    constexpr std::string_view kNote =
+        "[screenshot captured; active model has no vision projector, inspect UI via computer_inspect ax_tree/list_windows]";
+    for (auto& cm : messages) {
+        if (cm.role != "tool" || cm.media.empty()) continue;
+        cm.media.clear();
+        size_t pos = 0;
+        while ((pos = cm.content.find(kMarker, pos)) != std::string::npos) {
+            cm.content.replace(pos, kMarker.size(), kNote);
+            pos += kNote.size();
+        }
+    }
+}
+
+std::vector<MediaAttachment> collect_all_media(const std::vector<ChatMessage>& messages) {
+    std::vector<MediaAttachment> out;
+    for (const auto& cm : messages) {
+        for (const auto& ma : cm.media) out.push_back(ma);
+    }
+    return out;
 }
 
 int32_t compaction_effort_to_budget(const std::string& effort) {
@@ -953,6 +987,7 @@ JsonObject make_model_entry_json(const RegisteredModelInfo& info) {
     ds_obj["presence_penalty"] = static_cast<double>(ds.presence_penalty);
     ds_obj["frequency_penalty"] = static_cast<double>(ds.frequency_penalty);
     model_entry["default_sampling"] = std::move(ds_obj);
+    model_entry["supports_vision"] = info.meta.supports_vision;
     model_entry["loaded"] = info.loaded;
     auto fit = info.meta.extra_details.find("fusion");
     if (fit != info.meta.extra_details.end()) {
@@ -1387,6 +1422,7 @@ void prepare_prompt_for_thinking(std::string& prompt_str,
         if ((sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) &&
             ends_with_chatml_ass &&
             engine != nullptr &&
+            engine->metadata().chat_template_has_think &&
             engine->tokenize("<think></think>", false).size() == 2) {
             prompt_str += "<think>\n\n</think>\n\n";
         }
@@ -2335,11 +2371,17 @@ void parse_anthropic_request_payload(const JsonValue& body_json,
                     flush_user_text();
                     std::string tool_use_id = blk.at_or_null("tool_use_id").as_string();
                     const JsonValue& tr_content = blk.at_or_null("content");
-                    std::string tr_text = tr_content.is_null() ? "" : extract_message_text(tr_content);
+                    std::vector<MediaAttachment> tr_media;
+                    std::string tr_text = tr_content.is_null() ? "" : extract_message_text_and_media(tr_content, &tr_media);
                     if (tr_text.empty() && tr_content.is_object()) {
                         tr_text = tr_content.dump();
                     }
-                    messages_out.push_back({"tool", std::move(tr_text), std::move(tool_use_id), {}});
+                    ChatMessage tr_cm;
+                    tr_cm.role = "tool";
+                    tr_cm.content = std::move(tr_text);
+                    tr_cm.tool_call_id = std::move(tool_use_id);
+                    tr_cm.media = std::move(tr_media);
+                    messages_out.push_back(std::move(tr_cm));
                     emitted_any_for_turn = true;
                 }
             }
@@ -2391,16 +2433,77 @@ void parse_openai_responses_payload(const JsonValue& body_json,
                 cm.role = "assistant";
                 cm.tool_calls.emplace_back(std::move(tc));
                 messages_out.push_back(std::move(cm));
-            } else if (itype == "function_call_output") {
+            } else if (itype == "computer_call") {
+                JsonObject fn;
+                fn["name"] = "computer";
+                const JsonValue& act = item.at_or_null("action");
+                fn["arguments"] = act.is_string() ? act.as_string() : (act.is_object() ? act.dump() : "{}");
+
+                JsonObject tc;
+                tc["id"] = item.at_or_null("call_id").as_string_or(item.at_or_null("id").as_string_or("call_0"));
+                tc["type"] = "function";
+                tc["function"] = std::move(fn);
+
+                ChatMessage cm;
+                cm.role = "assistant";
+                cm.tool_calls.emplace_back(std::move(tc));
+                messages_out.push_back(std::move(cm));
+            } else if (itype == "function_call_output" || itype == "computer_call_output") {
                 std::string call_id = item.at_or_null("call_id").as_string();
                 const JsonValue& out_v = item.at_or_null("output");
-                std::string out_txt = out_v.is_string() ? out_v.as_string() : out_v.dump();
-                messages_out.push_back({"tool", std::move(out_txt), std::move(call_id), {}});
+                std::vector<MediaAttachment> out_media;
+                std::string out_txt;
+                if (out_v.is_string()) {
+                    out_txt = out_v.as_string();
+                } else if (out_v.is_array()) {
+                    out_txt = extract_message_text_and_media(out_v, &out_media);
+                } else if (out_v.is_object()) {
+                    std::string otype = out_v.at_or_null("type").as_string();
+                    if (otype == "input_image" || otype == "computer_screenshot" || otype == "image_url") {
+                        std::string url = out_v.at_or_null("image_url").is_object()
+                                              ? out_v.at_or_null("image_url").at_or_null("url").as_string()
+                                              : out_v.at_or_null("image_url").as_string();
+                        MediaAttachment ma;
+                        if (parse_data_uri_media(url, ma)) {
+                            out_media.push_back(std::move(ma));
+                            out_txt = "<__media__>";
+                        } else {
+                            out_txt = out_v.dump();
+                        }
+                    } else {
+                        out_txt = out_v.dump();
+                    }
+                } else {
+                    out_txt = out_v.dump();
+                }
+                ChatMessage cm;
+                cm.role = "tool";
+                cm.content = std::move(out_txt);
+                cm.tool_call_id = std::move(call_id);
+                cm.media = std::move(out_media);
+                messages_out.push_back(std::move(cm));
             } else if (itype == "message" || item.contains("role")) {
                 std::string role = item.at_or_null("role").as_string_or("user");
                 if (role == "developer") role = "system";
-                std::string txt = extract_message_text(item.at_or_null("content"));
-                messages_out.push_back({std::move(role), std::move(txt), "", {}});
+                std::vector<MediaAttachment> msg_media;
+                std::string txt = extract_message_text_and_media(item.at_or_null("content"), &msg_media);
+                ChatMessage cm;
+                cm.role = std::move(role);
+                cm.content = std::move(txt);
+                cm.media = std::move(msg_media);
+                messages_out.push_back(std::move(cm));
+            } else if (itype == "input_image" || itype == "image_url") {
+                std::string url = item.at_or_null("image_url").is_object()
+                                      ? item.at_or_null("image_url").at_or_null("url").as_string()
+                                      : item.at_or_null("image_url").as_string();
+                MediaAttachment ma;
+                if (parse_data_uri_media(url, ma)) {
+                    ChatMessage cm;
+                    cm.role = "user";
+                    cm.content = "<__media__>";
+                    cm.media.push_back(std::move(ma));
+                    messages_out.push_back(std::move(cm));
+                }
             } else if (itype == "input_text" || itype == "text") {
                 messages_out.push_back({"user", item.at_or_null("text").as_string(), "", {}});
             }
@@ -5459,6 +5562,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             resp["error"] = std::move(tres.error);
             resp["duration_ms"] = tres.duration_ms;
             resp["truncated"] = tres.truncated;
+            if (!tres.images.empty()) {
+                JsonArray imgs_arr;
+                for (const auto& img : tres.images) {
+                    JsonObject io;
+                    io["mime_type"] = img.mime_type;
+                    io["data"] = img.data_base64;
+                    imgs_arr.emplace_back(std::move(io));
+                }
+                resp["images"] = std::move(imgs_arr);
+            }
             send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
@@ -6002,6 +6115,8 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
+            strip_tool_only_media_if_no_vision(messages, engine->supports_vision());
+            const std::vector<MediaAttachment> anth_media = collect_all_media(messages);
             const bool is_orch = engine->uses_chat_orchestration();
             std::string prompt_str;
             std::vector<uint32_t> prompt_ids;
@@ -6041,10 +6156,6 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    std::vector<MediaAttachment> anth_media;
-                    for (const auto& cm : messages) {
-                        for (const auto& ma : cm.media) anth_media.push_back(ma);
-                    }
                     gen = !anth_media.empty()
                               ? engine->generate_multimodal(prompt_str, anth_media, sp)
                               : (is_orch
@@ -6339,15 +6450,22 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             };
             GenerationResult gen;
             try {
-                gen = is_orch
-                          ? run_chat_engine_watched(
-                                *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
-                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                anth_stream_cb)
-                          : run_engine_watched(
-                                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                anth_stream_cb);
+                if (!anth_media.empty()) {
+                    ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, &sse_write_mtx, &first_token_seen, true);
+                    gen = engine->generate_multimodal(prompt_str, anth_media, sp, anth_stream_cb);
+                    mm_watcher.stop();
+                    if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
+                } else if (is_orch) {
+                    gen = run_chat_engine_watched(
+                        *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                        &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                        anth_stream_cb);
+                } else {
+                    gen = run_engine_watched(
+                        *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                        &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                        anth_stream_cb);
+                }
             } catch (const std::exception& e) {
                 JsonObject err_inner;
                 err_inner["type"] = "api_error";
@@ -6497,6 +6615,8 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             bool stream = body_json.at_or_null("stream").as_bool(false);
+            strip_tool_only_media_if_no_vision(messages, engine->supports_vision());
+            const std::vector<MediaAttachment> resp_media = collect_all_media(messages);
             const bool is_orch = engine->uses_chat_orchestration();
             std::string prompt_str;
             std::vector<uint32_t> prompt_ids;
@@ -6615,9 +6735,17 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 GenerationResult gen;
                 bool req_cancelled = false;
                 try {
-                    gen = is_orch
-                              ? run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled)
-                              : run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    if (!resp_media.empty()) {
+                        if (!sp.cancel_flag) sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                        ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, nullptr, nullptr, false);
+                        gen = engine->generate_multimodal(prompt_str, resp_media, sp);
+                        mm_watcher.stop();
+                        if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
+                    } else if (is_orch) {
+                        gen = run_chat_engine_watched(*engine, messages, tools, sp, in_fd, out_fd, &req_cancelled);
+                    } else {
+                        gen = run_engine_watched(*engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled);
+                    }
                 } catch (const std::exception& e) {
                     record_request_telemetry(req.method, req.path, mmeta.model_name, 400,
                                              GenerationStats{}, elapsed_ms(), "error", e.what());
@@ -6850,15 +6978,22 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             };
             GenerationResult gen;
             try {
-                gen = is_orch
-                          ? run_chat_engine_watched(
-                                *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
-                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                resp_stream_cb)
-                          : run_engine_watched(
-                                *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
-                                &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
-                                resp_stream_cb);
+                if (!resp_media.empty()) {
+                    ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, &sse_write_mtx, &first_token_seen, true);
+                    gen = engine->generate_multimodal(prompt_str, resp_media, sp, resp_stream_cb);
+                    mm_watcher.stop();
+                    if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
+                } else if (is_orch) {
+                    gen = run_chat_engine_watched(
+                        *engine, messages, tools, sp, in_fd, out_fd, &req_cancelled,
+                        &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                        resp_stream_cb);
+                } else {
+                    gen = run_engine_watched(
+                        *engine, prompt_ids, sp, in_fd, out_fd, &req_cancelled,
+                        &sse_write_mtx, &first_token_seen, /*sse_keepalive=*/true,
+                        resp_stream_cb);
+                }
             } catch (const std::exception& e) {
                 JsonObject err_ev;
                 err_ev["code"] = "server_error";
@@ -7285,7 +7420,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 }
                 messages.push_back(std::move(cm));
             }
-            const bool has_media = !collected_media.empty();
+            strip_tool_only_media_if_no_vision(messages, engine->supports_vision());
+            const std::vector<MediaAttachment> chat_media = collect_all_media(messages);
+            const bool has_media = !chat_media.empty();
             const bool use_skills = body_json.at_or_null("x_enable_skills").as_bool(cfg_.auto_skills);
             if (use_skills && skill_catalog_.size() > 0 && !last_user_query.empty()) {
                 auto matched_skills = skill_catalog_.match(last_user_query, 3);
@@ -7326,6 +7463,9 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                                            .as_bool(true);
 
             const bool is_orch = engine->uses_chat_orchestration();
+            if (cfg_.enable_computer_use && !messages.empty() && messages.back().role == "user") {
+                computer_use::shared_computer_use_driver().reset_turn_cursor_baseline();
+            }
             const bool req_auto_compact = body_json.at_or_null("x_auto_compact").as_bool(cfg_.auto_compact);
             const std::string req_compact_effort =
                 body_json.at_or_null("x_compaction_reasoning_effort").as_string_or(cfg_.compaction_reasoning_effort);
@@ -7571,7 +7711,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     if (has_media) {
                         if (!sp.cancel_flag) sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
                         ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, nullptr, nullptr, false);
-                        gen = engine->generate_multimodal(prompt_str, collected_media, sp);
+                        gen = engine->generate_multimodal(prompt_str, chat_media, sp);
                         mm_watcher.stop();
                         if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
                     } else if (is_orch) {
@@ -7770,7 +7910,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             try {
                 if (has_media) {
                     ClientDisconnectWatcher mm_watcher(in_fd, out_fd, sp.cancel_flag, &sse_write_mtx, &first_token_seen, true);
-                    gen = engine->generate_multimodal(prompt_str, collected_media, sp, openai_stream_cb);
+                    gen = engine->generate_multimodal(prompt_str, chat_media, sp, openai_stream_cb);
                     mm_watcher.stop();
                     if (sp.cancel_flag->load(std::memory_order_acquire)) req_cancelled = true;
                 } else if (is_orch) {

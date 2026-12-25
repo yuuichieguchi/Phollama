@@ -457,6 +457,9 @@ bool ModelRegistry::get_model_info(const std::string& requested_model, Registere
     out.path = e.path;
     out.meta = e.meta;
     out.loaded = static_cast<bool>(e.engine);
+    if (e.engine) {
+        out.meta.supports_vision = e.engine->supports_vision();
+    }
     out.evictable = e.evictable;
     out.last_used_tick = e.last_used_tick;
     return true;
@@ -472,6 +475,9 @@ std::vector<RegisteredModelInfo> ModelRegistry::list_models() const {
         info.path = e.path;
         info.meta = e.meta;
         info.loaded = static_cast<bool>(e.engine);
+        if (e.engine) {
+            info.meta.supports_vision = e.engine->supports_vision();
+        }
         info.evictable = e.evictable;
         info.last_used_tick = e.last_used_tick;
         out.push_back(std::move(info));

@@ -24,7 +24,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 - **无交换运行超出内存容量的大型 MoE 模型**：结合 Direct-I/O 专家缓存、锁页异步 PCIe DMA、加载时混合精度量化与跨重启保留的持久化磁盘 KV 缓存，可在 16 至 32 GB Mac 与 12 至 24 GB 独立显卡上流畅运行 30B 至 475B+ MoE 模型（[模型与内存设置](docs/zh-CN/model-settings.md)）。
 - **零转换直接加载 GGUF、SafeTensors、MLX 4-bit 与 Ollama 模型库**：无需生成重复转换文件即可原位加载现有权重与内置视觉模块，原生支持 DFlash-2 / MTP 无损投机解码与[多模型融合（Model Fusion）](docs/zh-CN/model-fusion.md)。
-- **单文件 C++20 可执行程序 + 原生桌面应用，专为编程代理打造**：内置 Web UI、轻量级原生桌面端（macOS / Linux / Windows）、终端 TUI/对话、MCP 客户端与服务端，以及兼容 OpenAI / Anthropic / Ollama 的 HTTP API，支持工作区文件实体约束编辑、`<think>` 期间实时介入与零拷贝 KV 分支（[使用方法](docs/zh-CN/usage.md)、[编程工具配置](docs/CODING_AGENTS.md)）。
+- **单文件 C++20 可执行程序 + 原生桌面应用，专为编程代理打造**: 内置 Web UI、轻量级原生桌面端（macOS / Linux / Windows）、跨平台 **Computer Use**（桌面 UI 与外部 MCP 客户端共用同一原生 OS 驱动: `PhollamaDesktop --mcp-computer-use` / `Phollama mcp-server --computer-use`）、终端 TUI/对话、MCP 客户端与服务端，以及兼容 OpenAI / Anthropic / Ollama 的 HTTP API，支持工作区文件实体约束编辑、`<think>` 期间实时介入与零拷贝 KV 分支（[使用方法](docs/zh-CN/usage.md)、[编程工具配置](docs/CODING_AGENTS.md)）。
 - **经实机验证的吞吐性能与严格内存控制**：在 **Apple M1 Pro 32GB + 外置 USB SSD（`/Volumes/SP_SSD_1TB`）+ 本地 NVMe 缓存**的冷启动 3 轮对话实测中（`serve --tui` + `chat`，对比 `Magnitude 0.3.50`），Phollama `v0.17.0` 解码速度达到 `Magnitude 0.3.50` 的 **1.42x 至 2.46x**（43.9 GB `Qwen4-35B-A3B-NVFP4` + `DFlash2` 达 **`22.09 tok/s`**、17.1 GB `Nemotron-30B` MXFP4 GGUF 达 **`32.50 tok/s`**、17.8 GB MLX 4-bit SafeTensors 达 **`45.29 tok/s`**），并在 16 GiB 内存上限下将 RSS 严格控制在 **`7.28 至 10.33 GiB`**（`Swap +0`）（[基准测试指南](docs/BENCHMARKS.md)）。
 
 ## 安装

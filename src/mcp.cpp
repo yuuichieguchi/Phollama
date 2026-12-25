@@ -100,9 +100,14 @@ bool starts_with_ci(std::string_view s, std::string_view prefix) {
     return true;
 }
 
-std::string format_mcp_tool_content(const JsonValue& result_val, bool& is_error_out, size_t max_bytes, bool& truncated) {
+std::string format_mcp_tool_content(const JsonValue& result_val,
+                                    bool& is_error_out,
+                                    size_t max_bytes,
+                                    bool& truncated,
+                                    std::vector<McpManager::McpImageContent>* images_out = nullptr) {
     is_error_out = false;
     truncated = false;
+    if (images_out) images_out->clear();
     if (!result_val.is_object()) {
         std::string dumped = result_val.dump();
         if (dumped.size() > max_bytes) {
@@ -124,9 +129,12 @@ std::string format_mcp_tool_content(const JsonValue& result_val, bool& is_error_
             if (type == "text") {
                 oss << block.at_or_null("text").as_string();
             } else if (type == "image") {
-                std::string mime = block.at_or_null("mimeType").as_string_or("image/*");
-                size_t sz = block.at_or_null("data").as_string().size();
-                oss << "[image: " << mime << ", base64_len=" << sz << "]";
+                std::string mime = block.at_or_null("mimeType").as_string_or("image/png");
+                const std::string& b64 = block.at_or_null("data").as_string();
+                if (images_out && !b64.empty()) {
+                    images_out->push_back({mime, b64});
+                }
+                oss << "[image: " << mime << ", base64_len=" << b64.size() << "]";
             } else if (type == "resource") {
                 const JsonValue& res = block.at_or_null("resource");
                 std::string uri = res.at_or_null("uri").as_string();
@@ -1022,8 +1030,9 @@ McpManager::CallResult McpManager::call_tool(const std::string& exposed_name, co
 
         bool is_err = false;
         bool truncated = false;
-        std::string txt = format_mcp_tool_content(res, is_err, max_output_bytes_, truncated);
-        return {!is_err, txt, is_err ? txt : "", elapsed(), truncated};
+        std::vector<McpImageContent> images;
+        std::string txt = format_mcp_tool_content(res, is_err, max_output_bytes_, truncated, &images);
+        return {!is_err, txt, is_err ? txt : "", elapsed(), truncated, std::move(images)};
     } catch (const std::exception& e) {
         return {false, "", e.what(), elapsed(), false};
     }

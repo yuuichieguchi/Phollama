@@ -1,6 +1,7 @@
 #include "phollama/mcp_server.hpp"
 
 #include "phollama/catalog.hpp"
+#include "phollama/computer_use.hpp"
 #include "phollama/daemon.hpp"
 #include "phollama/engine.hpp"
 #include "phollama/planner.hpp"
@@ -245,14 +246,31 @@ bool handle_mcp_jsonrpc_message(const JsonValue& req,
         return reply_result(JsonValue(JsonObject{}));
     }
     if (method == "tools/list") {
+        JsonArray tools;
+        if (!cfg.computer_use_only) {
+            tools = build_mcp_tools_list();
+        }
+        if (cfg.enable_computer_use || cfg.computer_use_only) {
+            JsonArray cu = computer_use::build_computer_use_mcp_tools_list();
+            for (auto& t : cu) tools.emplace_back(std::move(t));
+        }
         JsonObject res;
-        res["tools"] = build_mcp_tools_list();
+        res["tools"] = std::move(tools);
         return reply_result(JsonValue(std::move(res)));
     }
     if (method == "tools/call") {
         const JsonValue& params = req.at_or_null("params");
         const std::string tname = params.at_or_null("name").as_string();
         const JsonValue& args = params.at_or_null("arguments");
+
+        if ((cfg.enable_computer_use || cfg.computer_use_only) &&
+            computer_use::is_computer_use_tool_name(tname)) {
+            return reply_result(computer_use::execute_computer_use_mcp_call(
+                computer_use::shared_computer_use_driver(), tname, args));
+        }
+        if (cfg.computer_use_only) {
+            return reply_error(-32601, "Unknown tool: " + tname);
+        }
 
         if (tname == "phollama_doctor") {
             auto hw = detect_hardware(cfg.models_dir);
@@ -384,8 +402,13 @@ int run_mcp_server_cli(int argc, char** argv) {
             cfg.api_key = argv[++i];
         } else if (arg == "--models-dir" && i + 1 < argc) {
             cfg.models_dir = argv[++i];
+        } else if (arg == "--computer-use") {
+            cfg.enable_computer_use = true;
+        } else if (arg == "--computer-use-only") {
+            cfg.enable_computer_use = true;
+            cfg.computer_use_only = true;
         } else if (arg == "-h" || arg == "--help") {
-            std::cout << "Usage: Phollama mcp-server [--url http://127.0.0.1:11435] [--api-key <token>] [--models-dir <dir>]\n";
+            std::cout << "Usage: Phollama mcp-server [--url http://127.0.0.1:11435] [--api-key <token>] [--models-dir <dir>] [--computer-use] [--computer-use-only]\n";
             return 0;
         }
     }

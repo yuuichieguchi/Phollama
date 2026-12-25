@@ -49,6 +49,8 @@ public:
 
 const ModelChatProfile& get_model_chat_profile(std::string_view arch);
 
+bool chat_template_supports_thinking_prompt(std::string_view chat_template);
+
 std::string build_tool_preamble_for_format(const JsonArray& tools, ToolCallFormat format);
 std::string format_assistant_tool_calls_for_format(const JsonArray& tool_calls, ToolCallFormat format);
 

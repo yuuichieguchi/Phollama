@@ -1,13 +1,17 @@
 #include "server_launcher.hpp"
+#include "phollama/computer_use.hpp"
+#include "phollama/json.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 #if defined(PHOLLAMA_HAS_WEBVIEW2)
 #include <wrl.h>
@@ -138,6 +142,9 @@ ComPtr<ICoreWebView2Controller> g_controller;
 ComPtr<ICoreWebView2> g_webview;
 #endif
 
+constexpr int kEmergencyHotkeyId = 0x5048;
+constexpr UINT WM_PHOLLAMA_BRIDGE_REPLY = WM_APP + 1;
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
 #if defined(PHOLLAMA_HAS_WEBVIEW2)
@@ -148,8 +155,32 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_controller->put_Bounds(bounds);
             }
             break;
+        case WM_PHOLLAMA_BRIDGE_REPLY: {
+            std::wstring* payload = reinterpret_cast<std::wstring*>(lp);
+            if (payload) {
+                if (g_webview) {
+                    g_webview->PostWebMessageAsString(payload->c_str());
+                }
+                delete payload;
+            }
+            return 0;
+        }
 #endif
+        case WM_HOTKEY:
+            if (wp == kEmergencyHotkeyId) {
+                phollama::computer_use::shared_computer_use_driver().trigger_emergency_stop(
+                    "Emergency stop triggered via Ctrl+Alt+Esc");
+#if defined(PHOLLAMA_HAS_WEBVIEW2)
+                if (g_webview) {
+                    g_webview->ExecuteScript(
+                        L"if(window.phollamaOnComputerUseHalted)window.phollamaOnComputerUseHalted('Ctrl+Alt+Esc');",
+                        nullptr);
+                }
+#endif
+            }
+            return 0;
         case WM_DESTROY:
+            UnregisterHotKey(hwnd, kEmergencyHotkeyId);
             g_launcher.stop();
             PostQuitMessage(0);
             return 0;
@@ -164,6 +195,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
     if (cmdLine && std::strstr(cmdLine, "--smoke-test") != nullptr) {
         return phollama_desktop::ServerLauncher::run_smoke_test();
+    }
+    if (cmdLine && std::strstr(cmdLine, "--mcp-computer-use") != nullptr) {
+        return phollama::computer_use::run_computer_use_mcp_stdio(__argc, __argv);
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -187,6 +221,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
     HWND hwnd = CreateWindowExW(0, cls_name, L"Phollama", WS_OVERLAPPEDWINDOW,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
                                 nullptr, nullptr, hInst, nullptr);
+    RegisterHotKey(hwnd, kEmergencyHotkeyId, MOD_CONTROL | MOD_ALT, VK_ESCAPE);
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
@@ -231,6 +266,53 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
                                                                     ",\"value\":" + (picked.empty() ? "null" : json_escape_win(picked)) + "}";
                                                 std::wstring wreply = utf8_to_wide(reply);
                                                 sender->PostWebMessageAsString(wreply.c_str());
+                                            } else if (action == "computerUse") {
+                                                std::string id;
+                                                std::string tname;
+                                                std::string args_json = "{}";
+                                                try {
+                                                    phollama::JsonValue mv = phollama::JsonValue::parse(msg);
+                                                    id = mv.at_or_null("id").as_string();
+                                                    tname = mv.at_or_null("name").as_string();
+                                                    args_json = mv.at_or_null("argsJson").as_string_or("{}");
+                                                } catch (...) {
+                                                    id = extract_json_string_field(msg, "id");
+                                                    tname = extract_json_string_field(msg, "name");
+                                                }
+                                                std::thread([hwnd, id, tname, args_json]() {
+                                                    phollama::JsonValue parsed;
+                                                    try {
+                                                        parsed = phollama::JsonValue::parse(args_json);
+                                                    } catch (...) {
+                                                        parsed = phollama::JsonValue(phollama::JsonObject{});
+                                                    }
+                                                    auto res = phollama::computer_use::shared_computer_use_driver().execute_tool(tname, parsed);
+                                                    phollama::JsonObject ro;
+                                                    ro["ok"] = res.ok;
+                                                    ro["content"] = res.content;
+                                                    ro["error"] = res.error;
+                                                    ro["duration_ms"] = res.duration_ms;
+                                                    if (!res.images.empty()) {
+                                                        phollama::JsonArray imgs;
+                                                        for (const auto& im : res.images) {
+                                                            phollama::JsonObject io;
+                                                            io["mime_type"] = im.mime_type;
+                                                            io["data"] = im.data_base64;
+                                                            io["width"] = static_cast<int64_t>(im.width);
+                                                            io["height"] = static_cast<int64_t>(im.height);
+                                                            imgs.emplace_back(std::move(io));
+                                                        }
+                                                        ro["images"] = std::move(imgs);
+                                                    }
+                                                    phollama::JsonObject wrap;
+                                                    wrap["id"] = id;
+                                                    wrap["value"] = std::move(ro);
+                                                    std::wstring* wreply = new std::wstring(utf8_to_wide(phollama::JsonValue(std::move(wrap)).dump()));
+                                                    PostMessageW(hwnd, WM_PHOLLAMA_BRIDGE_REPLY, 0, reinterpret_cast<LPARAM>(wreply));
+                                                }).detach();
+                                            } else if (action == "emergencyStopComputerUse") {
+                                                phollama::computer_use::shared_computer_use_driver().trigger_emergency_stop(
+                                                    "Emergency stop triggered from UI");
                                             } else if (action == "openExternal") {
                                                 std::string u = extract_json_string_field(msg, "url");
                                                 if (u.rfind("https://", 0) == 0 || u.rfind("http://", 0) == 0) {
@@ -251,12 +333,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR cmdLine, int nCmdShow) {
                                     L"}"
                                     L"window.phollamaDesktop={"
                                     L"  isDesktop:true,"
+                                    L"  hasComputerUse:true,"
                                     L"  pickFolder:function(initialPath){"
                                     L"    return new Promise(function(resolve){"
                                     L"      if(!(window.chrome&&window.chrome.webview)){resolve('');return;}"
                                     L"      var id=String(seq++);pending[id]=resolve;"
                                     L"      window.chrome.webview.postMessage(JSON.stringify({action:'pickFolder',id:id,initialPath:initialPath||''}));"
                                     L"    });"
+                                    L"  },"
+                                    L"  computerUse:function(name,args){"
+                                    L"    return new Promise(function(resolve){"
+                                    L"      if(!(window.chrome&&window.chrome.webview)){resolve({ok:false,error:'Desktop bridge unavailable'});return;}"
+                                    L"      var id=String(seq++);pending[id]=resolve;"
+                                    L"      window.chrome.webview.postMessage(JSON.stringify({action:'computerUse',id:id,name:name||'',argsJson:JSON.stringify(args||{})}));"
+                                    L"    });"
+                                    L"  },"
+                                    L"  emergencyStopComputerUse:function(){"
+                                    L"    if(window.chrome&&window.chrome.webview){"
+                                    L"      window.chrome.webview.postMessage(JSON.stringify({action:'emergencyStopComputerUse'}));"
+                                    L"    }"
                                     L"  },"
                                     L"  openExternal:function(url){"
                                     L"    if(window.chrome&&window.chrome.webview){"

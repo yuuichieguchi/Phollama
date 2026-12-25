@@ -2,6 +2,7 @@
 #import <WebKit/WebKit.h>
 
 #include "server_launcher.hpp"
+#include "phollama/computer_use.hpp"
 #include "phollama/storage_config.hpp"
 
 #include <algorithm>
@@ -89,12 +90,23 @@ static NSString* bridge_js_source() {
             "};"
             "window.phollamaDesktop={"
             "  isDesktop:true,"
+            "  hasComputerUse:true,"
             "  pickFolder:function(initialPath){"
             "    return new Promise(function(resolve){"
             "      var id=String(seq++);"
             "      pending[id]=resolve;"
             "      window.webkit.messageHandlers.phollamaBridge.postMessage({action:'pickFolder',id:id,initialPath:initialPath||''});"
             "    });"
+            "  },"
+            "  computerUse:function(name,args){"
+            "    return new Promise(function(resolve){"
+            "      var id=String(seq++);"
+            "      pending[id]=resolve;"
+            "      window.webkit.messageHandlers.phollamaBridge.postMessage({action:'computerUse',id:id,name:name||'',argsJson:JSON.stringify(args||{})});"
+            "    });"
+            "  },"
+            "  emergencyStopComputerUse:function(){"
+            "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'emergencyStopComputerUse'});"
             "  },"
             "  openExternal:function(url){"
             "    window.webkit.messageHandlers.phollamaBridge.postMessage({action:'openExternal',url:url||''});"
@@ -122,6 +134,8 @@ static NSString* bridge_js_source() {
 @property (strong) WKWebView* webView;
 @property (assign) phollama_desktop::ServerLauncher* launcher;
 @property (assign) BOOL isCheckingUpdates;
+@property (strong) id localKeyMonitor;
+@property (strong) id globalKeyMonitor;
 @end
 
 @implementation PhollamaAppDelegate
@@ -171,6 +185,12 @@ static NSString* bridge_js_source() {
 
     NSMenuItem* wizardItem = [appMenu addItemWithTitle:@"Setup Wizard..." action:@selector(handleOpenWizard:) keyEquivalent:@","];
     wizardItem.target = self;
+
+    NSMenuItem* stopCuItem = [appMenu addItemWithTitle:@"Emergency Stop Computer Use"
+                                                action:@selector(handleEmergencyStopComputerUse:)
+                                         keyEquivalent:@"\x1b"];
+    stopCuItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    stopCuItem.target = self;
 
     [appMenu addItem:[NSMenuItem separatorItem]];
 
@@ -555,6 +575,12 @@ static NSString* bridge_js_source() {
     [self.webView evaluateJavaScript:@"if(window.phollamaOpenWizard)window.phollamaOpenWizard();" completionHandler:nil];
 }
 
+- (void)handleEmergencyStopComputerUse:(id)sender {
+    (void)sender;
+    phollama::computer_use::shared_computer_use_driver().trigger_emergency_stop("Emergency stop triggered via Cmd+Shift+Esc");
+    [self.webView evaluateJavaScript:@"if(window.phollamaOnComputerUseHalted)window.phollamaOnComputerUseHalted('Cmd+Shift+Esc');" completionHandler:nil];
+}
+
 - (void)handleOpenBrowser:(id)sender {
     (void)sender;
     if (self.launcher && self.launcher->port() > 0) {
@@ -585,6 +611,12 @@ static NSString* bridge_js_source() {
     } else {
         js = [NSString stringWithFormat:@"window.__phollamaBridgeReply(%@, %@);", [self jsonQuote:callId], [self jsonQuote:value]];
     }
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)replyBridgeRawJson:(NSString*)callId rawJson:(NSString*)rawJson {
+    NSString* payload = (rawJson && rawJson.length > 0) ? rawJson : @"null";
+    NSString* js = [NSString stringWithFormat:@"window.__phollamaBridgeReply(%@, %@);", [self jsonQuote:callId], payload];
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
@@ -636,6 +668,46 @@ static NSString* bridge_js_source() {
                 [self replyBridge:callId value:nil];
             }
         }];
+    } else if ([action isEqualToString:@"computerUse"]) {
+        NSString* callId = [dict[@"id"] isKindOfClass:[NSString class]] ? dict[@"id"] : @"0";
+        NSString* toolName = [dict[@"name"] isKindOfClass:[NSString class]] ? dict[@"name"] : @"";
+        NSString* argsJson = [dict[@"argsJson"] isKindOfClass:[NSString class]] ? dict[@"argsJson"] : @"{}";
+        std::string tname_s = toolName.UTF8String ? std::string(toolName.UTF8String) : "";
+        std::string args_s = argsJson.UTF8String ? std::string(argsJson.UTF8String) : "{}";
+        __weak PhollamaAppDelegate* weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            phollama::JsonValue parsed_args;
+            try {
+                parsed_args = phollama::JsonValue::parse(args_s);
+            } catch (...) {
+                parsed_args = phollama::JsonValue(phollama::JsonObject{});
+            }
+            auto res = phollama::computer_use::shared_computer_use_driver().execute_tool(tname_s, parsed_args);
+            phollama::JsonObject ro;
+            ro["ok"] = res.ok;
+            ro["content"] = res.content;
+            ro["error"] = res.error;
+            ro["duration_ms"] = res.duration_ms;
+            if (!res.images.empty()) {
+                phollama::JsonArray imgs;
+                for (const auto& im : res.images) {
+                    phollama::JsonObject io;
+                    io["mime_type"] = im.mime_type;
+                    io["data"] = im.data_base64;
+                    io["width"] = static_cast<int64_t>(im.width);
+                    io["height"] = static_cast<int64_t>(im.height);
+                    imgs.emplace_back(std::move(io));
+                }
+                ro["images"] = std::move(imgs);
+            }
+            std::string raw = phollama::JsonValue(std::move(ro)).dump();
+            NSString* nsRaw = [NSString stringWithUTF8String:raw.c_str()] ?: @"{\"ok\":false,\"error\":\"UTF-8 encode failed\"}";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf replyBridgeRawJson:callId rawJson:nsRaw];
+            });
+        });
+    } else if ([action isEqualToString:@"emergencyStopComputerUse"]) {
+        [self handleEmergencyStopComputerUse:nil];
     } else if ([action isEqualToString:@"openExternal"]) {
         [self openURLString:dict[@"url"]];
     } else if ([action isEqualToString:@"revealPath"]) {
@@ -726,6 +798,24 @@ createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
+    __weak PhollamaAppDelegate* weakSelf = self;
+    self.localKeyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent*(NSEvent* ev) {
+        NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if (ev.keyCode == 53 && (mods & NSEventModifierFlagCommand) && (mods & NSEventModifierFlagShift)) {
+            [weakSelf handleEmergencyStopComputerUse:nil];
+            return nil;
+        }
+        return ev;
+    }];
+    self.globalKeyMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent* ev) {
+        NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if (ev.keyCode == 53 && (mods & NSEventModifierFlagCommand) && (mods & NSEventModifierFlagShift)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf handleEmergencyStopComputerUse:nil];
+            });
+        }
+    }];
+
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         std::string err;
         bool ok = self.launcher->start(err, 25000);
@@ -747,6 +837,14 @@ createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
     (void)notification;
+    if (self.localKeyMonitor) {
+        [NSEvent removeMonitor:self.localKeyMonitor];
+        self.localKeyMonitor = nil;
+    }
+    if (self.globalKeyMonitor) {
+        [NSEvent removeMonitor:self.globalKeyMonitor];
+        self.globalKeyMonitor = nil;
+    }
     if (self.launcher) {
         self.launcher->stop();
     }
@@ -758,6 +856,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) {
             return phollama_desktop::ServerLauncher::run_smoke_test();
+        }
+        if (std::strcmp(argv[i], "--mcp-computer-use") == 0) {
+            return phollama::computer_use::run_computer_use_mcp_stdio(argc, argv);
         }
     }
     @autoreleasepool {
