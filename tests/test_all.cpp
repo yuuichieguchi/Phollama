@@ -14801,7 +14801,9 @@ int main(int argc, char** argv) {
             const std::string& html = phollama::webui_index_html();
             const size_t pos = html.find("const DESKTOP_COMPUTER_TOOLS");
             CHECK(pos != std::string::npos);
-            const std::string desktop_block = html.substr(pos, std::min<size_t>(3000, html.size() - pos));
+            const size_t end_pos = html.find("\n  ];", pos);
+            CHECK(end_pos != std::string::npos && end_pos > pos);
+            const std::string desktop_block = html.substr(pos, end_pos - pos + 5);
             CHECK(desktop_block.find("'batch'") != std::string::npos);
             CHECK(desktop_block.find("target:") != std::string::npos);
             CHECK(desktop_block.find("actions:") != std::string::npos);
