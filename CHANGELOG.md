@@ -2,6 +2,30 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.18.0] - 2026-12-26
+
+Phollama `v0.18.0` adds cross-platform native **Computer Use**, **Remote SSH host management** with detached session execution, **Metal / DFlash2** decode and scheduling optimizations, faster Desktop startup scanning, and live-streaming syntax-highlighted code blocks in the embedded Web UI.
+
+### Highlights
+
+- **Cross-Platform Native Computer Use (Desktop & MCP)**:
+  - Added a shared native Computer Use driver across macOS, Windows, and Linux for `PhollamaDesktop`, `Phollama mcp-server`, and `Phollama connect`.
+  - Improved live OS targeting, display selection, and collapsed screenshot preview cards in the Web UI.
+- **Remote SSH Host Management & Detached Session Runs**:
+  - Added the `Phollama remote` CLI, `--remote` support on `chat`, `top`, and `connect`, and a top-bar Local/SSH host switcher with `#remoteModal` in the Web UI.
+  - Added user-space auto-bootstrap, OpenSSH `ControlMaster` loopback tunnels with reconnect watchdog, transparent `/v1/remotes*` HTTP/SSE proxying, and `0600`-permissioned `remotes.json` / `remote_tunnels.json`.
+  - Added server-owned detached session execution (`/v1/sessions/<id>/{runs,events,runs/cancel,runs/approve}`) with monotonic SSE replay, 4 MiB snapshot compaction, periodic/terminal `SessionStore` checkpointing, and `ask`/`auto` tool approval.
+  - Hardened daemon lifecycle with POSIX `fork + setsid + execv` `--daemon-child` (Metal XPC safe), Windows detached spawn, `0600` `daemon.json`, `status --json --include-auth`, and `POST /v1/daemon/shutdown`.
+- **Metal, DFlash2 & MoE Performance**:
+  - Added an online Dinkelbach `DFlash2` controller, dual-bucket `{4,8}` verify scheduler, lock-free PLE pool, and startup MMA warmup.
+  - Added 4-row `MXFP4`/`NVFP4` SIMD decode, `NVFP4` `mul_mv_ext`, zero-barrier `Q5_K` `lm_head` (`NSG=1 NT=2`), 4-pass `down_exps` with `dl`-factored `IQ2`/`IQ3` `dot16`, and ARM NEON `mlx_affine4` repack.
+  - Added Metal 4.1 `NAX` cooperative tensor kernels (`MLX_NVFP4`/`MLX_MXFP8`, falling back to Metal 3 on M1 Pro; physical Apple M5 runtime throughput unverified).
+  - Fixed SWA `DFlash-2` prefix-cache sync across short Disk, Radix, Spill, and Modular KV prefixes.
+- **Desktop Startup, Model Loading & Embedded Web UI**:
+  - Accelerated startup model scanning (`256 KiB` `BufferedFileReader` GGUF header probing, metadata reuse in `ModelRegistry::scan_directory`, fast-path SafeTensors/Ollama vision probing, and skipping Ollama internal directories) and `/health` polling (`15ms` then `50ms`), reducing `PhollamaDesktop --smoke-test` from `16.377s` to `0.360s` across 12 local models.
+  - Added live-streaming code blocks with syntax highlighting and a native Desktop clipboard copy bridge, and removed the permanent right gutter from the sidebar conversation list and the Wrap toggle from code block headers.
+  - Added auto-quantization for large dense SafeTensors, lazy-loaded `mmproj`, filtering of companion/MTP-only drafts from primary model lists, `NemoChonk` MXFP8-scaled GGUF loading (`GGML_TYPE_MLX_MXFP8`), `IQ2_XSS -> IQ2_XXS` pull normalization, `mistral-5-nano` catalog alias, and tuned 16 GiB / 192k MoE defaults.
+
 ## [0.17.0] - 2026-12-24
 
 Phollama `v0.17.0` introduces the native **Desktop App** across macOS, Windows, and Linux, automatic **zero-swap MoE streaming** for models larger than RAM, zero-conversion **Nemotron-H & MLX 4-bit SafeTensors** support, and prebuilt **AMD ROCm / Intel Arc SYCL / Linux ARM64 CUDA** releases.
