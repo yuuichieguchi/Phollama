@@ -7713,6 +7713,10 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("id=\"mPrefill\"") != std::string::npos);
     CHECK(phollama::webui_index_html().find("last_prefill_tps") != std::string::npos);
     CHECK(phollama::webui_index_html().find("id=\"tempInput\" type=\"number\" min=\"0\" max=\"2\" step=\"0.1\" value=\"0.2\"") == std::string::npos);
+    CHECK(phollama::webui_index_html().find(".thread-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:2px}") != std::string::npos);
+    CHECK(phollama::webui_index_html().find(".thread-list.has-scroll{padding-right:2px}") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("function syncThreadListScroll()") != std::string::npos);
+    CHECK(phollama::webui_index_html().find(".thread-list{flex:1;overflow-y:auto;scrollbar-gutter:stable;") == std::string::npos);
     CHECK(phollama::webui_favicon_svg().find("<svg") != std::string::npos);
 }
 

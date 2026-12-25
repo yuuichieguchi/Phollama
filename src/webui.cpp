@@ -304,7 +304,8 @@ select:focus,input:focus,textarea:focus{
   font-size:10.5px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;
   color:var(--muted);padding:4px 8px 0;
 }
-.thread-list{flex:1;overflow-y:auto;scrollbar-gutter:stable;display:flex;flex-direction:column;gap:2px;padding-right:2px}
+.thread-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:2px}
+.thread-list.has-scroll{padding-right:2px}
 .thread-item{
   display:flex;align-items:center;justify-content:space-between;gap:6px;
   padding:7px 10px;border-radius:9px;cursor:pointer;
@@ -3046,6 +3047,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     renderMessages();
     promptEl.focus();
   }
+  function syncThreadListScroll() {
+    const list = $('threadList');
+    if (!list) return;
+    const hasScroll = list.scrollHeight > list.clientHeight + 1;
+    if (list.classList.contains('has-scroll') !== hasScroll) {
+      list.classList.toggle('has-scroll', hasScroll);
+    }
+  }
   function renderThreads() {
     const q = ($('threadSearch').value || '').toLowerCase();
     const list = $('threadList');
@@ -3101,6 +3110,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       el.appendChild(del);
       list.appendChild(el);
     });
+    syncThreadListScroll();
   }
 
   const thinkOpenState = new WeakMap();
@@ -4919,7 +4929,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   $('newChatBtn').onclick = createThread;
   $('threadSearch').oninput = renderThreads;
-  $('toggleSidebarBtn').onclick = () => shell.classList.toggle('sidebar-hidden');
+  $('toggleSidebarBtn').onclick = () => { shell.classList.toggle('sidebar-hidden'); syncThreadListScroll(); };
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(syncThreadListScroll).observe($('threadList'));
+  }
+  window.addEventListener('resize', syncThreadListScroll);
   $('closePreviewBtn').onclick = () => shell.classList.remove('has-preview');
   try {
     const savedTheme = localStorage.getItem('phollama_theme');
