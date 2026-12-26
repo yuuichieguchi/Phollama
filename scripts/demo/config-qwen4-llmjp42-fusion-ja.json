@@ -1,0 +1,82 @@
+{
+  "model": "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b",
+  "modelLabel": "Qwen4-35B-A3B vs. Qwen4 + LLM-jp-4.2-8B Fusion",
+  "webui": {
+    "thinkBudget": "256",
+    "disableTools": true,
+    "prompts": [
+      "「木漏れ日」と「一期一会」のニュアンスの違いを、日本語の美しい表現を交えて3文以内で説明してください。",
+      "雨上がりの夕暮れの街並みを、五感の表現を交えて自然な日本語3文で描写してください。"
+    ],
+    "compare": {
+      "kind": "quality",
+      "turnTimeout": 300000,
+      "holdAfterBothMs": 4500,
+      "leftModels": [
+        "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b"
+      ],
+      "leftServeArgs": [
+        "--dense-quant", "q4_0",
+        "--ctx-size", "4096",
+        "--parallel", "1",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp"
+      ],
+      "leftLabel": "Vanilla Qwen4-35B-A3B",
+      "rightModels": [
+        "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b",
+        "/Volumes/SP_SSD_1TB/models/llm-jp-4.2-8b-thinking"
+      ],
+      "rightServeArgs": [
+        "--fusion", "think_relay",
+        "--fusion-alias", "qwen4-llmjp42-relay",
+        "--max-loaded-models", "1",
+        "--dense-quant", "q4_0",
+        "--ctx-size", "4096",
+        "--parallel", "1",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp"
+      ],
+      "rightLabel": "Fused: Qwen4-35B-A3B -> LLM-jp-4.2-8B (Think Relay)",
+      "captions": {
+        "intro": "Side-by-side comparison: Vanilla Qwen4-35B-A3B (left) vs. Think Relay Fusion with LLM-jp-4.2-8B (right)",
+        "turns": [
+          {
+            "typing": "Turn 1: Explaining the nuance between \"Komorebi\" and \"Ichigo-Ichie\" in 3 sentences of Japanese",
+            "streaming": "Turn 1: Left generates directly with Qwen4; Right relays Qwen4 reasoning into LLM-jp-4.2-8B",
+            "hold": "Turn 1 complete: Compare Japanese naturalness and foreign-language bleed side by side"
+          },
+          {
+            "typing": "Turn 2: Describing a street at dusk after rain using the five senses in 3 sentences of Japanese",
+            "streaming": "Turn 2: Left generates directly with Qwen4; Right relays Qwen4 reasoning into LLM-jp-4.2-8B",
+            "hold": "Turn 2 complete: Compare Japanese phrasing and fluency side by side"
+          }
+        ]
+      },
+      "footerHw": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Q4_0 Dense Cache (.phdc)",
+      "footerNote": "Identical Japanese prompts · Tools OFF · 1.0x unedited real-time recording"
+    },
+    "summary": {
+      "badge": "THINK RELAY FUSION",
+      "title": "Phollama v{version} · Qwen4-35B-A3B + LLM-jp-4.2-8B",
+      "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · {swap_label}",
+      "installCommand": "Phollama serve qwen4:35b-a3b llm-jp-4.2-8b-thinking --fusion think_relay --max-loaded-models 1 --dense-quant q4_0",
+      "rows": [
+        {
+          "label": "Left: Vanilla Qwen4-35B-A3B",
+          "speed": "{left_time}",
+          "detail": "{left_mem}",
+          "highlight": false
+        },
+        {
+          "label": "Right: Qwen4-35B-A3B -> LLM-jp-4.2-8B (think_relay)",
+          "speed": "{right_time}",
+          "detail": "{right_mem}",
+          "highlight": true
+        }
+      ]
+    }
+  }
+}

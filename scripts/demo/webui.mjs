@@ -2510,6 +2510,8 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     cmpCfg.footerNote || 'Identical Japanese prompts · Tools OFF · 1.0x unedited real-time recording',
   );
 
+  const leftDoneLabel = leftLabel.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  const rightDoneLabel = rightLabel.replace(/^Fused:\s*/i, '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   const payload = {
     version: ver,
     fps: VIDEO_FPS,
@@ -2519,6 +2521,8 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     segments,
     nTurns,
     cursorPts,
+    leftDoneLabel,
+    rightDoneLabel,
     leftFrames: packFrames(left, leftFramesDir),
     rightFrames: packFrames(right, rightFramesDir),
     summaryBadge,
@@ -2873,7 +2877,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
           </div>
           <div class="win-viewport">
             <div class="vp-zoom" id="zoom-left">
-              <img id="img-left" alt="Vanilla Qwen4" />
+              <img id="img-left" alt="${escapeHtml(leftLabel)}" />
               <div class="pane-ripple" id="ripple-left"></div>
               <svg class="pane-cursor" id="cursor-left" viewBox="0 0 24 24" fill="none">
                 <path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/>
@@ -2893,7 +2897,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
           </div>
           <div class="win-viewport">
             <div class="vp-zoom" id="zoom-right">
-              <img id="img-right" alt="Fused Qwen4 + Gemma-4" />
+              <img id="img-right" alt="${escapeHtml(rightLabel)}" />
               <div class="pane-ripple" id="ripple-right"></div>
               <svg class="pane-cursor" id="cursor-right" viewBox="0 0 24 24" fill="none">
                 <path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/>
@@ -3126,14 +3130,14 @@ window.__renderFrame = async (frameIndex) => {
       }
 
       if (lDone) {
-        doneLeft.textContent = 'DONE ' + seg.lGenSec.toFixed(1) + 's · Vanilla Qwen4';
+        doneLeft.textContent = 'DONE ' + seg.lGenSec.toFixed(1) + 's · ' + DATA.leftDoneLabel;
         doneLeft.style.opacity = '1';
         doneLeft.style.transform = 'translateY(0)';
       } else {
         doneLeft.style.opacity = '0';
       }
       if (rDone) {
-        doneRight.textContent = 'DONE ' + seg.rGenSec.toFixed(1) + 's · Qwen4 + Gemma-4 Relay';
+        doneRight.textContent = 'DONE ' + seg.rGenSec.toFixed(1) + 's · ' + DATA.rightDoneLabel;
         doneRight.style.opacity = '1';
         doneRight.style.transform = 'translateY(0)';
       } else {
