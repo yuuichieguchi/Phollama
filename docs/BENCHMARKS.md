@@ -144,18 +144,11 @@ Workload: 12-tool MomongaAI GBNF agentic prompt (`temp=0`, `max_tokens=128`), co
 - **Phollama**: `17.28 GiB` lossless NVFP4 (`--moe-cache-mib 4096`)
 - **Strata**: `v0.1.77-metal` (`8.00 GiB` lossy Q2/Q3)
 
-| Metric | Phollama (Lossless NVFP4) | Strata | Speedup / Reduction |
-| :--- | :---: | :---: | :---: |
-| Server Boot (Cold) | **`72.60 s`** | `161.33 s` | **2.22x faster** |
-| Server Boot (Restart) | **`71.08 s`** | `108.03 s` | **1.52x faster** |
-| Cold Prefill (`CASE_A_COLD`) | **`60.97 s`** (**`74.3 tok/s`**, 4,531 tok) | `160.22 s` (`31.1 tok/s`, 4,976 tok) | **2.63x faster** |
-| Cold Decode (`CASE_A_COLD`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | **Higher MTP + faster** |
-| Cold Turn Wall (`CASE_A_COLD`) | **`99.84 s`** | `200.36 s` | **2.01x faster** |
-| Warm Diff Prefill (`CASE_B_WARM`) | **`13.38 s`** (**`3.8 tok/s`**, +51 tok) | `34.66 s` (`3.1 tok/s`, +109 tok) | **2.59x faster** |
-| Warm Decode (`CASE_B_WARM`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | **2.27x faster** |
-| Warm Turn Wall (`CASE_B_WARM`) | **`56.48 s`** | `131.76 s` | **2.33x faster** |
-| Restart Disk KV Resume (`CASE_C`) | **`18.38 s`** prefill (`4,506/4,534` hit, **`60.26 s`** wall) | `192.45 s` prefill (`0` cached, `199.78 s` wall) | **10.5x prefill / 3.32x wall** |
-| System VM Swapouts | **`238,296`** | `13,436,590` | **> 56x lower** |
+| Engine | Server Boot (Cold) | Server Boot (Restart) | Cold Prefill (`CASE_A_COLD`) | Cold Decode (`CASE_A_COLD`) | Cold Turn Wall (`CASE_A_COLD`) | Warm Diff Prefill (`CASE_B_WARM`) | Warm Decode (`CASE_B_WARM`) | Warm Turn Wall (`CASE_B_WARM`) | Restart Disk KV Resume (`CASE_C`) | System VM Swapouts |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Phollama** (Lossless NVFP4) | **`72.60 s`** | **`71.08 s`** | **`60.97 s`** (**`74.3 tok/s`**, 4,531 tok) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | **`99.84 s`** | **`13.38 s`** (**`3.8 tok/s`**, +51 tok) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | **`56.48 s`** | **`18.38 s`** prefill (`4,506/4,534` hit, **`60.26 s`** wall) | **`238,296`** |
+| **Strata** (Lossy Q2/Q3) | `161.33 s` | `108.03 s` | `160.22 s` (`31.1 tok/s`, 4,976 tok) | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | `200.36 s` | `34.66 s` (`3.1 tok/s`, +109 tok) | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | `131.76 s` | `192.45 s` prefill (`0` cached, `199.78 s` wall) | `13,436,590` |
+| **Speedup / Reduction** | **2.22x faster** | **1.52x faster** | **2.63x faster** | **Higher MTP + faster** | **2.01x faster** | **2.59x faster** | **2.27x faster** | **2.33x faster** | **10.5x prefill / 3.32x wall** | **> 56x lower** |
 
 ### 2f. Linux NVIDIA L4 24 GiB CUDA Diagnostic (`Qwen4-35B-A3B`, Single-Turn CLI)
 
