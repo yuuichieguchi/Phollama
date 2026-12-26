@@ -239,6 +239,53 @@ void test_json() {
 
     auto reparsed = phollama::JsonValue::parse(v.dump());
     CHECK(reparsed.at_or_null("unicode").as_string() == "日本語");
+
+    // Regression: JsonValue::dump() must preserve valid multi-byte UTF-8 and replace invalid/truncated bytes with U+FFFD.
+    auto check_valid_utf8 = [](std::string_view s) {
+        size_t i = 0;
+        const size_t n = s.size();
+        while (i < n) {
+            const uint8_t b0 = static_cast<uint8_t>(s[i]);
+            if (b0 < 0x80) { ++i; continue; }
+            if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n) {
+                const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                if (b1 >= 0x80 && b1 <= 0xBF) { i += 2; continue; }
+            } else if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n) {
+                const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+                const bool b1_ok = (b0 == 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
+                                 : (b0 == 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
+                                 : (b1 >= 0x80 && b1 <= 0xBF);
+                if (b1_ok && b2 >= 0x80 && b2 <= 0xBF) { i += 3; continue; }
+            } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n) {
+                const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+                const uint8_t b3 = static_cast<uint8_t>(s[i + 3]);
+                const bool b1_ok = (b0 == 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
+                                 : (b0 == 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
+                                 : (b1 >= 0x80 && b1 <= 0xBF);
+                if (b1_ok && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) { i += 4; continue; }
+            }
+            return false;
+        }
+        return true;
+    };
+    {
+        phollama::JsonObject obj;
+        obj["ja"] = "木漏れ日";
+        obj["emoji"] = std::string("\xf0\x9f\x98\x80");
+        obj["trunc"] = std::string("日本語\xe3\x80");
+        obj["bad"] = std::string("A\xff\xfe\x80\xc0\xaf""B");
+        obj["surrogate"] = std::string("\xed\xa0\x80");
+        const std::string dumped = phollama::JsonValue(std::move(obj)).dump();
+        CHECK(check_valid_utf8(dumped));
+        auto p = phollama::JsonValue::parse(dumped);
+        CHECK(p.at_or_null("ja").as_string() == "木漏れ日");
+        CHECK(p.at_or_null("emoji").as_string() == "\xf0\x9f\x98\x80");
+        CHECK(p.at_or_null("trunc").as_string() == "日本語\xef\xbf\xbd\xef\xbf\xbd");
+        CHECK(p.at_or_null("bad").as_string() == "A\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd""B");
+        CHECK(p.at_or_null("surrogate").as_string() == "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd");
+    }
 }
 
 void test_fp16_encoding_ieee_rounding() {
@@ -13220,6 +13267,184 @@ int main(int argc, char** argv) {
                     CHECK(smr.text.find("Draft answer") < close_pos);
                     CHECK(smr.text.substr(close_pos + 8).find("Final response.") != std::string::npos);
                 }
+
+                // Regression: Multi-byte UTF-8 split across token pieces and truncated at max_tokens
+                // must emit strictly valid UTF-8 across ThinkRelay (Stage 1 & 2), MoA (Proposer & Aggregator),
+                // and LogitEnsemble (both streamed chunks and final text).
+                {
+                    auto is_valid_utf8_str = [](std::string_view s) {
+                        size_t i = 0;
+                        const size_t n = s.size();
+                        while (i < n) {
+                            const uint8_t b0 = static_cast<uint8_t>(s[i]);
+                            if (b0 < 0x80) { ++i; continue; }
+                            if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n) {
+                                const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                                if (b1 >= 0x80 && b1 <= 0xBF) { i += 2; continue; }
+                            } else if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n) {
+                                const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                                const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+                                const bool b1_ok = (b0 == 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
+                                                 : (b0 == 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
+                                                 : (b1 >= 0x80 && b1 <= 0xBF);
+                                if (b1_ok && b2 >= 0x80 && b2 <= 0xBF) { i += 3; continue; }
+                            } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n) {
+                                const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                                const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+                                const uint8_t b3 = static_cast<uint8_t>(s[i + 3]);
+                                const bool b1_ok = (b0 == 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
+                                                 : (b0 == 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
+                                                 : (b1 >= 0x80 && b1 <= 0xBF);
+                                if (b1_ok && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) { i += 4; continue; }
+                            }
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    struct FakeUtf8SplitEngine final : public phollama::InferenceEngine {
+                        phollama::ModelMetadata meta;
+                        std::vector<std::string> pieces;
+                        FakeUtf8SplitEngine(std::string name, std::vector<std::string> p)
+                            : pieces(std::move(p)) {
+                            meta.model_name = std::move(name);
+                            meta.architecture = "fake";
+                            meta.format = "fake";
+                            meta.vocab_size = 16;
+                            meta.max_context_tokens = 128;
+                        }
+                        const phollama::ModelMetadata& metadata() const override { return meta; }
+                        std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1u}; }
+                        std::string detokenize(const std::vector<uint32_t>& ids, bool) const override {
+                            std::string out;
+                            for (uint32_t id : ids) {
+                                if (id >= 1 && id <= pieces.size()) out += pieces[id - 1];
+                            }
+                            return out;
+                        }
+                        std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                            return "prompt";
+                        }
+                        phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                            return {std::string(raw), "", {}};
+                        }
+                        std::vector<std::string> default_stop_sequences() const override { return {}; }
+                        phollama::GenerationResult generate(
+                            const std::vector<uint32_t>&, const phollama::SamplingParams&,
+                            const std::function<bool(uint32_t, std::string_view)>& on_tok) const override {
+                            phollama::GenerationResult r;
+                            for (const auto& pc : pieces) {
+                                r.text += pc;
+                                if (on_tok && !on_tok(1u, pc)) break;
+                            }
+                            r.stats.completion_tokens = pieces.size();
+                            return r;
+                        }
+                        bool eval_next_logits(const std::vector<uint32_t>& ctx, std::vector<float>& logits,
+                                              double*, size_t*, const std::atomic<bool>*) const override {
+                            logits.assign(16, -10.0f);
+                            const size_t step = ctx.size() >= 1 ? (ctx.size() - 1) : 0;
+                            const uint32_t next = (step < pieces.size()) ? static_cast<uint32_t>(step + 1) : 15u;
+                            logits[next] = 10.0f;
+                            return true;
+                        }
+                        bool is_eog_token(uint32_t tid) const override { return tid == 15u; }
+                        std::string inspect_report() const override { return "utf8split"; }
+                    };
+
+                    // "日本語" split across token boundaries + dangling truncated "\xe3\x80"
+                    const std::vector<std::string> kSplitJa = {
+                        std::string("\xe6\x97"),
+                        std::string("\xa5\xe6"),
+                        std::string("\x9c\xac\xe8\xaa\x9e"),
+                        std::string("\xe3\x80"),
+                    };
+                    auto u_stage1 = std::make_shared<FakeUtf8SplitEngine>("u1", kSplitJa);
+                    auto u_stage2 = std::make_shared<FakeUtf8SplitEngine>("u2", kSplitJa);
+
+                    // 1) ThinkRelay: both Stage 1 reasoning and Stage 2 final answer
+                    {
+                        phollama::FusionConfig rcfg;
+                        rcfg.mode = phollama::FusionMode::ThinkRelay;
+                        rcfg.models = {"u1", "u2"};
+                        phollama::OrchestratedFusionEngine relay(
+                            rcfg,
+                            [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                                return (id == "u1") ? u_stage1 : u_stage2;
+                            },
+                            u_stage1->metadata());
+                        phollama::SamplingParams rsp;
+                        rsp.reasoning_budget_tokens = 128;
+                        rsp.max_tokens = 64;
+                        std::string streamed;
+                        auto rr = relay.generate_chat(msgs, {}, rsp, [&](uint32_t, std::string_view sv) {
+                            CHECK(is_valid_utf8_str(sv));
+                            streamed.append(sv.data(), sv.size());
+                            return true;
+                        });
+                        CHECK(is_valid_utf8_str(rr.text));
+                        CHECK(is_valid_utf8_str(streamed));
+                        const size_t cp = rr.text.find("</think>");
+                        CHECK(cp != std::string::npos);
+                        CHECK(rr.text.substr(0, cp).find("日本語") != std::string::npos);
+                        CHECK(rr.text.substr(cp + 8).find("日本語") != std::string::npos);
+                        CHECK(rr.text.find("\xe3\x80") == std::string::npos);
+                    }
+
+                    // 2) MoA: both Proposer and Aggregator
+                    {
+                        phollama::FusionConfig mcfg;
+                        mcfg.mode = phollama::FusionMode::MoA;
+                        mcfg.models = {"u1"};
+                        mcfg.aggregator_model = "u2";
+                        mcfg.moa_proposer_max_tokens = 16;
+                        phollama::OrchestratedFusionEngine moa(
+                            mcfg,
+                            [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                                return (id == "u1") ? u_stage1 : u_stage2;
+                            },
+                            u_stage1->metadata());
+                        phollama::SamplingParams msp;
+                        msp.reasoning_budget_tokens = 128;
+                        msp.max_tokens = 64;
+                        std::string streamed;
+                        auto mr = moa.generate_chat(msgs, {}, msp, [&](uint32_t, std::string_view sv) {
+                            CHECK(is_valid_utf8_str(sv));
+                            streamed.append(sv.data(), sv.size());
+                            return true;
+                        });
+                        CHECK(is_valid_utf8_str(mr.text));
+                        CHECK(is_valid_utf8_str(streamed));
+                        const size_t cp = mr.text.find("</think>");
+                        CHECK(cp != std::string::npos);
+                        CHECK(mr.text.substr(0, cp).find("日本語") != std::string::npos);
+                        CHECK(mr.text.substr(cp + 8).find("日本語") != std::string::npos);
+                        CHECK(mr.text.find("\xe3\x80") == std::string::npos);
+                    }
+
+                    // 3) LogitEnsemble: split pieces + truncated trailing bytes at EOG / max_tokens
+                    {
+                        phollama::FusionConfig lcfg;
+                        lcfg.mode = phollama::FusionMode::LogitEnsemble;
+                        lcfg.models = {"u1", "u2"};
+                        phollama::LogitFusionEngine lf(lcfg, {u_stage1, u_stage2});
+                        phollama::SamplingParams lsp;
+                        lsp.temperature = 0.0f;
+                        lsp.max_tokens = 4;
+                        lsp.stop_sequences = {"<|endoftext|>"};
+                        std::string streamed;
+                        auto lr = lf.generate({1u}, lsp, [&](uint32_t, std::string_view sv) {
+                            CHECK(is_valid_utf8_str(sv));
+                            streamed.append(sv.data(), sv.size());
+                            return true;
+                        });
+                        CHECK(is_valid_utf8_str(lr.text));
+                        CHECK(is_valid_utf8_str(streamed));
+                        CHECK(lr.text == "日本語");
+                        CHECK(streamed == "日本語");
+                    }
+                    std::cout << "  [FusionUtf8Boundary] PASS\n";
+                }
             }
 
             // HTTP Server endpoints: POST /v1/models/fusion, inline fusion, DELETE, Web UI markup
@@ -16619,6 +16844,164 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+
+    // Regression: DenseDiskCache (.phdc) must persist and hit cleanly on models with tied embeddings
+    // (TENSOR_DUPLICATED token_embd.weight, as in Gemma4ForConditionalGeneration).
+    {
+        const std::string g4_dir = tmp_dir + "/gemma4_tied_phdc";
+        const std::string g4_cache = tmp_dir + "/gemma4_phdc_cache";
+        ::mkdir(g4_dir.c_str(), 0755);
+        ::mkdir(g4_cache.c_str(), 0755);
+
+        const uint32_t n_vocab = 64;
+        const uint32_t n_embd = 256;
+        const uint32_t n_ff = 256;
+        const uint32_t n_head = 4;
+        const uint32_t n_kv = 2;
+        const uint32_t n_kv_global = 1;
+        const uint32_t head_dim = 64;
+        const uint32_t global_head_dim = 64;
+        const uint32_t n_layers = 2;
+
+        std::string g4_tok;
+        {
+            std::ostringstream oss;
+            oss << R"({"version":"1.0","model":{"type":"BPE","vocab":{)";
+            for (uint32_t i = 0; i < n_vocab; ++i) {
+                if (i) oss << ",";
+                std::string tok;
+                if (i == 0) tok = "<pad>";
+                else if (i == 1) tok = "<eos>";
+                else if (i == 2) tok = "<bos>";
+                else if (i == 3) tok = "<unk>";
+                else if (i == 4) tok = "a";
+                else if (i == 5) tok = "b";
+                else if (i == 6) tok = "ab";
+                else tok = "t" + std::to_string(i);
+                oss << "\"" << tok << "\":" << i;
+            }
+            oss << R"(},"merges":["a b"]}})";
+            g4_tok = oss.str();
+        }
+        const std::string g4_cfg = R"({
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "model_type": "gemma4",
+            "tie_word_embeddings": true,
+            "bos_token_id": 2,
+            "eos_token_id": 1,
+            "text_config": {
+                "model_type": "gemma4_text",
+                "vocab_size": 64,
+                "hidden_size": 256,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_global_key_value_heads": 1,
+                "head_dim": 64,
+                "global_head_dim": 64,
+                "hidden_size_per_layer_input": 0,
+                "num_kv_shared_layers": 0,
+                "sliding_window": 128,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "rms_norm_eps": 1e-6,
+                "final_logit_softcapping": 30.0,
+                "tie_word_embeddings": true,
+                "bos_token_id": 2,
+                "eos_token_id": 1,
+                "rope_parameters": {
+                    "sliding_attention": {"rope_theta": 10000.0, "partial_rotary_factor": 1.0},
+                    "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25}
+                }
+            }
+        })";
+        std::ofstream(g4_dir + "/config.json") << g4_cfg;
+        std::ofstream(g4_dir + "/tokenizer.json") << g4_tok;
+        std::ofstream(g4_dir + "/tokenizer_config.json") << R"({"bos_token":"<bos>","eos_token":"<eos>"})";
+
+        auto make_f32_det = [](size_t n, uint32_t seed, bool ones) {
+            std::vector<uint8_t> buf(n * sizeof(float));
+            float* p = reinterpret_cast<float*>(buf.data());
+            for (size_t i = 0; i < n; ++i) {
+                p[i] = ones ? 1.0f : (0.04f * std::sin(static_cast<float>(i * 13 + seed * 7)));
+            }
+            return buf;
+        };
+
+        std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+        // Tied embeddings: NO lm_head.weight, so llama.cpp duplicates token_embd.weight as output.
+        ts.emplace_back("model.language_model.embed_tokens.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32_det(n_vocab * n_embd, 1, false));
+        ts.emplace_back("model.language_model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_det(n_embd, 2, true));
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+            const bool is_swa = (l == 0);
+            const uint32_t l_kv = is_swa ? n_kv : n_kv_global;
+            const uint32_t l_hd = is_swa ? head_dim : global_head_dim;
+            ts.emplace_back(p + "input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_det(n_embd, 10 + l, true));
+            ts.emplace_back(p + "post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_det(n_embd, 20 + l, true));
+            ts.emplace_back(p + "pre_feedforward_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_det(n_embd, 30 + l, true));
+            ts.emplace_back(p + "post_feedforward_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_det(n_embd, 40 + l, true));
+            ts.emplace_back(p + "self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_head * l_hd, n_embd}, make_f32_det(n_head * l_hd * n_embd, 50 + l, false));
+            ts.emplace_back(p + "self_attn.k_proj.weight", "F32", std::vector<int64_t>{l_kv * l_hd, n_embd}, make_f32_det(l_kv * l_hd * n_embd, 60 + l, false));
+            ts.emplace_back(p + "self_attn.v_proj.weight", "F32", std::vector<int64_t>{l_kv * l_hd, n_embd}, make_f32_det(l_kv * l_hd * n_embd, 70 + l, false));
+            ts.emplace_back(p + "self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_head * l_hd}, make_f32_det(n_embd * n_head * l_hd, 80 + l, false));
+            ts.emplace_back(p + "self_attn.q_norm.weight", "F32", std::vector<int64_t>{l_hd}, make_f32_det(l_hd, 90 + l, true));
+            ts.emplace_back(p + "self_attn.k_norm.weight", "F32", std::vector<int64_t>{l_hd}, make_f32_det(l_hd, 100 + l, true));
+            ts.emplace_back(p + "mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32_det(n_ff * n_embd, 110 + l, false));
+            ts.emplace_back(p + "mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32_det(n_ff * n_embd, 120 + l, false));
+            ts.emplace_back(p + "mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32_det(n_embd * n_ff, 130 + l, false));
+        }
+        write_safetensors_single(g4_dir + "/model.safetensors", "", ts);
+
+        const char* prev_dir_c = std::getenv("PHOLLAMA_DENSE_CACHE_DIR");
+        const bool had_prev_dir = (prev_dir_c != nullptr);
+        const std::string prev_dir = had_prev_dir ? prev_dir_c : "";
+        ::setenv("PHOLLAMA_DENSE_CACHE_DIR", g4_cache.c_str(), 1);
+        struct EnvRestore {
+            bool had;
+            std::string val;
+            ~EnvRestore() {
+                if (had) ::setenv("PHOLLAMA_DENSE_CACHE_DIR", val.c_str(), 1);
+                else ::unsetenv("PHOLLAMA_DENSE_CACHE_DIR");
+            }
+        } env_guard{had_prev_dir, prev_dir};
+
+        phollama::EngineLoadOptions lo;
+        lo.context_size = 64;
+        lo.n_batch = 16;
+        lo.n_parallel = 1;
+        lo.n_gpu_layers = 0;
+        lo.lazy_mode = "on";
+        lo.dense_quant = "q4_0";
+        lo.enable_prefix_cache = false;
+
+        std::vector<float> logits1, logits2;
+        {
+            auto e1 = phollama::load_engine(g4_dir, lo);
+            CHECK(e1->eval_next_logits({2u, 4u, 5u}, logits1));
+        }
+
+        size_t phdc_count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(g4_cache)) {
+            const std::string fn = entry.path().filename().string();
+            if (fn.find("dense-q4_0-") == 0 && fn.size() > 5 && fn.substr(fn.size() - 5) == ".phdc") {
+                ++phdc_count;
+            }
+        }
+        CHECK(phdc_count == 1);
+
+        {
+            auto e2 = phollama::load_engine(g4_dir, lo);
+            CHECK(e2->eval_next_logits({2u, 4u, 5u}, logits2));
+        }
+        CHECK(logits1.size() == logits2.size() && !logits1.empty());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < logits1.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(logits1[i] - logits2[i]));
+        }
+        CHECK(max_diff < 1e-4f);
+        std::cout << "  [DenseDiskCacheTiedGemma4] PASS (max_diff=" << max_diff << ")\n";
+    }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());

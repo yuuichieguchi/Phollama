@@ -31,6 +31,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <unordered_set>
 #include <sstream>
 #include <stdexcept>
 #if defined(__ARM_NEON)
@@ -7853,7 +7854,9 @@ struct DenseDiskCache {
     uint64_t write_total_data = 0;
     uint64_t current_tensor_expected = 0;
     uint64_t current_tensor_written = 0;
+    bool current_tensor_skip = false;
     std::vector<WriteEntry> write_entries;
+    std::unordered_set<std::string> written_names;
     std::mutex io_mtx;
 
     ~DenseDiskCache() {
@@ -8012,7 +8015,7 @@ struct DenseDiskCache {
         for (const auto& dir : dir_candidates) {
             const std::string cand = join_path(dir, fname);
             uint64_t fsz = 0;
-            if (!is_regular_file(cand, &fsz) || fsz < kPhdcDataStart + dense_quant_dst_total) {
+            if (!is_regular_file(cand, &fsz) || fsz < kPhdcDataStart + sizeof(PhdcIndexRec)) {
                 continue;
             }
             if (try_open_hit(cand, fsz, plan_by_name, dense_quant_tensor_total, dense_quant_dst_total)) {
@@ -8048,6 +8051,9 @@ struct DenseDiskCache {
             const std::string tmp = cand + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
             int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
             if (fd < 0) continue;
+#ifdef F_NOCACHE
+            (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
             std::vector<uint8_t> zeros(kPhdcDataStart, 0);
             if (!write_all_fd(fd, zeros.data(), zeros.size())) {
                 ::close(fd);
@@ -8082,22 +8088,22 @@ struct DenseDiskCache {
             fd->pread_exact(0, &hdr, sizeof(hdr));
             if (std::memcmp(hdr.magic, "PHDC0001", 8) != 0) return false;
             if (hdr.key_hi != key_hi || hdr.key_lo != key_lo) return false;
-            if (hdr.tensor_count != dense_quant_tensor_total) return false;
-            if (hdr.total_data_bytes != dense_quant_dst_total) return false;
-            if (hdr.index_offset != kPhdcDataStart + dense_quant_dst_total) return false;
+            if (hdr.tensor_count == 0 || hdr.tensor_count > dense_quant_tensor_total) return false;
+            if (hdr.total_data_bytes == 0 || hdr.total_data_bytes > dense_quant_dst_total) return false;
+            if (hdr.index_offset != kPhdcDataStart + hdr.total_data_bytes) return false;
             if (hdr.index_offset >= file_size) return false;
 
             const size_t idx_bytes = static_cast<size_t>(file_size - hdr.index_offset);
-            const size_t min_idx_bytes = dense_quant_tensor_total * sizeof(PhdcIndexRec);
+            const size_t min_idx_bytes = hdr.tensor_count * sizeof(PhdcIndexRec);
             if (idx_bytes < min_idx_bytes) return false;
 
             std::vector<uint8_t> idx_buf(idx_bytes);
             fd->pread_exact(hdr.index_offset, idx_buf.data(), idx_bytes);
 
             std::unordered_map<std::string, uint64_t> offsets;
-            offsets.reserve(dense_quant_tensor_total);
+            offsets.reserve(hdr.tensor_count);
             size_t pos = 0;
-            for (size_t i = 0; i < dense_quant_tensor_total; ++i) {
+            for (size_t i = 0; i < hdr.tensor_count; ++i) {
                 if (pos + sizeof(PhdcIndexRec) > idx_bytes) return false;
                 PhdcIndexRec rec{};
                 std::memcpy(&rec, idx_buf.data() + pos, sizeof(rec));
@@ -8119,9 +8125,9 @@ struct DenseDiskCache {
                     plan->byte_size != rec.byte_size) {
                     return false;
                 }
-                offsets.emplace(std::move(name), rec.data_offset);
+                if (!offsets.emplace(std::move(name), rec.data_offset).second) return false;
             }
-            if (offsets.size() != dense_quant_tensor_total) return false;
+            if (offsets.size() != hdr.tensor_count) return false;
             read_offsets = std::move(offsets);
             read_fd = std::move(fd);
             return true;
@@ -8129,6 +8135,10 @@ struct DenseDiskCache {
             return false;
         }
 #endif
+    }
+
+    bool has_tensor(const std::string& name) const {
+        return hit && read_offsets.find(name) != read_offsets.end();
     }
 
     void stream_hit(const std::string& name, struct ggml_tensor* t, size_t nbytes) {
@@ -8162,6 +8172,12 @@ struct DenseDiskCache {
 #if !defined(_WIN32)
         if (!writable || write_fd < 0) return;
         std::lock_guard<std::mutex> lk(io_mtx);
+        if (written_names.find(name) != written_names.end()) {
+            current_tensor_skip = true;
+            return;
+        }
+        current_tensor_skip = false;
+        written_names.insert(name);
         write_entries.push_back({ name, ggml_type, byte_size, write_cur_off });
         current_tensor_expected = byte_size;
         current_tensor_written = 0;
@@ -8172,9 +8188,10 @@ struct DenseDiskCache {
 
     void write_bytes(const void* data, size_t nbytes) {
 #if !defined(_WIN32)
-        if (!writable || write_fd < 0 || nbytes == 0) return;
+        if (!writable || write_fd < 0 || nbytes == 0 || current_tensor_skip) return;
         std::lock_guard<std::mutex> lk(io_mtx);
         if (!write_all_fd(write_fd, data, nbytes)) {
+            std::fprintf(stderr, "[phollama] Dense cache: write failed, disabling cache save\n");
             cleanup_writer();
             return;
         }
@@ -8190,7 +8207,15 @@ struct DenseDiskCache {
 #if !defined(_WIN32)
         if (!writable || write_fd < 0) return;
         std::lock_guard<std::mutex> lk(io_mtx);
+        if (current_tensor_skip) {
+            current_tensor_skip = false;
+            return;
+        }
         if (current_tensor_written != current_tensor_expected) {
+            std::fprintf(stderr,
+                         "[phollama] Dense cache: tensor size mismatch (%llu vs %llu), disabling cache save\n",
+                         static_cast<unsigned long long>(current_tensor_written),
+                         static_cast<unsigned long long>(current_tensor_expected));
             cleanup_writer();
         }
 #endif
@@ -8202,8 +8227,14 @@ struct DenseDiskCache {
         return false;
 #else
         if (!writable || write_fd < 0) return false;
-        if (dense_done != dense_total || write_entries.size() != dense_total ||
-            write_total_data != expected_data_bytes) {
+        (void) dense_total;
+        if (dense_done == 0 || write_entries.empty() || dense_done != write_entries.size() ||
+            write_total_data == 0 || write_total_data > expected_data_bytes) {
+            std::fprintf(stderr,
+                         "[phollama] Dense cache: commit skipped (done=%zu entries=%zu bytes=%llu expected=%llu)\n",
+                         dense_done, write_entries.size(),
+                         static_cast<unsigned long long>(write_total_data),
+                         static_cast<unsigned long long>(expected_data_bytes));
             cleanup_writer();
             return false;
         }
@@ -8225,7 +8256,7 @@ struct DenseDiskCache {
         std::memcpy(hdr.magic, "PHDC0001", 8);
         hdr.key_hi = key_hi;
         hdr.key_lo = key_lo;
-        hdr.tensor_count = dense_total;
+        hdr.tensor_count = write_entries.size();
         hdr.index_offset = index_offset;
         hdr.total_data_bytes = write_total_data;
         if (::lseek(write_fd, 0, SEEK_SET) != 0 ||
@@ -8772,6 +8803,7 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
         std::atomic<size_t> imatrix_matched{0};
         std::atomic<size_t> imatrix_per_exp{0};
         std::atomic<size_t> imatrix_shared{0};
+        std::unordered_set<std::string> dense_unique_done{};
     } cb_ctx{
         plan_by_name,
         norm_moe_quant,
@@ -9317,12 +9349,12 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             if (ctx->dense_tensor_done == 0) {
                 ctx->dense_t_start = std::chrono::steady_clock::now();
             }
-            if (ctx->dense_cache && ctx->dense_cache->hit) {
+            if (ctx->dense_cache && ctx->dense_cache->has_tensor(name)) {
                 ctx->dense_cache->stream_hit(name, t, plan.byte_size);
-                ++ctx->dense_tensor_done;
-                if (ctx->dense_tensor_done == ctx->dense_tensor_total) {
-                    ctx->dense_t_end = std::chrono::steady_clock::now();
+                if (ctx->dense_unique_done.insert(name).second) {
+                    ++ctx->dense_tensor_done;
                 }
+                ctx->dense_t_end = std::chrono::steady_clock::now();
                 return;
             }
             const size_t n_cols = static_cast<size_t>(plan.gguf_dims.empty() ? 1 : plan.gguf_dims[0]);
@@ -9554,10 +9586,10 @@ NativeSafeTensorsLoadResult load_native_plans_with_llama(
             }
 
             if (ctx->dense_cache) ctx->dense_cache->end_tensor();
-            ++ctx->dense_tensor_done;
-            if (ctx->dense_tensor_done == ctx->dense_tensor_total) {
-                ctx->dense_t_end = std::chrono::steady_clock::now();
+            if (ctx->dense_unique_done.insert(name).second) {
+                ++ctx->dense_tensor_done;
             }
+            ctx->dense_t_end = std::chrono::steady_clock::now();
             return;
         }
 

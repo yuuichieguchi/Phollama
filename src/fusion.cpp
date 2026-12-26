@@ -49,22 +49,45 @@ inline float clamp_logit_finite(float x) {
 }
 
 size_t utf8_safe_prefix_len(std::string_view s, size_t max_len) {
-    if (max_len >= s.size()) return s.size();
-    if (max_len == 0) return 0;
-    size_t pos = max_len;
-    uint8_t next_b = static_cast<uint8_t>(s[pos]);
-    if ((next_b & 0xC0) == 0x80) {
-        size_t back = 0;
-        while (pos > 0 && back < 4) {
-            --pos;
-            ++back;
-            uint8_t b = static_cast<uint8_t>(s[pos]);
-            if ((b & 0xC0) != 0x80) return pos;
+    const size_t limit = std::min(max_len, s.size());
+    if (limit == 0) return 0;
+    size_t pos = limit;
+    size_t back = 0;
+    while (pos > 0 && back < 4) {
+        --pos;
+        ++back;
+        const uint8_t b = static_cast<uint8_t>(s[pos]);
+        if ((b & 0xC0) != 0x80) {
+            size_t need = 1;
+            if (b < 0x80) need = 1;
+            else if ((b & 0xE0) == 0xC0) need = 2;
+            else if ((b & 0xF0) == 0xE0) need = 3;
+            else if ((b & 0xF8) == 0xF0) need = 4;
+            else return pos;
+            return (pos + need <= limit) ? limit : pos;
         }
-        return 0;
     }
-    return max_len;
+    return pos;
 }
+
+// Holds back incomplete trailing multi-byte UTF-8 sequences across streaming chunks.
+struct Utf8StreamBuffer {
+    std::string buf;
+
+    std::string feed(std::string_view piece) {
+        if (piece.empty()) return "";
+        buf.append(piece.data(), piece.size());
+        const size_t complete = utf8_safe_prefix_len(buf, buf.size());
+        if (complete == 0) return "";
+        std::string out(buf.data(), complete);
+        buf.erase(0, complete);
+        return out;
+    }
+
+    void clear() {
+        buf.clear();
+    }
+};
 
 std::string utf8_safe_tail(std::string_view s, size_t max_bytes) {
     if (s.size() <= max_bytes) return std::string(s);
@@ -138,6 +161,8 @@ struct ThinkTagStripFilter {
         if (buf.empty()) return "";
         std::string out = strip_think_tags(buf);
         buf.clear();
+        const size_t safe = utf8_safe_prefix_len(out, out.size());
+        out.resize(safe);
         return out;
     }
 };
@@ -1256,8 +1281,12 @@ GenerationResult LogitFusionEngine::generate(
 
         if (!is_forced && engines_[0]->is_eog_token(next_tok)) {
             if (!pending.empty()) {
-                emitted_text += pending;
-                if (on_token) on_token(next_tok, pending);
+                const size_t safe = utf8_safe_prefix_len(pending, pending.size());
+                if (safe > 0) {
+                    std::string_view sv(pending.data(), safe);
+                    emitted_text.append(sv.data(), sv.size());
+                    if (on_token) on_token(next_tok, sv);
+                }
                 pending.clear();
             }
             result.finish_reason = "stop";
@@ -1366,8 +1395,12 @@ GenerationResult LogitFusionEngine::generate(
     }
 
     if (!callback_aborted && !pending.empty()) {
-        emitted_text += pending;
-        if (on_token) on_token(result.token_ids.empty() ? 0u : result.token_ids.back(), pending);
+        const size_t safe = utf8_safe_prefix_len(pending, pending.size());
+        if (safe > 0) {
+            std::string_view sv(pending.data(), safe);
+            emitted_text.append(sv.data(), sv.size());
+            if (on_token) on_token(result.token_ids.empty() ? 0u : result.token_ids.back(), sv);
+        }
         pending.clear();
     }
     if (!stop_triggered) {
@@ -1543,6 +1576,7 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
         }
 
         std::string r_raw_accum;
+        Utf8StreamBuffer r_utf8;
         bool saw_close = false;
         GenerationResult r_gen = reasoner->generate(
             r_ids, r_sp, [&](uint32_t tid, std::string_view piece) -> bool {
@@ -1566,14 +1600,18 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
                     safe_piece = strip_think_tags(piece);
                 }
                 if (!safe_piece.empty()) {
-                    reasoning_clean += safe_piece;
-                    if (!emit(tid, safe_piece)) {
-                        aborted = true;
-                        return false;
+                    const std::string ready = r_utf8.feed(safe_piece);
+                    if (!ready.empty()) {
+                        reasoning_clean += ready;
+                        if (!emit(tid, ready)) {
+                            aborted = true;
+                            return false;
+                        }
                     }
                 }
                 return !saw_close;
             });
+        r_utf8.clear();
 
         combined.stats.prompt_tokens += r_gen.stats.prompt_tokens;
         combined.stats.prefill_ms += r_gen.stats.prefill_ms;
@@ -1636,6 +1674,7 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     merge_stop_sequences(w_sp.stop_sequences, writer->default_stop_sequences());
 
     StrayThinkStreamFilter filter;
+    Utf8StreamBuffer w_utf8;
     GenerationResult w_gen = writer->generate(
         w_ids, w_sp, [&](uint32_t tid, std::string_view piece) -> bool {
             if (cancelled()) {
@@ -1643,16 +1682,23 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
                 return false;
             }
             const std::string filtered = filter.feed(piece);
-            if (!filtered.empty() && !emit(tid, filtered)) {
-                aborted = true;
-                return false;
+            if (!filtered.empty()) {
+                const std::string ready = w_utf8.feed(filtered);
+                if (!ready.empty() && !emit(tid, ready)) {
+                    aborted = true;
+                    return false;
+                }
             }
             return true;
         });
     if (!aborted && !cancelled()) {
         const std::string tail = filter.flush();
-        if (!tail.empty()) emit(0u, tail);
+        if (!tail.empty()) {
+            const std::string ready = w_utf8.feed(tail);
+            if (!ready.empty()) emit(0u, ready);
+        }
     }
+    w_utf8.clear();
 
     combined.stats.prompt_tokens += w_gen.stats.prompt_tokens;
     combined.stats.prefill_ms += w_gen.stats.prefill_ms;
@@ -1755,6 +1801,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         merge_stop_sequences(p_sp.stop_sequences, prop->default_stop_sequences());
 
         ThinkTagStripFilter prop_filter;
+        Utf8StreamBuffer p_utf8;
         GenerationResult p_gen = prop->generate(
             p_ids, p_sp, [&](uint32_t tid, std::string_view piece) -> bool {
                 if (cancelled()) {
@@ -1763,19 +1810,26 @@ GenerationResult OrchestratedFusionEngine::run_moa(
                 }
                 if (show_proposers_in_think) {
                     const std::string clean = prop_filter.feed(piece);
-                    if (!clean.empty() && !emit(tid, clean)) {
-                        aborted = true;
-                        return false;
+                    if (!clean.empty()) {
+                        const std::string ready = p_utf8.feed(clean);
+                        if (!ready.empty() && !emit(tid, ready)) {
+                            aborted = true;
+                            return false;
+                        }
                     }
                 }
                 return true;
             });
         if (!aborted && !cancelled() && show_proposers_in_think) {
             const std::string tail = prop_filter.flush();
-            if (!tail.empty() && !emit(0u, tail)) {
-                aborted = true;
+            if (!tail.empty()) {
+                const std::string ready = p_utf8.feed(tail);
+                if (!ready.empty() && !emit(0u, ready)) {
+                    aborted = true;
+                }
             }
         }
+        p_utf8.clear();
 
         combined.stats.prompt_tokens += p_gen.stats.prompt_tokens;
         combined.stats.prefill_ms += p_gen.stats.prefill_ms;
@@ -1792,6 +1846,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         const std::string parse_in = p_sp.prompt_opens_think ? ("<think>" + p_gen.text) : p_gen.text;
         const ParsedAssistantReply parsed = prop->parse_assistant_output(parse_in);
         std::string draft = parsed.content.empty() ? strip_think_tags(p_gen.text) : parsed.content;
+        draft.resize(utf8_safe_prefix_len(draft, draft.size()));
         drafts.push_back(std::move(draft));
     }
 
@@ -1853,6 +1908,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     merge_stop_sequences(agg_sp.stop_sequences, agg->default_stop_sequences());
 
     StrayThinkStreamFilter filter;
+    Utf8StreamBuffer a_utf8;
     GenerationResult agg_gen = agg->generate(
         agg_ids, agg_sp, [&](uint32_t tid, std::string_view piece) -> bool {
             if (cancelled()) {
@@ -1860,16 +1916,23 @@ GenerationResult OrchestratedFusionEngine::run_moa(
                 return false;
             }
             const std::string clean = filter.feed(piece);
-            if (!clean.empty() && !emit(tid, clean)) {
-                aborted = true;
-                return false;
+            if (!clean.empty()) {
+                const std::string ready = a_utf8.feed(clean);
+                if (!ready.empty() && !emit(tid, ready)) {
+                    aborted = true;
+                    return false;
+                }
             }
             return true;
         });
     if (!aborted && !cancelled()) {
         const std::string tail = filter.flush();
-        if (!tail.empty()) emit(0u, tail);
+        if (!tail.empty()) {
+            const std::string ready = a_utf8.feed(tail);
+            if (!ready.empty()) emit(0u, ready);
+        }
     }
+    a_utf8.clear();
 
     combined.stats.prompt_tokens += agg_gen.stats.prompt_tokens;
     combined.stats.prefill_ms += agg_gen.stats.prefill_ms;

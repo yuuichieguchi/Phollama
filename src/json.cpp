@@ -29,24 +29,59 @@ void append_utf8(std::string& out, uint32_t cp) {
 
 void escape_json_string(std::string& out, std::string_view sv) {
     out.push_back('"');
-    for (unsigned char c : sv) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
+    size_t i = 0;
+    const size_t n = sv.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(sv[i]);
+        if (c < 0x80) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+            ++i;
+            continue;
+        }
+        // Validate multi-byte UTF-8 per RFC 3629; replace invalid/truncated bytes with U+FFFD.
+        size_t len = 0;
+        if (c >= 0xC2 && c <= 0xDF && i + 1 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            if (b1 >= 0x80 && b1 <= 0xBF) len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const bool b1_ok = (c == 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
+                             : (c == 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
+                             : (b1 >= 0x80 && b1 <= 0xBF);
+            if (b1_ok && b2 >= 0x80 && b2 <= 0xBF) len = 3;
+        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+            const bool b1_ok = (c == 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
+                             : (c == 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
+                             : (b1 >= 0x80 && b1 <= 0xBF);
+            if (b1_ok && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) len = 4;
+        }
+        if (len > 0) {
+            out.append(sv.data() + i, len);
+            i += len;
+        } else {
+            out += "\xef\xbf\xbd";
+            ++i;
         }
     }
     out.push_back('"');

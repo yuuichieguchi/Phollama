@@ -295,24 +295,25 @@ uint64_t get_file_size_bytes(const std::string& path) {
 }
 
 size_t utf8_safe_prefix_len(const std::string& s, size_t max_len) {
-    if (max_len >= s.size()) return s.size();
-    if (max_len == 0) return 0;
-
-    size_t pos = max_len;
-    uint8_t next_b = static_cast<uint8_t>(s[pos]);
-    if ((next_b & 0xC0) == 0x80) {
-        size_t back = 0;
-        while (pos > 0 && back < 4) {
-            --pos;
-            ++back;
-            uint8_t b = static_cast<uint8_t>(s[pos]);
-            if ((b & 0xC0) != 0x80) {
-                return pos;
-            }
+    const size_t limit = std::min(max_len, s.size());
+    if (limit == 0) return 0;
+    size_t pos = limit;
+    size_t back = 0;
+    while (pos > 0 && back < 4) {
+        --pos;
+        ++back;
+        const uint8_t b = static_cast<uint8_t>(s[pos]);
+        if ((b & 0xC0) != 0x80) {
+            size_t need = 1;
+            if (b < 0x80) need = 1;
+            else if ((b & 0xE0) == 0xC0) need = 2;
+            else if ((b & 0xF0) == 0xE0) need = 3;
+            else if ((b & 0xF8) == 0xF0) need = 4;
+            else return pos;
+            return (pos + need <= limit) ? limit : pos;
         }
-        return 0;
     }
-    return max_len;
+    return pos;
 }
 
 size_t longest_common_prefix(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
@@ -7200,9 +7201,13 @@ void LlamaEngine::scheduler_loop() const {
 
         if (err_msg.empty()) {
             if (!sl.stop_triggered && !sl.pending.empty()) {
-                sl.emitted_text += sl.pending;
-                if (req->on_token) {
-                    req->on_token(static_cast<uint32_t>(sl.last_emitted_tok), sl.pending);
+                const size_t safe = utf8_safe_prefix_len(sl.pending, sl.pending.size());
+                if (safe > 0) {
+                    const std::string tail = sl.pending.substr(0, safe);
+                    sl.emitted_text += tail;
+                    if (req->on_token) {
+                        req->on_token(static_cast<uint32_t>(sl.last_emitted_tok), tail);
+                    }
                 }
                 sl.pending.clear();
             }
@@ -7718,14 +7723,17 @@ void LlamaEngine::scheduler_loop() const {
 
         if (!is_forced_wrapup && llama_vocab_is_eog(vocab_, tok_id)) {
             if (!sl.stop_triggered && !sl.pending.empty()) {
-                std::string tail = std::move(sl.pending);
+                const size_t safe = utf8_safe_prefix_len(sl.pending, sl.pending.size());
+                const std::string tail = sl.pending.substr(0, safe);
                 sl.pending.clear();
-                sl.emitted_text += tail;
-                if (req->on_token && !req->on_token(static_cast<uint32_t>(sl.last_emitted_tok), tail)) {
-                    req->result.finish_reason = "stop";
-                    sl.stop_triggered = true;
-                    finish_slot(sl, "");
-                    return false;
+                if (!tail.empty()) {
+                    sl.emitted_text += tail;
+                    if (req->on_token && !req->on_token(static_cast<uint32_t>(sl.last_emitted_tok), tail)) {
+                        req->result.finish_reason = "stop";
+                        sl.stop_triggered = true;
+                        finish_slot(sl, "");
+                        return false;
+                    }
                 }
             }
             if (req->params.rewind_control &&
