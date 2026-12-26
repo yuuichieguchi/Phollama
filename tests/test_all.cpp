@@ -13700,6 +13700,30 @@ int main(int argc, char** argv) {
                 CHECK(dt.n_ctx_per_slot <= 4096u);
             }
 
+            // Regression: preloading Stage 1 + registering non-evictable OrchestratedFusionEngine
+            // with max_loaded_models=2 keeps both models resident without evicting Stage 1.
+            {
+                phollama::EngineLoadOptions f_opts;
+                f_opts.n_gpu_layers = 0;
+                f_opts.persist_kv_cache = false;
+                phollama::ModelRegistry freg(f_opts, 2);
+                const std::string id1 = freg.register_model(gguf_a, "stage1", /*preload=*/true);
+                const std::string id2 = freg.register_model(gguf_b, "stage2", /*preload=*/false);
+                auto e1_before = freg.acquire(id1);
+                CHECK(e1_before != nullptr);
+                phollama::FusionConfig fc;
+                fc.mode = phollama::FusionMode::ThinkRelay;
+                fc.models = {id1, id2};
+                fc.alias = "relay-resident";
+                auto fused = phollama::create_registry_fusion_engine(freg, fc, f_opts);
+                freg.register_external_engine(fused, fc.alias, /*make_default=*/true);
+                auto e2 = freg.acquire(id2);
+                CHECK(e2 != nullptr);
+                auto e1_after = freg.acquire(id1);
+                CHECK(e1_after.get() == e1_before.get());
+                std::cout << "  [FusionPreloadStage1Resident] PASS\n";
+            }
+
             // Streaming SSE mid-stream exception emits error chunk and [DONE]
             {
                 struct ThrowingStreamEngine : phollama::InferenceEngine {

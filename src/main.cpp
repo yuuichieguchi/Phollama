@@ -1828,8 +1828,14 @@ int main(int argc, char** argv) {
 
             phollama::ModelRegistry registry(lopts, max_loaded);
             std::vector<std::string> registered_ids;
+            const bool fusion_preload_stage1 =
+                fopts.active &&
+                (fopts.cfg.mode == phollama::FusionMode::ThinkRelay ||
+                 fopts.cfg.mode == phollama::FusionMode::MoA);
             for (size_t i = 0; i < model_paths.size(); ++i) {
-                bool preload = (!fopts.active && model_paths.size() == 1 && models_dir.empty());
+                const bool preload =
+                    (!fopts.active && model_paths.size() == 1 && models_dir.empty()) ||
+                    (fusion_preload_stage1 && i == 0 && max_loaded >= 1);
                 registered_ids.push_back(registry.register_model(model_paths[i], "", preload, cli_smart_tuned && preload));
             }
             if (!models_dir.empty()) {
