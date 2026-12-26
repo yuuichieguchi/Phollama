@@ -1241,6 +1241,7 @@ async function recordWebuiSession({
   cfg,
   binPath,
   modelPath,
+  modelPaths,
   modelLabel,
   serveArgs,
   port,
@@ -1261,6 +1262,10 @@ async function recordWebuiSession({
   if (!externalUrl && !fs.existsSync(binPath)) {
     throw new Error(`Phollama binary not found: ${binPath}`);
   }
+  const resolvedModelPaths = Array.isArray(modelPaths) && modelPaths.length
+    ? modelPaths.map(String)
+    : (modelPath ? [String(modelPath)] : []);
+  const primaryModelPath = resolvedModelPaths[0] || String(modelPath || '');
 
   const webuiCfg = cfg.webui || {};
   const shouldDisableTools = Boolean(disableTools || webuiCfg.disableTools);
@@ -1293,7 +1298,7 @@ async function recordWebuiSession({
     console.log(`[demo:webui] Connecting to existing server at ${baseUrl}...`);
   } else {
     console.log(`[demo:webui] Starting server on port ${port}...`);
-    serverProc = spawn(binPath, ['serve', modelPath, ...serveCmd], {
+    serverProc = spawn(binPath, ['serve', ...resolvedModelPaths, ...serveCmd], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     serverProc.stdout.setEncoding('utf8').on('data', pushLog);
@@ -1306,7 +1311,7 @@ async function recordWebuiSession({
 
   try {
     // Wait for server health + /v1/models
-    const serverDeadline = Date.now() + 180_000;
+    const serverDeadline = Date.now() + 240_000;
     let serverReady = false;
     while (Date.now() < serverDeadline) {
       if (serverProc && serverProc.exitCode !== null) {
@@ -1494,6 +1499,12 @@ async function recordWebuiSession({
             right: Math.round(60 + r.right * 1.25),
             top: Math.round(80 + r.top * 1.25),
             bottom: Math.round(80 + r.bottom * 1.25),
+            norm_x: Number(((r.left + r.width * 0.5) / ${viewportCssW}).toFixed(4)),
+            norm_y: Number(((r.top + r.height * 0.5) / ${viewportCssH}).toFixed(4)),
+            norm_left: Number((r.left / ${viewportCssW}).toFixed(4)),
+            norm_top: Number((r.top / ${viewportCssH}).toFixed(4)),
+            norm_w: Number((r.width / ${viewportCssW}).toFixed(4)),
+            norm_h: Number((r.height / ${viewportCssH}).toFixed(4)),
           };
         };
         return {
@@ -1509,9 +1520,8 @@ async function recordWebuiSession({
 
     for (let turnIdx = 0; turnIdx < prompts.length; turnIdx += 1) {
       const promptText = prompts[turnIdx];
-      const typeStartMs = Math.round(performance.now() - t0);
-
       await evalJs(cdp, `document.getElementById('prompt').focus()`);
+      const typeStartMs = Math.round(performance.now() - t0);
       for (const ch of promptText) {
         await evalJs(
           cdp,
@@ -1523,6 +1533,9 @@ async function recordWebuiSession({
         );
         await sleep(22);
       }
+      const typeEndMs = Math.round(performance.now() - t0);
+      // Pause after finishing typing so cursor moves sequentially to Send before clicking.
+      await sleep(360);
 
       const prevReqs = telemetryState.total_requests;
       const prevDrafted = telemetryState.total_drafted_tokens;
@@ -1531,7 +1544,7 @@ async function recordWebuiSession({
 
       await evalJs(cdp, `document.getElementById('sendBtn').click()`);
 
-      const turnDeadline = Date.now() + (turnTimeout || 120_000);
+      const turnDeadline = Date.now() + (turnTimeout || 300_000);
       let turnCompleted = false;
       let decodeStartMs = null;
       let aiStartPt = null;
@@ -1543,8 +1556,15 @@ async function recordWebuiSession({
             const stop = document.getElementById('stopBtn');
             const msgs = document.querySelectorAll('#messages .msg.assistant');
             const last = msgs[msgs.length - 1];
+            const rich = last ? last.querySelector('.rich-body') : null;
             const body = last ? last.querySelector('.msg-body') : null;
-            const textLen = body ? body.innerText.trim().length : 0;
+            const det = last ? last.querySelector('details.think') : null;
+            const msgBox = document.getElementById('messages');
+            if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+            const richLen = rich ? rich.innerText.trim().length : 0;
+            const bodyLen = body ? body.innerText.trim().length : 0;
+            const thinkLen = det ? (det.querySelector('pre')?.innerText?.trim().length || 0) : 0;
+            const textLen = Math.max(richLen, bodyLen);
             let aiPt = null;
             if (last && textLen > 0) {
               const r = last.getBoundingClientRect();
@@ -1558,17 +1578,22 @@ async function recordWebuiSession({
             return {
               uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
               textLen,
+              richLen,
+              thinkLen,
               aiPt,
             };
           })()`,
         );
-        if (decodeStartMs === null && (telemetryState.phase === 'decode' || pollRes.textLen > 0)) {
+        if (decodeStartMs === null && (telemetryState.phase === 'decode' || pollRes.textLen > 0 || pollRes.thinkLen > 0)) {
           decodeStartMs = Math.round(performance.now() - t0);
         }
         if (!aiStartPt && pollRes.aiPt) {
           aiStartPt = pollRes.aiPt;
         }
-        if (pollRes.uiDone && telemetryState.total_requests >= prevReqs + 1 && telemetryState.active_slots === 0) {
+        const elapsedSinceSubmit = Math.round(performance.now() - t0) - submitMs;
+        if (pollRes.uiDone && (pollRes.textLen > 0) &&
+            telemetryState.active_slots === 0 &&
+            (telemetryState.total_requests >= prevReqs + 1 || elapsedSinceSubmit > 1500)) {
           turnCompleted = true;
           break;
         }
@@ -1589,7 +1614,11 @@ async function recordWebuiSession({
           const last = msgs[msgs.length - 1];
           if (!last) return { error: 'No assistant message found' };
           const metaEl = last.querySelector('.msg-actions span');
+          const richEl = last.querySelector('.rich-body');
           const bodyEl = last.querySelector('.msg-body');
+          const thinkEl = last.querySelector('details.think > pre');
+          const msgBox = document.getElementById('messages');
+          if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
           const r = last.getBoundingClientRect();
           const aiEndPt = r.width > 0 && r.height > 0
             ? {
@@ -1599,7 +1628,8 @@ async function recordWebuiSession({
             : null;
           return {
             ui_meta: metaEl ? metaEl.textContent.trim() : '',
-            response_text: bodyEl ? bodyEl.innerText.trim() : '',
+            response_text: (richEl ? richEl.innerText : (bodyEl ? bodyEl.innerText : '')).trim(),
+            reasoning_text: thinkEl ? thinkEl.innerText.trim() : '',
             ai_end_pt: aiEndPt,
           };
         })()`,
@@ -1612,16 +1642,19 @@ async function recordWebuiSession({
       const draftedDelta = telemetryState.total_drafted_tokens - prevDrafted;
       const acceptedDelta = telemetryState.total_accepted_draft_tokens - prevAccepted;
       const specPct = draftedDelta > 0 ? Number(((acceptedDelta / draftedDelta) * 100).toFixed(1)) : 0.0;
-      const decodeTps = telemetryState.last_decode_tps;
+      const metaMatch = /([0-9]+(?:\.[0-9]+)?)\s*tok\/s/.exec(turnInspect.ui_meta || '');
+      const parsedUiTps = metaMatch ? Number(metaMatch[1]) : 0;
+      const decodeTps = telemetryState.last_decode_tps > 0 ? telemetryState.last_decode_tps : parsedUiTps;
 
       console.log(
-        `[demo:webui] Turn ${turnIdx + 1} done: decode ${decodeTps.toFixed(2)} tok/s (spec ${specPct.toFixed(1)}%, swap_delta=${telemetryState.swap_delta})`,
+        `[demo:webui] Turn ${turnIdx + 1} done: decode ${decodeTps.toFixed(2)} tok/s (spec ${specPct.toFixed(1)}%, mem=${telemetryState.process_mem_gib.toFixed(2)} GiB, swap_delta=${telemetryState.swap_delta})`,
       );
 
       turns.push({
         turn: turnIdx + 1,
         prompt: promptText,
         type_start_ms: typeStartMs,
+        type_end_ms: typeEndMs,
         submit_ms: submitMs,
         decode_start_ms: decodeStartMs ?? submitMs + 600,
         done_ms: doneMs,
@@ -1632,7 +1665,10 @@ async function recordWebuiSession({
         drafted_tokens: draftedDelta,
         accepted_tokens: acceptedDelta,
         ui_meta: turnInspect.ui_meta,
+        reasoning_text: turnInspect.reasoning_text || '',
         response_text: turnInspect.response_text,
+        process_mem_gib: telemetryState.process_mem_gib,
+        swap_delta: telemetryState.swap_delta,
       });
 
       const isLastTurn = turnIdx === prompts.length - 1;
@@ -1655,9 +1691,10 @@ async function recordWebuiSession({
       meta: {
         mode: 'webui',
         version: telemetryState.version,
-        model: modelPath,
+        model: primaryModelPath,
+        models: resolvedModelPaths,
         model_label: modelLabel,
-        short_model: deriveShortModel(modelPath),
+        short_model: deriveShortModel(primaryModelPath),
         serve_args: cleanServeArgs,
         flags: cleanServeArgs.join(' '),
         port,
@@ -2298,8 +2335,853 @@ window.__renderFrame = async (frameIndex) => {
 </html>`;
 }
 
+function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noSummary }) {
+  const meta = recording.meta || {};
+  const left = recording.left || {};
+  const right = recording.right || {};
+  const cmpCfg = (cfg.webui && cfg.webui.compare) || {};
+  const capCfg = cmpCfg.captions || {};
+  const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const modelLabel = String(meta.model_label || cfg.modelLabel || 'Qwen4-35B-A3B');
+  const leftLabel = String(meta.left_label || 'Vanilla Qwen4-35B-A3B');
+  const rightLabel = String(meta.right_label || 'Qwen4-35B-A3B + Gemma-4-31B (Think Relay)');
+
+  const leftFramesDir = path.resolve(baseDir, left.meta?.frames_dir || '.');
+  const rightFramesDir = path.resolve(baseDir, right.meta?.frames_dir || '.');
+
+  const packFrames = (rec, dir) =>
+    (rec.frames || []).map((f) => ({
+      t_ms: Number(f.t_ms || 0),
+      url: pathToFileURL(path.resolve(dir, f.file)).href,
+      live_tps: Number(f.live_tps || 0),
+      phase: String(f.phase || 'idle'),
+    }));
+
+  const leftTurns = Array.isArray(left.turns) ? left.turns : [];
+  const rightTurns = Array.isArray(right.turns) ? right.turns : [];
+  const nTurns = Math.min(leftTurns.length, rightTurns.length);
+
+  const lRects = (left.events && left.events.ui_rects) || {};
+  const rRects = (right.events && right.events.ui_rects) || {};
+
+  const pickNormPt = (rect, fbX, fbY) => {
+    if (rect && typeof rect.norm_x === 'number' && typeof rect.norm_y === 'number') {
+      return { x: rect.norm_x, y: rect.norm_y };
+    }
+    return { x: fbX, y: fbY };
+  };
+
+  const cursorPts = {
+    leftPrompt: pickNormPt(lRects.prompt, 0.45, 0.90),
+    leftSend: pickNormPt(lRects.sendBtn, 0.92, 0.92),
+    rightPrompt: pickNormPt(rRects.prompt, 0.45, 0.90),
+    rightSend: pickNormPt(rRects.sendBtn, 0.92, 0.92),
+  };
+
+  const introMs = 2000;
+  const holdAfterBothMs = Number(cmpCfg.holdAfterBothMs || 4500);
+  const preTypeLeadMs = 700;
+  const summarySec = noSummary ? 0 : 4.2;
+
+  const segments = [];
+  let cursorMs = 0;
+  segments.push({
+    kind: 'intro',
+    turnIdx: -1,
+    v0: cursorMs,
+    v1: cursorMs + introMs,
+    l0: 0,
+    l1: 0,
+    r0: 0,
+    r1: 0,
+    caption: String(capCfg.intro || 'Side-by-side comparison: Vanilla Qwen4-35B-A3B (left) vs. Think Relay Fusion with Gemma-4-31B (right)'),
+  });
+  cursorMs += introMs;
+
+  for (let i = 0; i < nTurns; i += 1) {
+    const lt = leftTurns[i];
+    const rt = rightTurns[i];
+    const lTypeStart = Number(lt.type_start_ms || 0);
+    const rTypeStart = Number(rt.type_start_ms || 0);
+    const lTypeEnd = Number(lt.type_end_ms || Math.max(lTypeStart, Number(lt.submit_ms || lTypeStart) - 320));
+    const rTypeEnd = Number(rt.type_end_ms || Math.max(rTypeStart, Number(rt.submit_ms || rTypeStart) - 320));
+    const lSubmit = Number(lt.submit_ms || lTypeEnd + 320);
+    const rSubmit = Number(rt.submit_ms || rTypeEnd + 320);
+
+    const l0 = Math.max(0, lTypeStart - preTypeLeadMs);
+    const r0 = Math.max(0, rTypeStart - preTypeLeadMs);
+    const lEnd = Math.min(Number(left.meta?.duration_ms || lt.done_ms + 800), Number(lt.done_ms || 0) + 600);
+    const rEnd = Math.min(Number(right.meta?.duration_ms || rt.done_ms + 800), Number(rt.done_ms || 0) + 600);
+    const lSpan = Math.max(600, lEnd - l0);
+    const rSpan = Math.max(600, rEnd - r0);
+    const segDur = Math.max(lSpan, rSpan) + holdAfterBothMs;
+
+    const lGenSec = Math.max(0.1, (Number(lt.done_ms || 0) - lSubmit) / 1000);
+    const rGenSec = Math.max(0.1, (Number(rt.done_ms || 0) - rSubmit) / 1000);
+
+    const turnCap = Array.isArray(capCfg.turns) && capCfg.turns[i] ? capCfg.turns[i] : {};
+    segments.push({
+      kind: 'turn',
+      turnIdx: i,
+      v0: cursorMs,
+      v1: cursorMs + segDur,
+      l0,
+      l1: lEnd,
+      r0,
+      r1: rEnd,
+      lDoneOff: Math.max(0, Number(lt.done_ms || 0) - l0),
+      rDoneOff: Math.max(0, Number(rt.done_ms || 0) - r0),
+      typeStartOff: Math.max(0, Math.min(lTypeStart - l0, rTypeStart - r0)),
+      typeEndOff: Math.max(0, Math.max(lTypeEnd - l0, rTypeEnd - r0)),
+      submitOff: Math.max(0, Math.max(lSubmit - l0, rSubmit - r0)),
+      lGenSec,
+      rGenSec,
+      lTps: Number(lt.decode_tps || 0),
+      rTps: Number(rt.decode_tps || 0),
+      capTyping: String(turnCap.typing || `Turn ${i + 1}: Entering the exact same Japanese prompt into both models`),
+      capStreaming: String(turnCap.streaming || `Turn ${i + 1}: Left generates directly with Qwen4; Right relays reasoning into Gemma-4-31B`),
+      capHold: String(turnCap.hold || `Turn ${i + 1} complete: Compare Japanese naturalness, phrasing, and nuance side by side`),
+    });
+    cursorMs += segDur;
+  }
+  const totalVideoMs = cursorMs + 400;
+
+  const lm = left.metrics || {};
+  const rm = right.metrics || {};
+  const maxSwap = Math.max(Number(lm.swap_delta || 0), Number(rm.swap_delta || 0));
+  const fmtSwap = (s) => (Number(s || 0) === 0 ? 'Swap 0' : `Swap +${s}`);
+  const fmtMem = (m) => `${Number(m.process_mem_gib || 0).toFixed(2)} GiB · ${fmtSwap(m.swap_delta)}`;
+
+  const lAvgSec = leftTurns.length
+    ? leftTurns.reduce((a, t) => a + Math.max(0.1, (Number(t.done_ms || 0) - Number(t.submit_ms || 0)) / 1000), 0) / leftTurns.length
+    : 0;
+  const rAvgSec = rightTurns.length
+    ? rightTurns.reduce((a, t) => a + Math.max(0.1, (Number(t.done_ms || 0) - Number(t.submit_ms || 0)) / 1000), 0) / rightTurns.length
+    : 0;
+
+  const sumCfg = (cfg.webui && cfg.webui.summary) || cfg.summary || {};
+  const tplVars = {
+    version: ver,
+    modelLabel,
+    left_time: `${lAvgSec.toFixed(1)}s / turn`,
+    right_time: `${rAvgSec.toFixed(1)}s / turn`,
+    left_mem: fmtMem(lm),
+    right_mem: fmtMem(rm),
+    swap_label: fmtSwap(maxSwap),
+  };
+  const summaryBadge = String(sumCfg.badge || 'THINK RELAY FUSION');
+  const summaryTitle = applyTemplate(
+    sumCfg.title || 'Phollama v{version} · Qwen4-35B-A3B + Gemma-4-31B',
+    tplVars,
+  );
+  const summarySubtitle = applyTemplate(
+    sumCfg.subtitle || `Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · ${tplVars.swap_label}`,
+    tplVars,
+  );
+  const summaryInstall = applyTemplate(
+    sumCfg.installCommand || 'Phollama serve qwen4-35b-a3b.gguf gemma-4-31B-it --fusion think_relay --max-loaded-models 1',
+    tplVars,
+  );
+  const rawRows = Array.isArray(sumCfg.rows) && sumCfg.rows.length
+    ? sumCfg.rows
+    : [
+        { label: `Left: ${leftLabel}`, speed: '{left_time}', detail: '{left_mem}', highlight: false },
+        { label: `Right: ${rightLabel}`, speed: '{right_time}', detail: '{right_mem}', highlight: true },
+      ];
+  const summaryRowsHtml = rawRows
+    .map((r) => {
+      const lbl = escapeHtml(applyTemplate(r.label, tplVars));
+      const spd = escapeHtml(applyTemplate(r.speed, tplVars));
+      const dtl = escapeHtml(applyTemplate(r.detail, tplVars));
+      return `<div class="sum-row sum-item${r.highlight ? ' highlight' : ''}">
+        <span>${lbl}</span>
+        <span class="sum-num">${spd}</span>
+        <span class="sum-detail">${dtl}</span>
+      </div>`;
+    })
+    .join('\n');
+
+  const footerHw = String(
+    cmpCfg.footerHw || `Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · ${tplVars.swap_label}`,
+  );
+  const footerNote = String(
+    cmpCfg.footerNote || 'Identical Japanese prompts · Tools OFF · 1.0x unedited real-time recording',
+  );
+
+  const payload = {
+    version: ver,
+    fps: VIDEO_FPS,
+    totalVideoMs,
+    summarySec,
+    xfadeSec: XFADE_SEC,
+    segments,
+    nTurns,
+    cursorPts,
+    leftFrames: packFrames(left, leftFramesDir),
+    rightFrames: packFrames(right, rightFramesDir),
+    summaryBadge,
+  };
+  const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${fontFaceCss()}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    overflow: hidden;
+    background: #0b1018;
+    color: #e2e8f0;
+    font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage {
+    position: relative;
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    background: radial-gradient(circle at 75% 20%, rgba(79, 124, 102, 0.08), transparent 45%),
+                radial-gradient(circle at 25% 80%, rgba(100, 132, 163, 0.07), transparent 45%),
+                #0b1018;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .top-banner {
+    height: 66px;
+    flex-shrink: 0;
+    padding: 0 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid #243041;
+    background: #0f1621;
+    z-index: 10;
+  }
+  .tb-left { display: flex; align-items: center; gap: 14px; }
+  .tb-brand { font-size: 22px; font-weight: 700; color: #f1f5f9; letter-spacing: -0.02em; }
+  .tb-sep { color: #475569; font-size: 18px; }
+  .tb-model {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, "Hiragino Sans", monospace;
+    font-size: 17px;
+    font-weight: 600;
+    color: #9cb4cc;
+  }
+  .tb-right { display: flex; align-items: center; gap: 12px; }
+  .pill {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: #151e2c;
+    border: 1px solid #2f3e52;
+    border-radius: 999px;
+    padding: 5px 13px;
+    white-space: nowrap;
+  }
+  .pill-clock { color: #b7c8da; border-color: #3a4c63; }
+  .pill-turn { color: #e2e8f0; }
+  .pill-status { color: #94a3b8; font-size: 12.5px; padding: 4px 11px; }
+  .pill-status.left-active { color: #c7d9ea; background: rgba(100, 132, 163, 0.16); border-color: #5b7896; }
+  .pill-status.right-active { color: #c9e2d5; background: rgba(79, 124, 102, 0.18); border-color: #52846c; }
+  .panes-clip {
+    height: 898px;
+    flex-shrink: 0;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .panes {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 28px;
+    padding: 14px 36px 0;
+    transform-origin: 50% 90%;
+    will-change: transform;
+  }
+  .win {
+    width: 888px;
+    height: 884px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #0f1621;
+    border: 1.5px solid #35455a;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.42);
+  }
+  .win.win-right {
+    border-color: #4d7c66;
+  }
+  .win-head {
+    height: 46px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: #131c2a;
+    border-bottom: 1px solid #263346;
+  }
+  .win-head-left { display: flex; align-items: center; gap: 10px; }
+  .dots { display: flex; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; opacity: 0.78; }
+  .dot.r { background: #b86a70; }
+  .dot.y { background: #bfa167; }
+  .dot.g { background: #6f9c79; }
+  .win-label {
+    font-family: "Hiragino Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+    font-size: 14px;
+    font-weight: 700;
+    color: #9bb8d4;
+  }
+  .win-right .win-label { color: #8bc0a5; }
+  .win-viewport {
+    position: relative;
+    width: 888px;
+    height: 838px;
+    background: #0f1621;
+    overflow: hidden;
+  }
+  .vp-zoom {
+    position: relative;
+    width: 888px;
+    height: 838px;
+    transform-origin: 0% 96%;
+    will-change: transform;
+  }
+  .vp-zoom img {
+    display: block;
+    width: 888px;
+    height: 838px;
+    object-fit: contain;
+    background: #0f1621;
+  }
+  .pane-cursor {
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    pointer-events: none;
+    opacity: 0;
+    z-index: 12;
+    transform: translate(-3px, -2px);
+    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.65));
+  }
+  .pane-ripple {
+    position: absolute;
+    width: 34px;
+    height: 34px;
+    margin-left: -17px;
+    margin-top: -17px;
+    border-radius: 50%;
+    border: 2px solid #cbd5e1;
+    background: rgba(203, 213, 225, 0.14);
+    pointer-events: none;
+    opacity: 0;
+    z-index: 11;
+  }
+  .done-badge {
+    position: absolute;
+    left: 16px;
+    bottom: 72px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13.5px;
+    font-weight: 700;
+    opacity: 0;
+    transform: translateY(6px);
+    pointer-events: none;
+    z-index: 15;
+  }
+  .done-badge.left {
+    color: #dbe6f2;
+    background: rgba(15, 22, 33, 0.94);
+    border: 1.5px solid #5b7896;
+  }
+  .done-badge.right {
+    color: #e2f0e9;
+    background: rgba(18, 42, 34, 0.94);
+    border: 1.5px solid #568c72;
+  }
+  .caption-bar {
+    height: 62px;
+    flex-shrink: 0;
+    padding: 0 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+  }
+  .caption-pill {
+    max-width: 1760px;
+    padding: 9px 26px;
+    border-radius: 10px;
+    background: #141d2b;
+    border: 1px solid #2c3a4f;
+    color: #f1f5f9;
+    font-size: 19px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .footer-bar {
+    height: 54px;
+    flex-shrink: 0;
+    padding: 0 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid #1d2736;
+    background: #0d131d;
+    z-index: 10;
+  }
+  .footer-hw {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px;
+    color: #94a3b8;
+  }
+  .footer-note {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 13px;
+    color: #8bc0a5;
+    font-weight: 600;
+  }
+  .summary-layer {
+    position: absolute;
+    inset: 0;
+    background: #0b1018;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 30;
+  }
+  .sum-badge {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 18px;
+    font-weight: 700;
+    color: #8bc0a5;
+    background: rgba(77, 124, 102, 0.16);
+    border: 1.5px solid #4d7c66;
+    border-radius: 999px;
+    padding: 7px 22px;
+    margin-bottom: 18px;
+  }
+  .sum-title {
+    font-size: 42px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #f1f5f9;
+    margin-bottom: 10px;
+    text-align: center;
+  }
+  .sum-sub {
+    font-size: 20px;
+    color: #94a3b8;
+    margin-bottom: 32px;
+    text-align: center;
+  }
+  .sum-row {
+    display: grid;
+    grid-template-columns: 760px 280px 420px;
+    align-items: center;
+    width: 1520px;
+    height: 74px;
+    margin-bottom: 14px;
+    padding: 0 28px;
+    border-radius: 12px;
+    background: #131c2a;
+    border: 1.5px solid #2b384d;
+    font-size: 22px;
+    color: #e2e8f0;
+  }
+  .sum-row.head {
+    height: 42px;
+    background: transparent;
+    border-color: transparent;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #7c8da3;
+    margin-bottom: 6px;
+  }
+  .sum-row.highlight {
+    background: rgba(77, 124, 102, 0.14);
+    border-color: #4d7c66;
+  }
+  .sum-num {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-weight: 700;
+    font-size: 24px;
+  }
+  .sum-row.highlight .sum-num { color: #9ad0b4; }
+  .sum-detail {
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 18px;
+    color: #94a3b8;
+  }
+  .sum-install {
+    margin-top: 26px;
+    padding: 15px 28px;
+    border-radius: 10px;
+    background: #131c2a;
+    border: 1px solid #2b384d;
+    font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    font-size: 18px;
+    color: #9bb8d4;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="top-banner">
+      <div class="tb-left">
+        <div class="tb-brand">Phollama v${escapeHtml(ver)}</div>
+        <div class="tb-sep">|</div>
+        <div class="tb-model">${escapeHtml(modelLabel)} · Japanese Quality Comparison</div>
+      </div>
+      <div class="tb-right">
+        <div class="pill pill-turn" id="pill-turn">READY</div>
+        <div class="pill pill-clock" id="pill-clock">1.0x REAL-TIME · 00.0s</div>
+      </div>
+    </div>
+
+    <div class="panes-clip">
+      <div class="panes" id="panes-wrap">
+        <div class="win win-left">
+          <div class="win-head">
+            <div class="win-head-left">
+              <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
+              <div class="win-label">${escapeHtml(leftLabel)}</div>
+            </div>
+            <div class="pill pill-status" id="status-left">READY</div>
+          </div>
+          <div class="win-viewport">
+            <div class="vp-zoom" id="zoom-left">
+              <img id="img-left" alt="Vanilla Qwen4" />
+              <div class="pane-ripple" id="ripple-left"></div>
+              <svg class="pane-cursor" id="cursor-left" viewBox="0 0 24 24" fill="none">
+                <path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <div class="done-badge left" id="done-left"></div>
+          </div>
+        </div>
+
+        <div class="win win-right">
+          <div class="win-head">
+            <div class="win-head-left">
+              <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
+              <div class="win-label">${escapeHtml(rightLabel)}</div>
+            </div>
+            <div class="pill pill-status" id="status-right">READY</div>
+          </div>
+          <div class="win-viewport">
+            <div class="vp-zoom" id="zoom-right">
+              <img id="img-right" alt="Fused Qwen4 + Gemma-4" />
+              <div class="pane-ripple" id="ripple-right"></div>
+              <svg class="pane-cursor" id="cursor-right" viewBox="0 0 24 24" fill="none">
+                <path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <div class="done-badge right" id="done-right"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="caption-bar">
+      <div class="caption-pill" id="caption-text">${escapeHtml(segments[0].caption)}</div>
+    </div>
+
+    <div class="footer-bar">
+      <div class="footer-hw">${escapeHtml(footerHw)}</div>
+      <div class="footer-note">${escapeHtml(footerNote)}</div>
+    </div>
+
+    <div class="summary-layer" id="summary-layer">
+      <div class="sum-badge sum-item">${escapeHtml(summaryBadge)}</div>
+      <div class="sum-title sum-item">${escapeHtml(summaryTitle)}</div>
+      <div class="sum-sub sum-item">${escapeHtml(summarySubtitle)}</div>
+      <div class="sum-row head sum-item">
+        <span>Model Configuration</span>
+        <span>Avg Turn Time</span>
+        <span>Footprint</span>
+      </div>
+      ${summaryRowsHtml}
+      <div class="sum-install sum-item">${escapeHtml(summaryInstall)}</div>
+    </div>
+  </div>
+<script>
+const DATA = ${payloadJson};
+const VP_W = 888;
+const VP_H = 838;
+const panesWrap = document.getElementById('panes-wrap');
+const zoomLeft = document.getElementById('zoom-left');
+const zoomRight = document.getElementById('zoom-right');
+const imgLeft = document.getElementById('img-left');
+const imgRight = document.getElementById('img-right');
+const statusLeft = document.getElementById('status-left');
+const statusRight = document.getElementById('status-right');
+const doneLeft = document.getElementById('done-left');
+const doneRight = document.getElementById('done-right');
+const cursorLeft = document.getElementById('cursor-left');
+const cursorRight = document.getElementById('cursor-right');
+const rippleLeft = document.getElementById('ripple-left');
+const rippleRight = document.getElementById('ripple-right');
+const captionText = document.getElementById('caption-text');
+const pillTurn = document.getElementById('pill-turn');
+const pillClock = document.getElementById('pill-clock');
+const summaryLayer = document.getElementById('summary-layer');
+const summaryItems = Array.from(document.querySelectorAll('.sum-item'));
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const easeOutCubic = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+const easeInOutCubic = (t) => {
+  const x = clamp01(t);
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+};
+
+const frameAt = (arr, tMs) => {
+  if (!arr.length) return null;
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (arr[mid].t_ms <= tMs) lo = mid;
+    else hi = mid - 1;
+  }
+  return arr[lo];
+};
+
+const segmentAt = (vMs) => {
+  for (let i = 0; i < DATA.segments.length; i += 1) {
+    const s = DATA.segments[i];
+    if (vMs >= s.v0 && vMs <= s.v1) return s;
+  }
+  return DATA.segments[DATA.segments.length - 1];
+};
+
+const applySummaryReveal = (sec) => {
+  for (let i = 0; i < summaryItems.length; i += 1) {
+    const local = easeOutCubic((sec - i * 0.06) / 0.28);
+    const el = summaryItems[i];
+    el.style.opacity = String(local);
+    el.style.transform = 'translateY(' + ((1 - local) * 10).toFixed(2) + 'px)';
+  }
+};
+
+const mainFrames = Math.ceil((DATA.totalVideoMs / 1000) * DATA.fps);
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
+window.__totalFrames = mainFrames + summaryFrames;
+
+let loadedLeft = '';
+let loadedRight = '';
+
+const setStatusPill = (el, fr, isDone, activeCls) => {
+  if (isDone) {
+    el.textContent = 'DONE';
+    el.className = 'pill pill-status ' + activeCls;
+    return;
+  }
+  const tps = fr ? Number(fr.live_tps || 0) : 0;
+  const phase = fr ? String(fr.phase || 'idle') : 'idle';
+  if (phase === 'decode' || tps > 0.1) {
+    el.textContent = tps > 0.1 ? tps.toFixed(1) + ' tok/s' : 'GENERATING';
+    el.className = 'pill pill-status ' + activeCls;
+  } else if (phase === 'prefill') {
+    el.textContent = 'PREFILL';
+    el.className = 'pill pill-status';
+  } else {
+    el.textContent = 'READY';
+    el.className = 'pill pill-status';
+  }
+};
+
+const positionCursor = (curEl, ripEl, ptPrompt, ptSend, local, typeStart, typeEnd, submitOff) => {
+  const px0 = ptPrompt.x * VP_W;
+  const py0 = ptPrompt.y * VP_H;
+  const sx = ptSend.x * VP_W;
+  const sy = ptSend.y * VP_H;
+  const startX = px0 - 65;
+  const startY = py0 - 90;
+
+  let x = px0;
+  let y = py0;
+  let op = 0;
+
+  if (local < typeStart) {
+    // Move cursor to input box BEFORE typing begins.
+    const t = easeInOutCubic(local / Math.max(120, typeStart - 60));
+    x = startX + (px0 - startX) * t;
+    y = startY + (py0 - startY) * t;
+    op = clamp01(local / 160);
+  } else if (local <= typeEnd) {
+    // Keep cursor 100% stationary during typing.
+    x = px0;
+    y = py0;
+    op = 1;
+  } else if (local <= submitOff) {
+    // After typing finishes, move smoothly to Send button.
+    const moveSpan = Math.max(100, submitOff - typeEnd - 40);
+    const t = easeInOutCubic((local - typeEnd) / moveSpan);
+    x = px0 + (sx - px0) * t;
+    y = py0 + (sy - py0) * t;
+    op = 1;
+  } else if (local <= submitOff + 500) {
+    x = sx;
+    y = sy;
+    op = 1 - clamp01((local - (submitOff + 180)) / 320);
+  } else {
+    op = 0;
+  }
+
+  curEl.style.left = x.toFixed(1) + 'px';
+  curEl.style.top = y.toFixed(1) + 'px';
+  curEl.style.opacity = op.toFixed(3);
+
+  if (local >= submitOff && local <= submitOff + 380) {
+    const rt = clamp01((local - submitOff) / 380);
+    ripEl.style.left = sx.toFixed(1) + 'px';
+    ripEl.style.top = sy.toFixed(1) + 'px';
+    ripEl.style.opacity = ((1 - rt) * 0.72).toFixed(3);
+    ripEl.style.transform = 'scale(' + (0.45 + rt * 1.35).toFixed(3) + ')';
+  } else {
+    ripEl.style.opacity = '0';
+  }
+};
+
+window.__renderFrame = async (frameIndex) => {
+  if (frameIndex < mainFrames) {
+    const vMs = Math.min(DATA.totalVideoMs, Math.round((frameIndex / DATA.fps) * 1000));
+    const seg = segmentAt(vMs);
+    const local = Math.max(0, vMs - seg.v0);
+    const lt = Math.min(seg.l1, seg.l0 + local);
+    const rt = Math.min(seg.r1, seg.r0 + local);
+
+    const fl = frameAt(DATA.leftFrames, lt);
+    const fr = frameAt(DATA.rightFrames, rt);
+    if (fl && fl.url && fl.url !== loadedLeft) {
+      imgLeft.src = fl.url;
+      loadedLeft = fl.url;
+      try { await imgLeft.decode(); } catch (_) {}
+    }
+    if (fr && fr.url && fr.url !== loadedRight) {
+      imgRight.src = fr.url;
+      loadedRight = fr.url;
+      try { await imgRight.decode(); } catch (_) {}
+    }
+
+    pillClock.textContent = '1.0x REAL-TIME · ' + (vMs / 1000).toFixed(1).padStart(4, '0') + 's';
+
+    if (seg.kind === 'turn') {
+      pillTurn.textContent = 'TURN ' + (seg.turnIdx + 1) + ' / ' + DATA.nTurns;
+      const lDone = local >= seg.lDoneOff;
+      const rDone = local >= seg.rDoneOff;
+      setStatusPill(statusLeft, fl, lDone, 'left-active');
+      setStatusPill(statusRight, fr, rDone, 'right-active');
+
+      // Zoom each pane's viewport cleanly onto its own composer (0..73.5% width) so neither prompt nor Send button ever clips.
+      let zoom = 1.0;
+      if (local < 360) {
+        zoom = 1.0 + 0.34 * easeInOutCubic(local / 360);
+      } else if (local <= seg.submitOff + 160) {
+        zoom = 1.34;
+      } else if (local < seg.submitOff + 660) {
+        zoom = 1.34 - 0.34 * easeInOutCubic((local - (seg.submitOff + 160)) / 500);
+      }
+      const zt = zoom > 1.001 ? 'scale(' + zoom.toFixed(4) + ')' : 'none';
+      panesWrap.style.transform = 'none';
+      zoomLeft.style.transform = zt;
+      zoomRight.style.transform = zt;
+
+      positionCursor(cursorLeft, rippleLeft, DATA.cursorPts.leftPrompt, DATA.cursorPts.leftSend, local, seg.typeStartOff, seg.typeEndOff, seg.submitOff);
+      positionCursor(cursorRight, rippleRight, DATA.cursorPts.rightPrompt, DATA.cursorPts.rightSend, local, seg.typeStartOff, seg.typeEndOff, seg.submitOff);
+
+      if (local <= seg.submitOff + 120) {
+        captionText.textContent = seg.capTyping;
+      } else if (!lDone || !rDone) {
+        captionText.textContent = seg.capStreaming;
+      } else {
+        captionText.textContent = seg.capHold;
+      }
+
+      if (lDone) {
+        doneLeft.textContent = 'DONE ' + seg.lGenSec.toFixed(1) + 's · Vanilla Qwen4';
+        doneLeft.style.opacity = '1';
+        doneLeft.style.transform = 'translateY(0)';
+      } else {
+        doneLeft.style.opacity = '0';
+      }
+      if (rDone) {
+        doneRight.textContent = 'DONE ' + seg.rGenSec.toFixed(1) + 's · Qwen4 + Gemma-4 Relay';
+        doneRight.style.opacity = '1';
+        doneRight.style.transform = 'translateY(0)';
+      } else {
+        doneRight.style.opacity = '0';
+      }
+    } else {
+      panesWrap.style.transform = 'none';
+      zoomLeft.style.transform = 'none';
+      zoomRight.style.transform = 'none';
+      cursorLeft.style.opacity = '0';
+      cursorRight.style.opacity = '0';
+      rippleLeft.style.opacity = '0';
+      rippleRight.style.opacity = '0';
+      captionText.textContent = seg.caption;
+      pillTurn.textContent = 'READY';
+      doneLeft.style.opacity = '0';
+      doneRight.style.opacity = '0';
+      statusLeft.textContent = 'READY';
+      statusLeft.className = 'pill pill-status';
+      statusRight.textContent = 'READY';
+      statusRight.className = 'pill pill-status';
+    }
+
+    if (xfadeFrames > 0 && frameIndex >= mainFrames - xfadeFrames) {
+      const alpha = easeOutCubic((frameIndex - (mainFrames - xfadeFrames)) / xfadeFrames);
+      summaryLayer.style.opacity = String(alpha);
+      applySummaryReveal(alpha * 0.25);
+    } else {
+      summaryLayer.style.opacity = '0';
+    }
+    return;
+  }
+
+  panesWrap.style.transform = 'none';
+  zoomLeft.style.transform = 'none';
+  zoomRight.style.transform = 'none';
+  summaryLayer.style.opacity = '1';
+  const sumSec = (frameIndex - mainFrames) / DATA.fps;
+  applySummaryReveal(0.25 + sumSec);
+  pillClock.textContent = '1.0x VERIFIED';
+  pillTurn.textContent = DATA.summaryBadge;
+};
+</script>
+</body>
+</html>`;
+}
+
 function buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noSummary }) {
   const meta = recording.meta || {};
+  const cmpCfg = (cfg.webui && cfg.webui.compare) || {};
+  if (String(meta.compare_kind || cmpCfg.kind || '') === 'quality') {
+    return buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noSummary });
+  }
   const left = recording.left || {};
   const right = recording.right || {};
   const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
@@ -5747,7 +6629,15 @@ async function main() {
     });
   } else if (hasCompare) {
     const modelPath = args.model || String(cfg.model || '/Volumes/SP_SSD_1TB/models/Muse-Glimmer-1.5-30B');
-    const modelLabel = args.modelLabel || String(cfg.modelLabel || deriveShortModel(modelPath));
+    const leftModels = Array.isArray(cmpCfg?.leftModels) && cmpCfg.leftModels.length
+      ? cmpCfg.leftModels.map(String)
+      : (cmpCfg?.leftModel ? [String(cmpCfg.leftModel)] : [modelPath]);
+    const rightModels = Array.isArray(cmpCfg?.rightModels) && cmpCfg.rightModels.length
+      ? cmpCfg.rightModels.map(String)
+      : (cmpCfg?.rightModel ? [String(cmpCfg.rightModel)] : [modelPath]);
+    const modelLabel = args.modelLabel || String(cfg.modelLabel || deriveShortModel(leftModels[0]));
+    const compareKind = String(cmpCfg?.kind || 'speed');
+    const compareTurnTimeout = Number(cmpCfg?.turnTimeout || (args.turnTimeout !== 120000 ? args.turnTimeout : 300000));
     const leftServeArgs = args.compareServeArgs
       ? splitShellArgs(args.compareServeArgs)
       : (Array.isArray(cmpCfg?.leftServeArgs) ? cmpCfg.leftServeArgs.map(String) : splitShellArgs(String(cmpCfg?.leftServeArgs || '--fast')));
@@ -5768,16 +6658,17 @@ async function main() {
 
     const leftFramesDir = `${framesDir}-left`;
     const rightFramesDir = `${framesDir}-right`;
-    console.log(`[demo:webui] Compare 1/2 LEFT (${leftLabel}): ${leftServeArgs.join(' ')}`);
+    console.log(`[demo:webui] Compare 1/2 LEFT (${leftLabel}): ${leftModels.join(' ')} ${leftServeArgs.join(' ')}`);
     const leftRec = await recordWebuiSession({
       cfg,
       binPath: path.resolve(args.bin),
-      modelPath,
+      modelPath: leftModels[0],
+      modelPaths: leftModels,
       modelLabel,
       serveArgs: leftServeArgs,
       port: args.port,
       url: '',
-      turnTimeout: args.turnTimeout,
+      turnTimeout: compareTurnTimeout,
       version: ver,
       outPath,
       framesDir: leftFramesDir,
@@ -5789,16 +6680,17 @@ async function main() {
       writeOutput: false,
     });
     await sleep(2000);
-    console.log(`[demo:webui] Compare 2/2 RIGHT (${rightLabel}): ${rightServeArgs.join(' ')}`);
+    console.log(`[demo:webui] Compare 2/2 RIGHT (${rightLabel}): ${rightModels.join(' ')} ${rightServeArgs.join(' ')}`);
     const rightRec = await recordWebuiSession({
       cfg,
       binPath: path.resolve(args.bin),
-      modelPath,
+      modelPath: rightModels[0],
+      modelPaths: rightModels,
       modelLabel,
       serveArgs: rightServeArgs,
       port: args.port,
       url: '',
-      turnTimeout: args.turnTimeout,
+      turnTimeout: compareTurnTimeout,
       version: ver,
       outPath,
       framesDir: rightFramesDir,
@@ -5813,8 +6705,11 @@ async function main() {
     recording = {
       meta: {
         mode: 'webui-compare',
+        compare_kind: compareKind,
         version: rightRec.meta.version || leftRec.meta.version || ver,
-        model: modelPath,
+        model: leftModels[0],
+        left_models: leftModels,
+        right_models: rightModels,
         model_label: modelLabel,
         left_label: leftLabel,
         right_label: rightLabel,
