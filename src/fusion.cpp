@@ -906,6 +906,7 @@ EngineTelemetry LogitFusionEngine::telemetry_snapshot() const {
         t.total_prompt_tokens = total_prompt_tokens_;
         t.total_completion_tokens = total_completion_tokens_;
         t.last_prefill_tps = last_prefill_tps_;
+        t.last_prefill_ms = last_prefill_ms_;
         t.last_decode_tps = last_decode_tps_;
         if (active_) {
             t.active_slots = 1;
@@ -915,6 +916,9 @@ EngineTelemetry LogitFusionEngine::telemetry_snapshot() const {
             sl.decoded_tokens = static_cast<uint32_t>(cur_decode_tokens_);
             if (phase_ == SlotPhase::Prefill && t_req_start_ != std::chrono::steady_clock::time_point{}) {
                 sl.prefill_ms = std::chrono::duration<double, std::milli>(now - t_req_start_).count();
+                if (sl.prefill_ms > 0.0) {
+                    t.last_prefill_ms = sl.prefill_ms;
+                }
             } else if (phase_ == SlotPhase::Decode && t_decode_start_ != std::chrono::steady_clock::time_point{}) {
                 sl.decode_ms = std::chrono::duration<double, std::milli>(now - t_decode_start_).count();
                 if (sl.decode_ms > 1.0 && cur_decode_tokens_ > 0) {
@@ -1277,6 +1281,9 @@ GenerationResult LogitFusionEngine::generate(
             std::lock_guard<std::mutex> lk(telem_mtx_);
             phase_ = SlotPhase::Decode;
             t_decode_start_ = t_after_prefill;
+            if (result.stats.prefill_ms > 0.0) {
+                last_prefill_ms_ = result.stats.prefill_ms;
+            }
             if (result.stats.prefill_ms > 0.0 && new_prompt_toks > 0) {
                 last_prefill_tps_ = static_cast<double>(new_prompt_toks) * 1000.0 / result.stats.prefill_ms;
             }
@@ -1417,6 +1424,10 @@ GenerationResult LogitFusionEngine::generate(
     if (!prefill_recorded) {
         result.stats.prefill_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         result.stats.decode_ms = 0.0;
+        if (result.stats.prefill_ms > 0.0) {
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            last_prefill_ms_ = result.stats.prefill_ms;
+        }
     } else if (decode_toks == 0) {
         result.stats.decode_ms = 0.0;
     } else {
@@ -1515,6 +1526,7 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
     int32_t saved_gpu_layers = 0;
     double saved_decode_tps = 0.0;
     double saved_prefill_tps = 0.0;
+    double saved_prefill_ms = 0.0;
     {
         std::lock_guard<std::mutex> lk(telem_mtx_);
         sub = active_sub_engine_.lock();
@@ -1523,6 +1535,7 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
         saved_gpu_layers = last_gpu_layers_;
         saved_decode_tps = last_decode_tps_;
         saved_prefill_tps = last_prefill_tps_;
+        saved_prefill_ms = last_prefill_ms_;
     }
 
     if (sub) {
@@ -1535,6 +1548,7 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
         t.active_slots = st.active_slots;
         t.last_decode_tps = (st.last_decode_tps > 0.0) ? st.last_decode_tps : saved_decode_tps;
         t.last_prefill_tps = (st.last_prefill_tps > 0.0) ? st.last_prefill_tps : saved_prefill_tps;
+        t.last_prefill_ms = (st.last_prefill_ms > 0.0) ? st.last_prefill_ms : saved_prefill_ms;
         if (st.n_ctx_per_slot > 0) t.n_ctx_per_slot = st.n_ctx_per_slot;
         if (!st.quantization.empty()) t.quantization = std::move(st.quantization);
         if (st.n_gpu_layers > 0 || !st.is_photon) {
@@ -1546,6 +1560,7 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
         if (has_gpu) t.n_gpu_layers = saved_gpu_layers;
         t.last_decode_tps = saved_decode_tps;
         t.last_prefill_tps = saved_prefill_tps;
+        t.last_prefill_ms = saved_prefill_ms;
     }
     if (running && t.active_slots == 0) {
         t.active_slots = 1;
@@ -1638,6 +1653,9 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
                 (combined.stats.prompt_tokens > combined.stats.cached_prompt_tokens)
                     ? (combined.stats.prompt_tokens - combined.stats.cached_prompt_tokens)
                     : 0;
+            if (combined.stats.prefill_ms > 0.0) {
+                self->last_prefill_ms_ = combined.stats.prefill_ms;
+            }
             if (combined.stats.prefill_ms > 0.0 && new_prompt_toks > 0) {
                 self->last_prefill_tps_ =
                     static_cast<double>(new_prompt_toks) * 1000.0 / combined.stats.prefill_ms;
@@ -1897,6 +1915,9 @@ GenerationResult OrchestratedFusionEngine::run_moa(
                 (combined.stats.prompt_tokens > combined.stats.cached_prompt_tokens)
                     ? (combined.stats.prompt_tokens - combined.stats.cached_prompt_tokens)
                     : 0;
+            if (combined.stats.prefill_ms > 0.0) {
+                self->last_prefill_ms_ = combined.stats.prefill_ms;
+            }
             if (combined.stats.prefill_ms > 0.0 && new_prompt_toks > 0) {
                 self->last_prefill_tps_ =
                     static_cast<double>(new_prompt_toks) * 1000.0 / combined.stats.prefill_ms;

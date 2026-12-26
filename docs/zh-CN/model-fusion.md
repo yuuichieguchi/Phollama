@@ -10,13 +10,7 @@
 
 ![对比演示：原生 Qwen4-35B-A3B 与 Qwen4-35B-A3B -> LLM-jp-4.2-8B Think Relay](../../assets/phollama-fusion-qwen4-llmjp42-ja.gif)
 
-*在 Apple M1 Pro 32GB 统一内存 + 外置 USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、关闭 Tools 下的 1.0x 原速实时录制。左侧：原生 `Qwen4-35B-A3B`（`18.9s/turn`、`26.5` / `27.5 tok/s`、`16.75 GiB`）在日语回答中混入外语词和草稿注释。右侧：`think_relay`（`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`）保持双模型常驻（`22.94 GiB`、`14.8s/turn`，第 2 轮 `7.8s` / `29.6 tok/s`），将 `Qwen4` 推理结果接力给 `LLM-jp-4.2-8B`，输出自然流畅的三句日语。*
-
-### Think Relay（单槽位切换）：`Qwen4-35B-A3B` -> `Gemma-4-31B-it`
-
-![对比演示：原生 Qwen4-35B-A3B 与 Qwen4-35B-A3B -> Gemma-4-31B-it Think Relay](../../assets/phollama-fusion-qwen4-gemma4-ja.gif)
-
-*在 Apple M1 Pro 32GB 统一内存 + 外置 USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、关闭 Tools 下的 1.0x 原速实时录制。左侧：原生 `Qwen4-35B-A3B`（Ora 2.6bpw）出现异语混入和错字。右侧：`think_relay`（`--fusion think_relay --max-loaded-models 1 --dense-quant q4_0`）在 32 GB 统一内存内按阶段切换 35B MoE 推理模型与 31B 稠密写作模型，生成自然通顺的日语。*
+*在 Apple M1 Pro 32GB 统一内存 + 外置 USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、关闭 Tools 下的 1.0x 原速实时录制。左侧：原生 `Qwen4-35B-A3B`（`18.9s/turn`、`26.6` / `27.5 tok/s`、`16.77 GiB`、`Swap 0`）在日语回答中混入外语词和草稿注释。右侧：`think_relay`（`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`）保持双模型常驻（`22.89 GiB`、`14.2s/turn`，第 2 轮 `7.4s` / `30.4 tok/s`，prefill `683 ms` / `119 ms`，`KV HITS: 3`），将 `Qwen4` 推理结果接力给 `LLM-jp-4.2-8B`，输出自然流畅的三句日语。*
 
 ## 按需求选择融合模式
 

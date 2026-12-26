@@ -1777,7 +1777,7 @@ function buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummar
 
   const sumCfg = (cfg.webui && cfg.webui.summary) || cfg.summary || {};
   const summaryTitle = applyTemplate(
-    sumCfg.title || 'Phollama v{version} · Zero-Dependency Embedded Web UI',
+    sumCfg.title || 'Phollama · Zero-Dependency Embedded Web UI',
     tplVars,
   );
   const summarySubtitle = applyTemplate(
@@ -1794,7 +1794,7 @@ function buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummar
     { label: 'Baseline (--cpu-moe 4 GiB cache)', speed: '2.60–2.85 tok/s', detail: '~169 MB/s SSD', highlight: false },
     { label: 'v0.5.0 (--moe-quant q2_k)', speed: '16.03 tok/s', detail: '0 MB/s SSD', highlight: false },
     { label: 'v0.6.0 ({flags}, serve + chat)', speed: '30.9–33.3 tok/s', detail: '12.91 GiB · Swap 0', highlight: false },
-    { label: 'v{version} (Embedded Web UI · {flags})', speed: '{recorded_tps}', detail: '{recorded_mem}', highlight: true },
+    { label: 'Phollama (Embedded Web UI · {flags})', speed: '{recorded_tps}', detail: '{recorded_mem}', highlight: true },
   ];
   const rawRows = Array.isArray(sumCfg.rows) && sumCfg.rows.length ? sumCfg.rows : defaultRows;
   const summaryRows = rawRows.map((r) => ({
@@ -2069,7 +2069,7 @@ function buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummar
           </div>
           <div class="addr-chip">http://127.0.0.1:${port}/</div>
         </div>
-        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · Embedded Web UI · ${escapeHtml(modelLabel)}</div>
+        <div class="titlebar-center">Phollama · Embedded Web UI · ${escapeHtml(modelLabel)}</div>
         <div class="titlebar-right">
           <div class="pill" id="pill-time">1.0x REAL-TIME · 00:00.0</div>
           <div class="pill pill-tps" id="pill-tps">READY</div>
@@ -2473,7 +2473,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
   };
   const summaryBadge = String(sumCfg.badge || 'THINK RELAY FUSION');
   const summaryTitle = applyTemplate(
-    sumCfg.title || 'Phollama v{version} · Qwen4-35B-A3B + Gemma-4-31B',
+    sumCfg.title || 'Phollama · Qwen4-35B-A3B + Gemma-4-31B',
     tplVars,
   );
   const summarySubtitle = applyTemplate(
@@ -2855,7 +2855,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
   <div class="stage">
     <div class="top-banner">
       <div class="tb-left">
-        <div class="tb-brand">Phollama v${escapeHtml(ver)}</div>
+        <div class="tb-brand">Phollama</div>
         <div class="tb-sep">|</div>
         <div class="tb-model">${escapeHtml(modelLabel)} · Japanese Quality Comparison</div>
       </div>
@@ -3287,7 +3287,7 @@ function buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noS
     speedup: ratio > 0 ? `${ratio.toFixed(2)}x FASTER` : 'HYPER-FAST',
   };
   const summaryTitle = applyTemplate(
-    sumCfg.title || 'Phollama v{version} · {modelLabel}: --fast vs --hyper-fast',
+    sumCfg.title || 'Phollama · {modelLabel}: --fast vs --hyper-fast',
     tplVars,
   );
   const summarySubtitle = applyTemplate(
@@ -3627,7 +3627,7 @@ function buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noS
   <div class="stage">
     <div class="top-banner">
       <div class="tb-left">
-        <div class="tb-brand">Phollama v${escapeHtml(ver)}</div>
+        <div class="tb-brand">Phollama</div>
         <div class="tb-sep">|</div>
         <div class="tb-model">${escapeHtml(modelLabel)} · Side-by-Side</div>
       </div>
@@ -5523,7 +5523,7 @@ function buildRemoteTourCompositorHtml(recording, { version, framesDir, noSummar
           </div>
           <div class="addr-chip">http://127.0.0.1:${port}/</div>
         </div>
-        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · Remote SSH (${escapeHtml(remotePlat)} · ${escapeHtml(remoteModel)})</div>
+        <div class="titlebar-center">Phollama · Remote SSH (${escapeHtml(remotePlat)} · ${escapeHtml(remoteModel)})</div>
         <div class="titlebar-right">
           <div class="pill pill-mode" id="pill-mode">REMOTE SSH</div>
           <div class="pill" id="pill-time">1.0x · 00.0s</div>
@@ -5533,7 +5533,7 @@ function buildRemoteTourCompositorHtml(recording, { version, framesDir, noSummar
       <div class="window-content">
         <img id="viewport-img" width="1800" height="925" alt="Phollama Remote SSH Demo" />
         <div class="summary-layer" id="summary-layer">
-          <div class="sum-title sum-item">Phollama v${escapeHtml(ver)} · Remote SSH Detached Execution</div>
+          <div class="sum-title sum-item">Phollama · Remote SSH Detached Execution</div>
           <div class="sum-sub sum-item">Mac Client (Apple M1 Pro) -> SSH Tunnel -> Remote ${escapeHtml(remotePlat)} (${escapeHtml(remoteModel)})</div>
           <div class="sum-row head sum-item"><span>Scene</span><span>Status</span><span>Verified Behavior</span></div>
           ${summaryRowsHtml}
@@ -5786,7 +5786,7 @@ function buildComputerUseTourCompositorHtml(recording, { version, framesDir, noS
     </div>
   </div>
   <div class="summary-layer" id="summary-layer">
-    <div class="sum-title sum-item">Phollama v${escapeHtml(ver)} · Live macOS Computer Use</div>
+    <div class="sum-title sum-item">Phollama · Live macOS Computer Use</div>
     <div class="sum-sub sum-item">Apple M1 Pro (32 GiB Unified Memory) · External USB SSD (/Volumes/SP_SSD_1TB) · Local NVMe cache</div>
     <div class="sum-row head sum-item"><span>Workflow Step</span><span>Status</span><span>Verified Capability</span></div>
     ${summaryRowsHtml}
@@ -6125,7 +6125,7 @@ function buildFusionTourCompositorHtml(recording, { version, framesDir, noSummar
           </div>
           <div class="addr-chip">http://127.0.0.1:${port}/</div>
         </div>
-        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · ${escapeHtml(modelLabel)}</div>
+        <div class="titlebar-center">Phollama · ${escapeHtml(modelLabel)}</div>
         <div class="titlebar-right">
           <div class="pill pill-mode" id="pill-mode">FUSION STUDIO</div>
           <div class="pill" id="pill-time">1.0x · 00.0s</div>
@@ -6135,7 +6135,7 @@ function buildFusionTourCompositorHtml(recording, { version, framesDir, noSummar
       <div class="window-content">
         <img id="viewport-img" width="1800" height="925" alt="Phollama Web UI Fusion Studio" />
         <div class="summary-layer" id="summary-layer">
-          <div class="sum-title sum-item">Phollama v${escapeHtml(ver)} · Multi-Model Fusion Studio</div>
+          <div class="sum-title sum-item">Phollama · Multi-Model Fusion Studio</div>
           <div class="sum-sub sum-item">Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · Qwen3-8B + 4B Thinking + 4B Instruct (Q4_K_M)</div>
           <div class="sum-row head sum-item">
             <span>Fusion Mode</span>

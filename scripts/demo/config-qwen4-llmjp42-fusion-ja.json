@@ -60,7 +60,7 @@
     },
     "summary": {
       "badge": "THINK RELAY FUSION",
-      "title": "Phollama v{version} · Qwen4-35B-A3B + LLM-jp-4.2-8B",
+      "title": "Phollama · Qwen4-35B-A3B + LLM-jp-4.2-8B",
       "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · {swap_label}",
       "installCommand": "Phollama serve qwen4:35b-a3b llm-jp-4.2-8b-thinking --fusion think_relay --max-loaded-models 2 --dense-quant q4_0",
       "rows": [

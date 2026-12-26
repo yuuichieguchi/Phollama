@@ -4169,6 +4169,9 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
                 if (i < slot_t_start_.size() && slot_t_start_[i] != std::chrono::steady_clock::time_point{}) {
                     double ms = std::chrono::duration<double, std::milli>(now - slot_t_start_[i]).count();
                     s.prefill_ms = ms;
+                    if (ms > 0.0) {
+                        snap.last_prefill_ms = ms;
+                    }
                     size_t done_new = (s.prefill_done_tokens > s.cached_prompt_tokens)
                                           ? (s.prefill_done_tokens - s.cached_prompt_tokens)
                                           : 0;
@@ -7535,6 +7538,9 @@ void LlamaEngine::scheduler_loop() const {
                 if (dec_tps > 0.0) {
                     live_telemetry_.last_decode_tps = dec_tps;
                 }
+                if (req->result.stats.prefill_ms > 0.0) {
+                    live_telemetry_.last_prefill_ms = req->result.stats.prefill_ms;
+                }
             }
             size_t sidx = static_cast<size_t>(sl.seq_id);
             if (sidx < live_telemetry_.slots.size()) {
@@ -10300,7 +10306,7 @@ void LlamaEngine::scheduler_loop() const {
                 req->result.stats.cached_prompt_tokens = common;
                 req->result.stats.disk_kv_cache_hit = used_disk_cache;
                 req->result.stats.radix_cache_hit =
-                    forked_across_seq || used_hybrid_radix || (common > 0 && best_radix_idx >= 0) || used_disk_cache;
+                    !used_disk_cache && (forked_across_seq || used_hybrid_radix || (common > 0 && best_radix_idx >= 0));
 
         if (!is_quiet_log() && req->prompt.size() >= 64 &&
             !(req->capture_logits_only && (req->prompt.size() - common) < 64)) {
@@ -11511,6 +11517,9 @@ void LlamaEngine::scheduler_loop() const {
                             (sl.prompt_cursor > req->result.stats.cached_prompt_tokens)
                                 ? (sl.prompt_cursor - req->result.stats.cached_prompt_tokens)
                                 : 0;
+                        if (pf_ms_now > 0.0) {
+                            live_telemetry_.last_prefill_ms = pf_ms_now;
+                        }
                         if (pf_ms_now > 1.0 && done_new > 0) {
                             live_telemetry_.last_prefill_tps = static_cast<double>(done_new) * 1000.0 / pf_ms_now;
                         }
@@ -11541,6 +11550,9 @@ void LlamaEngine::scheduler_loop() const {
                     const double pf_s = req->result.stats.prefill_ms / 1000.0;
                     const double pf_tps = (pf_s > 0.0 && new_toks > 0) ? (static_cast<double>(new_toks) / pf_s) : 0.0;
                     if (pf_tps > 0.0) live_telemetry_.last_prefill_tps = pf_tps;
+                    if (req->result.stats.prefill_ms > 0.0) {
+                        live_telemetry_.last_prefill_ms = req->result.stats.prefill_ms;
+                    }
                     if (sidx < live_telemetry_.slots.size()) {
                         auto& st = live_telemetry_.slots[sidx];
                         st.phase = SlotPhase::Decode;
@@ -13239,6 +13251,10 @@ GenerationResult LlamaEngine::generate_multimodal(
         throw std::runtime_error(req->error_msg);
     }
     req->result.stats.prefill_ms += encode_ms;
+    if (encode_ms > 0.0 && !req->capture_logits_only) {
+        std::lock_guard<std::mutex> tl(telemetry_mutex_);
+        live_telemetry_.last_prefill_ms = req->result.stats.prefill_ms;
+    }
     return std::move(req->result);
 #endif
 }

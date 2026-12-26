@@ -10,13 +10,7 @@ Combine multiple local models directly in the **Embedded Web UI** (**Fusion** bu
 
 ![Side-by-side comparison: Vanilla Qwen4-35B-A3B vs. Qwen4-35B-A3B to LLM-jp-4.2-8B Think Relay](../../assets/phollama-fusion-qwen4-llmjp42-ja.gif)
 
-*1.0x unedited real-time recording on Apple M1 Pro 32GB Unified Memory + External USB SSD + Q4_0 Dense Cache (`.phdc`), `Thinking Budget: 256`, Tools OFF. Left: vanilla `Qwen4-35B-A3B` (`18.9s/turn`, `26.5` / `27.5 tok/s`, `16.75 GiB`) mixes foreign tokens and meta-notes into Japanese answers. Right: `think_relay` (`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`) keeps both models resident (`22.94 GiB`, `14.8s/turn`, Turn 2 in `7.8s` at `29.6 tok/s`) and relays `Qwen4` reasoning into `LLM-jp-4.2-8B` for natural 3-sentence Japanese.*
-
-### Think Relay (Single-Slot Swapping): `Qwen4-35B-A3B` -> `Gemma-4-31B-it`
-
-![Side-by-side comparison: Vanilla Qwen4-35B-A3B vs. Qwen4-35B-A3B to Gemma-4-31B-it Think Relay](../../assets/phollama-fusion-qwen4-gemma4-ja.gif)
-
-*1.0x unedited real-time recording on Apple M1 Pro 32GB Unified Memory + External USB SSD + Q4_0 Dense Cache (`.phdc`), `Thinking Budget: 256`, Tools OFF. Left: vanilla `Qwen4-35B-A3B` (Ora 2.6bpw) shows foreign-language bleed and typos. Right: `think_relay` (`--fusion think_relay --max-loaded-models 1 --dense-quant q4_0`) swaps between the 35B MoE reasoner and the 31B dense writer within 32 GB Unified Memory to produce clean, natural Japanese.*
+*1.0x unedited real-time recording on Apple M1 Pro 32GB Unified Memory + External USB SSD + Q4_0 Dense Cache (`.phdc`), `Thinking Budget: 256`, Tools OFF. Left: vanilla `Qwen4-35B-A3B` (`18.9s/turn`, `26.6` / `27.5 tok/s`, `16.77 GiB`, `Swap 0`) mixes foreign tokens and meta-notes into Japanese answers. Right: `think_relay` (`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`) keeps both models resident (`22.89 GiB`, `14.2s/turn`, Turn 2 in `7.4s` at `30.4 tok/s`, prefill `683 ms` / `119 ms`, `KV HITS: 3`) and relays `Qwen4` reasoning into `LLM-jp-4.2-8B` for natural 3-sentence Japanese.*
 
 ## Choosing a fusion mode
 

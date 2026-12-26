@@ -115,6 +115,7 @@ struct EngineTelemetry {
     uint64_t total_accepted_draft_tokens = 0;
 
     double last_prefill_tps = 0.0;
+    double last_prefill_ms = 0.0;
     double last_decode_tps = 0.0;
 
     std::vector<SlotTelemetry> slots;

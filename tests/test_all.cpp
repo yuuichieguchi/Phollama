@@ -4440,8 +4440,12 @@ void test_kv_disk_cache_persistence(const std::string& tmp_dir) {
         auto prompt2 = eng2.tokenize(shared_text + q2, true);
         auto r2 = eng2.generate(prompt2, sp);
         CHECK(r2.stats.disk_kv_cache_hit);
+        CHECK(!r2.stats.radix_cache_hit);
         CHECK(r2.stats.cached_prompt_tokens >= 64);
         CHECK(r2.token_ids == expected_toks_q2);
+        const auto dsnap = eng2.telemetry_snapshot();
+        CHECK(dsnap.total_disk_kv_hits == 1);
+        CHECK(dsnap.total_radix_hits == 0);
     }
 }
 
@@ -4781,7 +4785,13 @@ void test_version_telemetry_and_tui(const std::string& cli_bin, const std::strin
         snap.engine.total_drafted_tokens = 100;
         snap.engine.total_accepted_draft_tokens = 88;
         snap.engine.last_prefill_tps = 74.3;
+        snap.engine.last_prefill_ms = 312.5;
         snap.engine.last_decode_tps = 3.30;
+        {
+            const auto tjson = phollama::telemetry_to_json(snap);
+            const auto parsed_snap = phollama::telemetry_from_json(tjson);
+            CHECK(std::abs(parsed_snap.engine.last_prefill_ms - 312.5) < 1e-3);
+        }
         snap.engine.slots.push_back({0, phollama::SlotPhase::Prefill, 4531, 4506, 4518, 4518, 32768, 0, 128, 0, true, true, 12000.0, 0.0, 74.3, 0, 0});
         snap.engine.disk_kv_list.push_back({"abcd_4506.kvcache", 4506, 512ULL * 1024 * 1024, true});
         snap.models.push_back({"qwen4:35b-a3b", "qwen4exp", "ollama", "NVFP4", 32768, 17ULL * 1024 * 1024 * 1024, true, "/Volumes/AI/models/qwen4"});
@@ -7959,8 +7969,9 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("modelSamplingMap") != std::string::npos);
     CHECK(phollama::webui_index_html().find("<\\|channel>thought") != std::string::npos);
     CHECK(phollama::webui_index_html().find("include_usage: true") != std::string::npos);
-    CHECK(phollama::webui_index_html().find("id=\"mPrefill\"") != std::string::npos);
-    CHECK(phollama::webui_index_html().find("last_prefill_tps") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("id=\"mPrefill\">0 ms</div>") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("last_prefill_ms") != std::string::npos);
+    CHECK(phollama::webui_index_html().find("fmtPrefillMs") != std::string::npos);
     CHECK(phollama::webui_index_html().find("id=\"tempInput\" type=\"number\" min=\"0\" max=\"2\" step=\"0.1\" value=\"0.2\"") == std::string::npos);
     CHECK(phollama::webui_index_html().find(".thread-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:2px}") != std::string::npos);
     CHECK(phollama::webui_index_html().find(".thread-list.has-scroll{padding-right:2px}") != std::string::npos);
@@ -14002,6 +14013,7 @@ int main(int argc, char** argv) {
                     CHECK(res.stats.disk_kv_cache_hit == true);
                     const auto snap = relay.telemetry_snapshot();
                     CHECK(std::abs(snap.last_prefill_tps - 500.0) < 1e-3);
+                    CHECK(std::abs(snap.last_prefill_ms - 200.0) < 1e-3);
                 }
 
                 // 2. MoA (2 proposers: cm1 + cm2, aggregator: cm2)
@@ -14018,6 +14030,7 @@ int main(int argc, char** argv) {
                     CHECK(res.stats.disk_kv_cache_hit == true);
                     const auto snap = moa.telemetry_snapshot();
                     CHECK(std::abs(snap.last_prefill_tps - 500.0) < 1e-3);
+                    CHECK(std::abs(snap.last_prefill_ms - 300.0) < 1e-3);
                 }
                 std::cout << "  [FusionCachedPrefillTelemetry] PASS\n";
             }

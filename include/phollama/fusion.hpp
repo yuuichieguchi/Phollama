@@ -124,6 +124,7 @@ private:
     mutable uint64_t total_prompt_tokens_ = 0;
     mutable uint64_t total_completion_tokens_ = 0;
     mutable double last_prefill_tps_ = 0.0;
+    mutable double last_prefill_ms_ = 0.0;
     mutable double last_decode_tps_ = 0.0;
 };
 
@@ -184,6 +185,7 @@ private:
     mutable bool has_seen_gpu_layers_ = false;
     mutable double last_decode_tps_ = 0.0;
     mutable double last_prefill_tps_ = 0.0;
+    mutable double last_prefill_ms_ = 0.0;
 };
 
 std::shared_ptr<InferenceEngine> create_registry_fusion_engine(

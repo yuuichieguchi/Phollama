@@ -193,7 +193,7 @@ function buildCompositorHtml(recording, opts = {}) {
 
   const sumCfg = cfg.summary || {};
   const summaryTitle = applyTemplate(
-    sumCfg.title || 'Phollama v{version} · {modelLabel} Real-Time Speedup',
+    sumCfg.title || 'Phollama · {modelLabel} Real-Time Speedup',
     tplVars,
   );
   const summarySubtitle = applyTemplate(
@@ -209,8 +209,8 @@ function buildCompositorHtml(recording, opts = {}) {
   const defaultRows = [
     { label: 'Baseline (--cpu-moe 4 GiB cache)', speed: '2.60–2.85 tok/s', detail: '~169 MB/s SSD', highlight: false },
     { label: 'v0.5.0 (--moe-quant q2_k)', speed: '16.03 tok/s', detail: '0 MB/s SSD', highlight: false },
-    { label: 'v{version} ({flags}, serve --tui + chat)', speed: '{recorded_tps}', detail: '{recorded_mem}', highlight: true },
-    { label: 'v{version} ({flags}, bench + MTP)', speed: '50.87 tok/s', detail: '73.1% MTP', highlight: true },
+    { label: 'Phollama ({flags}, serve --tui + chat)', speed: '{recorded_tps}', detail: '{recorded_mem}', highlight: true },
+    { label: 'Phollama ({flags}, bench + MTP)', speed: '50.87 tok/s', detail: '73.1% MTP', highlight: true },
   ];
   const rawRows = Array.isArray(sumCfg.rows) && sumCfg.rows.length ? sumCfg.rows : defaultRows;
   const summaryRows = rawRows.map((r) => ({
@@ -493,7 +493,7 @@ function buildCompositorHtml(recording, opts = {}) {
           <div class="traffic yellow"></div>
           <div class="traffic green"></div>
         </div>
-        <div class="titlebar-center">Phollama v${escapeHtml(ver)} · ${escapeHtml(modelLabel)}${serveFlags ? ' (' + escapeHtml(serveFlags) + ')' : ''}</div>
+        <div class="titlebar-center">Phollama · ${escapeHtml(modelLabel)}${serveFlags ? ' (' + escapeHtml(serveFlags) + ')' : ''}</div>
         <div class="titlebar-right">
           <div class="pill" id="pill-time">1.0x REAL-TIME · 00:00.0</div>
           <div class="pill pill-tps" id="pill-tps">IDLE</div>

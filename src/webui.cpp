@@ -1155,7 +1155,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         <h3>Telemetry <span style="display:flex;gap:8px;align-items:center"><span id="gpuBadge" style="font-weight:600"></span><span id="kvHitsBadge" style="font-weight:600;color:var(--ok)"></span></span></h3>
         <div class="metrics">
           <div class="metric"><div class="k">Decode</div><div class="v" id="mTps">0.0 tok/s</div></div>
-          <div class="metric"><div class="k">Prefill</div><div class="v" id="mPrefill">0.0 tok/s</div></div>
+          <div class="metric"><div class="k">Prefill</div><div class="v" id="mPrefill">0 ms</div></div>
           <div class="metric"><div class="k">Spec Accept</div><div class="v" id="mSpec">0.0%</div></div>
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
         </div>
@@ -6849,8 +6849,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       }
       telemetryCtx = Number(eng.n_ctx_per_slot || 0);
       updateCtxHint();
+      function fmtPrefillMs(ms) {
+        const v = Number(ms || 0);
+        if (!(v > 0)) return '0 ms';
+        if (v >= 1000) return (v / 1000).toFixed(2) + ' s';
+        return Math.min(999, Math.max(1, Math.round(v))) + ' ms';
+      }
       const tps = Number(eng.last_decode_tps || 0);
-      const prefillTps = Number(eng.last_prefill_tps || 0);
+      const prefillMs = Number(eng.last_prefill_ms || 0);
       const drafted = Number(eng.total_drafted_tokens || 0);
       const accepted = Number(eng.total_accepted_draft_tokens || 0);
       const spec = drafted > 0 ? (accepted / drafted) * 100.0 : 0;
@@ -6859,7 +6865,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const memStr = memMib >= 1024 ? (memMib / 1024).toFixed(2) + ' GiB' : Math.round(memMib) + ' MiB';
       const kvHits = Number(eng.total_radix_hits || 0) + Number(eng.total_disk_kv_hits || 0);
       $('mTps').textContent = (tps > 0 && tps < 0.1 ? tps.toFixed(2) : tps.toFixed(1)) + ' tok/s';
-      $('mPrefill').textContent = (prefillTps > 0 && prefillTps < 0.1 ? prefillTps.toFixed(2) : prefillTps.toFixed(1)) + ' tok/s';
+      $('mPrefill').textContent = fmtPrefillMs(prefillMs);
       $('mSpec').textContent = spec.toFixed(1) + '%';
       $('mRss').textContent = memStr;
       $('kvHitsBadge').textContent = kvHits > 0 ? ('KV hits: ' + kvHits) : '';

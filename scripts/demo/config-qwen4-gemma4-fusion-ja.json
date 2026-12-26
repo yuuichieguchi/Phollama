@@ -59,7 +59,7 @@
     },
     "summary": {
       "badge": "THINK RELAY FUSION",
-      "title": "Phollama v{version} · Qwen4-35B-A3B + Gemma-4-31B",
+      "title": "Phollama · Qwen4-35B-A3B + Gemma-4-31B",
       "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD · {swap_label}",
       "installCommand": "Phollama serve Qwen4-35B-A3B.gguf gemma-4-31B-it --fusion think_relay --max-loaded-models 1 --dense-quant q4_0",
       "rows": [

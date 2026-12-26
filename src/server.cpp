@@ -3625,6 +3625,9 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
                 snap.engine.last_decode_tps =
                     static_cast<double>(last_req.decode_tokens) * 1000.0 / last_req.decode_ms;
             }
+            if (last_req.prefill_ms > 0.0) {
+                snap.engine.last_prefill_ms = last_req.prefill_ms;
+            }
             if (last_req.prefill_ms > 0.0 && last_req.prompt_tokens > last_req.cached_prompt_tokens) {
                 snap.engine.last_prefill_tps =
                     static_cast<double>(last_req.prompt_tokens - last_req.cached_prompt_tokens) * 1000.0 /

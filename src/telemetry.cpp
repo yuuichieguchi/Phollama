@@ -229,6 +229,7 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     eo["total_drafted_tokens"] = eng.total_drafted_tokens;
     eo["total_accepted_draft_tokens"] = eng.total_accepted_draft_tokens;
     eo["last_prefill_tps"] = eng.last_prefill_tps;
+    eo["last_prefill_ms"] = eng.last_prefill_ms;
     eo["last_decode_tps"] = eng.last_decode_tps;
 
     JsonArray slots_arr;
@@ -381,6 +382,7 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         eng.total_drafted_tokens = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("total_drafted_tokens").as_int(0)));
         eng.total_accepted_draft_tokens = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("total_accepted_draft_tokens").as_int(0)));
         eng.last_prefill_tps = eo.at_or_null("last_prefill_tps").as_double(0.0);
+        eng.last_prefill_ms = eo.at_or_null("last_prefill_ms").as_double(0.0);
         eng.last_decode_tps = eo.at_or_null("last_decode_tps").as_double(0.0);
 
         for (const auto& sv : eo.at_or_null("slots").as_array()) {

@@ -138,6 +138,22 @@ std::string fmt_ms_short(double ms) {
     return std::string(buf);
 }
 
+std::string fmt_prefill_ms(double ms) {
+    char buf[32];
+    if (!(ms > 0.0)) {
+        return "0 ms";
+    }
+    if (ms >= 1000.0) {
+        std::snprintf(buf, sizeof(buf), "%.2f s", ms / 1000.0);
+    } else {
+        long rounded = std::lround(ms);
+        if (rounded < 1) rounded = 1;
+        if (rounded > 999) rounded = 999;
+        std::snprintf(buf, sizeof(buf), "%ld ms", rounded);
+    }
+    return std::string(buf);
+}
+
 std::string fmt_tps(double tps) {
     char buf[32];
     if (tps >= 100.0) {
@@ -968,7 +984,7 @@ void render_inference_box(ScreenBuffer& buf, int x, int y, int w, int h,
     }
     if (live_dec <= 0.0) live_dec = eng.last_decode_tps;
     std::ostringstream sp;
-    sp << "Prefill: " << fmt_tps(eng.last_prefill_tps) << " tok/s  │  Decode: "
+    sp << "Prefill: " << fmt_prefill_ms(eng.last_prefill_ms) << "  │  Decode: "
        << fmt_tps(live_dec) << " tok/s  │  Conn: " << snap.active_http_connections;
     buf.put_text(ix, cy, iw, sp.str(), kColText);
     ++cy;
