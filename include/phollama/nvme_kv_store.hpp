@@ -91,6 +91,8 @@ void vkv_quantize_q8_0(const float* src, size_t n, uint8_t* dst);
 void vkv_dequantize_q8_0(const uint8_t* src, size_t n, float* dst);
 void vkv_quantize_q4_0(const float* src, size_t n, uint8_t* dst);
 void vkv_dequantize_q4_0(const uint8_t* src, size_t n, float* dst);
+// Bit-exact zero-float repack from block-32 Q4_0 (18 bytes/32) to Q8_0 (34 bytes/32).
+void vkv_repack_q4_0_to_q8_0(const uint8_t* src, size_t n, uint8_t* dst);
 
 // Exact per-block min-max bounding box for sound RoPE-exact upper-bound pruning.
 // For any vector k_t in the block and any query q:
@@ -145,9 +147,14 @@ class VkvWorkingSetTracker {
 public:
     VkvWorkingSetTracker(float jaccard_threshold = 0.85f,
                          uint32_t max_age_steps = 64,
-                         size_t priority_top_k = 64);
+                         size_t priority_top_k = 16);
 
-    void set_params(float jaccard_threshold, uint32_t max_age_steps, size_t priority_top_k = 64);
+    void set_params(float jaccard_threshold, uint32_t max_age_steps, size_t priority_top_k = 16);
+
+    void seed_resident(uint32_t seq_id,
+                       uint32_t layer,
+                       uint64_t phys_id,
+                       size_t max_resident_blocks);
 
     VkvRefreshDecision plan_refresh(uint32_t seq_id,
                                     uint32_t layer,
@@ -163,7 +170,8 @@ public:
 
 private:
     struct SlotState {
-        std::vector<uint64_t> resident_sorted;
+        std::unordered_map<uint64_t, uint64_t> resident_last_step;
+        uint64_t step = 0;
         uint32_t age = 0;
         bool initialized = false;
     };
@@ -174,7 +182,7 @@ private:
 
     float jaccard_threshold_ = 0.85f;
     uint32_t max_age_steps_ = 64;
-    size_t priority_top_k_ = 64;
+    size_t priority_top_k_ = 16;
     std::unordered_map<uint64_t, SlotState> slots_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
@@ -358,7 +366,13 @@ private:
                                VkvDecodedBlock& out) const;
     uint64_t compute_blk_record_bytes() const;
     uint64_t compute_idx_record_bytes() const;
-    uint64_t allocate_phys_id_locked(uint64_t& out_blk_off, uint64_t& out_idx_off);
+    uint64_t allocate_phys_id_locked(uint32_t seq_id,
+                                     uint32_t layer,
+                                     uint64_t& out_blk_off,
+                                     uint64_t& out_idx_off,
+                                     bool& out_reused);
+
+    static constexpr uint64_t kLayerSlabBlocks = 64ULL;
 
     VkvStoreConfig cfg_;
     std::string blk_path_;
@@ -379,7 +393,12 @@ private:
 #endif
 
     uint64_t next_phys_id_ = 0;
+    uint64_t allocated_phys_blocks_ = 0;
+    uint64_t free_phys_count_ = 0;
     std::vector<uint64_t> free_phys_ids_;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> free_phys_by_layer_;
+    std::unordered_map<LayerSeqKey, std::pair<uint64_t, uint64_t>, LayerSeqKeyHash> layer_slabs_;
+    std::vector<std::pair<uint64_t, uint64_t>> free_slab_ranges_;
     std::unordered_map<uint64_t, PhysBlockRecord> phys_table_;
     std::unordered_map<LayerSeqKey, std::vector<uint64_t>, LayerSeqKeyHash> seq_blocks_;
     std::vector<uint8_t> phys_qsa_q8_;

@@ -3646,7 +3646,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 std::string verr;
                 if (store->open(&verr)) {
                     nvme_kv_store_ = std::move(store);
-                    vkv_tracker_ = std::make_unique<VkvWorkingSetTracker>(opts_.kv_virtual_jaccard, 64u);
+                    vkv_tracker_ = std::make_unique<VkvWorkingSetTracker>(opts_.kv_virtual_jaccard, 64u, 16u);
                     kv_virtual_active_ = true;
                     kv_virtual_is_qsa_ = qsa_vkv_on;
 
@@ -3680,8 +3680,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                                     uint64_t* out_phys_id, void* ud) -> bool {
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (!b || !b->store || layer < 0 || seq_id < 0) return false;
-                            (void)k_nbytes;
-                            (void)v_nbytes;
                             (void)idx_dim;
                             const size_t n_rows = static_cast<size_t>(b->block_tokens);
                             const size_t k_elems_row = static_cast<size_t>(b->n_head_kv) * b->head_dim_k;
@@ -3689,6 +3687,22 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             const size_t k_row_b = ggml_row_size(static_cast<ggml_type>(b->type_k), static_cast<int64_t>(k_elems_row));
                             const size_t v_row_b = ggml_row_size(static_cast<ggml_type>(b->type_v), static_cast<int64_t>(v_elems_row));
                             if (k_nbytes < k_row_b * n_rows || v_nbytes < v_row_b * n_rows) return false;
+
+                            const auto& scfg = b->store->config();
+                            if (!scfg.hadamard_enabled &&
+                                scfg.quant == VkvQuantType::Q8_0 &&
+                                b->type_k == GGML_TYPE_Q8_0 &&
+                                b->type_v == GGML_TYPE_Q8_0 &&
+                                (b->head_dim_k % 32u) == 0u &&
+                                (b->head_dim_v % 32u) == 0u) {
+                                return b->store->append_block_raw(
+                                    static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
+                                    start_pos, n_valid,
+                                    k_bytes, k_row_b * n_rows,
+                                    v_bytes, v_row_b * n_rows,
+                                    pooled_idx_f32, nullptr, nullptr, out_phys_id);
+                            }
+
                             std::vector<float> kf(n_rows * k_elems_row, 0.0f);
                             std::vector<float> vf(n_rows * v_elems_row, 0.0f);
                             auto unpack = [](const uint8_t* src, int32_t gtype, size_t n, float* dst) {
@@ -3711,9 +3725,25 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                 static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
                                 start_pos, n_valid, kf.data(), vf.data(), pooled_idx_f32, nullptr, out_phys_id);
                         };
+                        vcbs.on_seed_ws_slot = [](int32_t layer, llama_seq_id seq_id,
+                                                  uint32_t slot, uint64_t phys_id,
+                                                  uint32_t max_ws_blocks, void* ud) {
+                            auto* b = static_cast<VkvBridgeState*>(ud);
+                            if (!b || !b->tracker || layer < 0 || seq_id < 0 || slot >= max_ws_blocks) return;
+                            const uint64_t skey = (static_cast<uint64_t>(static_cast<uint32_t>(seq_id)) << 32) |
+                                                  static_cast<uint32_t>(layer);
+                            std::lock_guard<std::mutex> lk(b->mu);
+                            auto& slot_map = b->slot_phys[skey];
+                            if (slot_map.size() < max_ws_blocks) slot_map.assign(max_ws_blocks, UINT64_MAX);
+                            slot_map[slot] = phys_id;
+                            b->tracker->seed_resident(static_cast<uint32_t>(seq_id),
+                                                      static_cast<uint32_t>(layer),
+                                                      phys_id, max_ws_blocks);
+                        };
                         vcbs.score_and_fetch = [](int32_t layer, llama_seq_id seq_id, const float* q_idx_f32,
                                                   uint32_t n_idx_heads, uint32_t n_tokens, uint32_t idx_dim,
-                                                  uint32_t max_ws_blocks, bool /*is_decode_single*/,
+                                                  uint32_t demand_blocks, uint32_t max_ws_blocks,
+                                                  bool /*is_decode_single*/,
                                                   uint32_t* out_active_slots, bool* out_reused,
                                                   void* out_k_slot_bufs, size_t k_block_bytes,
                                                   void* out_v_slot_bufs, size_t v_block_bytes,
@@ -3725,72 +3755,127 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             std::vector<float> top_sc;
                             if (!b->store->score_qsa_index(
                                     static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
-                                    q_idx_f32, n_idx_heads, n_tokens, 0u, max_ws_blocks, top_pids, top_sc)) {
+                                    q_idx_f32, n_idx_heads, n_tokens, 0u, demand_blocks, top_pids, top_sc)) {
                                 return false;
                             }
-                            auto dec = b->tracker->plan_refresh(
-                                static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
-                                top_pids, max_ws_blocks);
-                            const bool is_hit = (dec.action == VkvRefreshAction::ReuseCached);
-                            b->store->record_refresh_result(is_hit);
-                            if (out_active_slots) *out_active_slots = static_cast<uint32_t>(top_pids.size());
-                            if (out_reused) *out_reused = is_hit;
-                            if (out_n_delta) *out_n_delta = 0;
-                            if (is_hit || dec.delta_fetch_ids.empty()) return true;
 
-                            // Map delta physical IDs into reusable Region A slot indices.
+                            VkvRefreshDecision dec;
+                            std::vector<uint32_t> free_slots;
                             const uint64_t skey = (static_cast<uint64_t>(static_cast<uint32_t>(seq_id)) << 32) |
                                                   static_cast<uint32_t>(layer);
-                            std::lock_guard<std::mutex> lk(b->mu);
-                            auto& slot_map = b->slot_phys[skey];
-                            if (slot_map.size() < max_ws_blocks) slot_map.assign(max_ws_blocks, UINT64_MAX);
-                            std::unordered_set<uint64_t> evict_set(dec.evict_ids.begin(), dec.evict_ids.end());
-                            std::vector<uint32_t> free_slots;
-                            for (uint32_t sl = 0; sl < max_ws_blocks; ++sl) {
-                                if (slot_map[sl] == UINT64_MAX || evict_set.count(slot_map[sl]) != 0) {
-                                    free_slots.push_back(sl);
+                            {
+                                std::lock_guard<std::mutex> lk(b->mu);
+                                dec = b->tracker->plan_refresh(
+                                    static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
+                                    top_pids, max_ws_blocks);
+                                const bool is_hit = (dec.action == VkvRefreshAction::ReuseCached);
+                                b->store->record_refresh_result(is_hit);
+                                if (out_active_slots) *out_active_slots = static_cast<uint32_t>(top_pids.size());
+                                if (out_reused) *out_reused = is_hit;
+                                if (out_n_delta) *out_n_delta = 0;
+                                if (is_hit || dec.delta_fetch_ids.empty()) return true;
+
+                                // Map delta physical IDs into free or LRU-evicted Region A slot indices.
+                                auto& slot_map = b->slot_phys[skey];
+                                if (slot_map.size() < max_ws_blocks) slot_map.assign(max_ws_blocks, UINT64_MAX);
+                                std::unordered_set<uint64_t> evict_set(dec.evict_ids.begin(), dec.evict_ids.end());
+                                free_slots.reserve(dec.delta_fetch_ids.size());
+                                for (uint32_t sl = 0; sl < max_ws_blocks && free_slots.size() < dec.delta_fetch_ids.size(); ++sl) {
+                                    if (slot_map[sl] == UINT64_MAX || evict_set.count(slot_map[sl]) != 0) {
+                                        free_slots.push_back(sl);
+                                    }
                                 }
                             }
 
-                            std::vector<VkvDecodedBlock> decoded;
+                            const auto& scfg = b->store->config();
+                            const bool disk_k_is_q8 = (scfg.quant != VkvQuantType::Hq4_0);
+                            const bool disk_v_is_q8 = (scfg.quant == VkvQuantType::Q8_0);
+                            const bool fast_raw = !scfg.hadamard_enabled &&
+                                                  ((b->head_dim_k % 32u) == 0u) &&
+                                                  ((b->head_dim_v % 32u) == 0u) &&
+                                                  (b->type_k == GGML_TYPE_Q8_0 || b->type_k == GGML_TYPE_Q4_0) &&
+                                                  (b->type_v == GGML_TYPE_Q8_0 || b->type_v == GGML_TYPE_Q4_0) &&
+                                                  !(b->type_k == GGML_TYPE_Q4_0 && disk_k_is_q8) &&
+                                                  !(b->type_v == GGML_TYPE_Q4_0 && disk_v_is_q8);
+
                             std::vector<float> pooled;
-                            if (!b->store->read_blocks_f32(dec.delta_fetch_ids, decoded) ||
-                                !b->store->read_qsa_pooled_keys(dec.delta_fetch_ids, pooled)) {
+                            if (!b->store->read_qsa_pooled_keys(dec.delta_fetch_ids, pooled)) {
                                 return false;
                             }
+
                             const size_t n_rows = static_cast<size_t>(b->block_tokens);
                             const size_t k_elems_row = static_cast<size_t>(b->n_head_kv) * b->head_dim_k;
                             const size_t v_elems_row = static_cast<size_t>(b->n_head_kv) * b->head_dim_v;
                             const size_t k_row_b = ggml_row_size(static_cast<ggml_type>(b->type_k), static_cast<int64_t>(k_elems_row));
                             const size_t v_row_b = ggml_row_size(static_cast<ggml_type>(b->type_v), static_cast<int64_t>(v_elems_row));
-                            auto pack = [](const float* src, int32_t gtype, size_t n, uint8_t* dst) {
-                                if (gtype == GGML_TYPE_F32) {
-                                    std::memcpy(dst, src, n * sizeof(float));
-                                } else if (gtype == GGML_TYPE_F16) {
-                                    auto* h = reinterpret_cast<ggml_fp16_t*>(dst);
-                                    for (size_t i = 0; i < n; ++i) h[i] = ggml_fp32_to_fp16(src[i]);
-                                } else if (gtype == GGML_TYPE_Q8_0) {
-                                    vkv_quantize_q8_0(src, n, dst);
-                                } else if (gtype == GGML_TYPE_Q4_0) {
-                                    vkv_quantize_q4_0(src, n, dst);
-                                }
-                            };
+
                             uint32_t written = 0;
-                            for (size_t d = 0; d < decoded.size() && d < free_slots.size(); ++d) {
-                                const uint32_t sl = free_slots[d];
-                                slot_map[sl] = decoded[d].physical_id;
-                                uint8_t* kd = static_cast<uint8_t*>(out_k_slot_bufs) + d * k_block_bytes;
-                                uint8_t* vd = static_cast<uint8_t*>(out_v_slot_bufs) + d * v_block_bytes;
-                                for (size_t t = 0; t < n_rows; ++t) {
-                                    pack(decoded[d].k_f32.data() + t * k_elems_row, b->type_k, k_elems_row, kd + t * k_row_b);
-                                    pack(decoded[d].v_f32.data() + t * v_elems_row, b->type_v, v_elems_row, vd + t * v_row_b);
+                            if (fast_raw) {
+                                std::vector<VkvRawBlock> raw_blocks;
+                                if (!b->store->read_blocks_raw(dec.delta_fetch_ids, raw_blocks)) {
+                                    return false;
                                 }
-                                if (out_pooled_slot_bufs && (d + 1) * idx_dim <= pooled.size()) {
-                                    std::memcpy(out_pooled_slot_bufs + d * idx_dim,
-                                                pooled.data() + d * idx_dim,
-                                                static_cast<size_t>(idx_dim) * sizeof(float));
+                                std::lock_guard<std::mutex> lk(b->mu);
+                                auto& slot_map = b->slot_phys[skey];
+                                const size_t k_total_elems = n_rows * k_elems_row;
+                                const size_t v_total_elems = n_rows * v_elems_row;
+                                for (size_t d = 0; d < raw_blocks.size() && d < free_slots.size(); ++d) {
+                                    const uint32_t sl = free_slots[d];
+                                    slot_map[sl] = raw_blocks[d].physical_id;
+                                    uint8_t* kd = static_cast<uint8_t*>(out_k_slot_bufs) + d * k_block_bytes;
+                                    uint8_t* vd = static_cast<uint8_t*>(out_v_slot_bufs) + d * v_block_bytes;
+                                    if (b->type_k == GGML_TYPE_Q8_0 && !disk_k_is_q8) {
+                                        vkv_repack_q4_0_to_q8_0(raw_blocks[d].k_bytes.data(), k_total_elems, kd);
+                                    } else {
+                                        std::memcpy(kd, raw_blocks[d].k_bytes.data(), raw_blocks[d].k_bytes.size());
+                                    }
+                                    if (b->type_v == GGML_TYPE_Q8_0 && !disk_v_is_q8) {
+                                        vkv_repack_q4_0_to_q8_0(raw_blocks[d].v_bytes.data(), v_total_elems, vd);
+                                    } else {
+                                        std::memcpy(vd, raw_blocks[d].v_bytes.data(), raw_blocks[d].v_bytes.size());
+                                    }
+                                    if (out_pooled_slot_bufs && (d + 1) * idx_dim <= pooled.size()) {
+                                        std::memcpy(out_pooled_slot_bufs + d * idx_dim,
+                                                    pooled.data() + d * idx_dim,
+                                                    static_cast<size_t>(idx_dim) * sizeof(float));
+                                    }
+                                    out_delta_slot_indices[written++] = sl;
                                 }
-                                out_delta_slot_indices[written++] = sl;
+                            } else {
+                                std::vector<VkvDecodedBlock> decoded;
+                                if (!b->store->read_blocks_f32(dec.delta_fetch_ids, decoded)) {
+                                    return false;
+                                }
+                                auto pack = [](const float* src, int32_t gtype, size_t n, uint8_t* dst) {
+                                    if (gtype == GGML_TYPE_F32) {
+                                        std::memcpy(dst, src, n * sizeof(float));
+                                    } else if (gtype == GGML_TYPE_F16) {
+                                        auto* h = reinterpret_cast<ggml_fp16_t*>(dst);
+                                        for (size_t i = 0; i < n; ++i) h[i] = ggml_fp32_to_fp16(src[i]);
+                                    } else if (gtype == GGML_TYPE_Q8_0) {
+                                        vkv_quantize_q8_0(src, n, dst);
+                                    } else if (gtype == GGML_TYPE_Q4_0) {
+                                        vkv_quantize_q4_0(src, n, dst);
+                                    }
+                                };
+                                std::lock_guard<std::mutex> lk(b->mu);
+                                auto& slot_map = b->slot_phys[skey];
+                                for (size_t d = 0; d < decoded.size() && d < free_slots.size(); ++d) {
+                                    const uint32_t sl = free_slots[d];
+                                    slot_map[sl] = decoded[d].physical_id;
+                                    uint8_t* kd = static_cast<uint8_t*>(out_k_slot_bufs) + d * k_block_bytes;
+                                    uint8_t* vd = static_cast<uint8_t*>(out_v_slot_bufs) + d * v_block_bytes;
+                                    for (size_t t = 0; t < n_rows; ++t) {
+                                        pack(decoded[d].k_f32.data() + t * k_elems_row, b->type_k, k_elems_row, kd + t * k_row_b);
+                                        pack(decoded[d].v_f32.data() + t * v_elems_row, b->type_v, v_elems_row, vd + t * v_row_b);
+                                    }
+                                    if (out_pooled_slot_bufs && (d + 1) * idx_dim <= pooled.size()) {
+                                        std::memcpy(out_pooled_slot_bufs + d * idx_dim,
+                                                    pooled.data() + d * idx_dim,
+                                                    static_cast<size_t>(idx_dim) * sizeof(float));
+                                    }
+                                    out_delta_slot_indices[written++] = sl;
+                                }
                             }
                             if (out_n_delta) *out_n_delta = written;
                             return true;
@@ -3806,8 +3891,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             if (!b || !b->store || seq_id < 0) return;
                             if (p0 <= 0 && p1 < 0) {
                                 b->store->drop_sequence(static_cast<uint32_t>(seq_id));
-                                if (b->tracker) b->tracker->reset_sequence(static_cast<uint32_t>(seq_id));
                                 std::lock_guard<std::mutex> lk(b->mu);
+                                if (b->tracker) b->tracker->reset_sequence(static_cast<uint32_t>(seq_id));
                                 for (auto it = b->slot_phys.begin(); it != b->slot_phys.end();) {
                                     if ((it->first >> 32) == static_cast<uint32_t>(seq_id)) it = b->slot_phys.erase(it);
                                     else ++it;
@@ -3820,8 +3905,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (!b) return;
                             if (b->store) b->store->clear_all();
-                            if (b->tracker) b->tracker->reset_all();
                             std::lock_guard<std::mutex> lk(b->mu);
+                            if (b->tracker) b->tracker->reset_all();
                             b->slot_phys.clear();
                         };
                         vcbs.get_stats = [](llama_kv_runtime_stats* out, void* ud) {

@@ -139,7 +139,7 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
                             (opts.kv_virtual_mode == "auto" && plan.context_size >= 65536u);
         plan.kv_virtual_active = vkv_on;
         if (vkv_on) {
-            const uint64_t hot_toks = std::max<uint64_t>(512u, opts.kv_virtual_hot_tokens) + 2048u;
+            const uint64_t hot_toks = std::max<uint64_t>(512u, opts.kv_virtual_hot_tokens) + 8192u;
             const double ratio = (plan.context_size > 0)
                                      ? std::min(1.0, static_cast<double>(hot_toks) / static_cast<double>(plan.context_size))
                                      : 1.0;

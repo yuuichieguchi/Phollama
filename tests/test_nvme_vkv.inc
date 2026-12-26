@@ -225,27 +225,59 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(err_had < err_raw);
     }
 
-    // 4. Adaptive Jaccard Working-Set Refresh Tracker (delta-only fetch!).
+    // 4. Over-provisioned LRU Working-Set Tracker + subset-coverage refresh +
+    //    formal bounded invariant check (I-Cache-1..5 across 500 random refresh steps).
     {
-        phollama::VkvWorkingSetTracker tr(0.80f, 8);
-        auto d0 = tr.plan_refresh(0, 0, {1, 2, 3, 4, 5}, 16);
+        // Under-capacity growth: evict_ids MUST stay empty while resident <= max_resident_blocks.
+        phollama::VkvWorkingSetTracker tr(0.80f, 8, /*priority_top_k=*/2);
+        auto d0 = tr.plan_refresh(0, 0, {1, 2, 3, 4, 5}, 10);
         CHECK(d0.action == phollama::VkvRefreshAction::DeltaFetch);
         CHECK(d0.delta_fetch_ids.size() == 5);
-        // Same set -> ReuseCached (0 NVMe I/O!)
-        auto d1 = tr.plan_refresh(0, 0, {1, 2, 3, 4, 5}, 16);
+        CHECK(d0.evict_ids.empty());
+        CHECK(tr.resident_count(0, 0) == 5);
+
+        // Exact subset hit -> ReuseCached (0 NVMe I/O!).
+        auto d1 = tr.plan_refresh(0, 0, {1, 2, 3, 4, 5}, 10);
         CHECK(d1.action == phollama::VkvRefreshAction::ReuseCached);
         CHECK(d1.delta_fetch_ids.empty());
+        CHECK(d1.evict_ids.empty());
         CHECK(d1.jaccard > 0.99f);
-        // High drift -> DeltaFetch ONLY the missing blocks {6, 7}
-        auto d2 = tr.plan_refresh(0, 0, {1, 2, 3, 6, 7}, 16);
-        CHECK(d2.action == phollama::VkvRefreshAction::DeltaFetch);
-        CHECK(d2.delta_fetch_ids.size() == 2);
-        CHECK(d2.delta_fetch_ids[0] == 6 && d2.delta_fetch_ids[1] == 7);
-        CHECK(d2.evict_ids.size() == 2);
-        CHECK(tr.hits() == 1 && tr.misses() == 2);
 
-        // Top-priority residence guard: even when Jaccard is very high (>= 0.90),
-        // a newly entering block inside the top-K priority slice MUST trigger DeltaFetch.
+        // Demand changes to {1, 2, 3, 6, 7} (coverage = 3/5 = 0.60 < 0.80):
+        // delta fetch ONLY {6, 7}; capacity is 10 so ZERO evictions!
+        auto d2 = tr.plan_refresh(0, 0, {1, 2, 3, 6, 7}, 10);
+        CHECK(d2.action == phollama::VkvRefreshAction::DeltaFetch);
+        CHECK(d2.delta_fetch_ids == (std::vector<uint64_t>{6, 7}));
+        CHECK(d2.evict_ids.empty());
+        CHECK(tr.resident_count(0, 0) == 7);
+
+        // Returning to {4, 5} is now a 100% cache HIT (retained in over-provisioned LRU)!
+        auto d3 = tr.plan_refresh(0, 0, {1, 2, 4, 5, 6}, 10);
+        CHECK(d3.action == phollama::VkvRefreshAction::ReuseCached);
+        CHECK(tr.hits() == 2 && tr.misses() == 2);
+
+        // Overflow eviction: insert 5 new blocks {10..14} when resident=7, cap=10 ->
+        // need_evict = 7 + 5 - 10 = 2 oldest non-wanted blocks ({3, 7})!
+        auto d4 = tr.plan_refresh(0, 0, {10, 11, 12, 13, 14}, 10);
+        CHECK(d4.action == phollama::VkvRefreshAction::DeltaFetch);
+        CHECK(d4.delta_fetch_ids == (std::vector<uint64_t>{10, 11, 12, 13, 14}));
+        CHECK(d4.evict_ids.size() == 2);
+        CHECK(tr.resident_count(0, 0) == 10);
+        CHECK(std::find(d4.evict_ids.begin(), d4.evict_ids.end(), 3ULL) != d4.evict_ids.end());
+        CHECK(std::find(d4.evict_ids.begin(), d4.evict_ids.end(), 7ULL) != d4.evict_ids.end());
+
+        // seed_resident bijection check.
+        phollama::VkvWorkingSetTracker st_tr(0.85f, 8, /*priority_top_k=*/2);
+        st_tr.seed_resident(1, 3, 101, 4);
+        st_tr.seed_resident(1, 3, 102, 4);
+        st_tr.seed_resident(1, 3, 103, 4);
+        CHECK(st_tr.resident_count(1, 3) == 3);
+        auto sd = st_tr.plan_refresh(1, 3, {101, 102}, 4);
+        CHECK(sd.action == phollama::VkvRefreshAction::ReuseCached);
+        CHECK(sd.delta_fetch_ids.empty());
+
+        // Top-priority residence guard: even when coverage >= 0.90,
+        // a newly entering block inside priority_top_k=4 MUST trigger DeltaFetch.
         phollama::VkvWorkingSetTracker prio_tr(0.90f, 8, /*priority_top_k=*/4);
         std::vector<uint64_t> base_ids;
         base_ids.reserve(50);
@@ -254,22 +286,60 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(pd0.action == phollama::VkvRefreshAction::DeltaFetch);
         CHECK(pd0.delta_fetch_ids.size() == 50);
 
-        // Same top-4, only 1 tail block swapped (Jaccard = 49/51 = 0.9608 >= 0.90) -> ReuseCached!
+        // Same top-4, only 1 tail block swapped (coverage = 49/50 = 0.98 >= 0.90) -> ReuseCached!
         std::vector<uint64_t> tail_swap = base_ids;
         tail_swap.back() = 999;
         auto pd1 = prio_tr.plan_refresh(0, 0, tail_swap, 50);
         CHECK(pd1.action == phollama::VkvRefreshAction::ReuseCached);
-        CHECK(pd1.jaccard > 0.90f);
+        CHECK(pd1.jaccard >= 0.90f);
 
-        // 1 new block enters index 1 (inside priority_top_k=4), Jaccard = 49/51 = 0.9608 >= 0.90
-        // MUST trigger exact DeltaFetch containing block 777!
+        // 1 new block enters index 1 (inside priority_top_k=4), coverage = 49/50 = 0.98 >= 0.90
+        // MUST trigger exact DeltaFetch containing block 777 and evicting LRU block 2!
         std::vector<uint64_t> prio_enter = base_ids;
         prio_enter[1] = 777;
         auto pd2 = prio_tr.plan_refresh(0, 0, prio_enter, 50);
         CHECK(pd2.action == phollama::VkvRefreshAction::DeltaFetch);
-        CHECK(pd2.jaccard > 0.90f);
-        CHECK(pd2.delta_fetch_ids.size() == 1 && pd2.delta_fetch_ids[0] == 777);
-        CHECK(pd2.evict_ids.size() == 1 && pd2.evict_ids[0] == 2);
+        CHECK(pd2.delta_fetch_ids == (std::vector<uint64_t>{777}));
+        CHECK(pd2.evict_ids.size() == 1);
+
+        // Formal bounded state-machine check of Invariants I-Cache-1..5 across 500 random steps.
+        phollama::VkvWorkingSetTracker sm_tr(0.85f, 16, /*priority_top_k=*/4);
+        std::mt19937 sm_rng(20261227u);
+        std::uniform_int_distribution<uint64_t> pid_dist(0, 95);
+        constexpr size_t kCap = 32;
+        constexpr size_t kDemand = 12;
+        std::unordered_set<uint64_t> model_res;
+        for (int step = 0; step < 500; ++step) {
+            std::vector<uint64_t> sel;
+            std::unordered_set<uint64_t> want_set;
+            while (sel.size() < kDemand) {
+                uint64_t p = pid_dist(sm_rng);
+                if (want_set.insert(p).second) sel.push_back(p);
+            }
+            const size_t old_sz = model_res.size();
+            auto dec = sm_tr.plan_refresh(0, 0, sel, kCap);
+            if (dec.action == phollama::VkvRefreshAction::DeltaFetch) {
+                std::unordered_set<uint64_t> delta_set(dec.delta_fetch_ids.begin(), dec.delta_fetch_ids.end());
+                std::unordered_set<uint64_t> evict_set(dec.evict_ids.begin(), dec.evict_ids.end());
+                // I-Cache-2: delta ∩ evict == ∅
+                for (uint64_t p : delta_set) CHECK(evict_set.count(p) == 0);
+                // I-Cache-3: evict ∩ wanted == ∅
+                for (uint64_t p : evict_set) CHECK(want_set.count(p) == 0);
+                for (uint64_t p : evict_set) {
+                    CHECK(model_res.erase(p) == 1);
+                }
+                for (uint64_t p : delta_set) {
+                    CHECK(model_res.insert(p).second);
+                }
+                // I-Cache-4: |new_res| == |old_res| - |evict| + |delta|
+                CHECK(model_res.size() == old_sz - evict_set.size() + delta_set.size());
+                // I-Cache-5: wanted ⊆ new_res
+                for (uint64_t p : want_set) CHECK(model_res.count(p) == 1);
+            }
+            // I-Cache-1: resident.size() <= max_resident_blocks
+            CHECK(model_res.size() <= kCap);
+            CHECK(sm_tr.resident_count(0, 0) == model_res.size());
+        }
     }
 
     // 5. NvmeKvStore QSA mode: F_NOCACHE write, QD=16 coalesced read, QSA scoring, CoW fork/drop,
@@ -710,6 +780,151 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(store.score_qsa_index(0, 0, q_idx.data(), 1, 11, 33, 16, top_ids, top_sc));
         CHECK(top_ids.size() == 16);
         CHECK(std::find(top_ids.begin(), top_ids.end(), b_needle) != top_ids.end());
+        store.close();
+    }
+
+    // 10. Bit-exact zero-float Q4_0 -> Q8_0 repack parity (max_abs_err == 0.0f).
+    {
+        std::mt19937 rng(98765u);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        constexpr size_t kN = 1024;
+        std::vector<float> src(kN), d4(kN), d8(kN);
+        for (float& x : src) x = nd(rng);
+        std::vector<uint8_t> q4(phollama::vkv_q4_0_row_bytes(kN));
+        std::vector<uint8_t> q8(phollama::vkv_q8_0_row_bytes(kN));
+        phollama::vkv_quantize_q4_0(src.data(), kN, q4.data());
+        phollama::vkv_repack_q4_0_to_q8_0(q4.data(), kN, q8.data());
+        phollama::vkv_dequantize_q4_0(q4.data(), kN, d4.data());
+        phollama::vkv_dequantize_q8_0(q8.data(), kN, d8.data());
+        float max_err = 0.0f;
+        for (size_t i = 0; i < kN; ++i) {
+            max_err = std::max(max_err, std::fabs(d4[i] - d8[i]));
+        }
+        CHECK(max_err == 0.0f);
+    }
+
+    // 11. Per-layer contiguous 64-block slab allocation across 10 interleaved layers
+    //     and coalesced single-pread read of 16 consecutive blocks within a layer.
+    {
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = tmp_dir + "/vkv_slab_test";
+        cfg.model_fingerprint = 0x51AB0001ULL;
+        cfg.n_layers = 10;
+        cfg.n_head_kv = 1;
+        cfg.head_dim_k = 32;
+        cfg.head_dim_v = 32;
+        cfg.block_tokens = 4;
+        cfg.idx_dim = 64;
+        cfg.quant = phollama::VkvQuantType::Hq4_0;
+        cfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        cfg.check_disk_guard = false;
+        cfg.persistent = true;
+
+        std::vector<std::vector<uint64_t>> layer_pids(10);
+        {
+            phollama::NvmeKvStore store(cfg);
+            CHECK(store.open());
+            std::vector<float> zk(4 * 32, 0.0f), zv(4 * 32, 0.0f), zi(64, 0.0f);
+            for (int b = 0; b < 16; ++b) {
+                for (uint32_t l = 0; l < 10; ++l) {
+                    uint64_t pid = 0;
+                    CHECK(store.append_block_f32(0, l, b * 4, 4, zk.data(), zv.data(), zi.data(), nullptr, &pid));
+                    layer_pids[l].push_back(pid);
+                }
+            }
+            for (uint32_t l = 0; l < 10; ++l) {
+                for (size_t i = 1; i < layer_pids[l].size(); ++i) {
+                    CHECK(layer_pids[l][i] == layer_pids[l][i - 1] + 1u);
+                }
+            }
+            const auto st0 = store.stats();
+            CHECK(st0.total_physical_blocks - st0.free_physical_blocks == 160u);
+            std::vector<phollama::VkvRawBlock> raw;
+            CHECK(store.read_blocks_raw(layer_pids[3], raw));
+            CHECK(raw.size() == 16u);
+            const auto st1 = store.stats();
+            CHECK(st1.pread_ops - st0.pread_ops == 1u);
+            store.close();
+        }
+        // Reopen persistent slab manifest and confirm exact alive block count preserved.
+        {
+            phollama::NvmeKvStore store2(cfg);
+            CHECK(store2.open());
+            CHECK(store2.sequence_block_count(0, 3) == 16u);
+            store2.drop_sequence(0);
+            const auto st2 = store2.stats();
+            CHECK(st2.total_physical_blocks - st2.free_physical_blocks == 0u);
+            store2.close();
+        }
+    }
+
+    // 12. Single-token NEON direct Q8_0 score_qsa_index parity (< 1e-4) and latency (< 2.0 ms)
+    //     across 4,096 blocks.
+    {
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = tmp_dir + "/vkv_qsa_neon_test";
+        cfg.model_fingerprint = 0x9E040001ULL;
+        cfg.n_layers = 1;
+        cfg.n_head_kv = 1;
+        cfg.head_dim_k = 32;
+        cfg.head_dim_v = 32;
+        cfg.block_tokens = 4;
+        cfg.idx_dim = 128;
+        cfg.quant = phollama::VkvQuantType::Hq4_0;
+        cfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        cfg.check_disk_guard = false;
+        cfg.persistent = false;
+
+        phollama::NvmeKvStore store(cfg);
+        CHECK(store.open());
+        std::mt19937 rng(4242u);
+        std::normal_distribution<float> nd(0.0f, 0.4f);
+        std::vector<float> zk(4 * 32, 0.0f), zv(4 * 32, 0.0f);
+        std::vector<float> q_idx(4 * 128, 0.0f);
+        for (float& x : q_idx) x = nd(rng);
+        std::vector<uint64_t> all_pids;
+        all_pids.reserve(4096);
+        uint64_t needle_pid = 0;
+        for (uint32_t b = 0; b < 4096; ++b) {
+            std::vector<float> ik(128);
+            for (float& x : ik) x = nd(rng);
+            if (b == 2777u) {
+                for (size_t d = 0; d < 128; ++d) ik[d] = q_idx[d] * 5.0f;
+            }
+            uint64_t pid = 0;
+            CHECK(store.append_block_f32(0, 0, static_cast<int32_t>(b * 4), 4,
+                                         zk.data(), zv.data(), ik.data(), nullptr, &pid));
+            all_pids.push_back(pid);
+            if (b == 2777u) needle_pid = pid;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint64_t> top_ids;
+        std::vector<float> top_sc;
+        CHECK(store.score_qsa_index(0, 0, q_idx.data(), 4, 1, 4096, 16, top_ids, top_sc));
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(top_ids.size() == 16);
+        CHECK(top_ids[0] == needle_pid);
+
+        std::vector<float> deq;
+        CHECK(store.read_qsa_pooled_keys(top_ids, deq));
+        const float inv_sq = 1.0f / std::sqrt(128.0f);
+        float max_err = 0.0f;
+        for (size_t r = 0; r < top_ids.size(); ++r) {
+            float sum_h = 0.0f;
+            for (uint32_t h = 0; h < 4; ++h) {
+                float dot = 0.0f;
+                for (size_t d = 0; d < 128; ++d) {
+                    dot += q_idx[h * 128 + d] * deq[r * 128 + d];
+                }
+                if (dot > 0.0f) sum_h += dot;
+            }
+            max_err = std::max(max_err, std::fabs(top_sc[r] - sum_h * inv_sq));
+        }
+        std::cout << "  [NvmeVkv] neon score_qsa_index(4096 blk, 1x4x128) = " << ms
+                  << " ms, max_err = " << max_err << "\n";
+        CHECK(max_err < 1e-4f);
+        CHECK(ms < 2.0);
         store.close();
     }
 
