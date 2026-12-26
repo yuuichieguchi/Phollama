@@ -16,47 +16,81 @@ The recorder starts `Phollama serve --tui` and `Phollama chat`. Check that each 
 
 **Primary Hardware & Storage**: **Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache** (the single Linux NVIDIA L4 24 GiB CUDA row is explicitly labeled).
 **Compared Servers**:
-- **Phollama** (leftmost column): latest `perf/beat-inferrax` on `dc2d7a7` (included in `v0.18.0`, zero manual CLI quantization flags); historical `v0.17.0` and `v0.10.0` measurements are explicitly labeled.
+- **Phollama** (top row in each group): latest `perf/beat-inferrax` on `dc2d7a7` (included in `v0.18.0`, zero manual CLI quantization flags); historical `v0.17.0` and `v0.10.0` measurements are explicitly labeled.
 - **Magnitude `0.3.50`**: GGUF-only server tested on the same checkpoints and memory budgets.
 - **Strata** (`v0.2.34` / build `0.1.84`, `v0.1.77-metal`, and `v0.2.37` / engine `0.1.89` on CUDA): `.strata` compact-pack server.
 - **Inferrax `0.1.0`** (`erfanzar/inferrax` commit `73e8659`): compiled locally with `rustc 1.93.1` (`cargo build --release --locked`).
 
-**Convention**: **Bold** marks the best verified number in each row (higher is better for `tok/s`; lower is better for RSS, prefill/boot/wall latency, and swapouts).
+**Convention**: **Bold** marks the best verified number in each column within a workload group (higher is better for `tok/s`; lower is better for RSS, prefill/boot/wall latency, and swapouts).
 
-| Model | Setup | Metric | Phollama | Magnitude 0.3.50 | Strata | Inferrax 0.1.0 |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 32 GB` | `3-turn avg decode` | **`25.78 tok/s`** (`v0.17.0`: `22.09`, note 1) | `12.01 tok/s` | Not tested | Unsupported (`EXIT=1`, GGUF) |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 32 GB` | `Turn 1 prefill` | **`679.2 ms`** (`v0.17.0`: `721.6 ms`) | `8.62 s` | Not tested | Unsupported |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 32 GB` | `Peak RSS` | `16.67 GiB` (`+222.19 MiB`, note 1; `v0.17.0`: `20.25 GiB`) | **`16.05 GiB`** (`Swap +0`) | Not tested | Unsupported |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 16 GiB cap (4K ctx)` | `3-turn avg decode` | **`17.61 tok/s`** (`v0.17.0`: `15.64`) | `10.42 tok/s` | Not tested | Unsupported (`EXIT=1`, GGUF) |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 16 GiB cap (4K ctx)` | `Peak RSS` | **`9.68 GiB`** (`Swap +0`; `v0.17.0`: `8.95 GiB`) | `16.33 GiB` (over cap) | Not tested | Unsupported |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 16 GiB cap (32K ctx)` | `3-turn avg decode` | **`14.78 tok/s`** (`v0.17.0`) | `10.42 tok/s` (default ctx) | Not tested | Unsupported (`EXIT=1`, GGUF) |
-| **`Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`** | `M1 Pro 16 GiB cap (32K ctx)` | `Peak RSS` | **`7.28 GiB`** (`v0.17.0`, `Swap +0`) | `16.33 GiB` (over cap) | Not tested | Unsupported |
-| **`Nemotron-30B-MXFP4` GGUF (`17.1 GB`)** | `M1 Pro 32 GB` | `3-turn avg decode` | **`33.46 tok/s`** (`v0.17.0`: `32.50`) | `18.43 tok/s` | Not tested | Unsupported (`EXIT=1`, GGUF) |
-| **`Nemotron-30B-MXFP4` GGUF (`17.1 GB`)** | `M1 Pro 32 GB` | `Turn 1 prefill` | **`578.1 ms`** (`v0.17.0`: `679.5 ms`) | `9.56 s` | Not tested | Unsupported |
-| **`Nemotron-30B-MXFP4` GGUF (`17.1 GB`)** | `M1 Pro 32 GB` | `Peak RSS` | **`19.32 GiB`** (`Swap +0`; `v0.17.0`: `19.28 GiB`) | `19.37 GiB` (`Swap +0`) | Not tested | Unsupported |
-| **`Nemotron-30B-MXFP4` GGUF (`17.1 GB`)** | `M1 Pro 16 GiB cap (4K ctx)` | `3-turn avg decode` | **`17.18 tok/s`** (`v0.17.0`: `13.38`) | `8.98 tok/s` | Not tested | Unsupported (`EXIT=1`, GGUF) |
-| **`Nemotron-30B-MXFP4` GGUF (`17.1 GB`)** | `M1 Pro 16 GiB cap (4K ctx)` | `Peak RSS` | **`10.42 GiB`** (`-47.75 MiB`; `v0.17.0`: `9.87 GiB`) | `17.84 GiB` (over cap) | Not tested | Unsupported |
-| **`Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`)** | `M1 Pro 32 GB` | `3-turn avg decode` | **`45.29 tok/s`** (`v0.17.0`, note 2) | Unsupported (GGUF only) | Not tested | Unsupported (`EXIT=1`, `nemotron_h`) |
-| **`Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`)** | `M1 Pro 32 GB` | `Peak RSS` | **`21.41 GiB`** (`v0.17.0`, note 2) | Unsupported | Not tested | Unsupported |
-| **`Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`)** | `M1 Pro 16 GiB cap (4K ctx)` | `3-turn avg decode` | **`13.50 tok/s`** (`v0.17.0`: `9.07`) | Unsupported (GGUF only) | Not tested | Unsupported (`EXIT=1`, `nemotron_h`) |
-| **`Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`)** | `M1 Pro 16 GiB cap (4K ctx)` | `Peak RSS` | **`11.00 GiB`** (`Swap +0`; `v0.17.0`: `10.33 GiB`) | Unsupported | Not tested | Unsupported |
-| **`Qwen4-35B-A3B` (`q2_k` vs `Compact`)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `Cold boot` | **`37.94 s`** (`v0.10.0`) | Not tested | `64 s` (`v0.2.34`) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (`q2_k` vs `Compact`)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `3-turn total prefill` | **`1,080.9 ms`** (`v0.10.0`) | Not tested | `2,298.3 ms` (`v0.2.34`) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (`q2_k` vs `Compact`)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `3-turn avg decode` | **`37.22 tok/s`** (`v0.10.0`) | Not tested | `27.77 tok/s` (`v0.2.34`) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (12-tool agentic)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `Cold decode` | **`3.30 tok/s`** (NVFP4) | Not tested | `3.20 tok/s` (`v0.1.77` Q2/Q3) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (12-tool agentic)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `Warm decode` | **`3.00 tok/s`** (NVFP4) | Not tested | `1.30 tok/s` (`v0.1.77` Q2/Q3) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (12-tool agentic)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `Cold wall time` | **`99.84 s`** (NVFP4) | Not tested | `200.36 s` (`v0.1.77`) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (12-tool agentic)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `Warm wall time` | **`56.48 s`** (NVFP4) | Not tested | `131.76 s` (`v0.1.77`) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (12-tool agentic)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `Restart Disk KV prefill` | **`18.38 s`** (`4,506/4,534` hit) | Not tested | `192.45 s` (`0` cached) | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B` (12-tool agentic)** | `M1 Pro 32 GB (temp=0, 128 tok)` | `System VM swapouts` | **`238,296`** | Not tested | `13,436,590` | Unsupported (`EXIT=1`) |
-| **`Qwen4-35B-A3B`** | `Linux NVIDIA L4 24 GiB CUDA` | `Single-turn decode` | **`63.17 tok/s`** (auto; `64.83` no-spec) | Not tested | Blocked (`EXIT=1`, `AVX512-VBMI`) | Not tested |
-| **`Qwen4-35B-A3B-DFlash2-BF16.gguf`** | `Local checkpoint (790 MB)` | `Support` | **Supported** (auto-paired) | Not tested | Not tested | Unsupported (`EXIT=1`, `Not a directory`) |
-| **Raw Ollama `qwen4/35b-a3b`** | `Local checkpoint` | `Support` | **Supported** (note 3) | Not tested | Not tested | Unsupported (`EXIT=1`, `Not a directory`) |
-| **HF SafeTensors `qwen4/35b-a3b`** | `Local checkpoint (1,466 shards)` | `Support` | **Supported** (`MLX_NVFP4` + `MLX_MXFP8`) | Unsupported (GGUF only) | Not tested | Unsupported (`EXIT=1`, missing `linear_attn.conv1d.weight`) |
-| **`DeepSeek-V4.1-Flash-1214`** | `Local checkpoint (deepseek_v41_text)` | `Support` | **Supported** (native SafeTensors) | Unsupported (GGUF only) | Not tested | Unsupported (`EXIT=1`, `deepseek_v41_text`) |
-| **`gemma-4-31B-it`** | `Local checkpoint (gemma4_text)` | `Support` | **Supported** (text + `libmtmd` vision) | Unsupported (GGUF only) | Not tested | Unsupported (`EXIT=1`, `gemma4_text`) |
-| **`Muse-Glimmer-1.5-30B`** | `Local checkpoint (muse_glimmer_text)` | `Support` | **Supported** (text + `libmtmd` vision) | Unsupported (GGUF only) | Not tested | Unsupported (`EXIT=1`, `muse_glimmer_text`) |
+### 1a. Cold 3-Turn Conversational Chat (Apple M1 Pro 32 GB & 16 GiB Cap)
+
+| Engine | Model & Setup | 3-Turn Avg Decode | Turn 1 Prefill | Peak RSS |
+| :--- | :--- | :---: | :---: | :---: |
+| **Phollama** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 32 GB` | **`25.78 tok/s`** (`v0.17.0`: `22.09`, note 1) | **`679.2 ms`** (`v0.17.0`: `721.6 ms`) | `16.67 GiB` (`+222.19 MiB`, note 1; `v0.17.0`: `20.25 GiB`) |
+| **Magnitude** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 32 GB` | `12.01 tok/s` | `8.62 s` | **`16.05 GiB`** (`Swap +0`) |
+| **Strata** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 32 GB` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 32 GB` | Unsupported (`EXIT=1`, GGUF) | Unsupported | Unsupported |
+| **Phollama** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (4K ctx)` | **`17.61 tok/s`** (`v0.17.0`: `15.64`) | `2.34 s` (`v0.17.0`: **`2.32 s`**) | **`9.68 GiB`** (`Swap +0`; `v0.17.0`: `8.95 GiB`) |
+| **Magnitude** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (4K ctx)` | `10.42 tok/s` | `5.99 s` | `16.33 GiB` (over cap) |
+| **Strata** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (4K ctx)` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (4K ctx)` | Unsupported (`EXIT=1`, GGUF) | Unsupported | Unsupported |
+| **Phollama** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (32K ctx)` | **`14.78 tok/s`** (`v0.17.0`) | **`2.32 s`** (`v0.17.0`) | **`7.28 GiB`** (`v0.17.0`, `Swap +0`) |
+| **Magnitude** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (32K ctx)` | `10.42 tok/s` (default ctx) | `5.99 s` (default ctx) | `16.33 GiB` (over cap) |
+| **Strata** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (32K ctx)` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Qwen4-35B-A3B-NVFP4` (`43.9 GB`) + `DFlash2`, `M1 Pro 16 GiB cap (32K ctx)` | Unsupported (`EXIT=1`, GGUF) | Unsupported | Unsupported |
+| **Phollama** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 32 GB` | **`33.46 tok/s`** (`v0.17.0`: `32.50`) | **`578.1 ms`** (`v0.17.0`: `679.5 ms`) | **`19.32 GiB`** (`Swap +0`; `v0.17.0`: `19.28 GiB`) |
+| **Magnitude** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 32 GB` | `18.43 tok/s` | `9.56 s` | `19.37 GiB` (`Swap +0`) |
+| **Strata** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 32 GB` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 32 GB` | Unsupported (`EXIT=1`, GGUF) | Unsupported | Unsupported |
+| **Phollama** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 16 GiB cap (4K ctx)` | **`17.18 tok/s`** (`v0.17.0`: `13.38`) | **`2.89 s`** (`v0.17.0`: `9.40 s`) | **`10.42 GiB`** (`-47.75 MiB`; `v0.17.0`: `9.87 GiB`) |
+| **Magnitude** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 16 GiB cap (4K ctx)` | `8.98 tok/s` | `11.40 s` | `17.84 GiB` (over cap) |
+| **Strata** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 16 GiB cap (4K ctx)` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Nemotron-30B-MXFP4` GGUF (`17.1 GB`), `M1 Pro 16 GiB cap (4K ctx)` | Unsupported (`EXIT=1`, GGUF) | Unsupported | Unsupported |
+| **Phollama** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 32 GB` | **`45.29 tok/s`** (`v0.17.0`, note 2) | **`456.9 ms`** (`v0.17.0`, note 2) | **`21.41 GiB`** (`v0.17.0`, note 2) |
+| **Magnitude** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 32 GB` | Unsupported (GGUF only) | Unsupported | Unsupported |
+| **Strata** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 32 GB` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 32 GB` | Unsupported (`EXIT=1`, `nemotron_h`) | Unsupported | Unsupported |
+| **Phollama** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 16 GiB cap (4K ctx)` | **`13.50 tok/s`** (`v0.17.0`: `9.07`) | `9.43 s` (`v0.17.0`: **`8.12 s`**) | **`11.00 GiB`** (`Swap +0`; `v0.17.0`: `10.33 GiB`) |
+| **Magnitude** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 16 GiB cap (4K ctx)` | Unsupported (GGUF only) | Unsupported | Unsupported |
+| **Strata** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 16 GiB cap (4K ctx)` | Not tested | Not tested | Not tested |
+| **Inferrax** | `Nemotron-30B-MLX-4bit` SafeTensors (`17.8 GB`), `M1 Pro 16 GiB cap (4K ctx)` | Unsupported (`EXIT=1`, `nemotron_h`) | Unsupported | Unsupported |
+
+### 1b. `Qwen4-35B-A3B` Cold 3-Turn Chat (`q2_k` vs `Compact`, M1 Pro 32 GB, `temp=0`, `128 tok`)
+
+| Engine | Cold Boot | 3-Turn Total Prefill | 3-Turn Avg Decode |
+| :--- | :---: | :---: | :---: |
+| **Phollama** | **`37.94 s`** (`v0.10.0`) | **`1,080.9 ms`** (`v0.10.0`) | **`37.22 tok/s`** (`v0.10.0`) |
+| **Magnitude** | Not tested | Not tested | Not tested |
+| **Strata** | `64 s` (`v0.2.34`) | `2,298.3 ms` (`v0.2.34`) | `27.77 tok/s` (`v0.2.34`) |
+| **Inferrax** | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) |
+
+### 1c. `Qwen4-35B-A3B` 12-Tool Agentic Prompt (M1 Pro 32 GB, `temp=0`, `128 tok`)
+
+| Engine | Cold Decode | Warm Decode | Cold Wall Time | Warm Wall Time | Restart Disk KV Prefill | System VM Swapouts |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Phollama** | **`3.30 tok/s`** (NVFP4) | **`3.00 tok/s`** (NVFP4) | **`99.84 s`** (NVFP4) | **`56.48 s`** (NVFP4) | **`18.38 s`** (`4,506/4,534` hit) | **`238,296`** |
+| **Magnitude** | Not tested | Not tested | Not tested | Not tested | Not tested | Not tested |
+| **Strata** | `3.20 tok/s` (`v0.1.77` Q2/Q3) | `1.30 tok/s` (`v0.1.77` Q2/Q3) | `200.36 s` (`v0.1.77`) | `131.76 s` (`v0.1.77`) | `192.45 s` (`0` cached) | `13,436,590` |
+| **Inferrax** | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) | Unsupported (`EXIT=1`) |
+
+### 1d. `Qwen4-35B-A3B` Single-Turn CUDA (Linux NVIDIA L4 24 GiB)
+
+| Engine | Single-Turn Decode |
+| :--- | :---: |
+| **Phollama** | **`63.17 tok/s`** (auto; `64.83` no-spec) |
+| **Magnitude** | Not tested |
+| **Strata** | Blocked (`EXIT=1`, `AVX512-VBMI`) |
+| **Inferrax** | Not tested |
+
+### 1e. Local Checkpoint Format & Architecture Support
+
+| Engine | `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`790 MB`) | Raw Ollama `qwen4/35b-a3b` | HF SafeTensors `qwen4/35b-a3b` (`1,466 shards`) | `DeepSeek-V4.1-Flash-1214` (`deepseek_v41_text`) | `gemma-4-31B-it` (`gemma4_text`) | `Muse-Glimmer-1.5-30B` (`muse_glimmer_text`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Phollama** | **Supported** (auto-paired) | **Supported** (note 3) | **Supported** (`MLX_NVFP4` + `MLX_MXFP8`) | **Supported** (native SafeTensors) | **Supported** (text + `libmtmd` vision) | **Supported** (text + `libmtmd` vision) |
+| **Magnitude** | Not tested | Not tested | Unsupported (GGUF only) | Unsupported (GGUF only) | Unsupported (GGUF only) | Unsupported (GGUF only) |
+| **Strata** | Not tested | Not tested | Not tested | Not tested | Not tested | Not tested |
+| **Inferrax** | Unsupported (`EXIT=1`, `Not a directory`) | Unsupported (`EXIT=1`, `Not a directory`) | Unsupported (`EXIT=1`, missing `linear_attn.conv1d.weight`) | Unsupported (`EXIT=1`, `deepseek_v41_text`) | Unsupported (`EXIT=1`, `gemma4_text`) | Unsupported (`EXIT=1`, `muse_glimmer_text`) |
 
 Summary gains on Apple M1 Pro 32GB:
 - Over **Phollama `v0.17.0`**, the `dc2d7a7` (`v0.18.0`) zero-flag runs improved cold 3-turn average decode speed by **`+0.96` to `+4.43 tok/s` (`+3.0%` to `+48.8%`)**.
@@ -125,18 +159,11 @@ Workload: identical 3 unseen English conversational prompts (`temp=0.0`, `max_to
 - **Phollama (`v0.10.0` / `main`)**: `qwen4:35b-a3b` Ollama SafeTensors/MLX manifest (`--fast --moe-quant q2_k --ctx-size 2048`)
 - **Strata (`v0.2.34` / build `0.1.84`)**: `Qwen4-35B-A3B Compact` (`14 GB .strata + 11 GB PLE-Q4.gguf + 358 MB MTP`, `--context 4k --vision off`)
 
-| Metric | Phollama (`q2_k`) | Strata (`v0.2.34` `Compact`) | Speedup |
-| :--- | :---: | :---: | :---: |
-| Cold Boot | **`37.94 s`** | `64 s` | **1.69x faster** |
-| Turn 1 Prefill | **`310.1 ms`** | `857.1 ms` | **2.76x faster** |
-| Turn 2 Prefill | **`263.2 ms`** | `561.7 ms` | **2.13x faster** |
-| Turn 3 Prefill | **`507.6 ms`** | `879.5 ms` | **1.73x faster** |
-| Total 3-Turn Prefill | **`1,080.9 ms`** | `2,298.3 ms` | **2.13x faster** |
-| Turn 1 Decode | **`33.83 tok/s`** (`spec 57.0%`) | `28.26 tok/s` (`spec 71.6%`) | **+19.7%** |
-| Turn 2 Decode | **`37.27 tok/s`** (`spec 61.7%`) | `26.93 tok/s` (`spec 62.8%`) | **+38.4%** |
-| Turn 3 Decode | **`40.58 tok/s`** (`spec 61.0%`) | `28.12 tok/s` (`spec 70.1%`) | **+44.3%** |
-| 3-Turn Avg Decode | **`37.22 tok/s`** | `27.77 tok/s` | **1.34x (+9.45 tok/s)** |
-| Swap Delta | `-16.00 MiB` | `-32.00 MiB` | Zero extra swap |
+| Engine & Mode | Cold Boot | Turn 1 Prefill | Turn 2 Prefill | Turn 3 Prefill | Total 3-Turn Prefill | Turn 1 Decode | Turn 2 Decode | Turn 3 Decode | 3-Turn Avg Decode | Swap Delta |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Phollama** (`q2_k`) | **`37.94 s`** | **`310.1 ms`** | **`263.2 ms`** | **`507.6 ms`** | **`1,080.9 ms`** | **`33.83 tok/s`** (`spec 57.0%`) | **`37.27 tok/s`** (`spec 61.7%`) | **`40.58 tok/s`** (`spec 61.0%`) | **`37.22 tok/s`** | `-16.00 MiB` |
+| **Strata** (`Compact`) | `64 s` | `857.1 ms` | `561.7 ms` | `879.5 ms` | `2,298.3 ms` | `28.26 tok/s` (`spec 71.6%`) | `26.93 tok/s` (`spec 62.8%`) | `28.12 tok/s` (`spec 70.1%`) | `27.77 tok/s` | `-32.00 MiB` |
+| **Phollama vs. Strata** | **1.69x faster** | **2.76x faster** | **2.13x faster** | **1.73x faster** | **2.13x faster** | **+19.7%** | **+38.4%** | **+44.3%** | **1.34x (+9.45 tok/s)** | Zero extra swap |
 
 ### 2e. `Qwen4-35B-A3B` 12-Tool Agentic Prompt (Lossless NVFP4 vs. Strata `v0.1.77-metal`)
 
@@ -144,18 +171,11 @@ Workload: 12-tool MomongaAI GBNF agentic prompt (`temp=0`, `max_tokens=128`), co
 - **Phollama**: `17.28 GiB` lossless NVFP4 (`--moe-cache-mib 4096`)
 - **Strata**: `v0.1.77-metal` (`8.00 GiB` lossy Q2/Q3)
 
-| Metric | Phollama (Lossless NVFP4) | Strata (`v0.1.77-metal`) | Speedup / Reduction |
-| :--- | :---: | :---: | :---: |
-| Server Boot (Cold) | **`72.60 s`** | `161.33 s` | **2.22x faster** |
-| Server Boot (Restart) | **`71.08 s`** | `108.03 s` | **1.52x faster** |
-| Cold Prefill (`CASE_A_COLD`) | **`60.97 s`** (**`74.3 tok/s`**, 4,531 tok) | `160.22 s` (`31.1 tok/s`, 4,976 tok) | **2.63x faster** |
-| Cold Decode (`CASE_A_COLD`) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | **Higher MTP + faster** |
-| Cold Turn Wall (`CASE_A_COLD`) | **`99.84 s`** | `200.36 s` | **2.01x faster** |
-| Warm Diff Prefill (`CASE_B_WARM`) | **`13.38 s`** (**`3.8 tok/s`**, +51 tok) | `34.66 s` (`3.1 tok/s`, +109 tok) | **2.59x faster** |
-| Warm Decode (`CASE_B_WARM`) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | **2.27x faster** |
-| Warm Turn Wall (`CASE_B_WARM`) | **`56.48 s`** | `131.76 s` | **2.33x faster** |
-| Restart Disk KV Resume (`CASE_C`) | **`18.38 s`** prefill (`4,506/4,534` hit, **`60.26 s`** wall) | `192.45 s` prefill (`0` cached, `199.78 s` wall) | **10.5x prefill / 3.32x wall** |
-| System VM Swapouts | **`238,296`** | `13,436,590` | **> 56x lower** |
+| Engine & Precision | Cold Boot | Restart Boot | Cold Prefill (`CASE_A_COLD`) | Cold Decode (`CASE_A_COLD`) | Cold Wall (`CASE_A_COLD`) | Warm Diff Prefill (`CASE_B_WARM`) | Warm Decode (`CASE_B_WARM`) | Warm Wall (`CASE_B_WARM`) | Restart Disk KV Resume (`CASE_C`) | System VM Swapouts |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Phollama** (Lossless NVFP4) | **`72.60 s`** | **`71.08 s`** | **`60.97 s`** (**`74.3 tok/s`**, 4,531 tok) | **`38.73 s`** (**`3.30 tok/s`**, MTP `64/76` `84.2%`) | **`99.84 s`** | **`13.38 s`** (**`3.8 tok/s`**, +51 tok) | **`42.72 s`** (**`3.00 tok/s`**, MTP `71/78` `91.0%`) | **`56.48 s`** | **`18.38 s`** prefill (`4,506/4,534` hit, **`60.26 s`** wall) | **`238,296`** |
+| **Strata** (Lossy Q2/Q3) | `161.33 s` | `108.03 s` | `160.22 s` (`31.1 tok/s`, 4,976 tok) | `39.81 s` (`3.20 tok/s`, MTP `47/80` `58.8%`) | `200.36 s` | `34.66 s` (`3.1 tok/s`, +109 tok) | `96.91 s` (`1.30 tok/s`, MTP `51/78` `65.4%`) | `131.76 s` | `192.45 s` prefill (`0` cached, `199.78 s` wall) | `13,436,590` |
+| **Phollama vs. Strata** | **2.22x faster** | **1.52x faster** | **2.63x faster** | **Higher MTP + faster** | **2.01x faster** | **2.59x faster** | **2.27x faster** | **2.33x faster** | **10.5x prefill / 3.32x wall** | **> 56x lower** |
 
 ### 2f. Linux NVIDIA L4 24 GiB CUDA Diagnostic (`Qwen4-35B-A3B`, Single-Turn CLI)
 
@@ -163,7 +183,7 @@ Hardware & storage: GCE `g2-standard-8` (NVIDIA L4 `23,034 MiB` VRAM, compute ca
 
 Fix verified in this run: `patches/llama.cpp-mlx-native.patch` previously ignored `ggml_dsv4_hc_post_gated` (`op_params[0] != 0`) inside `ggml/src/ggml-cuda/dsv4-hc.cu` (CUDA/HIP) and `ggml/src/ggml-sycl/dsv4-hc.cpp` (SYCL), producing garbled `qwen4exp` tokens on CUDA. After applying `2.0f * sigmoid(inject)` when `op_params[0] != 0`, output became coherent, technically accurate English.
 
-| Arm / Configuration | Model / Pack | Prefill | Decode | Spec / KV / Memory | Output Quality |
+| Engine & Configuration | Model / Pack | Prefill | Decode | Spec / KV / Memory | Output Quality |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | **Phollama CUDA** (default auto) | `Qwen4-35B-A3B-UD-Q2_K_XL` (`25.77 GiB`, 2 shards) | `464.70 ms` (`0/23` tok) | `63.17 tok/s` | `KV(q8_0/q8_0) 3.11 MiB`, `spec 66/127 (52.0%)`, Max RSS `16,157,064 KiB`, `Swaps: 0`, wall `10.01 s` | Coherent English (`<think>` truncated at `127` tok) |
 | **Phollama CUDA** (`--cache-type-k f16 --cache-type-v f16 --no-mtp --no-spec-ngram`) | `Qwen4-35B-A3B-UD-Q2_K_XL` (`25.77 GiB`, 2 shards) | **`401.50 ms`** (`0/23` tok) | **`64.83 tok/s`** | `KV(f16/f16) 5.86 MiB` | Coherent English (`<think>` truncated at `127` tok) |
