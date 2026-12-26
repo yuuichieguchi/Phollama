@@ -13926,6 +13926,102 @@ int main(int argc, char** argv) {
                 std::cout << "  [FusionPreloadStage1Resident] PASS\n";
             }
 
+            // Regression: OrchestratedFusionEngine accumulates cached_prompt_tokens / cache hit flags
+            // and computes last_prefill_tps using ONLY uncached tokens in both ThinkRelay and MoA.
+            {
+                struct FakeCachedPrefillEngine final : public phollama::InferenceEngine {
+                    phollama::ModelMetadata meta;
+                    std::string out_piece;
+                    size_t p_toks = 0;
+                    size_t c_toks = 0;
+                    double pf_ms = 0.0;
+                    bool radix_hit = false;
+                    bool disk_hit = false;
+                    FakeCachedPrefillEngine(std::string name, std::string piece,
+                                            size_t pt, size_t ct, double pms,
+                                            bool rhit, bool dhit)
+                        : out_piece(std::move(piece)),
+                          p_toks(pt), c_toks(ct), pf_ms(pms),
+                          radix_hit(rhit), disk_hit(dhit) {
+                        meta.model_name = std::move(name);
+                        meta.architecture = "fake";
+                        meta.format = "fake";
+                        meta.vocab_size = 16;
+                        meta.max_context_tokens = 2048;
+                    }
+                    const phollama::ModelMetadata& metadata() const override { return meta; }
+                    std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1u}; }
+                    std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                        return "prompt";
+                    }
+                    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                        return {std::string(raw), "", {}};
+                    }
+                    std::vector<std::string> default_stop_sequences() const override { return {}; }
+                    phollama::GenerationResult generate(
+                        const std::vector<uint32_t>&, const phollama::SamplingParams&,
+                        const std::function<bool(uint32_t, std::string_view)>& on_tok) const override {
+                        phollama::GenerationResult r;
+                        r.text = out_piece;
+                        r.stats.prompt_tokens = p_toks;
+                        r.stats.cached_prompt_tokens = c_toks;
+                        r.stats.radix_cache_hit = radix_hit;
+                        r.stats.disk_kv_cache_hit = disk_hit;
+                        r.stats.prefill_ms = pf_ms;
+                        r.stats.completion_tokens = 2;
+                        r.stats.decode_tokens = 2;
+                        r.stats.has_decode_tokens = true;
+                        r.stats.decode_ms = 50.0;
+                        if (on_tok) on_tok(1u, out_piece);
+                        return r;
+                    }
+                    std::string inspect_report() const override { return "fake_cached_prefill"; }
+                };
+
+                auto cm1 = std::make_shared<FakeCachedPrefillEngine>("cm1", "reason", 350, 300, 100.0, true, false);
+                auto cm2 = std::make_shared<FakeCachedPrefillEngine>("cm2", "answer", 500, 450, 100.0, false, true);
+                auto acq = [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                    return (id == "cm1") ? cm1 : cm2;
+                };
+                std::vector<phollama::ChatMessage> cmsgs = {{"user", "Hi", "", {}}};
+                phollama::SamplingParams csp;
+                csp.reasoning_budget_tokens = 16;
+                csp.max_tokens = 32;
+
+                // 1. ThinkRelay
+                {
+                    phollama::FusionConfig rcfg;
+                    rcfg.mode = phollama::FusionMode::ThinkRelay;
+                    rcfg.models = {"cm1", "cm2"};
+                    phollama::OrchestratedFusionEngine relay(rcfg, acq, cm1->metadata());
+                    auto res = relay.generate_chat(cmsgs, {}, csp);
+                    CHECK(res.stats.prompt_tokens == 850);
+                    CHECK(res.stats.cached_prompt_tokens == 750);
+                    CHECK(res.stats.radix_cache_hit == true);
+                    CHECK(res.stats.disk_kv_cache_hit == true);
+                    const auto snap = relay.telemetry_snapshot();
+                    CHECK(std::abs(snap.last_prefill_tps - 500.0) < 1e-3);
+                }
+
+                // 2. MoA (2 proposers: cm1 + cm2, aggregator: cm2)
+                {
+                    phollama::FusionConfig mcfg;
+                    mcfg.mode = phollama::FusionMode::MoA;
+                    mcfg.models = {"cm1", "cm2"};
+                    mcfg.aggregator_model = "cm2";
+                    phollama::OrchestratedFusionEngine moa(mcfg, acq, cm1->metadata());
+                    auto res = moa.generate_chat(cmsgs, {}, csp);
+                    CHECK(res.stats.prompt_tokens == 1350);
+                    CHECK(res.stats.cached_prompt_tokens == 1200);
+                    CHECK(res.stats.radix_cache_hit == true);
+                    CHECK(res.stats.disk_kv_cache_hit == true);
+                    const auto snap = moa.telemetry_snapshot();
+                    CHECK(std::abs(snap.last_prefill_tps - 500.0) < 1e-3);
+                }
+                std::cout << "  [FusionCachedPrefillTelemetry] PASS\n";
+            }
+
             // Streaming SSE mid-stream exception emits error chunk and [DONE]
             {
                 struct ThrowingStreamEngine : phollama::InferenceEngine {

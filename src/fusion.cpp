@@ -1634,9 +1634,13 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
             self->active_sub_engine_.reset();
             const double dec_tps = combined.stats.tokens_per_sec();
             if (dec_tps > 0.0) self->last_decode_tps_ = dec_tps;
-            if (combined.stats.prefill_ms > 0.0 && combined.stats.prompt_tokens > 0) {
+            const size_t new_prompt_toks =
+                (combined.stats.prompt_tokens > combined.stats.cached_prompt_tokens)
+                    ? (combined.stats.prompt_tokens - combined.stats.cached_prompt_tokens)
+                    : 0;
+            if (combined.stats.prefill_ms > 0.0 && new_prompt_toks > 0) {
                 self->last_prefill_tps_ =
-                    static_cast<double>(combined.stats.prompt_tokens) / (combined.stats.prefill_ms / 1000.0);
+                    static_cast<double>(new_prompt_toks) * 1000.0 / combined.stats.prefill_ms;
             }
         }
     } run_guard{this, combined};
@@ -1705,6 +1709,9 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
         r_utf8.clear();
 
         combined.stats.prompt_tokens += r_gen.stats.prompt_tokens;
+        combined.stats.cached_prompt_tokens += r_gen.stats.cached_prompt_tokens;
+        combined.stats.radix_cache_hit = combined.stats.radix_cache_hit || r_gen.stats.radix_cache_hit;
+        combined.stats.disk_kv_cache_hit = combined.stats.disk_kv_cache_hit || r_gen.stats.disk_kv_cache_hit;
         combined.stats.prefill_ms += r_gen.stats.prefill_ms;
         combined.stats.decode_ms += r_gen.stats.decode_ms;
         combined.stats.decode_tokens += r_gen.stats.effective_decode_tokens();
@@ -1802,6 +1809,9 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     w_utf8.clear();
 
     combined.stats.prompt_tokens += w_gen.stats.prompt_tokens;
+    combined.stats.cached_prompt_tokens += w_gen.stats.cached_prompt_tokens;
+    combined.stats.radix_cache_hit = combined.stats.radix_cache_hit || w_gen.stats.radix_cache_hit;
+    combined.stats.disk_kv_cache_hit = combined.stats.disk_kv_cache_hit || w_gen.stats.disk_kv_cache_hit;
     combined.stats.prefill_ms += w_gen.stats.prefill_ms;
     combined.stats.decode_ms += w_gen.stats.decode_ms;
     combined.stats.decode_tokens += w_gen.stats.effective_decode_tokens();
@@ -1883,9 +1893,13 @@ GenerationResult OrchestratedFusionEngine::run_moa(
             self->active_sub_engine_.reset();
             const double dec_tps = combined.stats.tokens_per_sec();
             if (dec_tps > 0.0) self->last_decode_tps_ = dec_tps;
-            if (combined.stats.prefill_ms > 0.0 && combined.stats.prompt_tokens > 0) {
+            const size_t new_prompt_toks =
+                (combined.stats.prompt_tokens > combined.stats.cached_prompt_tokens)
+                    ? (combined.stats.prompt_tokens - combined.stats.cached_prompt_tokens)
+                    : 0;
+            if (combined.stats.prefill_ms > 0.0 && new_prompt_toks > 0) {
                 self->last_prefill_tps_ =
-                    static_cast<double>(combined.stats.prompt_tokens) / (combined.stats.prefill_ms / 1000.0);
+                    static_cast<double>(new_prompt_toks) * 1000.0 / combined.stats.prefill_ms;
             }
         }
     } run_guard{this, combined};
@@ -1976,6 +1990,9 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         p_utf8.clear();
 
         combined.stats.prompt_tokens += p_gen.stats.prompt_tokens;
+        combined.stats.cached_prompt_tokens += p_gen.stats.cached_prompt_tokens;
+        combined.stats.radix_cache_hit = combined.stats.radix_cache_hit || p_gen.stats.radix_cache_hit;
+        combined.stats.disk_kv_cache_hit = combined.stats.disk_kv_cache_hit || p_gen.stats.disk_kv_cache_hit;
         combined.stats.prefill_ms += p_gen.stats.prefill_ms;
         combined.stats.decode_ms += p_gen.stats.decode_ms;
         combined.stats.decode_tokens += p_gen.stats.effective_decode_tokens();
@@ -2085,6 +2102,9 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     a_utf8.clear();
 
     combined.stats.prompt_tokens += agg_gen.stats.prompt_tokens;
+    combined.stats.cached_prompt_tokens += agg_gen.stats.cached_prompt_tokens;
+    combined.stats.radix_cache_hit = combined.stats.radix_cache_hit || agg_gen.stats.radix_cache_hit;
+    combined.stats.disk_kv_cache_hit = combined.stats.disk_kv_cache_hit || agg_gen.stats.disk_kv_cache_hit;
     combined.stats.prefill_ms += agg_gen.stats.prefill_ms;
     combined.stats.decode_ms += agg_gen.stats.decode_ms;
     combined.stats.decode_tokens += agg_gen.stats.effective_decode_tokens();
