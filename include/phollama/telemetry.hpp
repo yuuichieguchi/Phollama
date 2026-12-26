@@ -93,6 +93,13 @@ struct EngineTelemetry {
     uint64_t kv_spill_writes = 0;
     uint64_t kv_spill_reads = 0;
     size_t kv_spill_bytes = 0;
+    bool vkv_enabled = false;
+    uint64_t vkv_gpu_bytes = 0;
+    uint64_t vkv_nvme_bytes = 0;
+    uint64_t vkv_cold_blocks = 0;
+    uint64_t vkv_refresh_hits = 0;
+    uint64_t vkv_refresh_misses = 0;
+    double vkv_pread_ms = 0.0;
     bool vision_enabled = false;
     int32_t active_gpu_count = 1;
 

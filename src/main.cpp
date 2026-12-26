@@ -667,6 +667,30 @@ bool try_parse_engine_opt(int& i,
         lopts.kv_hadamard = 0;
         return true;
     }
+    if (arg == "--kv-virtual" && i + 1 < argc) {
+        lopts.kv_virtual_mode = argv[++i];
+        return true;
+    }
+    if (arg == "--kv-virtual-dir" && i + 1 < argc) {
+        lopts.kv_virtual_dir = argv[++i];
+        return true;
+    }
+    if (arg == "--kv-virtual-max-mib" && i + 1 < argc) {
+        lopts.kv_virtual_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
+        return true;
+    }
+    if (arg == "--kv-virtual-hot-tokens" && i + 1 < argc) {
+        lopts.kv_virtual_hot_tokens = static_cast<uint32_t>(std::max(64, std::stoi(argv[++i])));
+        return true;
+    }
+    if (arg == "--kv-virtual-quant" && i + 1 < argc) {
+        lopts.kv_virtual_quant = argv[++i];
+        return true;
+    }
+    if (arg == "--kv-virtual-jaccard" && i + 1 < argc) {
+        lopts.kv_virtual_jaccard = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        return true;
+    }
     if (arg == "--moe-adapt-mid") {
         lopts.moe_adapt_mid = true;
         return true;
@@ -876,6 +900,7 @@ Usage:
                  [--tier <compact|balanced|ultra>] [--provider <auto|unsloth|official|bartowski|mlx>]
                  [--kv-spill-dir <dir>] [--kv-spill-max-mib <mib>]
                  [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
+                 [--kv-virtual <auto|on|off>] [--kv-virtual-dir <dir>] [--kv-virtual-max-mib <mib>] [--kv-virtual-hot-tokens <n>] [--kv-virtual-quant <hq4_0|q8_0|asym>] [--kv-virtual-jaccard <0..1>]
                  [--moe-adapt-mid] [--moe-arena-pin-gib <gib>] [--moe-coactivation-path <file.phca>] [--no-moe-coactivation]
                  [--prefill-skip-tail-layers <n>]
                  [--sessions-dir <dir>] [--auto-compact] [--compact-threshold <0.5..0.98>] [--compact-reasoning-effort <off|low|medium|high>]
@@ -897,6 +922,7 @@ Usage:
                [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>]
                [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
+               [--kv-virtual <auto|on|off>] [--kv-virtual-dir <dir>] [--kv-virtual-max-mib <mib>] [--kv-virtual-hot-tokens <n>] [--kv-virtual-quant <hq4_0|q8_0|asym>] [--kv-virtual-jaccard <0..1>]
                [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                [--imatrix <path|auto|none>] [--no-imatrix] [--imatrix-auto-fetch] [--moe-bpw <float>] [--sensitivity-profile <id|path>]
@@ -909,6 +935,7 @@ Usage:
   Phollama pull <spec|alias> [--models-dir <dir>] [--out <path>] [--token <hf_token>] [--no-resume]
   Phollama inspect <model> [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--cpu-moe] [--moe-quant <mode>] [--fast] [--hyper-fast]
                    [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
+                   [--kv-virtual <auto|on|off>] [--kv-virtual-dir <dir>] [--kv-virtual-max-mib <mib>] [--kv-virtual-hot-tokens <n>] [--kv-virtual-quant <hq4_0|q8_0|asym>] [--kv-virtual-jaccard <0..1>]
   Phollama models [--models-dir <dir>] [<dir>]
   Phollama models dir [<new_dir>]
   Phollama models move <model|--all> --to <dst_dir> [--from <src_dir>] [--set-default] [--overwrite]

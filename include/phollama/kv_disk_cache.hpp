@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace phollama {
+class NvmeKvStore;
 
 struct DiskKvEntryMeta {
     std::string filename;
@@ -32,6 +33,22 @@ struct KvzipBlobStats {
     uint32_t kept_cells = 0;
     size_t bytes_before = 0;
     size_t bytes_after = 0;
+    uint32_t demoted_cells = 0;
+    uint32_t demoted_blocks = 0;
+};
+
+struct VkvQueryGroup {
+    uint32_t layer = 0;
+    uint32_t kv_group = 0;
+    uint32_t n_q = 0;
+    std::vector<float> q_vecs; // [n_q, head_dim_k]
+};
+
+struct KvzipRecallStats {
+    uint32_t candidate_blocks = 0;
+    uint32_t recalled_cells = 0;
+    uint32_t skipped_duplicate_pos = 0;
+    uint64_t elapsed_us = 0;
 };
 
 // Score context cells [0, context_len) by true KVzip reconstruction attention:
@@ -56,6 +73,42 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
                                     uint32_t sink_tokens = 8,
                                     uint32_t min_recent_tokens = 16,
                                     const std::vector<double>* external_token_scores = nullptr);
+
+// Phase 3: Reversible KVzip (F5 extension) that demotes evicted cells to NvmeKvStore
+// with 2-level hierarchical min-max bounding boxes instead of discarding them.
+bool compress_llama_seq_state_kvzip_tiered(const std::vector<uint8_t>& full_seq_blob,
+                                           uint32_t context_len,
+                                           float retain_ratio,
+                                           const std::vector<uint32_t>& protected_positions,
+                                           std::vector<uint8_t>& out_compressed_blob,
+                                           NvmeKvStore* cold_store,
+                                           uint32_t vkv_seq_id,
+                                           KvzipBlobStats* out_stats = nullptr,
+                                           uint32_t sink_tokens = 8,
+                                           uint32_t min_recent_tokens = 16,
+                                           const std::vector<double>* external_token_scores = nullptr);
+
+// Recall evicted cold cells matching `queries` via 2-level hierarchical box pruning,
+// merging them disjointly (zero duplicate pos) into `compressed_blob`.
+bool recall_cold_kv_blocks_for_query(const std::vector<uint8_t>& compressed_blob,
+                                     NvmeKvStore& cold_store,
+                                     uint32_t vkv_seq_id,
+                                     const std::vector<VkvQueryGroup>& queries,
+                                     uint32_t top_superboxes,
+                                     uint32_t top_leaf_boxes,
+                                     uint32_t max_recalled_cells,
+                                     std::vector<uint8_t>& out_merged_blob,
+                                     KvzipRecallStats* out_stats = nullptr);
+
+// Footer helpers ('PHVK') linking persistent KVzip blobs to demoted NvmeKvStore blocks.
+std::vector<uint8_t> encode_kvzip_vkv_footer(const std::vector<uint8_t>& payload,
+                                             uint32_t vkv_seq_id,
+                                             uint32_t cold_blocks);
+bool decode_kvzip_vkv_footer(const std::vector<uint8_t>& payload,
+                             std::vector<uint8_t>& out_inner_payload,
+                             uint32_t& out_vkv_seq_id,
+                             uint32_t& out_cold_blocks,
+                             bool& out_has_vkv);
 
 // Footer helpers ('PHKZ') appended to KVzip-compressed disk KV blobs.
 std::vector<uint8_t> encode_kvzip_footer(const std::vector<uint8_t>& compressed_blob,

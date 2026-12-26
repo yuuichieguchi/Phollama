@@ -464,6 +464,14 @@ struct EngineLoadOptions {
     uint32_t kv_grow_init = 0;        // Optional initial per-slot KV capacity for --kv-grow (0 = auto)
     int32_t kv_hadamard = -1;         // -1 = auto (llama.cpp default), 0 = force off, 1 = force on
 
+    // Tiered Virtual KV (NVMe-VKV: QSA pooled-key paging + reversible KVzip 2-level box index)
+    std::string kv_virtual_mode = "auto";      // "auto" | "on" | "off" (auto stays inert when KV fits in UMA)
+    std::string kv_virtual_dir;                // Directory for .kvblk/.kvidx/.kvman (empty = ~/.cache/phollama/vkv)
+    size_t kv_virtual_max_mib = 16384;         // Max NVMe disk budget in MiB
+    uint32_t kv_virtual_hot_tokens = 512;      // Resident GPU hot-ring tokens per sequence
+    std::string kv_virtual_quant = "hq4_0";    // "hq4_0" | "q8_0" | "asym"
+    float kv_virtual_jaccard = 0.85f;          // Adaptive refresh Jaccard overlap threshold
+
     // Co-activation expert prefetching & adaptive MoE/prefill controls
     bool moe_adapt_mid = false;              // Adaptive swap tuning at mid VRAM cache occupancy (15-65%)
     float moe_arena_pin_gib = 0.0f;          // Optional pinned RAM arena cap in GiB (0 = default)

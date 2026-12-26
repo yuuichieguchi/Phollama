@@ -94,6 +94,7 @@ add_library(phollama_core STATIC
     src/engine.cpp
     src/fusion.cpp
     src/kv_disk_cache.cpp
+    src/nvme_kv_store.cpp
     src/code_verifier.cpp
     src/imatrix.cpp
     src/models/chat_profile.cpp

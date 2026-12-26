@@ -1,5 +1,6 @@
 #include "phollama/kv_disk_cache.hpp"
 #include "phollama/disk_cache_guard.hpp"
+#include "phollama/nvme_kv_store.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2018,6 +2019,435 @@ bool compress_llama_seq_state_kvzip(const std::vector<uint8_t>& full_seq_blob,
         out_stats->bytes_after = out.size();
     }
     out_compressed_blob = std::move(out);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Reversible KVzip (F5 extension) + 2-level hierarchical box recall
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kPhvkFooterMagic = 0x4B564850u; // 'PHVK' little-endian
+constexpr size_t kPhvkFooterBytes = sizeof(uint32_t) * 3;
+
+void encode_f32_to_kv_row(int32_t type, const float* src, size_t n, uint8_t* dst, size_t row_bytes) {
+    std::memset(dst, 0, row_bytes);
+    if (type == 0) {
+        const size_t cnt = std::min(n, row_bytes / 4u);
+        std::memcpy(dst, src, cnt * sizeof(float));
+    } else if (type == 1) {
+        const size_t cnt = std::min(n, row_bytes / 2u);
+        for (size_t i = 0; i < cnt; ++i) {
+            const uint16_t h = vkv_f32_to_f16(src[i]);
+            std::memcpy(dst + i * 2u, &h, 2u);
+        }
+    } else if (type == 30) {
+        const size_t cnt = std::min(n, row_bytes / 2u);
+        for (size_t i = 0; i < cnt; ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &src[i], 4u);
+            const uint16_t bf = static_cast<uint16_t>(bits >> 16);
+            std::memcpy(dst + i * 2u, &bf, 2u);
+        }
+    } else if (type == 8) {
+        vkv_quantize_q8_0(src, n, dst);
+    } else if (type == 2) {
+        vkv_quantize_q4_0(src, n, dst);
+    }
+}
+
+} // namespace
+
+std::vector<uint8_t> encode_kvzip_vkv_footer(const std::vector<uint8_t>& payload,
+                                             uint32_t vkv_seq_id,
+                                             uint32_t cold_blocks) {
+    std::vector<uint8_t> out;
+    out.reserve(payload.size() + kPhvkFooterBytes);
+    out.insert(out.end(), payload.begin(), payload.end());
+    put_raw<uint32_t>(out, vkv_seq_id);
+    put_raw<uint32_t>(out, cold_blocks);
+    put_raw<uint32_t>(out, kPhvkFooterMagic);
+    return out;
+}
+
+bool decode_kvzip_vkv_footer(const std::vector<uint8_t>& payload,
+                             std::vector<uint8_t>& out_inner_payload,
+                             uint32_t& out_vkv_seq_id,
+                             uint32_t& out_cold_blocks,
+                             bool& out_has_vkv) {
+    out_has_vkv = false;
+    out_vkv_seq_id = 0;
+    out_cold_blocks = 0;
+    if (payload.size() <= kPhvkFooterBytes) {
+        out_inner_payload = payload;
+        return !payload.empty();
+    }
+    const uint8_t* tail = payload.data() + payload.size() - kPhvkFooterBytes;
+    uint32_t seq_id = 0, cblks = 0, magic = 0;
+    std::memcpy(&seq_id, tail, 4);
+    std::memcpy(&cblks, tail + 4, 4);
+    std::memcpy(&magic, tail + 8, 4);
+    if (magic != kPhvkFooterMagic) {
+        out_inner_payload = payload;
+        return true;
+    }
+    out_inner_payload.assign(payload.begin(), payload.end() - static_cast<ptrdiff_t>(kPhvkFooterBytes));
+    out_vkv_seq_id = seq_id;
+    out_cold_blocks = cblks;
+    out_has_vkv = true;
+    return true;
+}
+
+bool compress_llama_seq_state_kvzip_tiered(const std::vector<uint8_t>& full_seq_blob,
+                                           uint32_t context_len,
+                                           float retain_ratio,
+                                           const std::vector<uint32_t>& protected_positions,
+                                           std::vector<uint8_t>& out_compressed_blob,
+                                           NvmeKvStore* cold_store,
+                                           uint32_t vkv_seq_id,
+                                           KvzipBlobStats* out_stats,
+                                           uint32_t sink_tokens,
+                                           uint32_t min_recent_tokens,
+                                           const std::vector<double>* external_token_scores) {
+    if (!compress_llama_seq_state_kvzip(full_seq_blob, context_len, retain_ratio,
+                                        protected_positions, out_compressed_blob,
+                                        out_stats, sink_tokens, min_recent_tokens,
+                                        external_token_scores)) {
+        return false;
+    }
+    if (!cold_store || !cold_store->is_open() ||
+        cold_store->config().index_kind != VkvIndexKind::HierarchicalBox) {
+        return true;
+    }
+
+    SeqLayout full_L, comp_L;
+    if ((!try_parse_seq_layout(full_seq_blob, false, full_L) && !try_parse_seq_layout(full_seq_blob, true, full_L)) ||
+        (!try_parse_seq_layout(out_compressed_blob, false, comp_L) && !try_parse_seq_layout(out_compressed_blob, true, comp_L))) {
+        return true;
+    }
+    if (full_L.v_trans != 0) {
+        // Non-transposed rows only for tiered demotion.
+        return true;
+    }
+
+    std::unordered_set<int32_t> kept_pos;
+    kept_pos.reserve(comp_L.cell_count);
+    for (uint32_t c = 0; c < comp_L.cell_count; ++c) {
+        kept_pos.insert(comp_L.meta[c].pos);
+    }
+
+    std::vector<uint32_t> evicted_cells;
+    for (uint32_t c = 0; c < full_L.cell_count; ++c) {
+        const int32_t pos = full_L.meta[c].pos;
+        if (pos >= 0 && static_cast<uint32_t>(pos) < context_len && kept_pos.count(pos) == 0) {
+            evicted_cells.push_back(c);
+        }
+    }
+    if (evicted_cells.empty()) return true;
+
+    std::sort(evicted_cells.begin(), evicted_cells.end(),
+              [&](uint32_t a, uint32_t b) { return full_L.meta[a].pos < full_L.meta[b].pos; });
+
+    const auto& vcfg = cold_store->config();
+    const uint32_t B = vcfg.block_tokens;
+    const uint32_t G = vcfg.n_head_kv;
+    const uint32_t DK = vcfg.head_dim_k;
+    const uint32_t DV = vcfg.head_dim_v;
+    const uint32_t n_layers = std::min<uint32_t>(full_L.n_layer, vcfg.n_layers);
+
+    cold_store->drop_sequence(vkv_seq_id);
+
+    std::vector<float> k_blk(static_cast<size_t>(G) * B * DK, 0.0f);
+    std::vector<float> v_blk(static_cast<size_t>(G) * B * DV, 0.0f);
+    std::vector<int32_t> p_blk(B, -1);
+    std::vector<float> row_k, row_v;
+
+    uint32_t demoted_blocks = 0;
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        const SeqKBlock& kb = full_L.k[il];
+        const SeqVBlock& vb = full_L.v[il];
+        for (size_t base = 0; base < evicted_cells.size(); base += B) {
+            const uint32_t n_val = static_cast<uint32_t>(std::min<size_t>(B, evicted_cells.size() - base));
+            std::fill(k_blk.begin(), k_blk.end(), 0.0f);
+            std::fill(v_blk.begin(), v_blk.end(), 0.0f);
+            std::fill(p_blk.begin(), p_blk.end(), -1);
+            const int32_t start_pos = full_L.meta[evicted_cells[base]].pos;
+
+            for (uint32_t t = 0; t < n_val; ++t) {
+                const uint32_t cell = evicted_cells[base + t];
+                p_blk[t] = full_L.meta[cell].pos;
+                decode_kv_row_to_f32(kb.type, kb.data + static_cast<size_t>(cell) * kb.size_row,
+                                     static_cast<size_t>(kb.size_row), row_k);
+                decode_kv_row_to_f32(vb.type, vb.data + static_cast<size_t>(cell) * vb.size_row,
+                                     static_cast<size_t>(vb.size_row), row_v);
+                for (uint32_t g = 0; g < G; ++g) {
+                    const size_t k_src_off = static_cast<size_t>(g) * DK;
+                    if (k_src_off + DK <= row_k.size()) {
+                        std::memcpy(k_blk.data() + (static_cast<size_t>(g) * B + t) * DK,
+                                    row_k.data() + k_src_off, DK * sizeof(float));
+                    }
+                    const size_t v_src_off = static_cast<size_t>(g) * DV;
+                    if (v_src_off + DV <= row_v.size()) {
+                        std::memcpy(v_blk.data() + (static_cast<size_t>(g) * B + t) * DV,
+                                    row_v.data() + v_src_off, DV * sizeof(float));
+                    }
+                }
+            }
+            if (cold_store->append_block_f32(vkv_seq_id, il, start_pos, n_val,
+                                             k_blk.data(), v_blk.data(), nullptr, p_blk.data(), nullptr)) {
+                ++demoted_blocks;
+            }
+        }
+    }
+
+    if (out_stats) {
+        out_stats->demoted_cells = static_cast<uint32_t>(evicted_cells.size());
+        out_stats->demoted_blocks = demoted_blocks;
+    }
+    return true;
+}
+
+bool recall_cold_kv_blocks_for_query(const std::vector<uint8_t>& compressed_blob,
+                                     NvmeKvStore& cold_store,
+                                     uint32_t vkv_seq_id,
+                                     const std::vector<VkvQueryGroup>& queries,
+                                     uint32_t top_superboxes,
+                                     uint32_t top_leaf_boxes,
+                                     uint32_t max_recalled_cells,
+                                     std::vector<uint8_t>& out_merged_blob,
+                                     KvzipRecallStats* out_stats) {
+    const auto t0 = std::chrono::steady_clock::now();
+    out_merged_blob = compressed_blob;
+    if (queries.empty() || max_recalled_cells == 0 || !cold_store.is_open() ||
+        cold_store.config().index_kind != VkvIndexKind::HierarchicalBox) {
+        return true;
+    }
+
+    SeqLayout comp_L;
+    if ((!try_parse_seq_layout(compressed_blob, false, comp_L) &&
+         !try_parse_seq_layout(compressed_blob, true, comp_L)) ||
+        comp_L.v_trans != 0) {
+        return false;
+    }
+    const auto& vcfg = cold_store.config();
+    const uint32_t B = vcfg.block_tokens;
+    const uint32_t G = vcfg.n_head_kv;
+    const uint32_t DK = vcfg.head_dim_k;
+    const uint32_t DV = vcfg.head_dim_v;
+    const uint32_t n_layers = comp_L.n_layer;
+
+    std::unordered_set<int32_t> existing_pos;
+    existing_pos.reserve(comp_L.cell_count);
+    for (uint32_t c = 0; c < comp_L.cell_count; ++c) existing_pos.insert(comp_L.meta[c].pos);
+
+    // Stage 1 & 2: Collect top candidate leaf blocks per query and score exact dot products.
+    // Because llama_state_seq stores aligned cell positions across all layers, score candidate
+    // positions by their best dot product across all supplied query groups, then expand [-1..+1].
+    std::unordered_map<int32_t, float> pos_score;
+    uint32_t total_cand_blocks = 0;
+
+    for (const auto& qg : queries) {
+        if (qg.n_q == 0 || qg.layer >= n_layers || qg.kv_group >= G ||
+            qg.q_vecs.size() < static_cast<size_t>(qg.n_q) * DK) {
+            continue;
+        }
+        std::vector<uint64_t> cand_pids;
+        if (!cold_store.query_hierarchical_box(vkv_seq_id, qg.layer, qg.kv_group,
+                                               qg.q_vecs.data(), qg.n_q,
+                                               top_superboxes, top_leaf_boxes, cand_pids)) {
+            continue;
+        }
+        total_cand_blocks += static_cast<uint32_t>(cand_pids.size());
+        if (cand_pids.empty()) continue;
+
+        std::vector<VkvDecodedBlock> decoded;
+        if (!cold_store.read_blocks_f32(cand_pids, decoded)) continue;
+
+        for (const auto& blk : decoded) {
+            for (uint32_t t = 0; t < blk.n_valid; ++t) {
+                const int32_t pos = (t < blk.token_pos.size()) ? blk.token_pos[t] : (blk.start_pos + static_cast<int32_t>(t));
+                if (pos < 0) continue;
+                const float* kv = blk.k_f32.data() + (static_cast<size_t>(qg.kv_group) * B + t) * DK;
+                float best_dot = -1e30f;
+                for (uint32_t qi = 0; qi < qg.n_q; ++qi) {
+                    const float* qv = qg.q_vecs.data() + static_cast<size_t>(qi) * DK;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < DK; ++d) dot += qv[d] * kv[d];
+                    if (dot > best_dot) best_dot = dot;
+                }
+                auto it = pos_score.find(pos);
+                if (it == pos_score.end() || best_dot > it->second) {
+                    pos_score[pos] = best_dot;
+                }
+            }
+        }
+    }
+
+    if (pos_score.empty()) {
+        if (out_stats) {
+            out_stats->candidate_blocks = total_cand_blocks;
+            out_stats->elapsed_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return true;
+    }
+
+    // Rank scored positions and expand [-1..+1] neighbors for multi-token value spans.
+    std::vector<std::pair<float, int32_t>> ranked;
+    ranked.reserve(pos_score.size());
+    for (const auto& kv : pos_score) ranked.emplace_back(kv.second, kv.first);
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+
+    std::unordered_set<int32_t> want_pos;
+    uint32_t skipped_dup = 0;
+    for (const auto& sc_p : ranked) {
+        if (want_pos.size() >= max_recalled_cells) break;
+        for (int32_t dp = -1; dp <= 1 && want_pos.size() < max_recalled_cells; ++dp) {
+            const int32_t p = sc_p.second + dp;
+            if (p < 0) continue;
+            if (existing_pos.count(p) != 0) {
+                ++skipped_dup;
+                continue;
+            }
+            want_pos.insert(p);
+        }
+    }
+    if (want_pos.empty()) {
+        if (out_stats) {
+            out_stats->candidate_blocks = total_cand_blocks;
+            out_stats->skipped_duplicate_pos = skipped_dup;
+            out_stats->elapsed_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return true;
+    }
+
+    // Fetch exact K/V rows for wanted positions across all layers from cold_store.
+    std::vector<int32_t> recall_pos_sorted(want_pos.begin(), want_pos.end());
+    std::sort(recall_pos_sorted.begin(), recall_pos_sorted.end());
+    std::unordered_map<int32_t, size_t> pos_to_ridx;
+    for (size_t i = 0; i < recall_pos_sorted.size(); ++i) pos_to_ridx[recall_pos_sorted[i]] = i;
+
+    const size_t n_rec = recall_pos_sorted.size();
+    std::vector<std::vector<uint8_t>> rec_k_bytes(n_layers);
+    std::vector<std::vector<uint8_t>> rec_v_bytes(n_layers);
+    std::vector<float> tmp_k(static_cast<size_t>(G) * DK);
+    std::vector<float> tmp_v(static_cast<size_t>(G) * DV);
+
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        const SeqKBlock& kb = comp_L.k[il];
+        const SeqVBlock& vb = comp_L.v[il];
+        rec_k_bytes[il].assign(n_rec * static_cast<size_t>(kb.size_row), 0);
+        rec_v_bytes[il].assign(n_rec * static_cast<size_t>(vb.size_row), 0);
+
+        const auto layer_pids = cold_store.sequence_physical_blocks(vkv_seq_id, il);
+        std::vector<uint64_t> need_pids;
+        for (uint64_t pid : layer_pids) {
+            VkvBlockMeta meta;
+            if (!cold_store.get_block_meta(pid, meta)) continue;
+            bool hit = false;
+            for (int32_t tp : meta.token_pos) {
+                if (want_pos.count(tp) != 0) { hit = true; break; }
+            }
+            if (hit) need_pids.push_back(pid);
+        }
+        std::vector<VkvDecodedBlock> decoded;
+        if (!cold_store.read_blocks_f32(need_pids, decoded)) continue;
+        for (const auto& blk : decoded) {
+            for (uint32_t t = 0; t < blk.n_valid; ++t) {
+                const int32_t tp = (t < blk.token_pos.size()) ? blk.token_pos[t] : (blk.start_pos + static_cast<int32_t>(t));
+                auto pit = pos_to_ridx.find(tp);
+                if (pit == pos_to_ridx.end()) continue;
+                const size_t ridx = pit->second;
+                for (uint32_t g = 0; g < G; ++g) {
+                    std::memcpy(tmp_k.data() + static_cast<size_t>(g) * DK,
+                                blk.k_f32.data() + (static_cast<size_t>(g) * B + t) * DK,
+                                DK * sizeof(float));
+                    std::memcpy(tmp_v.data() + static_cast<size_t>(g) * DV,
+                                blk.v_f32.data() + (static_cast<size_t>(g) * B + t) * DV,
+                                DV * sizeof(float));
+                }
+                encode_f32_to_kv_row(kb.type, tmp_k.data(), tmp_k.size(),
+                                     rec_k_bytes[il].data() + ridx * static_cast<size_t>(kb.size_row),
+                                     static_cast<size_t>(kb.size_row));
+                encode_f32_to_kv_row(vb.type, tmp_v.data(), tmp_v.size(),
+                                     rec_v_bytes[il].data() + ridx * static_cast<size_t>(vb.size_row),
+                                     static_cast<size_t>(vb.size_row));
+            }
+        }
+    }
+
+    // Merge existing compressed cells + recalled cold cells sorted strictly by pos (Invariant I1).
+    struct MergeRef {
+        int32_t pos = 0;
+        bool from_recall = false;
+        size_t idx = 0;
+    };
+    std::vector<MergeRef> merged;
+    merged.reserve(comp_L.cell_count + n_rec);
+    for (uint32_t c = 0; c < comp_L.cell_count; ++c) merged.push_back({comp_L.meta[c].pos, false, c});
+    for (size_t i = 0; i < n_rec; ++i) merged.push_back({recall_pos_sorted[i], true, i});
+    std::sort(merged.begin(), merged.end(), [](const MergeRef& a, const MergeRef& b) {
+        return a.pos < b.pos;
+    });
+
+    std::vector<uint8_t> out;
+    put_raw<uint32_t>(out, kSeqStateMagic);
+    put_raw<int32_t>(out, comp_L.outer_seq_id);
+    put_raw<uint32_t>(out, 1u);
+    put_raw<uint32_t>(out, static_cast<uint32_t>(merged.size()));
+    for (const auto& mref : merged) {
+        put_raw<int32_t>(out, mref.pos);
+        put_raw<uint32_t>(out, 1u);
+        if (comp_L.with_ext) {
+            if (!mref.from_recall) {
+                put_bytes(out, comp_L.meta[mref.idx].ext, 12);
+            } else {
+                const uint8_t z[12] = {};
+                put_bytes(out, z, 12);
+            }
+        }
+        put_raw<int32_t>(out, comp_L.outer_seq_id);
+    }
+    put_raw<uint32_t>(out, comp_L.v_trans);
+    put_raw<uint32_t>(out, comp_L.n_layer);
+    put_raw<uint32_t>(out, comp_L.n_rot_k);
+    put_raw<uint32_t>(out, comp_L.n_rot_v);
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        const SeqKBlock& kb = comp_L.k[il];
+        put_raw<int32_t>(out, kb.type);
+        put_raw<uint64_t>(out, kb.size_row);
+        for (const auto& mref : merged) {
+            const uint8_t* src = mref.from_recall
+                                     ? (rec_k_bytes[il].data() + mref.idx * static_cast<size_t>(kb.size_row))
+                                     : (kb.data + mref.idx * static_cast<size_t>(kb.size_row));
+            put_bytes(out, src, static_cast<size_t>(kb.size_row));
+        }
+    }
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        const SeqVBlock& vb = comp_L.v[il];
+        put_raw<int32_t>(out, vb.type);
+        put_raw<uint64_t>(out, vb.size_row);
+        for (const auto& mref : merged) {
+            const uint8_t* src = mref.from_recall
+                                     ? (rec_v_bytes[il].data() + mref.idx * static_cast<size_t>(vb.size_row))
+                                     : (vb.data + mref.idx * static_cast<size_t>(vb.size_row));
+            put_bytes(out, src, static_cast<size_t>(vb.size_row));
+        }
+    }
+
+    out_merged_blob = std::move(out);
+    if (out_stats) {
+        out_stats->candidate_blocks = total_cand_blocks;
+        out_stats->recalled_cells = static_cast<uint32_t>(n_rec);
+        out_stats->skipped_duplicate_pos = skipped_dup;
+        out_stats->elapsed_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
     return true;
 }
 

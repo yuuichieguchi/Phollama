@@ -1,0 +1,1896 @@
+#include "phollama/nvme_kv_store.hpp"
+#include "phollama/disk_cache_guard.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <numeric>
+#include <sstream>
+#include <thread>
+#include <unordered_set>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__) && defined(PHOLLAMA_HAS_IO_URING)
+#include <liburing.h>
+#endif
+
+namespace phollama {
+
+namespace {
+
+constexpr uint64_t kVkvSectorBytes = 4096ULL;
+constexpr char kVkvManifestMagic[8] = {'P', 'H', 'V', 'K', '0', '0', '0', '1'};
+constexpr char kVkvBlkMagic[8] = {'P', 'H', 'K', 'B', '0', '0', '0', '1'};
+constexpr char kVkvIdxMagic[8] = {'P', 'H', 'K', 'I', '0', '0', '0', '1'};
+constexpr uint32_t kVkvFormatVersion = 1u;
+
+uint64_t align_up(uint64_t n, uint64_t align) {
+    if (align == 0) return n;
+    return ((n + align - 1ULL) / align) * align;
+}
+
+uint64_t now_us() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+std::string hex16(uint64_t v) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(16) << v;
+    return oss.str();
+}
+
+template <typename T>
+void append_pod(std::vector<uint8_t>& buf, const T& val) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&val);
+    buf.insert(buf.end(), p, p + sizeof(T));
+}
+
+template <typename T>
+bool read_pod(const uint8_t* data, size_t size, size_t& off, T& out) {
+    if (off + sizeof(T) > size) return false;
+    std::memcpy(&out, data + off, sizeof(T));
+    off += sizeof(T);
+    return true;
+}
+
+uint64_t fnv1a64(const void* data, size_t nbytes, uint64_t seed = 14695981039346656037ULL) {
+    uint64_t h = seed;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < nbytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+#pragma pack(push, 1)
+struct VkvBlkRecordHeader {
+    uint64_t physical_id = 0;
+    uint32_t layer = 0;
+    int32_t start_pos = 0;
+    uint32_t n_valid = 0;
+    uint32_t k_nbytes = 0;
+    uint32_t v_nbytes = 0;
+    uint32_t reserved = 0;
+};
+
+struct VkvManifestHeader {
+    char magic[8];
+    uint32_t version = 0;
+    uint32_t quant = 0;
+    uint32_t index_kind = 0;
+    uint32_t hadamard = 0;
+    uint64_t model_fingerprint = 0;
+    uint32_t n_layers = 0;
+    uint32_t n_head_kv = 0;
+    uint32_t head_dim_k = 0;
+    uint32_t head_dim_v = 0;
+    uint32_t block_tokens = 0;
+    uint32_t idx_dim = 0;
+    uint32_t superbox_fanout = 0;
+    uint32_t reserved = 0;
+    uint64_t next_phys_id = 0;
+    uint64_t phys_count = 0;
+    uint64_t free_count = 0;
+    uint64_t seq_map_count = 0;
+    uint64_t checksum = 0;
+};
+#pragma pack(pop)
+
+bool is_pow2(size_t n) {
+    return n > 0 && (n & (n - 1u)) == 0;
+}
+
+#if !defined(_WIN32)
+void apply_nocache_flag(int fd) {
+#if defined(__APPLE__)
+    (void)::fcntl(fd, F_NOCACHE, 1);
+#elif defined(__linux__)
+    (void)fd;
+#else
+    (void)fd;
+#endif
+}
+
+bool pread_fd_loop(int fd, void* dst, size_t nbytes, uint64_t offset) {
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t r = ::pread(fd, out + done, nbytes - done, static_cast<off_t>(offset + done));
+        if (r > 0) {
+            done += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+bool pwrite_fd_loop(int fd, const void* src, size_t nbytes, uint64_t offset) {
+    const auto* in = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t w = ::pwrite(fd, in + done, nbytes - done, static_cast<off_t>(offset + done));
+        if (w > 0) {
+            done += static_cast<size_t>(w);
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+#endif
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Quantization, fp16, and Walsh-Hadamard helpers
+// ---------------------------------------------------------------------------
+
+const char* vkv_quant_name(VkvQuantType q) {
+    switch (q) {
+        case VkvQuantType::Hq4_0: return "hq4_0";
+        case VkvQuantType::Q8_0: return "q8_0";
+        case VkvQuantType::AsymQ8K_Q4V: return "asym";
+    }
+    return "hq4_0";
+}
+
+bool parse_vkv_quant_type(const std::string& s, VkvQuantType& out) {
+    if (s == "hq4_0" || s == "q4_0_h" || s == "q4_0" || s == "Hq4_0") {
+        out = VkvQuantType::Hq4_0;
+        return true;
+    }
+    if (s == "q8_0" || s == "Q8_0" || s == "int8") {
+        out = VkvQuantType::Q8_0;
+        return true;
+    }
+    if (s == "asym" || s == "q8k_q4v" || s == "AsymQ8K_Q4V") {
+        out = VkvQuantType::AsymQ8K_Q4V;
+        return true;
+    }
+    return false;
+}
+
+uint16_t vkv_f32_to_f16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const int shift = 14 - exp;
+        const uint32_t rounded = (mant + (1u << (shift - 1))) >> shift;
+        return static_cast<uint16_t>(sign | rounded);
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFu); // clamp to finite max
+    }
+    uint32_t hmant = (mant + 0x1000u) >> 13;
+    if (hmant >= 0x400u) {
+        hmant = 0;
+        ++exp;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | hmant);
+}
+
+float vkv_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
+    uint32_t x = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            x = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            x = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        x = sign | 0x7F800000u | (mant << 13);
+    } else {
+        x = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &x, sizeof(out));
+    return out;
+}
+
+void vkv_walsh_hadamard_inplace(float* x, size_t n) {
+    if (!x || n <= 1 || !is_pow2(n)) return;
+    for (size_t len = 1; len < n; len <<= 1) {
+        const size_t step = len << 1;
+        for (size_t i = 0; i < n; i += step) {
+            for (size_t j = 0; j < len; ++j) {
+                const float u = x[i + j];
+                const float v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    const float inv = 1.0f / std::sqrt(static_cast<float>(n));
+    for (size_t i = 0; i < n; ++i) x[i] *= inv;
+}
+
+size_t vkv_q8_0_row_bytes(size_t dim) {
+    const size_t nb = (dim + 31u) / 32u;
+    return nb * 34u;
+}
+
+size_t vkv_q4_0_row_bytes(size_t dim) {
+    const size_t nb = (dim + 31u) / 32u;
+    return nb * 18u;
+}
+
+size_t vkv_quant_row_bytes(VkvQuantType q, bool is_v, size_t dim) {
+    if (q == VkvQuantType::Q8_0) return vkv_q8_0_row_bytes(dim);
+    if (q == VkvQuantType::AsymQ8K_Q4V) return is_v ? vkv_q4_0_row_bytes(dim) : vkv_q8_0_row_bytes(dim);
+    return vkv_q4_0_row_bytes(dim);
+}
+
+void vkv_quantize_q8_0(const float* src, size_t n, uint8_t* dst) {
+    const size_t nb = (n + 31u) / 32u;
+    for (size_t b = 0; b < nb; ++b) {
+        const size_t base = b * 32u;
+        const size_t cnt = std::min<size_t>(32u, n - base);
+        float amax = 0.0f;
+        for (size_t j = 0; j < cnt; ++j) {
+            const float a = std::fabs(src[base + j]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const uint16_t d16 = vkv_f32_to_f16(d);
+        const float d_rt = vkv_f16_to_f32(d16);
+        const float id = (d_rt > 0.0f) ? (1.0f / d_rt) : 0.0f;
+        uint8_t* out = dst + b * 34u;
+        std::memcpy(out, &d16, 2u);
+        for (size_t j = 0; j < 32u; ++j) {
+            float v = (j < cnt) ? src[base + j] : 0.0f;
+            int q = static_cast<int>(std::lround(v * id));
+            q = std::clamp(q, -127, 127);
+            out[2u + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+        }
+    }
+}
+
+void vkv_dequantize_q8_0(const uint8_t* src, size_t n, float* dst) {
+    const size_t nb = (n + 31u) / 32u;
+    for (size_t b = 0; b < nb; ++b) {
+        const size_t base = b * 32u;
+        const size_t cnt = std::min<size_t>(32u, n - base);
+        const uint8_t* in = src + b * 34u;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, in, 2u);
+        const float d = vkv_f16_to_f32(d16);
+        for (size_t j = 0; j < cnt; ++j) {
+            dst[base + j] = d * static_cast<float>(static_cast<int8_t>(in[2u + j]));
+        }
+    }
+}
+
+void vkv_quantize_q4_0(const float* src, size_t n, uint8_t* dst) {
+    const size_t nb = (n + 31u) / 32u;
+    for (size_t b = 0; b < nb; ++b) {
+        const size_t base = b * 32u;
+        const size_t cnt = std::min<size_t>(32u, n - base);
+        float amax = 0.0f;
+        float maxv = 0.0f;
+        for (size_t j = 0; j < cnt; ++j) {
+            const float v = src[base + j];
+            const float a = std::fabs(v);
+            if (a > amax) {
+                amax = a;
+                maxv = v;
+            }
+        }
+        const float d = maxv / -8.0f;
+        const uint16_t d16 = vkv_f32_to_f16(d);
+        const float d_rt = vkv_f16_to_f32(d16);
+        const float id = (d_rt != 0.0f) ? (1.0f / d_rt) : 0.0f;
+        uint8_t* out = dst + b * 18u;
+        std::memcpy(out, &d16, 2u);
+        for (size_t j = 0; j < 16u; ++j) {
+            const float v0 = (j < cnt) ? src[base + j] : 0.0f;
+            const float v1 = (j + 16u < cnt) ? src[base + j + 16u] : 0.0f;
+            const uint8_t q0 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::trunc(v0 * id + 8.5f)), 0, 15));
+            const uint8_t q1 = static_cast<uint8_t>(std::clamp(static_cast<int>(std::trunc(v1 * id + 8.5f)), 0, 15));
+            out[2u + j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        }
+    }
+}
+
+void vkv_dequantize_q4_0(const uint8_t* src, size_t n, float* dst) {
+    const size_t nb = (n + 31u) / 32u;
+    for (size_t b = 0; b < nb; ++b) {
+        const size_t base = b * 32u;
+        const size_t cnt = std::min<size_t>(32u, n - base);
+        const uint8_t* in = src + b * 18u;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, in, 2u);
+        const float d = vkv_f16_to_f32(d16);
+        for (size_t j = 0; j < 16u; ++j) {
+            const uint8_t byte = in[2u + j];
+            const int q0 = static_cast<int>(byte & 0x0Fu) - 8;
+            const int q1 = static_cast<int>(byte >> 4) - 8;
+            if (j < cnt) dst[base + j] = d * static_cast<float>(q0);
+            if (j + 16u < cnt) dst[base + j + 16u] = d * static_cast<float>(q1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VkvMinMaxBox (sound upper-bound pruning)
+// ---------------------------------------------------------------------------
+
+float VkvMinMaxBox::upper_bound(const float* q, size_t dim) const {
+    if (!q || bmin.size() != dim || bmax.size() != dim) return std::numeric_limits<float>::infinity();
+    const float s = vkv_f16_to_f32(scale_f16);
+    float acc = 0.0f;
+    for (size_t d = 0; d < dim; ++d) {
+        const float qv = q[d];
+        if (qv >= 0.0f) {
+            acc += qv * static_cast<float>(bmax[d]);
+        } else {
+            acc += qv * static_cast<float>(bmin[d]);
+        }
+    }
+    return s * acc;
+}
+
+VkvMinMaxBox VkvMinMaxBox::from_vectors(const float* vecs, size_t n_vecs, size_t dim) {
+    VkvMinMaxBox out;
+    out.bmin.assign(dim, 0);
+    out.bmax.assign(dim, 0);
+    if (!vecs || n_vecs == 0 || dim == 0) {
+        out.scale_f16 = vkv_f32_to_f16(0.0f);
+        return out;
+    }
+    std::vector<float> vmin(dim, std::numeric_limits<float>::infinity());
+    std::vector<float> vmax(dim, -std::numeric_limits<float>::infinity());
+    float amax = 1e-6f;
+    for (size_t i = 0; i < n_vecs; ++i) {
+        const float* row = vecs + i * dim;
+        for (size_t d = 0; d < dim; ++d) {
+            const float v = row[d];
+            if (v < vmin[d]) vmin[d] = v;
+            if (v > vmax[d]) vmax[d] = v;
+            const float a = std::fabs(v);
+            if (a > amax) amax = a;
+        }
+    }
+    // Round scale UP slightly to guarantee fp16 quantization never under-bounds extremes.
+    const float raw_s = (amax / 127.0f) * 1.001f;
+    out.scale_f16 = vkv_f32_to_f16(raw_s);
+    float s = vkv_f16_to_f32(out.scale_f16);
+    if (s < raw_s && out.scale_f16 < 0x7BFFu) {
+        ++out.scale_f16;
+        s = vkv_f16_to_f32(out.scale_f16);
+    }
+    const float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    for (size_t d = 0; d < dim; ++d) {
+        const int lo = std::clamp(static_cast<int>(std::floor(vmin[d] * inv_s)), -127, 127);
+        const int hi = std::clamp(static_cast<int>(std::ceil(vmax[d] * inv_s)), -127, 127);
+        out.bmin[d] = static_cast<int8_t>(lo);
+        out.bmax[d] = static_cast<int8_t>(hi);
+    }
+    return out;
+}
+
+VkvMinMaxBox VkvMinMaxBox::merge(const VkvMinMaxBox* boxes, size_t n_boxes, size_t dim) {
+    VkvMinMaxBox out;
+    out.bmin.assign(dim, 0);
+    out.bmax.assign(dim, 0);
+    if (!boxes || n_boxes == 0 || dim == 0) return out;
+    std::vector<float> vmin(dim, std::numeric_limits<float>::infinity());
+    std::vector<float> vmax(dim, -std::numeric_limits<float>::infinity());
+    float amax = 1e-6f;
+    for (size_t b = 0; b < n_boxes; ++b) {
+        const float sb = vkv_f16_to_f32(boxes[b].scale_f16);
+        for (size_t d = 0; d < dim; ++d) {
+            const float lo = sb * static_cast<float>(boxes[b].bmin[d]);
+            const float hi = sb * static_cast<float>(boxes[b].bmax[d]);
+            if (lo < vmin[d]) vmin[d] = lo;
+            if (hi > vmax[d]) vmax[d] = hi;
+            amax = std::max(amax, std::max(std::fabs(lo), std::fabs(hi)));
+        }
+    }
+    const float raw_s = (amax / 127.0f) * 1.001f;
+    out.scale_f16 = vkv_f32_to_f16(raw_s);
+    float s = vkv_f16_to_f32(out.scale_f16);
+    if (s < raw_s && out.scale_f16 < 0x7BFFu) {
+        ++out.scale_f16;
+        s = vkv_f16_to_f32(out.scale_f16);
+    }
+    const float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    for (size_t d = 0; d < dim; ++d) {
+        const int lo = std::clamp(static_cast<int>(std::floor(vmin[d] * inv_s)), -127, 127);
+        const int hi = std::clamp(static_cast<int>(std::ceil(vmax[d] * inv_s)), -127, 127);
+        out.bmin[d] = static_cast<int8_t>(lo);
+        out.bmax[d] = static_cast<int8_t>(hi);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// VkvWorkingSetTracker (adaptive Jaccard refresh + delta fetch)
+// ---------------------------------------------------------------------------
+
+VkvWorkingSetTracker::VkvWorkingSetTracker(float jaccard_threshold, uint32_t max_age_steps)
+    : jaccard_threshold_(std::clamp(jaccard_threshold, 0.0f, 1.0f)),
+      max_age_steps_(std::max<uint32_t>(1u, max_age_steps)) {}
+
+void VkvWorkingSetTracker::set_params(float jaccard_threshold, uint32_t max_age_steps) {
+    jaccard_threshold_ = std::clamp(jaccard_threshold, 0.0f, 1.0f);
+    max_age_steps_ = std::max<uint32_t>(1u, max_age_steps);
+}
+
+VkvRefreshDecision VkvWorkingSetTracker::plan_refresh(uint32_t seq_id,
+                                                      uint32_t layer,
+                                                      const std::vector<uint64_t>& selected_ids,
+                                                      size_t max_resident_blocks) {
+    VkvRefreshDecision dec;
+    std::vector<uint64_t> want = selected_ids;
+    std::sort(want.begin(), want.end());
+    want.erase(std::unique(want.begin(), want.end()), want.end());
+    if (max_resident_blocks > 0 && want.size() > max_resident_blocks) {
+        want.resize(max_resident_blocks);
+    }
+
+    auto& st = slots_[make_key(seq_id, layer)];
+    if (!st.initialized) {
+        dec.action = VkvRefreshAction::DeltaFetch;
+        dec.jaccard = want.empty() ? 1.0f : 0.0f;
+        dec.delta_fetch_ids = want;
+        st.resident_sorted = want;
+        st.age = 0;
+        st.initialized = true;
+        ++misses_;
+        return dec;
+    }
+
+    // Compute intersection and symmetric differences between sorted sets.
+    size_t i = 0;
+    size_t j = 0;
+    size_t inter = 0;
+    std::vector<uint64_t> missing;
+    std::vector<uint64_t> stale;
+    while (i < st.resident_sorted.size() && j < want.size()) {
+        if (st.resident_sorted[i] == want[j]) {
+            ++inter;
+            ++i;
+            ++j;
+        } else if (st.resident_sorted[i] < want[j]) {
+            stale.push_back(st.resident_sorted[i]);
+            ++i;
+        } else {
+            missing.push_back(want[j]);
+            ++j;
+        }
+    }
+    while (i < st.resident_sorted.size()) stale.push_back(st.resident_sorted[i++]);
+    while (j < want.size()) missing.push_back(want[j++]);
+
+    const size_t uni = st.resident_sorted.size() + want.size() - inter;
+    const float jacc = (uni == 0) ? 1.0f : (static_cast<float>(inter) / static_cast<float>(uni));
+    dec.jaccard = jacc;
+
+    if (jacc >= jaccard_threshold_ && st.age < max_age_steps_) {
+        dec.action = VkvRefreshAction::ReuseCached;
+        ++st.age;
+        ++hits_;
+        return dec;
+    }
+
+    dec.action = VkvRefreshAction::DeltaFetch;
+    dec.delta_fetch_ids = std::move(missing);
+    dec.evict_ids = std::move(stale);
+    st.resident_sorted = std::move(want);
+    st.age = 0;
+    ++misses_;
+    return dec;
+}
+
+void VkvWorkingSetTracker::reset_sequence(uint32_t seq_id) {
+    for (auto it = slots_.begin(); it != slots_.end();) {
+        if ((it->first >> 32) == static_cast<uint64_t>(seq_id)) {
+            it = slots_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VkvWorkingSetTracker::reset_all() {
+    slots_.clear();
+}
+
+size_t VkvWorkingSetTracker::resident_count(uint32_t seq_id, uint32_t layer) const {
+    auto it = slots_.find(make_key(seq_id, layer));
+    return (it == slots_.end()) ? 0u : it->second.resident_sorted.size();
+}
+
+// ---------------------------------------------------------------------------
+// NvmeKvStore
+// ---------------------------------------------------------------------------
+
+NvmeKvStore::NvmeKvStore(const VkvStoreConfig& cfg) : cfg_(cfg) {
+    if (cfg_.block_tokens == 0) cfg_.block_tokens = 4;
+    if (cfg_.superbox_fanout == 0) cfg_.superbox_fanout = 16;
+    if (cfg_.io_queue_depth == 0) cfg_.io_queue_depth = 16;
+    const std::string base = cfg_.dir + "/vkv_" + hex16(cfg_.model_fingerprint);
+    blk_path_ = base + ".kvblk";
+    idx_path_ = base + ".kvidx";
+    man_path_ = base + ".kvman";
+
+    const size_t n_rows = static_cast<size_t>(cfg_.n_head_kv) * static_cast<size_t>(cfg_.block_tokens);
+    k_payload_bytes_ = static_cast<uint64_t>(n_rows) * vkv_quant_row_bytes(cfg_.quant, false, cfg_.head_dim_k);
+    v_payload_bytes_ = static_cast<uint64_t>(n_rows) * vkv_quant_row_bytes(cfg_.quant, true, cfg_.head_dim_v);
+    blk_record_bytes_ = compute_blk_record_bytes();
+    idx_record_bytes_ = compute_idx_record_bytes();
+}
+
+NvmeKvStore::~NvmeKvStore() {
+    close();
+}
+
+uint64_t NvmeKvStore::compute_blk_record_bytes() const {
+    const uint64_t pos_bytes = static_cast<uint64_t>(cfg_.block_tokens) * sizeof(int32_t);
+    const uint64_t raw = sizeof(VkvBlkRecordHeader) + k_payload_bytes_ + v_payload_bytes_ + pos_bytes;
+    return align_up(std::max<uint64_t>(raw, 64ULL), kVkvSectorBytes);
+}
+
+uint64_t NvmeKvStore::compute_idx_record_bytes() const {
+    if (cfg_.index_kind == VkvIndexKind::QsaPooledKey) {
+        // Store pooled indexer key in Q8_0 (4 bytes header pad + Q8_0 row).
+        const uint64_t row = vkv_q8_0_row_bytes(cfg_.idx_dim);
+        return align_up(row, 16ULL);
+    }
+    // HierarchicalBox: per KV group store [scale_f16 (2), pad (2), bmin (D), bmax (D)].
+    const uint64_t per_group = 4ULL + 2ULL * static_cast<uint64_t>(cfg_.head_dim_k);
+    return align_up(static_cast<uint64_t>(cfg_.n_head_kv) * per_group, 16ULL);
+}
+
+VkvStoreStats NvmeKvStore::stats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    VkvStoreStats out = stats_;
+    out.total_physical_blocks = next_phys_id_;
+    out.free_physical_blocks = free_phys_ids_.size();
+    out.disk_bytes = out.total_kv_bytes + out.total_idx_bytes;
+    return out;
+}
+
+bool NvmeKvStore::open(std::string* err_out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (is_open_) return true;
+
+    if (cfg_.dir.empty() || cfg_.n_head_kv == 0 || cfg_.head_dim_k == 0 || cfg_.head_dim_v == 0) {
+        if (err_out) *err_out = "NvmeKvStore: invalid config (empty dir or zero dimensions)";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(cfg_.dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "NvmeKvStore: failed to create directory: " + ec.message();
+        return false;
+    }
+
+    if (cfg_.check_disk_guard) {
+        CacheWriteRequest req;
+        req.cache_kind = "NVMe Virtual KV store (.kvblk/.kvidx)";
+        req.target_dir = cfg_.dir;
+        req.target_filename = std::filesystem::path(blk_path_).filename().string();
+        req.estimated_bytes = std::min<uint64_t>(cfg_.max_bytes, 64ULL << 20);
+        req.allow_skip_hint = true;
+        const auto dec = evaluate_disk_cache_write(req);
+        if (dec.verdict != CacheWriteVerdict::Allow) {
+            if (err_out) *err_out = "NvmeKvStore: DiskCacheGuard blocked open: " + dec.message;
+            ++stats_.guard_blocked_writes;
+            return false;
+        }
+    }
+
+    const bool had_manifest = cfg_.persistent && std::filesystem::exists(man_path_, ec) &&
+                              std::filesystem::exists(blk_path_, ec) &&
+                              std::filesystem::exists(idx_path_, ec);
+
+#if defined(_WIN32)
+    const DWORD disp = had_manifest ? OPEN_EXISTING : CREATE_ALWAYS;
+    HANDLE hblk = CreateFileA(blk_path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    HANDLE hidx = CreateFileA(idx_path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (hblk == INVALID_HANDLE_VALUE || hidx == INVALID_HANDLE_VALUE) {
+        if (hblk != INVALID_HANDLE_VALUE) CloseHandle(hblk);
+        if (hidx != INVALID_HANDLE_VALUE) CloseHandle(hidx);
+        if (err_out) *err_out = "NvmeKvStore: CreateFileA failed";
+        return false;
+    }
+    blk_handle_ = hblk;
+    idx_handle_ = hidx;
+#else
+    int flags = O_RDWR | O_CREAT;
+    if (!had_manifest) flags |= O_TRUNC;
+    blk_fd_ = ::open(blk_path_.c_str(), flags, 0600);
+    idx_fd_ = ::open(idx_path_.c_str(), flags, 0600);
+    if (blk_fd_ < 0 || idx_fd_ < 0) {
+        if (blk_fd_ >= 0) { ::close(blk_fd_); blk_fd_ = -1; }
+        if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
+        if (err_out) *err_out = "NvmeKvStore: open() failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    apply_nocache_flag(blk_fd_);
+    apply_nocache_flag(idx_fd_);
+#endif
+
+    is_open_ = true;
+
+    if (had_manifest) {
+        std::string merr;
+        if (load_manifest(&merr)) {
+            return true;
+        }
+        // Incompatible manifest: truncate and start fresh (Invariant I4).
+        next_phys_id_ = 0;
+        free_phys_ids_.clear();
+        phys_table_.clear();
+        seq_blocks_.clear();
+        superboxes_.clear();
+        leaf_box_cache_for_rollup_.clear();
+#if !defined(_WIN32)
+        (void)::ftruncate(blk_fd_, 0);
+        (void)::ftruncate(idx_fd_, 0);
+#endif
+    }
+
+    // Write 4 KiB sector-aligned headers at offset 0 of .kvblk and .kvidx.
+    std::vector<uint8_t> bhdr(kVkvSectorBytes, 0);
+    std::memcpy(bhdr.data(), kVkvBlkMagic, 8u);
+    std::memcpy(bhdr.data() + 8u, &kVkvFormatVersion, sizeof(uint32_t));
+    std::vector<uint8_t> ihdr(kVkvSectorBytes, 0);
+    std::memcpy(ihdr.data(), kVkvIdxMagic, 8u);
+    std::memcpy(ihdr.data() + 8u, &kVkvFormatVersion, sizeof(uint32_t));
+
+    if (!pwrite_exact_locked(blk_fd_, bhdr.data(), bhdr.size(), 0) ||
+        !pwrite_exact_locked(idx_fd_, ihdr.data(), ihdr.size(), 0)) {
+        if (err_out) *err_out = "NvmeKvStore: failed to write header sector";
+        close();
+        return false;
+    }
+    stats_.total_kv_bytes = kVkvSectorBytes;
+    stats_.total_idx_bytes = kVkvSectorBytes;
+    return true;
+}
+
+void NvmeKvStore::close() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open_) return;
+
+    if (cfg_.persistent) {
+        (void)persist_manifest(nullptr);
+    }
+
+#if defined(_WIN32)
+    if (blk_handle_) { CloseHandle(static_cast<HANDLE>(blk_handle_)); blk_handle_ = nullptr; }
+    if (idx_handle_) { CloseHandle(static_cast<HANDLE>(idx_handle_)); idx_handle_ = nullptr; }
+#else
+    if (blk_fd_ >= 0) { ::close(blk_fd_); blk_fd_ = -1; }
+    if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
+#endif
+
+    if (!cfg_.persistent) {
+        std::error_code ec;
+        std::filesystem::remove(blk_path_, ec);
+        std::filesystem::remove(idx_path_, ec);
+        std::filesystem::remove(man_path_, ec);
+    }
+    is_open_ = false;
+}
+
+bool NvmeKvStore::pread_exact_locked(int fd, void* dst, size_t nbytes, uint64_t offset) const {
+    if (nbytes == 0) return true;
+#if defined(_WIN32)
+    HANDLE h = (fd == 0) ? static_cast<HANDLE>(blk_handle_) : static_cast<HANDLE>(idx_handle_);
+    if (!h) return false;
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+        OVERLAPPED ov{};
+        const uint64_t cur = offset + done;
+        ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+        DWORD got = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 64ULL << 20));
+        if (!ReadFile(h, out + done, chunk, &got, &ov) || got == 0) return false;
+        done += got;
+    }
+    return true;
+#else
+    return pread_fd_loop(fd, dst, nbytes, offset);
+#endif
+}
+
+bool NvmeKvStore::pwrite_exact_locked(int fd, const void* src, size_t nbytes, uint64_t offset) const {
+    if (nbytes == 0) return true;
+#if defined(_WIN32)
+    HANDLE h = (fd == 0) ? static_cast<HANDLE>(blk_handle_) : static_cast<HANDLE>(idx_handle_);
+    if (!h) return false;
+    const auto* in = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < nbytes) {
+        OVERLAPPED ov{};
+        const uint64_t cur = offset + done;
+        ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+        DWORD put = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(nbytes - done, 64ULL << 20));
+        if (!WriteFile(h, in + done, chunk, &put, &ov) || put == 0) return false;
+        done += put;
+    }
+    return true;
+#else
+    return pwrite_fd_loop(fd, src, nbytes, offset);
+#endif
+}
+
+bool NvmeKvStore::read_coalesced_bytes_locked(
+    const std::vector<std::pair<uint64_t, uint64_t>>& runs_off_len,
+    std::vector<std::vector<uint8_t>>& out_bufs) const {
+    out_bufs.resize(runs_off_len.size());
+    if (runs_off_len.empty()) return true;
+
+#if defined(__linux__) && defined(PHOLLAMA_HAS_IO_URING)
+    if (blk_fd_ >= 0 && runs_off_len.size() >= 2) {
+        struct io_uring ring{};
+        const unsigned qd = static_cast<unsigned>(std::min<size_t>(cfg_.io_queue_depth, runs_off_len.size()));
+        if (io_uring_queue_init(qd, &ring, 0) == 0) {
+            bool all_ok = true;
+            for (size_t base = 0; base < runs_off_len.size() && all_ok; base += qd) {
+                const size_t cnt = std::min<size_t>(qd, runs_off_len.size() - base);
+                for (size_t k = 0; k < cnt; ++k) {
+                    out_bufs[base + k].resize(static_cast<size_t>(runs_off_len[base + k].second));
+                    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                    if (!sqe) {
+                        all_ok = false;
+                        break;
+                    }
+                    io_uring_prep_read(sqe, blk_fd_, out_bufs[base + k].data(),
+                                       static_cast<unsigned>(runs_off_len[base + k].second),
+                                       runs_off_len[base + k].first);
+                    io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(base + k));
+                }
+                if (!all_ok) break;
+                if (io_uring_submit(&ring) < 0) {
+                    all_ok = false;
+                    break;
+                }
+                for (size_t k = 0; k < cnt; ++k) {
+                    struct io_uring_cqe* cqe = nullptr;
+                    if (io_uring_wait_cqe(&ring, &cqe) < 0) {
+                        all_ok = false;
+                        break;
+                    }
+                    const size_t idx = static_cast<size_t>(io_uring_cqe_get_data64(cqe));
+                    const int res = cqe->res;
+                    io_uring_cqe_seen(&ring, cqe);
+                    if (res != static_cast<int>(runs_off_len[idx].second)) {
+                        all_ok = false;
+                    }
+                }
+            }
+            io_uring_queue_exit(&ring);
+            if (all_ok) return true;
+        }
+    }
+#endif
+
+    // QD=16 parallel pread on macOS / POSIX (or single-run direct read).
+    if (runs_off_len.size() <= 2 || cfg_.io_queue_depth <= 1) {
+        for (size_t i = 0; i < runs_off_len.size(); ++i) {
+            out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second));
+            const int fd_arg =
+#if defined(_WIN32)
+                0;
+#else
+                blk_fd_;
+#endif
+            if (!pread_exact_locked(fd_arg, out_bufs[i].data(), out_bufs[i].size(), runs_off_len[i].first)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const size_t n_workers = std::min<size_t>(cfg_.io_queue_depth, runs_off_len.size());
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> workers;
+    workers.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+            while (ok.load(std::memory_order_relaxed)) {
+                const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= runs_off_len.size()) break;
+                out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second));
+                const int fd_arg =
+#if defined(_WIN32)
+                    0;
+#else
+                    blk_fd_;
+#endif
+                if (!pread_exact_locked(fd_arg, out_bufs[i].data(), out_bufs[i].size(), runs_off_len[i].first)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& t : workers) t.join();
+    return ok.load(std::memory_order_relaxed);
+}
+
+uint64_t NvmeKvStore::allocate_phys_id_locked(uint64_t& out_blk_off, uint64_t& out_idx_off) {
+    uint64_t pid = 0;
+    if (!free_phys_ids_.empty()) {
+        pid = free_phys_ids_.back();
+        free_phys_ids_.pop_back();
+    } else {
+        pid = next_phys_id_++;
+    }
+    out_blk_off = kVkvSectorBytes + pid * blk_record_bytes_;
+    out_idx_off = kVkvSectorBytes + pid * idx_record_bytes_;
+    return pid;
+}
+
+bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
+                                            uint32_t layer,
+                                            int32_t start_pos,
+                                            uint32_t n_valid,
+                                            const uint8_t* k_data,
+                                            size_t k_nbytes,
+                                            const uint8_t* v_data,
+                                            size_t v_nbytes,
+                                            const float* pooled_idx_key,
+                                            const float* box_keys_f32,
+                                            const int32_t* token_pos,
+                                            uint64_t* out_phys_id) {
+    if (!is_open_) return false;
+    if (k_nbytes != k_payload_bytes_ || v_nbytes != v_payload_bytes_) return false;
+
+    const uint64_t projected = stats_.total_kv_bytes + stats_.total_idx_bytes +
+                               blk_record_bytes_ + idx_record_bytes_;
+    if (cfg_.max_bytes > 0 && free_phys_ids_.empty() && projected > cfg_.max_bytes) {
+        ++stats_.guard_blocked_writes;
+        return false;
+    }
+    if (cfg_.check_disk_guard && free_phys_ids_.empty()) {
+        if (!check_runtime_disk_floor(cfg_.dir, blk_record_bytes_ + idx_record_bytes_)) {
+            ++stats_.guard_blocked_writes;
+            return false;
+        }
+    }
+
+    const uint64_t t0 = now_us();
+    uint64_t blk_off = 0;
+    uint64_t idx_off = 0;
+    const bool reused = !free_phys_ids_.empty();
+    const uint64_t pid = allocate_phys_id_locked(blk_off, idx_off);
+
+    // Pack 4 KiB-aligned .kvblk record.
+    std::vector<uint8_t> rec(static_cast<size_t>(blk_record_bytes_), 0);
+    VkvBlkRecordHeader hdr{};
+    hdr.physical_id = pid;
+    hdr.layer = layer;
+    hdr.start_pos = start_pos;
+    hdr.n_valid = std::min(n_valid, cfg_.block_tokens);
+    hdr.k_nbytes = static_cast<uint32_t>(k_nbytes);
+    hdr.v_nbytes = static_cast<uint32_t>(v_nbytes);
+    std::memcpy(rec.data(), &hdr, sizeof(hdr));
+    size_t off = sizeof(hdr);
+    std::memcpy(rec.data() + off, k_data, k_nbytes);
+    off += k_nbytes;
+    std::memcpy(rec.data() + off, v_data, v_nbytes);
+    off += v_nbytes;
+
+    std::vector<int32_t> pos_vec(cfg_.block_tokens, -1);
+    for (uint32_t t = 0; t < hdr.n_valid; ++t) {
+        pos_vec[t] = token_pos ? token_pos[t] : (start_pos + static_cast<int32_t>(t));
+    }
+    std::memcpy(rec.data() + off, pos_vec.data(), pos_vec.size() * sizeof(int32_t));
+
+    // Pack .kvidx record.
+    std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_), 0);
+    if (cfg_.index_kind == VkvIndexKind::QsaPooledKey && pooled_idx_key && cfg_.idx_dim > 0) {
+        vkv_quantize_q8_0(pooled_idx_key, cfg_.idx_dim, irec.data());
+    } else if (cfg_.index_kind == VkvIndexKind::HierarchicalBox && box_keys_f32) {
+        const uint64_t per_group = 4ULL + 2ULL * static_cast<uint64_t>(cfg_.head_dim_k);
+        std::vector<VkvMinMaxBox> boxes;
+        boxes.reserve(cfg_.n_head_kv);
+        for (uint32_t g = 0; g < cfg_.n_head_kv; ++g) {
+            const float* g_vecs = box_keys_f32 + static_cast<size_t>(g) * cfg_.block_tokens * cfg_.head_dim_k;
+            VkvMinMaxBox b = VkvMinMaxBox::from_vectors(g_vecs, hdr.n_valid, cfg_.head_dim_k);
+            uint8_t* dst = irec.data() + static_cast<size_t>(g) * per_group;
+            std::memcpy(dst, &b.scale_f16, 2u);
+            std::memcpy(dst + 4u, b.bmin.data(), cfg_.head_dim_k);
+            std::memcpy(dst + 4u + cfg_.head_dim_k, b.bmax.data(), cfg_.head_dim_k);
+            boxes.push_back(std::move(b));
+        }
+        leaf_box_cache_for_rollup_[pid] = std::move(boxes);
+    }
+
+    const int bfd =
+#if defined(_WIN32)
+        0;
+#else
+        blk_fd_;
+#endif
+    const int ifd =
+#if defined(_WIN32)
+        1;
+#else
+        idx_fd_;
+#endif
+    if (!pwrite_exact_locked(bfd, rec.data(), rec.size(), blk_off) ||
+        !pwrite_exact_locked(ifd, irec.data(), irec.size(), idx_off)) {
+        free_phys_ids_.push_back(pid);
+        leaf_box_cache_for_rollup_.erase(pid);
+        return false;
+    }
+
+    PhysBlockRecord prec;
+    prec.physical_id = pid;
+    prec.refcount = 1;
+    prec.layer = layer;
+    prec.start_pos = start_pos;
+    prec.n_valid = hdr.n_valid;
+    prec.blk_offset = blk_off;
+    prec.idx_offset = idx_off;
+    prec.token_pos.assign(pos_vec.begin(), pos_vec.begin() + hdr.n_valid);
+    prec.alive = true;
+    phys_table_[pid] = std::move(prec);
+
+    seq_blocks_[LayerSeqKey{seq_id, layer}].push_back(pid);
+    if (cfg_.index_kind == VkvIndexKind::HierarchicalBox && box_keys_f32) {
+        rebuild_superboxes_locked(seq_id, layer);
+    }
+
+    if (!reused) {
+        stats_.total_kv_bytes += blk_record_bytes_;
+        stats_.total_idx_bytes += idx_record_bytes_;
+    }
+    ++stats_.pwrite_ops;
+    stats_.pwrite_us += (now_us() - t0);
+    if (out_phys_id) *out_phys_id = pid;
+    return true;
+}
+
+bool NvmeKvStore::append_block_f32(uint32_t seq_id,
+                                   uint32_t layer,
+                                   int32_t start_pos,
+                                   uint32_t n_valid,
+                                   const float* k_f32,
+                                   const float* v_f32,
+                                   const float* pooled_idx_key,
+                                   const int32_t* token_pos,
+                                   uint64_t* out_phys_id) {
+    if (!k_f32 || !v_f32) return false;
+    const size_t n_rows = static_cast<size_t>(cfg_.n_head_kv) * static_cast<size_t>(cfg_.block_tokens);
+    const size_t k_row_b = vkv_quant_row_bytes(cfg_.quant, false, cfg_.head_dim_k);
+    const size_t v_row_b = vkv_quant_row_bytes(cfg_.quant, true, cfg_.head_dim_v);
+
+    std::vector<uint8_t> k_buf(static_cast<size_t>(k_payload_bytes_), 0);
+    std::vector<uint8_t> v_buf(static_cast<size_t>(v_payload_bytes_), 0);
+    std::vector<float> tmp_k(cfg_.head_dim_k);
+    std::vector<float> tmp_v(cfg_.head_dim_v);
+    const bool use_had_k = cfg_.hadamard_enabled &&
+                           (cfg_.quant == VkvQuantType::Hq4_0 || cfg_.quant == VkvQuantType::AsymQ8K_Q4V) &&
+                           is_pow2(cfg_.head_dim_k);
+    const bool use_had_v = cfg_.hadamard_enabled &&
+                           (cfg_.quant == VkvQuantType::Hq4_0 || cfg_.quant == VkvQuantType::AsymQ8K_Q4V) &&
+                           is_pow2(cfg_.head_dim_v);
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        std::memcpy(tmp_k.data(), k_f32 + r * cfg_.head_dim_k, cfg_.head_dim_k * sizeof(float));
+        if (use_had_k) vkv_walsh_hadamard_inplace(tmp_k.data(), cfg_.head_dim_k);
+        if (cfg_.quant == VkvQuantType::Hq4_0) {
+            vkv_quantize_q4_0(tmp_k.data(), cfg_.head_dim_k, k_buf.data() + r * k_row_b);
+        } else {
+            vkv_quantize_q8_0(tmp_k.data(), cfg_.head_dim_k, k_buf.data() + r * k_row_b);
+        }
+
+        std::memcpy(tmp_v.data(), v_f32 + r * cfg_.head_dim_v, cfg_.head_dim_v * sizeof(float));
+        if (use_had_v) vkv_walsh_hadamard_inplace(tmp_v.data(), cfg_.head_dim_v);
+        if (cfg_.quant == VkvQuantType::Q8_0) {
+            vkv_quantize_q8_0(tmp_v.data(), cfg_.head_dim_v, v_buf.data() + r * v_row_b);
+        } else {
+            vkv_quantize_q4_0(tmp_v.data(), cfg_.head_dim_v, v_buf.data() + r * v_row_b);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_block_record_locked(seq_id, layer, start_pos, n_valid,
+                                     k_buf.data(), k_buf.size(),
+                                     v_buf.data(), v_buf.size(),
+                                     pooled_idx_key,
+                                     (cfg_.index_kind == VkvIndexKind::HierarchicalBox) ? k_f32 : nullptr,
+                                     token_pos, out_phys_id);
+}
+
+bool NvmeKvStore::append_block_raw(uint32_t seq_id,
+                                   uint32_t layer,
+                                   int32_t start_pos,
+                                   uint32_t n_valid,
+                                   const void* k_bytes,
+                                   size_t k_nbytes,
+                                   const void* v_bytes,
+                                   size_t v_nbytes,
+                                   const float* pooled_idx_key,
+                                   const float* box_keys_f32,
+                                   const int32_t* token_pos,
+                                   uint64_t* out_phys_id) {
+    if (!k_bytes || !v_bytes) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_block_record_locked(seq_id, layer, start_pos, n_valid,
+                                     static_cast<const uint8_t*>(k_bytes), k_nbytes,
+                                     static_cast<const uint8_t*>(v_bytes), v_nbytes,
+                                     pooled_idx_key, box_keys_f32, token_pos, out_phys_id);
+}
+
+void NvmeKvStore::release_phys_locked(uint64_t phys_id) {
+    auto it = phys_table_.find(phys_id);
+    if (it == phys_table_.end() || !it->second.alive) return;
+    assert(it->second.refcount > 0);
+    if (it->second.refcount > 0) --it->second.refcount;
+    if (it->second.refcount == 0) {
+        it->second.alive = false;
+        free_phys_ids_.push_back(phys_id);
+        leaf_box_cache_for_rollup_.erase(phys_id);
+        ++stats_.cow_freed_blocks;
+    }
+}
+
+bool NvmeKvStore::fork_sequence(uint32_t src_seq_id, uint32_t dst_seq_id) {
+    if (src_seq_id == dst_seq_id) return true;
+    std::lock_guard<std::mutex> lock(mu_);
+    // Drop any previous blocks owned by dst_seq_id first.
+    for (auto it = seq_blocks_.begin(); it != seq_blocks_.end();) {
+        if (it->first.seq_id == dst_seq_id) {
+            for (uint64_t pid : it->second) release_phys_locked(pid);
+            it = seq_blocks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = superboxes_.begin(); it != superboxes_.end();) {
+        if (it->first.seq_id == dst_seq_id) it = superboxes_.erase(it);
+        else ++it;
+    }
+
+    std::vector<std::pair<LayerSeqKey, std::vector<uint64_t>>> copies;
+    for (const auto& kv : seq_blocks_) {
+        if (kv.first.seq_id == src_seq_id) {
+            copies.emplace_back(LayerSeqKey{dst_seq_id, kv.first.layer}, kv.second);
+        }
+    }
+    for (auto& c : copies) {
+        for (uint64_t pid : c.second) {
+            auto pit = phys_table_.find(pid);
+            if (pit != phys_table_.end() && pit->second.alive) {
+                ++pit->second.refcount;
+            }
+        }
+        const uint32_t layer = c.first.layer;
+        seq_blocks_[c.first] = std::move(c.second);
+        if (cfg_.index_kind == VkvIndexKind::HierarchicalBox) {
+            for (uint32_t g = 0; g < cfg_.n_head_kv; ++g) {
+                auto sit = superboxes_.find(BoxGroupKey{src_seq_id, layer, g});
+                if (sit != superboxes_.end()) {
+                    superboxes_[BoxGroupKey{dst_seq_id, layer, g}] = sit->second;
+                }
+            }
+        }
+    }
+    ++stats_.cow_forks;
+    return true;
+}
+
+void NvmeKvStore::truncate_sequence(uint32_t seq_id, int32_t max_keep_pos_inclusive) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<uint32_t> touched_layers;
+    for (auto& kv : seq_blocks_) {
+        if (kv.first.seq_id != seq_id) continue;
+        auto& vec = kv.second;
+        size_t keep = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            const auto pit = phys_table_.find(vec[i]);
+            if (pit == phys_table_.end() || !pit->second.alive) continue;
+            const int32_t end_pos = pit->second.start_pos + static_cast<int32_t>(pit->second.n_valid) - 1;
+            if (max_keep_pos_inclusive >= 0 && end_pos <= max_keep_pos_inclusive) {
+                vec[keep++] = vec[i];
+            } else {
+                release_phys_locked(vec[i]);
+            }
+        }
+        if (keep != vec.size()) {
+            vec.resize(keep);
+            touched_layers.push_back(kv.first.layer);
+        }
+    }
+    if (cfg_.index_kind == VkvIndexKind::HierarchicalBox) {
+        for (uint32_t l : touched_layers) {
+            rebuild_superboxes_locked(seq_id, l);
+        }
+    }
+}
+
+void NvmeKvStore::drop_sequence(uint32_t seq_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = seq_blocks_.begin(); it != seq_blocks_.end();) {
+        if (it->first.seq_id == seq_id) {
+            for (uint64_t pid : it->second) release_phys_locked(pid);
+            it = seq_blocks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = superboxes_.begin(); it != superboxes_.end();) {
+        if (it->first.seq_id == seq_id) it = superboxes_.erase(it);
+        else ++it;
+    }
+}
+
+void NvmeKvStore::clear_all() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& kv : phys_table_) {
+        kv.second.alive = false;
+        kv.second.refcount = 0;
+    }
+    phys_table_.clear();
+    seq_blocks_.clear();
+    superboxes_.clear();
+    leaf_box_cache_for_rollup_.clear();
+    free_phys_ids_.clear();
+    next_phys_id_ = 0;
+    stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
+    stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
+#if !defined(_WIN32)
+    if (is_open_ && blk_fd_ >= 0) (void)::ftruncate(blk_fd_, static_cast<off_t>(kVkvSectorBytes));
+    if (is_open_ && idx_fd_ >= 0) (void)::ftruncate(idx_fd_, static_cast<off_t>(kVkvSectorBytes));
+#endif
+}
+
+size_t NvmeKvStore::sequence_block_count(uint32_t seq_id, uint32_t layer) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = seq_blocks_.find(LayerSeqKey{seq_id, layer});
+    return (it == seq_blocks_.end()) ? 0u : it->second.size();
+}
+
+std::vector<uint64_t> NvmeKvStore::sequence_physical_blocks(uint32_t seq_id, uint32_t layer) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = seq_blocks_.find(LayerSeqKey{seq_id, layer});
+    return (it == seq_blocks_.end()) ? std::vector<uint64_t>{} : it->second;
+}
+
+bool NvmeKvStore::get_block_meta(uint64_t physical_id, VkvBlockMeta& out) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = phys_table_.find(physical_id);
+    if (it == phys_table_.end() || !it->second.alive) return false;
+    out.physical_id = it->second.physical_id;
+    out.layer = it->second.layer;
+    out.start_pos = it->second.start_pos;
+    out.n_valid = it->second.n_valid;
+    out.token_pos = it->second.token_pos;
+    return true;
+}
+
+bool NvmeKvStore::decode_payload_to_f32(const uint8_t* rec_buf,
+                                        uint32_t layer,
+                                        const PhysBlockRecord& meta,
+                                        VkvDecodedBlock& out) const {
+    out.physical_id = meta.physical_id;
+    out.layer = layer;
+    out.start_pos = meta.start_pos;
+    out.n_valid = meta.n_valid;
+    out.token_pos = meta.token_pos;
+
+    const size_t n_rows = static_cast<size_t>(cfg_.n_head_kv) * static_cast<size_t>(cfg_.block_tokens);
+    const size_t k_row_b = vkv_quant_row_bytes(cfg_.quant, false, cfg_.head_dim_k);
+    const size_t v_row_b = vkv_quant_row_bytes(cfg_.quant, true, cfg_.head_dim_v);
+    const uint8_t* k_src = rec_buf + sizeof(VkvBlkRecordHeader);
+    const uint8_t* v_src = k_src + k_payload_bytes_;
+
+    out.k_f32.resize(n_rows * cfg_.head_dim_k);
+    out.v_f32.resize(n_rows * cfg_.head_dim_v);
+
+    const bool use_had_k = cfg_.hadamard_enabled &&
+                           (cfg_.quant == VkvQuantType::Hq4_0 || cfg_.quant == VkvQuantType::AsymQ8K_Q4V) &&
+                           is_pow2(cfg_.head_dim_k);
+    const bool use_had_v = cfg_.hadamard_enabled &&
+                           (cfg_.quant == VkvQuantType::Hq4_0 || cfg_.quant == VkvQuantType::AsymQ8K_Q4V) &&
+                           is_pow2(cfg_.head_dim_v);
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        float* kd = out.k_f32.data() + r * cfg_.head_dim_k;
+        if (cfg_.quant == VkvQuantType::Hq4_0) {
+            vkv_dequantize_q4_0(k_src + r * k_row_b, cfg_.head_dim_k, kd);
+        } else {
+            vkv_dequantize_q8_0(k_src + r * k_row_b, cfg_.head_dim_k, kd);
+        }
+        if (use_had_k) vkv_walsh_hadamard_inplace(kd, cfg_.head_dim_k);
+
+        float* vd = out.v_f32.data() + r * cfg_.head_dim_v;
+        if (cfg_.quant == VkvQuantType::Q8_0) {
+            vkv_dequantize_q8_0(v_src + r * v_row_b, cfg_.head_dim_v, vd);
+        } else {
+            vkv_dequantize_q4_0(v_src + r * v_row_b, cfg_.head_dim_v, vd);
+        }
+        if (use_had_v) vkv_walsh_hadamard_inplace(vd, cfg_.head_dim_v);
+    }
+    return true;
+}
+
+bool NvmeKvStore::read_blocks_raw(const std::vector<uint64_t>& physical_ids,
+                                  std::vector<VkvRawBlock>& out_blocks) {
+    out_blocks.clear();
+    if (physical_ids.empty()) return true;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open_) return false;
+    const uint64_t t0 = now_us();
+
+    // Sort & deduplicate physical IDs for run coalescing (bridge gaps <= 2 blocks).
+    std::vector<uint64_t> sorted = physical_ids;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::vector<PhysBlockRecord> metas;
+    metas.reserve(sorted.size());
+    for (uint64_t pid : sorted) {
+        auto it = phys_table_.find(pid);
+        if (it == phys_table_.end() || !it->second.alive) return false;
+        metas.push_back(it->second);
+    }
+
+    struct Run {
+        size_t m_start = 0;
+        size_t m_end = 0;
+        uint64_t pid_lo = 0;
+        uint64_t pid_hi = 0;
+    };
+    std::vector<Run> runs;
+    std::vector<std::pair<uint64_t, uint64_t>> off_lens;
+    size_t s0 = 0;
+    for (size_t i = 1; i <= metas.size(); ++i) {
+        const bool split = (i == metas.size()) || (metas[i].physical_id > metas[i - 1].physical_id + 3u);
+        if (split) {
+            const uint64_t lo = metas[s0].physical_id;
+            const uint64_t hi = metas[i - 1].physical_id + 1u;
+            runs.push_back(Run{s0, i, lo, hi});
+            off_lens.emplace_back(kVkvSectorBytes + lo * blk_record_bytes_, (hi - lo) * blk_record_bytes_);
+            s0 = i;
+        }
+    }
+
+    std::vector<std::vector<uint8_t>> bufs;
+    if (!read_coalesced_bytes_locked(off_lens, bufs)) return false;
+
+    out_blocks.reserve(metas.size());
+    for (size_t r = 0; r < runs.size(); ++r) {
+        const auto& run = runs[r];
+        for (size_t m = run.m_start; m < run.m_end; ++m) {
+            const uint64_t rel = metas[m].physical_id - run.pid_lo;
+            const uint8_t* rec = bufs[r].data() + rel * blk_record_bytes_;
+            VkvRawBlock rb;
+            rb.physical_id = metas[m].physical_id;
+            rb.layer = metas[m].layer;
+            rb.start_pos = metas[m].start_pos;
+            rb.n_valid = metas[m].n_valid;
+            rb.token_pos = metas[m].token_pos;
+            rb.k_bytes.assign(rec + sizeof(VkvBlkRecordHeader),
+                              rec + sizeof(VkvBlkRecordHeader) + k_payload_bytes_);
+            rb.v_bytes.assign(rec + sizeof(VkvBlkRecordHeader) + k_payload_bytes_,
+                              rec + sizeof(VkvBlkRecordHeader) + k_payload_bytes_ + v_payload_bytes_);
+            out_blocks.push_back(std::move(rb));
+        }
+    }
+
+    stats_.pread_ops += runs.size();
+    stats_.pread_blocks += metas.size();
+    stats_.pread_us += (now_us() - t0);
+    return true;
+}
+
+bool NvmeKvStore::read_blocks_f32(const std::vector<uint64_t>& physical_ids,
+                                  std::vector<VkvDecodedBlock>& out_blocks) {
+    out_blocks.clear();
+    if (physical_ids.empty()) return true;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open_) return false;
+    const uint64_t t0 = now_us();
+
+    std::vector<uint64_t> sorted = physical_ids;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::vector<PhysBlockRecord> metas;
+    metas.reserve(sorted.size());
+    for (uint64_t pid : sorted) {
+        auto it = phys_table_.find(pid);
+        if (it == phys_table_.end() || !it->second.alive) return false;
+        metas.push_back(it->second);
+    }
+
+    struct Run {
+        size_t m_start = 0;
+        size_t m_end = 0;
+        uint64_t pid_lo = 0;
+        uint64_t pid_hi = 0;
+    };
+    std::vector<Run> runs;
+    std::vector<std::pair<uint64_t, uint64_t>> off_lens;
+    size_t s0 = 0;
+    for (size_t i = 1; i <= metas.size(); ++i) {
+        const bool split = (i == metas.size()) || (metas[i].physical_id > metas[i - 1].physical_id + 3u);
+        if (split) {
+            const uint64_t lo = metas[s0].physical_id;
+            const uint64_t hi = metas[i - 1].physical_id + 1u;
+            runs.push_back(Run{s0, i, lo, hi});
+            off_lens.emplace_back(kVkvSectorBytes + lo * blk_record_bytes_, (hi - lo) * blk_record_bytes_);
+            s0 = i;
+        }
+    }
+
+    std::vector<std::vector<uint8_t>> bufs;
+    if (!read_coalesced_bytes_locked(off_lens, bufs)) return false;
+
+    out_blocks.reserve(metas.size());
+    for (size_t r = 0; r < runs.size(); ++r) {
+        const auto& run = runs[r];
+        for (size_t m = run.m_start; m < run.m_end; ++m) {
+            const uint64_t rel = metas[m].physical_id - run.pid_lo;
+            const uint8_t* rec = bufs[r].data() + rel * blk_record_bytes_;
+            VkvDecodedBlock db;
+            if (!decode_payload_to_f32(rec, metas[m].layer, metas[m], db)) return false;
+            out_blocks.push_back(std::move(db));
+        }
+    }
+
+    stats_.pread_ops += runs.size();
+    stats_.pread_blocks += metas.size();
+    stats_.pread_us += (now_us() - t0);
+    return true;
+}
+
+bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
+                                  uint32_t layer,
+                                  const float* q_idx,
+                                  uint32_t n_idx_heads,
+                                  uint32_t n_tokens,
+                                  uint32_t n_complete_blocks,
+                                  uint32_t top_k_blocks,
+                                  std::vector<uint64_t>& out_phys_ids,
+                                  std::vector<float>& out_scores) {
+    out_phys_ids.clear();
+    out_scores.clear();
+    if (!q_idx || n_idx_heads == 0 || n_tokens == 0 || top_k_blocks == 0 || cfg_.idx_dim == 0) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open_ || cfg_.index_kind != VkvIndexKind::QsaPooledKey) return false;
+    auto sit = seq_blocks_.find(LayerSeqKey{seq_id, layer});
+    if (sit == seq_blocks_.end() || sit->second.empty()) return true;
+
+    const auto& pids = sit->second;
+    const size_t n_avail = (n_complete_blocks == 0 || n_complete_blocks > pids.size())
+                               ? pids.size()
+                               : static_cast<size_t>(n_complete_blocks);
+    if (n_avail == 0) return true;
+
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.idx_dim));
+    const int ifd =
+#if defined(_WIN32)
+        1;
+#else
+        idx_fd_;
+#endif
+
+    // Score by max over query tokens of sum_h max(0, q_h . k_b) / sqrt(idx_dim).
+    std::vector<std::pair<float, uint64_t>> scored;
+    scored.reserve(n_avail);
+    std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
+    std::vector<float> key_f32(cfg_.idx_dim);
+
+    // Group contiguous .kvidx ranges to reduce syscalls.
+    constexpr size_t kChunk = 256u;
+    std::vector<uint8_t> chunk_buf;
+    for (size_t base = 0; base < n_avail; base += kChunk) {
+        const size_t cnt = std::min(kChunk, n_avail - base);
+        uint64_t min_pid = pids[base];
+        uint64_t max_pid = pids[base];
+        for (size_t i = 1; i < cnt; ++i) {
+            min_pid = std::min(min_pid, pids[base + i]);
+            max_pid = std::max(max_pid, pids[base + i]);
+        }
+        const bool dense = (max_pid - min_pid + 1u) <= (cnt * 2u);
+        if (dense) {
+            const uint64_t span = max_pid - min_pid + 1u;
+            chunk_buf.resize(static_cast<size_t>(span * idx_record_bytes_));
+            if (!pread_exact_locked(ifd, chunk_buf.data(), chunk_buf.size(),
+                                    kVkvSectorBytes + min_pid * idx_record_bytes_)) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+            const uint64_t pid = pids[base + i];
+            const uint8_t* src = nullptr;
+            if (dense) {
+                src = chunk_buf.data() + (pid - min_pid) * idx_record_bytes_;
+            } else {
+                if (!pread_exact_locked(ifd, irec.data(), irec.size(),
+                                        kVkvSectorBytes + pid * idx_record_bytes_)) {
+                    return false;
+                }
+                src = irec.data();
+            }
+            vkv_dequantize_q8_0(src, cfg_.idx_dim, key_f32.data());
+            float best_t = -std::numeric_limits<float>::infinity();
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                float sum_h = 0.0f;
+                for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                    const float* qv = q_idx + (static_cast<size_t>(t) * n_idx_heads + h) * cfg_.idx_dim;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < cfg_.idx_dim; ++d) dot += qv[d] * key_f32[d];
+                    if (dot > 0.0f) sum_h += dot;
+                }
+                const float sc = sum_h * inv_sqrt_d;
+                if (sc > best_t) best_t = sc;
+            }
+            scored.emplace_back(best_t, pid);
+        }
+    }
+
+    const size_t k = std::min<size_t>(top_k_blocks, scored.size());
+    std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(k), scored.end(),
+                      [](const auto& a, const auto& b) {
+                          if (a.first != b.first) return a.first > b.first;
+                          return a.second < b.second;
+                      });
+    out_phys_ids.reserve(k);
+    out_scores.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+        out_scores.push_back(scored[i].first);
+        out_phys_ids.push_back(scored[i].second);
+    }
+    return true;
+}
+
+bool NvmeKvStore::read_qsa_pooled_keys(const std::vector<uint64_t>& physical_ids,
+                                       std::vector<float>& out_flat_f32) const {
+    out_flat_f32.clear();
+    if (physical_ids.empty()) return true;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open_ || cfg_.index_kind != VkvIndexKind::QsaPooledKey || cfg_.idx_dim == 0) return false;
+    out_flat_f32.resize(physical_ids.size() * cfg_.idx_dim, 0.0f);
+    std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
+    const int ifd =
+#if defined(_WIN32)
+        1;
+#else
+        idx_fd_;
+#endif
+    for (size_t i = 0; i < physical_ids.size(); ++i) {
+        auto it = phys_table_.find(physical_ids[i]);
+        if (it == phys_table_.end() || !it->second.alive) return false;
+        if (!pread_exact_locked(ifd, irec.data(), irec.size(), it->second.idx_offset)) return false;
+        vkv_dequantize_q8_0(irec.data(), cfg_.idx_dim, out_flat_f32.data() + i * cfg_.idx_dim);
+    }
+    return true;
+}
+
+void NvmeKvStore::rebuild_superboxes_locked(uint32_t seq_id, uint32_t layer) {
+    auto sit = seq_blocks_.find(LayerSeqKey{seq_id, layer});
+    if (sit == seq_blocks_.end()) return;
+    const auto& pids = sit->second;
+    const size_t fan = cfg_.superbox_fanout;
+
+    for (uint32_t g = 0; g < cfg_.n_head_kv; ++g) {
+        std::vector<SuperBoxEntry> sbs;
+        for (size_t base = 0; base < pids.size(); base += fan) {
+            const size_t end = std::min(base + fan, pids.size());
+            std::vector<VkvMinMaxBox> leaves;
+            std::vector<uint64_t> lpids;
+            leaves.reserve(end - base);
+            lpids.reserve(end - base);
+            for (size_t i = base; i < end; ++i) {
+                const uint64_t pid = pids[i];
+                auto bit = leaf_box_cache_for_rollup_.find(pid);
+                if (bit == leaf_box_cache_for_rollup_.end() || g >= bit->second.size()) continue;
+                leaves.push_back(bit->second[g]);
+                lpids.push_back(pid);
+            }
+            if (leaves.empty()) continue;
+            SuperBoxEntry sb;
+            sb.layer = layer;
+            sb.kv_group = g;
+            sb.leaf_phys_ids = std::move(lpids);
+            sb.box = VkvMinMaxBox::merge(leaves.data(), leaves.size(), cfg_.head_dim_k);
+            sbs.push_back(std::move(sb));
+        }
+        superboxes_[BoxGroupKey{seq_id, layer, g}] = std::move(sbs);
+    }
+}
+
+bool NvmeKvStore::query_hierarchical_box(uint32_t seq_id,
+                                         uint32_t layer,
+                                         uint32_t kv_group,
+                                         const float* q_vecs,
+                                         uint32_t n_q,
+                                         uint32_t top_superboxes,
+                                         uint32_t top_leaf_boxes,
+                                         std::vector<uint64_t>& out_phys_ids) {
+    out_phys_ids.clear();
+    if (!q_vecs || n_q == 0 || top_leaf_boxes == 0) return true;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open_ || cfg_.index_kind != VkvIndexKind::HierarchicalBox) return false;
+    auto it = superboxes_.find(BoxGroupKey{seq_id, layer, kv_group});
+    if (it == superboxes_.end() || it->second.empty()) return true;
+
+    const auto& sbs = it->second;
+    const size_t n_sb = sbs.size();
+    stats_.l1_boxes_scanned += n_sb;
+
+    // Stage 1: Scan in-RAM Level-1 superboxes (256-tok coarse envelopes).
+    // Normalize per query peak so every query head gets fair representation.
+    std::vector<float> best_sb_ub(n_sb, -std::numeric_limits<float>::infinity());
+    std::vector<float> q_row_ub(n_sb);
+    for (uint32_t qi = 0; qi < n_q; ++qi) {
+        const float* q = q_vecs + static_cast<size_t>(qi) * cfg_.head_dim_k;
+        float q_max = -std::numeric_limits<float>::infinity();
+        for (size_t s = 0; s < n_sb; ++s) {
+            const float ub = sbs[s].box.upper_bound(q, cfg_.head_dim_k);
+            q_row_ub[s] = ub;
+            if (ub > q_max) q_max = ub;
+        }
+        for (size_t s = 0; s < n_sb; ++s) {
+            const float norm_ub = q_row_ub[s] - q_max;
+            if (norm_ub > best_sb_ub[s]) best_sb_ub[s] = norm_ub;
+        }
+    }
+
+    std::vector<size_t> sb_order(n_sb);
+    std::iota(sb_order.begin(), sb_order.end(), 0u);
+    const size_t k_sb = (top_superboxes == 0) ? n_sb : std::min<size_t>(top_superboxes, n_sb);
+    std::partial_sort(sb_order.begin(), sb_order.begin() + static_cast<std::ptrdiff_t>(k_sb), sb_order.end(),
+                      [&](size_t a, size_t b) { return best_sb_ub[a] > best_sb_ub[b]; });
+
+    // Collect candidate leaf physical IDs from surviving superboxes.
+    std::vector<uint64_t> cand_leaves;
+    size_t total_leaves = 0;
+    for (size_t s = 0; s < n_sb; ++s) total_leaves += sbs[s].leaf_phys_ids.size();
+    for (size_t i = 0; i < k_sb; ++i) {
+        const auto& lvec = sbs[sb_order[i]].leaf_phys_ids;
+        cand_leaves.insert(cand_leaves.end(), lvec.begin(), lvec.end());
+    }
+    stats_.l2_boxes_scanned += cand_leaves.size();
+    if (total_leaves > cand_leaves.size()) {
+        stats_.l2_boxes_pruned += (total_leaves - cand_leaves.size());
+    }
+    if (cand_leaves.empty()) return true;
+
+    // Stage 2: Read exact Level-2 leaf boxes from .kvidx and score upper bounds.
+    const uint64_t per_group = 4ULL + 2ULL * static_cast<uint64_t>(cfg_.head_dim_k);
+    std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
+    const int ifd =
+#if defined(_WIN32)
+        1;
+#else
+        idx_fd_;
+#endif
+
+    std::vector<VkvMinMaxBox> leaf_boxes(cand_leaves.size());
+    for (size_t i = 0; i < cand_leaves.size(); ++i) {
+        const uint64_t pid = cand_leaves[i];
+        if (!pread_exact_locked(ifd, irec.data(), irec.size(),
+                                kVkvSectorBytes + pid * idx_record_bytes_)) {
+            return false;
+        }
+        const uint8_t* src = irec.data() + static_cast<size_t>(kv_group) * per_group;
+        VkvMinMaxBox b;
+        std::memcpy(&b.scale_f16, src, 2u);
+        b.bmin.resize(cfg_.head_dim_k);
+        b.bmax.resize(cfg_.head_dim_k);
+        std::memcpy(b.bmin.data(), src + 4u, cfg_.head_dim_k);
+        std::memcpy(b.bmax.data(), src + 4u + cfg_.head_dim_k, cfg_.head_dim_k);
+        leaf_boxes[i] = std::move(b);
+    }
+
+    std::vector<float> best_leaf_ub(cand_leaves.size(), -std::numeric_limits<float>::infinity());
+    std::vector<float> l_row_ub(cand_leaves.size());
+    for (uint32_t qi = 0; qi < n_q; ++qi) {
+        const float* q = q_vecs + static_cast<size_t>(qi) * cfg_.head_dim_k;
+        float q_max = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < cand_leaves.size(); ++i) {
+            const float ub = leaf_boxes[i].upper_bound(q, cfg_.head_dim_k);
+            l_row_ub[i] = ub;
+            if (ub > q_max) q_max = ub;
+        }
+        for (size_t i = 0; i < cand_leaves.size(); ++i) {
+            const float norm_ub = l_row_ub[i] - q_max;
+            if (norm_ub > best_leaf_ub[i]) best_leaf_ub[i] = norm_ub;
+        }
+    }
+
+    std::vector<size_t> order(cand_leaves.size());
+    std::iota(order.begin(), order.end(), 0u);
+    const size_t k_leaf = std::min<size_t>(top_leaf_boxes, cand_leaves.size());
+    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k_leaf), order.end(),
+                      [&](size_t a, size_t b) { return best_leaf_ub[a] > best_leaf_ub[b]; });
+    out_phys_ids.reserve(k_leaf);
+    for (size_t i = 0; i < k_leaf; ++i) {
+        out_phys_ids.push_back(cand_leaves[order[i]]);
+    }
+    return true;
+}
+
+void NvmeKvStore::record_refresh_result(bool is_hit) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (is_hit) ++stats_.refresh_hits;
+    else ++stats_.refresh_misses;
+}
+
+bool NvmeKvStore::persist_manifest(std::string* err_out) const {
+    // Caller must hold mu_ when called internally; safe atomic .tmp -> rename write.
+    VkvManifestHeader hdr{};
+    std::memcpy(hdr.magic, kVkvManifestMagic, 8u);
+    hdr.version = kVkvFormatVersion;
+    hdr.quant = static_cast<uint32_t>(cfg_.quant);
+    hdr.index_kind = static_cast<uint32_t>(cfg_.index_kind);
+    hdr.hadamard = cfg_.hadamard_enabled ? 1u : 0u;
+    hdr.model_fingerprint = cfg_.model_fingerprint;
+    hdr.n_layers = cfg_.n_layers;
+    hdr.n_head_kv = cfg_.n_head_kv;
+    hdr.head_dim_k = cfg_.head_dim_k;
+    hdr.head_dim_v = cfg_.head_dim_v;
+    hdr.block_tokens = cfg_.block_tokens;
+    hdr.idx_dim = cfg_.idx_dim;
+    hdr.superbox_fanout = cfg_.superbox_fanout;
+    hdr.next_phys_id = next_phys_id_;
+    hdr.phys_count = phys_table_.size();
+    hdr.free_count = free_phys_ids_.size();
+    hdr.seq_map_count = seq_blocks_.size();
+
+    std::vector<uint8_t> body;
+    body.reserve(1024);
+    for (const auto& kv : phys_table_) {
+        const auto& p = kv.second;
+        append_pod(body, p.physical_id);
+        append_pod(body, p.refcount);
+        append_pod(body, p.layer);
+        append_pod(body, p.start_pos);
+        append_pod(body, p.n_valid);
+        append_pod(body, p.blk_offset);
+        append_pod(body, p.idx_offset);
+        const uint8_t alive = p.alive ? 1u : 0u;
+        append_pod(body, alive);
+        const uint32_t npos = static_cast<uint32_t>(p.token_pos.size());
+        append_pod(body, npos);
+        for (int32_t tp : p.token_pos) append_pod(body, tp);
+    }
+    for (uint64_t fpid : free_phys_ids_) append_pod(body, fpid);
+    for (const auto& kv : seq_blocks_) {
+        append_pod(body, kv.first.seq_id);
+        append_pod(body, kv.first.layer);
+        const uint32_t cnt = static_cast<uint32_t>(kv.second.size());
+        append_pod(body, cnt);
+        for (uint64_t pid : kv.second) append_pod(body, pid);
+    }
+
+    hdr.checksum = fnv1a64(body.data(), body.size());
+    const std::string tmp_path = man_path_ + ".tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (err_out) *err_out = "NvmeKvStore: failed to create manifest temp file";
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(&hdr), static_cast<std::streamsize>(sizeof(hdr)));
+        if (!body.empty()) {
+            ofs.write(reinterpret_cast<const char*>(body.data()), static_cast<std::streamsize>(body.size()));
+        }
+        ofs.flush();
+        if (!ofs) {
+            if (err_out) *err_out = "NvmeKvStore: failed to write manifest temp file";
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, man_path_, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        if (err_out) *err_out = "NvmeKvStore: manifest atomic rename failed: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool NvmeKvStore::load_manifest(std::string* err_out) {
+    std::ifstream ifs(man_path_, std::ios::binary);
+    if (!ifs) {
+        if (err_out) *err_out = "NvmeKvStore: manifest missing";
+        return false;
+    }
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (raw.size() < sizeof(VkvManifestHeader)) {
+        if (err_out) *err_out = "NvmeKvStore: manifest truncated";
+        return false;
+    }
+    VkvManifestHeader hdr{};
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+    if (std::memcmp(hdr.magic, kVkvManifestMagic, 8u) != 0 || hdr.version != kVkvFormatVersion) {
+        if (err_out) *err_out = "NvmeKvStore: manifest magic/version mismatch";
+        return false;
+    }
+    // Invariant I4: strict format/model/hadamard compatibility check.
+    if (hdr.model_fingerprint != cfg_.model_fingerprint ||
+        hdr.quant != static_cast<uint32_t>(cfg_.quant) ||
+        hdr.index_kind != static_cast<uint32_t>(cfg_.index_kind) ||
+        hdr.hadamard != (cfg_.hadamard_enabled ? 1u : 0u) ||
+        hdr.n_head_kv != cfg_.n_head_kv ||
+        hdr.head_dim_k != cfg_.head_dim_k ||
+        hdr.head_dim_v != cfg_.head_dim_v ||
+        hdr.block_tokens != cfg_.block_tokens) {
+        if (err_out) *err_out = "NvmeKvStore: manifest configuration mismatch";
+        return false;
+    }
+
+    const uint8_t* body = raw.data() + sizeof(hdr);
+    const size_t body_sz = raw.size() - sizeof(hdr);
+    if (fnv1a64(body, body_sz) != hdr.checksum) {
+        if (err_out) *err_out = "NvmeKvStore: manifest checksum mismatch";
+        return false;
+    }
+
+    size_t off = 0;
+    std::unordered_map<uint64_t, PhysBlockRecord> pt;
+    for (uint64_t i = 0; i < hdr.phys_count; ++i) {
+        PhysBlockRecord p;
+        uint8_t alive = 0;
+        uint32_t npos = 0;
+        if (!read_pod(body, body_sz, off, p.physical_id) ||
+            !read_pod(body, body_sz, off, p.refcount) ||
+            !read_pod(body, body_sz, off, p.layer) ||
+            !read_pod(body, body_sz, off, p.start_pos) ||
+            !read_pod(body, body_sz, off, p.n_valid) ||
+            !read_pod(body, body_sz, off, p.blk_offset) ||
+            !read_pod(body, body_sz, off, p.idx_offset) ||
+            !read_pod(body, body_sz, off, alive) ||
+            !read_pod(body, body_sz, off, npos)) {
+            if (err_out) *err_out = "NvmeKvStore: corrupt phys table";
+            return false;
+        }
+        p.alive = (alive != 0);
+        p.token_pos.resize(npos);
+        for (uint32_t t = 0; t < npos; ++t) {
+            if (!read_pod(body, body_sz, off, p.token_pos[t])) return false;
+        }
+        pt[p.physical_id] = std::move(p);
+    }
+
+    std::vector<uint64_t> free_ids(static_cast<size_t>(hdr.free_count));
+    for (uint64_t i = 0; i < hdr.free_count; ++i) {
+        if (!read_pod(body, body_sz, off, free_ids[static_cast<size_t>(i)])) return false;
+    }
+
+    std::unordered_map<LayerSeqKey, std::vector<uint64_t>, LayerSeqKeyHash> sm;
+    for (uint64_t i = 0; i < hdr.seq_map_count; ++i) {
+        uint32_t seq_id = 0, layer = 0, cnt = 0;
+        if (!read_pod(body, body_sz, off, seq_id) ||
+            !read_pod(body, body_sz, off, layer) ||
+            !read_pod(body, body_sz, off, cnt)) {
+            return false;
+        }
+        std::vector<uint64_t> vec(cnt);
+        for (uint32_t j = 0; j < cnt; ++j) {
+            if (!read_pod(body, body_sz, off, vec[j])) return false;
+        }
+        sm[LayerSeqKey{seq_id, layer}] = std::move(vec);
+    }
+
+    next_phys_id_ = hdr.next_phys_id;
+    phys_table_ = std::move(pt);
+    free_phys_ids_ = std::move(free_ids);
+    seq_blocks_ = std::move(sm);
+    superboxes_.clear();
+    leaf_box_cache_for_rollup_.clear();
+
+    // Reload leaf boxes from .kvidx and rebuild L1 superboxes if in HierarchicalBox mode.
+    if (cfg_.index_kind == VkvIndexKind::HierarchicalBox) {
+        const uint64_t per_group = 4ULL + 2ULL * static_cast<uint64_t>(cfg_.head_dim_k);
+        std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
+        const int ifd =
+#if defined(_WIN32)
+            1;
+#else
+            idx_fd_;
+#endif
+        for (const auto& kv : phys_table_) {
+            if (!kv.second.alive) continue;
+            if (!pread_exact_locked(ifd, irec.data(), irec.size(), kv.second.idx_offset)) continue;
+            std::vector<VkvMinMaxBox> boxes;
+            boxes.reserve(cfg_.n_head_kv);
+            for (uint32_t g = 0; g < cfg_.n_head_kv; ++g) {
+                const uint8_t* src = irec.data() + static_cast<size_t>(g) * per_group;
+                VkvMinMaxBox b;
+                std::memcpy(&b.scale_f16, src, 2u);
+                b.bmin.resize(cfg_.head_dim_k);
+                b.bmax.resize(cfg_.head_dim_k);
+                std::memcpy(b.bmin.data(), src + 4u, cfg_.head_dim_k);
+                std::memcpy(b.bmax.data(), src + 4u + cfg_.head_dim_k, cfg_.head_dim_k);
+                boxes.push_back(std::move(b));
+            }
+            leaf_box_cache_for_rollup_[kv.first] = std::move(boxes);
+        }
+        for (const auto& kv : seq_blocks_) {
+            rebuild_superboxes_locked(kv.first.seq_id, kv.first.layer);
+        }
+    }
+
+    stats_.total_kv_bytes = kVkvSectorBytes + next_phys_id_ * blk_record_bytes_;
+    stats_.total_idx_bytes = kVkvSectorBytes + next_phys_id_ * idx_record_bytes_;
+    return true;
+}
+
+} // namespace phollama

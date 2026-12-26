@@ -133,6 +133,24 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     plan.estimated_kv_vram_bytes = kv_plan.vram_kv_bytes + kv_plan.stage_kv_bytes;
     plan.estimated_kv_host_bytes = kv_plan.host_kv_bytes;
     plan.estimated_kv_stage_bytes = kv_plan.stage_kv_bytes;
+    plan.kv_virtual_mode = opts.kv_virtual_mode;
+    {
+        const bool vkv_on = (opts.kv_virtual_mode == "on" || opts.kv_virtual_mode == "1") ||
+                            (opts.kv_virtual_mode == "auto" && plan.context_size >= 65536u);
+        plan.kv_virtual_active = vkv_on;
+        if (vkv_on) {
+            const uint64_t hot_toks = std::max<uint64_t>(512u, opts.kv_virtual_hot_tokens) + 2048u;
+            const double ratio = (plan.context_size > 0)
+                                     ? std::min(1.0, static_cast<double>(hot_toks) / static_cast<double>(plan.context_size))
+                                     : 1.0;
+            plan.estimated_vkv_resident_bytes = static_cast<uint64_t>(static_cast<double>(plan.estimated_kv_bytes) * ratio);
+            const uint64_t cold_est = (plan.estimated_kv_bytes > plan.estimated_vkv_resident_bytes)
+                                          ? (plan.estimated_kv_bytes - plan.estimated_vkv_resident_bytes)
+                                          : 0ULL;
+            const double qscale = (opts.kv_virtual_quant == "q8_0") ? 0.53 : ((opts.kv_virtual_quant == "asym") ? 0.41 : 0.29);
+            plan.estimated_vkv_nvme_bytes = static_cast<uint64_t>(static_cast<double>(cold_est) * qscale);
+        }
+    }
 
     if (opts.moe_cache_mib > 0) {
         plan.estimated_moe_cache_bytes = static_cast<uint64_t>(opts.moe_cache_mib) * 1024ULL * 1024ULL;
@@ -188,6 +206,13 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     } else if (plan.kv_hadamard == 0) {
         plan.compatibility_notes.push_back("Hadamard KV rotation disabled.");
     }
+    if (plan.kv_virtual_active) {
+        plan.compatibility_notes.push_back(
+            "Tiered Virtual KV (NVMe-VKV) enabled: mode=" + plan.kv_virtual_mode +
+            ", quant=" + opts.kv_virtual_quant +
+            ", resident=" + fmt_gib(plan.estimated_vkv_resident_bytes) +
+            ", nvme=" + fmt_gib(plan.estimated_vkv_nvme_bytes) + ".");
+    }
     if (!opts.layer_split_spec.empty()) {
         plan.compatibility_notes.push_back("Multi-GPU layer split requested: " + opts.layer_split_spec);
     }
@@ -234,7 +259,8 @@ std::string format_launch_plan_text(const LaunchPlan& p) {
         << (p.kv_streaming ? (" (VRAM " + fmt_gib(p.estimated_kv_vram_bytes) + ", host " + fmt_gib(p.estimated_kv_host_bytes) + ")") : "") << "\n"
         << "KV Controls        : streaming=" << (p.kv_streaming ? "on" : "off")
         << ", grow=" << (p.kv_grow ? "on" : "off")
-        << ", hadamard=" << (p.kv_hadamard > 0 ? "on" : (p.kv_hadamard == 0 ? "off" : "auto")) << "\n"
+        << ", hadamard=" << (p.kv_hadamard > 0 ? "on" : (p.kv_hadamard == 0 ? "off" : "auto"))
+        << ", virtual=" << (p.kv_virtual_active ? ("on(" + fmt_gib(p.estimated_vkv_resident_bytes) + " gpu / " + fmt_gib(p.estimated_vkv_nvme_bytes) + " nvme)") : p.kv_virtual_mode) << "\n"
         << "Est. MoE Cache     : " << fmt_gib(p.estimated_moe_cache_bytes) << "\n"
         << "Est. Total Memory  : " << fmt_gib(p.estimated_total_mem_bytes)
         << " / " << fmt_gib(p.total_ram_bytes) << " RAM\n"
@@ -293,6 +319,10 @@ JsonValue launch_plan_to_json(const LaunchPlan& p) {
     o["estimated_kv_vram_bytes"] = static_cast<int64_t>(p.estimated_kv_vram_bytes);
     o["estimated_kv_host_bytes"] = static_cast<int64_t>(p.estimated_kv_host_bytes);
     o["estimated_kv_stage_bytes"] = static_cast<int64_t>(p.estimated_kv_stage_bytes);
+    o["kv_virtual_mode"] = p.kv_virtual_mode;
+    o["kv_virtual_active"] = p.kv_virtual_active;
+    o["estimated_vkv_resident_bytes"] = static_cast<int64_t>(p.estimated_vkv_resident_bytes);
+    o["estimated_vkv_nvme_bytes"] = static_cast<int64_t>(p.estimated_vkv_nvme_bytes);
     o["fit"] = fit_level_to_string(p.fit);
     JsonArray notes;
     for (const auto& n : p.compatibility_notes) notes.emplace_back(n);

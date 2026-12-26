@@ -211,6 +211,13 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     eo["kv_spill_writes"] = eng.kv_spill_writes;
     eo["kv_spill_reads"] = eng.kv_spill_reads;
     eo["kv_spill_bytes"] = eng.kv_spill_bytes;
+    eo["vkv_enabled"] = eng.vkv_enabled;
+    eo["vkv_gpu_mib"] = static_cast<double>(eng.vkv_gpu_bytes) / (1024.0 * 1024.0);
+    eo["vkv_nvme_mib"] = static_cast<double>(eng.vkv_nvme_bytes) / (1024.0 * 1024.0);
+    eo["vkv_cold_blocks"] = eng.vkv_cold_blocks;
+    eo["vkv_refresh_hits"] = eng.vkv_refresh_hits;
+    eo["vkv_refresh_misses"] = eng.vkv_refresh_misses;
+    eo["vkv_pread_ms"] = eng.vkv_pread_ms;
     eo["vision_enabled"] = eng.vision_enabled;
     eo["active_gpu_count"] = static_cast<int64_t>(eng.active_gpu_count);
     eo["moe_offload_active"] = eng.moe_offload_active;
@@ -364,6 +371,13 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         eng.kv_spill_writes = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("kv_spill_writes").as_int(0)));
         eng.kv_spill_reads = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("kv_spill_reads").as_int(0)));
         eng.kv_spill_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("kv_spill_bytes").as_int(0)));
+        eng.vkv_enabled = eo.at_or_null("vkv_enabled").as_bool(false);
+        eng.vkv_gpu_bytes = static_cast<uint64_t>(std::max(0.0, eo.at_or_null("vkv_gpu_mib").as_double(0.0) * 1024.0 * 1024.0));
+        eng.vkv_nvme_bytes = static_cast<uint64_t>(std::max(0.0, eo.at_or_null("vkv_nvme_mib").as_double(0.0) * 1024.0 * 1024.0));
+        eng.vkv_cold_blocks = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_cold_blocks").as_int(0)));
+        eng.vkv_refresh_hits = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_refresh_hits").as_int(0)));
+        eng.vkv_refresh_misses = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_refresh_misses").as_int(0)));
+        eng.vkv_pread_ms = std::max(0.0, eo.at_or_null("vkv_pread_ms").as_double(0.0));
         eng.vision_enabled = eo.at_or_null("vision_enabled").as_bool(false);
         eng.active_gpu_count = static_cast<int32_t>(eo.at_or_null("active_gpu_count").as_int(1));
         eng.moe_offload_active = eo.at_or_null("moe_offload_active").as_bool(false);

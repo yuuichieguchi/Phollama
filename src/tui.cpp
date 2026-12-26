@@ -1086,6 +1086,10 @@ void render_memory_box(ScreenBuffer& buf, int x, int y, int w, int h,
         oss << "(" << eng.cache_type_k << "/" << eng.cache_type_v << ") "
             << format_bytes_human(eng.kv_bytes)
             << " │ Ctx " << max_pos << "/" << eng.n_ctx_per_slot << " (" << ctx_pct << "%)";
+        if (eng.vkv_enabled) {
+            oss << " │ VKV " << format_bytes_human(eng.vkv_nvme_bytes)
+                << " (" << eng.vkv_cold_blocks << "b)";
+        }
         line_kv("KV Cache    :", oss.str(), kColText);
     }
 

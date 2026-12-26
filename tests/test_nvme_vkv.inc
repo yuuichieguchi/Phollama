@@ -1,0 +1,544 @@
+// Phase 1 & Phase 3 formal model checks, soundness proofs, and Direct-I/O tests
+// for Phollama Tiered Virtual KV (NvmeKvStore + VkvWorkingSetTracker).
+
+static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
+    std::cout << "[NvmeVkv] Running formal model checks, box soundness, and Direct-I/O round-trip tests...\n";
+    namespace fs = std::filesystem;
+
+    // 1. Formal bounded exhaustive BFS model check:
+    //    3-tier Disjointness (I1) + CoW Refcount safety (I3) across 2 sequences and 3 blocks.
+    {
+        constexpr int kSeqs = 2;
+        constexpr int kBlks = 3;
+        // Each logical block slot per seq is either: -1 (absent), 0=Hot, 1=WS, 2=Cold.
+        // Invariant I1: each (seq, logical_blk) has a SINGLE tier location (bitmask popcount == 1).
+        // Invariant I3: phys_refcount[p] equals exact number of live seqs referencing physical block p.
+        struct State {
+            int8_t tier[kSeqs][kBlks] = {{-1, -1, -1}, {-1, -1, -1}};
+            int8_t phys[kSeqs][kBlks] = {{-1, -1, -1}, {-1, -1, -1}};
+            int8_t ref[kSeqs * kBlks] = {0, 0, 0, 0, 0, 0};
+            uint8_t next_pid = 0;
+
+            bool operator<(const State& o) const {
+                if (next_pid != o.next_pid) return next_pid < o.next_pid;
+                for (int s = 0; s < kSeqs; ++s) {
+                    for (int b = 0; b < kBlks; ++b) {
+                        if (tier[s][b] != o.tier[s][b]) return tier[s][b] < o.tier[s][b];
+                        if (phys[s][b] != o.phys[s][b]) return phys[s][b] < o.phys[s][b];
+                    }
+                }
+                for (int p = 0; p < kSeqs * kBlks; ++p) {
+                    if (ref[p] != o.ref[p]) return ref[p] < o.ref[p];
+                }
+                return false;
+            }
+        };
+
+        auto check_invariants = [](const State& st) {
+            int8_t recomputed[kSeqs * kBlks] = {0, 0, 0, 0, 0, 0};
+            for (int s = 0; s < kSeqs; ++s) {
+                for (int b = 0; b < kBlks; ++b) {
+                    const int t = st.tier[s][b];
+                    const int p = st.phys[s][b];
+                    if (t == -1) {
+                        CHECK(p == -1);
+                    } else {
+                        // I1: exactly one tier in {0, 1, 2}.
+                        CHECK(t == 0 || t == 1 || t == 2);
+                        CHECK(p >= 0 && p < kSeqs * kBlks);
+                        ++recomputed[p];
+                    }
+                }
+            }
+            // I3: refcount conservation (no leak, no underflow).
+            for (int p = 0; p < kSeqs * kBlks; ++p) {
+                CHECK(st.ref[p] >= 0);
+                CHECK(st.ref[p] == recomputed[p]);
+            }
+        };
+
+        std::queue<State> q;
+        std::set<State> vis;
+        State init;
+        q.push(init);
+        vis.insert(init);
+        bool saw_cow_share = false;
+        bool saw_all_tiers = false;
+
+        while (!q.empty()) {
+            State cur = q.front();
+            q.pop();
+            check_invariants(cur);
+
+            bool has_hot = false, has_ws = false, has_cold = false;
+            for (int p = 0; p < kSeqs * kBlks; ++p) {
+                if (cur.ref[p] >= 2) saw_cow_share = true;
+            }
+            for (int b = 0; b < kBlks; ++b) {
+                if (cur.tier[0][b] == 0) has_hot = true;
+                if (cur.tier[0][b] == 1) has_ws = true;
+                if (cur.tier[0][b] == 2) has_cold = true;
+            }
+            if (has_hot && has_ws && has_cold) saw_all_tiers = true;
+
+            auto push = [&](const State& nxt) {
+                check_invariants(nxt);
+                if (vis.size() < 4000 && vis.insert(nxt).second) {
+                    q.push(nxt);
+                }
+            };
+
+            // Append new block to seq 0 in Hot tier.
+            if (cur.next_pid < kBlks) {
+                for (int b = 0; b < kBlks; ++b) {
+                    if (cur.tier[0][b] == -1) {
+                        State nxt = cur;
+                        const int8_t pid = static_cast<int8_t>(nxt.next_pid++);
+                        nxt.tier[0][b] = 0;
+                        nxt.phys[0][b] = pid;
+                        nxt.ref[pid] = 1;
+                        push(nxt);
+                        break;
+                    }
+                }
+            }
+            // Demote Hot -> Cold or Promote Cold <-> WS for seq 0.
+            for (int b = 0; b < kBlks; ++b) {
+                if (cur.tier[0][b] == 0) {
+                    State nxt = cur;
+                    nxt.tier[0][b] = 2; // demote to cold
+                    push(nxt);
+                } else if (cur.tier[0][b] == 2) {
+                    State nxt = cur;
+                    nxt.tier[0][b] = 1; // fetch into WS
+                    push(nxt);
+                } else if (cur.tier[0][b] == 1) {
+                    State nxt = cur;
+                    nxt.tier[0][b] = 2; // evict WS -> cold
+                    push(nxt);
+                }
+            }
+            // CoW fork seq 0 -> seq 1.
+            bool seq1_empty = (cur.tier[1][0] == -1 && cur.tier[1][1] == -1 && cur.tier[1][2] == -1);
+            if (seq1_empty && cur.tier[0][0] != -1) {
+                State nxt = cur;
+                for (int b = 0; b < kBlks; ++b) {
+                    if (nxt.phys[0][b] >= 0) {
+                        nxt.tier[1][b] = nxt.tier[0][b];
+                        nxt.phys[1][b] = nxt.phys[0][b];
+                        nxt.ref[nxt.phys[0][b]]++;
+                    }
+                }
+                push(nxt);
+            }
+            // Drop seq 1 (CoW release).
+            if (!seq1_empty) {
+                State nxt = cur;
+                for (int b = 0; b < kBlks; ++b) {
+                    if (nxt.phys[1][b] >= 0) {
+                        nxt.ref[nxt.phys[1][b]]--;
+                        nxt.phys[1][b] = -1;
+                        nxt.tier[1][b] = -1;
+                    }
+                }
+                push(nxt);
+            }
+        }
+        CHECK(saw_cow_share);
+        CHECK(saw_all_tiers);
+    }
+
+    // 2. Formal soundness check (I2): 2-level hierarchical min-max box upper bounds
+    //    UB_L1(q) >= UB_L2(q) >= max_t dot(q, k_t) with ZERO false negatives across 2000 random queries.
+    {
+        std::mt19937 rng(20261227u);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        constexpr size_t kDim = 64;
+        constexpr size_t kLeafVecs = 16;
+        constexpr size_t kLeaves = 16;
+
+        std::vector<phollama::VkvMinMaxBox> leaves;
+        std::vector<std::vector<float>> all_vecs(kLeaves, std::vector<float>(kLeafVecs * kDim));
+        for (size_t l = 0; l < kLeaves; ++l) {
+            for (float& v : all_vecs[l]) v = nd(rng);
+            leaves.push_back(phollama::VkvMinMaxBox::from_vectors(all_vecs[l].data(), kLeafVecs, kDim));
+        }
+        auto super = phollama::VkvMinMaxBox::merge(leaves.data(), leaves.size(), kDim);
+
+        std::vector<float> q(kDim);
+        for (int trial = 0; trial < 2000; ++trial) {
+            for (float& v : q) v = nd(rng);
+            const float ub_l1 = super.upper_bound(q.data(), kDim);
+            for (size_t l = 0; l < kLeaves; ++l) {
+                const float ub_l2 = leaves[l].upper_bound(q.data(), kDim);
+                CHECK(ub_l1 + 1e-3f >= ub_l2);
+                for (size_t t = 0; t < kLeafVecs; ++t) {
+                    float dot = 0.0f;
+                    for (size_t d = 0; d < kDim; ++d) dot += q[d] * all_vecs[l][t * kDim + d];
+                    CHECK(ub_l2 + 1e-3f >= dot);
+                    CHECK(ub_l1 + 1e-3f >= dot);
+                }
+            }
+        }
+    }
+
+    // 3. Hadamard transform self-inverse + Q8_0 / Q4_0 round-trip accuracy.
+    {
+        std::mt19937 rng(42u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        constexpr size_t kDim = 128;
+        std::vector<float> x(kDim), y(kDim);
+        for (size_t i = 0; i < kDim; ++i) x[i] = y[i] = nd(rng);
+        // Inject an outlier channel to verify Hadamard improves Q4_0 fidelity.
+        x[7] = y[7] = 18.0f;
+        phollama::vkv_walsh_hadamard_inplace(y.data(), kDim);
+        phollama::vkv_walsh_hadamard_inplace(y.data(), kDim);
+        for (size_t i = 0; i < kDim; ++i) {
+            CHECK(std::fabs(x[i] - y[i]) < 1e-4f);
+        }
+
+        // Q8_0 round-trip
+        std::vector<uint8_t> q8(phollama::vkv_q8_0_row_bytes(kDim));
+        std::vector<float> rt8(kDim);
+        phollama::vkv_quantize_q8_0(x.data(), kDim, q8.data());
+        phollama::vkv_dequantize_q8_0(q8.data(), kDim, rt8.data());
+        float err8 = 0.0f;
+        for (size_t i = 0; i < kDim; ++i) err8 += (x[i] - rt8[i]) * (x[i] - rt8[i]);
+        CHECK(std::sqrt(err8 / kDim) < 0.08f);
+
+        // Hq4_0 vs raw Q4_0 on outlier vector
+        std::vector<uint8_t> q4_raw(phollama::vkv_q4_0_row_bytes(kDim));
+        std::vector<uint8_t> q4_had(phollama::vkv_q4_0_row_bytes(kDim));
+        std::vector<float> rt4_raw(kDim), rt4_had(kDim);
+        phollama::vkv_quantize_q4_0(x.data(), kDim, q4_raw.data());
+        phollama::vkv_dequantize_q4_0(q4_raw.data(), kDim, rt4_raw.data());
+        std::vector<float> xh = x;
+        phollama::vkv_walsh_hadamard_inplace(xh.data(), kDim);
+        phollama::vkv_quantize_q4_0(xh.data(), kDim, q4_had.data());
+        phollama::vkv_dequantize_q4_0(q4_had.data(), kDim, rt4_had.data());
+        phollama::vkv_walsh_hadamard_inplace(rt4_had.data(), kDim);
+        float err_raw = 0.0f, err_had = 0.0f;
+        for (size_t i = 0; i < kDim; ++i) {
+            err_raw += (x[i] - rt4_raw[i]) * (x[i] - rt4_raw[i]);
+            err_had += (x[i] - rt4_had[i]) * (x[i] - rt4_had[i]);
+        }
+        CHECK(err_had < err_raw);
+    }
+
+    // 4. Adaptive Jaccard Working-Set Refresh Tracker (delta-only fetch!).
+    {
+        phollama::VkvWorkingSetTracker tr(0.80f, 8);
+        auto d0 = tr.plan_refresh(0, 0, {1, 2, 3, 4, 5}, 16);
+        CHECK(d0.action == phollama::VkvRefreshAction::DeltaFetch);
+        CHECK(d0.delta_fetch_ids.size() == 5);
+        // Same set -> ReuseCached (0 NVMe I/O!)
+        auto d1 = tr.plan_refresh(0, 0, {1, 2, 3, 4, 5}, 16);
+        CHECK(d1.action == phollama::VkvRefreshAction::ReuseCached);
+        CHECK(d1.delta_fetch_ids.empty());
+        CHECK(d1.jaccard > 0.99f);
+        // High drift -> DeltaFetch ONLY the missing blocks {6, 7}
+        auto d2 = tr.plan_refresh(0, 0, {1, 2, 3, 6, 7}, 16);
+        CHECK(d2.action == phollama::VkvRefreshAction::DeltaFetch);
+        CHECK(d2.delta_fetch_ids.size() == 2);
+        CHECK(d2.delta_fetch_ids[0] == 6 && d2.delta_fetch_ids[1] == 7);
+        CHECK(d2.evict_ids.size() == 2);
+        CHECK(tr.hits() == 1 && tr.misses() == 2);
+    }
+
+    // 5. NvmeKvStore QSA mode: F_NOCACHE write, QD=16 coalesced read, QSA scoring, CoW fork/drop,
+    //    and persistent manifest reload + mismatch rejection (I4).
+    const std::string vkv_dir = tmp_dir + "/vkv_qsa_test";
+    fs::create_directories(vkv_dir);
+    for (auto qtype : {phollama::VkvQuantType::Hq4_0, phollama::VkvQuantType::Q8_0, phollama::VkvQuantType::AsymQ8K_Q4V}) {
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = vkv_dir;
+        cfg.model_fingerprint = 0xABCD0000ULL + static_cast<uint64_t>(qtype);
+        cfg.n_layers = 2;
+        cfg.n_head_kv = 2;
+        cfg.head_dim_k = 64;
+        cfg.head_dim_v = 64;
+        cfg.block_tokens = 4;
+        cfg.idx_dim = 64;
+        cfg.quant = qtype;
+        cfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        cfg.hadamard_enabled = true;
+        cfg.persistent = true;
+        cfg.check_disk_guard = false;
+
+        std::mt19937 rng(100u + static_cast<uint32_t>(qtype));
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<std::vector<float>> ref_k(12), ref_v(12);
+        std::vector<float> needle_key(64, 0.0f);
+        needle_key[3] = 5.0f;
+        needle_key[19] = -4.0f;
+        std::vector<uint64_t> pids;
+
+        {
+            phollama::NvmeKvStore store(cfg);
+            std::string err;
+            CHECK(store.open(&err));
+            for (int b = 0; b < 12; ++b) {
+                ref_k[b].resize(2 * 4 * 64);
+                ref_v[b].resize(2 * 4 * 64);
+                for (float& x : ref_k[b]) x = nd(rng);
+                for (float& x : ref_v[b]) x = nd(rng);
+                std::vector<float> ikey(64);
+                for (float& x : ikey) x = nd(rng) * 0.2f;
+                if (b == 7) ikey = needle_key; // planted needle block!
+                uint64_t pid = 0;
+                CHECK(store.append_block_f32(0, 0, b * 4, 4, ref_k[b].data(), ref_v[b].data(), ikey.data(), nullptr, &pid));
+                pids.push_back(pid);
+            }
+            CHECK(store.sequence_block_count(0, 0) == 12);
+
+            // QSA pooled-key streaming score must recover planted block 7 as top-1!
+            std::vector<uint64_t> top_ids;
+            std::vector<float> top_sc;
+            CHECK(store.score_qsa_index(0, 0, needle_key.data(), 1, 1, 12, 3, top_ids, top_sc));
+            CHECK(top_ids.size() == 3);
+            CHECK(top_ids[0] == pids[7]);
+
+            // CoW fork seq 0 -> seq 1 (0 disk writes, shared refcounts).
+            CHECK(store.fork_sequence(0, 1));
+            CHECK(store.sequence_block_count(1, 0) == 12);
+            store.drop_sequence(0);
+            // Blocks must still be readable via seq 1!
+            std::vector<phollama::VkvDecodedBlock> decoded;
+            CHECK(store.read_blocks_f32({pids[0], pids[7], pids[11]}, decoded));
+            CHECK(decoded.size() == 3);
+            CHECK(decoded[1].physical_id == pids[7]);
+            // Verify cosine similarity of round-tripped K and V.
+            auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double dot = 0, na = 0, nb = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dot += a[i] * b[i];
+                    na += a[i] * a[i];
+                    nb += b[i] * b[i];
+                }
+                return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+            };
+            const float min_cos = (qtype == phollama::VkvQuantType::Q8_0) ? 0.999f : 0.96f;
+            CHECK(cos_sim(decoded[1].k_f32, ref_k[7]) > min_cos);
+            CHECK(cos_sim(decoded[1].v_f32, ref_v[7]) > min_cos);
+
+            const auto st = store.stats();
+            CHECK(st.cow_forks == 1);
+            CHECK(st.cow_freed_blocks == 0);
+            CHECK(st.pread_blocks == 3);
+            store.close();
+        }
+
+        // Reload persistent manifest and verify seq 1 survived restart.
+        {
+            phollama::NvmeKvStore store2(cfg);
+            CHECK(store2.open());
+            CHECK(store2.sequence_block_count(1, 0) == 12);
+            CHECK(store2.sequence_block_count(0, 0) == 0);
+            store2.truncate_sequence(1, 19); // keep blocks ending <= pos 19 (5 blocks: 0..4)
+            CHECK(store2.sequence_block_count(1, 0) == 5);
+            store2.drop_sequence(1);
+            CHECK(store2.stats().cow_freed_blocks == 12);
+            store2.close();
+        }
+    }
+
+    // 6. NvmeKvStore HierarchicalBox mode: 2-level pruning recovers planted needle block
+    //    while pruning most cold superboxes.
+    {
+        const std::string box_dir = tmp_dir + "/vkv_box_test";
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = box_dir;
+        cfg.model_fingerprint = 0xBEEF1234ULL;
+        cfg.n_layers = 1;
+        cfg.n_head_kv = 2;
+        cfg.head_dim_k = 32;
+        cfg.head_dim_v = 32;
+        cfg.block_tokens = 16;
+        cfg.superbox_fanout = 4; // 64 tokens per superbox
+        cfg.quant = phollama::VkvQuantType::Hq4_0;
+        cfg.index_kind = phollama::VkvIndexKind::HierarchicalBox;
+        cfg.check_disk_guard = false;
+        cfg.persistent = true;
+
+        std::mt19937 rng(777u);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> needle_vec(32, 0.0f);
+        needle_vec[5] = 10.0f;
+        needle_vec[11] = -9.0f;
+        uint64_t target_pid = 0;
+
+        {
+            phollama::NvmeKvStore store(cfg);
+            CHECK(store.open());
+            for (int b = 0; b < 40; ++b) { // 10 superboxes
+                std::vector<float> kb(2 * 16 * 32), vb(2 * 16 * 32);
+                for (float& x : kb) x = nd(rng);
+                for (float& x : vb) x = nd(rng);
+                if (b == 27) {
+                    // Plant needle in group 1, token 9 of block 27.
+                    std::memcpy(kb.data() + (1 * 16 + 9) * 32, needle_vec.data(), 32 * sizeof(float));
+                }
+                uint64_t pid = 0;
+                CHECK(store.append_block_f32(0, 0, b * 16, 16, kb.data(), vb.data(), nullptr, nullptr, &pid));
+                if (b == 27) target_pid = pid;
+            }
+            std::vector<uint64_t> cands;
+            CHECK(store.query_hierarchical_box(0, 0, 1, needle_vec.data(), 1, 2, 4, cands));
+            CHECK(!cands.empty());
+            CHECK(std::find(cands.begin(), cands.end(), target_pid) != cands.end());
+            const auto st = store.stats();
+            CHECK(st.l1_boxes_scanned == 10);
+            CHECK(st.l2_boxes_pruned > 0);
+            store.close();
+        }
+        // Reopen persistent box store and verify L1 superboxes rebuilt cleanly.
+        {
+            phollama::NvmeKvStore store2(cfg);
+            CHECK(store2.open());
+            std::vector<uint64_t> cands;
+            CHECK(store2.query_hierarchical_box(0, 0, 1, needle_vec.data(), 1, 2, 4, cands));
+            CHECK(std::find(cands.begin(), cands.end(), target_pid) != cands.end());
+            store2.close();
+        }
+    }
+
+    // 7. Phase 3: Reversible KVzip (F5 extension) + 2-level hierarchical box recall + 'PHVK' footer.
+    {
+        auto put_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            const auto* p = reinterpret_cast<const uint8_t*>(&v);
+            b.insert(b.end(), p, p + 4);
+        };
+        auto put_i32 = [](std::vector<uint8_t>& b, int32_t v) {
+            const auto* p = reinterpret_cast<const uint8_t*>(&v);
+            b.insert(b.end(), p, p + 4);
+        };
+        auto put_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+            const auto* p = reinterpret_cast<const uint8_t*>(&v);
+            b.insert(b.end(), p, p + 8);
+        };
+
+        // Build a synthetic F32 llama_state_seq blob: 4 layers, 2 KV heads, head_dim=16, 96 tokens.
+        constexpr uint32_t kLayers = 4;
+        constexpr uint32_t kHeadKv = 2;
+        constexpr uint32_t kDim = 16;
+        constexpr uint32_t kRowElems = kHeadKv * kDim;
+        constexpr uint32_t kTokens = 96;
+        constexpr uint32_t kNeedlePos = 37;
+        std::mt19937 rng(314159u);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<float> needle_q(kDim, 0.0f);
+        needle_q[2] = 9.0f;
+        needle_q[9] = -8.0f;
+
+        std::vector<uint8_t> full_blob;
+        put_u32(full_blob, 0xaf143cd8u); // kSeqStateMagic
+        put_i32(full_blob, 0);           // outer_seq_id
+        put_u32(full_blob, 1u);          // n_stream
+        put_u32(full_blob, kTokens);
+        for (uint32_t t = 0; t < kTokens; ++t) {
+            put_i32(full_blob, static_cast<int32_t>(t));
+            put_u32(full_blob, 1u);
+            put_i32(full_blob, 0);
+        }
+        put_u32(full_blob, 0u); // v_trans = 0
+        put_u32(full_blob, kLayers);
+        put_u32(full_blob, 0u); // n_rot_k
+        put_u32(full_blob, 0u); // n_rot_v
+        const uint64_t row_bytes = kRowElems * sizeof(float);
+        for (uint32_t il = 0; il < kLayers; ++il) {
+            put_i32(full_blob, 0); // GGML_TYPE_F32
+            put_u64(full_blob, row_bytes);
+            for (uint32_t t = 0; t < kTokens; ++t) {
+                std::vector<float> row(kRowElems);
+                for (float& x : row) x = nd(rng);
+                if (t == kNeedlePos && il == 2) {
+                    // Plant strong needle in layer 2, kv_group 1 at pos 37.
+                    std::memcpy(row.data() + kDim, needle_q.data(), kDim * sizeof(float));
+                }
+                const auto* p = reinterpret_cast<const uint8_t*>(row.data());
+                full_blob.insert(full_blob.end(), p, p + row_bytes);
+            }
+        }
+        for (uint32_t il = 0; il < kLayers; ++il) {
+            put_i32(full_blob, 0); // GGML_TYPE_F32
+            put_u64(full_blob, row_bytes);
+            for (uint32_t t = 0; t < kTokens; ++t) {
+                std::vector<float> row(kRowElems, 0.1f * static_cast<float>(t));
+                const auto* p = reinterpret_cast<const uint8_t*>(row.data());
+                full_blob.insert(full_blob.end(), p, p + row_bytes);
+            }
+        }
+
+        // Low score for needle position so destructive KVzip evicts it into the cold NVMe tier!
+        std::vector<double> ext_scores(kTokens, 1.0);
+        for (uint32_t t = 30; t < 45; ++t) ext_scores[t] = -10.0;
+
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = tmp_dir + "/vkv_kvzip_test";
+        cfg.model_fingerprint = 0xCAFE5566ULL;
+        cfg.n_layers = kLayers;
+        cfg.n_head_kv = kHeadKv;
+        cfg.head_dim_k = kDim;
+        cfg.head_dim_v = kDim;
+        cfg.block_tokens = 16;
+        cfg.superbox_fanout = 2;
+        cfg.quant = phollama::VkvQuantType::Q8_0;
+        cfg.index_kind = phollama::VkvIndexKind::HierarchicalBox;
+        cfg.check_disk_guard = false;
+        cfg.persistent = true;
+
+        phollama::NvmeKvStore store(cfg);
+        CHECK(store.open());
+
+        std::vector<uint8_t> comp_blob;
+        phollama::KvzipBlobStats kst{};
+        CHECK(phollama::compress_llama_seq_state_kvzip_tiered(
+            full_blob, kTokens, 0.40f, {}, comp_blob, &store, 7u, &kst, 4u, 8u, &ext_scores));
+        CHECK(kst.kept_cells < kst.original_cells);
+        CHECK(kst.demoted_cells == (kst.original_cells - kst.kept_cells));
+        CHECK(kst.demoted_blocks > 0);
+
+        // 'PHVK' footer round-trip check.
+        const auto wrapped = phollama::encode_kvzip_vkv_footer(comp_blob, 7u, kst.demoted_blocks);
+        std::vector<uint8_t> unwrapped;
+        uint32_t out_seq = 0, out_blks = 0;
+        bool has_vkv = false;
+        CHECK(phollama::decode_kvzip_vkv_footer(wrapped, unwrapped, out_seq, out_blks, has_vkv));
+        CHECK(has_vkv && out_seq == 7u && out_blks == kst.demoted_blocks);
+        CHECK(unwrapped == comp_blob);
+
+        // Recall evicted needle via 2-level hierarchical box index and merge disjointly (Invariant I1).
+        phollama::VkvQueryGroup qg;
+        qg.layer = 2;
+        qg.kv_group = 1;
+        qg.n_q = 1;
+        qg.q_vecs = needle_q;
+
+        std::vector<uint8_t> merged_blob;
+        phollama::KvzipRecallStats rst{};
+        CHECK(phollama::recall_cold_kv_blocks_for_query(
+            comp_blob, store, 7u, {qg}, 2, 2, 12, merged_blob, &rst));
+        CHECK(rst.recalled_cells > 0);
+        CHECK(rst.elapsed_us < 200000u); // well under 200 ms
+
+        // Parse merged blob header and verify strictly increasing unique positions containing kNeedlePos!
+        uint32_t m_cells = 0;
+        std::memcpy(&m_cells, merged_blob.data() + 12, 4);
+        CHECK(m_cells > kst.kept_cells);
+        bool found_needle = false;
+        int32_t prev_pos = -1;
+        size_t off = 16;
+        for (uint32_t i = 0; i < m_cells; ++i) {
+            int32_t p = 0;
+            std::memcpy(&p, merged_blob.data() + off, 4);
+            off += 12; // pos + n_seq + seq_id
+            CHECK(p > prev_pos); // Invariant I1: strictly unique and sorted
+            prev_pos = p;
+            if (static_cast<uint32_t>(p) == kNeedlePos) found_needle = true;
+        }
+        CHECK(found_needle);
+        store.close();
+    }
+
+    std::cout << "  [NvmeVkv] PASS\n";
+}

@@ -12,6 +12,7 @@
 #include "phollama/imatrix.hpp"
 #include "phollama/json.hpp"
 #include "phollama/kv_disk_cache.hpp"
+#include "phollama/nvme_kv_store.hpp"
 #include "phollama/llama_engine.hpp"
 #include "phollama/mcp.hpp"
 #include "phollama/mcp_server.hpp"
@@ -12243,6 +12244,7 @@ void test_uma_dense_gpu_budget_exact(const std::string& tmp_dir) {
 #include "test_f4_f5_f6_f7_f9.inc"
 #include "test_cuda_moe_and_flags.inc"
 #include "test_kv_streaming_grow_hadamard.inc"
+#include "test_nvme_vkv.inc"
 #include "test_imatrix_mixed_quant.inc"
 #include "test_vision_scheduler_safetensors.inc"
 #include "test_desktop_storage_dist.inc"
@@ -14438,6 +14440,7 @@ int main(int argc, char** argv) {
     run_all_f4_f5_f6_f7_f9_tests(tmp_dir);
     run_all_cuda_moe_and_flags_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_kv_streaming_grow_hadamard_tests(tmp_dir, argc >= 2 ? argv[1] : "");
+    run_all_nvme_vkv_tests(tmp_dir);
     run_all_imatrix_mixed_quant_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_vision_scheduler_safetensors_tests(tmp_dir, argc >= 2 ? argv[1] : "");
     run_all_desktop_storage_dist_tests(tmp_dir, argc >= 2 ? argv[1] : "");

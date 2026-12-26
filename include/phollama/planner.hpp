@@ -54,6 +54,10 @@ struct LaunchPlan {
     uint64_t estimated_kv_vram_bytes = 0;
     uint64_t estimated_kv_host_bytes = 0;
     uint64_t estimated_kv_stage_bytes = 0;
+    std::string kv_virtual_mode = "auto";
+    bool kv_virtual_active = false;
+    uint64_t estimated_vkv_resident_bytes = 0;
+    uint64_t estimated_vkv_nvme_bytes = 0;
 
     FitLevel fit = FitLevel::Tight;
     std::vector<std::string> compatibility_notes;

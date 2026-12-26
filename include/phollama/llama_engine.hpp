@@ -34,6 +34,8 @@ struct mtmd_context;
 namespace phollama {
 class MoeCoactivationTracker;
 class KvSpillStore;
+class NvmeKvStore;
+class VkvWorkingSetTracker;
 
 struct TokenProb {
     int32_t id = 0;
@@ -428,8 +430,17 @@ private:
     mutable std::mutex mtmd_mutex_;
     mutable std::unique_ptr<KvSpillStore> kv_spill_store_;
     mutable std::unique_ptr<MoeCoactivationTracker> coactivation_tracker_;
+    mutable std::unique_ptr<NvmeKvStore> nvme_kv_store_;
+    mutable std::unique_ptr<VkvWorkingSetTracker> vkv_tracker_;
+    struct VkvBridgeState;
+    mutable std::unique_ptr<VkvBridgeState> vkv_bridge_;
     mutable uint64_t kv_spill_writes_ = 0;
     mutable uint64_t kv_spill_reads_ = 0;
+    bool kv_virtual_active_ = false;
+    bool kv_virtual_is_qsa_ = false;
+    mutable uint64_t vkv_recall_events_ = 0;
+    mutable uint64_t vkv_recall_blocks_ = 0;
+    mutable uint64_t vkv_recall_us_ = 0;
 
     std::string chat_template_;
     uint32_t n_slots_ = 1;

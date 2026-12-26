@@ -1,0 +1,388 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace phollama {
+
+enum class VkvQuantType : uint8_t {
+    Hq4_0 = 0,       // Hadamard-rotated block-32 Q4_0 (smallest NVMe footprint and I/O)
+    Q8_0 = 1,        // Block-32 symmetric Q8_0 (highest cold KV fidelity)
+    AsymQ8K_Q4V = 2, // Asymmetric: Q8_0 keys + Q4_0 values (with Hadamard option)
+};
+
+enum class VkvIndexKind : uint8_t {
+    QsaPooledKey = 0,    // Hybrid indexer pooled keys (e.g., Qwen4 QSA 4-token blocks)
+    HierarchicalBox = 1, // 2-level exact min-max bounding box (L1 256-tok -> L2 16-tok)
+};
+
+const char* vkv_quant_name(VkvQuantType q);
+bool parse_vkv_quant_type(const std::string& s, VkvQuantType& out);
+
+struct VkvStoreConfig {
+    std::string dir;
+    uint64_t model_fingerprint = 0;
+    uint64_t max_bytes = 16ULL << 30; // 16 GiB default cap
+    uint32_t n_layers = 0;
+    uint32_t n_head_kv = 0;
+    uint32_t head_dim_k = 0;
+    uint32_t head_dim_v = 0;
+    uint32_t block_tokens = 4; // 4 for Qwen4 QSA, 16 for generic box index
+    uint32_t idx_dim = 0;      // Pooled indexer key dim (QsaPooledKey mode)
+    uint32_t superbox_fanout = 16; // 16 leaf boxes per L1 superbox (16 * 16 = 256 tokens)
+    VkvQuantType quant = VkvQuantType::Hq4_0;
+    VkvIndexKind index_kind = VkvIndexKind::QsaPooledKey;
+    bool hadamard_enabled = true;
+    bool persistent = false;       // Keep files across close and load/save .kvman
+    bool check_disk_guard = true;  // Gate writes via DiskCacheGuard
+    uint32_t io_queue_depth = 16;  // Parallel pread workers on macOS/POSIX
+};
+
+struct VkvStoreStats {
+    uint64_t total_physical_blocks = 0;
+    uint64_t free_physical_blocks = 0;
+    uint64_t total_kv_bytes = 0;
+    uint64_t total_idx_bytes = 0;
+    uint64_t disk_bytes = 0;
+    uint64_t pwrite_ops = 0;
+    uint64_t pread_ops = 0;
+    uint64_t pread_blocks = 0;
+    uint64_t pread_us = 0;
+    uint64_t pwrite_us = 0;
+    uint64_t cow_forks = 0;
+    uint64_t cow_freed_blocks = 0;
+    uint64_t refresh_hits = 0;
+    uint64_t refresh_misses = 0;
+    uint64_t l1_boxes_scanned = 0;
+    uint64_t l2_boxes_scanned = 0;
+    uint64_t l2_boxes_pruned = 0;
+    uint64_t guard_blocked_writes = 0;
+};
+
+struct VkvBlockMeta {
+    uint64_t physical_id = 0;
+    int32_t start_pos = 0;
+    uint32_t n_valid = 0;
+    uint32_t layer = 0;
+    std::vector<int32_t> token_pos; // Optional exact token positions (size n_valid)
+};
+
+// Encoded IEEE-754 float16 helpers (no external dependencies).
+uint16_t vkv_f32_to_f16(float f);
+float vkv_f16_to_f32(uint16_t h);
+
+// In-place orthonormal Walsh-Hadamard transform on power-of-two length vector.
+// Self-inverse: applying twice recovers the original vector up to fp32 rounding.
+void vkv_walsh_hadamard_inplace(float* x, size_t n);
+
+// Block-32 Q8_0 (34 bytes per 32 floats) & Q4_0 (18 bytes per 32 floats) matching GGML layouts.
+size_t vkv_q8_0_row_bytes(size_t dim);
+size_t vkv_q4_0_row_bytes(size_t dim);
+size_t vkv_quant_row_bytes(VkvQuantType q, bool is_v, size_t dim);
+
+void vkv_quantize_q8_0(const float* src, size_t n, uint8_t* dst);
+void vkv_dequantize_q8_0(const uint8_t* src, size_t n, float* dst);
+void vkv_quantize_q4_0(const float* src, size_t n, uint8_t* dst);
+void vkv_dequantize_q4_0(const uint8_t* src, size_t n, float* dst);
+
+// Exact per-block min-max bounding box for sound RoPE-exact upper-bound pruning.
+// For any vector k_t in the block and any query q:
+//   dot(q, k_t) <= scale * (dot(max(q, 0), bmax) + dot(min(q, 0), bmin))
+struct VkvMinMaxBox {
+    uint16_t scale_f16 = 0;
+    std::vector<int8_t> bmin; // size = dim
+    std::vector<int8_t> bmax; // size = dim
+
+    float upper_bound(const float* q, size_t dim) const;
+    static VkvMinMaxBox from_vectors(const float* vecs, size_t n_vecs, size_t dim);
+    static VkvMinMaxBox merge(const VkvMinMaxBox* boxes, size_t n_boxes, size_t dim);
+};
+
+// Decoded block payload returned from coalesced Direct-I/O reads.
+struct VkvDecodedBlock {
+    uint64_t physical_id = 0;
+    uint32_t layer = 0;
+    int32_t start_pos = 0;
+    uint32_t n_valid = 0;
+    // Row-major [n_head_kv * block_tokens, head_dim] float32 (or raw bytes when requested).
+    std::vector<float> k_f32;
+    std::vector<float> v_f32;
+    std::vector<int32_t> token_pos;
+};
+
+// Raw encoded block payload for zero-requantization storage paths.
+struct VkvRawBlock {
+    uint64_t physical_id = 0;
+    uint32_t layer = 0;
+    int32_t start_pos = 0;
+    uint32_t n_valid = 0;
+    std::vector<uint8_t> k_bytes;
+    std::vector<uint8_t> v_bytes;
+    std::vector<int32_t> token_pos;
+};
+
+// Adaptive working-set refresh tracker using Jaccard overlap of selected block IDs.
+enum class VkvRefreshAction : uint8_t {
+    ReuseCached = 0, // Overlap >= threshold and age < max_age: zero NVMe I/O
+    DeltaFetch = 1,  // Fetch only blocks missing from resident working set
+};
+
+struct VkvRefreshDecision {
+    VkvRefreshAction action = VkvRefreshAction::ReuseCached;
+    float jaccard = 1.0f;
+    std::vector<uint64_t> delta_fetch_ids;  // Logical or physical IDs to read from NVMe
+    std::vector<uint64_t> evict_ids;        // Resident IDs to evict to make room
+};
+
+class VkvWorkingSetTracker {
+public:
+    VkvWorkingSetTracker(float jaccard_threshold = 0.85f, uint32_t max_age_steps = 64);
+
+    void set_params(float jaccard_threshold, uint32_t max_age_steps);
+
+    VkvRefreshDecision plan_refresh(uint32_t seq_id,
+                                    uint32_t layer,
+                                    const std::vector<uint64_t>& selected_ids,
+                                    size_t max_resident_blocks);
+
+    void reset_sequence(uint32_t seq_id);
+    void reset_all();
+
+    size_t resident_count(uint32_t seq_id, uint32_t layer) const;
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+
+private:
+    struct SlotState {
+        std::vector<uint64_t> resident_sorted;
+        uint32_t age = 0;
+        bool initialized = false;
+    };
+
+    static uint64_t make_key(uint32_t seq_id, uint32_t layer) {
+        return (static_cast<uint64_t>(seq_id) << 32) | static_cast<uint64_t>(layer);
+    }
+
+    float jaccard_threshold_ = 0.85f;
+    uint32_t max_age_steps_ = 64;
+    std::unordered_map<uint64_t, SlotState> slots_;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+};
+
+// Cross-platform 4 KiB-aligned Direct-I/O NVMe Block KV Store ("PHVK0001").
+// Supports CoW refcounting for seq_cp branching, persistent manifest reload,
+// QSA pooled-key streaming scoring, and 2-level hierarchical min-max box pruning.
+class NvmeKvStore {
+public:
+    explicit NvmeKvStore(const VkvStoreConfig& cfg);
+    ~NvmeKvStore();
+
+    NvmeKvStore(const NvmeKvStore&) = delete;
+    NvmeKvStore& operator=(const NvmeKvStore&) = delete;
+
+    // Open (or create) store files. When cfg.persistent is true, reloads matching .kvman.
+    // Returns false on guard refusal, I/O error, or incompatible existing manifest.
+    bool open(std::string* err_out = nullptr);
+    void close();
+    bool is_open() const { return is_open_; }
+
+    const VkvStoreConfig& config() const { return cfg_; }
+    VkvStoreStats stats() const;
+    std::string blk_path() const { return blk_path_; }
+    std::string idx_path() const { return idx_path_; }
+    std::string man_path() const { return man_path_; }
+
+    // Append one cold block of [n_head_kv, block_tokens, head_dim] float32 K and V.
+    // When cfg.index_kind == QsaPooledKey, `pooled_idx_key` must have length cfg.idx_dim.
+    // When cfg.index_kind == HierarchicalBox, L2/L1 min-max boxes are computed automatically
+    // from the unrotated/rotated K vectors provided (matching query space).
+    bool append_block_f32(uint32_t seq_id,
+                          uint32_t layer,
+                          int32_t start_pos,
+                          uint32_t n_valid,
+                          const float* k_f32,
+                          const float* v_f32,
+                          const float* pooled_idx_key,
+                          const int32_t* token_pos,
+                          uint64_t* out_phys_id = nullptr);
+
+    // Append one cold block using pre-quantized bytes (zero requantization path).
+    // If `box_keys_f32` is provided in HierarchicalBox mode, exact bounding boxes are computed from it.
+    bool append_block_raw(uint32_t seq_id,
+                          uint32_t layer,
+                          int32_t start_pos,
+                          uint32_t n_valid,
+                          const void* k_bytes,
+                          size_t k_nbytes,
+                          const void* v_bytes,
+                          size_t v_nbytes,
+                          const float* pooled_idx_key,
+                          const float* box_keys_f32,
+                          const int32_t* token_pos,
+                          uint64_t* out_phys_id = nullptr);
+
+    // CoW sequence lifecycle (I3: refcounts never leak or underflow).
+    // fork_sequence increments refcounts for every block mapped to src with zero disk writes.
+    bool fork_sequence(uint32_t src_seq_id, uint32_t dst_seq_id);
+    void truncate_sequence(uint32_t seq_id, int32_t max_keep_pos_inclusive);
+    void drop_sequence(uint32_t seq_id);
+    void clear_all();
+
+    // Query sequence logical block inventory.
+    size_t sequence_block_count(uint32_t seq_id, uint32_t layer) const;
+    std::vector<uint64_t> sequence_physical_blocks(uint32_t seq_id, uint32_t layer) const;
+    bool get_block_meta(uint64_t physical_id, VkvBlockMeta& out) const;
+
+    // Coalesced QD=16 Direct-I/O reads (sorts, coalesces contiguous runs bridging gaps <= 2).
+    bool read_blocks_f32(const std::vector<uint64_t>& physical_ids,
+                         std::vector<VkvDecodedBlock>& out_blocks);
+    bool read_blocks_raw(const std::vector<uint64_t>& physical_ids,
+                         std::vector<VkvRawBlock>& out_blocks);
+
+    // Upper Layer 1: Stream QSA pooled indexer keys from .kvidx (0 MiB permanent host RAM)
+    // and return top_k physical block IDs scored by sum_h max(0, q_h . k_b) / sqrt(idx_dim).
+    bool score_qsa_index(uint32_t seq_id,
+                         uint32_t layer,
+                         const float* q_idx,       // [n_tokens, n_idx_heads, idx_dim]
+                         uint32_t n_idx_heads,
+                         uint32_t n_tokens,
+                         uint32_t n_complete_blocks,
+                         uint32_t top_k_blocks,
+                         std::vector<uint64_t>& out_phys_ids,
+                         std::vector<float>& out_scores);
+
+    // Read dequantized pooled indexer keys ([physical_ids.size() * idx_dim]) from .kvidx.
+    bool read_qsa_pooled_keys(const std::vector<uint64_t>& physical_ids,
+                              std::vector<float>& out_flat_f32) const;
+
+    // Upper Layer 2: 2-level hierarchical min-max box pruning over cold blocks.
+    // Stage 1 scans in-RAM L1 coarse superboxes (256 tokens default).
+    // Stage 2 coalesced-preads only surviving L2 leaf boxes (16 tokens) from .kvidx.
+    // Returns top candidate leaf physical block IDs across the union of `n_q` query vectors.
+    bool query_hierarchical_box(uint32_t seq_id,
+                                uint32_t layer,
+                                uint32_t kv_group,
+                                const float* q_vecs,  // [n_q, head_dim_k]
+                                uint32_t n_q,
+                                uint32_t top_superboxes,
+                                uint32_t top_leaf_boxes,
+                                std::vector<uint64_t>& out_phys_ids);
+
+    // Persist/reload CoW manifest atomically (.tmp -> fsync -> rename).
+    bool persist_manifest(std::string* err_out = nullptr) const;
+    bool load_manifest(std::string* err_out = nullptr);
+
+    // Record external refresh metrics (from VkvWorkingSetTracker) into store stats.
+    void record_refresh_result(bool is_hit);
+
+private:
+    struct PhysBlockRecord {
+        uint64_t physical_id = 0;
+        uint32_t refcount = 0;
+        uint32_t layer = 0;
+        int32_t start_pos = 0;
+        uint32_t n_valid = 0;
+        uint64_t blk_offset = 0; // Byte offset in .kvblk (4 KiB aligned)
+        uint64_t idx_offset = 0; // Byte offset in .kvidx
+        std::vector<int32_t> token_pos;
+        bool alive = false;
+    };
+
+    struct SuperBoxEntry {
+        uint32_t layer = 0;
+        uint32_t kv_group = 0;
+        std::vector<uint64_t> leaf_phys_ids; // up to superbox_fanout
+        VkvMinMaxBox box;                    // Sound envelope over all leaf boxes
+    };
+
+    struct LayerSeqKey {
+        uint32_t seq_id = 0;
+        uint32_t layer = 0;
+        bool operator==(const LayerSeqKey& o) const { return seq_id == o.seq_id && layer == o.layer; }
+    };
+    struct LayerSeqKeyHash {
+        size_t operator()(const LayerSeqKey& k) const {
+            return std::hash<uint64_t>{}((static_cast<uint64_t>(k.seq_id) << 32) | k.layer);
+        }
+    };
+
+    struct BoxGroupKey {
+        uint32_t seq_id = 0;
+        uint32_t layer = 0;
+        uint32_t kv_group = 0;
+        bool operator==(const BoxGroupKey& o) const {
+            return seq_id == o.seq_id && layer == o.layer && kv_group == o.kv_group;
+        }
+    };
+    struct BoxGroupKeyHash {
+        size_t operator()(const BoxGroupKey& k) const {
+            uint64_t h = static_cast<uint64_t>(k.seq_id) * 1099511628211ULL;
+            h = (h ^ k.layer) * 1099511628211ULL;
+            h = (h ^ k.kv_group) * 1099511628211ULL;
+            return static_cast<size_t>(h);
+        }
+    };
+
+    bool write_block_record_locked(uint32_t seq_id,
+                                   uint32_t layer,
+                                   int32_t start_pos,
+                                   uint32_t n_valid,
+                                   const uint8_t* k_data,
+                                   size_t k_nbytes,
+                                   const uint8_t* v_data,
+                                   size_t v_nbytes,
+                                   const float* pooled_idx_key,
+                                   const float* box_keys_f32,
+                                   const int32_t* token_pos,
+                                   uint64_t* out_phys_id);
+    bool pread_exact_locked(int fd, void* dst, size_t nbytes, uint64_t offset) const;
+    bool pwrite_exact_locked(int fd, const void* src, size_t nbytes, uint64_t offset) const;
+    bool read_coalesced_bytes_locked(const std::vector<std::pair<uint64_t, uint64_t>>& runs_off_len,
+                                     std::vector<std::vector<uint8_t>>& out_bufs) const;
+    void release_phys_locked(uint64_t phys_id);
+    void rebuild_superboxes_locked(uint32_t seq_id, uint32_t layer);
+    bool decode_payload_to_f32(const uint8_t* rec_buf,
+                               uint32_t layer,
+                               const PhysBlockRecord& meta,
+                               VkvDecodedBlock& out) const;
+    uint64_t compute_blk_record_bytes() const;
+    uint64_t compute_idx_record_bytes() const;
+    uint64_t allocate_phys_id_locked(uint64_t& out_blk_off, uint64_t& out_idx_off);
+
+    VkvStoreConfig cfg_;
+    std::string blk_path_;
+    std::string idx_path_;
+    std::string man_path_;
+    bool is_open_ = false;
+    uint64_t blk_record_bytes_ = 0; // 4 KiB-aligned size of one .kvblk slot
+    uint64_t idx_record_bytes_ = 0; // size of one .kvidx slot
+    uint64_t k_payload_bytes_ = 0;
+    uint64_t v_payload_bytes_ = 0;
+
+    mutable std::mutex mu_;
+    int blk_fd_ = -1;
+    int idx_fd_ = -1;
+#if defined(_WIN32)
+    void* blk_handle_ = nullptr;
+    void* idx_handle_ = nullptr;
+#endif
+
+    uint64_t next_phys_id_ = 0;
+    std::vector<uint64_t> free_phys_ids_;
+    std::unordered_map<uint64_t, PhysBlockRecord> phys_table_;
+    std::unordered_map<LayerSeqKey, std::vector<uint64_t>, LayerSeqKeyHash> seq_blocks_;
+    std::unordered_map<BoxGroupKey, std::vector<SuperBoxEntry>, BoxGroupKeyHash> superboxes_;
+    std::unordered_map<uint64_t, std::vector<VkvMinMaxBox>> leaf_box_cache_for_rollup_;
+
+    mutable VkvStoreStats stats_;
+};
+
+} // namespace phollama
