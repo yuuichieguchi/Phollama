@@ -1420,10 +1420,12 @@ async function recordWebuiSession({
           const sysM = data.system || {};
           const slots = eng.slots || [];
           const slot0 = slots[0] || {};
-          const phase = String(slot0.phase || 'idle');
+          const rawPhase = String(slot0.phase || 'idle');
+          const loadingActive = Boolean(data.loading && data.loading.active);
+          const phase = loadingActive ? 'loading' : rawPhase;
           const curTps = Number(slot0.current_tok_per_sec || 0);
           const lastTps = Number(eng.last_decode_tps || 0);
-          const live = phase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
+          const live = rawPhase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
           const physGib = Number(sysM.phys_footprint_bytes || 0) / (1024 ** 3);
           const rssGib = Number(sysM.rss_bytes || 0) / (1024 ** 3);
           telemetryState.live_tps = Number(live.toFixed(2));
@@ -3000,7 +3002,10 @@ const setStatusPill = (el, fr, isDone, activeCls) => {
   }
   const tps = fr ? Number(fr.live_tps || 0) : 0;
   const phase = fr ? String(fr.phase || 'idle') : 'idle';
-  if (phase === 'decode' || tps > 0.1) {
+  if (phase === 'loading') {
+    el.textContent = 'LOADING';
+    el.className = 'pill pill-status';
+  } else if (phase === 'decode' || tps > 0.1) {
     el.textContent = tps > 0.1 ? tps.toFixed(1) + ' tok/s' : 'GENERATING';
     el.className = 'pill pill-status ' + activeCls;
   } else if (phase === 'prefill') {
