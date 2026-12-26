@@ -1559,7 +1559,44 @@ bool LlamaEngine::abort_callback_trampoline(void* user_data) {
 
 bool LlamaEngine::prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, void* user_data) {
     auto* pctx = static_cast<PrefillEvalProgressContext*>(user_data);
-    if (!pctx || !pctx->engine || !pctx->active.load(std::memory_order_relaxed) || !t) {
+    if (!pctx || !pctx->engine || !t) {
+        return false;
+    }
+    if (pctx->capture_q && t->op == GGML_OP_ROPE) {
+        const char* name = ggml_get_name(t);
+        if (name && std::strncmp(name, "Qcur-", 5) == 0) {
+            char* endp = nullptr;
+            const long il_l = std::strtol(name + 5, &endp, 10);
+            if (endp != name + 5 && il_l >= 0) {
+                const uint32_t il = static_cast<uint32_t>(il_l);
+                bool wanted = false;
+                for (uint32_t w : pctx->capture_q_wanted_layers) {
+                    if (w == il) { wanted = true; break; }
+                }
+                if (wanted) {
+                    if (ask) return true;
+                    const size_t ne = static_cast<size_t>(ggml_nelements(t));
+                    auto& dst = pctx->captured_q_by_layer[il];
+                    dst.resize(ne);
+                    if (t->type == GGML_TYPE_F32) {
+                        ggml_backend_tensor_get(t, dst.data(), 0, ne * sizeof(float));
+                    } else if (t->type == GGML_TYPE_F16) {
+                        std::vector<ggml_fp16_t> tmp(ne);
+                        ggml_backend_tensor_get(t, tmp.data(), 0, ne * sizeof(ggml_fp16_t));
+                        for (size_t i = 0; i < ne; ++i) dst[i] = ggml_fp16_to_fp32(tmp[i]);
+                    } else if (t->type == GGML_TYPE_BF16) {
+                        std::vector<ggml_bf16_t> tmp(ne);
+                        ggml_backend_tensor_get(t, tmp.data(), 0, ne * sizeof(ggml_bf16_t));
+                        for (size_t i = 0; i < ne; ++i) dst[i] = ggml_bf16_to_fp32(tmp[i]);
+                    } else {
+                        std::fill(dst.begin(), dst.end(), 0.0f);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    if (!pctx->active.load(std::memory_order_relaxed)) {
         return false;
     }
     const char* name = ggml_get_name(t);
@@ -1593,7 +1630,12 @@ bool LlamaEngine::prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, v
 
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
-    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty()) {
+    const std::string vkv_m = ascii_lower(opts_.kv_virtual_mode);
+    const bool long_vkv_ctx =
+        (opts_.context_size >= 32768u) &&
+        ((vkv_m == "on" || vkv_m == "1" || vkv_m == "true") ||
+         (vkv_m != "off" && vkv_m != "0" && vkv_m != "false" && opts_.context_size >= 65536u));
+    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty() && !long_vkv_ctx) {
         std::string auto_draft = resolve_hyper_fast_companion_draft(
             model_path, /*allow_pull=*/opts_.hyper_fast, opts_.verbose);
         if (!auto_draft.empty()) {
@@ -2223,10 +2265,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     };
 
     uint32_t req_rs_seq = compute_req_rs_seq(model_);
-    // When unmasked NextN, DSpark, or external DFlash/DFlash2 device layer-inp embeddings are active,
+    // When unmasked NextN, DSpark, NVMe-VKV, or external DFlash/DFlash2 device layer-inp embeddings are active,
     // keep n_batch bounded to target_batch so every forward pass stays <= 1 ubatch and saves unused logits memory.
     uint32_t logical_batch =
-        (want_dflash_external || want_dspark_native ||
+        (want_dflash_external || want_dspark_native || long_vkv_ctx ||
          (req_rs_seq > 0 && llama_model_n_layer_nextn(model_) > 0))
             ? target_batch
             : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
@@ -2275,7 +2317,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         cp.offload_kqv = gpu_offload;
         cp.op_offload = gpu_offload;
         cp.kv_unified = true;
-        if (partial_cpu_offload && !opts_.kv_streaming) {
+        const std::string vkv_mode_cb = ascii_lower(opts_.kv_virtual_mode);
+        const bool want_vkv_q_cb =
+            !llama_model_is_hybrid(model_) && !llama_model_is_recurrent(model_) &&
+            vkv_mode_cb != "off" && vkv_mode_cb != "0" && vkv_mode_cb != "false" &&
+            ((vkv_mode_cb == "on" || vkv_mode_cb == "1" || vkv_mode_cb == "true") ||
+             (opts_.enable_kvzip_daemon && n_ctx_max_total_ >= 16384u));
+        if ((partial_cpu_offload && !opts_.kv_streaming) || want_vkv_q_cb) {
             cp.cb_eval = &LlamaEngine::prefill_eval_callback_trampoline;
             cp.cb_eval_user_data = &prefill_eval_ctx_;
         }
@@ -3121,6 +3169,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             (ctx_seq > 0) ? ctx_seq : (n_ctx_total_ / n_slots_),
             std::max<uint32_t>(32u, per_slot_ctx));
     }
+    bool vkv_enabled_ctx = false;
     {
         llama_kv_runtime_stats kvs{};
         if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
@@ -3130,9 +3179,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             kv_rot_k_ = kvs.n_rot_k;
             kv_rot_v_ = kvs.n_rot_v;
             kv_grow_events_ = kvs.kv_grow_events;
+            vkv_enabled_ctx = kvs.vkv_enabled;
         }
     }
-    n_batch_ = (draft_is_dflash_family_ || partial_cpu_offload)
+    n_batch_ = (draft_is_dflash_family_ || partial_cpu_offload || vkv_enabled_ctx)
                    ? std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_))
                    : llama_n_batch(ctx_);
     n_layer_ = llama_model_n_layer(model_);
@@ -3530,12 +3580,34 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             const bool want_box_vkv = (!qsa_vkv_on && vkv_mode != "off" && vkv_mode != "0" && vkv_mode != "false" &&
                                        (explicit_on || (opts_.enable_kvzip_daemon && n_ctx_max_total_ >= 16384u)));
             if (qsa_vkv_on || want_box_vkv) {
+                uint32_t meta_hd_k = 0;
+                uint32_t meta_hd_v = 0;
+                if (!qsa_vkv_on) {
+                    char arch_buf[64] = {};
+                    if (llama_model_meta_val_str(model_, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
+                        char key_buf[128] = {};
+                        char val_buf[64] = {};
+                        std::snprintf(key_buf, sizeof(key_buf), "%s.attention.key_length", arch_buf);
+                        if (llama_model_meta_val_str(model_, key_buf, val_buf, sizeof(val_buf)) > 0) {
+                            const unsigned long v = std::strtoul(val_buf, nullptr, 10);
+                            if (v > 0 && v <= 4096ul) meta_hd_k = static_cast<uint32_t>(v);
+                        }
+                        val_buf[0] = '\0';
+                        std::snprintf(key_buf, sizeof(key_buf), "%s.attention.value_length", arch_buf);
+                        if (llama_model_meta_val_str(model_, key_buf, val_buf, sizeof(val_buf)) > 0) {
+                            const unsigned long v = std::strtoul(val_buf, nullptr, 10);
+                            if (v > 0 && v <= 4096ul) meta_hd_v = static_cast<uint32_t>(v);
+                        }
+                    }
+                }
+                const uint32_t fallback_hd =
+                    (n_head_ > 0 && n_embd_ > 0) ? static_cast<uint32_t>(n_embd_ / n_head_) : 64u;
                 const uint32_t hd_k = (qsa_vkv_on && kvs_probe.vkv_head_dim_k > 0)
                                           ? kvs_probe.vkv_head_dim_k
-                                          : ((n_head_ > 0 && n_embd_ > 0) ? static_cast<uint32_t>(n_embd_ / n_head_) : 64u);
+                                          : (meta_hd_k > 0 ? meta_hd_k : fallback_hd);
                 const uint32_t hd_v = (qsa_vkv_on && kvs_probe.vkv_head_dim_v > 0)
                                           ? kvs_probe.vkv_head_dim_v
-                                          : hd_k;
+                                          : (meta_hd_v > 0 ? meta_hd_v : hd_k);
                 const uint32_t n_kv = (qsa_vkv_on && kvs_probe.vkv_n_head_kv > 0)
                                           ? kvs_probe.vkv_n_head_kv
                                           : static_cast<uint32_t>(std::max<int32_t>(1, n_head_kv_));
@@ -3573,6 +3645,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     kv_virtual_is_qsa_ = qsa_vkv_on;
 
                     if (qsa_vkv_on) {
+                        if (kvs_probe.kv_vram_bytes > 0) {
+                            vkv_gpu_bytes_actual_ = static_cast<size_t>(kvs_probe.kv_vram_bytes);
+                        } else {
+                            const size_t phys_cells = static_cast<size_t>(kvs_probe.vkv_ws_cells) +
+                                                      static_cast<size_t>(kvs_probe.vkv_hot_cells) + 1024u;
+                            const size_t row_k = ggml_row_size(static_cast<ggml_type>(effective_type_k_),
+                                                               static_cast<int64_t>(vcfg.n_head_kv) * vcfg.head_dim_k);
+                            const size_t row_v = ggml_row_size(static_cast<ggml_type>(effective_type_v_),
+                                                               static_cast<int64_t>(vcfg.n_head_kv) * vcfg.head_dim_v);
+                            vkv_gpu_bytes_actual_ = phys_cells * static_cast<size_t>(std::max<int32_t>(1, n_layer_)) * (row_k + row_v);
+                        }
                         vkv_bridge_ = std::make_unique<VkvBridgeState>();
                         vkv_bridge_->store = nvme_kv_store_.get();
                         vkv_bridge_->tracker = vkv_tracker_.get();
@@ -3639,8 +3722,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                     q_idx_f32, n_idx_heads, n_tokens, 0u, max_ws_blocks, top_pids, top_sc)) {
                                 return false;
                             }
+                            const size_t max_delta = (n_tokens <= 32u) ? 64u : 96u;
                             auto dec = b->tracker->plan_refresh(
-                                static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer), top_pids, max_ws_blocks);
+                                static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
+                                top_pids, max_ws_blocks, max_delta);
                             const bool is_hit = (dec.action == VkvRefreshAction::ReuseCached);
                             b->store->record_refresh_result(is_hit);
                             if (out_active_slots) *out_active_slots = static_cast<uint32_t>(top_pids.size());
@@ -3654,12 +3739,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             std::lock_guard<std::mutex> lk(b->mu);
                             auto& slot_map = b->slot_phys[skey];
                             if (slot_map.size() < max_ws_blocks) slot_map.assign(max_ws_blocks, UINT64_MAX);
-                            std::unordered_set<uint64_t> want_set(top_pids.begin(), top_pids.end());
                             std::unordered_set<uint64_t> evict_set(dec.evict_ids.begin(), dec.evict_ids.end());
                             std::vector<uint32_t> free_slots;
                             for (uint32_t sl = 0; sl < max_ws_blocks; ++sl) {
-                                if (slot_map[sl] == UINT64_MAX || evict_set.count(slot_map[sl]) != 0 ||
-                                    want_set.count(slot_map[sl]) == 0) {
+                                if (slot_map[sl] == UINT64_MAX || evict_set.count(slot_map[sl]) != 0) {
                                     free_slots.push_back(sl);
                                 }
                             }
@@ -4476,9 +4559,14 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
         snap.disk_kv_list = cached_disk_kv_list_;
     }
     snap.vkv_enabled = kv_virtual_active_;
+    snap.vkv_recall_events = vkv_recall_events_;
+    snap.vkv_recall_blocks = vkv_recall_blocks_;
+    snap.vkv_recall_us = vkv_recall_us_;
     if (nvme_kv_store_) {
         const auto vst = nvme_kv_store_->stats();
-        snap.vkv_gpu_bytes = kv_pool_bytes_;
+        snap.vkv_gpu_bytes = (kv_virtual_is_qsa_ && vkv_gpu_bytes_actual_ > 0)
+                                 ? vkv_gpu_bytes_actual_
+                                 : kv_pool_bytes_;
         snap.vkv_nvme_bytes = vst.disk_bytes;
         snap.vkv_cold_blocks = vst.total_physical_blocks - vst.free_physical_blocks;
         snap.vkv_refresh_hits = vst.refresh_hits;
@@ -7843,6 +7931,8 @@ void LlamaEngine::scheduler_loop() const {
         sl.using_kvzip_prefix = false;
         sl.kvzip_prefix_physical_cells = 0;
         sl.kvzip_prefix_logical_len = 0;
+        sl.pending_vkv_cold_recall = false;
+        sl.vkv_cold_seq_id = 0;
         sl.extra_token_allowance = 0;
         sl.one_shot_banned_token = -1;
         sl.soft_low_entropy_streak = 0;
@@ -9186,10 +9276,6 @@ void LlamaEngine::scheduler_loop() const {
                                                            have_attn_scores ? &attn_scores : nullptr)) {
                     continue;
                 }
-                if (st.demoted_blocks > 0) {
-                    ++vkv_recall_events_;
-                    vkv_recall_blocks_ += st.demoted_blocks;
-                }
                 if (task_cancelled()) {
                     task->compress_result.preempted = true;
                     break;
@@ -9208,6 +9294,9 @@ void LlamaEngine::scheduler_loop() const {
                         if (e.seq_id == seq_id) {
                             e.physical_cells = st.kept_cells;
                             e.is_kvzip_compressed = true;
+                            e.has_vkv_cold = (st.demoted_blocks > 0);
+                            e.vkv_cold_seq_id = vkv_sid;
+                            e.vkv_demoted_blocks = st.demoted_blocks;
                             e.last_used_tick = ++radix_tick_;
                             break;
                         }
@@ -9731,6 +9820,8 @@ void LlamaEngine::scheduler_loop() const {
                 bool best_is_kvzip = false;
                 size_t best_kvzip_phys_cells = 0;
                 size_t best_kvzip_log_len = 0;
+                bool best_kvzip_has_vkv_cold = false;
+                uint32_t best_kvzip_vkv_sid = 0;
 
                 // F7: check explicit Git-style KV branch first.
                 if (opts_.enable_prefix_cache && supports_partial_seq_rm_ &&
@@ -9810,6 +9901,9 @@ void LlamaEngine::scheduler_loop() const {
                             best_same_free_slot = (!slots_[i].req) ? static_cast<int>(i) : -1;
                             best_src_slot_idx = static_cast<int>(i);
                             best_radix_idx = -1;
+                            best_is_kvzip = false;
+                            best_kvzip_has_vkv_cold = false;
+                            best_kvzip_vkv_sid = 0;
                         }
                     }
                     // 2. Search virtual Radix Prefix Cache snapshots (clamp or skip when DFlash draft KV is active)
@@ -9852,6 +9946,8 @@ void LlamaEngine::scheduler_loop() const {
                                                             ? std::min(radix_entries_[r].physical_cells, lcp)
                                                             : 0;
                                 best_kvzip_log_len = best_is_kvzip ? lcp : 0;
+                                best_kvzip_has_vkv_cold = best_is_kvzip && radix_entries_[r].has_vkv_cold;
+                                best_kvzip_vkv_sid = best_kvzip_has_vkv_cold ? radix_entries_[r].vkv_cold_seq_id : 0u;
                             }
                         }
                     }
@@ -10089,7 +10185,19 @@ void LlamaEngine::scheduler_loop() const {
                             if (has_dflash_draft_mem && loaded_toks.size() > max_donorless_dflash_lcp) {
                                 ctx_blob.clear();
                             } else {
-                                ctx_blob = std::move(raw_kvz);
+                                std::vector<uint8_t> inner_blob;
+                                uint32_t vkv_sid = 0;
+                                uint32_t vkv_cblks = 0;
+                                bool has_vkv_footer = false;
+                                if (decode_kvzip_vkv_footer(raw_kvz, inner_blob, vkv_sid, vkv_cblks, has_vkv_footer)) {
+                                    ctx_blob = std::move(inner_blob);
+                                    best_kvzip_has_vkv_cold = has_vkv_footer && (vkv_cblks > 0);
+                                    best_kvzip_vkv_sid = best_kvzip_has_vkv_cold ? vkv_sid : 0u;
+                                } else {
+                                    ctx_blob = std::move(raw_kvz);
+                                    best_kvzip_has_vkv_cold = false;
+                                    best_kvzip_vkv_sid = 0u;
+                                }
                                 best_is_kvzip = true;
                                 best_kvzip_phys_cells = std::min<size_t>(kvz_phys, disk_lcp);
                                 best_kvzip_log_len = disk_lcp;
@@ -10409,6 +10517,9 @@ void LlamaEngine::scheduler_loop() const {
                 sl.using_kvzip_prefix = best_is_kvzip && !used_hybrid_radix;
                 sl.kvzip_prefix_physical_cells = sl.using_kvzip_prefix ? best_kvzip_phys_cells : 0;
                 sl.kvzip_prefix_logical_len = sl.using_kvzip_prefix ? best_kvzip_log_len : 0;
+                sl.pending_vkv_cold_recall = sl.using_kvzip_prefix && best_kvzip_has_vkv_cold &&
+                                             (nvme_kv_store_ != nullptr) && !kv_virtual_is_qsa_;
+                sl.vkv_cold_seq_id = sl.pending_vkv_cold_recall ? best_kvzip_vkv_sid : 0u;
                 sl.bound_branch_id = req->params.kv_branch_id;
                 sl.kv_branch_hit = best_from_branch && common > 0;
                 sl.extra_token_allowance = 0;
@@ -10678,6 +10789,153 @@ void LlamaEngine::scheduler_loop() const {
                 csl.pending_modular_compose = false;
                 if (!is_req_cancelled(csl.req) && !abort_requested_.load(std::memory_order_acquire)) {
                     compose_modular_for_slot(csl);
+                }
+            }
+        }
+
+        // Phase 3: Automatic cold KV recall on follow-up turns over KVzip-compressed sequences.
+        for (auto& csl : slots_) {
+            if (csl.req && csl.pending_vkv_cold_recall) {
+                csl.pending_vkv_cold_recall = false;
+                if (nvme_kv_store_ && !kv_virtual_is_qsa_ &&
+                    !is_req_cancelled(csl.req) && !abort_requested_.load(std::memory_order_acquire) &&
+                    csl.prompt_cursor < csl.req->prompt.size() && batch != nullptr &&
+                    n_layer_ > 0 && n_head_ > 0) {
+                    const size_t comp_sz = llama_state_seq_get_size(ctx_, csl.seq_id);
+                    if (comp_sz > 0) {
+                        std::vector<uint8_t> comp_blob(comp_sz);
+                        if (llama_state_seq_get_data(ctx_, comp_blob.data(), comp_sz, csl.seq_id) == comp_sz) {
+                            const size_t suffix_len = csl.req->prompt.size() - csl.prompt_cursor;
+                            const size_t n_q_toks = std::min<size_t>(suffix_len, std::min<size_t>(64u, n_batch_));
+                            const size_t q_start_idx = csl.req->prompt.size() - n_q_toks;
+                            std::vector<uint32_t> wanted_layers;
+                            if (n_layer_ <= 4) {
+                                for (int32_t il = 0; il < n_layer_; ++il) {
+                                    wanted_layers.push_back(static_cast<uint32_t>(il));
+                                }
+                            } else {
+                                const uint32_t cands[4] = {
+                                    static_cast<uint32_t>(n_layer_ / 4),
+                                    static_cast<uint32_t>(n_layer_ / 2),
+                                    static_cast<uint32_t>((3 * n_layer_) / 4),
+                                    static_cast<uint32_t>(std::min<int32_t>(n_layer_ - 1, (7 * n_layer_) / 8)),
+                                };
+                                for (uint32_t c : cands) {
+                                    if (wanted_layers.empty() || wanted_layers.back() != c) {
+                                        wanted_layers.push_back(c);
+                                    }
+                                }
+                            }
+
+                            struct ScopedQCapture {
+                                PrefillEvalProgressContext* ctx = nullptr;
+                                explicit ScopedQCapture(PrefillEvalProgressContext* c,
+                                                        const std::vector<uint32_t>& wl)
+                                    : ctx(c) {
+                                    ctx->captured_q_by_layer.clear();
+                                    ctx->capture_q_wanted_layers = wl;
+                                    ctx->capture_q = true;
+                                }
+                                ~ScopedQCapture() {
+                                    ctx->capture_q = false;
+                                    ctx->capture_q_wanted_layers.clear();
+                                    ctx->captured_q_by_layer.clear();
+                                }
+                            } q_guard(&prefill_eval_ctx_, wanted_layers);
+
+                            llama_batch_ext_clear(batch);
+                            bool b_ok = (n_q_toks > 0);
+                            for (size_t j = 0; b_ok && j < n_q_toks; ++j) {
+                                const int32_t bi = llama_batch_ext_add_token(
+                                    batch, csl.seq_id,
+                                    static_cast<llama_token>(csl.req->prompt[q_start_idx + j]));
+                                if (bi < 0) { b_ok = false; break; }
+                                const llama_pos pv = static_cast<llama_pos>(
+                                    csl.req->pos_at_cell(q_start_idx + j));
+                                llama_pos pa[4] = {pv, pv, pv, 0};
+                                llama_batch_ext_set_pos(batch, bi, pa);
+                                llama_batch_ext_set_output_logits(batch, bi, (j + 1 == n_q_toks));
+                            }
+
+                            bool recalled_merged = false;
+                            if (b_ok && llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch) == 0) {
+                                llama_synchronize(ctx_);
+                                const auto& vcfg = nvme_kv_store_->config();
+                                const uint32_t dk = vcfg.head_dim_k;
+                                const uint32_t g_kv = vcfg.n_head_kv;
+                                if (dk > 0 && g_kv > 0 &&
+                                    static_cast<uint32_t>(n_head_) >= g_kv &&
+                                    (static_cast<uint32_t>(n_head_) % g_kv) == 0) {
+                                    const uint32_t gqa = static_cast<uint32_t>(n_head_) / g_kv;
+                                    const size_t use_toks = std::min<size_t>(n_q_toks, 16u);
+                                    const size_t t0 = n_q_toks - use_toks;
+                                    const size_t expected = n_q_toks * static_cast<size_t>(n_head_) * dk;
+
+                                    std::vector<VkvQueryGroup> q_groups;
+                                    for (const auto& kvp : prefill_eval_ctx_.captured_q_by_layer) {
+                                        const uint32_t il = kvp.first;
+                                        const auto& q_buf = kvp.second;
+                                        if (q_buf.size() != expected) continue;
+                                        for (uint32_t hkv = 0; hkv < g_kv; ++hkv) {
+                                            VkvQueryGroup qg;
+                                            qg.layer = il;
+                                            qg.kv_group = hkv;
+                                            qg.n_q = static_cast<uint32_t>(use_toks * gqa);
+                                            qg.q_vecs.reserve(static_cast<size_t>(qg.n_q) * dk);
+                                            for (size_t t = t0; t < n_q_toks; ++t) {
+                                                for (uint32_t gi = 0; gi < gqa; ++gi) {
+                                                    const uint32_t hq = hkv * gqa + gi;
+                                                    const float* src = q_buf.data() +
+                                                                       (t * static_cast<size_t>(n_head_) + hq) * dk;
+                                                    qg.q_vecs.insert(qg.q_vecs.end(), src, src + dk);
+                                                }
+                                            }
+                                            q_groups.push_back(std::move(qg));
+                                        }
+                                    }
+
+                                    const size_t used_budget = csl.kvzip_prefix_physical_cells + suffix_len + 32u;
+                                    const uint32_t max_rec = (n_ctx_per_slot_ > used_budget)
+                                                                 ? static_cast<uint32_t>(
+                                                                       std::min<size_t>(256u, n_ctx_per_slot_ - used_budget))
+                                                                 : 0u;
+                                    if (!q_groups.empty() && max_rec > 0) {
+                                        std::vector<uint8_t> merged_blob;
+                                        KvzipRecallStats rstats{};
+                                        if (recall_cold_kv_blocks_for_query(
+                                                comp_blob, *nvme_kv_store_, csl.vkv_cold_seq_id,
+                                                q_groups, 8u, 16u, max_rec, merged_blob, &rstats) &&
+                                            rstats.recalled_cells > 0 && !merged_blob.empty()) {
+                                            llama_memory_seq_rm(mem, csl.seq_id, -1, -1);
+                                            if (llama_state_seq_set_data(ctx_, merged_blob.data(),
+                                                                         merged_blob.size(), csl.seq_id) > 0) {
+                                                recalled_merged = true;
+                                                csl.kvzip_prefix_physical_cells += rstats.recalled_cells;
+                                                ++vkv_recall_events_;
+                                                vkv_recall_blocks_ += rstats.recalled_cells;
+                                                vkv_recall_us_ += rstats.elapsed_us;
+                                                if (!is_quiet_log()) {
+                                                    std::fprintf(stderr,
+                                                                 "[phollama] vkv-recall: seq=%d recalled=%u cells from %u cold blocks in %.2f ms\n",
+                                                                 csl.seq_id, rstats.recalled_cells, rstats.candidate_blocks,
+                                                                 static_cast<double>(rstats.elapsed_us) / 1000.0);
+                                                    std::fflush(stderr);
+                                                }
+                                            } else {
+                                                llama_state_seq_set_data(ctx_, comp_blob.data(),
+                                                                         comp_blob.size(), csl.seq_id);
+                                                recalled_merged = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!recalled_merged) {
+                                llama_memory_seq_rm(mem, csl.seq_id,
+                                                    static_cast<llama_pos>(csl.prompt_cursor), -1);
+                            }
+                        }
+                    }
                 }
             }
         }

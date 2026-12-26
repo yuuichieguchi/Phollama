@@ -199,6 +199,9 @@ private:
         uint64_t last_used_tick = 0;
         size_t physical_cells = 0;       // 0 means uncompressed (tokens.size())
         bool is_kvzip_compressed = false;
+        bool has_vkv_cold = false;
+        uint32_t vkv_cold_seq_id = 0;
+        uint32_t vkv_demoted_blocks = 0;
     };
 
     struct BranchRecord {
@@ -300,6 +303,8 @@ private:
         bool using_kvzip_prefix = false;
         size_t kvzip_prefix_physical_cells = 0;
         size_t kvzip_prefix_logical_len = 0;
+        bool pending_vkv_cold_recall = false;
+        uint32_t vkv_cold_seq_id = 0;
 
         // F7: active KV branch binding
         std::string bound_branch_id;
@@ -438,6 +443,7 @@ private:
     mutable uint64_t kv_spill_reads_ = 0;
     bool kv_virtual_active_ = false;
     bool kv_virtual_is_qsa_ = false;
+    mutable size_t vkv_gpu_bytes_actual_ = 0;
     mutable uint64_t vkv_recall_events_ = 0;
     mutable uint64_t vkv_recall_blocks_ = 0;
     mutable uint64_t vkv_recall_us_ = 0;
@@ -519,6 +525,9 @@ private:
         std::atomic<size_t> base_tokens{0};
         std::atomic<size_t> chunk_tokens{0};
         std::atomic<int32_t> n_layers{0};
+        bool capture_q = false;
+        std::vector<uint32_t> capture_q_wanted_layers;
+        std::unordered_map<uint32_t, std::vector<float>> captured_q_by_layer;
     };
     mutable PrefillEvalProgressContext prefill_eval_ctx_;
     static bool prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, void* user_data);

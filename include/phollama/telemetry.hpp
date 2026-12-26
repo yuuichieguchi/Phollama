@@ -100,6 +100,9 @@ struct EngineTelemetry {
     uint64_t vkv_refresh_hits = 0;
     uint64_t vkv_refresh_misses = 0;
     double vkv_pread_ms = 0.0;
+    uint64_t vkv_recall_events = 0;
+    uint64_t vkv_recall_blocks = 0;
+    uint64_t vkv_recall_us = 0;
     bool vision_enabled = false;
     int32_t active_gpu_count = 1;
 

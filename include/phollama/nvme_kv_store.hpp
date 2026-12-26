@@ -150,7 +150,8 @@ public:
     VkvRefreshDecision plan_refresh(uint32_t seq_id,
                                     uint32_t layer,
                                     const std::vector<uint64_t>& selected_ids,
-                                    size_t max_resident_blocks);
+                                    size_t max_resident_blocks,
+                                    size_t max_delta_fetch = 0);
 
     void reset_sequence(uint32_t seq_id);
     void reset_all();
@@ -162,6 +163,8 @@ public:
 private:
     struct SlotState {
         std::vector<uint64_t> resident_sorted;
+        std::unordered_map<uint64_t, uint64_t> last_used_step;
+        uint64_t step_counter = 0;
         uint32_t age = 0;
         bool initialized = false;
     };
@@ -379,6 +382,7 @@ private:
     std::vector<uint64_t> free_phys_ids_;
     std::unordered_map<uint64_t, PhysBlockRecord> phys_table_;
     std::unordered_map<LayerSeqKey, std::vector<uint64_t>, LayerSeqKeyHash> seq_blocks_;
+    std::vector<uint8_t> phys_qsa_q8_;
     std::unordered_map<BoxGroupKey, std::vector<SuperBoxEntry>, BoxGroupKeyHash> superboxes_;
     std::unordered_map<uint64_t, std::vector<VkvMinMaxBox>> leaf_box_cache_for_rollup_;
 

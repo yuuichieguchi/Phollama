@@ -243,6 +243,18 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(d2.delta_fetch_ids[0] == 6 && d2.delta_fetch_ids[1] == 7);
         CHECK(d2.evict_ids.size() == 2);
         CHECK(tr.hits() == 1 && tr.misses() == 2);
+
+        // LRU eviction check under max_delta_fetch: blocks refreshed more recently stay resident,
+        // and ties evict higher physical_id before lower physical_id (preserving early sinks).
+        phollama::VkvWorkingSetTracker lru_tr(0.95f, 8);
+        (void)lru_tr.plan_refresh(0, 0, {1, 2, 10, 20}, 4);
+        // Step 2: touch {1, 2} so {10, 20} become LRU; introduce {30, 31, 32} capped to 2.
+        auto ld = lru_tr.plan_refresh(0, 0, {30, 31, 32, 1}, 4, 2);
+        CHECK(ld.delta_fetch_ids.size() == 2);
+        CHECK(ld.delta_fetch_ids[0] == 30 && ld.delta_fetch_ids[1] == 31);
+        CHECK(ld.evict_ids.size() == 2);
+        // Must evict 20 before 10 (descending tie-break) and keep 1, 2!
+        CHECK(ld.evict_ids[0] == 20 && ld.evict_ids[1] == 10);
     }
 
     // 5. NvmeKvStore QSA mode: F_NOCACHE write, QD=16 coalesced read, QSA scoring, CoW fork/drop,
@@ -507,6 +519,18 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(has_vkv && out_seq == 7u && out_blks == kst.demoted_blocks);
         CHECK(unwrapped == comp_blob);
 
+        // Nested 'PHKZ' + 'PHVK' footer round-trip check (matching KvDiskCache::save_kvzip_entry).
+        const auto wrapped_vkv = phollama::encode_kvzip_vkv_footer(comp_blob, 7u, kst.demoted_blocks);
+        const auto wrapped_nested = phollama::encode_kvzip_footer(wrapped_vkv, kTokens, kst.kept_cells);
+        std::vector<uint8_t> after_phkz, after_phvk;
+        uint32_t n_log = 0, n_phys = 0, n_seq = 0, n_blks = 0;
+        bool is_kvz = false, n_has_vkv = false;
+        CHECK(phollama::decode_kvzip_footer(wrapped_nested, after_phkz, n_log, n_phys, is_kvz));
+        CHECK(is_kvz && n_log == kTokens && n_phys == kst.kept_cells);
+        CHECK(phollama::decode_kvzip_vkv_footer(after_phkz, after_phvk, n_seq, n_blks, n_has_vkv));
+        CHECK(n_has_vkv && n_seq == 7u && n_blks == kst.demoted_blocks);
+        CHECK(after_phvk == comp_blob);
+
         // Recall evicted needle via 2-level hierarchical box index and merge disjointly (Invariant I1).
         phollama::VkvQueryGroup qg;
         qg.layer = 2;
@@ -537,6 +561,75 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
             if (static_cast<uint32_t>(p) == kNeedlePos) found_needle = true;
         }
         CHECK(found_needle);
+        store.close();
+    }
+
+    // 8. Accelerated score_qsa_index correctness and latency check over 4,096 blocks.
+    {
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = tmp_dir + "/vkv_qsa_accel_test";
+        cfg.model_fingerprint = 0x12349988ULL;
+        cfg.n_layers = 1;
+        cfg.n_head_kv = 1;
+        cfg.head_dim_k = 32;
+        cfg.head_dim_v = 32;
+        cfg.block_tokens = 4;
+        cfg.idx_dim = 128;
+        cfg.quant = phollama::VkvQuantType::Hq4_0;
+        cfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        cfg.check_disk_guard = false;
+        cfg.persistent = false;
+
+        phollama::NvmeKvStore store(cfg);
+        CHECK(store.open());
+        std::mt19937 rng(2026u);
+        std::normal_distribution<float> nd(0.0f, 0.2f);
+        std::vector<float> zero_k(1 * 4 * 32, 0.0f);
+        std::vector<float> zero_v(1 * 4 * 32, 0.0f);
+        std::vector<float> q_idx(8 * 4 * 128, 0.0f);
+        for (float& x : q_idx) x = nd(rng);
+        std::vector<float> needle_key(128, 0.0f);
+        for (size_t d = 0; d < 128; ++d) needle_key[d] = q_idx[3 * 4 * 128 + d] * 6.0f;
+
+        std::vector<std::vector<float>> all_keys(4096, std::vector<float>(128));
+        uint64_t needle_pid = 0;
+        for (uint32_t b = 0; b < 4096; ++b) {
+            for (float& x : all_keys[b]) x = nd(rng);
+            if (b == 3001u) all_keys[b] = needle_key;
+            uint64_t pid = 0;
+            CHECK(store.append_block_f32(0, 0, static_cast<int32_t>(b * 4), 4,
+                                         zero_k.data(), zero_v.data(),
+                                         all_keys[b].data(), nullptr, &pid));
+            if (b == 3001u) needle_pid = pid;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint64_t> top_ids;
+        std::vector<float> top_sc;
+        CHECK(store.score_qsa_index(0, 0, q_idx.data(), 4, 8, 4096, 8, top_ids, top_sc));
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(top_ids.size() == 8);
+        CHECK(top_ids[0] == needle_pid);
+
+        // Verify top-1 score matches scalar reference over quantized key within 1e-3.
+        std::vector<float> deq_needle;
+        CHECK(store.read_qsa_pooled_keys({needle_pid}, deq_needle));
+        float ref_best = -1e30f;
+        const float inv_sq = 1.0f / std::sqrt(128.0f);
+        for (uint32_t t = 0; t < 8; ++t) {
+            float sum_h = 0.0f;
+            for (uint32_t h = 0; h < 4; ++h) {
+                float dot = 0.0f;
+                const float* qv = q_idx.data() + (t * 4 + h) * 128;
+                for (size_t d = 0; d < 128; ++d) dot += qv[d] * deq_needle[d];
+                if (dot > 0.0f) sum_h += dot;
+            }
+            ref_best = std::max(ref_best, sum_h * inv_sq);
+        }
+        CHECK(std::fabs(top_sc[0] - ref_best) < 1e-3f);
+        std::cout << "  [NvmeVkv] score_qsa_index(4096 blk, 8x4x128) = " << ms << " ms\n";
+        CHECK(ms < 10.0);
         store.close();
     }
 

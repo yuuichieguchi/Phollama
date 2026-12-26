@@ -218,6 +218,9 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     eo["vkv_refresh_hits"] = eng.vkv_refresh_hits;
     eo["vkv_refresh_misses"] = eng.vkv_refresh_misses;
     eo["vkv_pread_ms"] = eng.vkv_pread_ms;
+    eo["vkv_recall_events"] = eng.vkv_recall_events;
+    eo["vkv_recall_blocks"] = eng.vkv_recall_blocks;
+    eo["vkv_recall_us"] = eng.vkv_recall_us;
     eo["vision_enabled"] = eng.vision_enabled;
     eo["active_gpu_count"] = static_cast<int64_t>(eng.active_gpu_count);
     eo["moe_offload_active"] = eng.moe_offload_active;
@@ -378,6 +381,9 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         eng.vkv_refresh_hits = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_refresh_hits").as_int(0)));
         eng.vkv_refresh_misses = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_refresh_misses").as_int(0)));
         eng.vkv_pread_ms = std::max(0.0, eo.at_or_null("vkv_pread_ms").as_double(0.0));
+        eng.vkv_recall_events = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_recall_events").as_int(0)));
+        eng.vkv_recall_blocks = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_recall_blocks").as_int(0)));
+        eng.vkv_recall_us = static_cast<uint64_t>(std::max<int64_t>(0, eo.at_or_null("vkv_recall_us").as_int(0)));
         eng.vision_enabled = eo.at_or_null("vision_enabled").as_bool(false);
         eng.active_gpu_count = static_cast<int32_t>(eo.at_or_null("active_gpu_count").as_int(1));
         eng.moe_offload_active = eo.at_or_null("moe_offload_active").as_bool(false);
