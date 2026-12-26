@@ -2873,7 +2873,6 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
               <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
               <div class="win-label">${escapeHtml(leftLabel)}</div>
             </div>
-            <div class="pill pill-status" id="status-left">READY</div>
           </div>
           <div class="win-viewport">
             <div class="vp-zoom" id="zoom-left">
@@ -2893,7 +2892,6 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
               <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
               <div class="win-label">${escapeHtml(rightLabel)}</div>
             </div>
-            <div class="pill pill-status" id="status-right">READY</div>
           </div>
           <div class="win-viewport">
             <div class="vp-zoom" id="zoom-right">
@@ -2940,8 +2938,6 @@ const zoomLeft = document.getElementById('zoom-left');
 const zoomRight = document.getElementById('zoom-right');
 const imgLeft = document.getElementById('img-left');
 const imgRight = document.getElementById('img-right');
-const statusLeft = document.getElementById('status-left');
-const statusRight = document.getElementById('status-right');
 const doneLeft = document.getElementById('done-left');
 const doneRight = document.getElementById('done-right');
 const cursorLeft = document.getElementById('cursor-left');
@@ -2997,29 +2993,6 @@ window.__totalFrames = mainFrames + summaryFrames;
 
 let loadedLeft = '';
 let loadedRight = '';
-
-const setStatusPill = (el, fr, isDone, activeCls) => {
-  if (isDone) {
-    el.textContent = 'DONE';
-    el.className = 'pill pill-status ' + activeCls;
-    return;
-  }
-  const tps = fr ? Number(fr.live_tps || 0) : 0;
-  const phase = fr ? String(fr.phase || 'idle') : 'idle';
-  if (phase === 'loading') {
-    el.textContent = 'LOADING';
-    el.className = 'pill pill-status';
-  } else if (phase === 'decode' || tps > 0.1) {
-    el.textContent = tps > 0.1 ? tps.toFixed(1) + ' tok/s' : 'GENERATING';
-    el.className = 'pill pill-status ' + activeCls;
-  } else if (phase === 'prefill') {
-    el.textContent = 'PREFILL';
-    el.className = 'pill pill-status';
-  } else {
-    el.textContent = 'READY';
-    el.className = 'pill pill-status';
-  }
-};
 
 const positionCursor = (curEl, ripEl, ptPrompt, ptSend, local, typeStart, typeEnd, submitOff) => {
   const px0 = ptPrompt.x * VP_W;
@@ -3101,8 +3074,6 @@ window.__renderFrame = async (frameIndex) => {
       pillTurn.textContent = 'TURN ' + (seg.turnIdx + 1) + ' / ' + DATA.nTurns;
       const lDone = local >= seg.lDoneOff;
       const rDone = local >= seg.rDoneOff;
-      setStatusPill(statusLeft, fl, lDone, 'left-active');
-      setStatusPill(statusRight, fr, rDone, 'right-active');
 
       // Zoom each pane's viewport cleanly onto its own composer (0..73.5% width) so neither prompt nor Send button ever clips.
       let zoom = 1.0;
@@ -3130,14 +3101,14 @@ window.__renderFrame = async (frameIndex) => {
       }
 
       if (lDone) {
-        doneLeft.textContent = 'DONE ' + seg.lGenSec.toFixed(1) + 's · ' + DATA.leftDoneLabel;
+        doneLeft.textContent = 'DONE · ' + DATA.leftDoneLabel;
         doneLeft.style.opacity = '1';
         doneLeft.style.transform = 'translateY(0)';
       } else {
         doneLeft.style.opacity = '0';
       }
       if (rDone) {
-        doneRight.textContent = 'DONE ' + seg.rGenSec.toFixed(1) + 's · ' + DATA.rightDoneLabel;
+        doneRight.textContent = 'DONE · ' + DATA.rightDoneLabel;
         doneRight.style.opacity = '1';
         doneRight.style.transform = 'translateY(0)';
       } else {
@@ -3155,10 +3126,6 @@ window.__renderFrame = async (frameIndex) => {
       pillTurn.textContent = 'READY';
       doneLeft.style.opacity = '0';
       doneRight.style.opacity = '0';
-      statusLeft.textContent = 'READY';
-      statusLeft.className = 'pill pill-status';
-      statusRight.textContent = 'READY';
-      statusRight.className = 'pill pill-status';
     }
 
     if (xfadeFrames > 0 && frameIndex >= mainFrames - xfadeFrames) {
