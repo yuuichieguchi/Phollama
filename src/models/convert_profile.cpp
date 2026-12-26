@@ -88,7 +88,7 @@ ConvertTokenClass ModelConvertProfile::classify_control_token(std::string_view t
 }
 
 std::string ModelConvertProfile::tokenizer_model_name(std::string_view mod_type) const {
-    return (mod_type == "unigram") ? "llama" : "gpt2";
+    return (mod_type == "unigram") ? "t5" : "gpt2";
 }
 
 std::string ModelConvertProfile::tokenizer_pre_name(bool ignore_merges) const {
@@ -102,6 +102,10 @@ void ModelConvertProfile::write_extra_tokenizer_kv(GgufKvSink& gw,
     if (has_tokenizer_config && tokenizer_config.contains("add_bos_token")) {
         gw.add_kv_bool("tokenizer.ggml.add_bos_token",
                        tokenizer_config.at_or_null("add_bos_token").as_bool(false));
+    }
+    if (has_tokenizer_config && tokenizer_config.contains("add_eos_token")) {
+        gw.add_kv_bool("tokenizer.ggml.add_eos_token",
+                       tokenizer_config.at_or_null("add_eos_token").as_bool(false));
     }
 }
 
@@ -175,6 +179,21 @@ public:
     std::string tokenizer_pre_name(bool ignore_merges) const override {
         (void)ignore_merges;
         return "llama-bpe";
+    }
+
+    bool unpermute_rope_for_tail(std::string_view tail,
+                                 uint32_t n_heads,
+                                 uint32_t n_kv_heads,
+                                 uint32_t& heads_out) const override {
+        if (tail == "self_attn.q_proj.weight") {
+            heads_out = n_heads;
+            return n_heads > 0;
+        }
+        if (tail == "self_attn.k_proj.weight") {
+            heads_out = n_kv_heads;
+            return n_kv_heads > 0;
+        }
+        return false;
     }
 };
 

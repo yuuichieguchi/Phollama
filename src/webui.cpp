@@ -3153,7 +3153,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   function splitThink(raw) {
     const thinks = [];
     const body = String(raw || '').replace(
-      /(?:<think>|\[THINK\]|<\|channel>thought\r?\n?)([\s\S]*?)(?:<\/think>|\[\/THINK\]|<channel\|>|$)/gi,
+      /(?:<think>|\[THINK\]|<\|channel>thought\r?\n?|<\|channel\|>analysis<\|message\|>)([\s\S]*?)(?:<\/think>|\[\/THINK\]|<channel\|>|<\|end\|>|$)/gi,
       (_, inner) => {
         const t = (inner || '').trim();
         if (t) thinks.push(t);

@@ -2646,11 +2646,22 @@ bool process_stream_sections(std::string& buf,
             } else if (kind == 5) {
                 if (!emit_text(buf.substr(0, best_pos))) return false;
                 buf.erase(0, best_pos + sm.len);
-                // Hold if a compound header like `<|start|>assistant` might be followed by ` to=user<|message|>`.
-                if (sm.len == std::string_view("<|start|>assistant").size() &&
-                    buf.size() < std::string_view(" to=user<|message|>").size() &&
-                    std::string_view(" to=user<|message|>").rfind(buf, 0) == 0) {
-                    break;
+                // Hold if a compound header like `<|start|>assistant` might be followed by
+                // ` to=user<|message|>`, `<|channel|>final<|message|>`, or `<|channel|>analysis<|message|>`.
+                if (sm.len == std::string_view("<|start|>assistant").size()) {
+                    constexpr std::string_view kSuffixes[] = {
+                        " to=user<|message|>",
+                        "<|channel|>final<|message|>",
+                        "<|channel|>analysis<|message|>",
+                    };
+                    bool could_match = false;
+                    for (std::string_view suf : kSuffixes) {
+                        if (buf.size() < suf.size() && suf.rfind(buf, 0) == 0) {
+                            could_match = true;
+                            break;
+                        }
+                    }
+                    if (could_match) break;
                 }
             } else if (kind == 2) {
                 if (!emit_text(buf.substr(0, best_pos))) return false;

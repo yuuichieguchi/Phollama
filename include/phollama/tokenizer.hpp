@@ -117,23 +117,30 @@ inline constexpr ThinkTagPair kThinkTagPairs[] = {
     {"<think>", "</think>"},
     {"[THINK]", "[/THINK]"},
     {"<|channel>thought", "<channel|>"},
+    {"<|channel|>analysis<|message|>", "<|end|>"},
     {"to=self<|message|>", "<|eom|>"},
 };
 
-// MuseGlimmer assistant reply framing markers stripped from visible content.
+// MuseGlimmer and Harmony assistant reply framing markers stripped from visible content.
 // Ordered longest-first so compound headers are removed atomically.
 inline constexpr std::string_view kStripAssistantMarkers[] = {
+    "<|start|>assistant<|channel|>final<|message|>",
     "<|start|>assistant to=user<|message|>",
+    "<|channel|>final<|message|>",
     "<|start|>assistant",
     "to=user<|message|>",
+    "<|return|>",
+    "<|end|>",
     "<|eom|>",
     "<|eot|>",
 };
 
 // Assistant message-turn headers that also implicitly close a preceding
-// `to=self<|message|>` thought block if `<|eom|>` was omitted by the detokenizer.
+// `to=self<|message|>` or Harmony analysis thought block if the close token was omitted.
 inline constexpr std::string_view kMuseImplicitThinkCloseMarkers[] = {
+    "<|start|>assistant<|channel|>final<|message|>",
     "<|start|>assistant to=user<|message|>",
+    "<|channel|>final<|message|>",
     "to=user<|message|>",
 };
 

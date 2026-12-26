@@ -3116,17 +3116,25 @@ void write_tokenizer_kv(KvWriter& gw,
     }
 
     std::string tok_pre = profile.tokenizer_pre_name(mod.at_or_null("ignore_merges").as_bool(false));
-    if (gguf_tok_model != "llama") {
+    if (gguf_tok_model != "llama" && gguf_tok_model != "t5") {
         gw.add_kv_string("tokenizer.ggml.pre", tok_pre);
     }
 
     int32_t bos_id = -1;
     int32_t eos_id = -1;
     int32_t pad_id = -1;
+    int32_t unk_id = -1;
+    if (mod.contains("unk_id") && mod.at_or_null("unk_id").is_int()) {
+        int64_t u = mod.at_or_null("unk_id").as_int(-1);
+        if (u >= 0) unk_id = static_cast<int32_t>(u);
+    }
     if (src.has_tokenizer_config) {
         bos_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("bos_token"), tok_to_id);
         eos_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("eos_token"), tok_to_id);
         pad_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("pad_token"), tok_to_id);
+        if (unk_id < 0) {
+            unk_id = find_token_id_by_value(src.tokenizer_json, src.tokenizer_config.at_or_null("unk_token"), tok_to_id);
+        }
     }
     if (bos_id < 0 && src.has_generation_config) {
         bos_id = static_cast<int32_t>(src.generation_config.at_or_null("bos_token_id").as_int(-1));
@@ -3151,6 +3159,47 @@ void write_tokenizer_kv(KvWriter& gw,
     if (bos_id >= 0) gw.add_kv_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(bos_id));
     if (eos_id >= 0) gw.add_kv_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(eos_id));
     if (pad_id >= 0) gw.add_kv_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(pad_id));
+    if (unk_id >= 0) gw.add_kv_u32("tokenizer.ggml.unknown_token_id", static_cast<uint32_t>(unk_id));
+    if (gguf_tok_model == "t5") {
+        auto check_prepends_metaspace = [](const auto& self, const JsonValue& node) -> bool {
+            if (!node.is_object()) return false;
+            const std::string t = node.at_or_null("type").as_string();
+            if (t == "Sequence") {
+                const JsonValue& items = node.contains("normalizers")
+                    ? node.at_or_null("normalizers")
+                    : node.at_or_null("pretokenizers");
+                if (items.is_array()) {
+                    for (const auto& it : items.as_array()) {
+                        if (self(self, it)) return true;
+                    }
+                }
+                return false;
+            }
+            if (t == "Prepend" && node.at_or_null("prepend").as_string() == "▁") {
+                return true;
+            }
+            if (t == "Replace" && node.at_or_null("content").as_string() == "▁") {
+                const JsonValue& pat = node.at_or_null("pattern");
+                if (pat.is_object() && pat.at_or_null("Regex").as_string().find('^') != std::string::npos) {
+                    return true;
+                }
+            }
+            if (t == "Metaspace") {
+                if (node.contains("add_prefix_space") && node.at_or_null("add_prefix_space").as_bool(false)) {
+                    return true;
+                }
+                if (node.contains("prepend_scheme") && node.at_or_null("prepend_scheme").as_string() != "never") {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (check_prepends_metaspace(check_prepends_metaspace, src.tokenizer_json.at_or_null("normalizer")) ||
+            check_prepends_metaspace(check_prepends_metaspace, src.tokenizer_json.at_or_null("pre_tokenizer"))) {
+            gw.add_kv_bool("tokenizer.ggml.add_space_prefix", true);
+            gw.add_kv_bool("tokenizer.ggml.remove_extra_whitespaces", false);
+        }
+    }
     const std::string_view eot_text = profile.extra_eot_token_text();
     if (!eot_text.empty()) {
         auto eit = tok_to_id.find(std::string(eot_text));
@@ -3173,6 +3222,8 @@ void write_tokenizer_kv(KvWriter& gw,
     if (src.has_tokenizer_config && src.tokenizer_config.contains("chat_template") &&
         src.tokenizer_config.at_or_null("chat_template").is_string()) {
         gw.add_kv_string("tokenizer.chat_template", src.tokenizer_config.at_or_null("chat_template").as_string());
+    } else if (!src.chat_template.empty()) {
+        gw.add_kv_string("tokenizer.chat_template", src.chat_template);
     }
 }
 

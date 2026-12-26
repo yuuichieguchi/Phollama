@@ -991,6 +991,7 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
         "<tool_call>", "</tool_call>",
         "<tool_response>", "</tool_response>",
         "<|channel>", "<channel|>",
+        "<|channel|>", "<|end|>", "<|constrain|>",
         "<|start|>", "<|message|>", "<|eom|>",
         "<|tool_call>", "<tool_call|>",
         "<|tool_response>", "<tool_response|>",
@@ -1003,6 +1004,11 @@ std::string token_to_piece_str(const llama_vocab* vocab, llama_token tok_id) {
         }
     }
     return piece;
+}
+
+bool is_harmony_control_piece(std::string_view p) {
+    return p == "<|start|>" || p == "<|channel|>" || p == "<|message|>" ||
+           p == "<|end|>" || p == "<|constrain|>";
 }
 
 bool has_stateful_filters(const SamplingParams& params) {
@@ -4314,6 +4320,10 @@ std::string LlamaEngine::format_chat(const std::vector<ChatMessage>& messages,
     const std::vector<OwnedChatMessage> owned =
         prepare_chat_messages_for_profile(profile, caps, messages, tools);
 
+    if (is_harmony_chat_template(chat_template_)) {
+        return format_harmony_chat(owned, chat_template_, add_generation_prompt);
+    }
+
     if (!profile.bypass_llama_chat_template() && !chat_template_.empty()) {
         std::vector<llama_chat_message> c_msgs;
         c_msgs.reserve(owned.size());
@@ -4355,7 +4365,7 @@ ParsedAssistantReply LlamaEngine::parse_assistant_output(std::string_view raw_te
 }
 
 std::vector<std::string> LlamaEngine::default_stop_sequences() const {
-    return {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>", "<｜end▁of▁sentence｜>", "</s>"};
+    return {"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>", "<|return|>", "<｜end▁of▁sentence｜>", "</s>"};
 }
 
 GenerationResult LlamaEngine::generate(
@@ -7746,6 +7756,13 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         std::string piece = token_to_piece_str(vocab_, tok_id);
+        if (is_harmony_chat_template(chat_template_)) {
+            const bool cur_ctrl = is_harmony_control_piece(piece);
+            if (sl.prev_was_harmony_ctrl && !cur_ctrl && !piece.empty() && piece[0] == ' ') {
+                piece.erase(0, 1);
+            }
+            sl.prev_was_harmony_ctrl = cur_ctrl;
+        }
         req->result.token_ids.push_back(static_cast<uint32_t>(tok_id));
         ++sl.generated_count;
         sl.last_emitted_tok = tok_id;
@@ -7915,8 +7932,9 @@ void LlamaEngine::scheduler_loop() const {
         if (lc.drain(items) == 0) return;
 
         const auto& chat_prof = get_model_chat_profile(metadata_.architecture);
-        const std::string close_think_tag(chat_prof.close_think_tag());
-        const std::string close_think_suffix(chat_prof.post_think_close_suffix());
+        const bool harmony_tmpl = is_harmony_chat_template(chat_template_);
+        const std::string close_think_tag(harmony_tmpl ? std::string_view("<|end|>") : chat_prof.close_think_tag());
+        const std::string close_think_suffix(harmony_tmpl ? std::string_view("<|start|>assistant<|channel|>final<|message|>") : chat_prof.post_think_close_suffix());
         for (const auto& item : items) {
             if (sl.think_closed && !item.allow_outside_think) continue;
             std::string formatted = item.raw ? item.text : format_live_interjection(item.text);
@@ -8104,7 +8122,8 @@ void LlamaEngine::scheduler_loop() const {
         const std::string chosen_piece = token_to_piece_str(vocab_, chosen_id);
         if (chosen_piece.find("</think>") != std::string::npos ||
             chosen_piece.find("[/THINK]") != std::string::npos ||
-            chosen_piece.find("<channel|>") != std::string::npos) {
+            chosen_piece.find("<channel|>") != std::string::npos ||
+            (is_harmony_chat_template(chat_template_) && chosen_piece.find("<|end|>") != std::string::npos)) {
             return;
         }
 
@@ -8202,9 +8221,11 @@ void LlamaEngine::scheduler_loop() const {
                 sl.soft_steps >= min_close_steps && at_clean_boundary) {
                 sl.soft_thinking_converged = true;
                 const auto& chat_prof = get_model_chat_profile(metadata_.architecture);
+                const bool harmony_tmpl = is_harmony_chat_template(chat_template_);
+                const std::string close_think_tag(harmony_tmpl ? std::string_view("<|end|>") : chat_prof.close_think_tag());
+                const std::string close_think_suffix(harmony_tmpl ? std::string_view("<|start|>assistant<|channel|>final<|message|>") : chat_prof.post_think_close_suffix());
                 std::vector<uint32_t> close_toks = tokenize(
-                    "\n" + std::string(chat_prof.close_think_tag()) +
-                        std::string(chat_prof.post_think_close_suffix()),
+                    "\n" + close_think_tag + close_think_suffix,
                     false);
                 for (uint32_t wt : close_toks) {
                     sl.forced_tokens.push_back(static_cast<int32_t>(wt));
@@ -10051,6 +10072,10 @@ void LlamaEngine::scheduler_loop() const {
                 sl.think_closed = lc_already_closed;
                 sl.budget_wrapup_injected = false;
                 sl.suppress_think_open = (req->params.reasoning_budget_tokens == 0);
+                sl.prev_was_harmony_ctrl =
+                    is_harmony_chat_template(chat_template_) &&
+                    !req->prompt.empty() &&
+                    is_harmony_control_piece(token_to_piece_str(vocab_, static_cast<llama_token>(req->prompt.back())));
                 sl.think_open_end_offset = 0;
                 sl.thinking_tokens = 0;
                 sl.wrapup_tokens_pretokenized.clear();
@@ -10058,8 +10083,9 @@ void LlamaEngine::scheduler_loop() const {
                     req->params.enable_answer_room ||
                     req->params.answer_room_tokens > 0) {
                     const auto& chat_prof = get_model_chat_profile(metadata_.architecture);
-                    const std::string close_think_tag(chat_prof.close_think_tag());
-                    const std::string close_think_suffix(chat_prof.post_think_close_suffix());
+                    const bool harmony_tmpl = is_harmony_chat_template(chat_template_);
+                    const std::string close_think_tag(harmony_tmpl ? std::string_view("<|end|>") : chat_prof.close_think_tag());
+                    const std::string close_think_suffix(harmony_tmpl ? std::string_view("<|start|>assistant<|channel|>final<|message|>") : chat_prof.post_think_close_suffix());
                     if (!req->params.reasoning_budget_message.empty()) {
                         sl.wrapup_tokens_pretokenized = tokenize(
                             "\n" + req->params.reasoning_budget_message + "\n" + close_think_tag + close_think_suffix,

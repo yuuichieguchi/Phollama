@@ -10751,9 +10751,15 @@ void test_model_convert_profiles() {
         const auto& pdef = get_model_convert_profile("phi3");
         CHECK(pllama.name() == "llama");
         CHECK(pllama.tokenizer_pre_name(false) == "llama-bpe");
+        {
+            uint32_t uh = 0;
+            CHECK(pllama.unpermute_rope_for_tail("self_attn.q_proj.weight", 32, 8, uh) && uh == 32);
+            CHECK(pllama.unpermute_rope_for_tail("self_attn.k_proj.weight", 32, 8, uh) && uh == 8);
+            CHECK(!pllama.unpermute_rope_for_tail("self_attn.v_proj.weight", 32, 8, uh));
+        }
         CHECK(pdef.name() == "default");
         CHECK(pdef.tokenizer_pre_name(false) == "default");
-        CHECK(pdef.tokenizer_model_name("unigram") == "llama");
+        CHECK(pdef.tokenizer_model_name("unigram") == "t5");
         CHECK(pdef.tokenizer_model_name("bpe") == "gpt2");
     }
 
@@ -17176,6 +17182,254 @@ int main(int argc, char** argv) {
         }
         CHECK(max_diff < 1e-4f);
         std::cout << "  [DenseDiskCacheTiedGemma4] PASS (max_diff=" << max_diff << ")\n";
+    }
+
+    // Regression: Unigram SafeTensors -> UGM byte-fallback + Harmony chat/parsing/think_relay
+    {
+        // 1. Harmony parsing & streaming
+        {
+            const std::string raw =
+                "<|start|>assistant<|channel|>analysis<|message|>plan<|end|>"
+                "<|start|>assistant<|channel|>final<|message|>答え<|return|>";
+            const auto parsed = phollama::parse_assistant_output_text(raw);
+            CHECK(parsed.reasoning_content == "plan");
+            CHECK(parsed.content == "答え");
+
+            phollama::ThinkStreamSplitter sp(false);
+            phollama::ChatStreamCallbacks cb;
+            std::string r_acc, c_acc;
+            std::vector<std::string> order;
+            int end_count = 0;
+            cb.on_reasoning = [&](std::string_view sv) {
+                r_acc.append(sv.data(), sv.size());
+                order.push_back("r");
+            };
+            cb.on_think_end = [&]() {
+                ++end_count;
+                order.push_back("end");
+            };
+            cb.on_content = [&](std::string_view sv) {
+                c_acc.append(sv.data(), sv.size());
+                order.push_back("c");
+            };
+            sp.feed(raw, cb);
+            sp.finish(cb);
+            CHECK(r_acc == "plan");
+            CHECK(c_acc == "答え");
+            CHECK(end_count == 1);
+            CHECK(c_acc.find("<|channel|>") == std::string::npos);
+            CHECK(c_acc.find("<|message|>") == std::string::npos);
+            CHECK(c_acc.find("<|end|>") == std::string::npos);
+            CHECK(c_acc.find("<|return|>") == std::string::npos);
+            size_t first_end = order.size();
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (order[i] == "end") { first_end = i; break; }
+            }
+            CHECK(first_end < order.size());
+            for (size_t i = 0; i < first_end; ++i) CHECK(order[i] == "r");
+            for (size_t i = first_end + 1; i < order.size(); ++i) CHECK(order[i] == "c");
+        }
+
+        // 2. Harmony think_relay Stage 2 prompt formatting
+        {
+            struct MockHarmonyEngine final : public phollama::InferenceEngine {
+                phollama::ModelMetadata meta;
+                bool is_writer = false;
+                mutable std::vector<uint32_t> last_prompt_ids;
+                mutable std::string last_formatted;
+                MockHarmonyEngine(std::string name, bool writer) : is_writer(writer) {
+                    meta.model_name = std::move(name);
+                    meta.architecture = "llama";
+                    meta.format = "mock";
+                    meta.vocab_size = 64;
+                    meta.max_context_tokens = 2048;
+                }
+                const phollama::ModelMetadata& metadata() const override { return meta; }
+                std::vector<uint32_t> tokenize(std::string_view s, bool) const override {
+                    last_formatted = std::string(s);
+                    return {1u, 2u};
+                }
+                std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                    if (is_writer) {
+                        return "<|start|>system<|message|>You are LLM-jp-4.\n# Valid channels: analysis, commentary, final.<|end|>"
+                               "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+                    }
+                    return "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n";
+                }
+                phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                    return phollama::parse_assistant_output_text(raw);
+                }
+                std::vector<std::string> default_stop_sequences() const override { return {"<|return|>"}; }
+                phollama::GenerationResult generate(
+                    const std::vector<uint32_t>& ids, const phollama::SamplingParams&,
+                    const std::function<bool(uint32_t, std::string_view)>& on_tok) const override {
+                    last_prompt_ids = ids;
+                    phollama::GenerationResult r;
+                    r.text = is_writer ? "最終回答" : "stage1-note";
+                    if (on_tok) on_tok(1u, r.text);
+                    return r;
+                }
+                std::string inspect_report() const override { return "mock_harmony"; }
+            };
+            auto r_eng = std::make_shared<MockHarmonyEngine>("reasoner", false);
+            auto w_eng = std::make_shared<MockHarmonyEngine>("harmony_writer", true);
+            phollama::FusionConfig fcfg;
+            fcfg.mode = phollama::FusionMode::ThinkRelay;
+            fcfg.models = {"reasoner", "harmony_writer"};
+            phollama::OrchestratedFusionEngine relay(
+                fcfg,
+                [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                    return (id == "reasoner") ? r_eng : w_eng;
+                },
+                r_eng->metadata());
+            phollama::SamplingParams sp;
+            sp.reasoning_budget_tokens = 32;
+            sp.max_tokens = 64;
+            std::vector<phollama::ChatMessage> msgs = {{"user", "Hi", "", {}}};
+            const auto out = relay.generate_chat(msgs, {}, sp, nullptr);
+            CHECK(out.text.find("最終回答") != std::string::npos);
+            CHECK(w_eng->last_formatted.find(
+                      "<|channel|>analysis<|message|>stage1-note<|end|><|start|>assistant<|channel|>final<|message|>") !=
+                  std::string::npos);
+        }
+
+        // 3. Synthetic Unigram SafeTensors -> UGM byte-fallback + Harmony chat_template.jinja
+        {
+            const std::string ugm_dir = tmp_dir + "/ugm_harmony_llama";
+            ::mkdir(ugm_dir.c_str(), 0755);
+            constexpr uint32_t n_vocab = 288;
+            constexpr uint32_t n_embd = 64;
+            constexpr uint32_t n_ff = 64;
+            constexpr uint32_t n_head = 4;
+            constexpr uint32_t n_kv = 2;
+            constexpr uint32_t head_dim = 16;
+
+            std::vector<std::pair<std::string, double>> ugm_vocab(n_vocab, {"", -15.0});
+            ugm_vocab[0] = {"<|unk|>", 0.0};
+            ugm_vocab[1] = {"<|startoftext|>", 0.0};
+            ugm_vocab[2] = {"<|return|>", 0.0};
+            ugm_vocab[4] = {"<|endoftext|>", 0.0};
+            ugm_vocab[8] = {"<|constrain|>", 0.0};
+            ugm_vocab[9] = {"<|channel|>", 0.0};
+            ugm_vocab[10] = {"<|start|>", 0.0};
+            ugm_vocab[11] = {"<|end|>", 0.0};
+            ugm_vocab[12] = {"<|message|>", 0.0};
+            ugm_vocab[13] = {"<|call|>", 0.0};
+            for (uint32_t i = 3; i < 16; ++i) {
+                if (ugm_vocab[i].first.empty()) ugm_vocab[i] = {"<|res_" + std::to_string(i) + "|>", 0.0};
+            }
+            constexpr uint32_t kByteBase = 16;
+            for (uint32_t b = 0; b < 256; ++b) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+                ugm_vocab[kByteBase + b] = {buf, 0.0};
+            }
+            constexpr uint32_t kTokHelloPrefix = 272;
+            ugm_vocab[272] = {"▁こんにちは", -11.4};
+            ugm_vocab[273] = {"こんにちは", -12.6};
+            ugm_vocab[274] = {"▁", -3.5};
+            ugm_vocab[275] = {"世", -9.0};
+            ugm_vocab[276] = {"界", -9.1};
+            ugm_vocab[277] = {"こ", -10.7};
+            ugm_vocab[278] = {"ん", -10.9};
+            ugm_vocab[279] = {"に", -7.2};
+            ugm_vocab[280] = {"ち", -11.3};
+            ugm_vocab[281] = {"は", -6.8};
+            for (uint32_t i = 282; i < n_vocab; ++i) {
+                ugm_vocab[i] = {"u" + std::to_string(i), -16.0};
+            }
+
+            std::ostringstream tok_ss;
+            tok_ss << R"({"version":"1.0","added_tokens":[)";
+            for (int id : {0, 1, 2, 4, 8, 9, 10, 11, 12, 13}) {
+                if (id != 0) tok_ss << ",";
+                tok_ss << R"({"id":)" << id << R"(,"content":")" << ugm_vocab[id].first << R"(","special":true})";
+            }
+            tok_ss << R"(],"normalizer":{"type":"Sequence","normalizers":[)"
+                   << R"({"type":"Replace","pattern":{"Regex":"(?<!\\n)^"},"content":"▁"},)"
+                   << R"({"type":"Replace","pattern":{"Regex":" "},"content":"▁"}]},)"
+                   << R"("model":{"type":"Unigram","unk_id":0,"vocab":[)";
+            for (uint32_t i = 0; i < n_vocab; ++i) {
+                if (i) tok_ss << ",";
+                tok_ss << "[\"" << ugm_vocab[i].first << "\"," << ugm_vocab[i].second << "]";
+            }
+            tok_ss << "]}}";
+
+            std::ofstream(ugm_dir + "/config.json") << R"({
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "vocab_size": 288,
+                "hidden_size": 64,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "max_position_embeddings": 128,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 500000,
+                "tie_word_embeddings": true,
+                "bos_token_id": 1,
+                "eos_token_id": [2, 13],
+                "pad_token_id": 4
+            })";
+            std::ofstream(ugm_dir + "/tokenizer.json") << tok_ss.str();
+            std::ofstream(ugm_dir + "/tokenizer_config.json") << R"({
+                "add_bos_token": true,
+                "add_eos_token": false,
+                "bos_token": "<|startoftext|>",
+                "eos_token": "<|return|>",
+                "pad_token": "<|endoftext|>",
+                "unk_token": "<|unk|>"
+            })";
+            std::ofstream(ugm_dir + "/chat_template.jinja")
+                << "You are LLM-jp-4\n"
+                   "<|channel|>analysis<|message|><|end|>"
+                   "<|channel|>final<|message|><|return|>";
+
+            auto make_f32_ugm = [](size_t n, float val) {
+                std::vector<uint8_t> buf(n * sizeof(float));
+                float* p = reinterpret_cast<float*>(buf.data());
+                for (size_t i = 0; i < n; ++i) p[i] = val;
+                return buf;
+            };
+            std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> ts;
+            ts.emplace_back("model.embed_tokens.weight", "F32", std::vector<int64_t>{n_vocab, n_embd}, make_f32_ugm(n_vocab * n_embd, 0.01f));
+            ts.emplace_back("model.norm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_ugm(n_embd, 1.0f));
+            const std::string lp = "model.layers.0.";
+            ts.emplace_back(lp + "input_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_ugm(n_embd, 1.0f));
+            ts.emplace_back(lp + "post_attention_layernorm.weight", "F32", std::vector<int64_t>{n_embd}, make_f32_ugm(n_embd, 1.0f));
+            ts.emplace_back(lp + "self_attn.q_proj.weight", "F32", std::vector<int64_t>{n_head * head_dim, n_embd}, make_f32_ugm(n_head * head_dim * n_embd, 0.01f));
+            ts.emplace_back(lp + "self_attn.k_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32_ugm(n_kv * head_dim * n_embd, 0.01f));
+            ts.emplace_back(lp + "self_attn.v_proj.weight", "F32", std::vector<int64_t>{n_kv * head_dim, n_embd}, make_f32_ugm(n_kv * head_dim * n_embd, 0.01f));
+            ts.emplace_back(lp + "self_attn.o_proj.weight", "F32", std::vector<int64_t>{n_embd, n_head * head_dim}, make_f32_ugm(n_embd * n_head * head_dim, 0.01f));
+            ts.emplace_back(lp + "mlp.gate_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32_ugm(n_ff * n_embd, 0.01f));
+            ts.emplace_back(lp + "mlp.up_proj.weight", "F32", std::vector<int64_t>{n_ff, n_embd}, make_f32_ugm(n_ff * n_embd, 0.01f));
+            ts.emplace_back(lp + "mlp.down_proj.weight", "F32", std::vector<int64_t>{n_embd, n_ff}, make_f32_ugm(n_embd * n_ff, 0.01f));
+            write_safetensors_single(ugm_dir + "/model.safetensors", "", ts);
+
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 64;
+            lo.n_batch = 16;
+            lo.n_parallel = 1;
+            lo.n_gpu_layers = 0;
+            lo.lazy_mode = "off";
+            lo.dense_quant = "";
+            lo.enable_prefix_cache = false;
+            auto eng = phollama::load_engine(ugm_dir, lo);
+
+            const auto ids = eng->tokenize("こんにちは\n世界", false);
+            CHECK(std::find(ids.begin(), ids.end(), kTokHelloPrefix) != ids.end());
+            CHECK(std::find(ids.begin(), ids.end(), kByteBase + 0x0Au) != ids.end());
+            CHECK(std::find(ids.begin(), ids.end(), 0u) == ids.end());
+
+            const std::string fmt = eng->format_chat({{"user", "こんにちは", "", {}}}, {}, true);
+            CHECK(fmt.find("# Valid channels: analysis, commentary, final.") != std::string::npos);
+            CHECK(fmt.find("<|start|>user<|message|>こんにちは<|end|><|start|>assistant") != std::string::npos);
+        }
+
+        std::cout << "  [UnigramUgmAndHarmony] PASS\n";
     }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";

@@ -282,6 +282,7 @@ private:
         bool think_closed = false;
         bool budget_wrapup_injected = false;
         bool suppress_think_open = false;
+        bool prev_was_harmony_ctrl = false;
         size_t think_open_end_offset = 0;
         size_t thinking_tokens = 0;
         std::deque<int32_t> forced_tokens;

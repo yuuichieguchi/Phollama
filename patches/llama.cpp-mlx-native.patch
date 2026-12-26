@@ -34672,7 +34672,61 @@ diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
 index 0220f4f..684a0bb 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -2319,12 +2319,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -1056,9 +1056,13 @@
+             prefix_replacements_size = precompiled_charsmap.size() - charsmap_offset;
+         }
+ 
++        uint32_t n_byte_tokens = 0;
+         for (uint32_t id = 0; id < vocab.n_tokens(); ++id) {
+             const auto & token_data = vocab.get_token_data(id);
+ 
++            if (vocab.is_byte(id)) {
++                ++n_byte_tokens;
++            }
+             if (vocab.is_normal(id)) {
+                 min_score = std::min<float>(min_score, token_data.score);
+                 max_score = std::max<float>(max_score, token_data.score);
+@@ -1076,7 +1080,10 @@
+         }
+ 
+         unknown_token_score = min_score - unknown_token_score_penalty;
+-    }
++        has_byte_fallback = (n_byte_tokens >= 256);
++    }
++
++    bool has_byte_fallback = false;
+ 
+     const char * prefix_replacements = NULL;
+     size_t prefix_replacements_size = 0;
+@@ -1195,15 +1202,24 @@
+         // now backtrack from the end to gather token ids of the best tokenization
+         // merge sequences of consecutive unknown tokens into single unknown tokens
+         bool is_prev_unknown = false;
++        size_t end_pos = input_len;
+         for (struct best_tokenization & tokenization = tokenization_results[input_len]; ; tokenization = tokenization_results[tokenization.input_offset]) {
+             bool is_unknown = tokenization.token_id == vocab.token_unk();
+-            if (!(is_prev_unknown && is_unknown)) {
+-                output.push_back(tokenization.token_id);
++            if (is_unknown && tokenizer.has_byte_fallback) {
++                for (size_t b = end_pos; b > tokenization.input_offset; --b) {
++                    output.push_back(vocab.byte_to_token(static_cast<uint8_t>(normalized[b - 1])));
++                }
++                is_prev_unknown = false;
++            } else {
++                if (!(is_prev_unknown && is_unknown)) {
++                    output.push_back(tokenization.token_id);
++                }
++                is_prev_unknown = is_unknown;
+             }
+             if (tokenization.input_offset == 0) {
+                 break;
+             }
+-            is_prev_unknown = is_unknown;
++            end_pos = tokenization.input_offset;
+         }
+ 
+         // reverse the output since we added tokens starting from the end of the input
+@@ -2319,12 +2335,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
  
      // determine vocab type
      {
@@ -34687,7 +34741,7 @@ index 0220f4f..684a0bb 100644
              type = LLAMA_VOCAB_TYPE_NONE;
  
              // default special tokens
-@@ -2336,6 +2336,31 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -2336,6 +2352,31 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
              special_mask_id = LLAMA_TOKEN_NULL;
              linefeed_id     = LLAMA_TOKEN_NULL;
  
@@ -34719,6 +34773,32 @@ index 0220f4f..684a0bb 100644
              // read vocab size from metadata
              uint32_t n_tokens = 0;
              if (ml.get_key(LLM_KV_VOCAB_SIZE, n_tokens, false)) {
+@@ -2967,12 +3024,22 @@
+     init_tokenizer(type);
+ 
+     // determine the newline token: LLaMA "<0x0A>" == 10 == '\n', Falcon 193 == '\n'
+-    if (type == LLAMA_VOCAB_TYPE_SPM) {
++    if (type == LLAMA_VOCAB_TYPE_SPM || type == LLAMA_VOCAB_TYPE_UGM) {
+         try {
+             linefeed_id = vocab.byte_to_token('\n');
+         } catch (const std::exception & e) {
+-            LLAMA_LOG_WARN("%s: SPM vocabulary, but newline token not found: %s! Using special_pad_id instead.", __func__, e.what());
+-            linefeed_id = special_pad_id;
++            if (type == LLAMA_VOCAB_TYPE_UGM) {
++                const std::vector<int> ids = tokenize("\n", false);
++                if (ids.empty()) {
++                    LLAMA_LOG_WARN("%s: model vocab missing newline token, using special_pad_id instead\n", __func__);
++                    linefeed_id = special_pad_id;
++                } else {
++                    linefeed_id = ids[0];
++                }
++            } else {
++                LLAMA_LOG_WARN("%s: SPM vocabulary, but newline token not found: %s! Using special_pad_id instead.", __func__, e.what());
++                linefeed_id = special_pad_id;
++            }
+         }
+     } else if (type == LLAMA_VOCAB_TYPE_WPM) {
+         linefeed_id = special_pad_id;
 diff --git a/src/llama.cpp b/src/llama.cpp
 index cee6a7d..db8fd75 100644
 --- a/src/llama.cpp

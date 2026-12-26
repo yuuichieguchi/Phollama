@@ -125,6 +125,13 @@ bool has_unclosed_think_tag(std::string_view prompt) {
     return (last_close == std::string_view::npos || last_open > last_close);
 }
 
+bool is_harmony_assistant_prompt(std::string_view prompt) {
+    constexpr std::string_view kTail = "<|start|>assistant";
+    return prompt.size() >= kTail.size() &&
+           prompt.compare(prompt.size() - kTail.size(), kTail.size(), kTail) == 0 &&
+           prompt.find("# Valid channels:") != std::string_view::npos;
+}
+
 std::string trim_leading_newlines(std::string_view s) {
     size_t i = 0;
     while (i < s.size() && (s[i] == '\n' || s[i] == '\r')) ++i;
@@ -1721,9 +1728,17 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     set_active_sub(writer);
     std::string base_w_prompt = writer->format_chat(messages, tools, true);
     const bool w_opens = has_unclosed_think_tag(base_w_prompt);
+    const bool w_harmony = is_harmony_assistant_prompt(base_w_prompt);
     const uint32_t w_max_ctx = writer->metadata().max_context_tokens;
 
     auto build_w_prompt = [&](const std::string& reason_slice) -> std::string {
+        if (w_harmony) {
+            if (params.reasoning_budget_tokens == 0 || reason_slice.empty()) {
+                return base_w_prompt + "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>";
+            }
+            return base_w_prompt + "<|channel|>analysis<|message|>" + reason_slice +
+                   "<|end|><|start|>assistant<|channel|>final<|message|>";
+        }
         if (params.reasoning_budget_tokens == 0 || reason_slice.empty()) {
             std::string p = base_w_prompt;
             if (w_opens) p += "</think>\n\n";
@@ -2018,14 +2033,18 @@ GenerationResult OrchestratedFusionEngine::run_moa(
 
     size_t per_draft_cap = 4096;
     std::string agg_prompt = agg->format_chat(build_agg_messages(per_draft_cap), tools, true);
-    if (has_unclosed_think_tag(agg_prompt)) {
+    if (is_harmony_assistant_prompt(agg_prompt)) {
+        agg_prompt += "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>";
+    } else if (has_unclosed_think_tag(agg_prompt)) {
         agg_prompt += "</think>\n\n";
     }
     std::vector<uint32_t> agg_ids = agg->tokenize(agg_prompt, true);
     while (agg_ids.size() + 64 >= agg_max_ctx && per_draft_cap > 128) {
         per_draft_cap /= 2;
         agg_prompt = agg->format_chat(build_agg_messages(per_draft_cap), tools, true);
-        if (has_unclosed_think_tag(agg_prompt)) {
+        if (is_harmony_assistant_prompt(agg_prompt)) {
+            agg_prompt += "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>";
+        } else if (has_unclosed_think_tag(agg_prompt)) {
             agg_prompt += "</think>\n\n";
         }
         agg_ids = agg->tokenize(agg_prompt, true);

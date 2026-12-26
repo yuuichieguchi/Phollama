@@ -134,6 +134,42 @@ bool chat_template_supports_thinking_prompt(std::string_view chat_template) {
            gen_tail.find("<|channel>thought") != std::string_view::npos;
 }
 
+bool is_harmony_chat_template(std::string_view chat_template) {
+    return chat_template.find("<|channel|>analysis<|message|>") != std::string_view::npos &&
+           chat_template.find("<|channel|>final<|message|>") != std::string_view::npos;
+}
+
+std::string format_harmony_chat(const std::vector<OwnedChatMessage>& owned,
+                                std::string_view chat_template,
+                                bool add_generation_prompt) {
+    const std::string_view identity =
+        (chat_template.find("You are LLM-jp-4") != std::string_view::npos)
+            ? "You are LLM-jp-4, a large language model trained by LLM-jp."
+            : "You are a helpful assistant.";
+    std::string out;
+    out += "<|start|>system<|message|>";
+    out += identity;
+    out += "\nKnowledge cutoff: 2025-12\n\nReasoning: medium\n\n"
+           "# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|>";
+    for (const auto& om : owned) {
+        if (om.role == "system" || om.role == "developer") {
+            if (!om.content.empty()) {
+                out += "<|start|>developer<|message|># Instructions\n\n" + om.content + "<|end|>";
+            }
+        } else if (om.role == "user") {
+            out += "<|start|>user<|message|>" + om.content + "<|end|>";
+        } else if (om.role == "assistant") {
+            out += "<|start|>assistant<|channel|>final<|message|>" + om.content + "<|end|>";
+        } else {
+            out += "<|start|>" + om.role + "<|message|>" + om.content + "<|end|>";
+        }
+    }
+    if (add_generation_prompt) {
+        out += "<|start|>assistant";
+    }
+    return out;
+}
+
 std::string build_tool_preamble_for_format(const JsonArray& tools, ToolCallFormat format) {
     if (tools.empty()) return {};
     switch (format) {
