@@ -4,6 +4,20 @@
 
 **組み込み Web UI**（ヘッダーの **Fusion** ボタン → **Model Fusion Studio**）、CLI フラグ（`serve` / `run` / `inspect` / `bench`）、HTTP API から複数のローカルモデルを組み合わせられます。
 
+## デモ
+
+### Think Relay（2モデル常駐）：`Qwen4-35B-A3B` -> `LLM-jp-4.2-8B`
+
+![比較デモ：素の Qwen4-35B-A3B と Qwen4-35B-A3B -> LLM-jp-4.2-8B の Think Relay](../../assets/phollama-fusion-qwen4-llmjp42-ja.gif)
+
+*Apple M1 Pro 32GB ユニファイドメモリ + 外付け USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、Tools OFF、1.0倍速無編集の実時間録画。左：素の `Qwen4-35B-A3B`（`18.9s/turn`、`26.5` / `27.5 tok/s`、`16.75 GiB`）は日本語の回答に外国語やメタ思考が混入。右：`think_relay`（`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`）は両モデルを常駐させたまま（`22.94 GiB`、`14.8s/turn`、Turn 2 は `7.8s` / `29.6 tok/s`）`Qwen4` の思考を `LLM-jp-4.2-8B` に引き継ぎ、自然な3文の日本語を生成します。*
+
+### Think Relay（1スロット入れ替え）：`Qwen4-35B-A3B` -> `Gemma-4-31B-it`
+
+![比較デモ：素の Qwen4-35B-A3B と Qwen4-35B-A3B -> Gemma-4-31B-it の Think Relay](../../assets/phollama-fusion-qwen4-gemma4-ja.gif)
+
+*Apple M1 Pro 32GB ユニファイドメモリ + 外付け USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、Tools OFF、1.0倍速無編集の実時間録画。左：素の `Qwen4-35B-A3B`（Ora 2.6bpw）は他言語の混入や誤字が発生。右：`think_relay`（`--fusion think_relay --max-loaded-models 1 --dense-quant q4_0`）は 32 GB メモリ内で 35B MoE 思考モデルと 31B Dense 表現モデルを切り替えながらリレーし、自然で整った日本語を出力します。*
+
 ## 目的に応じた使い分け
 
 - **「推論速度もメモリも一切犠牲にせず、複数モデルの得意分野を混ぜたい」** → **`weight_merge`（ロード時オンザフライ重みマージ：`linear` / `slerp`）**：中間ファイルを書き出さずロード時に重みを直接補間し、単一モデルと同じ速度・VRAM で動作します。

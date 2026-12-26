@@ -2,6 +2,27 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.18.1] - 2026-12-26
+
+Phollama `v0.18.1` focuses on **Model Fusion (`think_relay` / `moa`)** stability and telemetry, **Thinking Budget** boundary sampling correctness, and **Unigram (`UGM`) / SafeTensors** model compatibility.
+
+### Highlights
+
+- **Model Fusion (`think_relay` & `moa`) Reliability, Telemetry & Demos**:
+  - Preload the Stage 1 model at `Phollama serve` startup for `think_relay` and `moa` so the first turn starts without a cold-load stall.
+  - Emit `think_closed` on Stage 1 to Stage 2 handoff, propagate live GPU layer and decode telemetry across `OrchestratedFusionEngine` and `SessionRunner`, and display active Stage 2 model loading state in the embedded Web UI.
+  - Accumulate `cached_prompt_tokens`, `radix_cache_hit`, and `disk_kv_cache_hit` across orchestrated fusion stages and compute `prefill tok/s` from uncached prompt tokens only, preventing inflated prefill rates on cached multi-turn prompts.
+  - Guard UTF-8 multibyte boundaries in fusion reasoning relay, JSON serialization, and streaming output.
+  - Added real-time side-by-side Think Relay comparison demos (`Qwen4-35B-A3B -> LLM-jp-4.2-8B` and `Qwen4-35B-A3B -> Gemma-4-31B-it`, recorded on Apple M1 Pro 32GB + External USB SSD + Q4_0 Dense Cache) to `docs/{en,ja,zh-CN}/model-fusion.md`.
+- **Thinking Budget & Sampling Stability**:
+  - Reset the sampler penalty ring buffer (`"penalties"`) and introspection filter at both natural and budget-forced `</think>` boundaries so thinking-phase penalties do not bleed into the final answer.
+  - Suppress stray non-EOG closing-think tokens (`close_think_token_id_`) after `</think>` has already closed.
+- **Tokenizer, SafeTensors & Dense Cache (`.phdc`) Compatibility**:
+  - Added SentencePiece Unigram (`UGM`) byte-fallback token support (e.g., `LLM-jp-4.2-8B-thinking`), Llama RoPE unpermute handling during SafeTensors GGUF conversion, and Harmony channel support in `think_relay`.
+  - Fixed tied-weight (`token_embd.weight` / `output.weight`) handling in `.phdc` Q4_0/Q8_0 dense caching (e.g., `gemma-4-31B-it`).
+- **Documentation**:
+  - Unified `docs/BENCHMARKS.md` comparison tables to an engine-row layout.
+
 ## [0.18.0] - 2026-12-26
 
 Phollama `v0.18.0` adds cross-platform native **Computer Use**, **Remote SSH host management** with detached session execution, **Metal / DFlash2** decode and scheduling optimizations, faster Desktop startup scanning, and live-streaming syntax-highlighted code blocks in the embedded Web UI.
