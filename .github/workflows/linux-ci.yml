@@ -1,0 +1,80 @@
+name: Linux GCC Build Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'Makefile'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'desktop/**'
+      - 'patches/**'
+      - 'scripts/apply_llama_patches.sh'
+      - 'third_party/llama.cpp'
+      - '.github/workflows/linux-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'Makefile'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'desktop/**'
+      - 'patches/**'
+      - 'scripts/apply_llama_patches.sh'
+      - 'third_party/llama.cpp'
+      - '.github/workflows/linux-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: linux-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            libcurl4-openssl-dev \
+            pkg-config \
+            ccache
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x86_64-gcc-cpu
+          max-size: 1G
+
+      - name: Configure and build (Phollama + test_all)
+        run: |
+          set -euo pipefail
+          cmake -B build-linux-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DPHOLLAMA_ENABLE_LLAMACPP=ON \
+            -DPHOLLAMA_ENABLE_CURL=ON
+          cmake --build build-linux-ci -j"$(nproc)" --target Phollama test_all
+          ./build-linux-ci/Phollama --version
