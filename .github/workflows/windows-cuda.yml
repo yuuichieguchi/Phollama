@@ -58,6 +58,9 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: write
 
     steps:
       - name: Checkout repository
@@ -77,6 +80,23 @@ jobs:
           $actual = (& git rev-parse HEAD).Trim()
           if ($actual -ne $env:EXPECTED_SHA) {
             throw "Checked-out SHA '$actual' does not match expected '$($env:EXPECTED_SHA)'."
+          }
+
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4',
+            (Join-Path $env:LOCALAPPDATA 'ccache')
+          ) | Where-Object { $_ }
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+            } catch {
+              Write-Host "Skipping Defender exclusion for ${p}: $_"
+            }
           }
 
       - name: Cache CUDA 12.4 Toolkit
@@ -189,6 +209,12 @@ jobs:
             dist/Phollama-*-windows-x64-setup.exe
             dist/Phollama-*-windows-x64-setup.exe.sha256
           if-no-files-found: error
+
+      - name: Prune older ccache entries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/prune_gha_caches.py --prefix "ccache-windows-x86_64-cuda-12.4-" --keep 1
 
   publish:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')

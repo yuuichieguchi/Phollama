@@ -40,6 +40,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Install build dependencies
         env:
@@ -78,3 +81,9 @@ jobs:
             -DPHOLLAMA_ENABLE_CURL=ON
           cmake --build build-linux-ci -j"$(nproc)" --target Phollama test_all
           ./build-linux-ci/Phollama --version
+
+      - name: Prune older ccache entries
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-x86_64-gcc-cpu-" --keep 1

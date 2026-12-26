@@ -139,9 +139,9 @@ cleanup() {
                 || echo "WARNING: Failed to delete draft release ${DRAFT_RELEASE_ID}." >&2
         fi
         if [ "${PUSHED_RELEASE_BRANCH}" -eq 1 ] && [ -n "${RELEASE_BRANCH}" ]; then
-            echo "==> Deleting temporary remote staging branch ${RELEASE_BRANCH}..." >&2
-            git push origin ":refs/heads/${RELEASE_BRANCH}" >/dev/null 2>&1 \
-                || echo "WARNING: Failed to delete remote staging branch ${RELEASE_BRANCH}." >&2
+            echo "==> Resetting persistent staging branch ${RELEASE_BRANCH} to origin/main..." >&2
+            git push --force origin "${ORIG_HEAD:-refs/remotes/origin/main}:refs/heads/${RELEASE_BRANCH}" >/dev/null 2>&1 \
+                || echo "WARNING: Failed to reset remote staging branch ${RELEASE_BRANCH}." >&2
         fi
         if [ "${PUSHED_REFS}" -eq 1 ]; then
             echo "==> Deleting pushed remote tag ${TAG}..." >&2
@@ -632,8 +632,8 @@ if [ "${SKIP_DESKTOP}" -eq 0 ]; then
 fi
 
 if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-    RELEASE_BRANCH="release/${TAG}"
-    echo "==> Pushing temporary staging branch ${RELEASE_BRANCH} (leaving origin/main untouched) for ${COMMIT_SHA}..."
+    RELEASE_BRANCH="release/staging"
+    echo "==> Pushing persistent staging branch ${RELEASE_BRANCH} (leaving origin/main untouched) for ${COMMIT_SHA}..."
     git push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
     PUSHED_RELEASE_BRANCH=1
 fi
@@ -993,9 +993,6 @@ for attempt in 1 2 3; do
 done
 
 PUBLISHED=1
-if [ "${PUSHED_RELEASE_BRANCH}" -eq 1 ] && [ -n "${RELEASE_BRANCH}" ]; then
-    git push origin ":refs/heads/${RELEASE_BRANCH}" >/dev/null 2>&1 \
-        || echo "WARNING: Failed to delete temporary staging branch ${RELEASE_BRANCH}." >&2
-    PUSHED_RELEASE_BRANCH=0
-fi
+# Keep release/staging so GitHub Actions caches persist across releases; it already matches the newly pushed main HEAD.
+PUSHED_RELEASE_BRANCH=0
 echo "==> Published GitHub Release ${TAG}: ${RELEASE_URL}"

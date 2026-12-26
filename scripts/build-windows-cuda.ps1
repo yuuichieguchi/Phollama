@@ -39,7 +39,7 @@ foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
 if ($Jobs -le 0) {
     $cpuCount = [int]$env:NUMBER_OF_PROCESSORS
     if ($cpuCount -le 0) { $cpuCount = 4 }
-    $Jobs = [Math]::Max(1, $cpuCount - 1)
+    $Jobs = $cpuCount
 }
 
 $buildAbs = if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $repoRoot $BuildDir }

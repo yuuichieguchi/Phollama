@@ -57,6 +57,9 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      actions: write
     container: nvidia/cuda:12.8.1-devel-ubuntu24.04
     steps:
       - name: Install dependencies
@@ -149,6 +152,10 @@ jobs:
             dist/Phollama-*-linux-aarch64-cuda.tar.gz*
             dist/Phollama-*-linux-aarch64.AppImage*
           if-no-files-found: error
+      - name: Prune older ccache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-aarch64-cuda-12.8-" --keep 1
 
   publish:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')

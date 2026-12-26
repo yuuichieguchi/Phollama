@@ -57,6 +57,9 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: write
     container: rocm/dev-ubuntu-22.04:6.3
     steps:
       - name: Install dependencies
@@ -104,6 +107,10 @@ jobs:
           name: phollama-linux-x86_64-hip
           path: dist/Phollama-*-linux-x86_64-hip.tar.gz*
           if-no-files-found: error
+      - name: Prune older ccache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-x86_64-hip-rocm-6.3-" --keep 1
 
   publish:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')

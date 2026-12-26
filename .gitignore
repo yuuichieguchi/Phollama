@@ -13,3 +13,5 @@ dist/
 desktop/assets/phollama.icns
 desktop/assets/phollama.ico
 desktop/assets/phollama.png
+__pycache__/
+*.pyc
