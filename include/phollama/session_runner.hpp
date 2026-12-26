@@ -44,6 +44,7 @@ struct SessionRunSummary {
     std::string model;
     std::string request_id;
     bool in_think = false;
+    bool think_closed = false;
     std::string pending_tool_call_id;
     std::string pending_tool_name;
     uint64_t last_seq = 0;

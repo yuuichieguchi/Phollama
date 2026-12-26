@@ -177,6 +177,13 @@ private:
     FusionConfig cfg_;
     EngineAcquireFn acquire_fn_;
     ModelMetadata metadata_;
+    mutable std::mutex telem_mtx_;
+    mutable std::weak_ptr<InferenceEngine> active_sub_engine_;
+    mutable bool active_running_ = false;
+    mutable int32_t last_gpu_layers_ = 0;
+    mutable bool has_seen_gpu_layers_ = false;
+    mutable double last_decode_tps_ = 0.0;
+    mutable double last_prefill_tps_ = 0.0;
 };
 
 std::shared_ptr<InferenceEngine> create_registry_fusion_engine(

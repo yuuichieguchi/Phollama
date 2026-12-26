@@ -13448,8 +13448,19 @@ int main(int argc, char** argv) {
             }
 
             // HTTP Server endpoints: POST /v1/models/fusion, inline fusion, DELETE, Web UI markup
+            const auto fusion_sess_dir =
+                std::filesystem::temp_directory_path() /
+                ("phollama_fusion_sess_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+            struct FusionSessDirGuard {
+                std::filesystem::path p;
+                ~FusionSessDirGuard() {
+                    std::error_code ec;
+                    std::filesystem::remove_all(p, ec);
+                }
+            } fusion_sess_guard{fusion_sess_dir};
             phollama::ServerConfig scfg;
             scfg.enable_update_check = false;
+            scfg.sessions_dir = fusion_sess_dir.string();
             phollama::HttpServer srv(reg, scfg);
 
             auto post_json = [&](const std::string& path, const std::string& body) {
@@ -13479,6 +13490,167 @@ int main(int argc, char** argv) {
                 R"({"model":"my-relay","messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"temperature":0})");
             CHECK(chat_resp.find("200 OK") != std::string::npos);
 
+            // Regression: SSE think_relay stream must emit x_phollama_think_closed:true
+            // after reasoning_content and before final content so Web UI exits Thinking state.
+            {
+                std::string sse_relay = post_json(
+                    "/v1/chat/completions",
+                    R"({"model":"my-relay","messages":[{"role":"user","content":"Hi"}],"max_tokens":12,"temperature":0,"stream":true})");
+                CHECK(sse_relay.find("200 OK") != std::string::npos);
+                const size_t rc_pos = sse_relay.find("\"reasoning_content\"");
+                const size_t tc_pos = sse_relay.find("\"x_phollama_think_closed\":true");
+                const size_t ct_pos = sse_relay.find("\"content\":\"", (tc_pos == std::string::npos ? 0 : tc_pos));
+                CHECK(tc_pos != std::string::npos);
+                CHECK(rc_pos == std::string::npos || rc_pos < tc_pos);
+                CHECK(ct_pos == std::string::npos || tc_pos < ct_pos);
+            }
+
+            // Regression: OrchestratedFusionEngine delegates live GPU/slot/speed telemetry
+            // without double-counting cumulative counters, and retains last_gpu_layers across swaps.
+            {
+                struct FakeTelemEngine final : public phollama::InferenceEngine {
+                    phollama::ModelMetadata meta;
+                    std::string out_piece;
+                    FakeTelemEngine(std::string name, std::string piece) : out_piece(std::move(piece)) {
+                        meta.model_name = std::move(name);
+                        meta.architecture = "fake";
+                        meta.format = "fake";
+                        meta.vocab_size = 16;
+                        meta.max_context_tokens = 2048;
+                    }
+                    const phollama::ModelMetadata& metadata() const override { return meta; }
+                    std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1u}; }
+                    std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                        return "prompt";
+                    }
+                    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                        return {std::string(raw), "", {}};
+                    }
+                    std::vector<std::string> default_stop_sequences() const override { return {}; }
+                    phollama::GenerationResult generate(
+                        const std::vector<uint32_t>&, const phollama::SamplingParams&,
+                        const std::function<bool(uint32_t, std::string_view)>& on_tok) const override {
+                        phollama::GenerationResult r;
+                        r.text = out_piece;
+                        r.stats.prompt_tokens = 4;
+                        r.stats.completion_tokens = 2;
+                        r.stats.decode_tokens = 2;
+                        r.stats.has_decode_tokens = true;
+                        r.stats.prefill_ms = 20.0;
+                        r.stats.decode_ms = 100.0;
+                        if (on_tok) on_tok(1u, out_piece);
+                        return r;
+                    }
+                    phollama::EngineTelemetry telemetry_snapshot() const override {
+                        phollama::EngineTelemetry t;
+                        t.model_name = meta.model_name;
+                        t.n_gpu_layers = 999;
+                        t.is_photon = false;
+                        t.active_slots = 1;
+                        t.last_decode_tps = 24.5;
+                        t.total_requests = 3;
+                        t.kv_bytes = 4096;
+                        return t;
+                    }
+                    std::string inspect_report() const override { return "fake_telem"; }
+                };
+                auto tm1 = std::make_shared<FakeTelemEngine>("tm1", "reason");
+                auto tm2 = std::make_shared<FakeTelemEngine>("tm2", "answer");
+                phollama::FusionConfig tcfg;
+                tcfg.mode = phollama::FusionMode::ThinkRelay;
+                tcfg.models = {"tm1", "tm2"};
+                phollama::OrchestratedFusionEngine trelay(
+                    tcfg,
+                    [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                        return (id == "tm1") ? tm1 : tm2;
+                    },
+                    tm1->metadata());
+                bool checked_during = false;
+                phollama::SamplingParams tsp;
+                tsp.reasoning_budget_tokens = 16;
+                tsp.max_tokens = 32;
+                std::vector<phollama::ChatMessage> tmsgs = {{"user", "Hi", "", {}}};
+                (void)trelay.generate_chat(tmsgs, {}, tsp, [&](uint32_t, std::string_view sv) {
+                    if (sv == "answer") {
+                        const auto mid = trelay.telemetry_snapshot();
+                        CHECK(mid.n_gpu_layers == 999);
+                        CHECK(mid.active_slots >= 1);
+                        CHECK(mid.total_requests == 0);
+                        CHECK(mid.kv_bytes == 0);
+                        checked_during = true;
+                    }
+                    return true;
+                });
+                CHECK(checked_during);
+                const auto after = trelay.telemetry_snapshot();
+                CHECK(after.n_gpu_layers == 999);
+                CHECK(after.active_slots == 0);
+
+                // ThinkStreamSplitter emits on_think_end strictly between reasoning and content
+                {
+                    phollama::ThinkStreamSplitter sp(false);
+                    phollama::ChatStreamCallbacks cb;
+                    std::vector<std::string> order;
+                    std::string r_acc, c_acc;
+                    int end_count = 0;
+                    cb.on_reasoning = [&](std::string_view sv) {
+                        r_acc.append(sv.data(), sv.size());
+                        order.push_back("r");
+                    };
+                    cb.on_think_end = [&]() {
+                        ++end_count;
+                        order.push_back("end");
+                    };
+                    cb.on_content = [&](std::string_view sv) {
+                        c_acc.append(sv.data(), sv.size());
+                        order.push_back("c");
+                    };
+                    sp.feed("<think>plan</think>\n\nanswer", cb);
+                    sp.finish(cb);
+                    CHECK(r_acc == "plan");
+                    CHECK(c_acc == "answer");
+                    CHECK(end_count == 1);
+                    size_t first_end = order.size();
+                    for (size_t i = 0; i < order.size(); ++i) {
+                        if (order[i] == "end") { first_end = i; break; }
+                    }
+                    CHECK(first_end < order.size());
+                    for (size_t i = 0; i < first_end; ++i) CHECK(order[i] == "r");
+                    for (size_t i = first_end + 1; i < order.size(); ++i) CHECK(order[i] == "c");
+                }
+
+                // Detached session run SSE on my-relay emits think_closed before content_delta/run_finished
+                {
+                    std::string run_resp = post_json(
+                        "/v1/sessions/relay_s1/runs",
+                        R"({"model":"my-relay","messages":[{"role":"user","content":"Hi"}],"max_tokens":12,"temperature":0})");
+                    CHECK(run_resp.find("200 OK") != std::string::npos);
+                    const size_t body_pos = run_resp.find("\r\n\r\n");
+                    CHECK(body_pos != std::string::npos);
+                    const auto run_json = phollama::JsonValue::parse(run_resp.substr(body_pos + 4));
+                    const std::string run_id = run_json.at_or_null("run_id").as_string();
+                    CHECK(!run_id.empty());
+
+                    std::ostringstream ev_req;
+                    ev_req << "GET /v1/sessions/relay_s1/events?after_seq=1&run_id=" << run_id
+                           << " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+                    std::string ev_resp = http_request_socketpair(srv, ev_req.str());
+                    CHECK(ev_resp.find("200 OK") != std::string::npos);
+                    const size_t r_pos = ev_resp.find("\"type\":\"reasoning_delta\"");
+                    const size_t tc_pos = ev_resp.find("\"type\":\"think_closed\"");
+                    const size_t c_pos = ev_resp.find("\"type\":\"content_delta\"");
+                    const size_t fin_pos = ev_resp.find("\"type\":\"run_finished\"");
+                    CHECK(tc_pos != std::string::npos);
+                    CHECK(fin_pos != std::string::npos);
+                    CHECK(r_pos == std::string::npos || r_pos < tc_pos);
+                    CHECK(c_pos == std::string::npos || tc_pos < c_pos);
+                    CHECK(tc_pos < fin_pos);
+                }
+
+                std::cout << "  [FusionTelemetryAndThinkClosed] PASS\n";
+            }
+
             // Inline SSE chat completion with proxy_tuning
             std::string inline_resp = post_json(
                 "/v1/chat/completions",
@@ -13504,6 +13676,9 @@ int main(int argc, char** argv) {
             CHECK(ui_resp.find("id=\"fusionBar\"") != std::string::npos);
             CHECK(ui_resp.find("Weight Merge") != std::string::npos);
             CHECK(ui_resp.find("Mixture-of-Agents") != std::string::npos);
+            CHECK(ui_resp.find("x_phollama_think_closed") != std::string::npos);
+            CHECK(ui_resp.find("t === 'think_closed'") != std::string::npos);
+            CHECK(ui_resp.find("showWaitIndicator") != std::string::npos);
 
             // Multi-model default registry uses single-slot 4096-token KV defaults
             {

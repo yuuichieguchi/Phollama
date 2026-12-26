@@ -726,6 +726,8 @@ public:
                         out.reasoning.append(d);
                         if (cb.on_reasoning) cb.on_reasoning(d);
                     }
+                } else if (type == "think_closed") {
+                    if (cb.on_think_end) cb.on_think_end();
                 } else if (type == "content_delta") {
                     std::string d = ev.at_or_null("delta").as_string();
                     if (!d.empty()) {
@@ -1962,6 +1964,9 @@ void ThinkStreamSplitter::feed(std::string_view piece, const ChatStreamCallbacks
                 in_think_ = false;
                 just_entered_think_ = false;
                 just_exited_think_ = true;
+                if (cb.on_think_end) {
+                    cb.on_think_end();
+                }
             } else {
                 size_t hold = 0;
                 for (const auto& pair : kThinkTagPairs) {

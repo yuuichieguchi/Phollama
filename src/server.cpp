@@ -8420,7 +8420,8 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             auto send_sse_chunk = [&](JsonObject delta, const JsonValue& finish_reason,
                                       const JsonValue& usage_val = JsonValue(nullptr),
                                       const JsonValue& photon_metrics = JsonValue(nullptr),
-                                      const JsonValue& phollama_metrics = JsonValue(nullptr)) -> bool {
+                                      const JsonValue& phollama_metrics = JsonValue(nullptr),
+                                      bool think_closed_ev = false) -> bool {
                 JsonArray choices;
                 if (!delta.empty() || !finish_reason.is_null()) {
                     JsonObject c;
@@ -8438,6 +8439,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!usage_val.is_null()) ev["usage"] = usage_val;
                 if (!photon_metrics.is_null()) ev["x_photon_metrics"] = photon_metrics;
                 if (!phollama_metrics.is_null()) ev["x_phollama_metrics"] = phollama_metrics;
+                if (think_closed_ev) ev["x_phollama_think_closed"] = true;
 
                 std::string wire = "data: " + JsonValue(std::move(ev)).dump() + "\n\n";
                 return sse_writer.enqueue(std::move(wire));
@@ -8499,12 +8501,13 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return true;
             };
 
-            auto mark_think_end = [&sp]() {
+            auto mark_think_end = [&sp, &send_sse_chunk]() {
                 if (sp.live_control) {
                     sp.live_control->in_think.store(false, std::memory_order_release);
                     sp.live_control->think_closed.store(true, std::memory_order_release);
                 }
-                return true;
+                return send_sse_chunk(JsonObject{}, JsonValue(nullptr), JsonValue(nullptr),
+                                      JsonValue(nullptr), JsonValue(nullptr), /*think_closed_ev=*/true);
             };
 
             bool req_cancelled = false;

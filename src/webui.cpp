@@ -3011,6 +3011,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   }
   function detachLocalStreamReaders() {
     rejectPendingToolPrompts();
+    stopWaitPolling();
     aborters.forEach(a => a.abort());
     aborters = [];
     activeRunInfo = null;
@@ -3366,10 +3367,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     const body = parsed.body;
     const tcKey = hasTools ? JSON.stringify(toolCalls) : '';
-    const waitKey = (isStreaming && !thinkText && !body.trim() && !hasTools && liveWaitStatus)
+    const showWaitIndicator = Boolean(isStreaming && !body.trim() && !hasTools && (!thinkText || (stateObj && stateObj.thinkClosed)));
+    const waitKey = (showWaitIndicator && liveWaitStatus)
       ? (liveWaitStatus.label + '|' + String(liveWaitStatus.pct))
       : '';
-    const restKey = (isStreaming ? '1' : '0') + '|' + (thinkText ? '1' : '0') + '|' + (finishReason || '') + '|' + (hitContextLimit ? '1' : '0') + '|' + waitKey + '|' + body + '|' + tcKey;
+    const restKey = (isStreaming ? '1' : '0') + '|' + (thinkText ? '1' : '0') + '|' + (showWaitIndicator ? '1' : '0') + '|' + (finishReason || '') + '|' + (hitContextLimit ? '1' : '0') + '|' + waitKey + '|' + body + '|' + tcKey;
     if (rest.dataset.rk === restKey) return;
     rest.dataset.rk = restKey;
 
@@ -3378,7 +3380,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (d.open) openCards.add(idx);
     });
 
-    if (isStreaming && !thinkText && !body.trim() && !hasTools) {
+    if (showWaitIndicator) {
       rest.innerHTML = '';
       const wrap = document.createElement('div');
       wrap.className = 'wait-wrap';
@@ -3388,7 +3390,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       dots.className = 'typing-dots';
       dots.innerHTML = '<span></span><span></span><span></span>';
       const lbl = document.createElement('span');
-      lbl.textContent = (liveWaitStatus && liveWaitStatus.label) ? liveWaitStatus.label : 'Reading prompt…';
+      lbl.textContent = (liveWaitStatus && liveWaitStatus.label)
+        ? liveWaitStatus.label
+        : ((stateObj && stateObj.thinkClosed) ? 'Preparing response\u2026' : 'Reading prompt\u2026');
       wait.appendChild(dots);
       wait.appendChild(lbl);
       const bar = document.createElement('div');
@@ -4287,6 +4291,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
+    let serverThinkClosed = false;
     while (true) {
       const {value, done} = await reader.read();
       if (done) break;
@@ -4308,6 +4313,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         }
         try {
           if (!requestId && j.id) requestId = j.id;
+          if (j.x_phollama_think_closed === true) {
+            serverThinkClosed = true;
+            chunkLiveMeta = {requestId, inThink: false, thinkClosed: true};
+            chunkUpdated = true;
+          }
           if (j.x_phollama_metrics) {
             finalMetrics = j.x_phollama_metrics;
             if (j.x_phollama_metrics.hit_context_limit) hitContextLimit = true;
@@ -4339,7 +4349,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             }
             const parsedLive = accText ? splitThink(accText) : {think: '', body: ''};
             const inlineThinkClosed = /<\/think>|\[\/THINK\]|<channel\|>/i.test(accText);
-            const thinkClosed = Boolean(toolMap.size > 0 || (accReason.length > 0 ? accText.length > 0 : (inlineThinkClosed || parsedLive.body.length > 0)));
+            const thinkClosed = Boolean(serverThinkClosed || toolMap.size > 0 || (accReason.length > 0 ? accText.length > 0 : (inlineThinkClosed || parsedLive.body.length > 0)));
             const inThink = !thinkClosed;
             chunkLiveMeta = {requestId, inThink, thinkClosed};
             chunkUpdated = true;
@@ -4744,7 +4754,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           startWaitPolling('Loading ' + model + '…');
           if (activeThreadId === th.id) renderMessages();
           const res = await streamSingle(model, apiMsgs, (c, r, meta, tcs, lm) => {
-            if (c || r || (tcs && tcs.length)) stopWaitPolling();
+            if (c || (tcs && tcs.length)) {
+              stopWaitPolling();
+            } else if (lm && lm.thinkClosed) {
+              if (!waitPollTimer) startWaitPolling('Preparing response\u2026');
+            } else if (r) {
+              stopWaitPolling();
+            }
             entry.content = c; entry.reasoning = r; entry.meta = meta; entry.tool_calls = tcs;
             if (lm) { entry.requestId = lm.requestId; entry.thinkClosed = lm.thinkClosed; liveThinkTargets = [Object.assign({}, lm, {entry})]; syncPromptInterjectHint(); }
             if (activeThreadId === th.id) renderMessages(true);
@@ -6089,6 +6105,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
+    let serverThinkClosed = false;
     while (true) {
       const {value, done} = await reader.read();
       if (done) break;
@@ -6826,7 +6843,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         }
         const th = activeThread();
         const last = th && th.messages && th.messages[th.messages.length - 1];
-        if (last && last.role === 'assistant' && !last.content && !last.reasoning && (!last.tool_calls || !last.tool_calls.length)) {
+        if (last && last.role === 'assistant' && !last.content && (!last.tool_calls || !last.tool_calls.length) && (!last.reasoning || last.thinkClosed)) {
           renderMessages(true);
         }
       }
@@ -6852,6 +6869,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           gb.textContent = '';
         } else if (eng.is_photon) {
           gb.textContent = 'PHOTON';
+          gb.style.color = 'var(--accent)';
+        } else if (String(eng.backend || '').startsWith('fusion:') && Number(eng.n_gpu_layers || 0) <= 0) {
+          gb.textContent = 'FUSION';
           gb.style.color = 'var(--accent)';
         } else if (Number(eng.n_gpu_layers || 0) <= 0) {
           gb.textContent = 'CPU (0 GPU layers)';
@@ -6926,27 +6946,45 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             if (ev.run && ev.run.status) th._runStatus = ev.run.status;
             const last = th.messages[th.messages.length - 1];
             if (last && last.role === 'assistant') {
-              liveThinkTargets = [{requestId: last.requestId || (ev.run && ev.run.request_id) || '', inThink: Boolean(ev.run && ev.run.in_think), entry: last}];
+              last.thinkClosed = Boolean(ev.run && ev.run.think_closed);
+              liveThinkTargets = [{requestId: last.requestId || (ev.run && ev.run.request_id) || '', inThink: Boolean(ev.run && ev.run.in_think), thinkClosed: last.thinkClosed, entry: last}];
               syncPromptInterjectHint();
+            }
+            if (ev.run && ev.run.status === 'running' && last && last.role === 'assistant' && !last.content && (!last.tool_calls || !last.tool_calls.length) && (!last.reasoning || last.thinkClosed)) {
+              if (!waitPollTimer) startWaitPolling(last.thinkClosed ? 'Preparing response\u2026' : 'Preparing\u2026');
+            } else {
+              stopWaitPolling();
             }
             dirty = true;
           } else if (t === 'step_started') {
             const idx = ev.message_index;
-            const nm = {role: 'assistant', model: ev.model || '', content: '', reasoning: '', interjections: [], tool_calls: [], meta: 'Streaming…', requestId: ev.request_id || ''};
+            const nm = {role: 'assistant', model: ev.model || '', content: '', reasoning: '', interjections: [], tool_calls: [], meta: 'Streaming…', requestId: ev.request_id || '', thinkClosed: false};
             if (Number.isInteger(idx) && idx >= 0 && idx < th.messages.length) th.messages[idx] = nm;
             else th.messages.push(nm);
-            liveThinkTargets = [{requestId: ev.request_id || '', inThink: !!ev.in_think, entry: nm}];
+            liveThinkTargets = [{requestId: ev.request_id || '', inThink: !!ev.in_think, thinkClosed: false, entry: nm}];
             syncPromptInterjectHint();
+            startWaitPolling('Loading ' + (ev.model || 'model') + '\u2026');
             dirty = true;
           } else if (t === 'reasoning_delta') {
             const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
-            if (m) { m.reasoning = (m.reasoning || '') + (ev.delta || ''); liveThinkTargets = [{requestId: m.requestId || '', inThink: true, entry: m}]; syncPromptInterjectHint(); dirty = true; }
-          } else if (t === 'content_delta') {
-            const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
-            if (m) { m.content = (m.content || '') + (ev.delta || ''); liveThinkTargets = [{requestId: m.requestId || '', inThink: false, entry: m}]; syncPromptInterjectHint(); dirty = true; }
-          } else if (t === 'assistant_done') {
+            if (m) { stopWaitPolling(); m.thinkClosed = false; m.reasoning = (m.reasoning || '') + (ev.delta || ''); liveThinkTargets = [{requestId: m.requestId || '', inThink: true, thinkClosed: false, entry: m}]; syncPromptInterjectHint(); dirty = true; }
+          } else if (t === 'think_closed') {
             const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
             if (m) {
+              m.thinkClosed = true;
+              liveThinkTargets = [{requestId: m.requestId || '', inThink: false, thinkClosed: true, entry: m}];
+              syncPromptInterjectHint();
+              if (!waitPollTimer) startWaitPolling('Preparing response\u2026');
+              dirty = true;
+            }
+          } else if (t === 'content_delta') {
+            const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
+            if (m) { stopWaitPolling(); m.thinkClosed = true; m.content = (m.content || '') + (ev.delta || ''); liveThinkTargets = [{requestId: m.requestId || '', inThink: false, thinkClosed: true, entry: m}]; syncPromptInterjectHint(); dirty = true; }
+          } else if (t === 'assistant_done') {
+            stopWaitPolling();
+            const m = th.messages[ev.message_index] || th.messages[th.messages.length - 1];
+            if (m) {
+              m.thinkClosed = true;
               m.content = ev.content !== undefined ? ev.content : m.content;
               m.reasoning = ev.reasoning !== undefined ? ev.reasoning : m.reasoning;
               if (Array.isArray(ev.tool_calls)) m.tool_calls = ev.tool_calls;
@@ -6969,6 +7007,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             renderThreads();
             dirty = true;
           } else if (t === 'run_finished') {
+            stopWaitPolling();
             th._runStatus = 'idle';
             th._activeRunId = '';
             liveThinkTargets = [];
@@ -6984,6 +7023,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       return false;
     } finally {
       if (activeRunInfo && activeRunInfo.sessionId === sid) {
+        stopWaitPolling();
         activeRunInfo = null;
         aborters = [];
         liveThinkTargets = [];

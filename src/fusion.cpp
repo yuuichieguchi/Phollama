@@ -1501,6 +1501,48 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
     t.backend = "fusion:" + fusion_mode_name(cfg_.mode);
     t.n_slots = 1;
     t.n_ctx_per_slot = metadata_.max_context_tokens;
+
+    std::shared_ptr<InferenceEngine> sub;
+    bool running = false;
+    bool has_gpu = false;
+    int32_t saved_gpu_layers = 0;
+    double saved_decode_tps = 0.0;
+    double saved_prefill_tps = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        sub = active_sub_engine_.lock();
+        running = active_running_;
+        has_gpu = has_seen_gpu_layers_;
+        saved_gpu_layers = last_gpu_layers_;
+        saved_decode_tps = last_decode_tps_;
+        saved_prefill_tps = last_prefill_tps_;
+    }
+
+    if (sub) {
+        // Delegate only non-summed live fields so HttpServer::telemetry_snapshot()
+        // never double-counts cumulative counters across loaded engines.
+        EngineTelemetry st = sub->telemetry_snapshot();
+        t.n_gpu_layers = st.n_gpu_layers;
+        t.is_photon = st.is_photon;
+        t.slots = std::move(st.slots);
+        t.active_slots = st.active_slots;
+        t.last_decode_tps = (st.last_decode_tps > 0.0) ? st.last_decode_tps : saved_decode_tps;
+        t.last_prefill_tps = (st.last_prefill_tps > 0.0) ? st.last_prefill_tps : saved_prefill_tps;
+        if (st.n_ctx_per_slot > 0) t.n_ctx_per_slot = st.n_ctx_per_slot;
+        if (!st.quantization.empty()) t.quantization = std::move(st.quantization);
+        if (st.n_gpu_layers > 0 || !st.is_photon) {
+            std::lock_guard<std::mutex> lk(telem_mtx_);
+            last_gpu_layers_ = st.n_gpu_layers;
+            has_seen_gpu_layers_ = true;
+        }
+    } else {
+        if (has_gpu) t.n_gpu_layers = saved_gpu_layers;
+        t.last_decode_tps = saved_decode_tps;
+        t.last_prefill_tps = saved_prefill_tps;
+    }
+    if (running && t.active_slots == 0) {
+        t.active_slots = 1;
+    }
     return t;
 }
 
@@ -1551,9 +1593,51 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     std::string reasoning_clean;
     bool aborted = false;
 
+    auto set_active_sub = [&](const std::shared_ptr<InferenceEngine>& eng) {
+        int32_t gl = 0;
+        bool record_gl = false;
+        if (eng) {
+            const EngineTelemetry st = eng->telemetry_snapshot();
+            if (st.n_gpu_layers > 0 || !st.is_photon) {
+                gl = st.n_gpu_layers;
+                record_gl = true;
+            }
+        }
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        active_sub_engine_ = eng;
+        if (record_gl) {
+            last_gpu_layers_ = gl;
+            has_seen_gpu_layers_ = true;
+        }
+    };
+    auto clear_active_sub = [&]() {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        active_sub_engine_.reset();
+    };
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        active_running_ = true;
+    }
+    struct RelayRunGuard {
+        const OrchestratedFusionEngine* self;
+        const GenerationResult& combined;
+        ~RelayRunGuard() {
+            std::lock_guard<std::mutex> lk(self->telem_mtx_);
+            self->active_running_ = false;
+            self->active_sub_engine_.reset();
+            const double dec_tps = combined.stats.tokens_per_sec();
+            if (dec_tps > 0.0) self->last_decode_tps_ = dec_tps;
+            if (combined.stats.prefill_ms > 0.0 && combined.stats.prompt_tokens > 0) {
+                self->last_prefill_tps_ =
+                    static_cast<double>(combined.stats.prompt_tokens) / (combined.stats.prefill_ms / 1000.0);
+            }
+        }
+    } run_guard{this, combined};
+
     // Stage 1: Reasoner generates <think>...</think>
     if (params.reasoning_budget_tokens != 0) {
         std::shared_ptr<InferenceEngine> reasoner = acquire_fn_(cfg_.models.front());
+        set_active_sub(reasoner);
         std::string r_prompt = reasoner->format_chat(messages, tools, true);
         if (!has_unclosed_think_tag(r_prompt)) {
             r_prompt += "<think>\n";
@@ -1632,7 +1716,9 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     }
 
     // Stage 2: Release reasoner reference before acquiring writer (allows max_loaded_models == 1)
+    clear_active_sub();
     std::shared_ptr<InferenceEngine> writer = acquire_fn_(cfg_.models.back());
+    set_active_sub(writer);
     std::string base_w_prompt = writer->format_chat(messages, tools, true);
     const bool w_opens = has_unclosed_think_tag(base_w_prompt);
     const uint32_t w_max_ctx = writer->metadata().max_context_tokens;
@@ -1748,13 +1834,56 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     drafts.reserve(cfg_.models.size());
     bool aborted = false;
 
+    auto set_active_sub = [&](const std::shared_ptr<InferenceEngine>& eng) {
+        int32_t gl = 0;
+        bool record_gl = false;
+        if (eng) {
+            const EngineTelemetry st = eng->telemetry_snapshot();
+            if (st.n_gpu_layers > 0 || !st.is_photon) {
+                gl = st.n_gpu_layers;
+                record_gl = true;
+            }
+        }
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        active_sub_engine_ = eng;
+        if (record_gl) {
+            last_gpu_layers_ = gl;
+            has_seen_gpu_layers_ = true;
+        }
+    };
+    auto clear_active_sub = [&]() {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        active_sub_engine_.reset();
+    };
+    {
+        std::lock_guard<std::mutex> lk(telem_mtx_);
+        active_running_ = true;
+    }
+    struct MoaRunGuard {
+        const OrchestratedFusionEngine* self;
+        const GenerationResult& combined;
+        ~MoaRunGuard() {
+            std::lock_guard<std::mutex> lk(self->telem_mtx_);
+            self->active_running_ = false;
+            self->active_sub_engine_.reset();
+            const double dec_tps = combined.stats.tokens_per_sec();
+            if (dec_tps > 0.0) self->last_decode_tps_ = dec_tps;
+            if (combined.stats.prefill_ms > 0.0 && combined.stats.prompt_tokens > 0) {
+                self->last_prefill_tps_ =
+                    static_cast<double>(combined.stats.prompt_tokens) / (combined.stats.prefill_ms / 1000.0);
+            }
+        }
+    } run_guard{this, combined};
+
     for (size_t i = 0; i < cfg_.models.size(); ++i) {
         if (cancelled()) {
             aborted = true;
             break;
         }
         const std::string& p_id = cfg_.models[i];
+        clear_active_sub();
         std::shared_ptr<InferenceEngine> prop = acquire_fn_(p_id);
+        set_active_sub(prop);
 
         if (show_proposers_in_think) {
             std::string header = (i > 0 ? "\n\n" : "") + std::string("[Proposer ") +
@@ -1863,8 +1992,10 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     }
 
     // Build aggregator synthesis prompt
+    clear_active_sub();
     const std::string agg_id = cfg_.aggregator_model.empty() ? cfg_.models.front() : cfg_.aggregator_model;
     std::shared_ptr<InferenceEngine> agg = acquire_fn_(agg_id);
+    set_active_sub(agg);
     const uint32_t agg_max_ctx = agg->metadata().max_context_tokens;
 
     auto build_agg_messages = [&](size_t per_draft_cap) -> std::vector<ChatMessage> {

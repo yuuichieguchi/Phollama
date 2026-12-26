@@ -327,6 +327,7 @@ JsonObject session_run_summary_to_json(const SessionRunSummary& s) {
     o["model"] = s.model;
     o["request_id"] = s.request_id;
     o["in_think"] = s.in_think;
+    o["think_closed"] = s.think_closed;
     o["pending_tool_call_id"] = s.pending_tool_call_id;
     o["pending_tool_name"] = s.pending_tool_name;
     o["last_seq"] = static_cast<int64_t>(s.last_seq);
@@ -417,6 +418,7 @@ void SessionRunManager::finalize_run_locked(RunContext& ctx, SessionRunStatus st
     ctx.summary.status = status;
     ctx.summary.error = err;
     ctx.summary.in_think = false;
+    ctx.summary.think_closed = false;
     ctx.summary.pending_tool_call_id.clear();
     ctx.summary.pending_tool_name.clear();
     ctx.summary.updated_at_ms = now_epoch_ms();
@@ -916,6 +918,7 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
             }
 
             sp.live_control->in_think.store(sp.prompt_opens_think, std::memory_order_release);
+            sp.live_control->think_closed.store(false, std::memory_order_release);
             const std::string req_id = ctx->run_id + "-s" + std::to_string(step);
 
             // Append placeholder assistant message for this step.
@@ -933,6 +936,7 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
                 ctx->record.messages.emplace_back(std::move(ass_msg));
                 ctx->summary.request_id = req_id;
                 ctx->summary.in_think = sp.prompt_opens_think;
+                ctx->summary.think_closed = false;
                 JsonObject ev;
                 ev["step"] = static_cast<int64_t>(step);
                 ev["message_index"] = static_cast<int64_t>(ass_idx);
@@ -978,6 +982,7 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
                         ctx->record.messages[ass_idx].as_object_mut()["reasoning"] = acc_reasoning;
                     }
                     ctx->summary.in_think = true;
+                    ctx->summary.think_closed = false;
                     JsonObject ev;
                     ev["message_index"] = static_cast<int64_t>(ass_idx);
                     ev["delta"] = std::string(piece);
@@ -990,6 +995,21 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
                     need_persist = true;
                 }
                 if (need_persist) persist_record_snapshot(*ctx);
+            };
+            scb.on_think_end = [&]() {
+                if (sp.live_control) {
+                    sp.live_control->in_think.store(false, std::memory_order_release);
+                    sp.live_control->think_closed.store(true, std::memory_order_release);
+                }
+                {
+                    std::lock_guard<std::mutex> rlk(ctx->mtx);
+                    ctx->summary.in_think = false;
+                    ctx->summary.think_closed = true;
+                    JsonObject ev;
+                    ev["message_index"] = static_cast<int64_t>(ass_idx);
+                    append_event_locked(*ctx, "think_closed", std::move(ev));
+                }
+                ctx->cv.notify_all();
             };
             scb.on_content = [&](std::string_view piece) {
                 if (piece.empty()) return;
@@ -1005,6 +1025,7 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
                         ctx->record.messages[ass_idx].as_object_mut()["content"] = acc_content;
                     }
                     ctx->summary.in_think = false;
+                    ctx->summary.think_closed = true;
                     JsonObject ev;
                     ev["message_index"] = static_cast<int64_t>(ass_idx);
                     ev["delta"] = std::string(piece);
@@ -1080,6 +1101,7 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
                     if (!tool_calls.empty()) ao["tool_calls"] = tool_calls;
                 }
                 ctx->summary.in_think = false;
+                ctx->summary.think_closed = false;
                 JsonObject done_ev;
                 done_ev["message_index"] = static_cast<int64_t>(ass_idx);
                 done_ev["content"] = final_content;

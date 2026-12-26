@@ -83,6 +83,7 @@ struct ChatTurnResult {
 struct ChatStreamCallbacks {
     std::function<void(std::string_view)> on_reasoning;
     std::function<void(std::string_view)> on_content;
+    std::function<void()> on_think_end;
 };
 
 class ThinkStreamSplitter {
