@@ -282,6 +282,7 @@ private:
         bool think_closed = false;
         bool budget_wrapup_injected = false;
         bool suppress_think_open = false;
+        bool penalties_reset_after_think = false;
         bool prev_was_harmony_ctrl = false;
         size_t think_open_end_offset = 0;
         size_t thinking_tokens = 0;
@@ -535,6 +536,7 @@ private:
     std::vector<int32_t> turn_end_token_ids_;
     int32_t newline_token_id_ = -1;
     int32_t think_token_id_ = -1;
+    int32_t close_think_token_id_ = -1;
     uint64_t model_fingerprint_ = 0;
 
     void kv_writer_loop() const;

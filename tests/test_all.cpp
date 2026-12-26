@@ -2254,6 +2254,208 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
         if (lres_ctx.finish_reason == "length") {
             CHECK(lres_ctx.stats.hit_context_limit == true);
         }
+
+        // Test A: Penalty ring buffer resets at forced `</think>` -> answer boundary
+        // so thinking/wrap-up tokens do not penalize the first final-answer tokens.
+        {
+            const std::string prompt_str = "Solve:<think>";
+            const auto prompt_ids = leng->tokenize(prompt_str, true);
+
+            phollama::SamplingParams sp_pen;
+            sp_pen.temperature = 0.0f;
+            sp_pen.max_tokens = 32;
+            sp_pen.prompt_opens_think = true;
+            sp_pen.reasoning_budget_tokens = 4;
+            sp_pen.reasoning_budget_message = "stop-think";
+            sp_pen.presence_penalty = 5.0f;
+            sp_pen.repeat_penalty = 1.0f;
+            sp_pen.frequency_penalty = 0.0f;
+
+            auto res_forced = leng->generate(prompt_ids, sp_pen);
+            CHECK(res_forced.stats.thinking_budget_forced_close == true);
+            const std::string marker = "stop-think\n</think>\n\n";
+            const size_t mpos = res_forced.text.find(marker);
+            CHECK(mpos != std::string::npos);
+            const std::string forced_after = res_forced.text.substr(mpos + marker.size());
+            CHECK(!forced_after.empty());
+
+            // Fresh prefill of the exact same prompt + thinking + wrap-up prefix with identical penalties.
+            const auto marker_toks = leng->tokenize("\nstop-think\n</think>\n\n", false);
+            std::vector<uint32_t> fresh_prompt = prompt_ids;
+            size_t prefix_end = 0;
+            for (size_t i = 0; i + marker_toks.size() <= res_forced.token_ids.size(); ++i) {
+                if (std::equal(marker_toks.begin(), marker_toks.end(), res_forced.token_ids.begin() + static_cast<ptrdiff_t>(i))) {
+                    prefix_end = i + marker_toks.size();
+                    break;
+                }
+            }
+            CHECK(prefix_end > 0);
+            CHECK(prefix_end < res_forced.token_ids.size());
+            fresh_prompt.insert(fresh_prompt.end(), res_forced.token_ids.begin(), res_forced.token_ids.begin() + static_cast<ptrdiff_t>(prefix_end));
+
+            phollama::SamplingParams sp_fresh;
+            sp_fresh.temperature = 0.0f;
+            sp_fresh.max_tokens = static_cast<uint32_t>(res_forced.token_ids.size() - prefix_end);
+            sp_fresh.prompt_opens_think = false;
+            sp_fresh.reasoning_budget_tokens = -1;
+            sp_fresh.presence_penalty = 5.0f;
+            sp_fresh.repeat_penalty = 1.0f;
+            sp_fresh.frequency_penalty = 0.0f;
+
+            auto res_fresh = leng->generate(fresh_prompt, sp_fresh);
+            CHECK(res_fresh.text == forced_after);
+        }
+
+        // Test B: Post-close suppression prevents stray second non-EOG `</think>` tokens
+        // after natural close, budget=0 forced close, and budget>0 forced close.
+        {
+            const std::string sup_path = tmp_dir + "/think-suppress-close.gguf";
+            const uint32_t n_vocab = 264;
+            const uint32_t n_embd = 64;
+            const uint32_t n_layer = 1;
+            const uint32_t n_ff = 128;
+            const uint32_t n_head = 4;
+            const uint32_t n_head_kv = 2;
+            const uint32_t head_dim = n_embd / n_head;
+
+            gguf_context* gf = gguf_init_empty();
+            CHECK(gf != nullptr);
+            gguf_set_val_str(gf, "general.architecture", "llama");
+            gguf_set_val_str(gf, "general.name", "toy-think-suppress");
+            gguf_set_val_u32(gf, "general.file_type", 0);
+            gguf_set_val_u32(gf, "llama.vocab_size", n_vocab);
+            gguf_set_val_u32(gf, "llama.context_length", 256);
+            gguf_set_val_u32(gf, "llama.embedding_length", n_embd);
+            gguf_set_val_u32(gf, "llama.block_count", n_layer);
+            gguf_set_val_u32(gf, "llama.feed_forward_length", n_ff);
+            gguf_set_val_u32(gf, "llama.attention.head_count", n_head);
+            gguf_set_val_u32(gf, "llama.attention.head_count_kv", n_head_kv);
+            gguf_set_val_f32(gf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_u32(gf, "llama.rope.dimension_count", head_dim);
+            gguf_set_val_f32(gf, "llama.rope.freq_base", 10000.0f);
+
+            std::vector<std::string> tok_strs(n_vocab);
+            std::vector<const char*> tok_ptrs(n_vocab);
+            std::vector<float> scores(n_vocab, 0.0f);
+            std::vector<int32_t> tok_types(n_vocab, 6);
+            tok_strs[0] = "<unk>"; tok_types[0] = 2;
+            tok_strs[1] = "<s>"; tok_types[1] = 3;
+            tok_strs[2] = "</s>"; tok_types[2] = 3;
+            tok_strs[3] = "<|im_end|>"; tok_types[3] = 3;
+            tok_strs[4] = "\xE2\x96\x81"; tok_types[4] = 1;
+            for (uint32_t b = 0; b < 256; ++b) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+                tok_strs[5 + b] = buf;
+                tok_types[5 + b] = 6;
+            }
+            tok_strs[261] = "<think>"; tok_types[261] = 4;   // USER_DEFINED
+            tok_strs[262] = "</think>"; tok_types[262] = 4;  // USER_DEFINED (non-EOG)
+            tok_strs[263] = "A"; tok_types[263] = 1;
+            for (uint32_t i = 0; i < n_vocab; ++i) tok_ptrs[i] = tok_strs[i].c_str();
+
+            gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+            gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+            gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
+            gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), n_vocab);
+            gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1);
+            gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2);
+            gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0);
+            gguf_set_val_bool(gf, "tokenizer.ggml.add_space_prefix", false);
+
+            const size_t n_tensors = 3 + n_layer * 9;
+            ggml_init_params gparams{ggml_tensor_overhead() * (n_tensors + 4) + 4096, nullptr, true};
+            ggml_context* gctx = ggml_init(gparams);
+            CHECK(gctx != nullptr);
+            std::vector<std::vector<float>> storage;
+            storage.reserve(n_tensors);
+            auto add_1d = [&](const std::string& name, int64_t n0, float val) {
+                ggml_tensor* t = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, n0);
+                ggml_set_name(t, name.c_str());
+                storage.emplace_back(static_cast<size_t>(n0), val);
+                gguf_add_tensor(gf, t);
+                gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+            };
+            auto add_2d = [&](const std::string& name, int64_t n0, int64_t n1, float val) {
+                ggml_tensor* t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n0, n1);
+                ggml_set_name(t, name.c_str());
+                storage.emplace_back(static_cast<size_t>(n0 * n1), val);
+                gguf_add_tensor(gf, t);
+                gguf_set_tensor_data(gf, name.c_str(), storage.back().data());
+            };
+
+            // Constant +1 embeddings and zero transformer weights => output_norm(hidden) = +1 vector.
+            // Output row 262 (`</think>`) has highest logit (+10), row 263 (`A`) is second (+1), others 0.
+            add_2d("token_embd.weight", n_embd, n_vocab, 1.0f);
+            add_1d("output_norm.weight", n_embd, 1.0f);
+            add_2d("output.weight", n_embd, n_vocab, 0.0f);
+            auto& out_w = storage.back();
+            std::fill(out_w.begin() + static_cast<size_t>(262 * n_embd),
+                      out_w.begin() + static_cast<size_t>(263 * n_embd), 10.0f);
+            std::fill(out_w.begin() + static_cast<size_t>(263 * n_embd),
+                      out_w.begin() + static_cast<size_t>(264 * n_embd), 1.0f);
+
+            int64_t kv_dim = static_cast<int64_t>(n_head_kv * head_dim);
+            add_1d("blk.0.attn_norm.weight", n_embd, 1.0f);
+            add_2d("blk.0.attn_q.weight", n_embd, n_embd, 0.0f);
+            add_2d("blk.0.attn_k.weight", n_embd, kv_dim, 0.0f);
+            add_2d("blk.0.attn_v.weight", n_embd, kv_dim, 0.0f);
+            add_2d("blk.0.attn_output.weight", n_embd, n_embd, 0.0f);
+            add_1d("blk.0.ffn_norm.weight", n_embd, 1.0f);
+            add_2d("blk.0.ffn_gate.weight", n_embd, n_ff, 0.0f);
+            add_2d("blk.0.ffn_up.weight", n_embd, n_ff, 0.0f);
+            add_2d("blk.0.ffn_down.weight", n_ff, n_embd, 0.0f);
+            CHECK(gguf_write_to_file(gf, sup_path.c_str(), false));
+            ggml_free(gctx);
+            gguf_free(gf);
+
+            phollama::EngineLoadOptions lopts_sup;
+            lopts_sup.context_size = 256;
+            lopts_sup.n_parallel = 1;
+            auto seng = phollama::load_engine(sup_path, lopts_sup);
+
+            auto count_occurrences = [](const std::string& hay, const std::string& needle) -> size_t {
+                size_t cnt = 0, pos = 0;
+                while ((pos = hay.find(needle, pos)) != std::string::npos) {
+                    ++cnt;
+                    pos += needle.size();
+                }
+                return cnt;
+            };
+
+            // 1. budget=0 forced close: exactly one `</think>`, followed by `A`s
+            phollama::SamplingParams sp0;
+            sp0.temperature = 0.0f;
+            sp0.max_tokens = 12;
+            sp0.prompt_opens_think = true;
+            sp0.reasoning_budget_tokens = 0;
+            auto r0 = seng->generate(seng->tokenize("Hi<think>", true), sp0);
+            CHECK(count_occurrences(r0.text, "</think>") == 1);
+            CHECK(r0.text.find("AAAA") != std::string::npos);
+
+            // 2. natural close (budget=-1): model emits `</think>` on token 0, then all remaining tokens are `A`
+            phollama::SamplingParams sp_nat;
+            sp_nat.temperature = 0.0f;
+            sp_nat.max_tokens = 8;
+            sp_nat.prompt_opens_think = true;
+            sp_nat.reasoning_budget_tokens = -1;
+            auto r_nat = seng->generate(seng->tokenize("Hi<think>", true), sp_nat);
+            CHECK(count_occurrences(r_nat.text, "</think>") == 1);
+            CHECK(r_nat.text == "</think>AAAAAAA");
+
+            // 3. Stochastic sampling (temp=1.0, top_k=20) after natural close: zero stray `</think>`
+            phollama::SamplingParams sp_stoch;
+            sp_stoch.temperature = 1.0f;
+            sp_stoch.top_k = 20;
+            sp_stoch.max_tokens = 10;
+            sp_stoch.prompt_opens_think = true;
+            sp_stoch.reasoning_budget_tokens = -1;
+            sp_stoch.presence_penalty = 0.25f;
+            sp_stoch.repeat_penalty = 1.0f;
+            auto r_stoch = seng->generate(seng->tokenize("Hi<think>", true), sp_stoch);
+            CHECK(count_occurrences(r_stoch.text, "</think>") == 1);
+            CHECK(r_stoch.text.rfind("</think>", 0) == 0);
+        }
     }
 #endif
 
