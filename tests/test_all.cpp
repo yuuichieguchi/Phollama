@@ -14035,6 +14035,163 @@ int main(int argc, char** argv) {
                 std::cout << "  [FusionCachedPrefillTelemetry] PASS\n";
             }
 
+            // Regression: OrchestratedFusionEngine keeps last_prefill_ms cumulative and monotonic across
+            // Stage 1 active -> Stage 2 acquire/loading handoff -> Stage 2 active -> DONE across turns,
+            // and never drops last_decode_tps to 0.0 during Stage 2 loading handoff.
+            {
+                struct FakeStageTelemetryEngine final : public phollama::InferenceEngine {
+                    phollama::ModelMetadata meta;
+                    std::string out_piece;
+                    std::function<void(size_t call_idx)> on_active;
+                    mutable std::mutex mtx;
+                    mutable bool in_gen = false;
+                    mutable double active_pf_ms = 0.0;
+                    mutable double active_dec_tps = 0.0;
+                    mutable uint64_t total_reqs = 0;
+                    mutable double last_pf_ms = 0.0;
+                    mutable double last_dec_tps = 0.0;
+                    mutable size_t calls = 0;
+                    std::vector<double> pf_seq;
+                    std::vector<double> dec_seq;
+                    FakeStageTelemetryEngine(std::string name, std::string piece,
+                                             std::vector<double> pfs, std::vector<double> decs)
+                        : out_piece(std::move(piece)), pf_seq(std::move(pfs)), dec_seq(std::move(decs)) {
+                        meta.model_name = std::move(name);
+                        meta.architecture = "fake";
+                        meta.format = "fake";
+                        meta.vocab_size = 16;
+                        meta.max_context_tokens = 2048;
+                    }
+                    const phollama::ModelMetadata& metadata() const override { return meta; }
+                    std::vector<uint32_t> tokenize(std::string_view, bool) const override { return {1u}; }
+                    std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                    std::string format_chat(const std::vector<phollama::ChatMessage>&, const phollama::JsonArray&, bool) const override {
+                        return "prompt";
+                    }
+                    phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                        return {std::string(raw), "", {}};
+                    }
+                    std::vector<std::string> default_stop_sequences() const override { return {}; }
+                    phollama::EngineTelemetry telemetry_snapshot() const override {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        phollama::EngineTelemetry t;
+                        t.model_name = meta.model_name;
+                        t.backend = "llama.cpp";
+                        t.n_gpu_layers = 999;
+                        t.total_requests = total_reqs;
+                        t.last_prefill_ms = last_pf_ms;
+                        t.last_decode_tps = last_dec_tps;
+                        if (in_gen) {
+                            phollama::SlotTelemetry sl{};
+                            sl.seq_id = 0;
+                            sl.phase = phollama::SlotPhase::Decode;
+                            sl.prefill_ms = active_pf_ms;
+                            sl.current_tok_per_sec = active_dec_tps;
+                            t.slots.push_back(sl);
+                            t.active_slots = 1;
+                        }
+                        return t;
+                    }
+                    phollama::GenerationResult generate(
+                        const std::vector<uint32_t>&, const phollama::SamplingParams&,
+                        const std::function<bool(uint32_t, std::string_view)>& on_tok) const override {
+                        size_t idx = 0;
+                        double pf = 0.0;
+                        double dtps = 0.0;
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            idx = calls++;
+                            pf = pf_seq[std::min(idx, pf_seq.size() - 1)];
+                            dtps = dec_seq[std::min(idx, dec_seq.size() - 1)];
+                            in_gen = true;
+                            active_pf_ms = pf;
+                            active_dec_tps = dtps;
+                        }
+                        if (on_active) on_active(idx);
+                        phollama::GenerationResult r;
+                        r.text = out_piece;
+                        r.stats.prompt_tokens = 100;
+                        r.stats.cached_prompt_tokens = 0;
+                        r.stats.prefill_ms = pf;
+                        r.stats.completion_tokens = 4;
+                        r.stats.decode_tokens = 4;
+                        r.stats.has_decode_tokens = true;
+                        r.stats.decode_ms = (dtps > 0.0) ? (4000.0 / dtps) : 100.0;
+                        if (on_tok) on_tok(1u, out_piece);
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            in_gen = false;
+                            ++total_reqs;
+                            last_pf_ms = pf;
+                            last_dec_tps = dtps;
+                        }
+                        return r;
+                    }
+                    std::string inspect_report() const override { return "fake_stage_telem"; }
+                };
+
+                auto s1 = std::make_shared<FakeStageTelemetryEngine>("s1", "reason", std::vector<double>{594.0, 83.0}, std::vector<double>{35.0, 33.0});
+                auto s2 = std::make_shared<FakeStageTelemetryEngine>("s2", "answer", std::vector<double>{88.0, 37.0}, std::vector<double>{30.0, 29.0});
+                phollama::OrchestratedFusionEngine* relay_ptr = nullptr;
+                size_t turn_idx = 0;
+                bool saw_handoff_t1 = false;
+                bool saw_handoff_t2 = false;
+                bool saw_s1_active_t1 = false;
+                bool saw_s2_active_t1 = false;
+                bool saw_s2_active_t2 = false;
+                auto acq = [&](const std::string& id) -> std::shared_ptr<phollama::InferenceEngine> {
+                    if (id == "s2" && relay_ptr) {
+                        const auto snap = relay_ptr->telemetry_snapshot();
+                        if (turn_idx == 0) {
+                            saw_handoff_t1 = true;
+                            CHECK(std::abs(snap.last_prefill_ms - 594.0) < 1e-3);
+                            CHECK(snap.last_decode_tps > 0.0);
+                        } else if (turn_idx == 1) {
+                            saw_handoff_t2 = true;
+                            CHECK(std::abs(snap.last_prefill_ms - 83.0) < 1e-3);
+                            CHECK(snap.last_decode_tps > 0.0);
+                        }
+                    }
+                    return (id == "s1") ? s1 : s2;
+                };
+                phollama::FusionConfig rcfg;
+                rcfg.mode = phollama::FusionMode::ThinkRelay;
+                rcfg.models = {"s1", "s2"};
+                phollama::OrchestratedFusionEngine relay(rcfg, acq, s1->metadata());
+                relay_ptr = &relay;
+                s1->on_active = [&](size_t idx) {
+                    const auto snap = relay.telemetry_snapshot();
+                    if (idx == 0) {
+                        saw_s1_active_t1 = true;
+                        CHECK(std::abs(snap.last_prefill_ms - 594.0) < 1e-3);
+                    }
+                };
+                s2->on_active = [&](size_t idx) {
+                    const auto snap = relay.telemetry_snapshot();
+                    if (idx == 0) {
+                        saw_s2_active_t1 = true;
+                        CHECK(std::abs(snap.last_prefill_ms - 682.0) < 1e-3);
+                    } else if (idx == 1) {
+                        saw_s2_active_t2 = true;
+                        CHECK(std::abs(snap.last_prefill_ms - 120.0) < 1e-3);
+                    }
+                };
+                std::vector<phollama::ChatMessage> cmsgs = {{"user", "Hi", "", {}}};
+                phollama::SamplingParams csp;
+                csp.reasoning_budget_tokens = 16;
+                csp.max_tokens = 32;
+
+                (void)relay.generate_chat(cmsgs, {}, csp);
+                CHECK(std::abs(relay.telemetry_snapshot().last_prefill_ms - 682.0) < 1e-3);
+
+                turn_idx = 1;
+                (void)relay.generate_chat(cmsgs, {}, csp);
+                CHECK(std::abs(relay.telemetry_snapshot().last_prefill_ms - 120.0) < 1e-3);
+
+                CHECK(saw_s1_active_t1 && saw_handoff_t1 && saw_s2_active_t1 && saw_handoff_t2 && saw_s2_active_t2);
+                std::cout << "  [FusionMonotonicPrefillTelemetry] PASS\n";
+            }
+
             // Streaming SSE mid-stream exception emits error chunk and [DONE]
             {
                 struct ThrowingStreamEngine : phollama::InferenceEngine {

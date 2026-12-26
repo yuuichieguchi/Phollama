@@ -1527,6 +1527,8 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
     double saved_decode_tps = 0.0;
     double saved_prefill_tps = 0.0;
     double saved_prefill_ms = 0.0;
+    double completed_pf_ms = 0.0;
+    uint64_t stage_base_reqs = 0;
     {
         std::lock_guard<std::mutex> lk(telem_mtx_);
         sub = active_sub_engine_.lock();
@@ -1536,6 +1538,8 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
         saved_decode_tps = last_decode_tps_;
         saved_prefill_tps = last_prefill_tps_;
         saved_prefill_ms = last_prefill_ms_;
+        completed_pf_ms = cur_turn_completed_prefill_ms_;
+        stage_base_reqs = cur_turn_stage_base_requests_;
     }
 
     if (sub) {
@@ -1546,9 +1550,40 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
         t.is_photon = st.is_photon;
         t.slots = std::move(st.slots);
         t.active_slots = st.active_slots;
-        t.last_decode_tps = (st.last_decode_tps > 0.0) ? st.last_decode_tps : saved_decode_tps;
-        t.last_prefill_tps = (st.last_prefill_tps > 0.0) ? st.last_prefill_tps : saved_prefill_tps;
-        t.last_prefill_ms = (st.last_prefill_ms > 0.0) ? st.last_prefill_ms : saved_prefill_ms;
+        bool stage_active = false;
+        bool any_decode = false;
+        double stage_pf_ms = 0.0;
+        double live_slot_dec_tps = 0.0;
+        for (const auto& sl : t.slots) {
+            if (sl.phase == SlotPhase::Prefill || sl.phase == SlotPhase::Decode) {
+                stage_active = true;
+                if (sl.prefill_ms > stage_pf_ms) stage_pf_ms = sl.prefill_ms;
+                if (sl.phase == SlotPhase::Decode) {
+                    any_decode = true;
+                    if (sl.current_tok_per_sec > 0.0) {
+                        live_slot_dec_tps += sl.current_tok_per_sec;
+                    }
+                }
+            }
+        }
+        const bool stage_finished = (st.total_requests > stage_base_reqs);
+        if (stage_active && stage_pf_ms <= 0.0 && any_decode && st.last_prefill_ms > 0.0) {
+            stage_pf_ms = st.last_prefill_ms;
+        } else if (!stage_active && stage_finished && st.last_prefill_ms > 0.0) {
+            stage_pf_ms = st.last_prefill_ms;
+        }
+        const double total_pf_ms = completed_pf_ms + stage_pf_ms;
+        t.last_prefill_ms = (total_pf_ms > 0.0) ? total_pf_ms : saved_prefill_ms;
+        if (live_slot_dec_tps > 0.0) {
+            t.last_decode_tps = live_slot_dec_tps;
+        } else if ((stage_active || stage_finished) && st.last_decode_tps > 0.0) {
+            t.last_decode_tps = st.last_decode_tps;
+        } else {
+            t.last_decode_tps = saved_decode_tps;
+        }
+        t.last_prefill_tps = ((stage_active || stage_finished) && st.last_prefill_tps > 0.0)
+                                 ? st.last_prefill_tps
+                                 : saved_prefill_tps;
         if (st.n_ctx_per_slot > 0) t.n_ctx_per_slot = st.n_ctx_per_slot;
         if (!st.quantization.empty()) t.quantization = std::move(st.quantization);
         if (st.n_gpu_layers > 0 || !st.is_photon) {
@@ -1560,7 +1595,7 @@ EngineTelemetry OrchestratedFusionEngine::telemetry_snapshot() const {
         if (has_gpu) t.n_gpu_layers = saved_gpu_layers;
         t.last_decode_tps = saved_decode_tps;
         t.last_prefill_tps = saved_prefill_tps;
-        t.last_prefill_ms = saved_prefill_ms;
+        t.last_prefill_ms = (running && completed_pf_ms > 0.0) ? completed_pf_ms : saved_prefill_ms;
     }
     if (running && t.active_slots == 0) {
         t.active_slots = 1;
@@ -1618,8 +1653,10 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     auto set_active_sub = [&](const std::shared_ptr<InferenceEngine>& eng) {
         int32_t gl = 0;
         bool record_gl = false;
+        uint64_t base_reqs = 0;
         if (eng) {
             const EngineTelemetry st = eng->telemetry_snapshot();
+            base_reqs = st.total_requests;
             if (st.n_gpu_layers > 0 || !st.is_photon) {
                 gl = st.n_gpu_layers;
                 record_gl = true;
@@ -1627,18 +1664,28 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
         }
         std::lock_guard<std::mutex> lk(telem_mtx_);
         active_sub_engine_ = eng;
+        cur_turn_stage_base_requests_ = base_reqs;
         if (record_gl) {
             last_gpu_layers_ = gl;
             has_seen_gpu_layers_ = true;
         }
     };
-    auto clear_active_sub = [&]() {
+    auto complete_stage_sub = [&](double stage_pf_ms, double cur_dec_tps) {
         std::lock_guard<std::mutex> lk(telem_mtx_);
+        if (stage_pf_ms > 0.0) {
+            cur_turn_completed_prefill_ms_ += stage_pf_ms;
+            last_prefill_ms_ = cur_turn_completed_prefill_ms_;
+        }
+        if (cur_dec_tps > 0.0) {
+            last_decode_tps_ = cur_dec_tps;
+        }
         active_sub_engine_.reset();
     };
     {
         std::lock_guard<std::mutex> lk(telem_mtx_);
         active_running_ = true;
+        cur_turn_completed_prefill_ms_ = 0.0;
+        cur_turn_stage_base_requests_ = 0;
     }
     struct RelayRunGuard {
         const OrchestratedFusionEngine* self;
@@ -1647,6 +1694,8 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
             std::lock_guard<std::mutex> lk(self->telem_mtx_);
             self->active_running_ = false;
             self->active_sub_engine_.reset();
+            self->cur_turn_completed_prefill_ms_ = 0.0;
+            self->cur_turn_stage_base_requests_ = 0;
             const double dec_tps = combined.stats.tokens_per_sec();
             if (dec_tps > 0.0) self->last_decode_tps_ = dec_tps;
             const size_t new_prompt_toks =
@@ -1736,6 +1785,7 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
         combined.stats.thinking_tokens += r_gen.stats.completion_tokens;
         combined.token_ids.insert(combined.token_ids.end(), r_gen.token_ids.begin(), r_gen.token_ids.end());
         combined.stats.completion_tokens = combined.token_ids.size();
+        complete_stage_sub(r_gen.stats.prefill_ms, combined.stats.tokens_per_sec());
 
         if (aborted || cancelled()) {
             combined.finish_reason = "cancelled";
@@ -1748,7 +1798,6 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     }
 
     // Stage 2: Release reasoner reference before acquiring writer (allows max_loaded_models == 1)
-    clear_active_sub();
     std::shared_ptr<InferenceEngine> writer = acquire_fn_(cfg_.models.back());
     set_active_sub(writer);
     std::string base_w_prompt = writer->format_chat(messages, tools, true);
@@ -1835,6 +1884,7 @@ GenerationResult OrchestratedFusionEngine::run_think_relay(
     combined.stats.decode_tokens += w_gen.stats.effective_decode_tokens();
     combined.token_ids.insert(combined.token_ids.end(), w_gen.token_ids.begin(), w_gen.token_ids.end());
     combined.stats.completion_tokens = combined.token_ids.size();
+    complete_stage_sub(w_gen.stats.prefill_ms, combined.stats.tokens_per_sec());
     combined.finish_reason = (aborted || cancelled()) ? "cancelled" : w_gen.finish_reason;
     return combined;
 }
@@ -1880,8 +1930,10 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     auto set_active_sub = [&](const std::shared_ptr<InferenceEngine>& eng) {
         int32_t gl = 0;
         bool record_gl = false;
+        uint64_t base_reqs = 0;
         if (eng) {
             const EngineTelemetry st = eng->telemetry_snapshot();
+            base_reqs = st.total_requests;
             if (st.n_gpu_layers > 0 || !st.is_photon) {
                 gl = st.n_gpu_layers;
                 record_gl = true;
@@ -1889,18 +1941,28 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         }
         std::lock_guard<std::mutex> lk(telem_mtx_);
         active_sub_engine_ = eng;
+        cur_turn_stage_base_requests_ = base_reqs;
         if (record_gl) {
             last_gpu_layers_ = gl;
             has_seen_gpu_layers_ = true;
         }
     };
-    auto clear_active_sub = [&]() {
+    auto complete_stage_sub = [&](double stage_pf_ms, double cur_dec_tps) {
         std::lock_guard<std::mutex> lk(telem_mtx_);
+        if (stage_pf_ms > 0.0) {
+            cur_turn_completed_prefill_ms_ += stage_pf_ms;
+            last_prefill_ms_ = cur_turn_completed_prefill_ms_;
+        }
+        if (cur_dec_tps > 0.0) {
+            last_decode_tps_ = cur_dec_tps;
+        }
         active_sub_engine_.reset();
     };
     {
         std::lock_guard<std::mutex> lk(telem_mtx_);
         active_running_ = true;
+        cur_turn_completed_prefill_ms_ = 0.0;
+        cur_turn_stage_base_requests_ = 0;
     }
     struct MoaRunGuard {
         const OrchestratedFusionEngine* self;
@@ -1909,6 +1971,8 @@ GenerationResult OrchestratedFusionEngine::run_moa(
             std::lock_guard<std::mutex> lk(self->telem_mtx_);
             self->active_running_ = false;
             self->active_sub_engine_.reset();
+            self->cur_turn_completed_prefill_ms_ = 0.0;
+            self->cur_turn_stage_base_requests_ = 0;
             const double dec_tps = combined.stats.tokens_per_sec();
             if (dec_tps > 0.0) self->last_decode_tps_ = dec_tps;
             const size_t new_prompt_toks =
@@ -1931,7 +1995,6 @@ GenerationResult OrchestratedFusionEngine::run_moa(
             break;
         }
         const std::string& p_id = cfg_.models[i];
-        clear_active_sub();
         std::shared_ptr<InferenceEngine> prop = acquire_fn_(p_id);
         set_active_sub(prop);
 
@@ -2020,6 +2083,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         combined.stats.thinking_tokens += p_gen.stats.completion_tokens;
         combined.token_ids.insert(combined.token_ids.end(), p_gen.token_ids.begin(), p_gen.token_ids.end());
         combined.stats.completion_tokens = combined.token_ids.size();
+        complete_stage_sub(p_gen.stats.prefill_ms, combined.stats.tokens_per_sec());
 
         if (created_moa_branch) {
             prop->kv_branch_delete(moa_branch_id);
@@ -2045,7 +2109,6 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     }
 
     // Build aggregator synthesis prompt
-    clear_active_sub();
     const std::string agg_id = cfg_.aggregator_model.empty() ? cfg_.models.front() : cfg_.aggregator_model;
     std::shared_ptr<InferenceEngine> agg = acquire_fn_(agg_id);
     set_active_sub(agg);
@@ -2131,6 +2194,7 @@ GenerationResult OrchestratedFusionEngine::run_moa(
     combined.stats.decode_tokens += agg_gen.stats.effective_decode_tokens();
     combined.token_ids.insert(combined.token_ids.end(), agg_gen.token_ids.begin(), agg_gen.token_ids.end());
     combined.stats.completion_tokens = combined.token_ids.size();
+    complete_stage_sub(agg_gen.stats.prefill_ms, combined.stats.tokens_per_sec());
     combined.finish_reason = (aborted || cancelled()) ? "cancelled" : agg_gen.finish_reason;
     return combined;
 }

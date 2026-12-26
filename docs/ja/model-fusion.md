@@ -10,7 +10,7 @@
 
 ![比較デモ：素の Qwen4-35B-A3B と Qwen4-35B-A3B -> LLM-jp-4.2-8B の Think Relay](../../assets/phollama-fusion-qwen4-llmjp42-ja.gif)
 
-*Apple M1 Pro 32GB ユニファイドメモリ + 外付け USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、Tools OFF、1.0倍速無編集の実時間録画。左：素の `Qwen4-35B-A3B`（`18.9s/turn`、`26.6` / `27.5 tok/s`、`16.77 GiB`、`Swap 0`）は日本語の回答に外国語やメタ思考が混入。右：`think_relay`（`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`）は両モデルを常駐させたまま（`22.89 GiB`、`14.2s/turn`、Turn 2 は `7.4s` / `30.4 tok/s`、prefill `683 ms` / `119 ms`、`KV HITS: 3`）`Qwen4` の思考を `LLM-jp-4.2-8B` に引き継ぎ、自然な3文の日本語を生成します。*
+*Apple M1 Pro 32GB ユニファイドメモリ + 外付け USB SSD + Q4_0 Dense Cache（`.phdc`）、`Thinking Budget: 256`、Tools OFF、1.0倍速無編集の実時間録画。左：素の `Qwen4-35B-A3B`（`18.9s/turn`、`26.4` / `27.5 tok/s`、`16.76 GiB`、`Swap 0`）は日本語の回答に外国語やメタ思考が混入。右：`think_relay`（`--fusion think_relay --max-loaded-models 2 --dense-quant q4_0`）は両モデルを常駐させたまま（`22.94 GiB`、`14.1s/turn`、Turn 2 は `7.3s` / `30.8 tok/s`、prefill `693 ms` / `125 ms`、`KV HITS: 3`）`Qwen4` の思考を `LLM-jp-4.2-8B` に引き継ぎ、自然な3文の日本語を生成します。*
 
 ## 目的に応じた使い分け
 

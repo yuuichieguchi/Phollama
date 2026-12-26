@@ -186,6 +186,8 @@ private:
     mutable double last_decode_tps_ = 0.0;
     mutable double last_prefill_tps_ = 0.0;
     mutable double last_prefill_ms_ = 0.0;
+    mutable double cur_turn_completed_prefill_ms_ = 0.0;
+    mutable uint64_t cur_turn_stage_base_requests_ = 0;
 };
 
 std::shared_ptr<InferenceEngine> create_registry_fusion_engine(
