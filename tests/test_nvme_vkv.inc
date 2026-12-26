@@ -244,17 +244,32 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(d2.evict_ids.size() == 2);
         CHECK(tr.hits() == 1 && tr.misses() == 2);
 
-        // LRU eviction check under max_delta_fetch: blocks refreshed more recently stay resident,
-        // and ties evict higher physical_id before lower physical_id (preserving early sinks).
-        phollama::VkvWorkingSetTracker lru_tr(0.95f, 8);
-        (void)lru_tr.plan_refresh(0, 0, {1, 2, 10, 20}, 4);
-        // Step 2: touch {1, 2} so {10, 20} become LRU; introduce {30, 31, 32} capped to 2.
-        auto ld = lru_tr.plan_refresh(0, 0, {30, 31, 32, 1}, 4, 2);
-        CHECK(ld.delta_fetch_ids.size() == 2);
-        CHECK(ld.delta_fetch_ids[0] == 30 && ld.delta_fetch_ids[1] == 31);
-        CHECK(ld.evict_ids.size() == 2);
-        // Must evict 20 before 10 (descending tie-break) and keep 1, 2!
-        CHECK(ld.evict_ids[0] == 20 && ld.evict_ids[1] == 10);
+        // Top-priority residence guard: even when Jaccard is very high (>= 0.90),
+        // a newly entering block inside the top-K priority slice MUST trigger DeltaFetch.
+        phollama::VkvWorkingSetTracker prio_tr(0.90f, 8, /*priority_top_k=*/4);
+        std::vector<uint64_t> base_ids;
+        base_ids.reserve(50);
+        for (uint64_t id = 1; id <= 50; ++id) base_ids.push_back(id);
+        auto pd0 = prio_tr.plan_refresh(0, 0, base_ids, 50);
+        CHECK(pd0.action == phollama::VkvRefreshAction::DeltaFetch);
+        CHECK(pd0.delta_fetch_ids.size() == 50);
+
+        // Same top-4, only 1 tail block swapped (Jaccard = 49/51 = 0.9608 >= 0.90) -> ReuseCached!
+        std::vector<uint64_t> tail_swap = base_ids;
+        tail_swap.back() = 999;
+        auto pd1 = prio_tr.plan_refresh(0, 0, tail_swap, 50);
+        CHECK(pd1.action == phollama::VkvRefreshAction::ReuseCached);
+        CHECK(pd1.jaccard > 0.90f);
+
+        // 1 new block enters index 1 (inside priority_top_k=4), Jaccard = 49/51 = 0.9608 >= 0.90
+        // MUST trigger exact DeltaFetch containing block 777!
+        std::vector<uint64_t> prio_enter = base_ids;
+        prio_enter[1] = 777;
+        auto pd2 = prio_tr.plan_refresh(0, 0, prio_enter, 50);
+        CHECK(pd2.action == phollama::VkvRefreshAction::DeltaFetch);
+        CHECK(pd2.jaccard > 0.90f);
+        CHECK(pd2.delta_fetch_ids.size() == 1 && pd2.delta_fetch_ids[0] == 777);
+        CHECK(pd2.evict_ids.size() == 1 && pd2.evict_ids[0] == 2);
     }
 
     // 5. NvmeKvStore QSA mode: F_NOCACHE write, QD=16 coalesced read, QSA scoring, CoW fork/drop,
@@ -630,6 +645,71 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(std::fabs(top_sc[0] - ref_best) < 1e-3f);
         std::cout << "  [NvmeVkv] score_qsa_index(4096 blk, 8x4x128) = " << ms << " ms\n";
         CHECK(ms < 10.0);
+        store.close();
+    }
+
+    // 9. Multi-token scale-invariant peak-normalized QSA scoring:
+    //    10 boilerplate queries with 5x norm matching 16 boilerplate blocks must NOT
+    //    drown out 1 needle query with 1x norm matching b_needle when top_k_blocks=16.
+    {
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = tmp_dir + "/vkv_qsa_norm_test";
+        cfg.model_fingerprint = 0x55667788ULL;
+        cfg.n_layers = 1;
+        cfg.n_head_kv = 1;
+        cfg.head_dim_k = 32;
+        cfg.head_dim_v = 32;
+        cfg.block_tokens = 4;
+        cfg.idx_dim = 64;
+        cfg.quant = phollama::VkvQuantType::Hq4_0;
+        cfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        cfg.check_disk_guard = false;
+        cfg.persistent = false;
+
+        phollama::NvmeKvStore store(cfg);
+        CHECK(store.open());
+        std::vector<float> zero_k(1 * 4 * 32, 0.0f);
+        std::vector<float> zero_v(1 * 4 * 32, 0.0f);
+
+        // 16 boilerplate blocks aligned with orthogonal dims [0..15] (scaled by 5.0),
+        // plus 1 needle block aligned with dim 31 (scaled by 1.0), and 16 distractor blocks.
+        uint64_t b_needle = 0;
+        for (uint32_t b = 0; b < 33; ++b) {
+            std::vector<float> ikey(64, 0.0f);
+            if (b < 16) {
+                // Strong boilerplate block on dim b with magnitude 5.0.
+                ikey[b] = 5.0f;
+            } else if (b == 16) {
+                // Single needle block on dim 31 with magnitude 1.0.
+                ikey[31] = 1.0f;
+            } else {
+                // Additional strong boilerplate blocks slightly weaker than top 16.
+                ikey[b - 17] = 4.5f;
+            }
+            uint64_t pid = 0;
+            CHECK(store.append_block_f32(0, 0, static_cast<int32_t>(b * 4), 4,
+                                         zero_k.data(), zero_v.data(),
+                                         ikey.data(), nullptr, &pid));
+            if (b == 16) b_needle = pid;
+        }
+
+        // 11 query tokens (1 head each): 10 boilerplate queries with 5x norm
+        // covering dims 0..9 (also matching dims 10..15 slightly via small cross term),
+        // and 1 needle query with 1x norm targeting dim 31.
+        std::vector<float> q_idx(11 * 64, 0.0f);
+        for (uint32_t t = 0; t < 10; ++t) {
+            q_idx[t * 64 + t] = 5.0f;
+            for (uint32_t d = 0; d < 16; ++d) {
+                if (d != t) q_idx[t * 64 + d] = 4.0f;
+            }
+        }
+        q_idx[10 * 64 + 31] = 1.0f;
+
+        std::vector<uint64_t> top_ids;
+        std::vector<float> top_sc;
+        CHECK(store.score_qsa_index(0, 0, q_idx.data(), 1, 11, 33, 16, top_ids, top_sc));
+        CHECK(top_ids.size() == 16);
+        CHECK(std::find(top_ids.begin(), top_ids.end(), b_needle) != top_ids.end());
         store.close();
     }
 

@@ -143,15 +143,16 @@ struct VkvRefreshDecision {
 
 class VkvWorkingSetTracker {
 public:
-    VkvWorkingSetTracker(float jaccard_threshold = 0.85f, uint32_t max_age_steps = 64);
+    VkvWorkingSetTracker(float jaccard_threshold = 0.85f,
+                         uint32_t max_age_steps = 64,
+                         size_t priority_top_k = 64);
 
-    void set_params(float jaccard_threshold, uint32_t max_age_steps);
+    void set_params(float jaccard_threshold, uint32_t max_age_steps, size_t priority_top_k = 64);
 
     VkvRefreshDecision plan_refresh(uint32_t seq_id,
                                     uint32_t layer,
                                     const std::vector<uint64_t>& selected_ids,
-                                    size_t max_resident_blocks,
-                                    size_t max_delta_fetch = 0);
+                                    size_t max_resident_blocks);
 
     void reset_sequence(uint32_t seq_id);
     void reset_all();
@@ -163,8 +164,6 @@ public:
 private:
     struct SlotState {
         std::vector<uint64_t> resident_sorted;
-        std::unordered_map<uint64_t, uint64_t> last_used_step;
-        uint64_t step_counter = 0;
         uint32_t age = 0;
         bool initialized = false;
     };
@@ -175,6 +174,7 @@ private:
 
     float jaccard_threshold_ = 0.85f;
     uint32_t max_age_steps_ = 64;
+    size_t priority_top_k_ = 64;
     std::unordered_map<uint64_t, SlotState> slots_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;

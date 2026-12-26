@@ -1632,9 +1632,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     : opts_(opts) {
     const std::string vkv_m = ascii_lower(opts_.kv_virtual_mode);
     const bool long_vkv_ctx =
-        (opts_.context_size >= 32768u) &&
-        ((vkv_m == "on" || vkv_m == "1" || vkv_m == "true") ||
-         (vkv_m != "off" && vkv_m != "0" && vkv_m != "false" && opts_.context_size >= 65536u));
+        ((vkv_m == "on" || vkv_m == "1" || vkv_m == "true") && opts_.context_size > 4096u) ||
+        (vkv_m != "off" && vkv_m != "0" && vkv_m != "false" && opts_.context_size >= 65536u);
     if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty() && !long_vkv_ctx) {
         std::string auto_draft = resolve_hyper_fast_companion_draft(
             model_path, /*allow_pull=*/opts_.hyper_fast, opts_.verbose);
@@ -2676,8 +2675,24 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                      l1_self_spec_draft_max_, n_rs_seq_);
     }
 
-    // Optional built-in MTP self-speculative context sharing model_ weights
+    bool vkv_enabled_ctx = false;
+    {
+        llama_kv_runtime_stats kvs{};
+        if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
+            kv_streaming_active_ = kvs.kv_streaming_enabled;
+            kv_resident_layers_actual_ = kvs.kv_resident_layers;
+            kv_streamed_layers_actual_ = kvs.kv_streamed_layers;
+            kv_rot_k_ = kvs.n_rot_k;
+            kv_rot_v_ = kvs.n_rot_v;
+            kv_grow_events_ = kvs.kv_grow_events;
+            vkv_enabled_ctx = kvs.vkv_enabled;
+        }
+    }
+
+    // Optional built-in MTP self-speculative context sharing model_ weights.
+    // Skip when NVMe-VKV is active: MTP holds no virtualized cold store and its KV would waste VRAM.
     if (opts_.enable_mtp && opts_.draft_model_path.empty() &&
+        !vkv_enabled_ctx &&
         llama_model_n_layer_nextn(model_) > 0 && supports_spec_rollback_) {
         report_load_progress("initializing MTP", 0.99);
         const size_t mtp_moe_bytes = llama_has_ext_moe_cache(ctx_)
@@ -3169,19 +3184,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             (ctx_seq > 0) ? ctx_seq : (n_ctx_total_ / n_slots_),
             std::max<uint32_t>(32u, per_slot_ctx));
     }
-    bool vkv_enabled_ctx = false;
-    {
-        llama_kv_runtime_stats kvs{};
-        if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
-            kv_streaming_active_ = kvs.kv_streaming_enabled;
-            kv_resident_layers_actual_ = kvs.kv_resident_layers;
-            kv_streamed_layers_actual_ = kvs.kv_streamed_layers;
-            kv_rot_k_ = kvs.n_rot_k;
-            kv_rot_v_ = kvs.n_rot_v;
-            kv_grow_events_ = kvs.kv_grow_events;
-            vkv_enabled_ctx = kvs.vkv_enabled;
-        }
-    }
     n_batch_ = (draft_is_dflash_family_ || partial_cpu_offload || vkv_enabled_ctx)
                    ? std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_))
                    : llama_n_batch(ctx_);
@@ -3624,7 +3626,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 VkvQuantType qt = VkvQuantType::Hq4_0;
                 (void)parse_vkv_quant_type(opts_.kv_virtual_quant, qt);
                 vcfg.quant = qt;
-                vcfg.hadamard_enabled = (qt == VkvQuantType::Hq4_0 || qt == VkvQuantType::AsymQ8K_Q4V);
+                // llama.cpp already applies Walsh-Hadamard rotation to quantized K/V when n_rot > 0.
+                // Avoid double-rotating (H(H(x)) = x) which cancels rotation prior to 4-bit quantization.
+                const bool llama_rotated_kv = (kvs_probe.n_rot_k > 0 || kvs_probe.n_rot_v > 0);
+                vcfg.hadamard_enabled =
+                    (qt == VkvQuantType::Hq4_0 || qt == VkvQuantType::AsymQ8K_Q4V) && !llama_rotated_kv;
                 vcfg.persistent = true;
                 vcfg.check_disk_guard = true;
                 if (qsa_vkv_on) {
@@ -3722,10 +3728,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                     q_idx_f32, n_idx_heads, n_tokens, 0u, max_ws_blocks, top_pids, top_sc)) {
                                 return false;
                             }
-                            const size_t max_delta = (n_tokens <= 32u) ? 64u : 96u;
                             auto dec = b->tracker->plan_refresh(
                                 static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
-                                top_pids, max_ws_blocks, max_delta);
+                                top_pids, max_ws_blocks);
                             const bool is_hit = (dec.action == VkvRefreshAction::ReuseCached);
                             b->store->record_refresh_result(is_hit);
                             if (out_active_slots) *out_active_slots = static_cast<uint32_t>(top_pids.size());

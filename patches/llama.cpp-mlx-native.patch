@@ -18691,7 +18691,7 @@ index 1187cc7..73a4726 100644
          assert(i < pos.size());
          assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 3866d59..08706f7 100644
+index 3866d59..002b779 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -8,14 +8,174 @@
@@ -18869,22 +18869,28 @@ index 3866d59..08706f7 100644
  llama_memory_hybrid_idx::llama_memory_hybrid_idx(
          const llama_model & model,
                       bool   no_alloc,
-@@ -43,12 +203,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+@@ -39,16 +199,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+                             /* layer filters */
+     const layer_filter_cb & filter_attn,
+     const layer_filter_cb & filter_recr,
+-    const layer_filter_cb & filter_idx) :
++    const layer_filter_cb & filter_idx,
++                     bool   allow_vkv) :
      llama_memory_hybrid(
          model,
          no_alloc,
 -        type_k, type_v, v_trans, kv_size, n_swa, swa_type,
-+        type_k, type_v, v_trans, vkv_eff_kv_size_init(model, kv_size, filter_idx != nullptr), n_swa, swa_type,
++        type_k, type_v, v_trans, vkv_eff_kv_size_init(model, kv_size, filter_idx != nullptr && allow_vkv), n_swa, swa_type,
          type_r, type_s, rs_size,
          n_seq_max, n_rs_seq, rs_replay, offload, unified,
          filter_attn, filter_recr),
      hparams_idx(model.hparams),
      mem_idx(filter_idx == nullptr ? nullptr : [&] {
-+        const uint32_t eff_kv_size = vkv_eff_kv_size_init(model, kv_size, true);
++        const uint32_t eff_kv_size = vkv_eff_kv_size_init(model, kv_size, allow_vkv);
          // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
          std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
          // a k-pool indexer caches its per-token rows and the pooled key side by side
-@@ -63,13 +224,39 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+@@ -63,13 +225,39 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
          hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
          hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
  
@@ -18899,7 +18905,7 @@ index 3866d59..08706f7 100644
 -    }()) {}
 +    }()) {
 +    const uint32_t eff_kv_size = vkv_compute_phys_cap(
-+        model, kv_size, filter_idx != nullptr,
++        model, kv_size, filter_idx != nullptr && allow_vkv,
 +        vkv_enabled, vkv_ws_blocks, vkv_ws_cells, vkv_hot_tokens);
 +    vkv_idx_n_head = model.hparams.indexer_n_head;
 +    vkv_idx_dim    = model.hparams.indexer_head_size;
@@ -18927,18 +18933,7 @@ index 3866d59..08706f7 100644
  
  llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
      // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
-@@ -119,7 +306,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
-         // prepare the attention cache
-         auto heads_attn = get_mem_attn()->prepare(ubatches);
-         if (heads_attn.empty()) {
--            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
-+            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches (U=%zu, u0_toks=%u, kv_sz=%u, ws=%u)\n",
-+                            __func__, ubatches.size(), ubatches.empty() ? 0u : ubatches[0].n_tokens,
-+                            get_mem_attn()->get_size(), vkv_ws_cells);
-             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
-         }
- 
-@@ -151,6 +340,13 @@ void llama_memory_hybrid_idx::clear(bool data) {
+@@ -151,6 +339,13 @@ void llama_memory_hybrid_idx::clear(bool data) {
          mem_idx->clear(data);
          mem_idx_stale_set(-1, 0);
      }
@@ -18952,7 +18947,7 @@ index 3866d59..08706f7 100644
  }
  
  // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
-@@ -192,6 +388,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
+@@ -192,6 +387,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
          mem_idx_stale_set(seq_id, stale);
      }
  
@@ -18969,7 +18964,7 @@ index 3866d59..08706f7 100644
      return get_mem_attn()->seq_rm(seq_id, p0, p1);
  }
  
-@@ -207,6 +413,14 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
+@@ -207,6 +412,14 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
          // pooled keys, the destination rebuilds its layout and re-pools into the same rows
          mem_idx_stale_set(seq_id_dst, 0);
      }
@@ -18984,7 +18979,7 @@ index 3866d59..08706f7 100644
  }
  
  void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
-@@ -260,6 +474,20 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
+@@ -260,6 +473,20 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
      }
  }
  
@@ -19005,7 +19000,7 @@ index 3866d59..08706f7 100644
  void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
      // note: repeats llama_memory_hybrid::state_read
      // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
-@@ -314,6 +542,370 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
+@@ -314,6 +541,348 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
      return mem_idx.get();
  }
  
@@ -19160,31 +19155,9 @@ index 3866d59..08706f7 100644
 +
 +    std::vector<float> q_f32;
 +    vkv_unpack_tensor_to_f32(idx_q_tensor, nullptr, q_f32);
-+    uint32_t n_toks = (uint32_t) (idx_q_tensor->ne[2] > 0 ? idx_q_tensor->ne[2] : 1);
++    const uint32_t n_toks = (uint32_t) (idx_q_tensor->ne[2] > 0 ? idx_q_tensor->ne[2] : 1);
 +    const bool is_decode_single = (n_toks == 1);
-+
-+    // Pool bulk prefill queries (n_toks > 64) into 8 groups for fast C++ scoring,
-+    // while keeping query turns (n_toks <= 64) 100% exact per token.
-+    std::vector<float> q_pooled;
 +    const float * q_score_ptr = q_f32.data();
-+    if (n_toks > 64u) {
-+        const uint32_t n_grp = 8u;
-+        const uint32_t g_sz  = n_toks / n_grp;
-+        const size_t stride  = (size_t) vkv_idx_n_head * vkv_idx_dim;
-+        q_pooled.assign((size_t) n_grp * stride, 0.0f);
-+        for (uint32_t g = 0; g < n_grp; ++g) {
-+            const uint32_t t0 = g * g_sz;
-+            const uint32_t t1 = (g + 1u == n_grp) ? n_toks : (t0 + g_sz);
-+            const float inv = 1.0f / (float) (t1 - t0);
-+            for (uint32_t t = t0; t < t1; ++t) {
-+                for (size_t k = 0; k < stride; ++k) {
-+                    q_pooled[(size_t) g * stride + k] += q_f32[(size_t) t * stride + k] * inv;
-+                }
-+            }
-+        }
-+        q_score_ptr = q_pooled.data();
-+        n_toks = n_grp;
-+    }
 +
 +    ggml_tensor * kt = get_mem_attn()->get_k_storage(il);
 +    ggml_tensor * vt = get_mem_attn()->get_v_storage(il);
@@ -19376,7 +19349,7 @@ index 3866d59..08706f7 100644
  //
  // llama_memory_hybrid_idx_context
  //
-@@ -359,6 +951,14 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+@@ -359,6 +928,14 @@ struct llama_memory_hybrid_idx_context::kpool_state {
      uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
  };
  
@@ -19391,7 +19364,7 @@ index 3866d59..08706f7 100644
  namespace {
  
  // The last padded pool is always unused.
-@@ -383,6 +983,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+@@ -383,6 +960,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
      return *kpool_lay;
  }
  
@@ -19405,7 +19378,7 @@ index 3866d59..08706f7 100644
  // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
  // append. A sequence edit can regroup them, and mem_idx_stale tells us it happened.
  const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
-@@ -569,6 +1176,60 @@ bool llama_memory_hybrid_idx_context::apply() {
+@@ -569,6 +1153,60 @@ bool llama_memory_hybrid_idx_context::apply() {
      return res;
  }
  
@@ -19466,7 +19439,7 @@ index 3866d59..08706f7 100644
  bool llama_memory_hybrid_idx_context::kpool_track() const {
      // Derived from mem instead of being cached.
      return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
-@@ -659,8 +1320,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -659,8 +1297,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
  
      // a pool is marked once per rep: sequences sharing cells (a seq_cp, or tokens decoded for several sequences)
      // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
@@ -19481,7 +19454,7 @@ index 3866d59..08706f7 100644
          const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
          if (st.rep_gen[rep] != st.generation) {
              st.rep_gen[rep] = st.generation;
-@@ -701,6 +1368,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -701,6 +1345,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
      const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
      const uint32_t n_tps = by_order ? (uint32_t) sinfo->size() : 0;
  
@@ -19501,7 +19474,7 @@ index 3866d59..08706f7 100644
      for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
          const llama_pos p = ubatch.pos[i];
          for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
-@@ -709,8 +1389,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -709,8 +1366,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
              if (by_order) {
                  const int64_t r = kpool_rank(sq.cells, p, sinfo->idxs[i / n_tps][i % n_tps]);
                  GGML_ASSERT(r >= 0);
@@ -19517,7 +19490,7 @@ index 3866d59..08706f7 100644
                  }
                  continue;
              }
-@@ -760,7 +1445,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -760,7 +1422,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
      const uint32_t n_kv  = get_idx()->get_n_kv();
  
      const auto & st  = kpool_cur();
@@ -19526,7 +19499,7 @@ index 3866d59..08706f7 100644
  
      const uint32_t n_tokens = ubatch->n_tokens;
      const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
-@@ -773,7 +1458,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -773,7 +1435,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
      GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
      GGML_ASSERT(st.is_new.size() == st.n_pool_real);
      GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
@@ -19536,7 +19509,7 @@ index 3866d59..08706f7 100644
      GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
      GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
      GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
-@@ -934,6 +1620,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -934,6 +1597,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          }
      }
  
@@ -19560,7 +19533,7 @@ index 3866d59..08706f7 100644
      // a pool is visible when it belongs to the token's sequence and ends at or before it
      auto fill_mask = [&](auto * data) {
          using T = std::remove_pointer_t<decltype(data)>;
-@@ -949,8 +1652,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -949,8 +1629,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
  
              const uint32_t p0 = seq_pool_start[s];
              const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
@@ -19573,7 +19546,7 @@ index 3866d59..08706f7 100644
              std::fill(row + p0, row + p0 + nv, keep);
  
              // Finite visible pools occupy the first min(nv, n_top) ranked slots.
-@@ -974,18 +1679,36 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -974,18 +1656,36 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          const llama_pos    p = ubatch->pos[i];
          const auto & sq = lay.seqs[s];
  
@@ -19613,7 +19586,7 @@ index 3866d59..08706f7 100644
                  const llama_pos pt = p - (llama_pos) k;
                  auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
                  if (it != sq.cells.end() && it->first == pt) {
-@@ -993,9 +1716,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -993,9 +1693,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
                      real = true;
                  }
              }
@@ -19626,10 +19599,20 @@ index 3866d59..08706f7 100644
              }
          }
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ebd082a..622a498 100644
+index ebd082a..7d2916e 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
-@@ -79,6 +79,14 @@ public:
+@@ -40,7 +40,8 @@ public:
+     const layer_filter_cb & filter_attn,
+     const layer_filter_cb & filter_recr,
+                             /* the indexer cache exists only if this is given */
+-    const layer_filter_cb & filter_idx);
++    const layer_filter_cb & filter_idx,
++                     bool   allow_vkv = true);
+ 
+     // Defined out of line because kpool_layout is incomplete here.
+     ~llama_memory_hybrid_idx();
+@@ -79,6 +80,14 @@ public:
  
      llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
  
@@ -19644,7 +19627,7 @@ index ebd082a..622a498 100644
      // The model's indexer pool size.
      uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
  
-@@ -93,6 +101,7 @@ public:
+@@ -93,6 +102,7 @@ public:
  
      const kpool_layout & kpool_layout_update();
      const kpool_layout & kpool_layout_get() const;
@@ -19652,7 +19635,7 @@ index ebd082a..622a498 100644
  
      // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
      // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
-@@ -109,6 +118,26 @@ public:
+@@ -109,6 +119,26 @@ public:
      const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
      void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
  
@@ -19679,7 +19662,7 @@ index ebd082a..622a498 100644
  private:
      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
      // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
-@@ -130,6 +159,36 @@ private:
+@@ -130,6 +160,36 @@ private:
      llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
  
      stale_pos_t mem_idx_stale = stale_pos_clean();
@@ -19716,7 +19699,7 @@ index ebd082a..622a498 100644
  };
  
  class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
-@@ -180,6 +239,10 @@ public:
+@@ -180,6 +240,10 @@ public:
      bool next()  override;
      bool apply() override;
  
@@ -19727,7 +19710,7 @@ index ebd082a..622a498 100644
      //
      // llama_memory_hybrid_idx_context specific API
      //
-@@ -187,6 +250,8 @@ public:
+@@ -187,6 +251,8 @@ public:
      // nullptr with no indexer
      const llama_kv_cache_context * get_idx() const;
  
@@ -19736,7 +19719,7 @@ index ebd082a..622a498 100644
      // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
      uint32_t get_n_stream() const;
  
-@@ -226,6 +291,10 @@ private:
+@@ -226,6 +292,10 @@ private:
      // unique_ptr because kpool_state is incomplete here.
      std::unique_ptr<kpool_state> kpool_st;
  
@@ -21828,7 +21811,7 @@ index e2db739..88868f3 100644
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 0cc4421..6c19070 100644
+index 0cc4421..c071455 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -26,21 +26,43 @@
@@ -23230,7 +23213,17 @@ index 0cc4421..6c19070 100644
  bool llama_model::no_alloc() const {
      return params.no_alloc;
  }
-@@ -3463,7 +4741,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3243,7 +4521,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     /* unified           */ cparams.kv_unified,
+                     /* filter_attn       */ std::move(filter_attn),
+                     /* filter_recr       */ std::move(filter_recr),
+-                    /* filter_idx        */ std::move(filter_idx));
++                    /* filter_idx        */ std::move(filter_idx),
++                    /* allow_vkv         */ params.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
+             } break;
+         case LLM_ARCH_MOSHI:
+             {
+@@ -3463,7 +4742,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      // only the sparse-attention architectures use llama_memory_hybrid_idx
                      // a null filter_idx means the GGUF has no indexer tensors
                      llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
@@ -23239,7 +23232,7 @@ index 0cc4421..6c19070 100644
                      if (arch == LLM_ARCH_KIMI_K31) {
                          // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                          // the KDA layers stay recurrent
-@@ -3487,7 +4765,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3487,7 +4766,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                          };
                      } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
@@ -23248,7 +23241,7 @@ index 0cc4421..6c19070 100644
                          filter_attn = [&](uint32_t il) {
                              return il < hparams.n_layer() && !hparams.is_recr(il);
                          };
-@@ -3495,15 +4773,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3495,15 +4774,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              return il < hparams.n_layer() && hparams.is_recr(il);
                          };
  
@@ -23267,7 +23260,17 @@ index 0cc4421..6c19070 100644
                              filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                              filter_recr = [&](uint32_t)    { return false; };
                              if (filter_idx) {
-@@ -3678,6 +4953,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3553,7 +4829,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* unified           */ cparams.kv_unified,
+                             /* filter_attn       */ std::move(filter_attn),
+                             /* filter_recr       */ std::move(filter_recr),
+-                            /* filter_idx        */ std::move(filter_idx));
++                            /* filter_idx        */ std::move(filter_idx),
++                            /* allow_vkv         */ params.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
+                     } else {
+                         res = new llama_memory_hybrid(
+                             /* model             */ *this,
+@@ -3678,6 +4955,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
      return res;
  }
  
@@ -23278,7 +23281,7 @@ index 0cc4421..6c19070 100644
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
-@@ -3700,6 +4979,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -3700,6 +4981,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  
@@ -23292,7 +23295,7 @@ index 0cc4421..6c19070 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -3802,6 +5088,76 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
+@@ -3802,6 +5090,76 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
      return model->hparams.n_head_kv();
  }
  
@@ -23369,7 +23372,7 @@ index 0cc4421..6c19070 100644
  int32_t llama_model_n_swa(const llama_model * model) {
      // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
      // other compression ratios, so we return 0 here
-@@ -3852,6 +5208,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3852,6 +5210,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_RWKV7:
          case LLM_ARCH_ARWKV7:
          case LLM_ARCH_WAVTOKENIZER_DEC:
@@ -23377,7 +23380,7 @@ index 0cc4421..6c19070 100644
          case LLM_ARCH_NEMOTRON_H:
          case LLM_ARCH_NEMOTRON_H_MOE:
          case LLM_ARCH_METIS16:
-@@ -4407,3 +5764,114 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4407,3 +5766,114 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
@@ -36254,7 +36257,7 @@ index 06f0adf..6c6b50a 100644
      ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,         hparams.rope_freq_base_train_swa, false);
  
 diff --git a/src/models/models.h b/src/models/models.h
-index 4c05b7d..d8e8edf 100644
+index 4c05b7d..b1a0b6b 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -1738,6 +1738,23 @@ struct llama_model_dflash : public llama_model_base {
@@ -36281,7 +36284,17 @@ index 4c05b7d..d8e8edf 100644
  struct llama_model_mistral_large4 : public llama_model_base {
      llama_model_mistral_large4(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
-@@ -3251,7 +3268,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3242,7 +3259,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+                     ggml_tensor ** sel_rows,
+-                            int   il);
++                            int   il,
++                    ggml_tensor * prebuilt_q = nullptr);
+ 
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+@@ -3251,7 +3269,8 @@ struct llama_model_qwen4exp : public llama_model_base {
  
          ggml_tensor * build_layer_ffn(
                      ggml_tensor * cur,
@@ -36837,7 +36850,7 @@ index 53e2304..97f2b98 100644
      ggml_tensor * inpL;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f8b5b05..a3c6a52 100644
+index f8b5b05..3b0449c 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -5,6 +5,7 @@
@@ -37170,7 +37183,7 @@ index f8b5b05..a3c6a52 100644
      inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
  
      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
-@@ -1028,6 +1194,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1028,11 +1194,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
@@ -37178,10 +37191,55 @@ index f8b5b05..a3c6a52 100644
 +    if (all_pools && inp_kpool->full_sel != nullptr) {
 +        return inp_kpool->full_sel;
 +    }
++    // Build and expand indexer_q strictly BEFORE gather_pooled(indexer_k) so that
++    // NVMe-VKV updates (kt, vt, it) triggered at indexer_q-<il> are visible when
++    // gather_pooled reads mem_idx->k for indexer_score-<il> (prevents WAR hazard).
++    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
++    q = ggml_reshape_3d(ctx0, q, idx_dim, hparams.indexer_n_head, n_tokens);
++    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
++    q = build_rope(q, inp_pos, il);
++    cb(q, "indexer_q", il);
++    ggml_build_forward_expand(gf, q);
++
      ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
      cb(pooled, "indexer_k", il);
-@@ -1096,6 +1266,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
++    ggml_build_forward_expand(gf, pooled);
+ 
+-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
++    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il, q);
+ }
+ 
+ // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
+@@ -1078,17 +1259,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+         ggml_tensor *           cur,
+         ggml_tensor *           inp_pos,
+         ggml_tensor **          sel_rows,
+-        int                     il) {
++        int                     il,
++        ggml_tensor *           prebuilt_q) {
+     const int64_t idx_dim = hparams.indexer_head_size;
+     const int64_t n_idx_h = hparams.indexer_n_head;
+     const int64_t kpool   = inp_kpool->kpool;
+     const int64_t n_pool  = pooled->ne[2];
+ 
+-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+-    q = build_rope(q, inp_pos, il);
+-    cb(q, "indexer_q", il);
++    ggml_tensor * q = prebuilt_q;
++    if (!q) {
++        q = build_lora_mm(model.layers[il].index_q_proj, cur);
++        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
++        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
++        q = build_rope(q, inp_pos, il);
++        cb(q, "indexer_q", il);
++    }
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+@@ -1096,6 +1281,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
      cb(score, "indexer_score", il);
  
@@ -37189,7 +37247,7 @@ index f8b5b05..a3c6a52 100644
      const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
      ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
      cb(top_k, "indexer_top_k", il);
-@@ -1134,6 +1305,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1134,6 +1320,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
          res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
          cb(sel, "indexer_sel", il);
@@ -37199,7 +37257,7 @@ index f8b5b05..a3c6a52 100644
  
          return sel;
      }
-@@ -1187,6 +1361,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1187,6 +1376,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
      sel = ggml_cont(ctx0, sel);
      cb(sel, "indexer_sel", il);
@@ -37209,7 +37267,7 @@ index f8b5b05..a3c6a52 100644
  
      return sel;
  }
-@@ -1425,9 +1602,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1425,9 +1617,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
      const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
  
@@ -37219,7 +37277,7 @@ index f8b5b05..a3c6a52 100644
      ggml_tensor * state = nullptr;
      if (inp) {
          state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-@@ -1437,11 +1611,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1437,11 +1626,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
      cb(state, "state_predelta", il);
  
@@ -37237,7 +37295,7 @@ index f8b5b05..a3c6a52 100644
  
      ggml_tensor * conv_qkv_mix = conv_output_silu;
  
-@@ -1502,7 +1682,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1502,7 +1697,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -37246,7 +37304,7 @@ index f8b5b05..a3c6a52 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1525,7 +1705,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1525,7 +1720,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              LLM_FFN_SILU, true,
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
@@ -37256,7 +37314,7 @@ index f8b5b05..a3c6a52 100644
      cb(moe_out, "ffn_moe_out", il);
  
      // shared experts, as in the Qwen3Next reference
-@@ -1572,10 +1753,16 @@ public:
+@@ -1572,10 +1768,16 @@ public:
  
      bool can_reuse(const llm_graph_params & params) override {
          mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
@@ -37275,7 +37333,7 @@ index f8b5b05..a3c6a52 100644
  
      const llama_model & model;
  
-@@ -1584,6 +1771,8 @@ public:
+@@ -1584,6 +1786,8 @@ public:
  
      // scratch, reused across set_input() calls
      std::vector<llama_token> prev;
@@ -37284,7 +37342,7 @@ index f8b5b05..a3c6a52 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1607,7 +1796,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1607,7 +1811,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      const int64_t eos      = hparams.ple_eos_token_id;
      const int64_t n_prev   = n_gram - 1;
  
@@ -37294,7 +37352,7 @@ index f8b5b05..a3c6a52 100644
  
      for (int64_t i = 0; i < n_tokens; ++i) {
          // the preceding tokens would be ambiguous, see get_prev_tokens()
-@@ -1659,9 +1849,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1659,9 +1864,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -37322,7 +37380,7 @@ index f8b5b05..a3c6a52 100644
          const bool prefetch = model.can_prefetch.count(ple);
          if (prefetch) {
              llama_prefetch_rows(ple, idx.data(), idx.size());
-@@ -1719,6 +1925,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1719,6 +1940,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      // the attention cells see every ubatch regardless of the layer types
      auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
  
@@ -37345,7 +37403,7 @@ index f8b5b05..a3c6a52 100644
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
      ggml_tensor * rows = ple_inp->rows;
-@@ -1795,7 +2017,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1795,7 +2032,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
      ggml_tensor * w = model.layers[il].ple_conv1d;
  
      ggml_tensor * conv_out;

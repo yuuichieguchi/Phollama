@@ -15,7 +15,12 @@
 #include <numeric>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -469,44 +474,58 @@ VkvMinMaxBox VkvMinMaxBox::merge(const VkvMinMaxBox* boxes, size_t n_boxes, size
 // VkvWorkingSetTracker (adaptive Jaccard refresh + delta fetch)
 // ---------------------------------------------------------------------------
 
-VkvWorkingSetTracker::VkvWorkingSetTracker(float jaccard_threshold, uint32_t max_age_steps)
+VkvWorkingSetTracker::VkvWorkingSetTracker(float jaccard_threshold,
+                                           uint32_t max_age_steps,
+                                           size_t priority_top_k)
     : jaccard_threshold_(std::clamp(jaccard_threshold, 0.0f, 1.0f)),
-      max_age_steps_(std::max<uint32_t>(1u, max_age_steps)) {}
+      max_age_steps_(std::max<uint32_t>(1u, max_age_steps)),
+      priority_top_k_(priority_top_k) {}
 
-void VkvWorkingSetTracker::set_params(float jaccard_threshold, uint32_t max_age_steps) {
+void VkvWorkingSetTracker::set_params(float jaccard_threshold,
+                                      uint32_t max_age_steps,
+                                      size_t priority_top_k) {
     jaccard_threshold_ = std::clamp(jaccard_threshold, 0.0f, 1.0f);
     max_age_steps_ = std::max<uint32_t>(1u, max_age_steps);
+    priority_top_k_ = priority_top_k;
 }
 
 VkvRefreshDecision VkvWorkingSetTracker::plan_refresh(uint32_t seq_id,
                                                       uint32_t layer,
                                                       const std::vector<uint64_t>& selected_ids,
-                                                      size_t max_resident_blocks,
-                                                      size_t max_delta_fetch) {
+                                                      size_t max_resident_blocks) {
     VkvRefreshDecision dec;
-    std::vector<uint64_t> want = selected_ids;
-    std::sort(want.begin(), want.end());
-    want.erase(std::unique(want.begin(), want.end()), want.end());
-    if (max_resident_blocks > 0 && want.size() > max_resident_blocks) {
-        want.resize(max_resident_blocks);
+    // Preserve score ordering when deduplicating and truncating to max_resident_blocks.
+    std::vector<uint64_t> want;
+    want.reserve(max_resident_blocks > 0 ? std::min(selected_ids.size(), max_resident_blocks)
+                                         : selected_ids.size());
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(selected_ids.size());
+    std::vector<uint64_t> priority_ids;
+    const size_t prio_limit = std::min(priority_top_k_, selected_ids.size());
+    priority_ids.reserve(prio_limit);
+    for (uint64_t id : selected_ids) {
+        if (!seen.insert(id).second) continue;
+        if (max_resident_blocks > 0 && want.size() >= max_resident_blocks) break;
+        if (priority_ids.size() < priority_top_k_) {
+            priority_ids.push_back(id);
+        }
+        want.push_back(id);
     }
+    std::sort(want.begin(), want.end());
 
     auto& st = slots_[make_key(seq_id, layer)];
-    ++st.step_counter;
     if (!st.initialized) {
         dec.action = VkvRefreshAction::DeltaFetch;
         dec.jaccard = want.empty() ? 1.0f : 0.0f;
         dec.delta_fetch_ids = want;
-        st.resident_sorted = want;
-        st.last_used_step.clear();
-        for (uint64_t id : want) st.last_used_step[id] = st.step_counter;
+        st.resident_sorted = std::move(want);
         st.age = 0;
         st.initialized = true;
         ++misses_;
         return dec;
     }
 
-    // Compute intersection and symmetric differences between sorted sets.
+    // Compute exact intersection and symmetric differences between sorted sets.
     size_t i = 0;
     size_t j = 0;
     size_t inter = 0;
@@ -514,7 +533,6 @@ VkvRefreshDecision VkvWorkingSetTracker::plan_refresh(uint32_t seq_id,
     std::vector<uint64_t> stale;
     while (i < st.resident_sorted.size() && j < want.size()) {
         if (st.resident_sorted[i] == want[j]) {
-            st.last_used_step[want[j]] = st.step_counter;
             ++inter;
             ++i;
             ++j;
@@ -533,7 +551,16 @@ VkvRefreshDecision VkvWorkingSetTracker::plan_refresh(uint32_t seq_id,
     const float jacc = (uni == 0) ? 1.0f : (static_cast<float>(inter) / static_cast<float>(uni));
     dec.jaccard = jacc;
 
-    if (jacc >= jaccard_threshold_ && st.age < max_age_steps_) {
+    // Top-priority residence guard: never skip a refresh if any highest-scoring block is missing.
+    bool top_priority_resident = true;
+    for (uint64_t pid : priority_ids) {
+        if (!std::binary_search(st.resident_sorted.begin(), st.resident_sorted.end(), pid)) {
+            top_priority_resident = false;
+            break;
+        }
+    }
+
+    if (top_priority_resident && jacc >= jaccard_threshold_ && st.age < max_age_steps_) {
         dec.action = VkvRefreshAction::ReuseCached;
         ++st.age;
         ++hits_;
@@ -541,53 +568,9 @@ VkvRefreshDecision VkvWorkingSetTracker::plan_refresh(uint32_t seq_id,
     }
 
     dec.action = VkvRefreshAction::DeltaFetch;
-    if (max_delta_fetch > 0 && missing.size() > max_delta_fetch) {
-        std::unordered_set<uint64_t> res_set(st.resident_sorted.begin(), st.resident_sorted.end());
-        std::unordered_set<uint64_t> picked;
-        std::vector<uint64_t> capped_missing;
-        capped_missing.reserve(max_delta_fetch);
-        for (uint64_t id : selected_ids) {
-            if (capped_missing.size() >= max_delta_fetch) break;
-            if (res_set.count(id) == 0 && picked.insert(id).second) {
-                capped_missing.push_back(id);
-            }
-        }
-        // Evict true LRU stale blocks first; tie-break by descending physical_id so
-        // early attention-sink and early-document blocks are not evicted before recent noise.
-        std::sort(stale.begin(), stale.end(), [&](uint64_t a, uint64_t b) {
-            const auto ita = st.last_used_step.find(a);
-            const auto itb = st.last_used_step.find(b);
-            const uint64_t ta = (ita != st.last_used_step.end()) ? ita->second : 0u;
-            const uint64_t tb = (itb != st.last_used_step.end()) ? itb->second : 0u;
-            if (ta != tb) return ta < tb;
-            return a > b;
-        });
-        const size_t evict_n = std::min(stale.size(), capped_missing.size());
-        std::vector<uint64_t> capped_evict(stale.begin(), stale.begin() + static_cast<std::ptrdiff_t>(evict_n));
-        std::unordered_set<uint64_t> evict_set(capped_evict.begin(), capped_evict.end());
-        std::vector<uint64_t> new_res;
-        new_res.reserve(st.resident_sorted.size() - capped_evict.size() + capped_missing.size());
-        for (uint64_t id : st.resident_sorted) {
-            if (evict_set.count(id) == 0) new_res.push_back(id);
-        }
-        for (uint64_t id : capped_evict) st.last_used_step.erase(id);
-        for (uint64_t id : capped_missing) {
-            new_res.push_back(id);
-            st.last_used_step[id] = st.step_counter;
-        }
-        std::sort(new_res.begin(), new_res.end());
-        new_res.erase(std::unique(new_res.begin(), new_res.end()), new_res.end());
-        std::sort(capped_missing.begin(), capped_missing.end());
-        dec.delta_fetch_ids = std::move(capped_missing);
-        dec.evict_ids = std::move(capped_evict);
-        st.resident_sorted = std::move(new_res);
-    } else {
-        for (uint64_t id : stale) st.last_used_step.erase(id);
-        for (uint64_t id : missing) st.last_used_step[id] = st.step_counter;
-        dec.delta_fetch_ids = std::move(missing);
-        dec.evict_ids = std::move(stale);
-        st.resident_sorted = std::move(want);
-    }
+    dec.delta_fetch_ids = std::move(missing);
+    dec.evict_ids = std::move(stale);
+    st.resident_sorted = std::move(want);
     st.age = 0;
     ++misses_;
     return dec;
@@ -906,6 +889,33 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
         return true;
     }
 
+#if defined(__APPLE__)
+    for (size_t i = 0; i < runs_off_len.size(); ++i) {
+        out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second));
+    }
+    struct DispatchCtx {
+        const NvmeKvStore* self;
+        int fd;
+        const std::pair<uint64_t, uint64_t>* runs;
+        std::vector<uint8_t>* bufs;
+        std::atomic<bool> ok{true};
+    };
+    DispatchCtx dctx{this, blk_fd_, runs_off_len.data(), out_bufs.data(), true};
+    dispatch_apply_f(runs_off_len.size(),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &dctx,
+                     [](void* raw, size_t i) {
+                         auto* ctx = static_cast<DispatchCtx*>(raw);
+                         if (!ctx->ok.load(std::memory_order_relaxed)) return;
+                         if (!ctx->self->pread_exact_locked(ctx->fd,
+                                                            ctx->bufs[i].data(),
+                                                            ctx->bufs[i].size(),
+                                                            ctx->runs[i].first)) {
+                             ctx->ok.store(false, std::memory_order_relaxed);
+                         }
+                     });
+    return dctx.ok.load(std::memory_order_relaxed);
+#else
     const size_t n_workers = std::min<size_t>(cfg_.io_queue_depth, runs_off_len.size());
     std::atomic<size_t> next_idx{0};
     std::atomic<bool> ok{true};
@@ -932,6 +942,7 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
     }
     for (auto& t : workers) t.join();
     return ok.load(std::memory_order_relaxed);
+#endif
 }
 
 uint64_t NvmeKvStore::allocate_phys_id_locked(uint64_t& out_blk_off, uint64_t& out_idx_off) {
@@ -1514,12 +1525,35 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
 
     // Unified CoW-safe physical-ID-indexed Q8_0 cache (zero duplication across seq_cp forks).
     const size_t q8_cache_elems = phys_qsa_q8_.size() / q8_row_b;
+    const size_t k = std::min<size_t>(top_k_blocks, n_avail);
 
-    // Score by max over query tokens of sum_h max(0, q_h . k_b) / sqrt(idx_dim)
-    // using chunked Accelerate cblas_sgemm (AMX) when available.
+    // Fast exact single-token path: max over tokens is identity.
+    // Multi-token path uses shift-invariant per-token peak normalization (sc - m_t)
+    // so high-magnitude boilerplate queries cannot drown out needle queries.
+    const size_t kChunk = (n_tokens == 1u) ? 4096u : 2048u;
+    const size_t k_tok = std::clamp<size_t>(
+        (static_cast<size_t>(top_k_blocks) * 4u) / std::max<size_t>(1u, n_tokens),
+        16u, 64u);
+    auto raw_desc = [](const std::pair<float, uint64_t>& a, const std::pair<float, uint64_t>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+
     std::vector<std::pair<float, uint64_t>> scored;
-    scored.reserve(n_avail);
-    constexpr size_t kChunk = 4096u;
+    std::vector<std::vector<std::pair<float, uint64_t>>> per_tok_top;
+    std::vector<std::pair<float, uint64_t>> global_best_raw;
+    std::vector<float> chunk_best;
+    if (n_tokens == 1u) {
+        scored.reserve(n_avail);
+    } else {
+        per_tok_top.resize(n_tokens);
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            per_tok_top[t].reserve(std::min(kChunk, n_avail) + k_tok);
+        }
+        global_best_raw.reserve(std::min(kChunk, n_avail) + k);
+        chunk_best.resize(std::min(kChunk, n_avail));
+    }
+
     std::vector<float> k_mat(std::min(kChunk, n_avail) * idx_dim);
     std::vector<float> scores_mat(static_cast<size_t>(M) * std::min(kChunk, n_avail));
     std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
@@ -1587,33 +1621,115 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
         }
 #endif
 
-        for (size_t i = 0; i < cnt; ++i) {
-            float best_t = -std::numeric_limits<float>::infinity();
-            for (uint32_t t = 0; t < n_tokens; ++t) {
+        if (n_tokens == 1u) {
+            for (size_t i = 0; i < cnt; ++i) {
                 float sum_h = 0.0f;
-                const size_t t_base = static_cast<size_t>(t) * n_idx_heads;
                 for (uint32_t h = 0; h < n_idx_heads; ++h) {
-                    const float dot = scores_mat[(t_base + h) * cnt + i];
+                    const float dot = scores_mat[static_cast<size_t>(h) * cnt + i];
                     if (dot > 0.0f) sum_h += dot;
                 }
-                const float sc = sum_h * inv_sqrt_d;
-                if (sc > best_t) best_t = sc;
+                scored.emplace_back(sum_h * inv_sqrt_d, pids[base + i]);
             }
-            scored.emplace_back(best_t, pids[base + i]);
+        } else {
+            std::fill(chunk_best.begin(), chunk_best.begin() + static_cast<std::ptrdiff_t>(cnt),
+                      -std::numeric_limits<float>::infinity());
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                const size_t t_base = static_cast<size_t>(t) * n_idx_heads;
+                auto& top_t = per_tok_top[t];
+                for (size_t i = 0; i < cnt; ++i) {
+                    float sum_h = 0.0f;
+                    for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                        const float dot = scores_mat[(t_base + h) * cnt + i];
+                        if (dot > 0.0f) sum_h += dot;
+                    }
+                    const float sc = sum_h * inv_sqrt_d;
+                    if (sc > chunk_best[i]) chunk_best[i] = sc;
+                    top_t.emplace_back(sc, pids[base + i]);
+                }
+                if (top_t.size() > k_tok) {
+                    std::partial_sort(top_t.begin(),
+                                      top_t.begin() + static_cast<std::ptrdiff_t>(k_tok),
+                                      top_t.end(), raw_desc);
+                    top_t.resize(k_tok);
+                }
+            }
+            for (size_t i = 0; i < cnt; ++i) {
+                global_best_raw.emplace_back(chunk_best[i], pids[base + i]);
+            }
+            if (global_best_raw.size() > k) {
+                std::partial_sort(global_best_raw.begin(),
+                                  global_best_raw.begin() + static_cast<std::ptrdiff_t>(k),
+                                  global_best_raw.end(), raw_desc);
+                global_best_raw.resize(k);
+            }
         }
     }
 
-    const size_t k = std::min<size_t>(top_k_blocks, scored.size());
-    std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(k), scored.end(),
-                      [](const auto& a, const auto& b) {
-                          if (a.first != b.first) return a.first > b.first;
-                          return a.second < b.second;
-                      });
+    if (n_tokens == 1u) {
+        std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(k), scored.end(), raw_desc);
+        out_phys_ids.reserve(k);
+        out_scores.reserve(k);
+        for (size_t i = 0; i < k; ++i) {
+            out_scores.push_back(scored[i].first);
+            out_phys_ids.push_back(scored[i].second);
+        }
+        return true;
+    }
+
+    // Shift-invariant per-token peak normalization: nsc = sc - m_t where m_t = max_b sc(t, b).
+    std::unordered_map<uint64_t, std::pair<float, float>> norm_best;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        const auto& top_t = per_tok_top[t];
+        if (top_t.empty()) continue;
+        float m_t = top_t[0].first;
+        for (size_t j = 1; j < top_t.size(); ++j) {
+            if (top_t[j].first > m_t) m_t = top_t[j].first;
+        }
+        for (const auto& [raw_sc, pid] : top_t) {
+            const float nsc = raw_sc - m_t;
+            auto it = norm_best.find(pid);
+            if (it == norm_best.end()) {
+                norm_best.emplace(pid, std::make_pair(nsc, raw_sc));
+            } else {
+                if (nsc > it->second.first) it->second.first = nsc;
+                if (raw_sc > it->second.second) it->second.second = raw_sc;
+            }
+        }
+    }
+
+    struct MergedScore {
+        float norm_sc;
+        float raw_sc;
+        uint64_t pid;
+    };
+    std::vector<MergedScore> merged;
+    merged.reserve(norm_best.size());
+    for (const auto& [pid, sr] : norm_best) {
+        merged.push_back(MergedScore{sr.first, sr.second, pid});
+    }
+    std::sort(merged.begin(), merged.end(), [](const MergedScore& a, const MergedScore& b) {
+        if (a.norm_sc != b.norm_sc) return a.norm_sc > b.norm_sc;
+        if (a.raw_sc != b.raw_sc) return a.raw_sc > b.raw_sc;
+        return a.pid < b.pid;
+    });
+
     out_phys_ids.reserve(k);
     out_scores.reserve(k);
-    for (size_t i = 0; i < k; ++i) {
-        out_scores.push_back(scored[i].first);
-        out_phys_ids.push_back(scored[i].second);
+    const size_t n_from_merged = std::min(k, merged.size());
+    for (size_t i = 0; i < n_from_merged; ++i) {
+        out_phys_ids.push_back(merged[i].pid);
+        out_scores.push_back(merged[i].raw_sc);
+    }
+    if (out_phys_ids.size() < k) {
+        std::sort(global_best_raw.begin(), global_best_raw.end(), raw_desc);
+        std::unordered_set<uint64_t> chosen(out_phys_ids.begin(), out_phys_ids.end());
+        for (const auto& [raw_sc, pid] : global_best_raw) {
+            if (out_phys_ids.size() >= k) break;
+            if (chosen.insert(pid).second) {
+                out_phys_ids.push_back(pid);
+                out_scores.push_back(raw_sc);
+            }
+        }
     }
     return true;
 }
