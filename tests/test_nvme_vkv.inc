@@ -997,8 +997,12 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         // Release snapshot cleanly without harming seq 0.
         store.drop_sequence(snap_seq);
         CHECK(store.sequence_block_count(0u, 0u) == 9u);
+        CHECK(store.stats().active_bytes > 0u);
         store.drop_sequence(0u);
         CHECK(store.sequence_block_count(0u, 0u) == 0u);
+        CHECK(store.stats().active_bytes == 0u);
+        store.clear_all();
+        CHECK(store.stats().active_bytes == 0u);
         store.close();
     }
 

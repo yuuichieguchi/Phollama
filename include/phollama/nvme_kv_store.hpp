@@ -51,6 +51,7 @@ struct VkvStoreStats {
     uint64_t total_kv_bytes = 0;
     uint64_t total_idx_bytes = 0;
     uint64_t disk_bytes = 0;
+    uint64_t active_bytes = 0;
     uint64_t pwrite_ops = 0;
     uint64_t pread_ops = 0;
     uint64_t pread_blocks = 0;

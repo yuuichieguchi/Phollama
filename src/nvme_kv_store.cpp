@@ -741,6 +741,10 @@ VkvStoreStats NvmeKvStore::stats() const {
     out.total_physical_blocks = allocated_phys_blocks_;
     out.free_physical_blocks = free_phys_count_;
     out.disk_bytes = out.total_kv_bytes + out.total_idx_bytes;
+    const uint64_t alive = (allocated_phys_blocks_ > free_phys_count_)
+                               ? (allocated_phys_blocks_ - free_phys_count_)
+                               : 0ULL;
+    out.active_bytes = alive * (blk_record_bytes_ + idx_record_bytes_);
     return out;
 }
 

@@ -2472,6 +2472,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     swap_label: fmtSwap(maxSwap),
   };
   const summaryBadge = String(sumCfg.badge || 'THINK RELAY FUSION');
+  const headerTag = cmpCfg.headerTag !== undefined ? String(cmpCfg.headerTag) : 'Japanese Quality Comparison';
   const summaryTitle = applyTemplate(
     sumCfg.title || 'Phollama · Qwen4-35B-A3B + Gemma-4-31B',
     tplVars,
@@ -2857,7 +2858,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
       <div class="tb-left">
         <div class="tb-brand">Phollama</div>
         <div class="tb-sep">|</div>
-        <div class="tb-model">${escapeHtml(modelLabel)} · Japanese Quality Comparison</div>
+        <div class="tb-model">${escapeHtml(modelLabel)}${headerTag ? ' · ' + escapeHtml(headerTag) : ''}</div>
       </div>
       <div class="tb-right">
         <div class="pill pill-turn" id="pill-turn">READY</div>

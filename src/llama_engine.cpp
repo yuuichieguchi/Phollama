@@ -3662,6 +3662,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 auto store = std::make_unique<NvmeKvStore>(vcfg);
                 std::string verr;
                 if (store->open(&verr)) {
+                    // QSA paged slots live only inside the active llama_memory_hybrid_idx instance;
+                    // clear orphaned blocks from any previous process so HUD starts at 0 blk / 0.0 MiB.
+                    if (qsa_vkv_on) {
+                        store->clear_all();
+                    }
                     nvme_kv_store_ = std::move(store);
                     vkv_tracker_ = std::make_unique<VkvWorkingSetTracker>(opts_.kv_virtual_jaccard, 64u, 16u);
                     kv_virtual_active_ = true;
@@ -3930,7 +3935,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (!b || !b->store || !out) return;
                             const auto st = b->store->stats();
-                            out->vkv_nvme_bytes = st.disk_bytes;
+                            out->vkv_nvme_bytes = st.active_bytes;
                             out->vkv_refresh_hits = st.refresh_hits;
                             out->vkv_refresh_misses = st.refresh_misses;
                             out->vkv_pread_blocks = st.pread_blocks;
@@ -4683,7 +4688,7 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
         snap.vkv_gpu_bytes = (kv_virtual_is_qsa_ && vkv_gpu_bytes_actual_ > 0)
                                  ? vkv_gpu_bytes_actual_
                                  : kv_pool_bytes_;
-        snap.vkv_nvme_bytes = vst.disk_bytes;
+        snap.vkv_nvme_bytes = vst.active_bytes;
         snap.vkv_cold_blocks = vst.total_physical_blocks - vst.free_physical_blocks;
         snap.vkv_refresh_hits = vst.refresh_hits;
         snap.vkv_refresh_misses = vst.refresh_misses;
@@ -7414,7 +7419,7 @@ JsonObject LlamaEngine::kv_runtime_stats_json() const {
     o["vkv_recall_us"] = static_cast<int64_t>(vkv_recall_us_);
     if (nvme_kv_store_) {
         const auto vst = nvme_kv_store_->stats();
-        o["vkv_nvme_bytes"] = static_cast<int64_t>(vst.disk_bytes);
+        o["vkv_nvme_bytes"] = static_cast<int64_t>(vst.active_bytes);
         o["vkv_cold_blocks"] = static_cast<int64_t>(vst.total_physical_blocks - vst.free_physical_blocks);
         o["vkv_refresh_hits"] = static_cast<int64_t>(vst.refresh_hits);
         o["vkv_refresh_misses"] = static_cast<int64_t>(vst.refresh_misses);
@@ -13718,7 +13723,7 @@ std::string LlamaEngine::inspect_report() const {
         const auto vst = nvme_kv_store_->stats();
         oss << "\nVirtual KV (NVMe)  : enabled (" << (kv_virtual_is_qsa_ ? "qsa_paged" : "reversible_kvzip_box")
             << ", quant=" << opts_.kv_virtual_quant
-            << ", nvme=" << format_bytes_human(vst.disk_bytes)
+            << ", nvme=" << format_bytes_human(vst.active_bytes)
             << ", hits=" << vst.refresh_hits << ", misses=" << vst.refresh_misses
             << ", pread_blocks=" << vst.pread_blocks << ")";
     }

@@ -10,6 +10,7 @@
     ],
     "compare": {
       "kind": "quality",
+      "headerTag": "Side-by-Side Comparison",
       "turnTimeout": 300000,
       "holdAfterBothMs": 4500,
       "leftModels": [
@@ -25,7 +26,7 @@
         "--no-web-tools",
         "--no-mcp"
       ],
-      "leftLabel": "Virtual KV: Off (Full 256K KV in RAM)",
+      "leftLabel": "Virtual KV: Off (5,440 MiB GPU KV)",
       "rightModels": [
         "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b"
       ],
@@ -39,13 +40,13 @@
         "--no-web-tools",
         "--no-mcp"
       ],
-      "rightLabel": "Virtual KV: On (100.9 MiB GPU KV + NVMe)",
+      "rightLabel": "Virtual KV: On (100.9 MiB GPU KV)",
       "captions": {
         "intro": "256K context side by side: Virtual KV: Off (left) vs. Virtual KV: On (right) in Phollama Desktop Web UI",
         "turns": [
           {
             "typing": "Turn 1: Asking about virtual memory paging, working sets, and thrashing at 256K context",
-            "streaming": "Turn 1: Virtual KV: Off allocates full 256K KV in RAM; Virtual KV: On caps GPU KV at 100.9 MiB with DFlash-2 active",
+            "streaming": "Turn 1: Virtual KV: Off allocates 5,440 MiB GPU KV; Virtual KV: On caps GPU KV at 100.9 MiB with DFlash-2 active",
             "hold": "Turn 1 complete: Compare Process Mem and live Virtual KV cold blocks side by side"
           },
           {
@@ -61,17 +62,17 @@
     "summary": {
       "badge": "VIRTUAL KV · O(1) GPU VRAM",
       "title": "Phollama · Qwen4-35B-A3B (256K Context)",
-      "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD + Local NVMe Cache · {swap_label}",
+      "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD (/Volumes/SP_SSD_1TB) + Local NVMe Cache",
       "installCommand": "PhollamaDesktop  (or: Phollama serve qwen4:35b-a3b --ctx-size 262144)",
       "rows": [
         {
-          "label": "Left: Virtual KV: Off (Full 256K KV in RAM)",
+          "label": "Left: Virtual KV: Off (5,440 MiB GPU KV)",
           "speed": "{left_time}",
           "detail": "{left_mem}",
           "highlight": false
         },
         {
-          "label": "Right: Virtual KV: On (100.9 MiB GPU KV + NVMe)",
+          "label": "Right: Virtual KV: On (100.9 MiB GPU KV)",
           "speed": "{right_time}",
           "detail": "{right_mem}",
           "highlight": true
