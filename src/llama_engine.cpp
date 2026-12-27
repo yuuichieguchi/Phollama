@@ -4177,6 +4177,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         size_t row_k = ggml_row_size(static_cast<ggml_type>(effective_type_k_), static_cast<int64_t>(n_kv_elems));
         size_t row_v = ggml_row_size(static_cast<ggml_type>(effective_type_v_), static_cast<int64_t>(n_kv_elems));
         kv_pool_bytes_ = static_cast<size_t>(n_ctx_total_) * layers_cnt * (row_k + row_v);
+        llama_kv_runtime_stats kvs{};
+        if (ctx_ && llama_get_kv_runtime_stats(ctx_, &kvs)) {
+            if (kvs.kv_vram_bytes > 0) {
+                vkv_gpu_bytes_actual_ = static_cast<size_t>(kvs.kv_vram_bytes);
+            }
+            if (kvs.kv_vram_bytes + kvs.kv_host_bytes > 0) {
+                kv_pool_bytes_ = static_cast<size_t>(kvs.kv_vram_bytes + kvs.kv_host_bytes);
+            }
+        }
     }
     if (mod_scratch_seq_id_ >= 0) {
         auto push_break = [this](llama_token t) {
@@ -4683,11 +4692,11 @@ EngineTelemetry LlamaEngine::telemetry_snapshot() const {
     snap.vkv_recall_events = vkv_recall_events_;
     snap.vkv_recall_blocks = vkv_recall_blocks_;
     snap.vkv_recall_us = vkv_recall_us_;
+    snap.vkv_gpu_bytes = (vkv_gpu_bytes_actual_ > 0)
+                             ? vkv_gpu_bytes_actual_
+                             : kv_pool_bytes_;
     if (nvme_kv_store_) {
         const auto vst = nvme_kv_store_->stats();
-        snap.vkv_gpu_bytes = (kv_virtual_is_qsa_ && vkv_gpu_bytes_actual_ > 0)
-                                 ? vkv_gpu_bytes_actual_
-                                 : kv_pool_bytes_;
         snap.vkv_nvme_bytes = vst.active_bytes;
         snap.vkv_cold_blocks = vst.total_physical_blocks - vst.free_physical_blocks;
         snap.vkv_refresh_hits = vst.refresh_hits;
@@ -7366,6 +7375,12 @@ bool LlamaEngine::try_grow_kv_context(uint32_t needed_total_ctx) const {
     llama_kv_runtime_stats kvs{};
     if (llama_get_kv_runtime_stats(ctx_, &kvs)) {
         kv_grow_events_ = kvs.kv_grow_events;
+        if (kvs.kv_vram_bytes > 0) {
+            vkv_gpu_bytes_actual_ = static_cast<size_t>(kvs.kv_vram_bytes);
+        }
+        if (kvs.kv_vram_bytes + kvs.kv_host_bytes > 0) {
+            kv_pool_bytes_ = static_cast<size_t>(kvs.kv_vram_bytes + kvs.kv_host_bytes);
+        }
     } else {
         kv_grow_events_++;
     }

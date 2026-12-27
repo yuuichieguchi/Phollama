@@ -827,8 +827,11 @@ iframe#previewFrame{flex:1;width:100%;border:0;background:#fff}
   background:var(--panel2);border:1px solid var(--border);
   font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;
 }
-.vkv-hud-line{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.vkv-hud-line b{color:var(--ok);font-weight:600;white-space:nowrap}
+.vkv-hud-row.vkv-on{border-color:color-mix(in srgb,var(--ok) 40%,var(--border))}
+.vkv-hud-line{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.vkv-hud-line b{color:var(--text-soft);font-weight:600;white-space:nowrap}
+.vkv-hud-line .vkv-state{color:var(--muted);font-weight:500;white-space:nowrap}
+.vkv-hud-row.vkv-on .vkv-hud-line .vkv-state{color:var(--ok);font-weight:600}
 .vkv-hud-line .vkv-val{color:var(--text-soft);font-weight:500;white-space:nowrap}
 svg.spark{
   width:100%;height:52px;display:block;margin-top:8px;
@@ -1169,7 +1172,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
         </div>
         <div class="vkv-hud-row" id="vkvHudRow">
-          <div class="vkv-hud-line"><b>Virtual KV</b><span id="vkvHudBlocks">0 blk</span></div>
+          <div class="vkv-hud-line"><b>KV Cache</b><span class="vkv-state" id="vkvHudState">Virtual KV: Off</span></div>
           <div class="vkv-hud-line"><span class="vkv-val" id="vkvHudGpu">GPU 0.0 MiB</span><span class="vkv-val" id="vkvHudNvme">NVMe 0.0 MiB</span></div>
         </div>
         <svg class="spark" id="sparkSvg" viewBox="0 0 280 52" preserveAspectRatio="none">
@@ -7028,16 +7031,23 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       telemetryVkvEnabled = !!eng.vkv_enabled;
       const vkvRow = $('vkvHudRow');
       if (vkvRow) {
-        if (eng.vkv_enabled) {
-          const gpuMib = Number(eng.vkv_gpu_mib || 0);
-          const nvmeMib = Number(eng.vkv_nvme_mib || 0);
+        const gpuMib = Number(eng.vkv_gpu_mib || 0);
+        if (eng.vkv_enabled || gpuMib > 0) {
+          const gpuStr = gpuMib.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' MiB';
+          const nvmeMib = eng.vkv_enabled ? Number(eng.vkv_nvme_mib || 0) : 0;
           const nvmeStr = nvmeMib >= 1024 ? (nvmeMib / 1024).toFixed(2) + ' GiB' : nvmeMib.toFixed(1) + ' MiB';
           const coldBlk = Number(eng.vkv_cold_blocks || 0);
-          if ($('vkvHudBlocks')) $('vkvHudBlocks').textContent = `${coldBlk.toLocaleString()} blk`;
-          if ($('vkvHudGpu')) $('vkvHudGpu').textContent = `GPU ${gpuMib.toFixed(1)} MiB`;
+          if ($('vkvHudState')) {
+            $('vkvHudState').textContent = eng.vkv_enabled
+              ? `Virtual KV: On · ${coldBlk.toLocaleString('en-US')} blk`
+              : 'Virtual KV: Off';
+          }
+          if ($('vkvHudGpu')) $('vkvHudGpu').textContent = `GPU ${gpuStr}`;
           if ($('vkvHudNvme')) $('vkvHudNvme').textContent = `NVMe ${nvmeStr}`;
+          vkvRow.classList.toggle('vkv-on', !!eng.vkv_enabled);
           vkvRow.style.display = 'flex';
         } else {
+          vkvRow.classList.remove('vkv-on');
           vkvRow.style.display = 'none';
         }
       }

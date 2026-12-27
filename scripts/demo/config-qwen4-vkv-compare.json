@@ -26,7 +26,7 @@
         "--no-web-tools",
         "--no-mcp"
       ],
-      "leftLabel": "Virtual KV: Off (5,440 MiB GPU KV)",
+      "leftLabel": "Virtual KV: Off (2,720.0 MiB GPU KV)",
       "rightModels": [
         "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b"
       ],
@@ -46,7 +46,7 @@
         "turns": [
           {
             "typing": "Turn 1: Asking about virtual memory paging, working sets, and thrashing at 256K context",
-            "streaming": "Turn 1: Virtual KV: Off allocates 5,440 MiB GPU KV; Virtual KV: On caps GPU KV at 100.9 MiB with DFlash-2 active",
+            "streaming": "Turn 1: Virtual KV: Off allocates 2,720.0 MiB GPU KV; Virtual KV: On caps GPU KV at 100.9 MiB with DFlash-2 active",
             "hold": "Turn 1 complete: Compare Process Mem and live Virtual KV cold blocks side by side"
           },
           {
@@ -66,7 +66,7 @@
       "installCommand": "PhollamaDesktop  (or: Phollama serve qwen4:35b-a3b --ctx-size 262144)",
       "rows": [
         {
-          "label": "Left: Virtual KV: Off (5,440 MiB GPU KV)",
+          "label": "Left: Virtual KV: Off (2,720.0 MiB GPU KV)",
           "speed": "{left_time}",
           "detail": "{left_mem}",
           "highlight": false
