@@ -72,7 +72,7 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: linux-x86_64-gcc-cpu
+          key: linux-x86_64-gcc-cpu-portable
           max-size: 1G
 
       - name: Configure and build (Phollama + test_all)
@@ -83,7 +83,8 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DPHOLLAMA_ENABLE_LLAMACPP=ON \
-            -DPHOLLAMA_ENABLE_CURL=ON
+            -DPHOLLAMA_ENABLE_CURL=ON \
+            -DPHOLLAMA_PORTABLE_BUILD=ON
           cmake --build build-linux-ci -j"$(nproc)" --target Phollama test_all phollama_test_nvme_vkv
           ./build-linux-ci/Phollama --version
           ./build-linux-ci/test_nvme_vkv
@@ -93,4 +94,4 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-x86_64-gcc-cpu-" --keep 1
+        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-x86_64-gcc-cpu-portable-" --keep 1
