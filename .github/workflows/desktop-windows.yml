@@ -184,6 +184,7 @@ jobs:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
@@ -225,7 +226,7 @@ jobs:
                   gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${eid}" || true
                 done
                 echo "Uploading ${asset} (${LOCAL_SIZE} bytes) to release ${INPUT_RELEASE_ID} (attempt ${attempt}/3)..."
-                REMOTE_INFO="$(gh api -X POST \
+                REMOTE_INFO="$(timeout --kill-after=15 300 gh api -X POST \
                   "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${INPUT_RELEASE_ID}/assets?name=${asset}" \
                   -H "Content-Type: application/octet-stream" \
                   --input "dist/${asset}" \
