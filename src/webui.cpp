@@ -1169,7 +1169,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
         </div>
         <div class="vkv-hud-row" id="vkvHudRow">
-          <div class="vkv-hud-line"><b>NVMe-VKV</b><span id="vkvHudBlocks">0 blk</span></div>
+          <div class="vkv-hud-line"><b>Virtual KV</b><span id="vkvHudBlocks">0 blk</span></div>
           <div class="vkv-hud-line"><span class="vkv-val" id="vkvHudGpu">GPU 0.0 MiB</span><span class="vkv-val" id="vkvHudNvme">NVMe 0.0 MiB</span></div>
         </div>
         <svg class="spark" id="sparkSvg" viewBox="0 0 280 52" preserveAspectRatio="none">
@@ -1233,7 +1233,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                 </select>
               </label>
             </div>
-            <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">VKV Quant
+            <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Quant
               <select id="kvVirtualQuantSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
                 <option value="hq4_0">HQ4_0</option>
                 <option value="q8_0">Q8_0</option>
@@ -2026,7 +2026,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     } else if (ctx > 0) {
       el.style.color = 'var(--muted)';
       const ctxLbl = (ctx >= 1048576 && ctx % 1048576 === 0) ? ((ctx / 1048576) + 'M') : ((ctx >= 1024 && ctx % 1024 === 0) ? ((ctx / 1024) + 'K') : String(ctx));
-      el.textContent = `Context: ${ctxLbl} tok${telemetryVkvEnabled ? ' · NVMe-VKV active' : ' (prompt + output)'}`;
+      el.textContent = `Context: ${ctxLbl} tok${telemetryVkvEnabled ? ' · Virtual KV active' : ' (prompt + output)'}`;
     } else {
       el.textContent = '';
     }

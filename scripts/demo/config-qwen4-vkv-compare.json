@@ -1,0 +1,82 @@
+{
+  "model": "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b",
+  "modelLabel": "Qwen4-35B-A3B · 256K Context (Virtual KV: Off vs. On)",
+  "webui": {
+    "thinkBudget": "256",
+    "disableTools": true,
+    "prompts": [
+      "Explain how tiered virtual memory paging lets an operating system run workloads larger than physical RAM. Cover page tables, working-set locality, and thrashing in four concise paragraphs.",
+      "Now connect that analogy to LLM KV cache paging on NVMe storage, and list three concrete design invariants needed to keep GPU VRAM flat without losing multi-turn accuracy."
+    ],
+    "compare": {
+      "kind": "quality",
+      "turnTimeout": 300000,
+      "holdAfterBothMs": 4500,
+      "leftModels": [
+        "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b"
+      ],
+      "leftServeArgs": [
+        "--fast",
+        "--moe-quant", "q2_k",
+        "--ctx-size", "262144",
+        "--kv-virtual", "off",
+        "--parallel", "1",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp"
+      ],
+      "leftLabel": "Virtual KV: Off (Full 256K KV in RAM)",
+      "rightModels": [
+        "/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b"
+      ],
+      "rightServeArgs": [
+        "--fast",
+        "--moe-quant", "q2_k",
+        "--ctx-size", "262144",
+        "--kv-virtual", "auto",
+        "--parallel", "1",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp"
+      ],
+      "rightLabel": "Virtual KV: On (100.9 MiB GPU KV + NVMe)",
+      "captions": {
+        "intro": "256K context side by side: Virtual KV: Off (left) vs. Virtual KV: On (right) in Phollama Desktop Web UI",
+        "turns": [
+          {
+            "typing": "Turn 1: Asking about virtual memory paging, working sets, and thrashing at 256K context",
+            "streaming": "Turn 1: Virtual KV: Off allocates full 256K KV in RAM; Virtual KV: On caps GPU KV at 100.9 MiB with DFlash-2 active",
+            "hold": "Turn 1 complete: Compare Process Mem and live Virtual KV cold blocks side by side"
+          },
+          {
+            "typing": "Turn 2: Follow-up on NVMe KV paging invariants using the cached multi-turn conversation",
+            "streaming": "Turn 2: Both reuse prefix KV cache while Virtual KV: On keeps GPU KV flat at 100.9 MiB",
+            "hold": "Turn 2 complete: Identical model and 256K context with gigabytes less Unified Memory on the right"
+          }
+        ]
+      },
+      "footerHw": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD (/Volumes/SP_SSD_1TB) + Local NVMe Cache",
+      "footerNote": "Identical 256K context & Qwen4-35B-A3B weights · Tools OFF · 1.0x unedited real-time recording"
+    },
+    "summary": {
+      "badge": "VIRTUAL KV · O(1) GPU VRAM",
+      "title": "Phollama · Qwen4-35B-A3B (256K Context)",
+      "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · External USB SSD + Local NVMe Cache · {swap_label}",
+      "installCommand": "PhollamaDesktop  (or: Phollama serve qwen4:35b-a3b --ctx-size 262144)",
+      "rows": [
+        {
+          "label": "Left: Virtual KV: Off (Full 256K KV in RAM)",
+          "speed": "{left_time}",
+          "detail": "{left_mem}",
+          "highlight": false
+        },
+        {
+          "label": "Right: Virtual KV: On (100.9 MiB GPU KV + NVMe)",
+          "speed": "{right_time}",
+          "detail": "{right_mem}",
+          "highlight": true
+        }
+      ]
+    }
+  }
+}
