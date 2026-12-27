@@ -164,9 +164,9 @@ Write-Host "==> Building phollama_core and llama (fail-fast C++ check, -j$Jobs).
 & cmake --build $appDir --target phollama_core llama --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw 'C++ build (phollama_core/llama) failed.' }
 
-Write-Host "==> Building Phollama.exe and PhollamaDesktop.exe (-j$Jobs)..."
-& cmake --build $appDir --target Phollama PhollamaDesktop --parallel $Jobs
-if ($LASTEXITCODE -ne 0) { throw 'Phollama / PhollamaDesktop build failed.' }
+Write-Host "==> Building Phollama.exe, PhollamaDesktop.exe, and test_nvme_vkv.exe (-j$Jobs)..."
+& cmake --build $appDir --target Phollama PhollamaDesktop phollama_test_nvme_vkv --parallel $Jobs
+if ($LASTEXITCODE -ne 0) { throw 'Phollama / PhollamaDesktop / test_nvme_vkv build failed.' }
 
 if ($haveCcache) {
     Write-Host '==> ccache stats:'

@@ -13737,6 +13737,7 @@ std::string LlamaEngine::inspect_report() const {
         const auto vst = nvme_kv_store_->stats();
         oss << "\nVirtual KV (NVMe)  : enabled (" << (kv_virtual_is_qsa_ ? "qsa_paged" : "reversible_kvzip_box")
             << ", quant=" << opts_.kv_virtual_quant
+            << ", direct_io=" << (vst.direct_io_active ? "on" : "off")
             << ", nvme=" << format_bytes_human(vst.active_bytes)
             << ", hits=" << vst.refresh_hits << ", misses=" << vst.refresh_misses
             << ", pread_blocks=" << vst.pread_blocks << ")";

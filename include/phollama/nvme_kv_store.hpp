@@ -12,6 +12,38 @@
 
 namespace phollama {
 
+constexpr size_t kVkvDirectIoAlign = 4096u;
+
+// Move-only RAII 4 KiB-aligned byte buffer for Direct-I/O (.kvblk) transfers.
+// Whenever size_ > 0, data_ is aligned to kVkvDirectIoAlign, cap_ is a multiple
+// of kVkvDirectIoAlign, and cap_ >= size_.
+class VkvAlignedBuffer {
+public:
+    VkvAlignedBuffer() = default;
+    ~VkvAlignedBuffer() { release(); }
+
+    VkvAlignedBuffer(const VkvAlignedBuffer&) = delete;
+    VkvAlignedBuffer& operator=(const VkvAlignedBuffer&) = delete;
+    VkvAlignedBuffer(VkvAlignedBuffer&& other) noexcept;
+    VkvAlignedBuffer& operator=(VkvAlignedBuffer&& other) noexcept;
+
+    bool resize(size_t n);
+    bool resize_zero(size_t n);
+    void clear() { size_ = 0; }
+    void release();
+
+    uint8_t* data() { return data_; }
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+    size_t capacity() const { return cap_; }
+    bool empty() const { return size_ == 0; }
+
+private:
+    uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    size_t cap_ = 0;
+};
+
 enum class VkvQuantType : uint8_t {
     Hq4_0 = 0,       // Hadamard-rotated block-32 Q4_0 (smallest NVMe footprint and I/O)
     Q8_0 = 1,        // Block-32 symmetric Q8_0 (highest cold KV fidelity)
@@ -65,6 +97,7 @@ struct VkvStoreStats {
     uint64_t l2_boxes_scanned = 0;
     uint64_t l2_boxes_pruned = 0;
     uint64_t guard_blocked_writes = 0;
+    bool direct_io_active = false;
 };
 
 struct VkvBlockMeta {
@@ -197,6 +230,8 @@ private:
 };
 
 // Cross-platform 4 KiB-aligned Direct-I/O NVMe Block KV Store ("PHVK0001").
+// Uses macOS F_NOCACHE, Linux O_DIRECT + io_uring, and Windows FILE_FLAG_NO_BUFFERING
+// on .kvblk with automatic buffered fallback when unsupported by the filesystem.
 // Supports CoW refcounting for seq_cp branching, persistent manifest reload,
 // QSA pooled-key streaming scoring, and 2-level hierarchical min-max box pruning.
 class NvmeKvStore {
@@ -212,6 +247,7 @@ public:
     bool open(std::string* err_out = nullptr);
     void close();
     bool is_open() const { return is_open_; }
+    bool is_direct_io_active() const;
 
     // Safely remove orphaned vkv_*.kvblk/.kvidx/.kvman files in dir not locked by a live process.
     // Returns total number of deleted files.
@@ -369,7 +405,10 @@ private:
     bool pread_exact_locked(int fd, void* dst, size_t nbytes, uint64_t offset) const;
     bool pwrite_exact_locked(int fd, const void* src, size_t nbytes, uint64_t offset) const;
     bool read_coalesced_bytes_locked(const std::vector<std::pair<uint64_t, uint64_t>>& runs_off_len,
-                                     std::vector<std::vector<uint8_t>>& out_bufs) const;
+                                     std::vector<VkvAlignedBuffer>& out_bufs) const;
+    int blk_fd_arg() const;
+    int idx_fd_arg() const;
+    void close_locked();
     void release_phys_locked(uint64_t phys_id);
     void rebuild_superboxes_locked(uint32_t seq_id, uint32_t layer);
     bool decode_payload_to_f32(const uint8_t* rec_buf,
@@ -399,6 +438,7 @@ private:
     mutable std::mutex mu_;
     int blk_fd_ = -1;
     int idx_fd_ = -1;
+    bool blk_direct_io_ = false;
 #if defined(_WIN32)
     void* blk_handle_ = nullptr;
     void* idx_handle_ = nullptr;

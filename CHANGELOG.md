@@ -2,6 +2,26 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.1] - 2026-12-28
+
+Phollama `v0.19.1` completes cross-platform 4 KiB-aligned **Direct-I/O** for `NVMe-VKV` (`.kvblk`) across macOS, Linux, and Windows, fixes Windows Unicode path and truncation defects in `NvmeKvStore`, fixes a header-failure self-deadlock, and adds standalone cross-platform `test_nvme_vkv` coverage across CI workflows.
+
+### Fixes & Improvements
+
+- **Cross-Platform `NVMe-VKV` Direct-I/O (`include/phollama/nvme_kv_store.hpp`, `src/nvme_kv_store.cpp`)**:
+  - Added RAII 4 KiB-aligned buffer `VkvAlignedBuffer` (`posix_memalign` on POSIX, `_aligned_malloc` on Windows) for all `.kvblk` Direct-I/O transfers (header writes, block record writes, and coalesced reads across `io_uring`, GCD `dispatch_apply_f`, and worker thread pools).
+  - Enabled OS page-cache bypass on `.kvblk` across all three desktop OSes with automatic buffered fallback when unsupported by the filesystem: macOS `F_NOCACHE` + `F_RDAHEAD=0`, Linux `O_DIRECT` + `io_uring` (with `flock` acquired prior to probe), and Windows `FILE_FLAG_NO_BUFFERING`.
+  - Exposed `VkvStoreStats::direct_io_active` and `NvmeKvStore::is_direct_io_active()`, added defensive 4 KiB alignment checks on Linux/Windows Direct-I/O paths, and printed `direct_io=on|off` in `LlamaEngine::format_diagnostics()`.
+- **`NvmeKvStore` Correctness & Windows Unicode Support**:
+  - Fixed a self-deadlock in `NvmeKvStore::open()` when header sector writes fail by introducing `close_locked()`.
+  - Fixed Windows header writes previously passing raw `blk_fd_` / `idx_fd_` (`-1`) instead of `blk_fd_arg()` / `idx_fd_arg()`.
+  - Added Windows `SetFilePointerEx` + `SetEndOfFile` truncation in `clear_all()` and incompatible-manifest reset.
+  - Replaced `CreateFileA` and ANSI path handling with UTF-8 to UTF-16 `CreateFileW` / `path_from_utf8()` so non-ASCII and Japanese Windows user directories work end-to-end.
+  - Moved Linux `flock(LOCK_EX | LOCK_NB)` acquisition ahead of the `O_DIRECT` header probe to eliminate a concurrent open race.
+- **Cross-Platform Verification & CI (`tests/test_nvme_vkv_main.cpp`, `CMakeLists.txt`, `.github/workflows/`)**:
+  - Added standalone cross-platform `test_nvme_vkv` covering `VkvAlignedBuffer`, all quantization formats, multi-run disjoint coalesced reads, manifest reload/reset, physical 4 KiB truncation, orphan reaping, and Unicode directory paths.
+  - Wired `test_nvme_vkv` into macOS/Linux/Windows CTest, `.github/workflows/linux-ci.yml`, `.github/workflows/windows-cuda.yml` (`scripts/build-windows-cuda.ps1`), and `.github/workflows/desktop-windows.yml`.
+
 ## [0.19.0] - 2026-12-27
 
 Phollama `v0.19.0` introduces **Tiered Virtual KV (`NVMe-VKV`)** for constant `O(1)` GPU KV VRAM on long-context workloads, **CoW multi-turn VKV prefix cache restore**, and **deterministic greedy (`temperature=0`) decoding**.

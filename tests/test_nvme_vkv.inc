@@ -1082,5 +1082,181 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         CHECK(leftover == 0u);
     }
 
+    // 11. [VkvDirectIoAndAlignment] 4 KiB-aligned Direct-I/O buffers, file headers,
+    //     multi-run coalesced reads, clear_all truncation, and persistent reopen.
+    {
+        const size_t test_sizes[] = {0u, 1u, 17u, 4095u, 4096u, 4097u, 12288u, 65536u};
+        for (size_t sz : test_sizes) {
+            phollama::VkvAlignedBuffer buf;
+            CHECK(buf.resize_zero(sz));
+            CHECK(buf.size() == sz);
+            if (sz > 0) {
+                CHECK(buf.data() != nullptr);
+                CHECK((reinterpret_cast<uintptr_t>(buf.data()) % phollama::kVkvDirectIoAlign) == 0u);
+                CHECK((buf.capacity() % phollama::kVkvDirectIoAlign) == 0u);
+                CHECK(buf.capacity() >= sz);
+                for (size_t j = 0; j < buf.capacity(); ++j) {
+                    CHECK(buf.data()[j] == 0u);
+                }
+                buf.data()[0] = 0x5Au;
+                phollama::VkvAlignedBuffer moved(std::move(buf));
+                CHECK(buf.data() == nullptr && buf.size() == 0u && buf.capacity() == 0u);
+                CHECK(moved.size() == sz && moved.data()[0] == 0x5Au);
+                phollama::VkvAlignedBuffer moved2;
+                moved2 = std::move(moved);
+                CHECK(moved.data() == nullptr && moved.size() == 0u);
+                CHECK(moved2.size() == sz && moved2.data()[0] == 0x5Au);
+                moved2.clear();
+                CHECK(moved2.empty() && moved2.size() == 0u);
+            }
+        }
+
+        const std::string dio_dir = tmp_dir + "/vkv_dio_align_test";
+        fs::create_directories(dio_dir);
+
+        phollama::VkvStoreConfig dcfg;
+        dcfg.dir = dio_dir;
+        dcfg.model_fingerprint = 0x55AA112233445566ULL;
+        dcfg.max_bytes = 64ULL << 20;
+        dcfg.n_layers = 2;
+        dcfg.n_head_kv = 2;
+        dcfg.head_dim_k = 64;
+        dcfg.head_dim_v = 64;
+        dcfg.block_tokens = 4;
+        dcfg.idx_dim = 64;
+        dcfg.quant = phollama::VkvQuantType::Hq4_0;
+        dcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        dcfg.persistent = true;
+        dcfg.check_disk_guard = false;
+
+        constexpr size_t kElems = 4u * 2u * 64u;
+        constexpr size_t kBlocksPerLayer = 12u;
+        std::vector<uint64_t> all_pids;
+        std::vector<std::vector<float>> k_written;
+        std::vector<std::vector<float>> v_written;
+
+        {
+            phollama::NvmeKvStore store(dcfg);
+            std::string err;
+            CHECK(store.open(&err));
+            CHECK(store.is_direct_io_active() == store.stats().direct_io_active);
+#if defined(__APPLE__)
+            CHECK(store.is_direct_io_active());
+#endif
+            // Verify .kvblk and .kvidx headers on disk.
+            {
+                std::ifstream bifs(store.blk_path(), std::ios::binary);
+                char magic[8] = {};
+                bifs.read(magic, 8);
+                CHECK(std::memcmp(magic, "PHKB0001", 8) == 0);
+                std::ifstream iifs(store.idx_path(), std::ios::binary);
+                std::memset(magic, 0, sizeof(magic));
+                iifs.read(magic, 8);
+                CHECK(std::memcmp(magic, "PHKI0001", 8) == 0);
+            }
+
+            std::vector<float> idx_vec(64u, 0.25f);
+            for (uint32_t layer = 0; layer < 2u; ++layer) {
+                for (size_t b = 0; b < kBlocksPerLayer; ++b) {
+                    const float base = static_cast<float>(layer * 100u + b) * 0.05f;
+                    std::vector<float> kf(kElems, base);
+                    std::vector<float> vf(kElems, -base - 0.1f);
+                    for (size_t t = 0; t < kElems; ++t) {
+                        kf[t] += static_cast<float>(t % 7u) * 0.01f;
+                        vf[t] -= static_cast<float>(t % 5u) * 0.01f;
+                    }
+                    uint64_t pid = 0;
+                    CHECK(store.append_block_f32(
+                        0u, layer, static_cast<int32_t>(b * 4u), 4u,
+                        kf.data(), vf.data(), idx_vec.data(), nullptr, &pid));
+                    all_pids.push_back(pid);
+                    k_written.push_back(std::move(kf));
+                    v_written.push_back(std::move(vf));
+                }
+            }
+
+            // Pick 12 non-contiguous blocks across both layers.
+            std::vector<uint64_t> pick;
+            std::vector<size_t> pick_idx;
+            for (size_t i = 0; i < all_pids.size(); i += 2u) {
+                pick.push_back(all_pids[i]);
+                pick_idx.push_back(i);
+            }
+            CHECK(pick.size() == 12u);
+
+            std::vector<phollama::VkvRawBlock> raw_out;
+            CHECK(store.read_blocks_raw(pick, raw_out));
+            CHECK(raw_out.size() == 12u);
+
+            std::vector<phollama::VkvDecodedBlock> f32_out;
+            CHECK(store.read_blocks_f32(pick, f32_out));
+            CHECK(f32_out.size() == 12u);
+
+            std::unordered_map<uint64_t, size_t> pid_to_idx;
+            for (size_t i = 0; i < all_pids.size(); ++i) pid_to_idx[all_pids[i]] = i;
+
+            for (const auto& rb : raw_out) {
+                CHECK(!rb.k_bytes.empty() && !rb.v_bytes.empty());
+                CHECK(pid_to_idx.count(rb.physical_id) == 1u);
+            }
+            for (const auto& db : f32_out) {
+                const size_t oi = pid_to_idx.at(db.physical_id);
+                CHECK(db.k_f32.size() == kElems && db.v_f32.size() == kElems);
+                float max_err = 0.0f;
+                for (size_t j = 0; j < kElems; ++j) {
+                    max_err = std::max(max_err, std::fabs(db.k_f32[j] - k_written[oi][j]));
+                    max_err = std::max(max_err, std::fabs(db.v_f32[j] - v_written[oi][j]));
+                }
+                CHECK(max_err < 0.25f);
+            }
+
+            // Close and reopen persistent store (had_manifest == true).
+            store.close();
+
+            phollama::NvmeKvStore reopened(dcfg);
+            CHECK(reopened.open(&err));
+            CHECK(reopened.is_direct_io_active() == reopened.stats().direct_io_active);
+#if defined(__APPLE__)
+            CHECK(reopened.is_direct_io_active());
+#endif
+            std::vector<phollama::VkvRawBlock> raw_after;
+            CHECK(reopened.read_blocks_raw(pick, raw_after));
+            CHECK(raw_after.size() == raw_out.size());
+            for (size_t i = 0; i < raw_out.size(); ++i) {
+                CHECK(raw_after[i].physical_id == raw_out[i].physical_id);
+                CHECK(raw_after[i].k_bytes == raw_out[i].k_bytes);
+                CHECK(raw_after[i].v_bytes == raw_out[i].v_bytes);
+            }
+
+            // Verify clear_all() truncates .kvblk and .kvidx back to 4 KiB.
+            reopened.clear_all();
+            CHECK(reopened.stats().active_bytes == 0u);
+            CHECK(reopened.stats().disk_bytes == 8192u);
+            CHECK(fs::file_size(reopened.blk_path()) == 4096u);
+            CHECK(fs::file_size(reopened.idx_path()) == 4096u);
+            reopened.close();
+        }
+
+        // Non-ASCII / Unicode directory path check (UTF-8 "vkv_日本語_dir").
+        {
+            const std::string uni_dir = tmp_dir + "/vkv_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e_dir";
+            phollama::VkvStoreConfig ucfg = dcfg;
+            ucfg.dir = uni_dir;
+            ucfg.persistent = false;
+            phollama::NvmeKvStore ustore(ucfg);
+            std::string uerr;
+            CHECK(ustore.open(&uerr));
+            std::vector<float> uk(kElems, 0.2f), uv(kElems, -0.2f), ui(64u, 0.1f);
+            uint64_t upid = 0;
+            CHECK(ustore.append_block_f32(0u, 0u, 0, 4u, uk.data(), uv.data(), ui.data(), nullptr, &upid));
+            std::vector<phollama::VkvDecodedBlock> uout;
+            CHECK(ustore.read_blocks_f32({upid}, uout));
+            CHECK(uout.size() == 1u);
+            const std::string ubp = ustore.blk_path();
+            ustore.close();
+            CHECK(!fs::exists(ubp));
+        }
+    }
+
     std::cout << "  [NvmeVkv] PASS\n";
 }

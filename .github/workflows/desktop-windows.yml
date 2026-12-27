@@ -150,7 +150,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="%BUILD_ABS%\deps" ^
             -DCMAKE_REQUIRE_FIND_PACKAGE_CURL=ON
           if errorlevel 1 exit /b %errorlevel%
-          cmake --build "%BUILD_ABS%\app" --target Phollama PhollamaDesktop --parallel
+          cmake --build "%BUILD_ABS%\app" --target Phollama PhollamaDesktop phollama_test_nvme_vkv --parallel
           if errorlevel 1 exit /b %errorlevel%
       - name: Smoke-test PhollamaDesktop
         shell: pwsh
@@ -160,6 +160,10 @@ jobs:
             throw "Phollama.exe --version failed with exit code $LASTEXITCODE"
           }
           Write-Host "Version: $verOut"
+          & build/desktop-win/app/test_nvme_vkv.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "test_nvme_vkv.exe failed with exit code $LASTEXITCODE"
+          }
           $p = Start-Process -FilePath build/desktop-win/app/PhollamaDesktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             throw "Smoke test failed with exit code $($p.ExitCode)"

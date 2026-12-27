@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -31,6 +32,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <malloc.h>
 #include <process.h>
 #include <windows.h>
 #else
@@ -52,7 +54,7 @@ namespace phollama {
 
 namespace {
 
-constexpr uint64_t kVkvSectorBytes = 4096ULL;
+constexpr uint64_t kVkvSectorBytes = static_cast<uint64_t>(kVkvDirectIoAlign);
 constexpr char kVkvManifestMagic[8] = {'P', 'H', 'V', 'K', '0', '0', '0', '1'};
 constexpr char kVkvBlkMagic[8] = {'P', 'H', 'K', 'B', '0', '0', '0', '1'};
 constexpr char kVkvIdxMagic[8] = {'P', 'H', 'K', 'I', '0', '0', '0', '1'};
@@ -136,17 +138,26 @@ bool is_pow2(size_t n) {
     return n > 0 && (n & (n - 1u)) == 0;
 }
 
-#if !defined(_WIN32)
-void apply_nocache_flag(int fd) {
-#if defined(__APPLE__)
-    (void)::fcntl(fd, F_NOCACHE, 1);
-#elif defined(__linux__)
-    (void)fd;
-#else
-    (void)fd;
-#endif
+#if defined(_WIN32)
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
 }
 
+std::filesystem::path path_from_utf8(const std::string& s) {
+    return std::filesystem::path(utf8_to_wide(s));
+}
+#else
+std::filesystem::path path_from_utf8(const std::string& s) {
+    return std::filesystem::path(s);
+}
+#endif
+
+#if !defined(_WIN32)
 bool pread_fd_loop(int fd, void* dst, size_t nbytes, uint64_t offset) {
     auto* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
@@ -698,6 +709,77 @@ size_t VkvWorkingSetTracker::resident_count(uint32_t seq_id, uint32_t layer) con
 }
 
 // ---------------------------------------------------------------------------
+// VkvAlignedBuffer
+// ---------------------------------------------------------------------------
+
+VkvAlignedBuffer::VkvAlignedBuffer(VkvAlignedBuffer&& other) noexcept
+    : data_(other.data_), size_(other.size_), cap_(other.cap_) {
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.cap_ = 0;
+}
+
+VkvAlignedBuffer& VkvAlignedBuffer::operator=(VkvAlignedBuffer&& other) noexcept {
+    if (this != &other) {
+        release();
+        data_ = other.data_;
+        size_ = other.size_;
+        cap_ = other.cap_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.cap_ = 0;
+    }
+    return *this;
+}
+
+void VkvAlignedBuffer::release() {
+    if (data_) {
+#if defined(_WIN32)
+        _aligned_free(data_);
+#else
+        std::free(data_);
+#endif
+        data_ = nullptr;
+    }
+    size_ = 0;
+    cap_ = 0;
+}
+
+bool VkvAlignedBuffer::resize(size_t n) {
+    if (n == 0) {
+        size_ = 0;
+        return true;
+    }
+    if (n <= cap_ && data_ != nullptr) {
+        size_ = n;
+        return true;
+    }
+    const size_t aligned_n = static_cast<size_t>(align_up(static_cast<uint64_t>(n), kVkvSectorBytes));
+    void* ptr = nullptr;
+#if defined(_WIN32)
+    ptr = _aligned_malloc(aligned_n, kVkvDirectIoAlign);
+    if (!ptr) return false;
+#else
+    if (::posix_memalign(&ptr, kVkvDirectIoAlign, aligned_n) != 0 || !ptr) {
+        return false;
+    }
+#endif
+    release();
+    data_ = static_cast<uint8_t*>(ptr);
+    size_ = n;
+    cap_ = aligned_n;
+    return true;
+}
+
+bool VkvAlignedBuffer::resize_zero(size_t n) {
+    if (!resize(n)) return false;
+    if (n > 0 && data_ != nullptr && cap_ > 0) {
+        std::memset(data_, 0, cap_);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // NvmeKvStore
 // ---------------------------------------------------------------------------
 
@@ -748,6 +830,27 @@ uint64_t NvmeKvStore::compute_idx_record_bytes() const {
     return align_up(static_cast<uint64_t>(cfg_.n_head_kv) * per_group, 16ULL);
 }
 
+bool NvmeKvStore::is_direct_io_active() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return is_open_ && blk_direct_io_;
+}
+
+int NvmeKvStore::blk_fd_arg() const {
+#if defined(_WIN32)
+    return 0;
+#else
+    return blk_fd_;
+#endif
+}
+
+int NvmeKvStore::idx_fd_arg() const {
+#if defined(_WIN32)
+    return 1;
+#else
+    return idx_fd_;
+#endif
+}
+
 VkvStoreStats NvmeKvStore::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     VkvStoreStats out = stats_;
@@ -758,13 +861,14 @@ VkvStoreStats NvmeKvStore::stats() const {
                                ? (allocated_phys_blocks_ - free_phys_count_)
                                : 0ULL;
     out.active_bytes = alive * (blk_record_bytes_ + idx_record_bytes_);
+    out.direct_io_active = is_open_ && blk_direct_io_;
     return out;
 }
 
 size_t NvmeKvStore::cleanup_orphaned_files(const std::string& dir) {
     if (dir.empty()) return 0u;
     std::error_code ec;
-    const std::filesystem::path dp(dir);
+    const std::filesystem::path dp = path_from_utf8(dir);
     if (!std::filesystem::exists(dp, ec) || !std::filesystem::is_directory(dp, ec)) {
         return 0u;
     }
@@ -797,7 +901,7 @@ size_t NvmeKvStore::cleanup_orphaned_files(const std::string& dir) {
 
     for (const auto& [stem, blk_p] : blk_files) {
 #if defined(_WIN32)
-        HANDLE h = CreateFileA(blk_p.string().c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        HANDLE h = CreateFileW(blk_p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             live_stems.insert(stem);
@@ -847,7 +951,11 @@ bool NvmeKvStore::open(std::string* err_out) {
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(cfg_.dir, ec);
+    const std::filesystem::path dir_p = path_from_utf8(cfg_.dir);
+    const std::filesystem::path blk_p = path_from_utf8(blk_path_);
+    const std::filesystem::path idx_p = path_from_utf8(idx_path_);
+    const std::filesystem::path man_p = path_from_utf8(man_path_);
+    std::filesystem::create_directories(dir_p, ec);
     if (ec) {
         if (err_out) *err_out = "NvmeKvStore: failed to create directory: " + ec.message();
         return false;
@@ -861,7 +969,7 @@ bool NvmeKvStore::open(std::string* err_out) {
         CacheWriteRequest req;
         req.cache_kind = "NVMe Virtual KV store (.kvblk/.kvidx)";
         req.target_dir = cfg_.dir;
-        req.target_filename = std::filesystem::path(blk_path_).filename().string();
+        req.target_filename = blk_p.filename().string();
         req.estimated_bytes = std::min<uint64_t>(cfg_.max_bytes, 64ULL << 20);
         req.allow_skip_hint = true;
         const auto dec = evaluate_disk_cache_write(req);
@@ -872,21 +980,75 @@ bool NvmeKvStore::open(std::string* err_out) {
         }
     }
 
-    const bool had_manifest = cfg_.persistent && std::filesystem::exists(man_path_, ec) &&
-                              std::filesystem::exists(blk_path_, ec) &&
-                              std::filesystem::exists(idx_path_, ec);
+    const bool had_manifest = cfg_.persistent && std::filesystem::exists(man_p, ec) &&
+                              std::filesystem::exists(blk_p, ec) &&
+                              std::filesystem::exists(idx_p, ec);
+
+    VkvAlignedBuffer bhdr;
+    if (!bhdr.resize_zero(static_cast<size_t>(kVkvSectorBytes))) {
+        if (err_out) *err_out = "NvmeKvStore: failed to allocate header buffer";
+        return false;
+    }
+    std::memcpy(bhdr.data(), kVkvBlkMagic, 8u);
+    std::memcpy(bhdr.data() + 8u, &kVkvFormatVersion, sizeof(uint32_t));
+    std::vector<uint8_t> ihdr(static_cast<size_t>(kVkvSectorBytes), 0);
+    std::memcpy(ihdr.data(), kVkvIdxMagic, 8u);
+    std::memcpy(ihdr.data() + 8u, &kVkvFormatVersion, sizeof(uint32_t));
+
+    bool blk_hdr_written = false;
+    blk_direct_io_ = false;
 
 #if defined(_WIN32)
     const DWORD disp = had_manifest ? OPEN_EXISTING : CREATE_ALWAYS;
     const DWORD share_mode = cfg_.persistent ? FILE_SHARE_READ : 0;
-    HANDLE hblk = CreateFileA(blk_path_.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
-                              nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    HANDLE hidx = CreateFileA(idx_path_.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
-                              nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (hblk == INVALID_HANDLE_VALUE || hidx == INVALID_HANDLE_VALUE) {
-        if (hblk != INVALID_HANDLE_VALUE) CloseHandle(hblk);
-        if (hidx != INVALID_HANDLE_VALUE) CloseHandle(hidx);
-        if (err_out) *err_out = "NvmeKvStore: CreateFileA failed";
+    const DWORD idx_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
+    const std::wstring w_idx_path = utf8_to_wide(idx_path_);
+    const std::wstring w_blk_path = utf8_to_wide(blk_path_);
+    HANDLE hidx = CreateFileW(w_idx_path.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
+                              nullptr, disp, idx_flags, nullptr);
+    if (hidx == INVALID_HANDLE_VALUE) {
+        if (err_out) *err_out = "NvmeKvStore: CreateFileW failed for .kvidx";
+        return false;
+    }
+    HANDLE hblk = CreateFileW(w_blk_path.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
+                              nullptr, disp, idx_flags | FILE_FLAG_NO_BUFFERING, nullptr);
+    if (hblk != INVALID_HANDLE_VALUE) {
+        bool probe_ok = false;
+        if (had_manifest) {
+            VkvAlignedBuffer probe;
+            if (probe.resize_zero(static_cast<size_t>(kVkvSectorBytes))) {
+                OVERLAPPED ov{};
+                DWORD got = 0;
+                if (ReadFile(hblk, probe.data(), static_cast<DWORD>(kVkvSectorBytes), &got, &ov) &&
+                    got == static_cast<DWORD>(kVkvSectorBytes)) {
+                    probe_ok = true;
+                }
+            }
+        } else {
+            OVERLAPPED ov{};
+            DWORD put = 0;
+            if (WriteFile(hblk, bhdr.data(), static_cast<DWORD>(kVkvSectorBytes), &put, &ov) &&
+                put == static_cast<DWORD>(kVkvSectorBytes)) {
+                probe_ok = true;
+                blk_hdr_written = true;
+            }
+        }
+        if (probe_ok) {
+            blk_direct_io_ = true;
+        } else {
+            CloseHandle(hblk);
+            hblk = INVALID_HANDLE_VALUE;
+            blk_hdr_written = false;
+        }
+    }
+    if (hblk == INVALID_HANDLE_VALUE) {
+        hblk = CreateFileW(w_blk_path.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
+                           nullptr, disp, idx_flags, nullptr);
+        blk_direct_io_ = false;
+    }
+    if (hblk == INVALID_HANDLE_VALUE) {
+        CloseHandle(hidx);
+        if (err_out) *err_out = "NvmeKvStore: CreateFileW failed for .kvblk";
         return false;
     }
     blk_handle_ = hblk;
@@ -894,17 +1056,75 @@ bool NvmeKvStore::open(std::string* err_out) {
 #else
     int flags = O_RDWR | O_CREAT;
     if (!had_manifest) flags |= O_TRUNC;
-    blk_fd_ = ::open(blk_path_.c_str(), flags, 0600);
     idx_fd_ = ::open(idx_path_.c_str(), flags, 0600);
-    if (blk_fd_ < 0 || idx_fd_ < 0) {
-        if (blk_fd_ >= 0) { ::close(blk_fd_); blk_fd_ = -1; }
-        if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
-        if (err_out) *err_out = "NvmeKvStore: open() failed: " + std::string(std::strerror(errno));
+    if (idx_fd_ < 0) {
+        if (err_out) *err_out = "NvmeKvStore: open() failed for .kvidx: " + std::string(std::strerror(errno));
+        return false;
+    }
+#if defined(__APPLE__)
+    blk_fd_ = ::open(blk_path_.c_str(), flags, 0600);
+    if (blk_fd_ < 0) {
+        ::close(idx_fd_);
+        idx_fd_ = -1;
+        if (err_out) *err_out = "NvmeKvStore: open() failed for .kvblk: " + std::string(std::strerror(errno));
         return false;
     }
     (void)::flock(blk_fd_, LOCK_EX | LOCK_NB);
-    apply_nocache_flag(blk_fd_);
-    apply_nocache_flag(idx_fd_);
+    blk_direct_io_ = (::fcntl(blk_fd_, F_NOCACHE, 1) == 0);
+    (void)::fcntl(blk_fd_, F_RDAHEAD, 0);
+    (void)::fcntl(idx_fd_, F_NOCACHE, 1);
+#elif defined(__linux__)
+    (void)::posix_fadvise(idx_fd_, 0, 0, POSIX_FADV_RANDOM);
+#ifdef O_DIRECT
+    blk_fd_ = ::open(blk_path_.c_str(), flags | O_DIRECT, 0600);
+    if (blk_fd_ >= 0) {
+        (void)::flock(blk_fd_, LOCK_EX | LOCK_NB);
+        bool probe_ok = false;
+        if (had_manifest) {
+            VkvAlignedBuffer probe;
+            if (probe.resize_zero(static_cast<size_t>(kVkvSectorBytes))) {
+                const ssize_t r = ::pread(blk_fd_, probe.data(), static_cast<size_t>(kVkvSectorBytes), 0);
+                probe_ok = (r == static_cast<ssize_t>(kVkvSectorBytes));
+            }
+        } else {
+            if (pwrite_fd_loop(blk_fd_, bhdr.data(), static_cast<size_t>(kVkvSectorBytes), 0)) {
+                probe_ok = true;
+                blk_hdr_written = true;
+            }
+        }
+        if (probe_ok) {
+            blk_direct_io_ = true;
+        } else {
+            ::close(blk_fd_);
+            blk_fd_ = -1;
+            blk_direct_io_ = false;
+            blk_hdr_written = false;
+        }
+    }
+#endif
+    if (blk_fd_ < 0) {
+        blk_fd_ = ::open(blk_path_.c_str(), flags, 0600);
+        blk_direct_io_ = false;
+        if (blk_fd_ >= 0) {
+            (void)::flock(blk_fd_, LOCK_EX | LOCK_NB);
+        }
+    }
+    if (blk_fd_ < 0) {
+        ::close(idx_fd_);
+        idx_fd_ = -1;
+        if (err_out) *err_out = "NvmeKvStore: open() failed for .kvblk: " + std::string(std::strerror(errno));
+        return false;
+    }
+#else
+    blk_fd_ = ::open(blk_path_.c_str(), flags, 0600);
+    if (blk_fd_ < 0) {
+        ::close(idx_fd_);
+        idx_fd_ = -1;
+        if (err_out) *err_out = "NvmeKvStore: open() failed for .kvblk: " + std::string(std::strerror(errno));
+        return false;
+    }
+    (void)::flock(blk_fd_, LOCK_EX | LOCK_NB);
+#endif
 #endif
 
     is_open_ = true;
@@ -927,24 +1147,29 @@ bool NvmeKvStore::open(std::string* err_out) {
         phys_qsa_q8_.clear();
         superboxes_.clear();
         leaf_box_cache_for_rollup_.clear();
-#if !defined(_WIN32)
+        blk_hdr_written = false;
+#if defined(_WIN32)
+        if (blk_handle_) {
+            LARGE_INTEGER zero{};
+            SetFilePointerEx(static_cast<HANDLE>(blk_handle_), zero, nullptr, FILE_BEGIN);
+            SetEndOfFile(static_cast<HANDLE>(blk_handle_));
+        }
+        if (idx_handle_) {
+            LARGE_INTEGER zero{};
+            SetFilePointerEx(static_cast<HANDLE>(idx_handle_), zero, nullptr, FILE_BEGIN);
+            SetEndOfFile(static_cast<HANDLE>(idx_handle_));
+        }
+#else
         (void)::ftruncate(blk_fd_, 0);
         (void)::ftruncate(idx_fd_, 0);
 #endif
     }
 
     // Write 4 KiB sector-aligned headers at offset 0 of .kvblk and .kvidx.
-    std::vector<uint8_t> bhdr(kVkvSectorBytes, 0);
-    std::memcpy(bhdr.data(), kVkvBlkMagic, 8u);
-    std::memcpy(bhdr.data() + 8u, &kVkvFormatVersion, sizeof(uint32_t));
-    std::vector<uint8_t> ihdr(kVkvSectorBytes, 0);
-    std::memcpy(ihdr.data(), kVkvIdxMagic, 8u);
-    std::memcpy(ihdr.data() + 8u, &kVkvFormatVersion, sizeof(uint32_t));
-
-    if (!pwrite_exact_locked(blk_fd_, bhdr.data(), bhdr.size(), 0) ||
-        !pwrite_exact_locked(idx_fd_, ihdr.data(), ihdr.size(), 0)) {
+    if ((!blk_hdr_written && !pwrite_exact_locked(blk_fd_arg(), bhdr.data(), bhdr.size(), 0)) ||
+        !pwrite_exact_locked(idx_fd_arg(), ihdr.data(), ihdr.size(), 0)) {
         if (err_out) *err_out = "NvmeKvStore: failed to write header sector";
-        close();
+        close_locked();
         return false;
     }
     stats_.total_kv_bytes = kVkvSectorBytes;
@@ -954,6 +1179,10 @@ bool NvmeKvStore::open(std::string* err_out) {
 
 void NvmeKvStore::close() {
     std::lock_guard<std::mutex> lock(mu_);
+    close_locked();
+}
+
+void NvmeKvStore::close_locked() {
     if (!is_open_) return;
 
     if (cfg_.persistent) {
@@ -965,27 +1194,37 @@ void NvmeKvStore::close() {
     if (idx_handle_) { CloseHandle(static_cast<HANDLE>(idx_handle_)); idx_handle_ = nullptr; }
     if (!cfg_.persistent) {
         std::error_code ec;
-        std::filesystem::remove(blk_path_, ec);
-        std::filesystem::remove(idx_path_, ec);
-        std::filesystem::remove(man_path_, ec);
+        std::filesystem::remove(path_from_utf8(blk_path_), ec);
+        std::filesystem::remove(path_from_utf8(idx_path_), ec);
+        std::filesystem::remove(path_from_utf8(man_path_), ec);
     }
 #else
     if (!cfg_.persistent) {
         // Unlink while holding LOCK_EX on blk_fd_ to prevent cleanup races.
         std::error_code ec;
-        std::filesystem::remove(blk_path_, ec);
-        std::filesystem::remove(idx_path_, ec);
-        std::filesystem::remove(man_path_, ec);
+        std::filesystem::remove(path_from_utf8(blk_path_), ec);
+        std::filesystem::remove(path_from_utf8(idx_path_), ec);
+        std::filesystem::remove(path_from_utf8(man_path_), ec);
     }
     if (blk_fd_ >= 0) { ::close(blk_fd_); blk_fd_ = -1; }
     if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
 #endif
     phys_qsa_q8_.clear();
+    blk_direct_io_ = false;
     is_open_ = false;
 }
 
 bool NvmeKvStore::pread_exact_locked(int fd, void* dst, size_t nbytes, uint64_t offset) const {
     if (nbytes == 0) return true;
+#if defined(__linux__) || defined(_WIN32)
+    if (blk_direct_io_ && fd == blk_fd_arg()) {
+        if ((offset % kVkvSectorBytes) != 0 ||
+            (nbytes % kVkvSectorBytes) != 0 ||
+            (reinterpret_cast<uintptr_t>(dst) % kVkvDirectIoAlign) != 0) {
+            return false;
+        }
+    }
+#endif
 #if defined(_WIN32)
     HANDLE h = (fd == 0) ? static_cast<HANDLE>(blk_handle_) : static_cast<HANDLE>(idx_handle_);
     if (!h) return false;
@@ -1009,6 +1248,15 @@ bool NvmeKvStore::pread_exact_locked(int fd, void* dst, size_t nbytes, uint64_t 
 
 bool NvmeKvStore::pwrite_exact_locked(int fd, const void* src, size_t nbytes, uint64_t offset) const {
     if (nbytes == 0) return true;
+#if defined(__linux__) || defined(_WIN32)
+    if (blk_direct_io_ && fd == blk_fd_arg()) {
+        if ((offset % kVkvSectorBytes) != 0 ||
+            (nbytes % kVkvSectorBytes) != 0 ||
+            (reinterpret_cast<uintptr_t>(src) % kVkvDirectIoAlign) != 0) {
+            return false;
+        }
+    }
+#endif
 #if defined(_WIN32)
     HANDLE h = (fd == 0) ? static_cast<HANDLE>(blk_handle_) : static_cast<HANDLE>(idx_handle_);
     if (!h) return false;
@@ -1032,7 +1280,7 @@ bool NvmeKvStore::pwrite_exact_locked(int fd, const void* src, size_t nbytes, ui
 
 bool NvmeKvStore::read_coalesced_bytes_locked(
     const std::vector<std::pair<uint64_t, uint64_t>>& runs_off_len,
-    std::vector<std::vector<uint8_t>>& out_bufs) const {
+    std::vector<VkvAlignedBuffer>& out_bufs) const {
     out_bufs.resize(runs_off_len.size());
     if (runs_off_len.empty()) return true;
 
@@ -1045,14 +1293,19 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
             for (size_t base = 0; base < runs_off_len.size() && all_ok; base += qd) {
                 const size_t cnt = std::min<size_t>(qd, runs_off_len.size() - base);
                 for (size_t k = 0; k < cnt; ++k) {
-                    out_bufs[base + k].resize(static_cast<size_t>(runs_off_len[base + k].second));
+                    const uint64_t len = runs_off_len[base + k].second;
+                    if (len > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                        !out_bufs[base + k].resize(static_cast<size_t>(len))) {
+                        all_ok = false;
+                        break;
+                    }
                     struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
                     if (!sqe) {
                         all_ok = false;
                         break;
                     }
                     io_uring_prep_read(sqe, blk_fd_, out_bufs[base + k].data(),
-                                       static_cast<unsigned>(runs_off_len[base + k].second),
+                                       static_cast<unsigned>(len),
                                        runs_off_len[base + k].first);
                     io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(base + k));
                 }
@@ -1081,16 +1334,15 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
     }
 #endif
 
-    // QD=16 parallel pread on macOS / POSIX (or single-run direct read).
+    // QD=16 parallel pread on macOS / POSIX / Windows (or single-run direct read).
+    for (size_t i = 0; i < runs_off_len.size(); ++i) {
+        if (!out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second))) {
+            return false;
+        }
+    }
+    const int fd_arg = blk_fd_arg();
     if (runs_off_len.size() <= 2 || cfg_.io_queue_depth <= 1) {
         for (size_t i = 0; i < runs_off_len.size(); ++i) {
-            out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second));
-            const int fd_arg =
-#if defined(_WIN32)
-                0;
-#else
-                blk_fd_;
-#endif
             if (!pread_exact_locked(fd_arg, out_bufs[i].data(), out_bufs[i].size(), runs_off_len[i].first)) {
                 return false;
             }
@@ -1099,17 +1351,14 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
     }
 
 #if defined(__APPLE__)
-    for (size_t i = 0; i < runs_off_len.size(); ++i) {
-        out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second));
-    }
     struct DispatchCtx {
         const NvmeKvStore* self;
         int fd;
         const std::pair<uint64_t, uint64_t>* runs;
-        std::vector<uint8_t>* bufs;
+        VkvAlignedBuffer* bufs;
         std::atomic<bool> ok{true};
     };
-    DispatchCtx dctx{this, blk_fd_, runs_off_len.data(), out_bufs.data(), true};
+    DispatchCtx dctx{this, fd_arg, runs_off_len.data(), out_bufs.data(), true};
     dispatch_apply_f(runs_off_len.size(),
                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                      &dctx,
@@ -1135,13 +1384,6 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
             while (ok.load(std::memory_order_relaxed)) {
                 const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
                 if (i >= runs_off_len.size()) break;
-                out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second));
-                const int fd_arg =
-#if defined(_WIN32)
-                    0;
-#else
-                    blk_fd_;
-#endif
                 if (!pread_exact_locked(fd_arg, out_bufs[i].data(), out_bufs[i].size(), runs_off_len[i].first)) {
                     ok.store(false, std::memory_order_relaxed);
                     break;
@@ -1234,7 +1476,12 @@ bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
     const uint64_t pid = allocate_phys_id_locked(seq_id, layer, blk_off, idx_off, reused);
 
     // Pack 4 KiB-aligned .kvblk record.
-    std::vector<uint8_t> rec(static_cast<size_t>(blk_record_bytes_), 0);
+    VkvAlignedBuffer rec;
+    if (!rec.resize_zero(static_cast<size_t>(blk_record_bytes_))) {
+        free_phys_by_layer_[layer].push_back(pid);
+        ++free_phys_count_;
+        return false;
+    }
     VkvBlkRecordHeader hdr{};
     hdr.physical_id = pid;
     hdr.layer = layer;
@@ -1275,18 +1522,8 @@ bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
         leaf_box_cache_for_rollup_[pid] = std::move(boxes);
     }
 
-    const int bfd =
-#if defined(_WIN32)
-        0;
-#else
-        blk_fd_;
-#endif
-    const int ifd =
-#if defined(_WIN32)
-        1;
-#else
-        idx_fd_;
-#endif
+    const int bfd = blk_fd_arg();
+    const int ifd = idx_fd_arg();
     if (!pwrite_exact_locked(bfd, rec.data(), rec.size(), blk_off) ||
         !pwrite_exact_locked(ifd, irec.data(), irec.size(), idx_off)) {
         free_phys_by_layer_[layer].push_back(pid);
@@ -1565,7 +1802,20 @@ void NvmeKvStore::clear_all() {
     free_phys_count_ = 0;
     stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
     stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    if (is_open_ && blk_handle_) {
+        LARGE_INTEGER sz{};
+        sz.QuadPart = static_cast<LONGLONG>(kVkvSectorBytes);
+        SetFilePointerEx(static_cast<HANDLE>(blk_handle_), sz, nullptr, FILE_BEGIN);
+        SetEndOfFile(static_cast<HANDLE>(blk_handle_));
+    }
+    if (is_open_ && idx_handle_) {
+        LARGE_INTEGER sz{};
+        sz.QuadPart = static_cast<LONGLONG>(kVkvSectorBytes);
+        SetFilePointerEx(static_cast<HANDLE>(idx_handle_), sz, nullptr, FILE_BEGIN);
+        SetEndOfFile(static_cast<HANDLE>(idx_handle_));
+    }
+#else
     if (is_open_ && blk_fd_ >= 0) (void)::ftruncate(blk_fd_, static_cast<off_t>(kVkvSectorBytes));
     if (is_open_ && idx_fd_ >= 0) (void)::ftruncate(idx_fd_, static_cast<off_t>(kVkvSectorBytes));
 #endif
@@ -1683,7 +1933,7 @@ bool NvmeKvStore::read_blocks_raw(const std::vector<uint64_t>& physical_ids,
         }
     }
 
-    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<VkvAlignedBuffer> bufs;
     if (!read_coalesced_bytes_locked(off_lens, bufs)) return false;
 
     out_blocks.reserve(metas.size());
@@ -1753,7 +2003,7 @@ bool NvmeKvStore::read_blocks_f32(const std::vector<uint64_t>& physical_ids,
         }
     }
 
-    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<VkvAlignedBuffer> bufs;
     if (!read_coalesced_bytes_locked(off_lens, bufs)) return false;
 
     out_blocks.reserve(metas.size());
@@ -2363,9 +2613,10 @@ bool NvmeKvStore::persist_manifest(std::string* err_out) const {
     }
 
     hdr.checksum = fnv1a64(body.data(), body.size());
-    const std::string tmp_path = man_path_ + ".tmp";
+    const std::filesystem::path man_p = path_from_utf8(man_path_);
+    const std::filesystem::path tmp_p = path_from_utf8(man_path_ + ".tmp");
     {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
         if (!ofs) {
             if (err_out) *err_out = "NvmeKvStore: failed to create manifest temp file";
             return false;
@@ -2381,9 +2632,9 @@ bool NvmeKvStore::persist_manifest(std::string* err_out) const {
         }
     }
     std::error_code ec;
-    std::filesystem::rename(tmp_path, man_path_, ec);
+    std::filesystem::rename(tmp_p, man_p, ec);
     if (ec) {
-        std::filesystem::remove(tmp_path, ec);
+        std::filesystem::remove(tmp_p, ec);
         if (err_out) *err_out = "NvmeKvStore: manifest atomic rename failed: " + ec.message();
         return false;
     }
@@ -2391,7 +2642,7 @@ bool NvmeKvStore::persist_manifest(std::string* err_out) const {
 }
 
 bool NvmeKvStore::load_manifest(std::string* err_out) {
-    std::ifstream ifs(man_path_, std::ios::binary);
+    std::ifstream ifs(path_from_utf8(man_path_), std::ios::binary);
     if (!ifs) {
         if (err_out) *err_out = "NvmeKvStore: manifest missing";
         return false;

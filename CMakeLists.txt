@@ -317,6 +317,29 @@ if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_CUDA AND PHOLLAMA_PORTABLE_BUILD)
 endif()
 
 enable_testing()
+add_executable(phollama_test_nvme_vkv
+    tests/test_nvme_vkv_main.cpp
+    src/nvme_kv_store.cpp
+    src/disk_cache_guard.cpp
+    src/json.cpp
+)
+target_include_directories(phollama_test_nvme_vkv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(phollama_test_nvme_vkv PRIVATE Threads::Threads)
+if(APPLE)
+    target_compile_definitions(phollama_test_nvme_vkv PRIVATE PHOLLAMA_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
+    target_link_libraries(phollama_test_nvme_vkv PRIVATE "-framework Accelerate" "-framework CoreFoundation")
+endif()
+if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_IO_URING AND PHOLLAMA_LIBURING_LIBRARY AND PHOLLAMA_LIBURING_INCLUDE_DIR)
+    target_include_directories(phollama_test_nvme_vkv PRIVATE ${PHOLLAMA_LIBURING_INCLUDE_DIR})
+    target_link_libraries(phollama_test_nvme_vkv PRIVATE ${PHOLLAMA_LIBURING_LIBRARY})
+    target_compile_definitions(phollama_test_nvme_vkv PRIVATE PHOLLAMA_HAS_IO_URING=1)
+endif()
+set_target_properties(phollama_test_nvme_vkv PROPERTIES
+    OUTPUT_NAME test_nvme_vkv
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
+add_test(NAME nvme_vkv COMMAND phollama_test_nvme_vkv)
+
 if(WIN32)
     add_test(NAME version COMMAND Phollama --version)
     add_test(NAME doctor COMMAND Phollama doctor --json)

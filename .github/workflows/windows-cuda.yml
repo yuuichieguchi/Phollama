@@ -192,6 +192,10 @@ jobs:
         shell: pwsh
         run: |
           ./tests/windows.ps1 -Artifact phollama-windows-x86_64-cuda.zip
+          & build/windows-cuda/app/test_nvme_vkv.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "test_nvme_vkv.exe failed with exit code $LASTEXITCODE"
+          }
           $p = Start-Process -FilePath build/windows-cuda/app/PhollamaDesktop.exe -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             throw "PhollamaDesktop smoke test failed with exit code $($p.ExitCode)"

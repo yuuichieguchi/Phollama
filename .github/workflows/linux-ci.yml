@@ -84,8 +84,9 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DPHOLLAMA_ENABLE_LLAMACPP=ON \
             -DPHOLLAMA_ENABLE_CURL=ON
-          cmake --build build-linux-ci -j"$(nproc)" --target Phollama test_all
+          cmake --build build-linux-ci -j"$(nproc)" --target Phollama test_all phollama_test_nvme_vkv
           ./build-linux-ci/Phollama --version
+          ./build-linux-ci/test_nvme_vkv
           ./build-linux-ci/test_all ./build-linux-ci/Phollama
 
       - name: Prune older ccache entries
