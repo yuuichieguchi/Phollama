@@ -8,6 +8,7 @@
 #include "phollama/json.hpp"
 #include "phollama/llama_engine.hpp"
 #include "phollama/mcp_server.hpp"
+#include "phollama/nvme_kv_store.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/planner.hpp"
@@ -1853,6 +1854,10 @@ int main(int argc, char** argv) {
                 if (!explicit_opts.kv_virtual_hot_tokens) lopts.kv_virtual_hot_tokens = sc.kv_virtual_hot_tokens;
                 if (!explicit_opts.kv_virtual_max_mib) lopts.kv_virtual_max_mib = sc.kv_virtual_max_mib;
                 if (!explicit_opts.kv_virtual_dir) lopts.kv_virtual_dir = sc.kv_virtual_dir;
+            }
+            (void)phollama::NvmeKvStore::cleanup_orphaned_files(phollama::default_user_cache_root() + "/vkv");
+            if (!lopts.kv_virtual_dir.empty()) {
+                (void)phollama::NvmeKvStore::cleanup_orphaned_files(lopts.kv_virtual_dir);
             }
 
             bool cli_smart_tuned = false;

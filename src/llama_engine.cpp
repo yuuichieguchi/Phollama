@@ -3648,7 +3648,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 const bool llama_rotated_kv = (kvs_probe.n_rot_k > 0 || kvs_probe.n_rot_v > 0);
                 vcfg.hadamard_enabled =
                     (qt == VkvQuantType::Hq4_0 || qt == VkvQuantType::AsymQ8K_Q4V) && !llama_rotated_kv;
-                vcfg.persistent = true;
+                vcfg.persistent = false;
                 vcfg.check_disk_guard = true;
                 if (qsa_vkv_on) {
                     vcfg.index_kind = VkvIndexKind::QsaPooledKey;
@@ -3662,11 +3662,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 auto store = std::make_unique<NvmeKvStore>(vcfg);
                 std::string verr;
                 if (store->open(&verr)) {
-                    // QSA paged slots live only inside the active llama_memory_hybrid_idx instance;
-                    // clear orphaned blocks from any previous process so HUD starts at 0 blk / 0.0 MiB.
-                    if (qsa_vkv_on) {
-                        store->clear_all();
-                    }
                     nvme_kv_store_ = std::move(store);
                     vkv_tracker_ = std::make_unique<VkvWorkingSetTracker>(opts_.kv_virtual_jaccard, 64u, 16u);
                     kv_virtual_active_ = true;
@@ -4346,6 +4341,10 @@ LlamaEngine::~LlamaEngine() {
     if (ctx_) {
         llama_free(ctx_);
         ctx_ = nullptr;
+    }
+    if (nvme_kv_store_) {
+        nvme_kv_store_->close();
+        nvme_kv_store_.reset();
     }
     if (model_) {
         llama_model_free(model_);

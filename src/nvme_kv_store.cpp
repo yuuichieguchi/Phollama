@@ -2,6 +2,7 @@
 #include "phollama/disk_cache_guard.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -30,9 +31,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <process.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -702,7 +705,17 @@ NvmeKvStore::NvmeKvStore(const VkvStoreConfig& cfg) : cfg_(cfg) {
     if (cfg_.block_tokens == 0) cfg_.block_tokens = 4;
     if (cfg_.superbox_fanout == 0) cfg_.superbox_fanout = 16;
     if (cfg_.io_queue_depth == 0) cfg_.io_queue_depth = 16;
-    const std::string base = cfg_.dir + "/vkv_" + hex16(cfg_.model_fingerprint);
+    std::string base = cfg_.dir + "/vkv_" + hex16(cfg_.model_fingerprint);
+    if (!cfg_.persistent) {
+        static std::atomic<uint64_t> s_ephemeral_seq{0};
+#if defined(_WIN32)
+        const unsigned long long pid = static_cast<unsigned long long>(_getpid());
+#else
+        const unsigned long long pid = static_cast<unsigned long long>(::getpid());
+#endif
+        const uint64_t seq = s_ephemeral_seq.fetch_add(1u, std::memory_order_relaxed);
+        base += "_p" + std::to_string(pid) + "_" + std::to_string(seq);
+    }
     blk_path_ = base + ".kvblk";
     idx_path_ = base + ".kvidx";
     man_path_ = base + ".kvman";
@@ -748,6 +761,82 @@ VkvStoreStats NvmeKvStore::stats() const {
     return out;
 }
 
+size_t NvmeKvStore::cleanup_orphaned_files(const std::string& dir) {
+    if (dir.empty()) return 0u;
+    std::error_code ec;
+    const std::filesystem::path dp(dir);
+    if (!std::filesystem::exists(dp, ec) || !std::filesystem::is_directory(dp, ec)) {
+        return 0u;
+    }
+
+    std::unordered_map<std::string, std::filesystem::path> blk_files;
+    std::vector<std::pair<std::string, std::filesystem::path>> side_files;
+    for (const auto& entry : std::filesystem::directory_iterator(dp, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const std::filesystem::path p = entry.path();
+        const std::string fn = p.filename().string();
+        if (fn.rfind("vkv_", 0) != 0) continue;
+        const std::string ext = p.extension().string();
+        const std::string stem = p.stem().string();
+        if (ext == ".kvblk") {
+            blk_files[stem] = p;
+        } else if (ext == ".kvidx" || ext == ".kvman") {
+            side_files.emplace_back(stem, p);
+        }
+    }
+
+    std::unordered_set<std::string> live_stems;
+    size_t removed = 0u;
+    auto remove_if_exists = [&](const std::filesystem::path& p) {
+        std::error_code rec;
+        if (std::filesystem::remove(p, rec) && !rec) {
+            ++removed;
+        }
+    };
+
+    for (const auto& [stem, blk_p] : blk_files) {
+#if defined(_WIN32)
+        HANDLE h = CreateFileA(blk_p.string().c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            live_stems.insert(stem);
+            continue;
+        }
+        CloseHandle(h);
+        remove_if_exists(blk_p);
+        remove_if_exists(dp / (stem + ".kvidx"));
+        remove_if_exists(dp / (stem + ".kvman"));
+#else
+        const int fd = ::open(blk_p.c_str(), O_RDWR);
+        if (fd < 0) {
+            if (errno == EACCES || errno == EPERM || errno == EBUSY) {
+                live_stems.insert(stem);
+            }
+            continue;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            live_stems.insert(stem);
+            ::close(fd);
+            continue;
+        }
+        // Unlink while holding LOCK_EX so no concurrent process can race on this stem.
+        remove_if_exists(blk_p);
+        remove_if_exists(dp / (stem + ".kvidx"));
+        remove_if_exists(dp / (stem + ".kvman"));
+        ::close(fd);
+#endif
+    }
+
+    for (const auto& [stem, sp] : side_files) {
+        if (live_stems.count(stem) > 0) continue;
+        if (blk_files.count(stem) > 0) continue;
+        remove_if_exists(sp);
+    }
+
+    return removed;
+}
+
 bool NvmeKvStore::open(std::string* err_out) {
     std::lock_guard<std::mutex> lock(mu_);
     if (is_open_) return true;
@@ -762,6 +851,10 @@ bool NvmeKvStore::open(std::string* err_out) {
     if (ec) {
         if (err_out) *err_out = "NvmeKvStore: failed to create directory: " + ec.message();
         return false;
+    }
+
+    if (!cfg_.persistent) {
+        (void)cleanup_orphaned_files(cfg_.dir);
     }
 
     if (cfg_.check_disk_guard) {
@@ -785,9 +878,10 @@ bool NvmeKvStore::open(std::string* err_out) {
 
 #if defined(_WIN32)
     const DWORD disp = had_manifest ? OPEN_EXISTING : CREATE_ALWAYS;
-    HANDLE hblk = CreateFileA(blk_path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+    const DWORD share_mode = cfg_.persistent ? FILE_SHARE_READ : 0;
+    HANDLE hblk = CreateFileA(blk_path_.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
                               nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    HANDLE hidx = CreateFileA(idx_path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+    HANDLE hidx = CreateFileA(idx_path_.c_str(), GENERIC_READ | GENERIC_WRITE, share_mode,
                               nullptr, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (hblk == INVALID_HANDLE_VALUE || hidx == INVALID_HANDLE_VALUE) {
         if (hblk != INVALID_HANDLE_VALUE) CloseHandle(hblk);
@@ -808,6 +902,7 @@ bool NvmeKvStore::open(std::string* err_out) {
         if (err_out) *err_out = "NvmeKvStore: open() failed: " + std::string(std::strerror(errno));
         return false;
     }
+    (void)::flock(blk_fd_, LOCK_EX | LOCK_NB);
     apply_nocache_flag(blk_fd_);
     apply_nocache_flag(idx_fd_);
 #endif
@@ -868,17 +963,23 @@ void NvmeKvStore::close() {
 #if defined(_WIN32)
     if (blk_handle_) { CloseHandle(static_cast<HANDLE>(blk_handle_)); blk_handle_ = nullptr; }
     if (idx_handle_) { CloseHandle(static_cast<HANDLE>(idx_handle_)); idx_handle_ = nullptr; }
-#else
-    if (blk_fd_ >= 0) { ::close(blk_fd_); blk_fd_ = -1; }
-    if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
-#endif
-
     if (!cfg_.persistent) {
         std::error_code ec;
         std::filesystem::remove(blk_path_, ec);
         std::filesystem::remove(idx_path_, ec);
         std::filesystem::remove(man_path_, ec);
     }
+#else
+    if (!cfg_.persistent) {
+        // Unlink while holding LOCK_EX on blk_fd_ to prevent cleanup races.
+        std::error_code ec;
+        std::filesystem::remove(blk_path_, ec);
+        std::filesystem::remove(idx_path_, ec);
+        std::filesystem::remove(man_path_, ec);
+    }
+    if (blk_fd_ >= 0) { ::close(blk_fd_); blk_fd_ = -1; }
+    if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
+#endif
     phys_qsa_q8_.clear();
     is_open_ = false;
 }
@@ -1411,6 +1512,36 @@ void NvmeKvStore::drop_sequence(uint32_t seq_id) {
     for (auto it = superboxes_.begin(); it != superboxes_.end();) {
         if (it->first.seq_id == seq_id) it = superboxes_.erase(it);
         else ++it;
+    }
+    if (seq_blocks_.empty() && allocated_phys_blocks_ == free_phys_count_ && allocated_phys_blocks_ > 0) {
+        phys_table_.clear();
+        phys_qsa_q8_.clear();
+        leaf_box_cache_for_rollup_.clear();
+        free_phys_ids_.clear();
+        free_phys_by_layer_.clear();
+        free_slab_ranges_.clear();
+        next_phys_id_ = 0;
+        allocated_phys_blocks_ = 0;
+        free_phys_count_ = 0;
+        stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
+        stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
+#if defined(_WIN32)
+        if (is_open_ && blk_handle_) {
+            LARGE_INTEGER sz{};
+            sz.QuadPart = static_cast<LONGLONG>(kVkvSectorBytes);
+            SetFilePointerEx(static_cast<HANDLE>(blk_handle_), sz, nullptr, FILE_BEGIN);
+            SetEndOfFile(static_cast<HANDLE>(blk_handle_));
+        }
+        if (is_open_ && idx_handle_) {
+            LARGE_INTEGER sz{};
+            sz.QuadPart = static_cast<LONGLONG>(kVkvSectorBytes);
+            SetFilePointerEx(static_cast<HANDLE>(idx_handle_), sz, nullptr, FILE_BEGIN);
+            SetEndOfFile(static_cast<HANDLE>(idx_handle_));
+        }
+#else
+        if (is_open_ && blk_fd_ >= 0) (void)::ftruncate(blk_fd_, static_cast<off_t>(kVkvSectorBytes));
+        if (is_open_ && idx_fd_ >= 0) (void)::ftruncate(idx_fd_, static_cast<off_t>(kVkvSectorBytes));
+#endif
     }
 }
 

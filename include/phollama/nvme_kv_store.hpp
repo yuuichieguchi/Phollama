@@ -213,6 +213,10 @@ public:
     void close();
     bool is_open() const { return is_open_; }
 
+    // Safely remove orphaned vkv_*.kvblk/.kvidx/.kvman files in dir not locked by a live process.
+    // Returns total number of deleted files.
+    static size_t cleanup_orphaned_files(const std::string& dir);
+
     const VkvStoreConfig& config() const { return cfg_; }
     VkvStoreStats stats() const;
     std::string blk_path() const { return blk_path_; }

@@ -1006,5 +1006,81 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         store.close();
     }
 
+    // 10. [VkvDiskLeakAndOrphanCleanup] Ephemeral unlink on close, flock-safe orphan reaping,
+    //     and physical file truncation on drop_sequence when all blocks become free.
+    {
+        const std::string leak_dir = tmp_dir + "/vkv_leak_cleanup_test";
+        fs::create_directories(leak_dir);
+
+        // 10a. Ephemeral close removes all vkv_* files.
+        phollama::VkvStoreConfig ecfg;
+        ecfg.dir = leak_dir;
+        ecfg.model_fingerprint = 0xCAFEBABE11223344ULL;
+        ecfg.max_bytes = 64ULL << 20;
+        ecfg.n_layers = 2;
+        ecfg.n_head_kv = 2;
+        ecfg.head_dim_k = 64;
+        ecfg.head_dim_v = 64;
+        ecfg.block_tokens = 4;
+        ecfg.idx_dim = 64;
+        ecfg.quant = phollama::VkvQuantType::Hq4_0;
+        ecfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        ecfg.persistent = false;
+        ecfg.check_disk_guard = false;
+
+        std::vector<float> zk(4 * 2 * 64, 0.25f);
+        std::vector<float> zv(4 * 2 * 64, -0.25f);
+        std::vector<float> zi(64, 0.5f);
+
+        {
+            phollama::NvmeKvStore s(ecfg);
+            std::string err;
+            CHECK(s.open(&err));
+            uint64_t pid = 0;
+            CHECK(s.append_block_f32(0u, 0u, 0, 4, zk.data(), zv.data(), zi.data(), nullptr, &pid));
+            CHECK(fs::exists(s.blk_path()));
+            CHECK(fs::file_size(s.blk_path()) > 4096u);
+            // 10c. drop_sequence truncates physical files back to 4 KiB when empty.
+            s.drop_sequence(0u);
+            CHECK(s.stats().active_bytes == 0u);
+            CHECK(s.stats().disk_bytes == 8192u);
+            CHECK(fs::file_size(s.blk_path()) == 4096u);
+            CHECK(fs::file_size(s.idx_path()) == 4096u);
+            s.close();
+            CHECK(!fs::exists(s.blk_path()));
+            CHECK(!fs::exists(s.idx_path()));
+            CHECK(!fs::exists(s.man_path()));
+        }
+
+        // 10b. Live lock protection + orphaned/stray reaping.
+        phollama::NvmeKvStore live(ecfg);
+        std::string lerr;
+        CHECK(live.open(&lerr));
+        uint64_t lpid = 0;
+        CHECK(live.append_block_f32(0u, 0u, 0, 4, zk.data(), zv.data(), zi.data(), nullptr, &lpid));
+
+        const std::string stale_blk = leak_dir + "/vkv_deadbeef00000001.kvblk";
+        const std::string stale_idx = leak_dir + "/vkv_deadbeef00000001.kvidx";
+        const std::string stale_man = leak_dir + "/vkv_deadbeef00000001.kvman";
+        const std::string stray_man = leak_dir + "/vkv_stray000000000002.kvman";
+        for (const auto& sp : {stale_blk, stale_idx, stale_man, stray_man}) {
+            std::ofstream ofs(sp, std::ios::binary | std::ios::trunc);
+            ofs << "stale";
+        }
+        const size_t removed = phollama::NvmeKvStore::cleanup_orphaned_files(leak_dir);
+        CHECK(removed == 4u);
+        CHECK(!fs::exists(stale_blk) && !fs::exists(stale_idx) &&
+              !fs::exists(stale_man) && !fs::exists(stray_man));
+        // Live locked store must survive untouched.
+        CHECK(fs::exists(live.blk_path()));
+        CHECK(fs::exists(live.idx_path()));
+        live.close();
+        size_t leftover = 0;
+        for (const auto& e : fs::directory_iterator(leak_dir)) {
+            if (e.path().filename().string().rfind("vkv_", 0) == 0) ++leftover;
+        }
+        CHECK(leftover == 0u);
+    }
+
     std::cout << "  [NvmeVkv] PASS\n";
 }

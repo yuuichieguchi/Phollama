@@ -9,6 +9,7 @@
 #include "phollama/json.hpp"
 #include "phollama/mcp.hpp"
 #include "phollama/model_chat_profile.hpp"
+#include "phollama/nvme_kv_store.hpp"
 #include "phollama/pull.hpp"
 #include "phollama/remote.hpp"
 #include "phollama/security.hpp"
@@ -4826,8 +4827,16 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 continue;
             }
 
+            const std::string old_eff_dir =
+                cur.kv_virtual_dir.empty() ? (default_user_cache_root() + "/vkv") : cur.kv_virtual_dir;
+            const std::string new_eff_dir =
+                new_dir.empty() ? (default_user_cache_root() + "/vkv") : new_dir;
             const std::vector<std::string> unloaded = registry_.update_engine_config_and_unload(
                 new_ctx, new_mode, new_quant, new_hot, new_max_mib, new_dir);
+            if (old_eff_dir != new_eff_dir) {
+                (void)NvmeKvStore::cleanup_orphaned_files(old_eff_dir);
+                (void)NvmeKvStore::cleanup_orphaned_files(new_eff_dir);
+            }
 
             const bool persist = body_json.contains("persist")
                                      ? body_json.at_or_null("persist").as_bool(cfg_.desktop_mode)
