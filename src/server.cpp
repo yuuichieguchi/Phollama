@@ -3628,11 +3628,20 @@ ServerTelemetrySnapshot HttpServer::telemetry_snapshot() const {
     } else if (!snap.default_model.empty()) {
         RegisteredModelInfo def_info;
         if (registry_.get_model_info(snap.default_model, def_info)) {
+            const EngineLoadOptions dopts = registry_.default_load_options_copy();
             snap.engine.model_name = def_info.id;
             snap.engine.architecture = def_info.meta.architecture;
             snap.engine.quantization = def_info.meta.quantization;
             snap.engine.is_photon = def_info.meta.is_photon;
             snap.engine.n_ctx_per_slot = def_info.meta.max_context_tokens;
+#if defined(__APPLE__) || defined(PHOLLAMA_HAS_CUDA) || defined(PHOLLAMA_HAS_HIP) || defined(PHOLLAMA_HAS_SYCL) || defined(PHOLLAMA_HAS_VULKAN)
+            snap.engine.n_gpu_layers = (dopts.n_gpu_layers < 0) ? 999 : dopts.n_gpu_layers;
+#else
+            snap.engine.n_gpu_layers = 0;
+#endif
+            std::string vm = dopts.kv_virtual_mode;
+            std::transform(vm.begin(), vm.end(), vm.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            snap.engine.vkv_enabled = !(vm == "off" || vm == "0" || vm == "false");
         }
     }
 

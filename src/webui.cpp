@@ -1171,7 +1171,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
         </div>
         <div class="vkv-hud-row" id="vkvHudRow">
-          <div class="vkv-hud-line"><b>KV Cache</b><span class="vkv-state" id="vkvHudState">Idle</span></div>
+          <div class="vkv-hud-line"><b>KV Cache</b><span class="vkv-state" id="vkvHudState">Virtual KV: On</span></div>
           <div class="vkv-hud-line"><span class="vkv-val" id="vkvHudGpu">GPU 0.0 MiB</span><span class="vkv-val" id="vkvHudNvme">NVMe 0.0 MiB</span></div>
         </div>
         <svg class="spark" id="sparkSvg" viewBox="0 0 280 52" preserveAspectRatio="none">
@@ -7117,29 +7117,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       }
       telemetryCtx = Number(eng.n_ctx_per_slot || 0);
       telemetryVkvEnabled = !!eng.vkv_enabled;
-      const loaded = Boolean(eng.backend) || !!eng.vkv_enabled || Number(eng.vkv_gpu_mib || 0) > 0;
       const vkvRow = $('vkvHudRow');
       if (vkvRow) {
         const gpuMib = Number(eng.vkv_gpu_mib || 0);
-        if (!loaded) {
-          if ($('vkvHudState')) $('vkvHudState').textContent = 'Idle';
-          if ($('vkvHudGpu')) $('vkvHudGpu').textContent = 'GPU 0.0 MiB';
-          if ($('vkvHudNvme')) $('vkvHudNvme').textContent = 'NVMe 0.0 MiB';
-          vkvRow.classList.remove('vkv-on');
-        } else {
-          const gpuStr = gpuMib.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' MiB';
-          const nvmeMib = eng.vkv_enabled ? Number(eng.vkv_nvme_mib || 0) : 0;
-          const nvmeStr = nvmeMib >= 1024 ? (nvmeMib / 1024).toFixed(2) + ' GiB' : nvmeMib.toFixed(1) + ' MiB';
-          const coldBlk = Number(eng.vkv_cold_blocks || 0);
-          if ($('vkvHudState')) {
-            $('vkvHudState').textContent = eng.vkv_enabled
-              ? `Virtual KV: On · ${coldBlk.toLocaleString('en-US')} blk`
-              : 'Virtual KV: Off';
-          }
-          if ($('vkvHudGpu')) $('vkvHudGpu').textContent = `GPU ${gpuStr}`;
-          if ($('vkvHudNvme')) $('vkvHudNvme').textContent = `NVMe ${nvmeStr}`;
-          vkvRow.classList.toggle('vkv-on', !!eng.vkv_enabled);
+        const gpuStr = gpuMib.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' MiB';
+        const nvmeMib = eng.vkv_enabled ? Number(eng.vkv_nvme_mib || 0) : 0;
+        const nvmeStr = nvmeMib >= 1024 ? (nvmeMib / 1024).toFixed(2) + ' GiB' : nvmeMib.toFixed(1) + ' MiB';
+        const coldBlk = Number(eng.vkv_cold_blocks || 0);
+        if ($('vkvHudState')) {
+          $('vkvHudState').textContent = eng.vkv_enabled
+            ? `Virtual KV: On · ${coldBlk.toLocaleString('en-US')} blk`
+            : 'Virtual KV: Off';
         }
+        if ($('vkvHudGpu')) $('vkvHudGpu').textContent = `GPU ${gpuStr}`;
+        if ($('vkvHudNvme')) $('vkvHudNvme').textContent = `NVMe ${nvmeStr}`;
+        vkvRow.classList.toggle('vkv-on', !!eng.vkv_enabled);
         vkvRow.style.display = 'flex';
       }
       updateCtxHint();
@@ -7167,9 +7159,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       if (gb) {
         if (!eng.model_name) {
           gb.textContent = '';
-        } else if (!loaded) {
-          gb.textContent = 'IDLE';
-          gb.style.color = 'var(--muted)';
         } else if (eng.is_photon) {
           gb.textContent = 'PHOTON';
           gb.style.color = 'var(--accent)';
