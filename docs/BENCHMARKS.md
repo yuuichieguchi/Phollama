@@ -330,3 +330,29 @@ Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draf
 | `131,072` tokens | `3.50 GiB` | `1.86 GiB` | **`1.42 GiB`** |
 
 The companion-draft row used a 0.5B draft and a 1.5B target. Larger target models require their own measurements.
+
+## 5. Tiered Virtual KV (NVMe-VKV) on Linux CUDA + Hardware NVMe
+
+Measured on **GCP `g2-standard-8`** (8 vCPU Intel Xeon @ 2.20GHz with AVX2+FMA, 31 GiB RAM, **NVIDIA L4 23,034 MiB VRAM**, CUDA 12.9, **375 GB Local NVMe SSD `ext4`**, `O_DIRECT` + static `liburing.a`, `Swap 0`) using `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ2_XXS`, 21.79 GiB, 2 shards), `--ctx-size 262144 --kv-virtual on --kv-virtual-quant hq4_0 --kv-virtual-dir /mnt/nvme/vkv`, `temperature=0`.
+
+Standalone `test_nvme_vkv` on `/mnt/nvme` (`ext4`) passed with `direct_io_supported=yes`, zero dynamic `liburing.so` dependency, and `[SimdScoringAndRepackParity] PASS (1-tok=0.524139ms err=1.90735e-06, 8-tok=2.29312ms err=3.57628e-07)`.
+
+### Auto-Tuned Default Offload (`--cpu-moe --moe-cache-mib 512 --moe-cache-aware --lazy-mode on`, `3.31 GiB` VRAM)
+
+| Condition | Prompt Tokens | Prefill | Decode (`tok/s`) | Delta vs 2.6K | GPU KV | NVMe KV / Cold Blocks | Refresh Hits / Misses | NVMe `pread` (`ms/tok`) | Peak VRAM | Passkeys |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Short baseline (`jaccard=0.85`) | `2,646` | `17.37 s` (`152.3 tok/s`) | **`9.63 tok/s`** | `0.0%` | `100.94 MiB` | `22.77 MiB` (`5,630`) | `0 / 0` | `0.0 ms` (`0.00`) | `3,358 MiB` | `1/1` |
+| 21K probe (`jaccard=0.85`) | `21,114` | `122.14 s` (`172.9 tok/s`) | **`9.55 tok/s`** | `-0.8%` | `100.94 MiB` | `231.74 MiB` (`57,310`) | `594 / 374` | `688.8 ms` (`3.59`, 192 tok) | `3,386 MiB` | N/A (`think`) |
+| 65K cached localized (`jaccard=0.85`) | `65,532` (`55` new) | `1.10 s` (`50.1 tok/s`) | **`8.77 tok/s`** | `-8.9%` | `100.94 MiB` | `659.18 MiB` (`163,020`) | `249 / 239` | `660.4 ms` (`3.44`, 192 tok) | `3,390 MiB` | N/A (summary) |
+| 65K cached 5-needle cross-doc (`jaccard=0.85`) | `65,694` (`162` new) | `2.04 s` (`79.3 tok/s`) | **`8.21 tok/s`** | `-14.7%` | `100.94 MiB` | `662.14 MiB` (`163,750`) | `475 / 333` | `891.2 ms` (`2.78`, 320 tok) | `3,390 MiB` | **`5/5`** |
+| 65K forced churn (`--kv-virtual-jaccard 0.99`, 96% miss) | `65,527` (`52` new) | `1.00 s` (`52.0 tok/s`) | **`8.95 tok/s`** | `-7.1%` | `100.94 MiB` | `659.79 MiB` (`163,170`) | `26 / 622` | `1,021.4 ms` (**`3.99`**, 256 tok) | `3,388 MiB` | **`5/5`** |
+
+### Larger GPU MoE Cache (`--cpu-moe --moe-cache-mib 12288`, `11.50 GiB` VRAM)
+
+| Condition | Prompt Tokens | Prefill | Decode (`tok/s`) | Delta vs 2.6K | GPU KV | NVMe KV / Cold Blocks | Refresh Hits / Misses | NVMe `pread` (`ms/tok`) | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Short baseline (`jaccard=0.85`) | `2,646` | `15.39 s` (`171.9 tok/s`) | **`13.57 tok/s`** | `0.0%` | `100.94 MiB` | `22.77 MiB` (`5,630`) | `0 / 0` | `0.0 ms` (`0.00`) | `11,752 MiB` |
+| 21K probe (`jaccard=0.85`) | `21,114` | `79.62 s` (`265.2 tok/s`) | **`12.21 tok/s`** | `-10.0%` | `100.94 MiB` | `231.09 MiB` (`57,150`) | `444 / 364` | `664.3 ms` (`5.19`, 128 tok) | `11,780 MiB` |
+| 192K cold prefill (`jaccard=0.85`) | `191,977` | `1,793.76 s` (`107.0 tok/s`) | **`10.39 tok/s`** | `-23.4%` | `100.94 MiB` | `2,113.74 MiB` (`522,740`) | N/A | N/A (63 tok before 1,800 s HTTP timeout) | `11,780 MiB` |
+
+Both configurations maintained constant `100.94 MiB` GPU KV VRAM, `Swap 0`, and left zero `.kvblk`/`.kvidx` files in `/mnt/nvme/vkv` after `SIGTERM` shutdown.

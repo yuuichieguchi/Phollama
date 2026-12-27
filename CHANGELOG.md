@@ -2,6 +2,24 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.2] - 2026-12-28
+
+Phollama `v0.19.2` closes the remaining cross-platform `NVMe-VKV` SIMD, thread-pool, async I/O, and Linux `io_uring` parity gaps across macOS, Linux, and Windows, adds `[SimdScoringAndRepackParity]` regression tests, and records verified Linux CUDA + hardware NVMe long-context benchmarks in `docs/BENCHMARKS.md`.
+
+### Fixes & Improvements
+
+- **Cross-Platform `NVMe-VKV` SIMD & Worker-Pool Parity (`include/phollama/nvme_kv_store.hpp`, `src/nvme_kv_store.cpp`)**:
+  - Added runtime CPUID/XGETBV-dispatched AVX2+FMA single-token QSA scoring (`vkv_score_qsa_single_range_avx2_fma`) and parallel SIMD multi-token GEMM (`vkv_sgemm_nt`) on `x86_64` with safe portable scalar fallback under `PHOLLAMA_PORTABLE_BUILD=ON`.
+  - Added `x86_64` SSE2 `Q4->Q8` repack (`vkv_repack_q4_0_to_q8_0`) matching ARM64 NEON.
+  - Added persistent RAII `VkvWorkerPool` replacing per-call `std::thread` spawns on Linux and Windows.
+  - Enabled Windows `.kvblk` `FILE_FLAG_OVERLAPPED` single-thread batched async QD=16 `ReadFile` (with buffered overlapped fallback) and `SetFileInformationByHandle` (`FileEndOfFileInfo`) file truncation.
+- **Portable Linux `io_uring` Packaging (`CMakeLists.txt`, `.github/workflows/`, `docker/sycl-builder.Dockerfile`)**:
+  - Preferred static `liburing.a` under `PHOLLAMA_PORTABLE_BUILD=ON` so portable release binaries keep `io_uring` support without adding a dynamic `liburing.so` runtime dependency.
+  - Added `liburing-dev` across `linux-ci.yml`, `linux-cuda.yml`, `linux-arm64-cuda.yml`, `linux-hip.yml`, `linux-sycl.yml`, `desktop-linux.yml`, and `docker/sycl-builder.Dockerfile`.
+- **Tests & Benchmarks (`tests/test_nvme_vkv_main.cpp`, `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`)**:
+  - Added `[SimdScoringAndRepackParity]` verifying bit-exact `Q4->Q8` repack and `1-tok`/`8-tok` shift-invariant peak-normalized QSA scoring parity (`err < 1e-4`).
+  - Synced `docs/ARCHITECTURE.md` and added Linux NVIDIA L4 + hardware NVMe `O_DIRECT` + static `liburing.a` long-context `NVMe-VKV` benchmarks (`2.6K` to `192K`, including `--kv-virtual-jaccard 0.99` forced cold-block churn) to `docs/BENCHMARKS.md`.
+
 ## [0.19.1] - 2026-12-28
 
 Phollama `v0.19.1` completes cross-platform 4 KiB-aligned **Direct-I/O** for `NVMe-VKV` (`.kvblk`) across macOS, Linux, and Windows, fixes Windows Unicode path and truncation defects in `NvmeKvStore`, fixes a header-failure self-deadlock, and adds standalone cross-platform `test_nvme_vkv` coverage across CI workflows.

@@ -47,6 +47,7 @@ jobs:
             cmake \
             ninja-build \
             libcurl4-openssl-dev \
+            liburing-dev \
             pkg-config \
             ccache
 

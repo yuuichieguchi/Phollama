@@ -5,6 +5,7 @@
 #include "phollama/nvme_kv_store.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -457,6 +458,164 @@ int main() {
         CHECK(!fs::exists(stale, ec));
     }
     std::cout << "  [UnicodePath+OrphanCleanup] PASS\n";
+
+    // 6. SIMD QSA scoring (single-token & multi-token) + Q4->Q8 repack parity.
+    {
+        // 6a. vkv_repack_q4_0_to_q8_0 bit-exact parity across 4096 floats.
+        constexpr size_t kRepackN = 4096u;
+        std::vector<float> rsrc(kRepackN);
+        for (size_t i = 0; i < kRepackN; ++i) {
+            rsrc[i] = std::sin(static_cast<float>(i) * 0.137f) * 1.75f;
+        }
+        std::vector<uint8_t> rq4(phollama::vkv_q4_0_row_bytes(kRepackN));
+        std::vector<uint8_t> rq8(phollama::vkv_q8_0_row_bytes(kRepackN));
+        phollama::vkv_quantize_q4_0(rsrc.data(), kRepackN, rq4.data());
+        phollama::vkv_repack_q4_0_to_q8_0(rq4.data(), kRepackN, rq8.data());
+        std::vector<float> rd4(kRepackN), rd8(kRepackN);
+        phollama::vkv_dequantize_q4_0(rq4.data(), kRepackN, rd4.data());
+        phollama::vkv_dequantize_q8_0(rq8.data(), kRepackN, rd8.data());
+        for (size_t i = 0; i < kRepackN; ++i) {
+            CHECK(rd4[i] == rd8[i]);
+        }
+
+        // 6b. 4096 QSA blocks (idx_dim=128, n_idx_heads=4) single-token & multi-token parity.
+        const fs::path sdir = base / "simd_qsa";
+        fs::create_directories(sdir, ec);
+        constexpr uint32_t kSBlocks = 4096u;
+        constexpr uint32_t kSDim = 128u;
+        constexpr uint32_t kSHeads = 4u;
+        constexpr uint32_t kSTopK = 16u;
+        phollama::VkvStoreConfig scfg;
+        scfg.dir = utf8_from_path(sdir);
+        scfg.model_fingerprint = fp ^ 0x7777ULL;
+        scfg.max_bytes = 128ULL << 20;
+        scfg.n_layers = 1u;
+        scfg.n_head_kv = 1u;
+        scfg.head_dim_k = 64u;
+        scfg.head_dim_v = 64u;
+        scfg.block_tokens = 4u;
+        scfg.idx_dim = kSDim;
+        scfg.quant = phollama::VkvQuantType::Hq4_0;
+        scfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        scfg.persistent = false;
+        scfg.check_disk_guard = false;
+
+        phollama::NvmeKvStore sstore(scfg);
+        std::string serr;
+        CHECK(sstore.open(&serr));
+
+        std::vector<float> zk(4u * 64u, 0.0f), zv(4u * 64u, 0.0f);
+        std::vector<float> blk_deq(static_cast<size_t>(kSBlocks) * kSDim);
+        std::vector<uint64_t> blk_pids(kSBlocks);
+        std::vector<uint8_t> tmp_q8(phollama::vkv_q8_0_row_bytes(kSDim));
+        for (uint32_t b = 0; b < kSBlocks; ++b) {
+            std::vector<float> ik(kSDim);
+            for (uint32_t d = 0; d < kSDim; ++d) {
+                ik[d] = std::cos(static_cast<float>(b * 13u + d * 7u) * 0.031f);
+            }
+            CHECK(sstore.append_block_f32(0u, 0u, static_cast<int32_t>(b * 4u), 4u,
+                                          zk.data(), zv.data(), ik.data(), nullptr, &blk_pids[b]));
+            phollama::vkv_quantize_q8_0(ik.data(), kSDim, tmp_q8.data());
+            phollama::vkv_dequantize_q8_0(tmp_q8.data(), kSDim, blk_deq.data() + static_cast<size_t>(b) * kSDim);
+        }
+
+        // Single-token query.
+        std::vector<float> q1(static_cast<size_t>(kSHeads) * kSDim);
+        for (size_t i = 0; i < q1.size(); ++i) q1[i] = std::sin(static_cast<float>(i + 3u) * 0.19f);
+
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kSDim));
+        std::vector<std::pair<float, uint64_t>> ref1(kSBlocks);
+        for (uint32_t b = 0; b < kSBlocks; ++b) {
+            const float* kv = blk_deq.data() + static_cast<size_t>(b) * kSDim;
+            float sum_h = 0.0f;
+            for (uint32_t h = 0; h < kSHeads; ++h) {
+                const float* qv = q1.data() + static_cast<size_t>(h) * kSDim;
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < kSDim; ++d) dot += qv[d] * kv[d];
+                if (dot > 0.0f) sum_h += dot;
+            }
+            ref1[b] = {sum_h * inv_sqrt_d, blk_pids[b]};
+        }
+        std::partial_sort(ref1.begin(), ref1.begin() + kSTopK, ref1.end(),
+                          [](const auto& a, const auto& b) {
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                          });
+
+        std::vector<uint64_t> got_pids1;
+        std::vector<float> got_sc1;
+        const auto t1_0 = std::chrono::steady_clock::now();
+        CHECK(sstore.score_qsa_index(0u, 0u, q1.data(), kSHeads, 1u, 0u, kSTopK, got_pids1, got_sc1));
+        const double ms1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1_0).count();
+        CHECK(got_pids1.size() == kSTopK);
+        float max_err1 = 0.0f;
+        for (uint32_t i = 0; i < kSTopK; ++i) {
+            CHECK(got_pids1[i] == ref1[i].second);
+            max_err1 = std::max(max_err1, std::fabs(got_sc1[i] - ref1[i].first));
+        }
+        CHECK(max_err1 < 1e-4f);
+
+        // Multi-token query (n_tokens=8): match exact shift-invariant peak-normalized scoring.
+        constexpr uint32_t kMToks = 8u;
+        std::vector<float> qm(static_cast<size_t>(kMToks) * kSHeads * kSDim);
+        for (size_t i = 0; i < qm.size(); ++i) qm[i] = std::cos(static_cast<float>(i + 11u) * 0.11f);
+        std::vector<uint64_t> got_pidsm;
+        std::vector<float> got_scm;
+        const auto tm_0 = std::chrono::steady_clock::now();
+        CHECK(sstore.score_qsa_index(0u, 0u, qm.data(), kSHeads, kMToks, 0u, kSTopK, got_pidsm, got_scm));
+        const double msm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm_0).count();
+        CHECK(got_pidsm.size() == kSTopK);
+
+        auto raw_desc = [](const std::pair<float, uint64_t>& a, const std::pair<float, uint64_t>& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        };
+        const size_t k_tok = std::clamp<size_t>((static_cast<size_t>(kSTopK) * 4u) / kMToks, 16u, 64u);
+        std::unordered_map<uint64_t, std::pair<float, float>> norm_ref;
+        for (uint32_t t = 0; t < kMToks; ++t) {
+            std::vector<std::pair<float, uint64_t>> top_t(kSBlocks);
+            for (uint32_t b = 0; b < kSBlocks; ++b) {
+                const float* kv = blk_deq.data() + static_cast<size_t>(b) * kSDim;
+                float sum_h = 0.0f;
+                for (uint32_t h = 0; h < kSHeads; ++h) {
+                    const float* qv = qm.data() + (static_cast<size_t>(t) * kSHeads + h) * kSDim;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < kSDim; ++d) dot += qv[d] * kv[d];
+                    if (dot > 0.0f) sum_h += dot;
+                }
+                top_t[b] = {sum_h * inv_sqrt_d, blk_pids[b]};
+            }
+            std::partial_sort(top_t.begin(), top_t.begin() + static_cast<std::ptrdiff_t>(k_tok), top_t.end(), raw_desc);
+            top_t.resize(k_tok);
+            const float m_t = top_t[0].first;
+            for (const auto& [raw_sc, pid] : top_t) {
+                const float nsc = raw_sc - m_t;
+                auto it = norm_ref.find(pid);
+                if (it == norm_ref.end()) {
+                    norm_ref.emplace(pid, std::make_pair(nsc, raw_sc));
+                } else {
+                    if (nsc > it->second.first) it->second.first = nsc;
+                    if (raw_sc > it->second.second) it->second.second = raw_sc;
+                }
+            }
+        }
+        struct RefMerged { float norm_sc; float raw_sc; uint64_t pid; };
+        std::vector<RefMerged> refm;
+        for (const auto& [pid, sr] : norm_ref) refm.push_back({sr.first, sr.second, pid});
+        std::sort(refm.begin(), refm.end(), [](const RefMerged& a, const RefMerged& b) {
+            if (a.norm_sc != b.norm_sc) return a.norm_sc > b.norm_sc;
+            if (a.raw_sc != b.raw_sc) return a.raw_sc > b.raw_sc;
+            return a.pid < b.pid;
+        });
+        CHECK(refm.size() >= kSTopK);
+        float max_errm = 0.0f;
+        for (uint32_t i = 0; i < kSTopK; ++i) {
+            CHECK(got_pidsm[i] == refm[i].pid);
+            max_errm = std::max(max_errm, std::fabs(got_scm[i] - refm[i].raw_sc));
+        }
+        CHECK(max_errm < 1e-4f);
+        sstore.close();
+        std::cout << "  [SimdScoringAndRepackParity] PASS (1-tok=" << ms1 << "ms err=" << max_err1
+                  << ", 8-tok=" << msm << "ms err=" << max_errm << ")\n";
+    }
 
     fs::remove_all(base, ec);
     std::cout << "[test_nvme_vkv] ALL PASS\n";

@@ -63,7 +63,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev file python3 ccache hipblas-dev rocblas-dev
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libcurl4-openssl-dev liburing-dev file python3 ccache hipblas-dev rocblas-dev
       - name: Checkout repository
         uses: actions/checkout@v7
         with:

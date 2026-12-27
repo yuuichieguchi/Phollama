@@ -15,6 +15,7 @@ RUN apt-get update \
         ninja-build \
         pkg-config \
         libcurl4-openssl-dev \
+        liburing-dev \
         libssl-dev \
         file \
         python3 \

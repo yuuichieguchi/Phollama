@@ -229,9 +229,14 @@ private:
     uint64_t misses_ = 0;
 };
 
+class VkvWorkerPool;
+
 // Cross-platform 4 KiB-aligned Direct-I/O NVMe Block KV Store ("PHVK0001").
-// Uses macOS F_NOCACHE, Linux O_DIRECT + io_uring, and Windows FILE_FLAG_NO_BUFFERING
-// on .kvblk with automatic buffered fallback when unsupported by the filesystem.
+// Uses macOS F_NOCACHE + GCD, Linux O_DIRECT + static io_uring, and Windows
+// FILE_FLAG_NO_BUFFERING + FILE_FLAG_OVERLAPPED async QD=16 reads on .kvblk
+// with automatic buffered fallback when unsupported by the filesystem.
+// QSA index scoring uses ARM NEON / Apple Accelerate on Apple Silicon and
+// runtime-dispatched AVX2+FMA / NEON + persistent worker pool on Linux/Windows.
 // Supports CoW refcounting for seq_cp branching, persistent manifest reload,
 // QSA pooled-key streaming scoring, and 2-level hierarchical min-max box pruning.
 class NvmeKvStore {
@@ -436,10 +441,12 @@ private:
     uint64_t v_payload_bytes_ = 0;
 
     mutable std::mutex mu_;
+    std::unique_ptr<VkvWorkerPool> worker_pool_;
     int blk_fd_ = -1;
     int idx_fd_ = -1;
     bool blk_direct_io_ = false;
 #if defined(_WIN32)
+    bool blk_overlapped_ = false;
     void* blk_handle_ = nullptr;
     void* idx_handle_ = nullptr;
 #endif
