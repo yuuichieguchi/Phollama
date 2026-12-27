@@ -2,6 +2,25 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.0] - 2026-12-27
+
+Phollama `v0.19.0` introduces **Tiered Virtual KV (`NVMe-VKV`)** for constant `O(1)` GPU KV VRAM on long-context workloads, **CoW multi-turn VKV prefix cache restore**, and **deterministic greedy (`temperature=0`) decoding**.
+
+### Highlights
+
+- **Tiered Virtual KV (`NVMe-VKV`, `--kv-virtual <auto|on|off>`)**:
+  - Added a 3-layer 4 KiB-aligned Direct-I/O NVMe block KV store (`PHVK0001`, `.kvblk` / `.kvidx` / `.kvman`) supporting macOS `F_NOCACHE` QD=16 coalesced `pread`, Linux `io_uring`, CoW reference counting for sequence branching, `hq4_0` / `q8_0` / `asym` cold block formats, and `DiskCacheGuard` disk-floor protection.
+  - Added hybrid QSA Indexer paging (`qwen4exp`) via `llama_vkv_callbacks` and per-layer split-graph `execute_kv_stream_split`, featuring a 4x over-provisioned GPU LRU working-set cache (`VkvWorkingSetTracker`), per-layer contiguous 64-block slabs, ARM NEON direct `q_f32 * k_q8_0` scoring, zero-float `Q4->Q8` repack, shift-invariant peak-normalized multi-token QSA scoring, and a 4-token decode refresh cadence.
+  - Added reversible Idle KVzip (`compress_llama_seq_state_kvzip_tiered` + `'PHVK'` footer + `recall_cold_kv_blocks_for_query`) with a 2-level hierarchical min-max box index (256-tok L1 superboxes -> 16-tok L2 leaf boxes) and live follow-up query recall for standard full-attention models.
+  - Implemented region-aware `llama_kv_cache` `state_write` / `state_read` (`prefix_cell_count` + `VKVS` footer) and CoW `HybridRadixEntry` snapshot/restore so multi-turn follow-ups reuse prefilled VKV state directly.
+  - Verified on Apple M1 Pro 32GB + External SSD + Local NVMe cache (`qwen4:35b-a3b`, `--fast --moe-quant q2_k`, `--kv-virtual-quant hq4_0`, `--kv-virtual-hot-tokens 512`): 110,323-token prompt with `3/3` passkey recall, continuous 1,350-section summary (`Section 0000` to `1349`, `#103` to `#23036`), `6/6` verbatim follow-up extraction, `100.94 MiB` fixed GPU KV, `21.8 tok/s` Turn 1 decode, Turn 2 TTFT `4.1 s` (`cached_tokens=110,323` vs `585 s` cold prefill), and `--ctx-size 1048576` (1M context configuration) verified at 22.8K tokens (full 1M-token prefill not yet benchmarked).
+  - Exposed VKV telemetry (`vkv_enabled`, `vkv_gpu_mib`, `vkv_nvme_mib`, `vkv_cold_blocks`, `vkv_refresh_hits/misses`, `vkv_pread_ms`) through Planner, `/v1/telemetry`, Prometheus `/metrics`, and `--tui`.
+- **Deterministic Greedy Decoding (`temperature=0`) & VKV Correctness**:
+  - Isolated greedy decode (`temperature <= 0.0`) from wall-clock timing feedback in DFlash2 (`dflash_*_ms_ema` and calibration probes) and adaptive speculative auto-pause (`spec_ema_ms_per_tok`), verified byte-for-byte repeatable across cold runs on both 22.8K (`--kv-virtual off` with DFlash2) and 110K (`--kv-virtual on` 2-turn + `.kvblk`/`.kvidx` SHA-256 parity).
+  - Disabled `spec_ngram` and unused recurrent rollback states under QSA `NVMe-VKV` (matching MTP and DFlash2 isolation), fixed `mem_idx_stale` clearing before post-compute eviction with UMA `ggml_backend_sched_synchronize`, fixed the QSA `indexer_k` write-after-read race, and prevented double Walsh-Hadamard rotation when `llama.cpp` KV rotation is active.
+- **CI & Build Infrastructure**:
+  - Added a lightweight Linux GCC CPU build check for `Phollama` and `test_all`, reused release/staging caches, pruned old ccache entries, and tuned Windows CUDA builds.
+
 ## [0.18.1] - 2026-12-26
 
 Phollama `v0.18.1` focuses on **Model Fusion (`think_relay` / `moa`)** stability and telemetry, **Thinking Budget** boundary sampling correctness, and **Unigram (`UGM`) / SafeTensors** model compatibility.
