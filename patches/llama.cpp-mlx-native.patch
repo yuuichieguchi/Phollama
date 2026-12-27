@@ -19856,7 +19856,7 @@ index 3866d59..3c4f0e8 100644
              }
          }
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ebd082a..5e2a09b 100644
+index ebd082a..9e3b3bf 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
 @@ -40,7 +40,8 @@ public:
@@ -19942,7 +19942,7 @@ index ebd082a..5e2a09b 100644
 +    uint32_t vkv_head_dim_k = 0;
 +    uint32_t vkv_head_dim_v = 0;
 +    mutable uint32_t vkv_decode_age = 0;
-+    uint32_t vkv_decode_refresh_interval = 16;
++    uint32_t vkv_decode_refresh_interval = 4;
 +
 +    void vkv_evict_if_needed();
 +    bool vkv_apply_layer_delta(int32_t il, ggml_tensor * idx_q_tensor, ggml_backend_t split_backend);

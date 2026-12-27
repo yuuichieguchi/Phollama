@@ -2248,7 +2248,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
-        if (!mdl) return 0u;
+        if (!mdl || long_vkv_ctx) return 0u;
         const bool has_mtp = opts_.enable_mtp && llama_model_n_layer_nextn(mdl) > 0;
         const bool want_spec = has_mtp || want_dspark_native || !opts_.draft_model_path.empty() ||
                                opts_.spec_ngram || want_l1_spec;
@@ -11313,6 +11313,7 @@ void LlamaEngine::scheduler_loop() const {
                 sl.req->params.enable_soft_thinking && sl.in_think && !sl.think_closed && !sl.soft_thinking_converged;
             bool spec_enabled =
                 !soft_active &&
+                !(kv_virtual_active_ && kv_virtual_is_qsa_) &&
                 sl.req->params.enable_speculative &&
                 supports_spec_rollback_ &&
                 (mtp_ctx_ != nullptr ||
@@ -11370,7 +11371,7 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dflash_opt_depth = active_window;
                         sl.dflash_tau = moe_verify_io ? 0.13 : 0.08;
                     }
-                    if (sl.dflash_cal_steps < 6u) {
+                    if (sl.req->params.temperature > 0.0f && sl.dflash_cal_steps < 6u) {
                         if (sl.dflash_obs_high_ms <= 0.0 && wanted >= 4u) {
                             active_window = std::min<uint32_t>(wanted, std::max<uint32_t>(4u, active_window));
                             sl.dflash_tau = std::min(sl.dflash_tau, 0.05);
@@ -13274,37 +13275,40 @@ void LlamaEngine::scheduler_loop() const {
 
             if (draft_is_dflash_family_ && sl.req && !sl.stop_triggered && sl.forced_tokens.empty()) {
                 const bool moe_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_);
-                if (m > 0 && sl.dflash_last_propose_ms > 0.0) {
-                    sl.dflash_draft_ms_ema = (sl.dflash_draft_ms_ema <= 0.0)
-                                                 ? sl.dflash_last_propose_ms
-                                                 : (0.80 * sl.dflash_draft_ms_ema + 0.20 * sl.dflash_last_propose_ms);
-                }
-                const double verify_total_ms =
-                    (plans.size() > 0 ? (batch_target_ms / static_cast<double>(plans.size())) : batch_target_ms) +
-                    inject_ms;
-                if (verify_total_ms > 0.0) {
-                    const bool io_heavy = moe_verify_io || ple_stream_active_;
-                    const double cur_crel = (sl.dflash_c_rel_ema > 0.0)
-                                                ? sl.dflash_c_rel_ema
-                                                : (io_heavy ? 0.085 : 0.055);
-                    const double est_t0 = verify_total_ms / (1.0 + cur_crel * static_cast<double>(m));
-                    sl.dflash_t0_ms_ema = (sl.dflash_t0_ms_ema <= 0.0)
-                                              ? est_t0
-                                              : (0.82 * sl.dflash_t0_ms_ema + 0.18 * est_t0);
-                    if (m <= 4u) {
-                        const double md = static_cast<double>(m);
-                        sl.dflash_obs_low_m = (sl.dflash_obs_low_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_low_m + 0.15 * md);
-                        sl.dflash_obs_low_ms = (sl.dflash_obs_low_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_low_ms + 0.15 * verify_total_ms);
-                    } else {
-                        const double md = static_cast<double>(m);
-                        sl.dflash_obs_high_m = (sl.dflash_obs_high_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_high_m + 0.15 * md);
-                        sl.dflash_obs_high_ms = (sl.dflash_obs_high_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_high_ms + 0.15 * verify_total_ms);
+                // Invariant D1: keep greedy decode (temperature == 0) isolated from wall-clock jitter.
+                if (sl.req->params.temperature > 0.0f) {
+                    if (m > 0 && sl.dflash_last_propose_ms > 0.0) {
+                        sl.dflash_draft_ms_ema = (sl.dflash_draft_ms_ema <= 0.0)
+                                                     ? sl.dflash_last_propose_ms
+                                                     : (0.80 * sl.dflash_draft_ms_ema + 0.20 * sl.dflash_last_propose_ms);
                     }
-                    if (sl.dflash_obs_low_ms > 0.0 && sl.dflash_obs_high_ms > 0.0 &&
-                        sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5) {
-                        const double slope = (sl.dflash_obs_high_ms - sl.dflash_obs_low_ms) /
-                                             ((sl.dflash_obs_high_m - sl.dflash_obs_low_m) * std::max(1.0, sl.dflash_t0_ms_ema));
-                        sl.dflash_c_rel_ema = std::clamp(slope, 0.035, 0.135);
+                    const double verify_total_ms =
+                        (plans.size() > 0 ? (batch_target_ms / static_cast<double>(plans.size())) : batch_target_ms) +
+                        inject_ms;
+                    if (verify_total_ms > 0.0) {
+                        const bool io_heavy = moe_verify_io || ple_stream_active_;
+                        const double cur_crel = (sl.dflash_c_rel_ema > 0.0)
+                                                    ? sl.dflash_c_rel_ema
+                                                    : (io_heavy ? 0.085 : 0.055);
+                        const double est_t0 = verify_total_ms / (1.0 + cur_crel * static_cast<double>(m));
+                        sl.dflash_t0_ms_ema = (sl.dflash_t0_ms_ema <= 0.0)
+                                                  ? est_t0
+                                                  : (0.82 * sl.dflash_t0_ms_ema + 0.18 * est_t0);
+                        if (m <= 4u) {
+                            const double md = static_cast<double>(m);
+                            sl.dflash_obs_low_m = (sl.dflash_obs_low_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_low_m + 0.15 * md);
+                            sl.dflash_obs_low_ms = (sl.dflash_obs_low_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_low_ms + 0.15 * verify_total_ms);
+                        } else {
+                            const double md = static_cast<double>(m);
+                            sl.dflash_obs_high_m = (sl.dflash_obs_high_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_high_m + 0.15 * md);
+                            sl.dflash_obs_high_ms = (sl.dflash_obs_high_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_high_ms + 0.15 * verify_total_ms);
+                        }
+                        if (sl.dflash_obs_low_ms > 0.0 && sl.dflash_obs_high_ms > 0.0 &&
+                            sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5) {
+                            const double slope = (sl.dflash_obs_high_ms - sl.dflash_obs_low_ms) /
+                                                 ((sl.dflash_obs_high_m - sl.dflash_obs_low_m) * std::max(1.0, sl.dflash_t0_ms_ema));
+                            sl.dflash_c_rel_ema = std::clamp(slope, 0.035, 0.135);
+                        }
                     }
                 }
                 if (m > 0) {
@@ -13477,6 +13481,7 @@ void LlamaEngine::scheduler_loop() const {
                 }
 
                 if (sl.req && plan.spec_enabled_for_step && adaptive_spec_enabled &&
+                    sl.req->params.temperature > 0.0f &&
                     !sl.stop_triggered && sl.forced_tokens.empty()) {
                     const double step_ms = std::chrono::duration<double, std::milli>(
                                                std::chrono::steady_clock::now() - plan.step_t0)
