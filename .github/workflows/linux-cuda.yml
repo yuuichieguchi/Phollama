@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     outputs:
       should_build: ${{ steps.probe.outputs.should_build }}
     steps:
@@ -55,11 +55,11 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: write
-    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
 
     steps:
       - name: Install build dependencies
@@ -109,7 +109,7 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: linux-x86_64-cuda-12.8
+          key: linux-x86_64-cuda-12.8-u2404
           max-size: 2G
 
       - name: Build, test, and package Linux x86-64 CUDA
@@ -152,12 +152,12 @@ jobs:
       - name: Prune older ccache entries
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-x86_64-cuda-12.8-" --keep 1
+        run: python3 .github/scripts/prune_gha_caches.py --prefix "ccache-linux-x86_64-cuda-12.8-u2404-" --keep 1
 
   publish:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_id != '')
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: write
