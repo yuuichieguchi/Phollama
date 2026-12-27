@@ -69,7 +69,8 @@ public:
         const std::string& kv_virtual_mode,
         const std::string& kv_virtual_quant,
         uint32_t kv_virtual_hot_tokens,
-        size_t kv_virtual_max_mib);
+        size_t kv_virtual_max_mib,
+        const std::string& kv_virtual_dir = "");
 
 private:
     struct Entry {

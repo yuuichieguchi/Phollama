@@ -198,12 +198,15 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
               rui.find("id=\"ctxSizeSelect\"") != std::string::npos &&
               rui.find("id=\"kvVirtualSelect\"") != std::string::npos &&
               rui.find("id=\"kvVirtualQuantSelect\"") != std::string::npos &&
+              rui.find("id=\"kvVirtualDirSelect\"") != std::string::npos &&
+              rui.find("id=\"kvVirtualDirInput\"") != std::string::npos &&
               rui.find("id=\"applyEngineCfgBtn\"") != std::string::npos &&
               rui.find("id=\"vkvHudRow\"") != std::string::npos &&
               rui.find("phollamaOpenWizard") != std::string::npos);
 
         // AppStorageConfig engine fields round-trip & invalid clamping
         {
+            const fs::path vkv_dir_rt = base / "vkv_cfg_roundtrip";
             phollama::AppStorageConfig ec;
             ec.models_dir = api_src.string();
             ec.context_size = 131072;
@@ -211,6 +214,7 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             ec.kv_virtual_quant = "q8_0";
             ec.kv_virtual_hot_tokens = 1024;
             ec.kv_virtual_max_mib = 8192;
+            ec.kv_virtual_dir = vkv_dir_rt.string();
             CHECK(phollama::save_app_storage_config(ec));
             auto ec_loaded = phollama::load_app_storage_config();
             CHECK(ec_loaded.context_size == 131072);
@@ -218,6 +222,7 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             CHECK(ec_loaded.kv_virtual_quant == "q8_0");
             CHECK(ec_loaded.kv_virtual_hot_tokens == 1024);
             CHECK(ec_loaded.kv_virtual_max_mib == 8192);
+            CHECK(ec_loaded.kv_virtual_dir == vkv_dir_rt.string());
 
             std::ofstream ofs(cfg_path, std::ios::binary | std::ios::trunc);
             ofs << R"({"models_dir":")" << api_src.string()
@@ -229,6 +234,7 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             CHECK(ec_clamped.kv_virtual_quant == "hq4_0");
             CHECK(ec_clamped.kv_virtual_hot_tokens == 64);
             CHECK(ec_clamped.kv_virtual_max_mib == 1048576);
+            CHECK(ec_clamped.kv_virtual_dir.empty());
             CHECK(phollama::save_app_storage_config(init_sc));
         }
 
@@ -238,6 +244,9 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             CHECK(rec_get.find("200 OK") != std::string::npos &&
                   rec_get.find("\"kv_virtual_mode\":\"auto\"") != std::string::npos &&
                   rec_get.find("\"kv_virtual_quant\":\"hq4_0\"") != std::string::npos &&
+                  rec_get.find("\"kv_virtual_dir\":\"\"") != std::string::npos &&
+                  rec_get.find("\"kv_virtual_dir_effective\":\"") != std::string::npos &&
+                  rec_get.find("\"volumes\":[") != std::string::npos &&
                   rec_get.find("\"context_size\":0") != std::string::npos);
 
             const std::string bad_mode = http("POST", "/v1/engine/config", R"({"kv_virtual_mode":"nope"})");
@@ -247,13 +256,28 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             const std::string bad_ctx = http("POST", "/v1/engine/config", R"({"context_size":512})");
             CHECK(bad_ctx.find("400 Bad Request") != std::string::npos);
 
+            const fs::path bad_parent_file = base / "not_a_dir_file";
+            {
+                std::ofstream bf(bad_parent_file, std::ios::binary | std::ios::trunc);
+                bf << "x";
+            }
+            const std::string bad_dir = http("POST", "/v1/engine/config",
+                                             std::string(R"({"kv_virtual_dir":")") +
+                                                 (bad_parent_file / "sub").string() + R"("})");
+            CHECK(bad_dir.find("400 Bad Request") != std::string::npos);
+
+            const fs::path vkv_api_dir = base / "vkv_api_custom";
+            std::error_code cec;
+            const std::string vkv_api_canon = fs::weakly_canonical(vkv_api_dir, cec).string();
             const std::string ok_upd = http("POST", "/v1/engine/config",
-                                            R"({"context_size":131072,"kv_virtual_mode":"on","kv_virtual_quant":"asym","kv_virtual_hot_tokens":1024,"kv_virtual_max_mib":4096,"reload":true,"model":"wiz-toy"})");
+                                            std::string(R"({"context_size":131072,"kv_virtual_mode":"on","kv_virtual_quant":"asym","kv_virtual_hot_tokens":1024,"kv_virtual_max_mib":4096,"kv_virtual_dir":")") +
+                                                vkv_api_dir.string() + R"(","reload":true,"model":"wiz-toy"})");
             CHECK(ok_upd.find("200 OK") != std::string::npos &&
                   ok_upd.find("\"status\":\"ok\"") != std::string::npos &&
                   ok_upd.find("\"context_size\":131072") != std::string::npos &&
                   ok_upd.find("\"kv_virtual_mode\":\"on\"") != std::string::npos &&
                   ok_upd.find("\"kv_virtual_quant\":\"asym\"") != std::string::npos &&
+                  ok_upd.find(std::string("\"kv_virtual_dir\":\"") + vkv_api_canon + "\"") != std::string::npos &&
                   ok_upd.find("\"reloaded\":true") != std::string::npos);
             auto ec_persisted = phollama::load_app_storage_config();
             CHECK(ec_persisted.context_size == 131072);
@@ -261,6 +285,12 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             CHECK(ec_persisted.kv_virtual_quant == "asym");
             CHECK(ec_persisted.kv_virtual_hot_tokens == 1024);
             CHECK(ec_persisted.kv_virtual_max_mib == 4096);
+            CHECK(ec_persisted.kv_virtual_dir == vkv_api_canon);
+
+            const std::string reset_dir = http("POST", "/v1/engine/config", R"({"kv_virtual_dir":""})");
+            CHECK(reset_dir.find("200 OK") != std::string::npos &&
+                  reset_dir.find("\"kv_virtual_dir\":\"\"") != std::string::npos);
+            CHECK(phollama::load_app_storage_config().kv_virtual_dir.empty());
         }
 
         // Smart-load O(1) KV reserve accounting under NVMe-VKV

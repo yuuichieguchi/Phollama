@@ -131,6 +131,7 @@ struct ExplicitEngineOptions {
     bool kv_virtual_quant = false;
     bool kv_virtual_hot_tokens = false;
     bool kv_virtual_max_mib = false;
+    bool kv_virtual_dir = false;
 };
 
 struct SmartLoadTuneResult {

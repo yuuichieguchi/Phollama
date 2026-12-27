@@ -382,6 +382,9 @@ AppStorageConfig load_app_storage_config(bool* found_file) {
             const int64_t mm = j.at_or_null("kv_virtual_max_mib").as_int(16384);
             cfg.kv_virtual_max_mib = static_cast<size_t>(std::clamp<int64_t>(mm, 256, 1048576));
         }
+        if (j.contains("kv_virtual_dir")) {
+            cfg.kv_virtual_dir = j.at_or_null("kv_virtual_dir").as_string();
+        }
     } catch (...) {
         return cfg;
     }
@@ -408,6 +411,7 @@ bool save_app_storage_config(const AppStorageConfig& cfg, std::string* err_out) 
     obj["kv_virtual_quant"] = cfg.kv_virtual_quant.empty() ? "hq4_0" : cfg.kv_virtual_quant;
     obj["kv_virtual_hot_tokens"] = static_cast<int64_t>(std::clamp<uint32_t>(cfg.kv_virtual_hot_tokens, 64u, 16384u));
     obj["kv_virtual_max_mib"] = static_cast<int64_t>(std::clamp<size_t>(cfg.kv_virtual_max_mib, 256u, 1048576u));
+    obj["kv_virtual_dir"] = cfg.kv_virtual_dir;
     const std::string payload = JsonValue(std::move(obj)).dump(2) + "\n";
 
     const fs::path tmp_path(unique_temp_sibling(path));

@@ -2,6 +2,7 @@
 #include "phollama/catalog.hpp"
 #include "phollama/code_verifier.hpp"
 #include "phollama/computer_use.hpp"
+#include "phollama/disk_cache_guard.hpp"
 #include "phollama/fusion.hpp"
 #include "phollama/grammar.hpp"
 #include "phollama/image_gen.hpp"
@@ -3193,12 +3194,31 @@ JsonValue HttpServer::build_setup_status_json() const {
 JsonValue HttpServer::build_engine_config_json() const {
     const EngineLoadOptions opts = registry_.default_load_options_copy();
     const ServerTelemetrySnapshot snap = telemetry_snapshot();
+    const std::string default_vkv_dir = default_user_cache_root() + "/vkv";
     JsonObject root;
     root["context_size"] = static_cast<int64_t>(opts.context_size);
     root["kv_virtual_mode"] = opts.kv_virtual_mode.empty() ? "auto" : opts.kv_virtual_mode;
     root["kv_virtual_quant"] = opts.kv_virtual_quant.empty() ? "hq4_0" : opts.kv_virtual_quant;
     root["kv_virtual_hot_tokens"] = static_cast<int64_t>(opts.kv_virtual_hot_tokens);
     root["kv_virtual_max_mib"] = static_cast<int64_t>(opts.kv_virtual_max_mib);
+    root["kv_virtual_dir"] = opts.kv_virtual_dir;
+    root["kv_virtual_dir_effective"] = opts.kv_virtual_dir.empty() ? default_vkv_dir : opts.kv_virtual_dir;
+    JsonArray varr;
+    for (const auto& v : list_storage_volumes(opts.kv_virtual_dir)) {
+        if (!v.writable) continue;
+        JsonObject vo;
+        vo["name"] = v.name;
+        vo["mount_path"] = v.mount_path;
+        vo["free_bytes"] = static_cast<int64_t>(v.free_bytes);
+        vo["total_bytes"] = static_cast<int64_t>(v.total_bytes);
+        vo["is_external"] = v.is_external;
+        vo["writable"] = v.writable;
+        vo["suggested_vkv_dir"] = v.is_external
+                                      ? (std::filesystem::path(v.mount_path) / "phollama-vkv").string()
+                                      : default_vkv_dir;
+        varr.emplace_back(std::move(vo));
+    }
+    root["volumes"] = std::move(varr);
     root["active_n_ctx"] = static_cast<int64_t>(snap.engine.n_ctx_per_slot);
     root["vkv_enabled"] = snap.engine.vkv_enabled;
     root["vkv_gpu_mib"] = static_cast<double>(snap.engine.vkv_gpu_bytes) / (1024.0 * 1024.0);
@@ -4667,6 +4687,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             std::string new_quant = cur.kv_virtual_quant.empty() ? "hq4_0" : lower_str(cur.kv_virtual_quant);
             uint32_t new_hot = cur.kv_virtual_hot_tokens;
             size_t new_max_mib = cur.kv_virtual_max_mib;
+            std::string new_dir = cur.kv_virtual_dir;
 
             if (body_json.contains("context_size")) {
                 const JsonValue& v = body_json.at_or_null("context_size");
@@ -4731,6 +4752,49 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 }
                 new_max_mib = static_cast<size_t>(mm);
             }
+            if (body_json.contains("kv_virtual_dir")) {
+                const JsonValue& dv = body_json.at_or_null("kv_virtual_dir");
+                if (!dv.is_string()) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "kv_virtual_dir must be a string path (or empty string for default)",
+                                      "invalid_request_error", "invalid_kv_virtual_dir", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                std::string dir = dv.as_string();
+                auto is_ws = [](unsigned char c) { return std::isspace(c) != 0; };
+                while (!dir.empty() && is_ws(static_cast<unsigned char>(dir.front()))) dir.erase(dir.begin());
+                while (!dir.empty() && is_ws(static_cast<unsigned char>(dir.back()))) dir.pop_back();
+                if (dir.empty()) {
+                    new_dir.clear();
+                } else {
+                    std::error_code ec;
+                    std::filesystem::path dp(dir);
+                    std::filesystem::create_directories(dp, ec);
+                    if (ec) {
+                        send_openai_error(out_fd, 400, "Bad Request",
+                                          "Failed to create kv_virtual_dir '" + dir + "': " + ec.message(),
+                                          "invalid_request_error", "invalid_kv_virtual_dir", stay_alive, allowed_cors);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                    const std::filesystem::path probe = dp / ".phollama_vkv_probe";
+                    {
+                        std::ofstream ofs(probe, std::ios::binary | std::ios::trunc);
+                        if (!ofs || !(ofs << "ok")) {
+                            send_openai_error(out_fd, 400, "Bad Request",
+                                              "kv_virtual_dir '" + dir + "' is not writable",
+                                              "invalid_request_error", "invalid_kv_virtual_dir", stay_alive, allowed_cors);
+                            if (!stay_alive) break;
+                            continue;
+                        }
+                    }
+                    std::filesystem::remove(probe, ec);
+                    ec.clear();
+                    std::filesystem::path canon = std::filesystem::weakly_canonical(dp, ec);
+                    new_dir = (!ec && !canon.empty()) ? canon.string() : dir;
+                }
+            }
 
             bool busy = false;
             {
@@ -4754,7 +4818,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             }
 
             const std::vector<std::string> unloaded = registry_.update_engine_config_and_unload(
-                new_ctx, new_mode, new_quant, new_hot, new_max_mib);
+                new_ctx, new_mode, new_quant, new_hot, new_max_mib, new_dir);
 
             const bool persist = body_json.contains("persist")
                                      ? body_json.at_or_null("persist").as_bool(cfg_.desktop_mode)
@@ -4766,6 +4830,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 sc.kv_virtual_quant = new_quant;
                 sc.kv_virtual_hot_tokens = new_hot;
                 sc.kv_virtual_max_mib = new_max_mib;
+                sc.kv_virtual_dir = new_dir;
                 std::string serr;
                 if (!save_app_storage_config(sc, &serr)) {
                     send_openai_error(out_fd, 500, "Internal Server Error", serr,

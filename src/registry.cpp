@@ -68,6 +68,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     eo.kv_virtual_quant = (base_opts.kv_virtual_quant != def.kv_virtual_quant);
     eo.kv_virtual_hot_tokens = (base_opts.kv_virtual_hot_tokens != def.kv_virtual_hot_tokens);
     eo.kv_virtual_max_mib = (base_opts.kv_virtual_max_mib != def.kv_virtual_max_mib);
+    eo.kv_virtual_dir = !base_opts.kv_virtual_dir.empty();
 
     const ModelFormat fmt = detect_model_format(path);
     const bool is_st = (fmt == ModelFormat::SafeTensors) ||
@@ -622,7 +623,8 @@ std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
     const std::string& kv_virtual_mode,
     const std::string& kv_virtual_quant,
     uint32_t kv_virtual_hot_tokens,
-    size_t kv_virtual_max_mib) {
+    size_t kv_virtual_max_mib,
+    const std::string& kv_virtual_dir) {
     // Lock ordering invariant: always lock load_mutex_ before mutex_ (matches acquire()).
     std::lock_guard<std::mutex> load_lock(load_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -631,6 +633,7 @@ std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
     default_opts_.kv_virtual_quant = kv_virtual_quant;
     default_opts_.kv_virtual_hot_tokens = kv_virtual_hot_tokens;
     default_opts_.kv_virtual_max_mib = kv_virtual_max_mib;
+    default_opts_.kv_virtual_dir = kv_virtual_dir;
 
     std::vector<std::string> unloaded;
     for (auto& e : entries_) {

@@ -19,6 +19,7 @@ struct AppStorageConfig {
     std::string kv_virtual_quant = "hq4_0";  // "hq4_0" | "q8_0" | "asym"
     uint32_t kv_virtual_hot_tokens = 512;    // [64, 16384]
     size_t kv_virtual_max_mib = 16384;       // [256, 1048576]
+    std::string kv_virtual_dir;              // empty = default ~/.cache/phollama/vkv
 };
 
 struct StorageVolumeInfo {

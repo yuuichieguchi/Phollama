@@ -1242,6 +1242,15 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                 <option value="asym">Asym Q8/Q4</option>
               </select>
             </label>
+            <div id="vkvDirWrap" style="display:grid;gap:6px;min-width:0">
+              <label style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Storage
+                <select id="kvVirtualDirSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="">Internal (Default)</option>
+                  <option value="__custom__">Custom path…</option>
+                </select>
+              </label>
+              <input id="kvVirtualDirInput" type="text" placeholder="/path/to/vkv" style="display:none;width:100%;min-width:0;height:32px;box-sizing:border-box;font-size:11.5px">
+            </div>
             <button id="applyEngineCfgBtn" type="button" class="primary" style="display:none;width:100%;height:32px;box-sizing:border-box">Apply &amp; Reload</button>
             <div id="engineCfgStatus" style="display:none;font-size:11px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
           </div>
@@ -6842,12 +6851,76 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0' };
+  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '' };
 
   function syncVkvQuantVisibility() {
     const wrap = $('vkvQuantWrap');
+    const dirWrap = $('vkvDirWrap');
     const sel = $('kvVirtualSelect');
-    if (wrap && sel) wrap.style.display = (sel.value === 'off') ? 'none' : '';
+    const show = !sel || sel.value !== 'off';
+    if (wrap) wrap.style.display = show ? '' : 'none';
+    if (dirWrap) dirWrap.style.display = show ? 'grid' : 'none';
+  }
+
+  function currentVkvDirValue() {
+    const dirSel = $('kvVirtualDirSelect');
+    const dirInp = $('kvVirtualDirInput');
+    if (!dirSel) return '';
+    if (dirSel.value === '__custom__') return dirInp ? dirInp.value.trim() : '';
+    return dirSel.value || '';
+  }
+
+  function syncVkvDirInputVisibility() {
+    const dirSel = $('kvVirtualDirSelect');
+    const dirInp = $('kvVirtualDirInput');
+    if (!dirSel || !dirInp) return;
+    dirInp.style.display = (dirSel.value === '__custom__') ? 'block' : 'none';
+  }
+
+  function populateVkvDirOptions(volumes, currentDir, effectiveDir) {
+    const dirSel = $('kvVirtualDirSelect');
+    const dirInp = $('kvVirtualDirInput');
+    if (!dirSel) return;
+    const list = Array.isArray(volumes) ? volumes : [];
+    const internalVol = list.find(v => v && !v.is_external);
+    const defaultLabel = internalVol && internalVol.free_bytes > 0
+      ? `Internal (Default · ${fmtBytes(internalVol.free_bytes)} free)`
+      : 'Internal (Default)';
+    const cur = String(currentDir || '').trim();
+    dirSel.innerHTML = '';
+    const optDef = document.createElement('option');
+    optDef.value = '';
+    optDef.textContent = defaultLabel;
+    dirSel.appendChild(optDef);
+
+    let matched = (cur === '');
+    for (const v of list) {
+      if (!v || !v.is_external || !v.writable || !v.suggested_vkv_dir) continue;
+      const opt = document.createElement('option');
+      opt.value = String(v.suggested_vkv_dir);
+      const freeTxt = v.free_bytes > 0 ? ` · ${fmtBytes(v.free_bytes)} free` : '';
+      opt.textContent = `${v.name || v.mount_path} (External${freeTxt})`;
+      opt.title = String(v.suggested_vkv_dir);
+      dirSel.appendChild(opt);
+      if (cur === opt.value) matched = true;
+    }
+
+    const optCustom = document.createElement('option');
+    optCustom.value = '__custom__';
+    optCustom.textContent = 'Custom path…';
+    dirSel.appendChild(optCustom);
+
+    if (cur === '') {
+      dirSel.value = '';
+      if (dirInp) dirInp.value = '';
+    } else if (matched) {
+      dirSel.value = cur;
+      if (dirInp) dirInp.value = '';
+    } else {
+      dirSel.value = '__custom__';
+      if (dirInp) dirInp.value = cur;
+    }
+    dirSel.title = effectiveDir || cur || '';
   }
 
   function syncEngineCfgDirty() {
@@ -6859,9 +6932,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const ctxVal = parseInt(ctxSel.value || '0', 10) || 0;
     const modeVal = vkvSel.value || 'auto';
     const quantVal = qSel.value || 'hq4_0';
+    const dirVal = currentVkvDirValue();
     const dirty = (ctxVal !== savedEngineCfg.context_size) ||
                   (modeVal !== savedEngineCfg.kv_virtual_mode) ||
-                  (modeVal !== 'off' && quantVal !== savedEngineCfg.kv_virtual_quant);
+                  (modeVal !== 'off' && quantVal !== savedEngineCfg.kv_virtual_quant) ||
+                  (modeVal !== 'off' && dirVal !== savedEngineCfg.kv_virtual_dir);
     btn.style.display = dirty ? 'block' : 'none';
   }
 
@@ -6883,8 +6958,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const ctxSel = $('ctxSizeSelect');
     const vkvSel = $('kvVirtualSelect');
     const qSel = $('kvVirtualQuantSelect');
+    const dirSel = $('kvVirtualDirSelect');
+    const dirInp = $('kvVirtualDirInput');
     if (!ctxSel || !vkvSel || !qSel) return;
-    if (!force && (document.activeElement === ctxSel || document.activeElement === vkvSel || document.activeElement === qSel)) {
+    if (!force && (document.activeElement === ctxSel || document.activeElement === vkvSel || document.activeElement === qSel ||
+                   document.activeElement === dirSel || document.activeElement === dirInp)) {
       return;
     }
     try {
@@ -6894,11 +6972,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const ctxNum = Number(cfg.context_size || 0);
       const modeStr = (cfg.kv_virtual_mode === 'on' || cfg.kv_virtual_mode === 'off') ? cfg.kv_virtual_mode : 'auto';
       const quantStr = (cfg.kv_virtual_quant === 'q8_0' || cfg.kv_virtual_quant === 'asym') ? cfg.kv_virtual_quant : 'hq4_0';
-      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr };
+      const dirStr = String(cfg.kv_virtual_dir || '').trim();
+      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr };
       ensureCtxOption(ctxNum);
       ctxSel.value = String(ctxNum);
       vkvSel.value = modeStr;
       qSel.value = quantStr;
+      populateVkvDirOptions(cfg.volumes || [], dirStr, String(cfg.kv_virtual_dir_effective || ''));
+      syncVkvDirInputVisibility();
       telemetryVkvEnabled = !!cfg.vkv_enabled;
       if (Number(cfg.active_n_ctx || 0) > 0) telemetryCtx = Number(cfg.active_n_ctx);
       syncVkvQuantVisibility();
@@ -6913,6 +6994,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     syncEngineCfgDirty();
   });
   if ($('kvVirtualQuantSelect')) $('kvVirtualQuantSelect').addEventListener('change', syncEngineCfgDirty);
+  if ($('kvVirtualDirSelect')) $('kvVirtualDirSelect').addEventListener('change', () => {
+    syncVkvDirInputVisibility();
+    syncEngineCfgDirty();
+  });
+  if ($('kvVirtualDirInput')) $('kvVirtualDirInput').addEventListener('input', syncEngineCfgDirty);
   if ($('applyEngineCfgBtn')) {
     $('applyEngineCfgBtn').onclick = async () => {
       const btn = $('applyEngineCfgBtn');
@@ -6920,6 +7006,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const ctxVal = parseInt(($('ctxSizeSelect') && $('ctxSizeSelect').value) || '0', 10) || 0;
       const modeVal = ($('kvVirtualSelect') && $('kvVirtualSelect').value) || 'auto';
       const quantVal = ($('kvVirtualQuantSelect') && $('kvVirtualQuantSelect').value) || 'hq4_0';
+      const dirVal = currentVkvDirValue();
       btn.disabled = true;
       btn.textContent = 'Applying…';
       if (st) { st.style.display = 'block'; st.style.color = 'var(--muted)'; st.textContent = modelSelect.value ? 'Reloading model…' : 'Saving…'; }
@@ -6931,6 +7018,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             context_size: ctxVal,
             kv_virtual_mode: modeVal,
             kv_virtual_quant: quantVal,
+            kv_virtual_dir: dirVal,
             reload: !!modelSelect.value,
             model: modelSelect.value || ''
           })
@@ -6943,7 +7031,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           if (st) { st.style.display = 'block'; st.style.color = 'var(--warn)'; st.textContent = 'Failed'; }
           showToast('Engine config error: ' + msg, 'err');
         } else {
-          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal };
+          const appliedDir = (data && typeof data.kv_virtual_dir === 'string') ? data.kv_virtual_dir : dirVal;
+          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir };
           telemetryCtx = Number((data && data.active_n_ctx) || ctxVal || telemetryCtx || 0);
           telemetryVkvEnabled = !!(data && data.vkv_enabled);
           syncEngineCfgDirty();
