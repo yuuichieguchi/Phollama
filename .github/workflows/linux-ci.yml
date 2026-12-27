@@ -1,19 +1,6 @@
 name: Linux GCC Build Check
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'CMakeLists.txt'
-      - 'Makefile'
-      - 'include/**'
-      - 'src/**'
-      - 'tests/**'
-      - 'desktop/**'
-      - 'patches/**'
-      - 'scripts/apply_llama_patches.sh'
-      - 'third_party/llama.cpp'
-      - '.github/workflows/linux-ci.yml'
   pull_request:
     branches: [main]
     paths:
@@ -28,6 +15,12 @@ on:
       - 'third_party/llama.cpp'
       - '.github/workflows/linux-ci.yml'
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: "Optional exact git commit SHA to checkout and verify"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: linux-ci-${{ github.ref }}
@@ -60,9 +53,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.expected_sha }}
           submodules: recursive
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Verify checked-out commit SHA
+        if: inputs.expected_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "ERROR: Checked-out SHA '${ACTUAL_SHA}' does not match expected '${EXPECTED_SHA}'." >&2
+            exit 1
+          fi
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -81,6 +86,7 @@ jobs:
             -DPHOLLAMA_ENABLE_CURL=ON
           cmake --build build-linux-ci -j"$(nproc)" --target Phollama test_all
           ./build-linux-ci/Phollama --version
+          ./build-linux-ci/test_all ./build-linux-ci/Phollama
 
       - name: Prune older ccache entries
         if: github.event_name != 'pull_request'

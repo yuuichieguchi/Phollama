@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 if [ $# -lt 1 ]; then
-    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda] [--skip-linux-hip] [--skip-linux-sycl] [--skip-linux-arm64-cuda] [--skip-desktop] [--skip-notarize]" >&2
+    echo "Usage: $0 <version> [--package-only | --publish] [--skip-linux-cuda] [--skip-windows-cuda] [--skip-linux-hip] [--skip-linux-sycl] [--skip-linux-arm64-cuda] [--skip-desktop] [--skip-notarize] [--skip-linux-preflight]" >&2
     echo "Example: $0 0.7.2 --publish" >&2
     exit 1
 fi
@@ -22,6 +22,7 @@ SKIP_LINUX_SYCL=0
 SKIP_LINUX_ARM64_CUDA=0
 SKIP_DESKTOP=0
 SKIP_NOTARIZE=0
+SKIP_LINUX_PREFLIGHT=0
 shift
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -55,6 +56,10 @@ while [ $# -gt 0 ]; do
             ;;
         --skip-notarize)
             SKIP_NOTARIZE=1
+            shift
+            ;;
+        --skip-linux-preflight)
+            SKIP_LINUX_PREFLIGHT=1
             shift
             ;;
         *)
@@ -631,173 +636,39 @@ if [ "${SKIP_DESKTOP}" -eq 0 ]; then
     fi
 fi
 
-if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-    RELEASE_BRANCH="release/staging"
-    echo "==> Pushing persistent staging branch ${RELEASE_BRANCH} (leaving origin/main untouched) for ${COMMIT_SHA}..."
-    git push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
-    PUSHED_RELEASE_BRANCH=1
-fi
-
-echo "==> Creating draft GitHub Release ${TAG}..."
-DRAFT_RELEASE_ID="$(jq -n \
-    --arg tag "${TAG}" \
-    --arg target "${FULL_SHA}" \
-    --arg name "Phollama ${TAG}" \
-    --rawfile body dist/RELEASE_NOTES.md \
-    '{tag_name: $tag, target_commitish: $target, name: $name, body: $body, draft: true, prerelease: false}' \
-  | gh api -X POST "repos/${REPO}/releases" --input - --jq '.id')"
-
-if ! [[ "${DRAFT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: Failed to create draft release (got id='${DRAFT_RELEASE_ID}')." >&2
-    exit 1
-fi
-
-LINUX_RUN_ID=""
-WIN_CUDA_RUN_ID=""
-LINUX_HIP_RUN_ID=""
-LINUX_SYCL_RUN_ID=""
-LINUX_ARM64_CUDA_RUN_ID=""
-DESKTOP_LINUX_RUN_ID=""
-DESKTOP_WIN_RUN_ID=""
-if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-    DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-    dispatch_workflow() {
-        local wf="$1"
-        shift
-        local attempt
-        for attempt in 1 2 3; do
-            if gh workflow run "${wf}" --ref "${RELEASE_BRANCH}" "$@"; then
-                return 0
-            fi
-            if [ "${attempt}" -lt 3 ]; then
-                echo "WARNING: Dispatch attempt ${attempt}/3 for ${wf} failed; retrying in 3s..." >&2
-                sleep 3
-            fi
-        done
-        echo "ERROR: Failed to dispatch ${wf} on ${RELEASE_BRANCH} after 3 attempts." >&2
-        return 1
-    }
-
-    if [ "${NEED_LINUX_CI}" -eq 1 ]; then
-        echo "==> Dispatching linux-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow linux-cuda.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" \
-            -f release_tag="${TAG}" \
-            -f expected_sha="${FULL_SHA}"
-    fi
-    if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
-        echo "==> Dispatching windows-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow windows-cuda.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" \
-            -f release_tag="${TAG}" \
-            -f expected_sha="${FULL_SHA}"
-    fi
-    if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
-        echo "==> Dispatching linux-hip.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow linux-hip.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
-    fi
-    if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
-        echo "==> Dispatching linux-sycl.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow linux-sycl.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
-    fi
-    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
-        echo "==> Dispatching linux-arm64-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow linux-arm64-cuda.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
-    fi
-    if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
-        echo "==> Dispatching desktop-linux.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow desktop-linux.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
-    fi
-    if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-        echo "==> Dispatching desktop-windows.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
-        dispatch_workflow desktop-windows.yml \
-            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
-    fi
-
-    find_workflow_run() {
-        local wf="$1"
-        local found=""
-        for _ in $(seq 1 30); do
-            found="$(gh run list --workflow="${wf}" --branch "${RELEASE_BRANCH}" --event workflow_dispatch --limit 10 \
-                --json databaseId,headSha,createdAt \
-                --jq "[.[] | select(.headSha == \"${FULL_SHA}\" and .createdAt >= \"${DISPATCH_TIME}\")][0].databaseId // empty")"
-            if [ -n "${found}" ]; then
-                printf '%s\n' "${found}"
-                return 0
-            fi
-            sleep 3
-        done
-        return 1
-    }
-
-    if [ "${NEED_LINUX_CI}" -eq 1 ]; then
-        LINUX_RUN_ID="$(find_workflow_run linux-cuda.yml)" || {
-            echo "ERROR: Could not locate dispatched linux-cuda.yml run for ${FULL_SHA}." >&2
-            exit 1
-        }
-        ACTIVE_CI_RUNS+=("${LINUX_RUN_ID}:linux-cuda.yml")
-    fi
-    if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
-        WIN_CUDA_RUN_ID="$(find_workflow_run windows-cuda.yml)" || {
-            echo "ERROR: Could not locate dispatched windows-cuda.yml run for ${FULL_SHA}." >&2
-            exit 1
-        }
-        ACTIVE_CI_RUNS+=("${WIN_CUDA_RUN_ID}:windows-cuda.yml")
-    fi
-    if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
-        LINUX_HIP_RUN_ID="$(find_workflow_run linux-hip.yml)" || { echo "ERROR: Could not locate linux-hip.yml run." >&2; exit 1; }
-        ACTIVE_CI_RUNS+=("${LINUX_HIP_RUN_ID}:linux-hip.yml")
-    fi
-    if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
-        LINUX_SYCL_RUN_ID="$(find_workflow_run linux-sycl.yml)" || { echo "ERROR: Could not locate linux-sycl.yml run." >&2; exit 1; }
-        ACTIVE_CI_RUNS+=("${LINUX_SYCL_RUN_ID}:linux-sycl.yml")
-    fi
-    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
-        LINUX_ARM64_CUDA_RUN_ID="$(find_workflow_run linux-arm64-cuda.yml)" || { echo "ERROR: Could not locate linux-arm64-cuda.yml run." >&2; exit 1; }
-        ACTIVE_CI_RUNS+=("${LINUX_ARM64_CUDA_RUN_ID}:linux-arm64-cuda.yml")
-    fi
-    if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
-        DESKTOP_LINUX_RUN_ID="$(find_workflow_run desktop-linux.yml)" || { echo "ERROR: Could not locate desktop-linux.yml run." >&2; exit 1; }
-        ACTIVE_CI_RUNS+=("${DESKTOP_LINUX_RUN_ID}:desktop-linux.yml")
-    fi
-    if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
-        DESKTOP_WIN_RUN_ID="$(find_workflow_run desktop-windows.yml)" || { echo "ERROR: Could not locate desktop-windows.yml run." >&2; exit 1; }
-        ACTIVE_CI_RUNS+=("${DESKTOP_WIN_RUN_ID}:desktop-windows.yml")
-    fi
-fi
-
-for asset in "${LOCAL_ASSETS[@]}"; do
-    LOCAL_SIZE="$(stat -f%z "dist/${asset}")"
-    UPLOAD_OK=0
+dispatch_workflow() {
+    local wf="$1"
+    shift
+    local attempt
     for attempt in 1 2 3; do
-        EXISTING_IDS="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?per_page=100" \
-            --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
-        for eid in ${EXISTING_IDS}; do
-            gh api -X DELETE "repos/${REPO}/releases/assets/${eid}" >/dev/null 2>&1 || true
-        done
-        echo "==> Uploading ${asset} (${LOCAL_SIZE} bytes) to draft release ${DRAFT_RELEASE_ID} (attempt ${attempt}/3)..."
-        REMOTE_INFO="$(gh api -X POST \
-            "https://uploads.github.com/repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?name=${asset}" \
-            -H "Content-Type: application/octet-stream" \
-            --input "dist/${asset}" \
-            --jq '"\(.state):\(.size)"' || true)"
-        if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
-            UPLOAD_OK=1
-            break
+        if gh workflow run "${wf}" --ref "${RELEASE_BRANCH}" "$@"; then
+            return 0
         fi
-        echo "WARNING: Upload attempt ${attempt} for '${asset}' returned '${REMOTE_INFO}'; retrying..." >&2
+        if [ "${attempt}" -lt 3 ]; then
+            echo "WARNING: Dispatch attempt ${attempt}/3 for ${wf} failed; retrying in 3s..." >&2
+            sleep 3
+        fi
+    done
+    echo "ERROR: Failed to dispatch ${wf} on ${RELEASE_BRANCH} after 3 attempts." >&2
+    return 1
+}
+
+find_workflow_run() {
+    local wf="$1"
+    local since_time="${2:-${DISPATCH_TIME}}"
+    local found=""
+    for _ in $(seq 1 30); do
+        found="$(gh run list --workflow="${wf}" --branch "${RELEASE_BRANCH}" --event workflow_dispatch --limit 10 \
+            --json databaseId,headSha,createdAt \
+            --jq "[.[] | select(.headSha == \"${FULL_SHA}\" and .createdAt >= \"${since_time}\")][0].databaseId // empty")"
+        if [ -n "${found}" ]; then
+            printf '%s\n' "${found}"
+            return 0
+        fi
         sleep 3
     done
-    if [ "${UPLOAD_OK}" -ne 1 ]; then
-        echo "ERROR: Failed to upload '${asset}' to draft release ${DRAFT_RELEASE_ID} after 3 attempts." >&2
-        exit 1
-    fi
-done
+    return 1
+}
 
 watch_all_workflow_runs() {
     local entries=("$@")
@@ -872,6 +743,155 @@ watch_all_workflow_runs() {
         sleep 20
     done
 }
+
+if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+    RELEASE_BRANCH="release/staging"
+    echo "==> Pushing persistent staging branch ${RELEASE_BRANCH} (leaving origin/main untouched) for ${COMMIT_SHA}..."
+    git push --force origin "HEAD:refs/heads/${RELEASE_BRANCH}"
+    PUSHED_RELEASE_BRANCH=1
+
+    if [ "${SKIP_LINUX_PREFLIGHT}" -eq 0 ]; then
+        PREFLIGHT_DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "==> Running fast Linux GCC preflight gate (linux-ci.yml) on ${RELEASE_BRANCH} before GPU builds..."
+        dispatch_workflow linux-ci.yml -f expected_sha="${FULL_SHA}"
+        PREFLIGHT_RUN_ID="$(find_workflow_run linux-ci.yml "${PREFLIGHT_DISPATCH_TIME}")" || {
+            echo "ERROR: Could not locate dispatched linux-ci.yml run for ${FULL_SHA}." >&2
+            exit 1
+        }
+        ACTIVE_CI_RUNS=("${PREFLIGHT_RUN_ID}:linux-ci.yml")
+        watch_all_workflow_runs "${ACTIVE_CI_RUNS[@]}"
+        ACTIVE_CI_RUNS=()
+        echo "==> Linux GCC preflight passed; proceeding to draft release and GPU builds."
+    fi
+fi
+
+echo "==> Creating draft GitHub Release ${TAG}..."
+DRAFT_RELEASE_ID="$(jq -n \
+    --arg tag "${TAG}" \
+    --arg target "${FULL_SHA}" \
+    --arg name "Phollama ${TAG}" \
+    --rawfile body dist/RELEASE_NOTES.md \
+    '{tag_name: $tag, target_commitish: $target, name: $name, body: $body, draft: true, prerelease: false}' \
+  | gh api -X POST "repos/${REPO}/releases" --input - --jq '.id')"
+
+if ! [[ "${DRAFT_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Failed to create draft release (got id='${DRAFT_RELEASE_ID}')." >&2
+    exit 1
+fi
+
+LINUX_RUN_ID=""
+WIN_CUDA_RUN_ID=""
+LINUX_HIP_RUN_ID=""
+LINUX_SYCL_RUN_ID=""
+LINUX_ARM64_CUDA_RUN_ID=""
+DESKTOP_LINUX_RUN_ID=""
+DESKTOP_WIN_RUN_ID=""
+if [ "${NEED_LINUX_CI}" -eq 1 ] || [ "${NEED_WIN_CUDA_CI}" -eq 1 ] || [ "${NEED_LINUX_HIP_CI}" -eq 1 ] || [ "${NEED_LINUX_SYCL_CI}" -eq 1 ] || [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ] || [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ] || [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+    DISPATCH_TIME="$(date -u -v-30S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    if [ "${NEED_LINUX_CI}" -eq 1 ]; then
+        echo "==> Dispatching linux-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow linux-cuda.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" \
+            -f release_tag="${TAG}" \
+            -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+        echo "==> Dispatching windows-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow windows-cuda.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" \
+            -f release_tag="${TAG}" \
+            -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
+        echo "==> Dispatching linux-hip.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow linux-hip.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
+        echo "==> Dispatching linux-sycl.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow linux-sycl.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+        echo "==> Dispatching linux-arm64-cuda.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow linux-arm64-cuda.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
+        echo "==> Dispatching desktop-linux.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow desktop-linux.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+    if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+        echo "==> Dispatching desktop-windows.yml workflow on ${RELEASE_BRANCH} (direct upload to draft release ${DRAFT_RELEASE_ID})..."
+        dispatch_workflow desktop-windows.yml \
+            -f release_id="${DRAFT_RELEASE_ID}" -f release_tag="${TAG}" -f expected_sha="${FULL_SHA}"
+    fi
+
+    if [ "${NEED_LINUX_CI}" -eq 1 ]; then
+        LINUX_RUN_ID="$(find_workflow_run linux-cuda.yml)" || {
+            echo "ERROR: Could not locate dispatched linux-cuda.yml run for ${FULL_SHA}." >&2
+            exit 1
+        }
+        ACTIVE_CI_RUNS+=("${LINUX_RUN_ID}:linux-cuda.yml")
+    fi
+    if [ "${NEED_WIN_CUDA_CI}" -eq 1 ]; then
+        WIN_CUDA_RUN_ID="$(find_workflow_run windows-cuda.yml)" || {
+            echo "ERROR: Could not locate dispatched windows-cuda.yml run for ${FULL_SHA}." >&2
+            exit 1
+        }
+        ACTIVE_CI_RUNS+=("${WIN_CUDA_RUN_ID}:windows-cuda.yml")
+    fi
+    if [ "${NEED_LINUX_HIP_CI}" -eq 1 ]; then
+        LINUX_HIP_RUN_ID="$(find_workflow_run linux-hip.yml)" || { echo "ERROR: Could not locate linux-hip.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${LINUX_HIP_RUN_ID}:linux-hip.yml")
+    fi
+    if [ "${NEED_LINUX_SYCL_CI}" -eq 1 ]; then
+        LINUX_SYCL_RUN_ID="$(find_workflow_run linux-sycl.yml)" || { echo "ERROR: Could not locate linux-sycl.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${LINUX_SYCL_RUN_ID}:linux-sycl.yml")
+    fi
+    if [ "${NEED_LINUX_ARM64_CUDA_CI}" -eq 1 ]; then
+        LINUX_ARM64_CUDA_RUN_ID="$(find_workflow_run linux-arm64-cuda.yml)" || { echo "ERROR: Could not locate linux-arm64-cuda.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${LINUX_ARM64_CUDA_RUN_ID}:linux-arm64-cuda.yml")
+    fi
+    if [ "${NEED_DESKTOP_LINUX_CI}" -eq 1 ]; then
+        DESKTOP_LINUX_RUN_ID="$(find_workflow_run desktop-linux.yml)" || { echo "ERROR: Could not locate desktop-linux.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${DESKTOP_LINUX_RUN_ID}:desktop-linux.yml")
+    fi
+    if [ "${NEED_DESKTOP_WIN_CI}" -eq 1 ]; then
+        DESKTOP_WIN_RUN_ID="$(find_workflow_run desktop-windows.yml)" || { echo "ERROR: Could not locate desktop-windows.yml run." >&2; exit 1; }
+        ACTIVE_CI_RUNS+=("${DESKTOP_WIN_RUN_ID}:desktop-windows.yml")
+    fi
+fi
+
+for asset in "${LOCAL_ASSETS[@]}"; do
+    LOCAL_SIZE="$(stat -f%z "dist/${asset}")"
+    UPLOAD_OK=0
+    for attempt in 1 2 3; do
+        EXISTING_IDS="$(gh api "repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?per_page=100" \
+            --jq ".[] | select(.name == \"${asset}\") | .id" || true)"
+        for eid in ${EXISTING_IDS}; do
+            gh api -X DELETE "repos/${REPO}/releases/assets/${eid}" >/dev/null 2>&1 || true
+        done
+        echo "==> Uploading ${asset} (${LOCAL_SIZE} bytes) to draft release ${DRAFT_RELEASE_ID} (attempt ${attempt}/3)..."
+        REMOTE_INFO="$(gh api -X POST \
+            "https://uploads.github.com/repos/${REPO}/releases/${DRAFT_RELEASE_ID}/assets?name=${asset}" \
+            -H "Content-Type: application/octet-stream" \
+            --input "dist/${asset}" \
+            --jq '"\(.state):\(.size)"' || true)"
+        if [ "${REMOTE_INFO}" = "uploaded:${LOCAL_SIZE}" ]; then
+            UPLOAD_OK=1
+            break
+        fi
+        echo "WARNING: Upload attempt ${attempt} for '${asset}' returned '${REMOTE_INFO}'; retrying..." >&2
+        sleep 3
+    done
+    if [ "${UPLOAD_OK}" -ne 1 ]; then
+        echo "ERROR: Failed to upload '${asset}' to draft release ${DRAFT_RELEASE_ID} after 3 attempts." >&2
+        exit 1
+    fi
+done
 
 if [ "${#ACTIVE_CI_RUNS[@]}" -gt 0 ]; then
     watch_all_workflow_runs "${ACTIVE_CI_RUNS[@]}"

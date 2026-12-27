@@ -18,8 +18,6 @@ on:
         required: false
         default: ""
         type: string
-  release:
-    types: [published]
 
 permissions:
   contents: read

@@ -1,11 +1,6 @@
 name: Build SYCL Builder Docker Image
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - docker/sycl-builder.Dockerfile
-      - .github/workflows/sycl-builder-image.yml
   workflow_dispatch:
     inputs:
       tag:
