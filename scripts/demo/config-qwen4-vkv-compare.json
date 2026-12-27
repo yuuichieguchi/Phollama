@@ -42,17 +42,17 @@
       ],
       "rightLabel": "Virtual KV: On (100.9 MiB GPU KV)",
       "captions": {
-        "intro": "256K context side by side: Virtual KV: Off (left) vs. Virtual KV: On (right) in Phollama Desktop Web UI",
+        "intro": "256K context on a 32GB Mac: Virtual KV Off (left) vs. On (right) running the same 35B model",
         "turns": [
           {
-            "typing": "Turn 1: Asking about virtual memory paging, working sets, and thrashing at 256K context",
-            "streaming": "Turn 1: Virtual KV: Off allocates 2,720.0 MiB GPU KV; Virtual KV: On caps GPU KV at 100.9 MiB with DFlash-2 active",
-            "hold": "Turn 1 complete: Compare Process Mem and live Virtual KV cold blocks side by side"
+            "typing": "Turn 1: Standard KV pre-allocates 2,720.0 MiB on GPU for 256K context; Virtual KV caps GPU KV at 100.9 MiB",
+            "streaming": "Turn 1: Same speed while Virtual KV caps GPU KV at 100.9 MiB (O(1) VRAM) and keeps macOS Swap at 0",
+            "hold": "Turn 1 done: Overflowing KV pages out to NVMe instead of being dropped, while GPU KV stays flat at 100.9 MiB"
           },
           {
-            "typing": "Turn 2: Follow-up on NVMe KV paging invariants using the cached multi-turn conversation",
-            "streaming": "Turn 2: Both reuse prefix KV cache while Virtual KV: On keeps GPU KV flat at 100.9 MiB",
-            "hold": "Turn 2 complete: Identical model and 256K context with gigabytes less Unified Memory on the right"
+            "typing": "Turn 2: Multi-turn follow-up reusing cached context across both sides without re-reading Turn 1",
+            "streaming": "Turn 2: As conversation grows, older KV moves to NVMe and is recalled on demand without losing memory",
+            "hold": "Turn 2 done: Same 35B model, 256K context, and speed, using over 4 GiB less RAM with zero Swap"
           }
         ]
       },
