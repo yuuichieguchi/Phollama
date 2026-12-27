@@ -827,11 +827,10 @@ iframe#previewFrame{flex:1;width:100%;border:0;background:#fff}
   background:var(--panel2);border:1px solid var(--border);
   font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;
 }
-.vkv-hud-row.vkv-on{border-color:color-mix(in srgb,var(--ok) 40%,var(--border))}
 .vkv-hud-line{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .vkv-hud-line b{color:var(--text-soft);font-weight:600;white-space:nowrap}
 .vkv-hud-line .vkv-state{color:var(--muted);font-weight:500;white-space:nowrap}
-.vkv-hud-row.vkv-on .vkv-hud-line .vkv-state{color:var(--ok);font-weight:600}
+.vkv-hud-row.vkv-on .vkv-hud-line .vkv-state{color:var(--text);font-weight:600}
 .vkv-hud-line .vkv-val{color:var(--text-soft);font-weight:500;white-space:nowrap}
 svg.spark{
   width:100%;height:52px;display:block;margin-top:8px;
