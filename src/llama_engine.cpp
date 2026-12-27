@@ -4241,6 +4241,15 @@ LlamaEngine::~LlamaEngine() {
     if (scheduler_thread_.joinable()) {
         scheduler_thread_.join();
     }
+    for (auto& he : hybrid_radix_entries_) {
+        if (he.has_vkv_state && nvme_kv_store_) {
+            nvme_kv_store_->drop_sequence(he.vkv_snap_seq_id);
+        }
+        he.has_vkv_state = false;
+        he.vkv_slot_phys_snap.clear();
+        he.vkv_tracker_snap.layers.clear();
+    }
+    hybrid_radix_entries_.clear();
     {
         std::lock_guard<std::mutex> kl(kv_writer_mutex_);
         stop_kv_writer_ = true;
@@ -7517,6 +7526,15 @@ void LlamaEngine::scheduler_loop() const {
         radix_entry_count_atomic_.store(radix_entries_.size(), std::memory_order_relaxed);
     };
 
+    auto release_hybrid_radix_vkv = [&](HybridRadixEntry& e) {
+        if (e.has_vkv_state && nvme_kv_store_) {
+            nvme_kv_store_->drop_sequence(e.vkv_snap_seq_id);
+        }
+        e.has_vkv_state = false;
+        e.vkv_slot_phys_snap.clear();
+        e.vkv_tracker_snap.layers.clear();
+    };
+
     auto save_hybrid_radix_blob = [&](const std::vector<uint32_t>& tokens,
                                       std::vector<uint8_t> ctx_blob,
                                       std::vector<float> pend_h,
@@ -7524,10 +7542,17 @@ void LlamaEngine::scheduler_loop() const {
                                       std::vector<int32_t> cell_next_pos = {},
                                       std::vector<uint8_t> dflash_blob = {},
                                       size_t dflash_kv_min_pos = 0,
-                                      bool has_dflash_state = false) {
+                                      bool has_dflash_state = false,
+                                      bool has_vkv_state = false,
+                                      uint32_t vkv_snap_seq_id = 0,
+                                      std::unordered_map<uint32_t, std::vector<uint64_t>> vkv_slot_phys_snap = {},
+                                      VkvWorkingSetTracker::SequenceSnapshot vkv_tracker_snap = {}) {
         if (!opts_.enable_prefix_cache || supports_partial_seq_rm_ || hybrid_radix_capacity_ == 0 ||
             tokens.size() < 8 || ctx_blob.empty() ||
             ctx_blob.size() + dflash_blob.size() > hybrid_radix_max_bytes_) {
+            if (has_vkv_state && nvme_kv_store_) {
+                nvme_kv_store_->drop_sequence(vkv_snap_seq_id);
+            }
             if (prof_decode) {
                 std::fprintf(stderr, "[prefix-ckpt] skip save: toks=%zu blob=%zu df=%zu max=%zu cap=%zu\n",
                              tokens.size(), ctx_blob.size(), dflash_blob.size(),
@@ -7542,6 +7567,9 @@ void LlamaEngine::scheduler_loop() const {
                     e.dflash_blob = std::move(dflash_blob);
                     e.dflash_kv_min_pos = dflash_kv_min_pos;
                     e.has_dflash_state = true;
+                }
+                if (has_vkv_state && nvme_kv_store_) {
+                    nvme_kv_store_->drop_sequence(vkv_snap_seq_id);
                 }
                 return;
             }
@@ -7563,6 +7591,7 @@ void LlamaEngine::scheduler_loop() const {
                     victim = i;
                 }
             }
+            release_hybrid_radix_vkv(hybrid_radix_entries_[victim]);
             hybrid_radix_entries_.erase(hybrid_radix_entries_.begin() + static_cast<ptrdiff_t>(victim));
         }
 
@@ -7570,7 +7599,9 @@ void LlamaEngine::scheduler_loop() const {
         const size_t saved_df = dflash_blob.size();
         hybrid_radix_entries_.push_back(HybridRadixEntry{
             tokens, std::move(cell_next_pos), std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob),
-            std::move(dflash_blob), dflash_kv_min_pos, has_dflash_state, ++radix_tick_});
+            std::move(dflash_blob), dflash_kv_min_pos, has_dflash_state,
+            has_vkv_state, vkv_snap_seq_id, std::move(vkv_slot_phys_snap), std::move(vkv_tracker_snap),
+            ++radix_tick_});
         radix_entry_count_atomic_.store(hybrid_radix_entries_.size(), std::memory_order_relaxed);
         if (prof_decode) {
             std::fprintf(stderr, "[prefix-ckpt] saved hybrid entry: toks=%zu blob=%zu df=%zu bytes entries=%zu\n",
@@ -7601,6 +7632,7 @@ void LlamaEngine::scheduler_loop() const {
         const size_t min_disk_len = supports_partial_seq_rm_ ? 64u : 32u;
         const bool need_disk =
             !has_media_sent &&
+            !kv_virtual_active_ &&
             kv_disk_cache_ &&
             tokens.size() >= min_disk_len &&
             tokens.size() >= cached_prompt_tokens + min_disk_len &&
@@ -7711,8 +7743,30 @@ void LlamaEngine::scheduler_loop() const {
         }
 
         if (need_hybrid) {
+            bool has_vkv_state = false;
+            uint32_t vkv_snap_seq_id = 0;
+            std::unordered_map<uint32_t, std::vector<uint64_t>> vkv_slot_phys_snap;
+            VkvWorkingSetTracker::SequenceSnapshot vkv_tracker_snap;
+            if (kv_virtual_active_ && nvme_kv_store_ && vkv_bridge_ &&
+                ctx_blob.size() + dflash_blob.size() <= hybrid_radix_max_bytes_) {
+                const uint32_t snap_seq = next_vkv_snap_seq_id_++;
+                if (nvme_kv_store_->fork_sequence(static_cast<uint32_t>(sl.seq_id), snap_seq)) {
+                    has_vkv_state = true;
+                    vkv_snap_seq_id = snap_seq;
+                    std::lock_guard<std::mutex> lk(vkv_bridge_->mu);
+                    for (const auto& [skey, vec] : vkv_bridge_->slot_phys) {
+                        if ((skey >> 32) == static_cast<uint64_t>(static_cast<uint32_t>(sl.seq_id))) {
+                            vkv_slot_phys_snap[static_cast<uint32_t>(skey & 0xFFFFFFFFULL)] = vec;
+                        }
+                    }
+                    if (vkv_tracker_) {
+                        vkv_tracker_snap = vkv_tracker_->snapshot_sequence(static_cast<uint32_t>(sl.seq_id));
+                    }
+                }
+            }
             save_hybrid_radix_blob(tokens, std::move(ctx_blob), std::move(pend_h), std::move(mtp_blob),
-                                   sl.cached_cell_next_pos, std::move(dflash_blob), dflash_min_pos, has_dflash_state);
+                                   sl.cached_cell_next_pos, std::move(dflash_blob), dflash_min_pos, has_dflash_state,
+                                   has_vkv_state, vkv_snap_seq_id, std::move(vkv_slot_phys_snap), std::move(vkv_tracker_snap));
         }
     };
 
@@ -9868,6 +9922,9 @@ void LlamaEngine::scheduler_loop() const {
                     free_radix_seq_ids_.push_back(entry.seq_id);
                 }
                 radix_entries_.clear();
+                for (auto& he : hybrid_radix_entries_) {
+                    release_hybrid_radix_vkv(he);
+                }
                 hybrid_radix_entries_.clear();
                 radix_entry_count_atomic_.store(0, std::memory_order_relaxed);
                 if (modular_kv_store_) modular_kv_store_->clear();
@@ -10125,7 +10182,7 @@ void LlamaEngine::scheduler_loop() const {
                 DiskKvEntryMeta disk_entry;
                 size_t disk_lcp = 0;
                 bool use_disk_cache = false;
-                if (opts_.enable_prefix_cache && !next_req->is_multimodal && kv_disk_cache_) {
+                if (opts_.enable_prefix_cache && !kv_virtual_active_ && !next_req->is_multimodal && kv_disk_cache_) {
                     bool found_disk = kv_disk_cache_->find_best_match(
                         next_req->prompt, supports_partial_seq_rm_, 64, disk_entry, disk_lcp);
                     if (found_disk && supports_partial_seq_rm_) {
@@ -10537,6 +10594,25 @@ void LlamaEngine::scheduler_loop() const {
                     auto& hentry = hybrid_radix_entries_[static_cast<size_t>(best_hybrid_radix_idx)];
                     if (!hentry.ctx_blob.empty() &&
                         llama_state_seq_set_data(ctx_, hentry.ctx_blob.data(), hentry.ctx_blob.size(), sl.seq_id) > 0) {
+                        if (kv_virtual_active_ && hentry.has_vkv_state && nvme_kv_store_ && vkv_bridge_) {
+                            const uint32_t dst_seq = static_cast<uint32_t>(sl.seq_id);
+                            (void)nvme_kv_store_->fork_sequence(hentry.vkv_snap_seq_id, dst_seq);
+                            std::lock_guard<std::mutex> lk(vkv_bridge_->mu);
+                            for (auto it = vkv_bridge_->slot_phys.begin(); it != vkv_bridge_->slot_phys.end();) {
+                                if ((it->first >> 32) == static_cast<uint64_t>(dst_seq)) {
+                                    it = vkv_bridge_->slot_phys.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                            for (const auto& [layer, vec] : hentry.vkv_slot_phys_snap) {
+                                const uint64_t skey = (static_cast<uint64_t>(dst_seq) << 32) | layer;
+                                vkv_bridge_->slot_phys[skey] = vec;
+                            }
+                            if (vkv_tracker_) {
+                                vkv_tracker_->restore_sequence(dst_seq, hentry.vkv_tracker_snap);
+                            }
+                        }
                         common = hentry.tokens.size();
                         const int32_t h_pos_cut = vision_sched::slot_pos_for_cut(hentry.cell_next_pos, common);
                         sl.cached_tokens = hentry.tokens;

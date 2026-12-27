@@ -658,6 +658,23 @@ VkvRefreshDecision VkvWorkingSetTracker::plan_refresh(uint32_t seq_id,
     return dec;
 }
 
+VkvWorkingSetTracker::SequenceSnapshot VkvWorkingSetTracker::snapshot_sequence(uint32_t seq_id) const {
+    SequenceSnapshot snap;
+    for (const auto& [key, st] : slots_) {
+        if ((key >> 32) == static_cast<uint64_t>(seq_id)) {
+            snap.layers[static_cast<uint32_t>(key & 0xFFFFFFFFULL)] = st;
+        }
+    }
+    return snap;
+}
+
+void VkvWorkingSetTracker::restore_sequence(uint32_t seq_id, const SequenceSnapshot& snap) {
+    reset_sequence(seq_id);
+    for (const auto& [layer, st] : snap.layers) {
+        slots_[make_key(seq_id, layer)] = st;
+    }
+}
+
 void VkvWorkingSetTracker::reset_sequence(uint32_t seq_id) {
     for (auto it = slots_.begin(); it != slots_.end();) {
         if ((it->first >> 32) == static_cast<uint64_t>(seq_id)) {

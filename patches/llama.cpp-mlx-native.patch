@@ -17334,7 +17334,7 @@ index 65aba2a..bdebb53 100644
      // llama_kv_cache_iswa specific API
      //
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 7acee23..2dcbf93 100644
+index 7acee23..512f6da 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -6,6 +6,7 @@
@@ -17578,16 +17578,16 @@ index 7acee23..2dcbf93 100644
      for (uint32_t s = 0; s < n_stream; ++s) {
          v_cells[s].reset();
          v_heads[s] = 0;
-@@ -431,9 +549,557 @@ void llama_kv_cache::clear(bool data) {
+@@ -431,7 +549,555 @@ void llama_kv_cache::clear(bool data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
          }
 +        for (auto & [_, buf] : stage_bufs) {
 +            ggml_backend_buffer_clear(buf.get(), 0);
 +        }
-     }
- }
- 
++    }
++}
++
 +llama_kv_cache::~llama_kv_cache() {
 +    kv_stream_sync();
 +    for (auto & sd : stream_devs) {
@@ -18070,7 +18070,7 @@ index 7acee23..2dcbf93 100644
 +        } catch (...) {
 +            return false;
 +        }
-+    }
+     }
 +
 +    // Preserve existing cell contents [0, old_kv_size) for every layer & stream.
 +    std::vector<uint8_t> tmp;
@@ -18131,11 +18131,9 @@ index 7acee23..2dcbf93 100644
 +    LLAMA_LOG_INFO("%s: [phollama] KV cache grown %u -> %u cells (event #%u)\n",
 +            __func__, old_kv_size, new_kv_size, kv_grow_events);
 +    return true;
-+}
-+
+ }
+ 
  bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
-     if (other) {
 @@ -849,6 +1515,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
  }
  
@@ -18440,7 +18438,11 @@ index 7acee23..2dcbf93 100644
      // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
      if (other) {
          return;
-@@ -2404,6 +3195,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2401,9 +3192,18 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+         cell_ranges_t cr { s, {} };
+ 
+         uint32_t cell_count = 0;
++        uint32_t prefix_cell_count = 0;
  
          const auto & cells = v_cells[s];
  
@@ -18455,7 +18457,7 @@ index 7acee23..2dcbf93 100644
          // Count the number of cells with the specified seq_id
          // Find all the ranges of cells with this seq id (or all, when -1)
          uint32_t cell_range_begin = cells.size();
-@@ -2413,10 +3212,13 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2413,16 +3213,22 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
  
              add_cell = add_cell && !cells.is_empty(i);
              add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
@@ -18470,7 +18472,27 @@ index 7acee23..2dcbf93 100644
  
                  add_cell = !is_masked;
              }
-@@ -2467,6 +3269,7 @@ void llama_kv_cache::state_read_sinfo(
+ 
+             if (add_cell) {
+                 ++cell_count;
++                if (i < reserved_prefix_cells) {
++                    ++prefix_cell_count;
++                }
+                 if (cell_range_begin == cells.size()) {
+                     cell_range_begin = i;
+                 }
+@@ -2452,6 +3258,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+             continue;
+         }
+ 
++        if (reserved_prefix_cells > 0) {
++            io.write(&prefix_cell_count, sizeof(prefix_cell_count));
++        }
++
+         state_write_meta(io, cr, seq_id);
+         state_write_data(io, cr);
+     }
+@@ -2467,6 +3277,7 @@ void llama_kv_cache::state_read_sinfo(
    llama_state_seq_flags   flags,
        slot_info_vec_t *   sinfos_out,
  const slot_info_vec_t *   sinfos_in) {
@@ -18478,7 +18500,107 @@ index 7acee23..2dcbf93 100644
      // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
      if (other) {
          return;
-@@ -3204,6 +4007,41 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
+@@ -2511,12 +3322,17 @@ const slot_info_vec_t *   sinfos_in) {
+             continue;
+         }
+ 
++        uint32_t prefix_cell_count = 0;
++        if (reserved_prefix_cells > 0) {
++            io.read(&prefix_cell_count, sizeof(prefix_cell_count));
++        }
++
+         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
+ 
+         slot_info sinfo;
+ 
+         bool res = true;
+-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
++        res = res && state_read_meta(io, strm, cell_count, prefix_cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+ 
+         try {
+             res = res && state_read_data(io, strm, cell_count, sinfo);
+@@ -2669,7 +3485,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+     }
+ }
+ 
+-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
++bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, uint32_t prefix_cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+     auto & cells = v_cells[strm];
+     auto & head  = v_heads[strm];
+ 
+@@ -2680,6 +3496,18 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+             return false;
+         }
+ 
++        if (prefix_cell_count > cell_count || prefix_cell_count > reserved_prefix_cells) {
++            LLAMA_LOG_ERROR("%s: invalid prefix_cell_count = %u (cell_count = %u, reserved = %u)\n",
++                            __func__, prefix_cell_count, cell_count, reserved_prefix_cells);
++            return false;
++        }
++        const uint32_t hot_cell_count = cell_count - prefix_cell_count;
++        const uint32_t usable_hot = cells.size() > reserved_prefix_cells ? (cells.size() - reserved_prefix_cells) : 0u;
++        if (hot_cell_count > usable_hot) {
++            LLAMA_LOG_ERROR("%s: not enough usable hot cells (%u > %u)\n", __func__, hot_cell_count, usable_hot);
++            return false;
++        }
++
+         seq_rm(dest_seq_id, -1, -1);
+ 
+         llama_batch_allocr balloc(hparams.n_pos_per_embd());
+@@ -2757,12 +3585,51 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+                     return false;
+                 }
+             }
+-        } else {
++        } else if (prefix_cell_count == 0) {
+             sinfo = find_slot(ubatch, false);
+             if (sinfo.empty()) {
+                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
+                 return false;
+             }
++        } else {
++            for (uint32_t i = 0; i < prefix_cell_count; ++i) {
++                if (!cells.is_empty(i)) {
++                    LLAMA_LOG_ERROR("%s: reserved prefix cell %u is not free\n", __func__, i);
++                    return false;
++                }
++            }
++            sinfo.s0 = strm;
++            sinfo.s1 = strm;
++            sinfo.resize(1);
++            sinfo.strm[0] = strm;
++            sinfo.idxs[0].reserve(cell_count);
++            for (uint32_t i = 0; i < prefix_cell_count; ++i) {
++                sinfo.idxs[0].push_back(i);
++            }
++            if (hot_cell_count > 0) {
++                llama_batch_allocr balloc_hot(hparams.n_pos_per_embd());
++                llama_ubatch hot_ubatch = balloc_hot.ubatch_reserve(hot_cell_count, 1);
++                hot_ubatch.seq_id_unq[0] = dest_seq_id;
++                for (uint32_t j = 0; j < hot_cell_count; ++j) {
++                    const uint32_t src_i = prefix_cell_count + j;
++                    hot_ubatch.pos[j]      = ubatch.pos[src_i];
++                    hot_ubatch.n_seq_id[j] = ubatch.n_seq_id[src_i];
++                    hot_ubatch.seq_id[j]   = &dest_seq_id;
++                    if (has_cell_ext()) {
++                        if (hparams.n_pos_per_embd() > 1) {
++                            hot_ubatch.pos[j + hot_ubatch.n_tokens]     = ubatch.pos[src_i + ubatch.n_tokens];
++                            hot_ubatch.pos[j + hot_ubatch.n_tokens * 2] = ubatch.pos[src_i + ubatch.n_tokens * 2];
++                        }
++                        hot_ubatch.token[j] = ubatch.token[src_i];
++                    }
++                }
++                slot_info hot_sinfo = find_slot(hot_ubatch, false);
++                if (hot_sinfo.empty() || hot_sinfo.n_stream() != 1 || hot_sinfo.idxs[0].size() != hot_cell_count) {
++                    LLAMA_LOG_ERROR("%s: failed to find %u available hot cells in kv cache\n", __func__, hot_cell_count);
++                    return false;
++                }
++                sinfo.idxs[0].insert(sinfo.idxs[0].end(), hot_sinfo.idxs[0].begin(), hot_sinfo.idxs[0].end());
++            }
+         }
+ 
+         // note: apply_ubatch() rebuilds llama_kv_cell_ext from the ubatch
+@@ -3204,6 +4071,41 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
      return ubatches[i_cur];
  }
  
@@ -18521,7 +18643,7 @@ index 7acee23..2dcbf93 100644
      return n_kv;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index bf14ad6..06c29c0 100644
+index bf14ad6..38205ed 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -118,7 +118,7 @@ public:
@@ -18640,6 +18762,15 @@ index bf14ad6..06c29c0 100644
      bool v_trans = true;  // the value tensor is transposed
  
      const uint32_t n_seq_max = 1;
+@@ -381,7 +456,7 @@ private:
+     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+ 
+     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
+-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
++    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, uint32_t prefix_cell_count, slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+ 
+     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 @@ -425,6 +500,10 @@ public:
      llama_memory_status  get_status() const override;
      const llama_ubatch & get_ubatch() const override;
@@ -18702,7 +18833,7 @@ index 1187cc7..73a4726 100644
          assert(i < pos.size());
          assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 3866d59..d1f04e6 100644
+index 3866d59..3c4f0e8 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -8,14 +8,177 @@
@@ -18996,10 +19127,27 @@ index 3866d59..d1f04e6 100644
  }
  
  void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
-@@ -260,6 +479,20 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
+@@ -258,6 +477,50 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
+     if (mem_idx) {
+         mem_idx->state_write(io, seq_id, flags);
      }
- }
- 
++    if (vkv_enabled) {
++        const uint32_t vkv_magic = 0x564B5653u; // "VKVS"
++        io.write(&vkv_magic, sizeof(vkv_magic));
++        if (seq_id >= 0 && seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
++            const uint64_t cold   = vkv_cold_blocks[seq_id];
++            const uint32_t ws_act = vkv_ws_active_blocks[seq_id];
++            io.write(&cold,   sizeof(cold));
++            io.write(&ws_act, sizeof(ws_act));
++        } else {
++            const uint32_t nseq = (uint32_t) LLAMA_MAX_SEQ;
++            io.write(&nseq, sizeof(nseq));
++            io.write(vkv_cold_blocks.data(), sizeof(uint64_t) * nseq);
++            io.write(vkv_ws_active_blocks.data(), sizeof(uint32_t) * nseq);
++        }
++    }
++}
++
 +void llama_memory_hybrid_idx::state_write_pos_limit_with_recr_snapshot(
 +        llama_io_write_i & io,
 +        llama_seq_id seq_id,
@@ -19012,12 +19160,67 @@ index 3866d59..d1f04e6 100644
 +    if (mem_idx) {
 +        mem_idx->state_write_pos_limit(io, seq_id, pos_limit, flags);
 +    }
-+}
-+
++    if (vkv_enabled) {
++        const uint32_t vkv_magic = 0x564B5653u; // "VKVS"
++        io.write(&vkv_magic, sizeof(vkv_magic));
++        if (seq_id >= 0 && seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
++            const uint64_t cold   = vkv_cold_blocks[seq_id];
++            const uint32_t ws_act = vkv_ws_active_blocks[seq_id];
++            io.write(&cold,   sizeof(cold));
++            io.write(&ws_act, sizeof(ws_act));
++        } else {
++            const uint32_t nseq = (uint32_t) LLAMA_MAX_SEQ;
++            io.write(&nseq, sizeof(nseq));
++            io.write(vkv_cold_blocks.data(), sizeof(uint64_t) * nseq);
++            io.write(vkv_ws_active_blocks.data(), sizeof(uint32_t) * nseq);
++        }
++    }
+ }
+ 
  void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-     // note: repeats llama_memory_hybrid::state_read
-     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
-@@ -314,6 +547,352 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
+@@ -284,6 +547,31 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
+             }
+         }
+ 
++        if (vkv_enabled) {
++            uint32_t vkv_magic = 0;
++            io.read(&vkv_magic, sizeof(vkv_magic));
++            if (vkv_magic != 0x564B5653u) {
++                throw std::runtime_error("failed to restore kv cache: invalid VKV state footer");
++            }
++            if (seq_id >= 0 && seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
++                uint64_t cold = 0;
++                uint32_t ws_act = 0;
++                io.read(&cold, sizeof(cold));
++                io.read(&ws_act, sizeof(ws_act));
++                vkv_cold_blocks[seq_id] = cold;
++                vkv_ws_active_blocks[seq_id] = ws_act;
++            } else {
++                uint32_t nseq = 0;
++                io.read(&nseq, sizeof(nseq));
++                if (nseq != (uint32_t) LLAMA_MAX_SEQ) {
++                    throw std::runtime_error("failed to restore kv cache: VKV LLAMA_MAX_SEQ mismatch");
++                }
++                io.read(vkv_cold_blocks.data(), sizeof(uint64_t) * nseq);
++                io.read(vkv_ws_active_blocks.data(), sizeof(uint32_t) * nseq);
++            }
++            vkv_decode_age = 0;
++        }
++
+     } catch (...) {
+         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
+         // drop what was being restored from all of them, which is a state they do agree on.
+@@ -308,12 +596,362 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
+         mem_idx->state_clear(seq_id);
+         mem_idx_stale_set(seq_id, 0);
+     }
++    if (vkv_enabled && seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
++        vkv_cold_blocks[seq_id] = 0;
++        vkv_ws_active_blocks[seq_id] = 0;
++    }
+ }
+ 
+ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
      return mem_idx.get();
  }
  
@@ -19370,7 +19573,7 @@ index 3866d59..d1f04e6 100644
  //
  // llama_memory_hybrid_idx_context
  //
-@@ -359,6 +938,14 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+@@ -359,6 +997,14 @@ struct llama_memory_hybrid_idx_context::kpool_state {
      uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
  };
  
@@ -19385,7 +19588,7 @@ index 3866d59..d1f04e6 100644
  namespace {
  
  // The last padded pool is always unused.
-@@ -383,6 +970,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+@@ -383,6 +1029,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
      return *kpool_lay;
  }
  
@@ -19399,7 +19602,7 @@ index 3866d59..d1f04e6 100644
  // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
  // append. A sequence edit can regroup them, and mem_idx_stale tells us it happened.
  const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
-@@ -535,11 +1129,6 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
+@@ -535,11 +1188,6 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
  llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
  
  bool llama_memory_hybrid_idx_context::next() {
@@ -19411,7 +19614,7 @@ index 3866d59..d1f04e6 100644
      if (ctx_idx) {
          ctx_idx->next();
      }
-@@ -564,11 +1153,68 @@ bool llama_memory_hybrid_idx_context::apply() {
+@@ -564,11 +1212,68 @@ bool llama_memory_hybrid_idx_context::apply() {
          }
          kpool_build_state(get_ubatch());
          i_kpool  = i_cur;
@@ -19480,7 +19683,7 @@ index 3866d59..d1f04e6 100644
  bool llama_memory_hybrid_idx_context::kpool_track() const {
      // Derived from mem instead of being cached.
      return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
-@@ -659,8 +1305,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -659,8 +1364,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
  
      // a pool is marked once per rep: sequences sharing cells (a seq_cp, or tokens decoded for several sequences)
      // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
@@ -19495,7 +19698,7 @@ index 3866d59..d1f04e6 100644
          const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
          if (st.rep_gen[rep] != st.generation) {
              st.rep_gen[rep] = st.generation;
-@@ -676,8 +1328,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -676,8 +1387,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
          ip += (uint32_t) sq.pools.size();
  
          // A sequence edit invalidates only pools ending after the edited position.
@@ -19508,7 +19711,7 @@ index 3866d59..d1f04e6 100644
          if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
              continue;
          }
-@@ -701,6 +1355,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -701,6 +1414,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
      const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
      const uint32_t n_tps = by_order ? (uint32_t) sinfo->size() : 0;
  
@@ -19528,7 +19731,7 @@ index 3866d59..d1f04e6 100644
      for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
          const llama_pos p = ubatch.pos[i];
          for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
-@@ -709,8 +1376,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+@@ -709,8 +1435,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
              if (by_order) {
                  const int64_t r = kpool_rank(sq.cells, p, sinfo->idxs[i / n_tps][i % n_tps]);
                  GGML_ASSERT(r >= 0);
@@ -19544,7 +19747,7 @@ index 3866d59..d1f04e6 100644
                  }
                  continue;
              }
-@@ -760,7 +1432,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -760,7 +1491,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
      const uint32_t n_kv  = get_idx()->get_n_kv();
  
      const auto & st  = kpool_cur();
@@ -19553,7 +19756,7 @@ index 3866d59..d1f04e6 100644
  
      const uint32_t n_tokens = ubatch->n_tokens;
      const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
-@@ -773,7 +1445,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -773,7 +1504,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
      GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
      GGML_ASSERT(st.is_new.size() == st.n_pool_real);
      GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
@@ -19563,7 +19766,7 @@ index 3866d59..d1f04e6 100644
      GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
      GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
      GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
-@@ -934,6 +1607,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -934,6 +1666,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          }
      }
  
@@ -19587,7 +19790,7 @@ index 3866d59..d1f04e6 100644
      // a pool is visible when it belongs to the token's sequence and ends at or before it
      auto fill_mask = [&](auto * data) {
          using T = std::remove_pointer_t<decltype(data)>;
-@@ -949,8 +1639,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -949,8 +1698,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
  
              const uint32_t p0 = seq_pool_start[s];
              const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
@@ -19600,7 +19803,7 @@ index 3866d59..d1f04e6 100644
              std::fill(row + p0, row + p0 + nv, keep);
  
              // Finite visible pools occupy the first min(nv, n_top) ranked slots.
-@@ -974,18 +1666,36 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -974,18 +1725,36 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          const llama_pos    p = ubatch->pos[i];
          const auto & sq = lay.seqs[s];
  
@@ -19640,7 +19843,7 @@ index 3866d59..d1f04e6 100644
                  const llama_pos pt = p - (llama_pos) k;
                  auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
                  if (it != sq.cells.end() && it->first == pt) {
-@@ -993,9 +1703,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -993,9 +1762,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
                      real = true;
                  }
              }

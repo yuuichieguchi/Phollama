@@ -161,6 +161,20 @@ public:
                                     const std::vector<uint64_t>& selected_ids,
                                     size_t max_resident_blocks);
 
+    struct SlotState {
+        std::unordered_map<uint64_t, uint64_t> resident_last_step;
+        uint64_t step = 0;
+        uint32_t age = 0;
+        bool initialized = false;
+    };
+
+    struct SequenceSnapshot {
+        std::unordered_map<uint32_t, SlotState> layers;
+    };
+
+    SequenceSnapshot snapshot_sequence(uint32_t seq_id) const;
+    void restore_sequence(uint32_t seq_id, const SequenceSnapshot& snap);
+
     void reset_sequence(uint32_t seq_id);
     void reset_all();
 
@@ -169,13 +183,6 @@ public:
     uint64_t misses() const { return misses_; }
 
 private:
-    struct SlotState {
-        std::unordered_map<uint64_t, uint64_t> resident_last_step;
-        uint64_t step = 0;
-        uint32_t age = 0;
-        bool initialized = false;
-    };
-
     static uint64_t make_key(uint32_t seq_id, uint32_t layer) {
         return (static_cast<uint64_t>(seq_id) << 32) | static_cast<uint64_t>(layer);
     }

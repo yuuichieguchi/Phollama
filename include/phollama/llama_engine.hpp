@@ -2,6 +2,7 @@
 
 #include "phollama/engine.hpp"
 #include "phollama/kv_disk_cache.hpp"
+#include "phollama/nvme_kv_store.hpp"
 
 #include <array>
 #include <atomic>
@@ -222,6 +223,10 @@ private:
         std::vector<uint8_t> dflash_blob;
         size_t dflash_kv_min_pos = 0;
         bool has_dflash_state = false;
+        bool has_vkv_state = false;
+        uint32_t vkv_snap_seq_id = 0;
+        std::unordered_map<uint32_t, std::vector<uint64_t>> vkv_slot_phys_snap;
+        VkvWorkingSetTracker::SequenceSnapshot vkv_tracker_snap;
         uint64_t last_used_tick = 0;
     };
 
@@ -497,6 +502,7 @@ private:
     mutable std::deque<std::shared_ptr<SchedulerTask>> sched_tasks_;
     mutable std::vector<RadixEntry> radix_entries_;
     mutable std::vector<HybridRadixEntry> hybrid_radix_entries_;
+    mutable uint32_t next_vkv_snap_seq_id_ = 0x40000000u;
     mutable uint64_t radix_tick_ = 0;
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;

@@ -928,5 +928,79 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         store.close();
     }
 
+    // 13. Multi-turn CoW snapshot/restore lifecycle for hybrid-radix VKV entries.
+    {
+        phollama::VkvStoreConfig cfg;
+        cfg.dir = tmp_dir + "/vkv_cow_snap_test";
+        cfg.model_fingerprint = 0x55AA1122ULL;
+        cfg.n_layers = 2;
+        cfg.n_head_kv = 1;
+        cfg.head_dim_k = 32;
+        cfg.head_dim_v = 32;
+        cfg.block_tokens = 4;
+        cfg.idx_dim = 32;
+        cfg.quant = phollama::VkvQuantType::Q8_0;
+        cfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        cfg.check_disk_guard = false;
+        cfg.persistent = true;
+
+        phollama::NvmeKvStore store(cfg);
+        CHECK(store.open());
+        phollama::VkvWorkingSetTracker tracker(0.85f, 64u, 4u);
+
+        std::vector<float> zk(4 * 32, 0.1f), zv(4 * 32, 0.2f), zi(32, 0.3f);
+        std::vector<uint64_t> prefill_pids;
+        for (uint32_t l = 0; l < 2; ++l) {
+            for (uint32_t b = 0; b < 8; ++b) {
+                uint64_t pid = 0;
+                CHECK(store.append_block_f32(0u, l, static_cast<int32_t>(b * 4), 4,
+                                             zk.data(), zv.data(), zi.data(), nullptr, &pid));
+                tracker.seed_resident(0u, l, pid, 4u);
+                if (l == 0) prefill_pids.push_back(pid);
+            }
+        }
+        const auto snap_trk = tracker.snapshot_sequence(0u);
+        const uint32_t snap_seq = 0x40000000u;
+        CHECK(store.fork_sequence(0u, snap_seq));
+
+        // Simulate Turn 1 decode evicting more blocks on seq 0.
+        for (uint32_t l = 0; l < 2; ++l) {
+            uint64_t pid = 0;
+            CHECK(store.append_block_f32(0u, l, 32, 4, zk.data(), zv.data(), zi.data(), nullptr, &pid));
+            tracker.seed_resident(0u, l, pid, 4u);
+        }
+        CHECK(store.sequence_block_count(0u, 0u) == 9u);
+
+        // Simulate Turn 2 hybrid-radix restore: drop seq 0, fork snapshot back, restore tracker, append Turn 2 blocks.
+        store.drop_sequence(0u);
+        tracker.reset_sequence(0u);
+        CHECK(store.sequence_block_count(0u, 0u) == 0u);
+        CHECK(store.sequence_block_count(snap_seq, 0u) == 8u);
+
+        CHECK(store.fork_sequence(snap_seq, 0u));
+        tracker.restore_sequence(0u, snap_trk);
+        CHECK(store.sequence_block_count(0u, 0u) == 8u);
+        CHECK(tracker.resident_count(0u, 0u) == 4u);
+        CHECK(tracker.resident_count(0u, 1u) == 4u);
+
+        // Verify exact resident set matches snapshot via plan_refresh (all missing -> DeltaFetch, resident -> ReuseCached).
+        const auto dec_hit = tracker.plan_refresh(0u, 0u, {prefill_pids[4], prefill_pids[5], prefill_pids[6], prefill_pids[7]}, 4u);
+        CHECK(dec_hit.action == phollama::VkvRefreshAction::ReuseCached);
+
+        // Append Turn 2 block at pos 32: must succeed with zero duplicates and contiguous positions.
+        for (uint32_t l = 0; l < 2; ++l) {
+            uint64_t pid = 0;
+            CHECK(store.append_block_f32(0u, l, 32, 4, zk.data(), zv.data(), zi.data(), nullptr, &pid));
+            CHECK(store.sequence_block_count(0u, l) == 9u);
+        }
+
+        // Release snapshot cleanly without harming seq 0.
+        store.drop_sequence(snap_seq);
+        CHECK(store.sequence_block_count(0u, 0u) == 9u);
+        store.drop_sequence(0u);
+        CHECK(store.sequence_block_count(0u, 0u) == 0u);
+        store.close();
+    }
+
     std::cout << "  [NvmeVkv] PASS\n";
 }
