@@ -195,7 +195,110 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
               rui.find("id=\"wizHwGrid\"") != std::string::npos &&
               rui.find("id=\"wizVolGrid\"") != std::string::npos &&
               rui.find("id=\"storageManagerBox\"") != std::string::npos &&
+              rui.find("id=\"ctxSizeSelect\"") != std::string::npos &&
+              rui.find("id=\"kvVirtualSelect\"") != std::string::npos &&
+              rui.find("id=\"kvVirtualQuantSelect\"") != std::string::npos &&
+              rui.find("id=\"applyEngineCfgBtn\"") != std::string::npos &&
+              rui.find("id=\"vkvHudRow\"") != std::string::npos &&
               rui.find("phollamaOpenWizard") != std::string::npos);
+
+        // AppStorageConfig engine fields round-trip & invalid clamping
+        {
+            phollama::AppStorageConfig ec;
+            ec.models_dir = api_src.string();
+            ec.context_size = 131072;
+            ec.kv_virtual_mode = "on";
+            ec.kv_virtual_quant = "q8_0";
+            ec.kv_virtual_hot_tokens = 1024;
+            ec.kv_virtual_max_mib = 8192;
+            CHECK(phollama::save_app_storage_config(ec));
+            auto ec_loaded = phollama::load_app_storage_config();
+            CHECK(ec_loaded.context_size == 131072);
+            CHECK(ec_loaded.kv_virtual_mode == "on");
+            CHECK(ec_loaded.kv_virtual_quant == "q8_0");
+            CHECK(ec_loaded.kv_virtual_hot_tokens == 1024);
+            CHECK(ec_loaded.kv_virtual_max_mib == 8192);
+
+            std::ofstream ofs(cfg_path, std::ios::binary | std::ios::trunc);
+            ofs << R"({"models_dir":")" << api_src.string()
+                << R"(","context_size":99,"kv_virtual_mode":"bogus","kv_virtual_quant":"bad","kv_virtual_hot_tokens":1,"kv_virtual_max_mib":99999999})";
+            ofs.close();
+            auto ec_clamped = phollama::load_app_storage_config();
+            CHECK(ec_clamped.context_size == 0);
+            CHECK(ec_clamped.kv_virtual_mode == "auto");
+            CHECK(ec_clamped.kv_virtual_quant == "hq4_0");
+            CHECK(ec_clamped.kv_virtual_hot_tokens == 64);
+            CHECK(ec_clamped.kv_virtual_max_mib == 1048576);
+            CHECK(phollama::save_app_storage_config(init_sc));
+        }
+
+        // /v1/engine/config GET, validation 400, update + unload + reload + persist
+        {
+            const std::string rec_get = http("GET", "/v1/engine/config");
+            CHECK(rec_get.find("200 OK") != std::string::npos &&
+                  rec_get.find("\"kv_virtual_mode\":\"auto\"") != std::string::npos &&
+                  rec_get.find("\"kv_virtual_quant\":\"hq4_0\"") != std::string::npos &&
+                  rec_get.find("\"context_size\":0") != std::string::npos);
+
+            const std::string bad_mode = http("POST", "/v1/engine/config", R"({"kv_virtual_mode":"nope"})");
+            CHECK(bad_mode.find("400 Bad Request") != std::string::npos);
+            const std::string bad_quant = http("POST", "/v1/engine/config", R"({"kv_virtual_quant":"fp32"})");
+            CHECK(bad_quant.find("400 Bad Request") != std::string::npos);
+            const std::string bad_ctx = http("POST", "/v1/engine/config", R"({"context_size":512})");
+            CHECK(bad_ctx.find("400 Bad Request") != std::string::npos);
+
+            const std::string ok_upd = http("POST", "/v1/engine/config",
+                                            R"({"context_size":131072,"kv_virtual_mode":"on","kv_virtual_quant":"asym","kv_virtual_hot_tokens":1024,"kv_virtual_max_mib":4096,"reload":true,"model":"wiz-toy"})");
+            CHECK(ok_upd.find("200 OK") != std::string::npos &&
+                  ok_upd.find("\"status\":\"ok\"") != std::string::npos &&
+                  ok_upd.find("\"context_size\":131072") != std::string::npos &&
+                  ok_upd.find("\"kv_virtual_mode\":\"on\"") != std::string::npos &&
+                  ok_upd.find("\"kv_virtual_quant\":\"asym\"") != std::string::npos &&
+                  ok_upd.find("\"reloaded\":true") != std::string::npos);
+            auto ec_persisted = phollama::load_app_storage_config();
+            CHECK(ec_persisted.context_size == 131072);
+            CHECK(ec_persisted.kv_virtual_mode == "on");
+            CHECK(ec_persisted.kv_virtual_quant == "asym");
+            CHECK(ec_persisted.kv_virtual_hot_tokens == 1024);
+            CHECK(ec_persisted.kv_virtual_max_mib == 4096);
+        }
+
+        // Smart-load O(1) KV reserve accounting under NVMe-VKV
+        {
+            const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = 22ULL * GiB;
+            hints.kv_q8_bytes_per_token = 65536ULL;
+            hints.avail_ram_bytes = 24ULL * GiB;
+
+            phollama::ExplicitEngineOptions eo;
+            eo.context_size = true;
+            eo.kv_virtual_mode = true;
+
+            phollama::EngineLoadOptions lo_auto;
+            lo_auto.context_size = 131072;
+            lo_auto.kv_virtual_mode = "auto";
+            phollama::apply_smart_load_defaults(lo_auto, eo, phollama::ModelFormat::Gguf, false,
+                                                28ULL * GiB, 32ULL * GiB, "qwen4exp", hints);
+
+            phollama::EngineLoadOptions lo_on;
+            lo_on.context_size = 131072;
+            lo_on.kv_virtual_mode = "on";
+            phollama::apply_smart_load_defaults(lo_on, eo, phollama::ModelFormat::Gguf, false,
+                                                28ULL * GiB, 32ULL * GiB, "qwen4exp", hints);
+
+            phollama::EngineLoadOptions lo_off;
+            lo_off.context_size = 131072;
+            lo_off.kv_virtual_mode = "off";
+            phollama::apply_smart_load_defaults(lo_off, eo, phollama::ModelFormat::Gguf, false,
+                                                28ULL * GiB, 32ULL * GiB, "qwen4exp", hints);
+
+            CHECK(lo_auto.cpu_moe && lo_on.cpu_moe && lo_off.cpu_moe);
+            CHECK(lo_auto.moe_cache_mib > lo_off.moe_cache_mib);
+            CHECK(lo_on.moe_cache_mib > lo_off.moe_cache_mib);
+        }
 
         // Move via NDJSON stream
         const std::string mv_body = std::string(R"({"src_dir":")") + api_src.string() +

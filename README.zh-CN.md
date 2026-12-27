@@ -22,7 +22,7 @@ llama.cpp 后端可加载 GGUF 文件、受支持的 Hugging Face SafeTensors �
 
 ## 为什么选择 Phollama？
 
-- **无交换运行超出内存容量的大型 MoE 模型**：结合 Direct-I/O 专家缓存、锁页异步 PCIe DMA、加载时混合精度量化、跨重启保留的持久化磁盘 KV 缓存以及面向长上下文的分层虚拟 KV（`NVMe-VKV`，`--kv-virtual`），可在 16 至 32 GB Mac 与 12 至 24 GB 独立显卡上流畅运行 30B 至 475B+ MoE 模型（[模型与内存设置](docs/zh-CN/model-settings.md)）。
+- **无交换运行超出内存容量的大型 MoE 模型**：结合 Direct-I/O 专家缓存、锁页异步 PCIe DMA、加载时混合精度量化、跨重启保留的持久化磁盘 KV 缓存以及面向长上下文的分层虚拟 KV（`NVMe-VKV`，可在 Desktop App 的 Controls 或通过 `--kv-virtual` 配置），可在 16 至 32 GB Mac 与 12 至 24 GB 独立显卡上流畅运行 30B 至 475B+ MoE 模型（[模型与内存设置](docs/zh-CN/model-settings.md)）。
 - **零转换直接加载 GGUF、SafeTensors、MLX 4-bit 与 Ollama 模型库**：无需生成重复转换文件即可原位加载现有权重与内置视觉模块，原生支持 DFlash-2 / MTP 无损投机解码与[多模型融合（Model Fusion）](docs/zh-CN/model-fusion.md)。
 - **远程 SSH 连接与后台持续会话**：支持从 Desktop App、Web UI 或 CLI（`Phollama remote`、`chat --remote`）通过 SSH 连接远程 Linux、macOS 或 Windows（OpenSSH）主机，提供无需 sudo 的用户态自动部署与服务端托管会话运行；即使客户端断线、关闭或关机，远程推理与工具执行仍会继续并在重连时无缝恢复（[使用方法](docs/zh-CN/usage.md)）。
 - **单文件 C++20 可执行程序 + 原生桌面应用，专为编程代理打造**: 内置 Web UI、轻量级原生桌面端（macOS / Linux / Windows）、跨平台 **Computer Use**（桌面 UI 与外部 MCP 客户端共用同一原生 OS 驱动: `PhollamaDesktop --mcp-computer-use` / `Phollama mcp-server --computer-use`）、终端 TUI/对话、MCP 客户端与服务端，以及兼容 OpenAI / Anthropic / Ollama 的 HTTP API，支持工作区文件实体约束编辑、`<think>` 期间实时介入与零拷贝 KV 分支（[使用方法](docs/zh-CN/usage.md)、[编程工具配置](docs/CODING_AGENTS.md)）。

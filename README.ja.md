@@ -24,7 +24,7 @@ llama.cpp で GGUF ファイル、対応する Hugging Face の SafeTensors デ�
 
 ## Phollama を選ぶ理由
 
-- **RAM を超える大規模 MoE モデルをスワップなしで実行**: Direct-I/O エキスパートキャッシュ、非同期 PCIe DMA、読み込み時の混合精度量子化、再起動後も残る永続ディスク KV キャッシュ、長文向け階層型仮想 KV（`NVMe-VKV`、`--kv-virtual`）を組み合わせ、16〜32 GB の Mac や 12〜24 GB VRAM の GPU で 30B〜475B 超の MoE モデルを動かせます（[モデルとメモリの設定](docs/ja/model-settings.md)）。
+- **RAM を超える大規模 MoE モデルをスワップなしで実行**: Direct-I/O エキスパートキャッシュ、非同期 PCIe DMA、読み込み時の混合精度量子化、再起動後も残る永続ディスク KV キャッシュ、長文向け階層型仮想 KV（`NVMe-VKV`、Desktop App の Controls または `--kv-virtual` で設定可能）を組み合わせ、16〜32 GB の Mac や 12〜24 GB VRAM の GPU で 30B〜475B 超の MoE モデルを動かせます（[モデルとメモリの設定](docs/ja/model-settings.md)）。
 - **変換不要で GGUF・SafeTensors・MLX 4-bit・Ollama を直接ロード**: 手元のモデルや内蔵ビジョン重みを複製ファイルなしでそのまま読み込めます。DFlash-2 / MTP によるロスレス投機デコーディングや[複数モデルの合体（Model Fusion）](docs/ja/model-fusion.md)にも対応しています。
 - **リモート SSH 接続とデタッチ継続セッション**: Desktop App、Web UI、CLI（`Phollama remote`、`chat --remote`）から Linux / macOS / Windows（OpenSSH）のリモート PC へ SSH 接続し、sudo 不要の自動ブートストラップとリモート側デーモン主導のセッション実行により、クライアント切断や電源オフ後も生成・ツール実行を継続し再接続時にそのまま復帰できます（[使い方](docs/ja/usage.md)）。
 - **単一 C++20 バイナリとネイティブ Desktop App でエージェント連携まで完結**: 組み込み Web UI、軽量なネイティブアプリ（macOS / Linux / Windows）、クロスプラットフォーム **Computer Use**（Desktop UI と外部 MCP エージェントが同じネイティブ OS ドライバを共有: `PhollamaDesktop --mcp-computer-use` / `Phollama mcp-server --computer-use`）、ターミナル TUI / チャット、MCP クライアント・サーバー、OpenAI / Anthropic / Ollama 互換 API を同梱しています。実在ファイルに基づく編集引数の拘束、`<think>` 中の指示挿入、KV 分岐もそのまま使えます（[使い方](docs/ja/usage.md)、[コーディングツールの設定](docs/CODING_AGENTS.md)）。

@@ -669,6 +669,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--kv-virtual" && i + 1 < argc) {
         lopts.kv_virtual_mode = argv[++i];
+        if (explicit_opts) explicit_opts->kv_virtual_mode = true;
         return true;
     }
     if (arg == "--kv-virtual-dir" && i + 1 < argc) {
@@ -677,14 +678,17 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--kv-virtual-max-mib" && i + 1 < argc) {
         lopts.kv_virtual_max_mib = static_cast<size_t>(std::stoull(argv[++i]));
+        if (explicit_opts) explicit_opts->kv_virtual_max_mib = true;
         return true;
     }
     if (arg == "--kv-virtual-hot-tokens" && i + 1 < argc) {
         lopts.kv_virtual_hot_tokens = static_cast<uint32_t>(std::max(64, std::stoi(argv[++i])));
+        if (explicit_opts) explicit_opts->kv_virtual_hot_tokens = true;
         return true;
     }
     if (arg == "--kv-virtual-quant" && i + 1 < argc) {
         lopts.kv_virtual_quant = argv[++i];
+        if (explicit_opts) explicit_opts->kv_virtual_quant = true;
         return true;
     }
     if (arg == "--kv-virtual-jaccard" && i + 1 < argc) {
@@ -1838,6 +1842,15 @@ int main(int argc, char** argv) {
                 std::cout << "Phollama daemon started (PID " << child_pid << ", port " << final_st.port
                           << ", ready=" << (ready ? "yes" : "pending") << ", log=" << log_path << ")\n";
                 return ready ? 0 : 1;
+            }
+
+            if (scfg.desktop_mode) {
+                const phollama::AppStorageConfig sc = phollama::load_app_storage_config();
+                if (!explicit_opts.context_size) lopts.context_size = sc.context_size;
+                if (!explicit_opts.kv_virtual_mode) lopts.kv_virtual_mode = sc.kv_virtual_mode;
+                if (!explicit_opts.kv_virtual_quant) lopts.kv_virtual_quant = sc.kv_virtual_quant;
+                if (!explicit_opts.kv_virtual_hot_tokens) lopts.kv_virtual_hot_tokens = sc.kv_virtual_hot_tokens;
+                if (!explicit_opts.kv_virtual_max_mib) lopts.kv_virtual_max_mib = sc.kv_virtual_max_mib;
             }
 
             bool cli_smart_tuned = false;

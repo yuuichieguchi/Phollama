@@ -63,6 +63,13 @@ public:
     void request_shutdown_all();
 
     const EngineLoadOptions& default_load_options() const { return default_opts_; }
+    EngineLoadOptions default_load_options_copy() const;
+    std::vector<std::string> update_engine_config_and_unload(
+        uint32_t context_size,
+        const std::string& kv_virtual_mode,
+        const std::string& kv_virtual_quant,
+        uint32_t kv_virtual_hot_tokens,
+        size_t kv_virtual_max_mib);
 
 private:
     struct Entry {

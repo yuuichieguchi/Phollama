@@ -350,6 +350,38 @@ AppStorageConfig load_app_storage_config(bool* found_file) {
         }
         if (j.contains("setup_completed")) cfg.setup_completed = j.at_or_null("setup_completed").as_bool(false);
         if (j.contains("default_model")) cfg.default_model = j.at_or_null("default_model").as_string();
+        if (j.contains("context_size")) {
+            const int64_t cs = j.at_or_null("context_size").as_int(0);
+            if (cs == 0 || (cs >= 2048 && cs <= 1048576)) {
+                cfg.context_size = static_cast<uint32_t>(cs);
+            } else {
+                cfg.context_size = 0;
+            }
+        }
+        auto lower_copy = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return s;
+        };
+        if (j.contains("kv_virtual_mode")) {
+            const std::string m = lower_copy(j.at_or_null("kv_virtual_mode").as_string());
+            if (m == "auto" || m == "on" || m == "off") cfg.kv_virtual_mode = m;
+            else cfg.kv_virtual_mode = "auto";
+        }
+        if (j.contains("kv_virtual_quant")) {
+            const std::string q = lower_copy(j.at_or_null("kv_virtual_quant").as_string());
+            if (q == "hq4_0" || q == "q8_0" || q == "asym") cfg.kv_virtual_quant = q;
+            else cfg.kv_virtual_quant = "hq4_0";
+        }
+        if (j.contains("kv_virtual_hot_tokens")) {
+            const int64_t ht = j.at_or_null("kv_virtual_hot_tokens").as_int(512);
+            cfg.kv_virtual_hot_tokens = static_cast<uint32_t>(std::clamp<int64_t>(ht, 64, 16384));
+        }
+        if (j.contains("kv_virtual_max_mib")) {
+            const int64_t mm = j.at_or_null("kv_virtual_max_mib").as_int(16384);
+            cfg.kv_virtual_max_mib = static_cast<size_t>(std::clamp<int64_t>(mm, 256, 1048576));
+        }
     } catch (...) {
         return cfg;
     }
@@ -371,6 +403,11 @@ bool save_app_storage_config(const AppStorageConfig& cfg, std::string* err_out) 
     obj["cache_dir"] = cfg.cache_dir.empty() ? default_user_cache_root() : cfg.cache_dir;
     obj["setup_completed"] = cfg.setup_completed;
     obj["default_model"] = cfg.default_model;
+    obj["context_size"] = static_cast<int64_t>(cfg.context_size);
+    obj["kv_virtual_mode"] = cfg.kv_virtual_mode.empty() ? "auto" : cfg.kv_virtual_mode;
+    obj["kv_virtual_quant"] = cfg.kv_virtual_quant.empty() ? "hq4_0" : cfg.kv_virtual_quant;
+    obj["kv_virtual_hot_tokens"] = static_cast<int64_t>(std::clamp<uint32_t>(cfg.kv_virtual_hot_tokens, 64u, 16384u));
+    obj["kv_virtual_max_mib"] = static_cast<int64_t>(std::clamp<size_t>(cfg.kv_virtual_max_mib, 256u, 1048576u));
     const std::string payload = JsonValue(std::move(obj)).dump(2) + "\n";
 
     const fs::path tmp_path(unique_temp_sibling(path));

@@ -14,6 +14,11 @@ struct AppStorageConfig {
     std::string cache_dir;
     bool setup_completed = false;
     std::string default_model;
+    uint32_t context_size = 0;               // 0 = auto, or [2048, 1048576]
+    std::string kv_virtual_mode = "auto";    // "auto" | "on" | "off"
+    std::string kv_virtual_quant = "hq4_0";  // "hq4_0" | "q8_0" | "asym"
+    uint32_t kv_virtual_hot_tokens = 512;    // [64, 16384]
+    size_t kv_virtual_max_mib = 16384;       // [256, 1048576]
 };
 
 struct StorageVolumeInfo {

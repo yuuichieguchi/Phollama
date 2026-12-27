@@ -3862,9 +3862,19 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         (arch == "qwen4exp" || arch == "nemotron_h" || arch == "nemotron_h_moe" ||
          arch == "qwen3next" || arch == "qwen35moe");
     const uint64_t kv_bytes_per_extra_tok = is_hybrid_sparse_kv_arch ? (24ULL * 1024ULL) : (128ULL * 1024ULL);
+    auto is_vkv_explicit_off = [&]() -> bool {
+        std::string vm = lopts.kv_virtual_mode;
+        std::transform(vm.begin(), vm.end(), vm.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return vm == "off" || vm == "0" || vm == "false";
+    };
     auto default_agent_ctx = [&]() -> uint32_t {
         constexpr uint64_t k14GiB = 14ULL * 1024ULL * 1024ULL * 1024ULL;
         constexpr uint64_t k24GiB = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (arch == "qwen4exp" && !is_vkv_explicit_off()) {
+            return 131072u;
+        }
         if (is_hybrid_sparse_kv_arch) {
             return (total_ram_bytes >= k14GiB) ? 32768u : 16384u;
         }
@@ -3880,6 +3890,20 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
     const uint64_t effective_kv_bpt = (hints.kv_q8_bytes_per_token > 0)
         ? std::clamp<uint64_t>((hints.kv_q8_bytes_per_token * 5ULL) / 4ULL, 4096ULL, 131072ULL)
         : kv_bytes_per_extra_tok;
+    auto is_vkv_active_for_ctx = [&](uint32_t ctx_tokens) -> bool {
+        std::string vm = lopts.kv_virtual_mode;
+        std::transform(vm.begin(), vm.end(), vm.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (vm == "off" || vm == "0" || vm == "false") return false;
+        if (vm == "on" || vm == "1" || vm == "true") return true;
+        return ctx_tokens >= 65536u;
+    };
+    auto resident_kv_tokens_for_ctx = [&](uint32_t ctx_tokens) -> uint32_t {
+        if (!is_vkv_active_for_ctx(ctx_tokens)) return ctx_tokens;
+        const uint32_t cap = std::max<uint32_t>(512u, lopts.kv_virtual_hot_tokens) + 8192u;
+        return std::min<uint32_t>(ctx_tokens, cap);
+    };
     uint64_t os_and_kv_reserve = std::max<uint64_t>(2560ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
     if (!is_safetensors_origin &&
         (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
@@ -3889,7 +3913,10 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         os_and_kv_reserve = std::max<uint64_t>(4608ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
     }
     if (explicit_opts.context_size && lopts.context_size > 4096u) {
-        os_and_kv_reserve += static_cast<uint64_t>(lopts.context_size - 4096u) * effective_kv_bpt;
+        const uint32_t res_ctx = resident_kv_tokens_for_ctx(lopts.context_size);
+        if (res_ctx > 4096u) {
+            os_and_kv_reserve += static_cast<uint64_t>(res_ctx - 4096u) * effective_kv_bpt;
+        }
     }
     uint64_t uma_fit_budget = (total_ram_bytes > os_and_kv_reserve)
         ? (total_ram_bytes - os_and_kv_reserve)
@@ -3934,8 +3961,9 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
         const uint64_t draft_res_b = (arch == "qwen4exp") ? (900ULL << 20) : 0ULL;
         const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : default_agent_ctx();
+        const uint32_t res_eff_ctx = resident_kv_tokens_for_ctx(eff_ctx);
         const uint64_t kv_comp_b = (1280ULL << 20) +
-            ((eff_ctx > 4096u) ? static_cast<uint64_t>(eff_ctx - 4096u) * effective_kv_bpt : 0ULL);
+            ((res_eff_ctx > 4096u) ? static_cast<uint64_t>(res_eff_ctx - 4096u) * effective_kv_bpt : 0ULL);
         const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
         const uint64_t fixed_b = os_res_b + dense_b + ple_res_b + draft_res_b + kv_comp_b;
         uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : (512ULL << 20);

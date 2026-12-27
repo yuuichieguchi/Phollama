@@ -3190,6 +3190,24 @@ JsonValue HttpServer::build_setup_status_json() const {
     return JsonValue(std::move(root));
 }
 
+JsonValue HttpServer::build_engine_config_json() const {
+    const EngineLoadOptions opts = registry_.default_load_options_copy();
+    const ServerTelemetrySnapshot snap = telemetry_snapshot();
+    JsonObject root;
+    root["context_size"] = static_cast<int64_t>(opts.context_size);
+    root["kv_virtual_mode"] = opts.kv_virtual_mode.empty() ? "auto" : opts.kv_virtual_mode;
+    root["kv_virtual_quant"] = opts.kv_virtual_quant.empty() ? "hq4_0" : opts.kv_virtual_quant;
+    root["kv_virtual_hot_tokens"] = static_cast<int64_t>(opts.kv_virtual_hot_tokens);
+    root["kv_virtual_max_mib"] = static_cast<int64_t>(opts.kv_virtual_max_mib);
+    root["active_n_ctx"] = static_cast<int64_t>(snap.engine.n_ctx_per_slot);
+    root["vkv_enabled"] = snap.engine.vkv_enabled;
+    root["vkv_gpu_mib"] = static_cast<double>(snap.engine.vkv_gpu_bytes) / (1024.0 * 1024.0);
+    root["vkv_nvme_mib"] = static_cast<double>(snap.engine.vkv_nvme_bytes) / (1024.0 * 1024.0);
+    root["vkv_cold_blocks"] = static_cast<int64_t>(snap.engine.vkv_cold_blocks);
+    root["is_desktop"] = cfg_.desktop_mode;
+    return JsonValue(std::move(root));
+}
+
 void HttpServer::register_active_stream(const std::string& req_id,
                                         const std::string& model,
                                         const std::shared_ptr<std::atomic<bool>>& cancel_flag,
@@ -4611,6 +4629,179 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
 
         if (req.method == "GET" && req.path == "/v1/setup/status") {
             send_json_response(out_fd, 200, "OK", build_setup_status_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "GET" && req.path == "/v1/engine/config") {
+            send_json_response(out_fd, 200, "OK", build_engine_config_json(), stay_alive, allowed_cors);
+            if (!stay_alive) break;
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/engine/config") {
+            JsonValue body_json;
+            try {
+                body_json = req.body.empty() ? JsonValue(JsonObject{}) : JsonValue::parse(req.body);
+            } catch (const std::exception& e) {
+                send_openai_error(out_fd, 400, "Bad Request", e.what(),
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            if (!body_json.is_object()) {
+                send_openai_error(out_fd, 400, "Bad Request", "Request body must be a JSON object",
+                                  "invalid_request_error", "invalid_json", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+            auto lower_str = [](std::string s) {
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                return s;
+            };
+            const EngineLoadOptions cur = registry_.default_load_options_copy();
+            uint32_t new_ctx = cur.context_size;
+            std::string new_mode = cur.kv_virtual_mode.empty() ? "auto" : lower_str(cur.kv_virtual_mode);
+            std::string new_quant = cur.kv_virtual_quant.empty() ? "hq4_0" : lower_str(cur.kv_virtual_quant);
+            uint32_t new_hot = cur.kv_virtual_hot_tokens;
+            size_t new_max_mib = cur.kv_virtual_max_mib;
+
+            if (body_json.contains("context_size")) {
+                const JsonValue& v = body_json.at_or_null("context_size");
+                if (!v.is_number()) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "context_size must be 0 (auto) or an integer in [2048, 1048576]",
+                                      "invalid_request_error", "invalid_context_size", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                const int64_t cs = v.as_int(-1);
+                if (!(cs == 0 || (cs >= 2048 && cs <= 1048576))) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "context_size must be 0 (auto) or in [2048, 1048576]",
+                                      "invalid_request_error", "invalid_context_size", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_ctx = static_cast<uint32_t>(cs);
+            }
+            if (body_json.contains("kv_virtual_mode")) {
+                const std::string m = lower_str(body_json.at_or_null("kv_virtual_mode").as_string());
+                if (m != "auto" && m != "on" && m != "off") {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "kv_virtual_mode must be 'auto', 'on', or 'off'",
+                                      "invalid_request_error", "invalid_kv_virtual_mode", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_mode = m;
+            }
+            if (body_json.contains("kv_virtual_quant")) {
+                const std::string q = lower_str(body_json.at_or_null("kv_virtual_quant").as_string());
+                if (q != "hq4_0" && q != "q8_0" && q != "asym") {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "kv_virtual_quant must be 'hq4_0', 'q8_0', or 'asym'",
+                                      "invalid_request_error", "invalid_kv_virtual_quant", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_quant = q;
+            }
+            if (body_json.contains("kv_virtual_hot_tokens")) {
+                const int64_t ht = body_json.at_or_null("kv_virtual_hot_tokens").as_int(-1);
+                if (ht < 64 || ht > 16384) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "kv_virtual_hot_tokens must be in [64, 16384]",
+                                      "invalid_request_error", "invalid_kv_virtual_hot_tokens", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_hot = static_cast<uint32_t>(ht);
+            }
+            if (body_json.contains("kv_virtual_max_mib")) {
+                const int64_t mm = body_json.at_or_null("kv_virtual_max_mib").as_int(-1);
+                if (mm < 256 || mm > 1048576) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "kv_virtual_max_mib must be in [256, 1048576]",
+                                      "invalid_request_error", "invalid_kv_virtual_max_mib", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_max_mib = static_cast<size_t>(mm);
+            }
+
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lk(active_streams_mutex_);
+                busy = !active_streams_.empty();
+            }
+            if (!busy) {
+                for (const auto& eng : registry_.loaded_engines()) {
+                    if (eng && eng->telemetry_snapshot().active_slots > 0) {
+                        busy = true;
+                        break;
+                    }
+                }
+            }
+            if (busy) {
+                send_openai_error(out_fd, 409, "Conflict",
+                                  "Cannot update engine config while generation is active",
+                                  "invalid_request_error", "generation_in_progress", stay_alive, allowed_cors);
+                if (!stay_alive) break;
+                continue;
+            }
+
+            const std::vector<std::string> unloaded = registry_.update_engine_config_and_unload(
+                new_ctx, new_mode, new_quant, new_hot, new_max_mib);
+
+            const bool persist = body_json.contains("persist")
+                                     ? body_json.at_or_null("persist").as_bool(cfg_.desktop_mode)
+                                     : cfg_.desktop_mode;
+            if (persist) {
+                AppStorageConfig sc = load_app_storage_config();
+                sc.context_size = new_ctx;
+                sc.kv_virtual_mode = new_mode;
+                sc.kv_virtual_quant = new_quant;
+                sc.kv_virtual_hot_tokens = new_hot;
+                sc.kv_virtual_max_mib = new_max_mib;
+                std::string serr;
+                if (!save_app_storage_config(sc, &serr)) {
+                    send_openai_error(out_fd, 500, "Internal Server Error", serr,
+                                      "server_error", "config_save_failed", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+            }
+
+            const bool do_reload = body_json.at_or_null("reload").as_bool(false);
+            bool reloaded = false;
+            if (do_reload) {
+                std::string target = body_json.at_or_null("model").as_string();
+                if (target.empty() && !unloaded.empty()) target = unloaded.front();
+                if (!target.empty() && registry_.has_model(target)) {
+                    try {
+                        (void)registry_.acquire(target);
+                        reloaded = true;
+                    } catch (const std::exception& e) {
+                        send_openai_error(out_fd, 500, "Internal Server Error",
+                                          std::string("Updated config, but failed to reload model: ") + e.what(),
+                                          "server_error", "model_reload_failed", stay_alive, allowed_cors);
+                        if (!stay_alive) break;
+                        continue;
+                    }
+                }
+            }
+
+            JsonValue out_val = build_engine_config_json();
+            JsonObject resp = out_val.as_object();
+            resp["status"] = "ok";
+            resp["reloaded"] = reloaded;
+            JsonArray uarr;
+            for (const auto& uid : unloaded) uarr.emplace_back(uid);
+            resp["unloaded_models"] = std::move(uarr);
+            send_json_response(out_fd, 200, "OK", JsonValue(std::move(resp)), stay_alive, allowed_cors);
             if (!stay_alive) break;
             continue;
         }

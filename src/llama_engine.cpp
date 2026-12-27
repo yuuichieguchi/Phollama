@@ -1631,10 +1631,12 @@ bool LlamaEngine::prefill_eval_callback_trampoline(::ggml_tensor* t, bool ask, v
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
     : opts_(opts) {
     const std::string vkv_m = ascii_lower(opts_.kv_virtual_mode);
-    const bool long_vkv_ctx =
-        ((vkv_m == "on" || vkv_m == "1" || vkv_m == "true") && opts_.context_size > 4096u) ||
-        (vkv_m != "off" && vkv_m != "0" && vkv_m != "false" && opts_.context_size >= 65536u);
-    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty() && !long_vkv_ctx) {
+    const bool vkv_explicit_on = (vkv_m == "on" || vkv_m == "1" || vkv_m == "true");
+    const bool vkv_explicit_off = (vkv_m == "off" || vkv_m == "0" || vkv_m == "false");
+    bool long_vkv_ctx =
+        (vkv_explicit_on && (opts_.context_size == 0u || opts_.context_size > 4096u)) ||
+        (!vkv_explicit_off && opts_.context_size >= 65536u);
+    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty()) {
         std::string auto_draft = resolve_hyper_fast_companion_draft(
             model_path, /*allow_pull=*/opts_.hyper_fast, opts_.verbose);
         if (!auto_draft.empty()) {
@@ -1700,9 +1702,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
     set_env_overwrite("PHOLLAMA_KV_HADAMARD", std::to_string(eff_kv_hadamard).c_str());
     {
-        const std::string vkv_mode = ascii_lower(opts_.kv_virtual_mode);
-        const bool vkv_env_req = (vkv_mode == "on" || vkv_mode == "1" || vkv_mode == "true") ||
-                                 (vkv_mode == "auto" && opts_.context_size >= 65536u);
+        const bool vkv_env_req = vkv_explicit_on ||
+                                 (!vkv_explicit_off && opts_.context_size >= 65536u);
         set_env_overwrite("PHOLLAMA_KV_VIRTUAL", vkv_env_req ? "1" : "0");
         const uint32_t vkv_hot = std::max<uint32_t>(64u, opts_.kv_virtual_hot_tokens);
         set_env_overwrite("PHOLLAMA_KV_VIRTUAL_HOT_TOKENS", std::to_string(vkv_hot).c_str());
@@ -2222,7 +2223,20 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     uint32_t per_slot_ctx = (opts_.context_size > 0)
                                 ? opts_.context_size
                                 : std::min<uint32_t>(n_ctx_train_, 8192u);
+    if (opts_.context_size == 0 && !vkv_explicit_off && n_ctx_train_ >= 131072u) {
+        char arch_buf[64] = {};
+        if (llama_model_meta_val_str(model_, "general.architecture", arch_buf, sizeof(arch_buf)) > 0 &&
+            std::string_view(arch_buf) == "qwen4exp") {
+            per_slot_ctx = std::min<uint32_t>(n_ctx_train_, 131072u);
+        }
+    }
     if (per_slot_ctx < 32) per_slot_ctx = 32;
+    {
+        const bool vkv_env_req = vkv_explicit_on || (!vkv_explicit_off && per_slot_ctx >= 65536u);
+        set_env_overwrite("PHOLLAMA_KV_VIRTUAL", vkv_env_req ? "1" : "0");
+        long_vkv_ctx = (vkv_explicit_on && per_slot_ctx > 4096u) ||
+                       (!vkv_explicit_off && per_slot_ctx >= 65536u);
+    }
 
     uint32_t total_ctx = per_slot_ctx * n_slots_;
     n_ctx_max_per_slot_ = per_slot_ctx;
@@ -2248,7 +2262,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     auto compute_req_rs_seq = [&](const llama_model* mdl) -> uint32_t {
-        if (!mdl || long_vkv_ctx) return 0u;
+        if (!mdl) return 0u;
         const bool has_mtp = opts_.enable_mtp && llama_model_n_layer_nextn(mdl) > 0;
         const bool want_spec = has_mtp || want_dspark_native || !opts_.draft_model_path.empty() ||
                                opts_.spec_ngram || want_l1_spec;
@@ -2833,6 +2847,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             uint32_t d_per_slot = std::min<uint32_t>(
                 per_slot_ctx,
                 (d_train_ctx > 0) ? static_cast<uint32_t>(d_train_ctx) : per_slot_ctx);
+            if (vkv_enabled_ctx) {
+                d_per_slot = std::min<uint32_t>(d_per_slot, 32768u);
+            }
             uint32_t d_total_ctx = d_per_slot * n_slots_;
             draft_n_batch_ = std::min<uint32_t>(target_batch, d_total_ctx);
 
@@ -5780,6 +5797,10 @@ bool LlamaEngine::dspark_inject_rows(
     }
     llama_memory_t dmem = llama_get_memory(draft_ctx_);
     if (!dmem) return false;
+    if (start_pos + count > draft_n_ctx_per_slot_) {
+        llama_memory_seq_rm(dmem, sl.seq_id, -1, -1);
+        return false;
+    }
     llama_memory_seq_rm(dmem, sl.seq_id, static_cast<llama_pos>(start_pos), -1);
 
     const size_t n_tids = dspark_target_layer_ids_.size();
@@ -7861,7 +7882,9 @@ void LlamaEngine::scheduler_loop() const {
             size_t f16_row_kv = 2ULL * ggml_row_size(GGML_TYPE_F16, static_cast<int64_t>(n_kv_elems));
 
             size_t actual_kv_bytes = kv_virtual_active_
-                                         ? (kv_pool_bytes_ > 0 ? kv_pool_bytes_ : (sl.n_pos * layers_cnt * (row_k + row_v)))
+                                         ? ((kv_virtual_is_qsa_ && vkv_gpu_bytes_actual_ > 0)
+                                                ? vkv_gpu_bytes_actual_
+                                                : (kv_pool_bytes_ > 0 ? kv_pool_bytes_ : (sl.n_pos * layers_cnt * (row_k + row_v))))
                                          : (sl.n_pos * layers_cnt * (row_k + row_v));
             size_t vanilla_f16_bytes = sl.n_pos * layers_cnt * f16_row_kv;
 
@@ -11311,14 +11334,17 @@ void LlamaEngine::scheduler_loop() const {
             uint32_t max_draft = 0;
             const bool soft_active =
                 sl.req->params.enable_soft_thinking && sl.in_think && !sl.think_closed && !sl.soft_thinking_converged;
+            const bool qsa_vkv_active = kv_virtual_active_ && kv_virtual_is_qsa_;
+            const bool draft_fits_ctx = (draft_ctx_ != nullptr) &&
+                                        (supports_partial_seq_rm_ || draft_is_dflash_family_) &&
+                                        (!qsa_vkv_active || (sl.n_pos + 32u < draft_n_ctx_per_slot_));
             bool spec_enabled =
                 !soft_active &&
-                !(kv_virtual_active_ && kv_virtual_is_qsa_) &&
                 sl.req->params.enable_speculative &&
                 supports_spec_rollback_ &&
                 (mtp_ctx_ != nullptr ||
-                 (draft_ctx_ != nullptr && (supports_partial_seq_rm_ || draft_is_dflash_family_)) ||
-                 l1_self_spec_enabled_ || opts_.spec_ngram || sl.req->params.spec_ngram_override);
+                 draft_fits_ctx ||
+                 (!qsa_vkv_active && (l1_self_spec_enabled_ || opts_.spec_ngram || sl.req->params.spec_ngram_override)));
             if (spec_enabled && sl.generated_count + 1 < sl.req->params.max_tokens) {
                 uint32_t wanted = effective_wanted_draft(*sl.req);
                 const bool moe_verify_io = moe_offload_active_ || llama_has_ext_moe_cache(ctx_);

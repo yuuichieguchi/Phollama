@@ -10,7 +10,7 @@
 - **Models** ではローカルのハードウェア情報、メモリに収まるかどうかの目安、ダウンロードの進捗を確認できます。ダウンロードにはネット接続と libcurl 対応ビルドが必要です。
 - **Arena** では2つのモデルに同じ質問を送り、回答を左右に並べて比較できます。`Phollama serve --model ./a.gguf --model ./b.gguf` で両方を登録し、Arena で選択します。
 - **Fusion**（Model Fusion Studio）では、オンザフライ重みマージ（`linear` / `slerp`）、ロジット合成 / Proxy Tuning、`Think Relay`、`Mixture-of-Agents` の各方式で複数モデルを組み合わせて対話できます。詳しくは[モデルの合体（Model Fusion）](model-fusion.md)を参照してください。
-- **Controls & Telemetry** では Thinking Budget、Answer Room、2x2 サンプリング設定（`Temp`、`Max Tok`、`Rep Pen`、`Pres Pen`）、`Soft Thinking (F9)` および `Verify Code (F6)` トグル、Voice Language、Auto-compact、Compaction Effort を調整できます。監視パネルにはメモリ使用量、アクティブなスロット、キャッシュの利用状況、ドラフトトークンの採用率が表示されます。
+- **Controls & Telemetry** では Thinking Budget、Answer Room、2x2 サンプリング設定（`Temp`、`Max Tok`、`Rep Pen`、`Pres Pen`）、`Soft Thinking (F9)` および `Verify Code (F6)` トグル、Context Window（`Auto`〜`1M`）および **Virtual KV（`NVMe-VKV`）** モード/量子化の切替と即時適用・再ロード（Desktop モードでは `/v1/engine/config` 経由で永続化）、Voice Language、Auto-compact、Compaction Effort を調整できます。監視パネルにはメモリ使用量、アクティブなスロット、キャッシュの利用状況、ドラフトトークンの採用率、有効時は `NVMe-VKV` の GPU/NVMe 使用量と冷ブロック数が表示されます。
 - **Desktop Computer Use（オプトイン、macOS / Windows / Linux）**: **Tools -> Computer Use** から `computer_inspect` と `computer` を有効にできます。ツールのスクリーンショットはチャット欄では折りたたまれた `Screenshot` 行内に格納され（クリック時のみ展開）、スライディングウィンドウ（直近 2 件のツール画像のみ添付）で KV キャッシュ消費を抑えつつ、操作対象ウィンドウのあるディスプレイを自動で撮影します。非ビジョンモデル選択時は操作後の自動スクリーンショット撮影をスキップし（明示的な `screenshot` アクションは引き続き利用可能）、テキスト専用モデルでは自動的に Accessibility / UI Automation テキスト注記へフォールバックします。緊急停止は `Cmd+Shift+Esc`（macOS）または `Ctrl+Alt+Esc`（Windows / Linux）、または **Emergency Stop** ボタンで行い、解除は **Resume** で行います。外部 MCP クライアントからも `PhollamaDesktop --mcp-computer-use`、`Phollama mcp-server --computer-use [--computer-use-only]`、または `Phollama serve --enable-computer-use` を通じて同じネイティブ OS ドライバを利用できます。
 - **Connect Agents** にはクライアントの設定例があります。Web UI を無効にするには `--no-ui` を指定します。
 
@@ -48,7 +48,7 @@ Phollama connect codex --url http://127.0.0.1:11435
 | モデル管理 | `GET /v1/models`、`GET /v1/catalog`、`POST /v1/models/pull`、`POST /v1/models/fusion`、`POST /v1/models/fusion/delete` |
 | ツール・スキル・MCP | `GET /v1/tools`、`POST /v1/tools/execute`、`GET /v1/mcp/servers`、`POST /v1/mcp/servers`、`GET /v1/skills`、`POST /v1/skills/match` |
 | セッション・ワークスペース・画像 | `GET/POST /v1/sessions`、`GET/DELETE /v1/sessions/<id>`、`POST /v1/sessions/<id>/branch`、`POST /v1/compact`（別名 `/v1/sessions/compact`）、`GET /v1/workspace/files`、`GET /v1/workspace/file`、`POST /v1/images/generations`、`GET /v1/artifacts/<name>` |
-| ライブ制御と KV API | `GET /v1/requests/active`、`POST /v1/interject`、`POST /v1/cancel`、`GET /v1/kv/daemon`、`POST /v1/kv/compress`、`/v1/kv/branches*` |
+| ライブ制御と KV API | `GET /v1/requests/active`、`POST /v1/interject`、`POST /v1/cancel`、`GET/POST /v1/engine/config`、`GET /v1/kv/daemon`、`POST /v1/kv/compress`、`/v1/kv/branches*` |
 | 監視 | `GET /ready`、`GET /metrics`、`GET /v1/telemetry` |
 
 ## CLI ワークフローコマンド

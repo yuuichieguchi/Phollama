@@ -821,6 +821,15 @@ iframe#previewFrame{flex:1;width:100%;border:0;background:#fff}
   font-size:15px;font-weight:600;margin-top:1px;letter-spacing:-0.02em;
   color:var(--text);font-variant-numeric:tabular-nums;
 }
+.vkv-hud-row{
+  display:none;flex-direction:column;gap:4px;
+  margin-top:8px;padding:7px 9px;border-radius:8px;
+  background:var(--panel2);border:1px solid var(--border);
+  font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;
+}
+.vkv-hud-line{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.vkv-hud-line b{color:var(--ok);font-weight:600;white-space:nowrap}
+.vkv-hud-line .vkv-val{color:var(--text-soft);font-weight:500;white-space:nowrap}
 svg.spark{
   width:100%;height:52px;display:block;margin-top:8px;
   background:transparent;border-radius:10px;border:none;
@@ -1159,6 +1168,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           <div class="metric"><div class="k">Spec Accept</div><div class="v" id="mSpec">0.0%</div></div>
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
         </div>
+        <div class="vkv-hud-row" id="vkvHudRow">
+          <div class="vkv-hud-line"><b>NVMe-VKV</b><span id="vkvHudBlocks">0 blk</span></div>
+          <div class="vkv-hud-line"><span class="vkv-val" id="vkvHudGpu">GPU 0.0 MiB</span><span class="vkv-val" id="vkvHudNvme">NVMe 0.0 MiB</span></div>
+        </div>
         <svg class="spark" id="sparkSvg" viewBox="0 0 280 52" preserveAspectRatio="none">
           <defs>
             <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
@@ -1195,6 +1208,40 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted)">
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Continuous concept space reasoning inside &lt;think&gt;"><input id="softThinkChk" type="checkbox"> Soft Thinking (F9)</label>
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Compiler/LSP in-turn KV rewind verification for generated code"><input id="verifyCodeChk" type="checkbox"> Verify Code (F6)</label>
+          </div>
+          <div style="display:grid;gap:6px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel2)">
+            <div style="font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)">Context &amp; Virtual KV</div>
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px">
+              <label style="font-size:11px;color:var(--muted);min-width:0">Context Window
+                <select id="ctxSizeSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="0">Auto</option>
+                  <option value="8192">8K</option>
+                  <option value="16384">16K</option>
+                  <option value="32768">32K</option>
+                  <option value="65536">64K</option>
+                  <option value="131072">128K</option>
+                  <option value="262144">256K</option>
+                  <option value="524288">512K</option>
+                  <option value="1048576">1M</option>
+                </select>
+              </label>
+              <label style="font-size:11px;color:var(--muted);min-width:0">Virtual KV
+                <select id="kvVirtualSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="auto">On (Auto)</option>
+                  <option value="on">On (Force)</option>
+                  <option value="off">Off</option>
+                </select>
+              </label>
+            </div>
+            <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">VKV Quant
+              <select id="kvVirtualQuantSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                <option value="hq4_0">HQ4_0</option>
+                <option value="q8_0">Q8_0</option>
+                <option value="asym">Asym Q8/Q4</option>
+              </select>
+            </label>
+            <button id="applyEngineCfgBtn" type="button" class="primary" style="display:none;width:100%;height:32px;box-sizing:border-box">Apply &amp; Reload</button>
+            <div id="engineCfgStatus" style="display:none;font-size:11px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
           </div>
           <div id="ctxHint" style="font-size:11px;color:var(--muted);line-height:1.4"></div>
           <label style="font-size:11.5px;color:var(--muted)">System Prompt
@@ -1668,6 +1715,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   let repPenUserEdited = false;
   let presPenUserEdited = false;
   let telemetryCtx = 0;
+  let telemetryVkvEnabled = false;
   let attachments = [];
   let arenaMode = false;
   let aborters = [];
@@ -1974,10 +2022,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const mv = parseInt($('maxTokInput').value, 10);
     if (ctx > 0 && Number.isFinite(mv) && mv > ctx) {
       el.style.color = 'var(--warn)';
-      el.textContent = `Server context is ${ctx} tok; Max Tok (${mv}) is capped to remaining context. Restart with --ctx-size for more.`;
+      el.textContent = `Server context is ${ctx} tok; Max Tok (${mv}) is capped to remaining context. Increase Context Window in Controls for more.`;
     } else if (ctx > 0) {
       el.style.color = 'var(--muted)';
-      el.textContent = `Context window: ${ctx} tok (prompt + output)`;
+      const ctxLbl = (ctx >= 1048576 && ctx % 1048576 === 0) ? ((ctx / 1048576) + 'M') : ((ctx >= 1024 && ctx % 1024 === 0) ? ((ctx / 1024) + 'K') : String(ctx));
+      el.textContent = `Context: ${ctxLbl} tok${telemetryVkvEnabled ? ' · NVMe-VKV active' : ' (prompt + output)'}`;
     } else {
       el.textContent = '';
     }
@@ -3418,7 +3467,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const ctx = getActiveCtx();
         const ctxLabel = ctx > 0 ? ' (' + ctx + ' tok)' : '';
 )HTML";
-    s += R"HTML(        note.textContent = 'Context window' + ctxLabel + ' reached during thinking: start a new chat, set Thinking Budget (e.g. 256 / 1024), or restart server with a larger --ctx-size.';
+    s += R"HTML(        note.textContent = 'Context window' + ctxLabel + ' reached during thinking: start a new chat, set Thinking Budget (e.g. 256 / 1024), or increase Context Window in Controls.';
       } else if (finishReason === 'length') {
         note.textContent = 'Max Tok reached during thinking: increase Max Tok or set Thinking Budget (e.g. 256 / 1024).';
       } else {
@@ -6784,10 +6833,138 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       updateFusionBar();
       updateCtxHint();
       syncModelSamplingDefaults();
+      refreshEngineConfig(false);
       setStatus('online', 'Online');
     } catch (_) {
       setStatus('offline', 'Offline');
     }
+  }
+
+  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0' };
+
+  function syncVkvQuantVisibility() {
+    const wrap = $('vkvQuantWrap');
+    const sel = $('kvVirtualSelect');
+    if (wrap && sel) wrap.style.display = (sel.value === 'off') ? 'none' : '';
+  }
+
+  function syncEngineCfgDirty() {
+    const btn = $('applyEngineCfgBtn');
+    const ctxSel = $('ctxSizeSelect');
+    const vkvSel = $('kvVirtualSelect');
+    const qSel = $('kvVirtualQuantSelect');
+    if (!btn || !ctxSel || !vkvSel || !qSel) return;
+    const ctxVal = parseInt(ctxSel.value || '0', 10) || 0;
+    const modeVal = vkvSel.value || 'auto';
+    const quantVal = qSel.value || 'hq4_0';
+    const dirty = (ctxVal !== savedEngineCfg.context_size) ||
+                  (modeVal !== savedEngineCfg.kv_virtual_mode) ||
+                  (modeVal !== 'off' && quantVal !== savedEngineCfg.kv_virtual_quant);
+    btn.style.display = dirty ? 'block' : 'none';
+  }
+
+  function ensureCtxOption(val) {
+    const sel = $('ctxSizeSelect');
+    if (!sel) return;
+    const s = String(Number(val || 0));
+    const existing = Array.from(sel.options).some(o => o.value === s);
+    if (!existing && Number(val) > 0) {
+      const opt = document.createElement('option');
+      opt.value = s;
+      opt.textContent = Number(val) >= 1024 ? (Math.round(Number(val) / 1024) + 'K') : s;
+      opt.dataset.custom = '1';
+      sel.appendChild(opt);
+    }
+  }
+
+  async function refreshEngineConfig(force) {
+    const ctxSel = $('ctxSizeSelect');
+    const vkvSel = $('kvVirtualSelect');
+    const qSel = $('kvVirtualQuantSelect');
+    if (!ctxSel || !vkvSel || !qSel) return;
+    if (!force && (document.activeElement === ctxSel || document.activeElement === vkvSel || document.activeElement === qSel)) {
+      return;
+    }
+    try {
+      const r = await fetch('/v1/engine/config', {headers: apiHeaders()});
+      if (!r.ok) return;
+      const cfg = await r.json();
+      const ctxNum = Number(cfg.context_size || 0);
+      const modeStr = (cfg.kv_virtual_mode === 'on' || cfg.kv_virtual_mode === 'off') ? cfg.kv_virtual_mode : 'auto';
+      const quantStr = (cfg.kv_virtual_quant === 'q8_0' || cfg.kv_virtual_quant === 'asym') ? cfg.kv_virtual_quant : 'hq4_0';
+      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr };
+      ensureCtxOption(ctxNum);
+      ctxSel.value = String(ctxNum);
+      vkvSel.value = modeStr;
+      qSel.value = quantStr;
+      telemetryVkvEnabled = !!cfg.vkv_enabled;
+      if (Number(cfg.active_n_ctx || 0) > 0) telemetryCtx = Number(cfg.active_n_ctx);
+      syncVkvQuantVisibility();
+      syncEngineCfgDirty();
+      updateCtxHint();
+    } catch (_) {}
+  }
+
+  if ($('ctxSizeSelect')) $('ctxSizeSelect').addEventListener('change', syncEngineCfgDirty);
+  if ($('kvVirtualSelect')) $('kvVirtualSelect').addEventListener('change', () => {
+    syncVkvQuantVisibility();
+    syncEngineCfgDirty();
+  });
+  if ($('kvVirtualQuantSelect')) $('kvVirtualQuantSelect').addEventListener('change', syncEngineCfgDirty);
+  if ($('applyEngineCfgBtn')) {
+    $('applyEngineCfgBtn').onclick = async () => {
+      const btn = $('applyEngineCfgBtn');
+      const st = $('engineCfgStatus');
+      const ctxVal = parseInt(($('ctxSizeSelect') && $('ctxSizeSelect').value) || '0', 10) || 0;
+      const modeVal = ($('kvVirtualSelect') && $('kvVirtualSelect').value) || 'auto';
+      const quantVal = ($('kvVirtualQuantSelect') && $('kvVirtualQuantSelect').value) || 'hq4_0';
+      btn.disabled = true;
+      btn.textContent = 'Applying…';
+      if (st) { st.style.display = 'block'; st.style.color = 'var(--muted)'; st.textContent = modelSelect.value ? 'Reloading model…' : 'Saving…'; }
+      try {
+        const r = await fetch('/v1/engine/config', {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            context_size: ctxVal,
+            kv_virtual_mode: modeVal,
+            kv_virtual_quant: quantVal,
+            reload: !!modelSelect.value,
+            model: modelSelect.value || ''
+          })
+        });
+        const raw = await r.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+        if (!r.ok) {
+          const msg = (data && data.error && data.error.message) ? data.error.message : (raw || ('HTTP ' + r.status));
+          if (st) { st.style.display = 'block'; st.style.color = 'var(--warn)'; st.textContent = 'Failed'; }
+          showToast('Engine config error: ' + msg, 'err');
+        } else {
+          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal };
+          telemetryCtx = Number((data && data.active_n_ctx) || ctxVal || telemetryCtx || 0);
+          telemetryVkvEnabled = !!(data && data.vkv_enabled);
+          syncEngineCfgDirty();
+          if (st) { st.style.display = 'block'; st.style.color = 'var(--ok)'; st.textContent = data && data.reloaded ? 'Reloaded' : 'Saved'; }
+          showToast('Context & Virtual KV settings applied.', 'ok');
+          await refreshModels();
+          await refreshEngineConfig(true);
+          await pollTelemetry();
+        }
+      } catch (e) {
+        if (st) { st.style.display = 'block'; st.style.color = 'var(--warn)'; st.textContent = 'Error'; }
+        showToast('Engine config error: ' + (e && e.message ? e.message : String(e)), 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Apply & Reload';
+        setTimeout(() => {
+          if (st && (st.textContent === 'Saved' || st.textContent === 'Reloaded')) {
+            st.textContent = '';
+            st.style.display = 'none';
+          }
+        }, 2400);
+      }
+    };
   }
 
   function setStatus(state, label) {
@@ -6848,6 +7025,22 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         }
       }
       telemetryCtx = Number(eng.n_ctx_per_slot || 0);
+      telemetryVkvEnabled = !!eng.vkv_enabled;
+      const vkvRow = $('vkvHudRow');
+      if (vkvRow) {
+        if (eng.vkv_enabled) {
+          const gpuMib = Number(eng.vkv_gpu_mib || 0);
+          const nvmeMib = Number(eng.vkv_nvme_mib || 0);
+          const nvmeStr = nvmeMib >= 1024 ? (nvmeMib / 1024).toFixed(2) + ' GiB' : nvmeMib.toFixed(1) + ' MiB';
+          const coldBlk = Number(eng.vkv_cold_blocks || 0);
+          if ($('vkvHudBlocks')) $('vkvHudBlocks').textContent = `${coldBlk.toLocaleString()} blk`;
+          if ($('vkvHudGpu')) $('vkvHudGpu').textContent = `GPU ${gpuMib.toFixed(1)} MiB`;
+          if ($('vkvHudNvme')) $('vkvHudNvme').textContent = `NVMe ${nvmeStr}`;
+          vkvRow.style.display = 'flex';
+        } else {
+          vkvRow.style.display = 'none';
+        }
+      }
       updateCtxHint();
       function fmtPrefillMs(ms) {
         const v = Number(ms || 0);
@@ -7212,6 +7405,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       detachLocalStreamReaders();
       loadThreads();
       refreshModels();
+      refreshEngineConfig(true);
       serverToolsReady = refreshServerTools();
       pollTelemetry();
     }
@@ -7309,6 +7503,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   loadThreads();
   updateToolsHud();
   refreshModels();
+  refreshEngineConfig(true);
   fetch('/v1/setup/status', {headers: apiHeaders()})
     .then(r => r.ok ? r.json() : null)
     .then(st => { if (st && !st.setup_completed && Number(st.model_count || 0) === 0) openSetupWizard(1); })

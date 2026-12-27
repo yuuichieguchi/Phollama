@@ -64,6 +64,10 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     eo.moe_cache_aware = (base_opts.moe_cache_aware != def.moe_cache_aware);
     eo.moe_cache_cpu_share = (base_opts.moe_cache_cpu_share != def.moe_cache_cpu_share);
     eo.tensor_buft_overrides = (base_opts.tensor_buft_overrides != def.tensor_buft_overrides);
+    eo.kv_virtual_mode = (base_opts.kv_virtual_mode != def.kv_virtual_mode);
+    eo.kv_virtual_quant = (base_opts.kv_virtual_quant != def.kv_virtual_quant);
+    eo.kv_virtual_hot_tokens = (base_opts.kv_virtual_hot_tokens != def.kv_virtual_hot_tokens);
+    eo.kv_virtual_max_mib = (base_opts.kv_virtual_max_mib != def.kv_virtual_max_mib);
 
     const ModelFormat fmt = detect_model_format(path);
     const bool is_st = (fmt == ModelFormat::SafeTensors) ||
@@ -96,7 +100,10 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     }
     auto tr = apply_smart_load_defaults(opts, eo, fmt, is_st, meta.weight_bytes, total_ram, meta.architecture, hints);
     if (registered_count >= 2 && !eo.context_size && opts.context_size == 0) {
-        opts.context_size = 4096u;
+        const bool vkv_off = (opts.kv_virtual_mode == "off" || opts.kv_virtual_mode == "0" || opts.kv_virtual_mode == "false");
+        if (!(meta.architecture == "qwen4exp" && !vkv_off)) {
+            opts.context_size = 4096u;
+        }
     }
     if (tr.applied && opts.verbose) {
         std::cerr << tr.summary << "\n";
@@ -603,6 +610,38 @@ void ModelRegistry::request_shutdown_all() {
     for (const auto& eng : active) {
         eng->request_shutdown();
     }
+}
+
+EngineLoadOptions ModelRegistry::default_load_options_copy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return default_opts_;
+}
+
+std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
+    uint32_t context_size,
+    const std::string& kv_virtual_mode,
+    const std::string& kv_virtual_quant,
+    uint32_t kv_virtual_hot_tokens,
+    size_t kv_virtual_max_mib) {
+    // Lock ordering invariant: always lock load_mutex_ before mutex_ (matches acquire()).
+    std::lock_guard<std::mutex> load_lock(load_mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    default_opts_.context_size = context_size;
+    default_opts_.kv_virtual_mode = kv_virtual_mode;
+    default_opts_.kv_virtual_quant = kv_virtual_quant;
+    default_opts_.kv_virtual_hot_tokens = kv_virtual_hot_tokens;
+    default_opts_.kv_virtual_max_mib = kv_virtual_max_mib;
+
+    std::vector<std::string> unloaded;
+    for (auto& e : entries_) {
+        if (!e.evictable) continue;
+        if (e.engine) {
+            unloaded.push_back(e.id);
+            e.engine.reset();
+        }
+        e.smart_defaults_applied = false;
+    }
+    return unloaded;
 }
 
 } // namespace phollama

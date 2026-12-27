@@ -127,6 +127,10 @@ struct ExplicitEngineOptions {
     bool moe_cache_aware = false;
     bool moe_cache_cpu_share = false;
     bool tensor_buft_overrides = false;
+    bool kv_virtual_mode = false;
+    bool kv_virtual_quant = false;
+    bool kv_virtual_hot_tokens = false;
+    bool kv_virtual_max_mib = false;
 };
 
 struct SmartLoadTuneResult {

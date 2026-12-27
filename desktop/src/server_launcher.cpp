@@ -382,21 +382,35 @@ int ServerLauncher::run_smoke_test() {
         launcher.stop();
         return 3;
     }
-    int st_ui = 0;
-    std::string body_ui;
-    if (!http_get_local(launcher.port(), "/", st_ui, body_ui, 3000) ||
-        st_ui != 200 || body_ui.find("setupWizardModal") == std::string::npos) {
-        std::cerr << "[smoke-test] FAIL: Web UI missing setupWizardModal (status=" << st_ui << ")\n";
+    int st_cfg = 0;
+    std::string body_cfg;
+    if (!http_get_local(launcher.port(), "/v1/engine/config", st_cfg, body_cfg, 3000) ||
+        st_cfg != 200 || body_cfg.find("\"kv_virtual_mode\"") == std::string::npos) {
+        std::cerr << "[smoke-test] FAIL: /v1/engine/config status=" << st_cfg << " body=" << body_cfg << "\n";
         launcher.stop();
         return 4;
     }
+    int st_ui = 0;
+    std::string body_ui;
+    if (!http_get_local(launcher.port(), "/", st_ui, body_ui, 3000) ||
+        st_ui != 200 ||
+        body_ui.find("setupWizardModal") == std::string::npos ||
+        body_ui.find("ctxSizeSelect") == std::string::npos ||
+        body_ui.find("kvVirtualSelect") == std::string::npos ||
+        body_ui.find("kvVirtualQuantSelect") == std::string::npos ||
+        body_ui.find("applyEngineCfgBtn") == std::string::npos ||
+        body_ui.find("vkvHudRow") == std::string::npos) {
+        std::cerr << "[smoke-test] FAIL: Web UI missing expected controls (status=" << st_ui << ")\n";
+        launcher.stop();
+        return 5;
+    }
     std::cout << "[smoke-test] PASS: binary=" << launcher.binary_path()
               << " port=" << launcher.port()
-              << " health=200 setup=200 ui=200\n";
+              << " health=200 setup=200 engine_cfg=200 ui=200\n";
     launcher.stop();
     if (launcher.is_running()) {
         std::cerr << "[smoke-test] FAIL: backend still running after stop()\n";
-        return 5;
+        return 6;
     }
     return 0;
 }

@@ -213,6 +213,7 @@ private:
     std::string get_active_models_dir() const;
     void set_active_models_dir(const std::string& dir) const;
     JsonValue build_setup_status_json() const;
+    JsonValue build_engine_config_json() const;
 
     std::unique_ptr<ModelRegistry> owned_registry_;
     ModelRegistry& registry_;

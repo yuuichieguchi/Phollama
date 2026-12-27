@@ -15961,7 +15961,7 @@ int main(int argc, char** argv) {
         std::cout << "  [DiskKvDFlashFooterRoundTrip] PASS\n";
     }
 
-    // [SmartLoadAgentContext] Hybrid sparse-KV models get 32K default ctx and unstarved MoE cache
+    // [SmartLoadAgentContext] qwen4exp gets 128K default ctx under NVMe-VKV auto (32K when off) and unstarved MoE cache
     {
         constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
         phollama::ExplicitEngineOptions no_exp{};
@@ -15970,9 +15970,15 @@ int main(int argc, char** argv) {
         auto tr16 = phollama::apply_smart_load_defaults(
             lo16, no_exp, phollama::ModelFormat::Gguf, false, 24ULL * kGiB, 16ULL * kGiB, "qwen4exp", h16);
         CHECK(tr16.applied);
-        CHECK(lo16.context_size == 32768u);
+        CHECK(lo16.context_size == 131072u);
         CHECK(lo16.cpu_moe);
         CHECK(lo16.moe_cache_mib >= 4096u);
+
+        phollama::EngineLoadOptions lo16_off;
+        lo16_off.kv_virtual_mode = "off";
+        (void)phollama::apply_smart_load_defaults(
+            lo16_off, no_exp, phollama::ModelFormat::Gguf, false, 24ULL * kGiB, 16ULL * kGiB, "qwen4exp", h16);
+        CHECK(lo16_off.context_size == 32768u);
 
         phollama::EngineLoadOptions lo32;
         lo32.hyper_fast = true;
@@ -15981,7 +15987,7 @@ int main(int argc, char** argv) {
         phollama::SmartLoadModelHints h32{true, true, true, 22ULL * kGiB, 25ULL * kGiB, 19ULL * kGiB};
         (void)phollama::apply_smart_load_defaults(
             lo32, hf_exp, phollama::ModelFormat::Gguf, false, 44ULL * kGiB, 32ULL * kGiB, "qwen4exp", h32);
-        CHECK(lo32.context_size == 32768u);
+        CHECK(lo32.context_size == 131072u);
 
         // Compare hybrid 24 KiB/tok vs full-attn 128 KiB/tok cache sizing with explicit 32K ctx
         phollama::EngineLoadOptions lo_hyb, lo_full;
@@ -16003,7 +16009,7 @@ int main(int argc, char** argv) {
             lo_ora16, no_exp, phollama::ModelFormat::Gguf, false, 22ULL * kGiB, 16ULL * kGiB, "qwen4exp", h_ora16);
         CHECK(lo_ora16.cpu_moe);
         CHECK(lo_ora16.lazy_mode == "on");
-        CHECK(lo_ora16.context_size == 32768u);
+        CHECK(lo_ora16.context_size == 131072u);
         CHECK(lo_ora16.moe_cache_mib >= 4096u);
 
         phollama::EngineLoadOptions lo_ora32;
@@ -16012,7 +16018,7 @@ int main(int argc, char** argv) {
             lo_ora32, no_exp, phollama::ModelFormat::Gguf, false, 22ULL * kGiB, 32ULL * kGiB, "qwen4exp", h_ora32);
         CHECK(!lo_ora32.cpu_moe);
         CHECK(lo_ora32.lazy_mode == "on");
-        CHECK(lo_ora32.context_size == 32768u);
+        CHECK(lo_ora32.context_size == 131072u);
         CHECK(lo_ora32.n_parallel == 1u);
         CHECK(lo_ora32.cache_type_k == "q8_0");
         std::cout << "  [SmartLoadAgentContext] PASS\n";
