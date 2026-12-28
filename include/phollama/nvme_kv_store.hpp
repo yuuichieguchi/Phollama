@@ -231,6 +231,25 @@ private:
 
 class VkvWorkerPool;
 
+// Row-major GEMM C[M, N] = A[M, K] * B[N, K]^T using portable SIMD microkernels
+// (runtime-dispatched AVX2+FMA on x86_64, NEON on ARM64, scalar fallback).
+// Parallelizes across (M, N) tiles when pool is non-null and work exceeds threshold.
+void vkv_sgemm_nt(uint32_t M,
+                  size_t N,
+                  size_t K,
+                  const float* A,
+                  const float* B,
+                  float* C,
+                  VkvWorkerPool* pool = nullptr);
+
+// Multi-threaded entry point using an internal VkvWorkerPool (for standalone verification).
+void vkv_sgemm_nt_parallel(uint32_t M,
+                           size_t N,
+                           size_t K,
+                           const float* A,
+                           const float* B,
+                           float* C);
+
 // Cross-platform 4 KiB-aligned Direct-I/O NVMe Block KV Store ("PHVK0001").
 // Uses macOS F_NOCACHE + GCD, Linux O_DIRECT + static io_uring, and Windows
 // FILE_FLAG_NO_BUFFERING + FILE_FLAG_OVERLAPPED async QD=16 reads on .kvblk

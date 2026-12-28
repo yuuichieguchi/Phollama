@@ -791,6 +791,122 @@ int main() {
                   << "ms, projected 1M QSA prefill=" << proj_1m_s << "s\n";
     }
 
+    // 8. vkv_sgemm_nt parity, non-multiple tails, guard padding, K=0, and parallel tile splits.
+    {
+        auto sgemm_nt_ref = [](uint32_t M, size_t N, size_t K,
+                               const float* A, const float* B, float* C) {
+            for (uint32_t m = 0; m < M; ++m) {
+                const float* ar = A + static_cast<size_t>(m) * K;
+                float* cr = C + static_cast<size_t>(m) * N;
+                for (size_t n = 0; n < N; ++n) {
+                    const float* br = B + n * K;
+                    double acc = 0.0;
+                    for (size_t k = 0; k < K; ++k) {
+                        acc += static_cast<double>(ar[k]) * static_cast<double>(br[k]);
+                    }
+                    cr[n] = static_cast<float>(acc);
+                }
+            }
+        };
+
+        auto fill_inputs = [](uint32_t M, size_t N, size_t K,
+                              std::vector<float>& A, std::vector<float>& B, uint32_t seed) {
+            A.resize(static_cast<size_t>(M) * K);
+            B.resize(N * K);
+            for (size_t i = 0; i < A.size(); ++i) {
+                A[i] = std::sin(static_cast<float>(i + seed) * 0.137f) * 1.3f;
+            }
+            for (size_t i = 0; i < B.size(); ++i) {
+                B[i] = std::cos(static_cast<float>(i + seed * 3u + 1u) * 0.091f) * 0.9f;
+            }
+        };
+
+        constexpr size_t kPad = 32u;
+        constexpr float kCanary = 12345.5f;
+        float global_max_err = 0.0f;
+        size_t cases_run = 0;
+
+        auto run_case = [&](uint32_t M, size_t N, size_t K, bool parallel, uint32_t seed) {
+            std::vector<float> A, B;
+            fill_inputs(M, N, K, A, B, seed);
+            std::vector<float> ref(static_cast<size_t>(M) * N, -777.0f);
+            std::vector<float> got(static_cast<size_t>(M) * N + 2u * kPad, kCanary);
+            std::fill(got.begin() + static_cast<std::ptrdiff_t>(kPad),
+                      got.end() - static_cast<std::ptrdiff_t>(kPad), -999.0f);
+            sgemm_nt_ref(M, N, K, A.data(), B.data(), ref.data());
+            if (parallel) {
+                phollama::vkv_sgemm_nt_parallel(M, N, K, A.data(), B.data(), got.data() + kPad);
+            } else {
+                phollama::vkv_sgemm_nt(M, N, K, A.data(), B.data(), got.data() + kPad);
+            }
+            for (size_t p = 0; p < kPad; ++p) {
+                CHECK(got[p] == kCanary);
+                CHECK(got[kPad + static_cast<size_t>(M) * N + p] == kCanary);
+            }
+            float max_err = 0.0f;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const float err = std::fabs(got[kPad + i] - ref[i]);
+                if (err > max_err) max_err = err;
+            }
+            if (max_err >= 1e-4f) {
+                std::cerr << "vkv_sgemm_nt mismatch: M=" << M << " N=" << N << " K=" << K
+                          << " parallel=" << parallel << " max_err=" << max_err << "\n";
+                CHECK(max_err < 1e-4f);
+            }
+            if (max_err > global_max_err) global_max_err = max_err;
+            ++cases_run;
+        };
+
+        // 8a. K = 0 zero-fill check with guard padding.
+        {
+            const uint32_t M = 7u;
+            const size_t N = 19u;
+            std::vector<float> got(static_cast<size_t>(M) * N + 2u * kPad, kCanary);
+            std::fill(got.begin() + static_cast<std::ptrdiff_t>(kPad),
+                      got.end() - static_cast<std::ptrdiff_t>(kPad), 42.0f);
+            phollama::vkv_sgemm_nt(M, N, 0u, nullptr, nullptr, got.data() + kPad);
+            for (size_t p = 0; p < kPad; ++p) {
+                CHECK(got[p] == kCanary);
+                CHECK(got[kPad + static_cast<size_t>(M) * N + p] == kCanary);
+            }
+            for (size_t i = 0; i < static_cast<size_t>(M) * N; ++i) {
+                CHECK(got[kPad + i] == 0.0f);
+            }
+            ++cases_run;
+        }
+
+        // 8b. Single-threaded non-multiple edge grid across M, N, K.
+        const uint32_t kMs[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 11u, 17u, 19u};
+        const size_t kNs[] = {1u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 33u, 65u, 129u};
+        const size_t kKs[] = {1u, 3u, 4u, 7u, 8u, 13u, 16u, 64u, 128u, 130u, 256u, 260u, 300u};
+        uint32_t seed = 1u;
+        for (uint32_t M : kMs) {
+            for (size_t N : kNs) {
+                // Pair representative K values so full edge matrix stays fast while covering every tail.
+                run_case(M, N, kKs[seed % 13u], false, seed);
+                ++seed;
+            }
+        }
+        // Explicitly test every K against key M/N tail shapes (including K > KC=256 and N > NC=128).
+        for (size_t K : kKs) {
+            run_case(17u, 129u, K, false, seed++);
+            run_case(6u, 16u, K, false, seed++);
+            run_case(5u, 15u, K, false, seed++);
+            run_case(3u, 33u, K, false, seed++);
+            run_case(1u, 7u, K, false, seed++);
+        }
+
+        // 8c. Multi-threaded tile split parity.
+        run_case(131u, 259u, 130u, true, 1001u);
+        run_case(305u, 33u, 130u, true, 1002u);
+        run_case(17u, 515u, 261u, true, 1003u);
+        run_case(256u, 1024u, 128u, true, 1004u);
+        run_case(3u, 517u, 131u, true, 1005u);
+
+        std::cout << "  [VkvSgemmNtParity] PASS (cases=" << cases_run
+                  << ", max_err=" << global_max_err << ")\n";
+    }
+
     fs::remove_all(base, ec);
     std::cout << "[test_nvme_vkv] ALL PASS\n";
     return 0;
