@@ -848,6 +848,11 @@ void apply_cli_smart_tuning(const std::string& model_path,
     uint64_t total_ram = 0;
     phollama::query_system_ram_bytes(avail_ram, total_ram);
     hints.avail_ram_bytes = avail_ram;
+    const auto gpu_mem = phollama::query_discrete_gpu_memory(&lopts);
+    if (gpu_mem.has_discrete_gpu) {
+        hints.discrete_gpu_vram_total_bytes = gpu_mem.total_vram_bytes;
+        hints.discrete_gpu_vram_free_bytes = gpu_mem.free_vram_bytes;
+    }
 
     auto res = phollama::apply_smart_load_defaults(
         lopts, explicit_opts, fmt, is_safetensors_origin, weight_bytes, total_ram, probed_arch, hints);

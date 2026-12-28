@@ -78,6 +78,11 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     SmartLoadModelHints hints;
     hints.has_moe_info = true;
     hints.avail_ram_bytes = avail_ram;
+    const DiscreteGpuMemoryInfo gpu_mem = query_discrete_gpu_memory(&opts);
+    if (gpu_mem.has_discrete_gpu) {
+        hints.discrete_gpu_vram_total_bytes = gpu_mem.total_vram_bytes;
+        hints.discrete_gpu_vram_free_bytes = gpu_mem.free_vram_bytes;
+    }
     if (auto it = meta.extra_details.find("is_moe"); it != meta.extra_details.end()) {
         hints.is_moe = it->second.as_bool(false);
     }

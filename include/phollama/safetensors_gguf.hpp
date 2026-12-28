@@ -141,6 +141,21 @@ struct SmartLoadTuneResult {
 
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out);
 
+bool parse_proc_meminfo_bytes(std::string_view meminfo_text,
+                              uint64_t& avail_ram_out,
+                              uint64_t& total_ram_out);
+
+struct DiscreteGpuMemoryInfo {
+    bool has_discrete_gpu = false;
+    uint32_t device_count = 0;
+    uint64_t total_vram_bytes = 0;
+    uint64_t free_vram_bytes = 0;
+    std::string primary_device_name;
+    std::string primary_backend_name;
+};
+
+DiscreteGpuMemoryInfo query_discrete_gpu_memory(const EngineLoadOptions* opts = nullptr);
+
 using LoadProgressSinkFn = std::function<void(std::string_view stage, double progress)>;
 
 class ScopedLoadProgressSink {
@@ -163,6 +178,8 @@ struct SmartLoadModelHints {
     uint64_t avail_ram_bytes = 0;
     uint64_t moe_weight_bytes = 0;
     uint64_t kv_q8_bytes_per_token = 0;
+    uint64_t discrete_gpu_vram_total_bytes = 0;
+    uint64_t discrete_gpu_vram_free_bytes = 0;
 };
 
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,

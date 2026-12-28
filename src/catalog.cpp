@@ -1,5 +1,6 @@
 #include "phollama/catalog.hpp"
 #include "phollama/engine.hpp"
+#include "phollama/safetensors_gguf.hpp"
 #include "phollama/storage_config.hpp"
 
 #include <algorithm>
@@ -255,6 +256,36 @@ HardwareProfile detect_hardware(const std::string& models_dir) {
 #else
   hw.os_name = "Unknown";
   hw.cpu_brand = "Generic CPU";
+#endif
+
+#if !defined(__APPLE__)
+#if defined(__linux__)
+  const bool should_probe_discrete_gpu =
+      !hw.is_unified_memory && (hw.has_cuda || hw.has_hip || hw.has_sycl || hw.has_vulkan);
+#else
+  const bool should_probe_discrete_gpu = !hw.is_unified_memory;
+#endif
+  if (should_probe_discrete_gpu) {
+    const DiscreteGpuMemoryInfo gpu_mem = query_discrete_gpu_memory();
+    if (gpu_mem.has_discrete_gpu) {
+      hw.gpu_vram_bytes = gpu_mem.total_vram_bytes;
+      if (!gpu_mem.primary_device_name.empty() &&
+          (hw.gpu_name.empty() || hw.gpu_name == "NVIDIA CUDA GPU" ||
+           hw.gpu_name == "AMD ROCm/HIP GPU" || hw.gpu_name == "Vulkan/DRM GPU")) {
+        hw.gpu_name = gpu_mem.primary_device_name;
+      }
+      const std::string bname = to_lower_ascii(gpu_mem.primary_backend_name);
+      if (bname.rfind("cuda", 0) == 0) {
+        hw.has_cuda = true;
+      } else if (bname.rfind("rocm", 0) == 0 || bname.rfind("hip", 0) == 0) {
+        hw.has_hip = true;
+      } else if (bname.rfind("vulkan", 0) == 0) {
+        hw.has_vulkan = true;
+      } else if (bname.rfind("sycl", 0) == 0) {
+        hw.has_sycl = true;
+      }
+    }
+  }
 #endif
 
   std::error_code ec;

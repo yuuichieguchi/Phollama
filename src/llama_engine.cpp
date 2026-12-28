@@ -66,6 +66,7 @@ namespace {
 
 std::atomic<bool> g_llama_verbose{false};
 std::atomic<bool> g_gpu_backend_unavailable{false};
+std::atomic<int> g_quiet_gpu_probe_depth{0};
 std::once_flag g_llama_backend_once;
 
 constexpr const char* kMoeExpsRegex = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
@@ -81,6 +82,9 @@ bool is_quiet_log() {
 void phollama_llama_log_cb(enum ggml_log_level level, const char* text, void* /*user_data*/) {
     if (!text) return;
     const bool verbose = g_llama_verbose.load(std::memory_order_relaxed);
+    if (!verbose && g_quiet_gpu_probe_depth.load(std::memory_order_relaxed) > 0) {
+        return;
+    }
     if (!verbose) {
         if (std::strstr(text, "failed to create command queue") != nullptr) {
             g_gpu_backend_unavailable.store(true, std::memory_order_relaxed);
@@ -14588,6 +14592,152 @@ PerplexityEvalResult LlamaEngine::evaluate_perplexity(
     return res;
 }
 
+DiscreteGpuMemoryInfo query_discrete_gpu_memory(const EngineLoadOptions* opts) {
+    DiscreteGpuMemoryInfo info;
+#if defined(__APPLE__)
+    // Apple Silicon Metal is UMA and reports GGML_BACKEND_DEVICE_TYPE_GPU.
+    (void)opts;
+    return info;
+#else
+    if (opts && opts->n_gpu_layers == 0) {
+        return info;
+    }
+    if (g_gpu_backend_unavailable.load(std::memory_order_relaxed)) {
+        return info;
+    }
+    auto set_env_default = [](const char* key, const char* val) {
+        if (std::getenv(key) == nullptr) {
+#ifdef _WIN32
+            _putenv_s(key, val);
+#else
+            ::setenv(key, val, 0);
+#endif
+        }
+    };
+    if (opts && opts->enable_peer_device) {
+        set_env_default("PHOLLAMA_PEER_DEVICE", "1");
+        set_env_default("GGML_CUDA_P2P", "1");
+    }
+    struct QuietGpuProbeGuard {
+        bool active = false;
+        explicit QuietGpuProbeGuard(bool enable) : active(enable) {
+            if (active) g_quiet_gpu_probe_depth.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~QuietGpuProbeGuard() {
+            if (active) g_quiet_gpu_probe_depth.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } quiet_probe_guard(!opts || !opts->verbose);
+    ensure_llama_backend(opts ? opts->verbose : false);
+
+    bool cuda_uma_env = false;
+    if (const char* env = std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY"); env && env[0] != '\0') {
+        const std::string low = ascii_lower(env);
+        if (low != "0" && low != "false" && low != "off" && low != "no") {
+            cuda_uma_env = true;
+        }
+    }
+
+    bool linux_apu_uma = false;
+#if defined(__linux__)
+    {
+        std::ifstream cpuinfo("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(cpuinfo, line)) {
+            if (line.rfind("model name", 0) == 0) {
+                const std::string low = ascii_lower(line);
+                if (low.find("ryzen ai max") != std::string::npos ||
+                    low.find("strix halo") != std::string::npos) {
+                    linux_apu_uma = true;
+                }
+                break;
+            }
+        }
+    }
+#endif
+
+    std::vector<ggml_backend_dev_t> discrete_gpus;
+    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        const char* raw_name = ggml_backend_dev_name(dev);
+        const char* raw_desc = ggml_backend_dev_description(dev);
+        const std::string dname = ascii_lower(raw_name ? raw_name : "");
+        const std::string ddesc = ascii_lower(raw_desc ? raw_desc : "");
+        const bool is_cuda = (dname.rfind("cuda", 0) == 0);
+        const bool is_rocm_hip = (dname.rfind("rocm", 0) == 0 || dname.rfind("hip", 0) == 0);
+        const bool is_vulkan = (dname.rfind("vulkan", 0) == 0);
+        if (cuda_uma_env && (is_cuda || is_rocm_hip)) {
+            continue;
+        }
+        if (linux_apu_uma && !is_cuda && (is_rocm_hip || is_vulkan) &&
+            (ddesc.find("radeon") != std::string::npos || ddesc.find("amd") != std::string::npos)) {
+            continue;
+        }
+        discrete_gpus.push_back(dev);
+    }
+    if (discrete_gpus.empty()) {
+        return info;
+    }
+
+    std::vector<ggml_backend_dev_t> selected_gpus;
+    if (opts != nullptr) {
+        const GpuRolePlan plan = resolve_gpu_role_assignment(
+            opts->prefill_gpu, opts->decode_gpu, opts->main_gpu,
+            opts->gpu_indices, static_cast<int32_t>(discrete_gpus.size()));
+        if (plan.disaggregated && plan.decode_gpu >= 0 &&
+            static_cast<size_t>(plan.decode_gpu) < discrete_gpus.size()) {
+            selected_gpus.push_back(discrete_gpus[static_cast<size_t>(plan.decode_gpu)]);
+        } else if (!opts->gpu_indices.empty()) {
+            std::vector<bool> seen(discrete_gpus.size(), false);
+            for (int32_t idx : opts->gpu_indices) {
+                if (idx >= 0 && static_cast<size_t>(idx) < discrete_gpus.size() &&
+                    !seen[static_cast<size_t>(idx)]) {
+                    seen[static_cast<size_t>(idx)] = true;
+                    selected_gpus.push_back(discrete_gpus[static_cast<size_t>(idx)]);
+                }
+            }
+        } else if (opts->split_mode == "none") {
+            const int32_t m = (plan.effective_main_gpu >= 0 &&
+                               static_cast<size_t>(plan.effective_main_gpu) < discrete_gpus.size())
+                                  ? plan.effective_main_gpu
+                                  : 0;
+            selected_gpus.push_back(discrete_gpus[static_cast<size_t>(m)]);
+        } else {
+            selected_gpus = discrete_gpus;
+        }
+    } else {
+        selected_gpus = discrete_gpus;
+    }
+
+    for (ggml_backend_dev_t dev : selected_gpus) {
+        size_t free_b = 0;
+        size_t total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        if (total_b == 0) {
+            continue;
+        }
+        if (free_b > total_b) {
+            free_b = total_b;
+        }
+        if (info.device_count == 0) {
+            const char* raw_name = ggml_backend_dev_name(dev);
+            const char* raw_desc = ggml_backend_dev_description(dev);
+            info.primary_backend_name = (raw_name && raw_name[0] != '\0') ? raw_name : "";
+            info.primary_device_name = (raw_desc && raw_desc[0] != '\0')
+                                           ? raw_desc
+                                           : info.primary_backend_name;
+        }
+        info.total_vram_bytes += static_cast<uint64_t>(total_b);
+        info.free_vram_bytes += static_cast<uint64_t>(free_b);
+        ++info.device_count;
+    }
+    info.has_discrete_gpu = (info.total_vram_bytes > 0);
+    return info;
+#endif
+}
+
 #else
 
 LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions& opts)
@@ -14634,6 +14784,10 @@ ImatrixCollectResult LlamaEngine::collect_imatrix_to_gguf(
 PerplexityEvalResult LlamaEngine::evaluate_perplexity(
     const std::string&, int32_t, int32_t, const std::string&, const std::string&) const {
     throw std::runtime_error("Phollama ppl requires llama.cpp backend");
+}
+
+DiscreteGpuMemoryInfo query_discrete_gpu_memory(const EngineLoadOptions*) {
+    return {};
 }
 
 #endif

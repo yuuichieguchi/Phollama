@@ -155,9 +155,15 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     if (opts.moe_cache_mib > 0) {
         plan.estimated_moe_cache_bytes = static_cast<uint64_t>(opts.moe_cache_mib) * 1024ULL * 1024ULL;
     } else if (plan.is_moe && opts.cpu_moe) {
-        plan.estimated_moe_cache_bytes = std::min<uint64_t>(
-            4ULL * 1024 * 1024 * 1024,
-            hw.total_ram_bytes / 8);
+        if (!hw.is_unified_memory && hw.gpu_vram_bytes > 0) {
+            plan.estimated_moe_cache_bytes = std::min<uint64_t>(
+                4ULL * 1024 * 1024 * 1024,
+                hw.gpu_vram_bytes / 4);
+        } else {
+            plan.estimated_moe_cache_bytes = std::min<uint64_t>(
+                4ULL * 1024 * 1024 * 1024,
+                hw.total_ram_bytes / 8);
+        }
     }
 
     // For very large SSD-streamed MoE models (>64 GiB), active RAM is capped to working set + cache.
@@ -170,9 +176,13 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     plan.estimated_total_mem_bytes =
         plan.estimated_active_ram_bytes + plan.estimated_kv_bytes + (512ULL << 20);
 
-    if (hw.total_ram_bytes == 0 || plan.estimated_total_mem_bytes <= (hw.total_ram_bytes * 7) / 10) {
+    const uint64_t fit_capacity_bytes =
+        (!hw.is_unified_memory && !opts.cpu_moe && hw.gpu_vram_bytes > hw.total_ram_bytes)
+            ? hw.gpu_vram_bytes
+            : hw.total_ram_bytes;
+    if (fit_capacity_bytes == 0 || plan.estimated_total_mem_bytes <= (fit_capacity_bytes * 7) / 10) {
         plan.fit = FitLevel::Optimal;
-    } else if (plan.estimated_total_mem_bytes <= (hw.total_ram_bytes * 92) / 100) {
+    } else if (plan.estimated_total_mem_bytes <= (fit_capacity_bytes * 92) / 100) {
         plan.fit = FitLevel::Tight;
         plan.warnings.push_back("Memory footprint is tight; consider --tier compact or quantized KV cache.");
     } else {

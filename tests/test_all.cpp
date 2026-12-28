@@ -16024,6 +16024,243 @@ int main(int argc, char** argv) {
         std::cout << "  [SmartLoadAgentContext] PASS\n";
     }
 
+    // [SmartLoadDiscreteGpuAndMeminfo] Discrete GPU VRAM fit/overflow, /proc/meminfo MemAvailable, host RAM query
+    {
+        constexpr uint64_t kKiB = 1024ULL;
+        constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+        // 1. parse_proc_meminfo_bytes prefers MemAvailable over MemFree
+        {
+            const std::string text =
+                "MemTotal:       32849920 kB\n"
+                "MemFree:         1048576 kB\n"
+                "MemAvailable:   29360128 kB\n"
+                "Buffers:          524288 kB\n"
+                "Cached:         20971520 kB\n";
+            uint64_t avail = 0, total = 0;
+            CHECK(phollama::parse_proc_meminfo_bytes(text, avail, total));
+            CHECK(total == 32849920ULL * kKiB);
+            CHECK(avail == 29360128ULL * kKiB);
+        }
+        // 2. Legacy /proc/meminfo without MemAvailable falls back to MemFree + Buffers + Cached + SReclaimable clamped to MemTotal
+        {
+            const std::string text =
+                "MemTotal:       16777216 kB\r\n"
+                "MemFree:         2097152 kB\r\n"
+                "Buffers:         1048576 kB\r\n"
+                "Cached:         12582912 kB\r\n"
+                "SReclaimable:    2097152 kB\r\n";
+            uint64_t avail = 0, total = 0;
+            CHECK(phollama::parse_proc_meminfo_bytes(text, avail, total));
+            CHECK(total == 16777216ULL * kKiB);
+            CHECK(avail == 16777216ULL * kKiB);
+        }
+        // 3. Host query_system_ram_bytes sanity check
+        {
+            uint64_t avail = 0, total = 0;
+            phollama::query_system_ram_bytes(avail, total);
+            CHECK(total > 0 && avail > 0 && avail <= total);
+        }
+
+        const phollama::ExplicitEngineOptions no_exp{};
+        const uint64_t w_19_8g = (198ULL * kGiB) / 10ULL;
+        const uint64_t l4_total = (225ULL * kGiB) / 10ULL;
+        const uint64_t l4_free = 22ULL * kGiB;
+
+        // 4. L4 24 GB + 32 GiB RAM (even with low 2 GiB avail RAM) + 19.8 GiB MoE GGUF -> stays on GPU
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 2ULL * kGiB;
+            h.moe_weight_bytes = (175ULL * kGiB) / 10ULL;
+            h.kv_q8_bytes_per_token = 11264ULL;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, w_19_8g, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(!lo.cpu_moe);
+            CHECK(lo.moe_cache_mib == 0u);
+            CHECK(lo.cache_type_k == "q8_0");
+            CHECK(lo.cache_type_v == "q8_0");
+            CHECK(lo.n_parallel == 1u);
+            CHECK(lo.n_batch == 512u);
+            CHECK(lo.context_size == 32768u);
+            CHECK(tr.summary.find("VRAM") != std::string::npos);
+        }
+
+        // 5. Tight 24 GB L4 (21.5 GiB free) + 20.0 GiB MoE GGUF (no kv_q8 hint -> 24 KiB/tok) -> steps down ctx, stays on GPU
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 2ULL * kGiB;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = (215ULL * kGiB) / 10ULL;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, 20ULL * kGiB, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(!lo.cpu_moe);
+            CHECK(lo.context_size < 32768u && lo.context_size >= 4096u);
+        }
+
+        // 6. 24 GB L4 + 16 GiB RAM + 19.8 GiB MoE GGUF -> stays on GPU even though model > host RAM
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 12ULL * kGiB;
+            h.kv_q8_bytes_per_token = 11264ULL;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, w_19_8g, 16ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(!lo.cpu_moe);
+        }
+
+        // 7. 12 GB GPU (11.5 GiB free) + 32 GiB RAM + 19.8 GiB MoE GGUF -> auto --cpu-moe, cache sized to VRAM
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 28ULL * kGiB;
+            h.moe_weight_bytes = (175ULL * kGiB) / 10ULL;
+            h.discrete_gpu_vram_total_bytes = 12ULL * kGiB;
+            h.discrete_gpu_vram_free_bytes = (115ULL * kGiB) / 10ULL;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, w_19_8g, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.moe_cache_mib >= 4096u && lo.moe_cache_mib <= 9216u);
+        }
+
+        // 8. 24 GB L4 (22.0 GiB free) + 64 GiB RAM + 40 GiB MoE GGUF -> auto --cpu-moe, cache sized to VRAM
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 56ULL * kGiB;
+            h.moe_weight_bytes = 36ULL * kGiB;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, 40ULL * kGiB, 64ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.moe_cache_mib >= 12288u && lo.moe_cache_mib <= 19456u);
+        }
+
+        // 9. 24 GB L4 with only 12 GiB free (another process holds 10 GiB) + 19.8 GiB MoE GGUF -> respects free_vram
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 28ULL * kGiB;
+            h.moe_weight_bytes = (175ULL * kGiB) / 10ULL;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = 12ULL * kGiB;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, w_19_8g, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+        }
+
+        // 10. --gpu-layers 0 ignores discrete GPU VRAM and falls back to host RAM budget
+        {
+            phollama::EngineLoadOptions lo;
+            lo.n_gpu_layers = 0;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 2ULL * kGiB;
+            h.moe_weight_bytes = (175ULL * kGiB) / 10ULL;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, w_19_8g, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+        }
+
+        // 11. 24 GB L4 + 32 GiB RAM + 18 GiB compact 4-bit SafeTensors MoE -> stays on GPU, moe_quant="none"
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.is_compact_quant = true;
+            h.avail_ram_bytes = 2ULL * kGiB;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::SafeTensors, true, 18ULL * kGiB, 32ULL * kGiB, "nemotron_h_moe", h);
+            CHECK(tr.applied);
+            CHECK(!lo.cpu_moe);
+            CHECK(lo.moe_quant == "none");
+        }
+
+        // 12. 24 GB L4 + 32 GiB RAM + 8 GiB MoE GGUF -> no auto-tuning needed
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 28ULL * kGiB;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, 8ULL * kGiB, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(!tr.applied);
+        }
+
+        // 13. 24 GB L4 + 64 GiB RAM + 50 GiB DENSE GGUF -> never enables --cpu-moe
+        {
+            phollama::EngineLoadOptions lo;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = false;
+            h.avail_ram_bytes = 56ULL * kGiB;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, no_exp, phollama::ModelFormat::Gguf, false, 50ULL * kGiB, 64ULL * kGiB, "llama", h);
+            CHECK(tr.applied);
+            CHECK(!lo.cpu_moe);
+        }
+
+        // 14. Explicit --cpu-moe is always respected even when model fits in discrete VRAM
+        {
+            phollama::EngineLoadOptions lo;
+            lo.cpu_moe = true;
+            phollama::ExplicitEngineOptions eo;
+            eo.cpu_moe = true;
+            phollama::SmartLoadModelHints h;
+            h.has_moe_info = true;
+            h.is_moe = true;
+            h.avail_ram_bytes = 28ULL * kGiB;
+            h.kv_q8_bytes_per_token = 11264ULL;
+            h.discrete_gpu_vram_total_bytes = l4_total;
+            h.discrete_gpu_vram_free_bytes = l4_free;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, w_19_8g, 32ULL * kGiB, "qwen35moe", h);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+        }
+
+        // Suppress unused-constant warnings if any
+        (void)kMiB;
+        std::cout << "  [SmartLoadDiscreteGpuAndMeminfo] PASS\n";
+    }
+
     // [TopKPenaltyCandidateReduction] Bit-exact verification of Top-(K+U) candidate reduction on 248,320 vocab
     {
         constexpr int32_t kV = 248320;

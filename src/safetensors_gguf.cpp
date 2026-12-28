@@ -27,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -46,6 +47,14 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #elif defined(PHOLLAMA_HAS_ICU)
 #include <unicode/uchar.h>
 #include <unicode/unorm2.h>
@@ -3782,6 +3791,82 @@ std::vector<DiscoveredOllamaModel> discover_ollama_models(const std::string& sto
     return result;
 }
 
+bool parse_proc_meminfo_bytes(std::string_view meminfo_text,
+                              uint64_t& avail_ram_out,
+                              uint64_t& total_ram_out) {
+    avail_ram_out = 0;
+    total_ram_out = 0;
+    uint64_t mem_total_kb = 0;
+    uint64_t mem_avail_kb = 0;
+    bool has_avail = false;
+    uint64_t mem_free_kb = 0;
+    uint64_t buffers_kb = 0;
+    uint64_t cached_kb = 0;
+    uint64_t sreclaimable_kb = 0;
+
+    auto parse_kb = [](std::string_view rest, uint64_t& out) {
+        size_t pos = 0;
+        while (pos < rest.size() && (rest[pos] == ' ' || rest[pos] == '\t')) ++pos;
+        uint64_t val = 0;
+        size_t digits = 0;
+        while (pos < rest.size() && rest[pos] >= '0' && rest[pos] <= '9') {
+            val = val * 10ULL + static_cast<uint64_t>(rest[pos] - '0');
+            ++pos;
+            ++digits;
+        }
+        if (digits > 0) {
+            out = val;
+            return true;
+        }
+        return false;
+    };
+
+    size_t start = 0;
+    while (start < meminfo_text.size()) {
+        size_t end = meminfo_text.find('\n', start);
+        std::string_view line = (end == std::string_view::npos)
+                                    ? meminfo_text.substr(start)
+                                    : meminfo_text.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.rfind("MemTotal:", 0) == 0) {
+            parse_kb(line.substr(9), mem_total_kb);
+        } else if (line.rfind("MemAvailable:", 0) == 0) {
+            if (parse_kb(line.substr(13), mem_avail_kb)) {
+                has_avail = true;
+            }
+        } else if (line.rfind("MemFree:", 0) == 0) {
+            parse_kb(line.substr(8), mem_free_kb);
+        } else if (line.rfind("Buffers:", 0) == 0) {
+            parse_kb(line.substr(8), buffers_kb);
+        } else if (line.rfind("Cached:", 0) == 0) {
+            parse_kb(line.substr(7), cached_kb);
+        } else if (line.rfind("SReclaimable:", 0) == 0) {
+            parse_kb(line.substr(13), sreclaimable_kb);
+        }
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+
+    if (mem_total_kb > 0) {
+        total_ram_out = mem_total_kb * 1024ULL;
+    }
+    if (has_avail && mem_avail_kb > 0) {
+        avail_ram_out = mem_avail_kb * 1024ULL;
+    } else if (mem_free_kb + buffers_kb + cached_kb + sreclaimable_kb > 0) {
+        uint64_t fallback = (mem_free_kb + buffers_kb + cached_kb + sreclaimable_kb) * 1024ULL;
+        if (total_ram_out > 0 && fallback > total_ram_out) {
+            fallback = total_ram_out;
+        }
+        avail_ram_out = fallback;
+    }
+    if (total_ram_out > 0 && avail_ram_out > total_ram_out) {
+        avail_ram_out = total_ram_out;
+    }
+    return (total_ram_out > 0 || avail_ram_out > 0);
+}
+
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     avail_ram_out = 0;
     total_ram_out = 0;
@@ -3811,12 +3896,34 @@ void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
                                          : 0ULL;
         avail_ram_out = std::max(classic_avail, reclaimable);
     }
-#elif !defined(_WIN32)
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (::GlobalMemoryStatusEx(&st)) {
+        total_ram_out = static_cast<uint64_t>(st.ullTotalPhys);
+        avail_ram_out = static_cast<uint64_t>(st.ullAvailPhys);
+    }
+#else
     const long pg_sz = ::sysconf(_SC_PAGESIZE);
     const long phys_pg = ::sysconf(_SC_PHYS_PAGES);
     const long av_pg = ::sysconf(_SC_AVPHYS_PAGES);
     if (pg_sz > 0 && phys_pg > 0) total_ram_out = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(phys_pg);
     if (pg_sz > 0 && av_pg > 0) avail_ram_out = static_cast<uint64_t>(pg_sz) * static_cast<uint64_t>(av_pg);
+#if defined(__linux__)
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        if (meminfo) {
+            std::string contents((std::istreambuf_iterator<char>(meminfo)),
+                                 std::istreambuf_iterator<char>());
+            uint64_t proc_avail = 0;
+            uint64_t proc_total = 0;
+            if (parse_proc_meminfo_bytes(contents, proc_avail, proc_total)) {
+                if (proc_total > 0) total_ram_out = proc_total;
+                if (proc_avail > 0) avail_ram_out = proc_avail;
+            }
+        }
+    }
+#endif
 #endif
     if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
         const uint64_t cap_mib = std::strtoull(cap_env, nullptr, 10);
@@ -3851,9 +3958,18 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               std::string_view arch,
                                               const SmartLoadModelHints& hints) {
     SmartLoadTuneResult out;
-    if (weight_bytes == 0 || total_ram_bytes == 0) {
+    if (weight_bytes == 0 || (total_ram_bytes == 0 && hints.discrete_gpu_vram_total_bytes == 0)) {
         return out;
     }
+
+    const bool has_discrete_gpu =
+        (hints.discrete_gpu_vram_total_bytes > 0) && (lopts.n_gpu_layers != 0);
+    const uint64_t gpu_vram_total = has_discrete_gpu ? hints.discrete_gpu_vram_total_bytes : 0ULL;
+    const uint64_t gpu_vram_free = has_discrete_gpu
+        ? ((hints.discrete_gpu_vram_free_bytes > 0)
+               ? std::min(hints.discrete_gpu_vram_free_bytes, gpu_vram_total)
+               : gpu_vram_total)
+        : 0ULL;
 
     std::vector<std::string> applied_items;
 
@@ -3869,6 +3985,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         });
         return vm == "off" || vm == "0" || vm == "false";
     };
+    const uint64_t ctx_mem_ref = has_discrete_gpu ? std::max(total_ram_bytes, gpu_vram_total) : total_ram_bytes;
     auto default_agent_ctx = [&]() -> uint32_t {
         constexpr uint64_t k14GiB = 14ULL * 1024ULL * 1024ULL * 1024ULL;
         constexpr uint64_t k24GiB = 24ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -3876,10 +3993,10 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             return 131072u;
         }
         if (is_hybrid_sparse_kv_arch) {
-            return (total_ram_bytes >= k14GiB) ? 32768u : 16384u;
+            return (ctx_mem_ref >= k14GiB) ? 32768u : 16384u;
         }
-        if (lopts.kv_grow && total_ram_bytes >= k14GiB) {
-            return (total_ram_bytes >= k24GiB) ? 16384u : 8192u;
+        if (lopts.kv_grow && ctx_mem_ref >= k14GiB) {
+            return (ctx_mem_ref >= k24GiB) ? 16384u : 8192u;
         }
         return 4096u;
     };
@@ -3938,19 +4055,92 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         }
     }
 
+    constexpr uint64_t kDiscreteVramComputeReserve = 1024ULL * 1024ULL * 1024ULL;
+    auto kv_dtype_scale_x2 = [](std::string_view dt) -> uint64_t {
+        std::string low(dt);
+        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (low == "q4_0" || low == "q4" || low == "q4_1" || low == "hq4_0" ||
+            low == "q4_0_h" || low == "iq4_nl") {
+            return 1ULL;
+        }
+        if (low == "q8_0" || low == "q8" || low == "f8_e4m3" || low == "fp8") {
+            return 2ULL;
+        }
+        if (low == "q5_0" || low == "q5_1") {
+            return 3ULL;
+        }
+        if (low == "f32" || low == "fp32") {
+            return 8ULL;
+        }
+        return 4ULL; // f16 / bf16
+    };
+    const uint64_t eff_k_x2 = explicit_opts.cache_type_k ? kv_dtype_scale_x2(lopts.cache_type_k) : 2ULL;
+    const uint64_t eff_v_x2 = explicit_opts.cache_type_v ? kv_dtype_scale_x2(lopts.cache_type_v) : 2ULL;
+    const uint64_t kv_mult_x4 = eff_k_x2 + eff_v_x2;
+    const uint32_t eff_parallel_for_vram = explicit_opts.n_parallel ? std::max<uint32_t>(1u, lopts.n_parallel) : 1u;
+    auto vram_kv_bytes_for_ctx = [&](uint32_t ctx_tokens) -> uint64_t {
+        const uint64_t res_ctx = static_cast<uint64_t>(resident_kv_tokens_for_ctx(ctx_tokens));
+        return (res_ctx * effective_kv_bpt * kv_mult_x4 * static_cast<uint64_t>(eff_parallel_for_vram)) / 4ULL;
+    };
+    auto discrete_budget_for_ctx = [&](uint32_t ctx_tokens) -> uint64_t {
+        const uint64_t reserve = kDiscreteVramComputeReserve + vram_kv_bytes_for_ctx(ctx_tokens);
+        return (gpu_vram_free > reserve) ? (gpu_vram_free - reserve) : 0ULL;
+    };
+
+    bool fits_discrete_vram = false;
+    uint64_t discrete_vram_fit_budget = 0ULL;
+    uint32_t discrete_vram_auto_ctx = 0u;
+    if (has_discrete_gpu) {
+        if (explicit_opts.context_size && lopts.context_size > 0) {
+            discrete_vram_fit_budget = discrete_budget_for_ctx(lopts.context_size);
+            fits_discrete_vram = (non_ple_bytes <= discrete_vram_fit_budget);
+        } else {
+            const uint32_t base_ctx = default_agent_ctx();
+            discrete_vram_fit_budget = discrete_budget_for_ctx(base_ctx);
+            if (non_ple_bytes <= discrete_vram_fit_budget) {
+                fits_discrete_vram = true;
+                discrete_vram_auto_ctx = base_ctx;
+            } else {
+                for (uint32_t cand : {65536u, 32768u, 16384u, 8192u, 4096u}) {
+                    if (cand >= base_ctx) continue;
+                    const uint64_t cand_budget = discrete_budget_for_ctx(cand);
+                    if (non_ple_bytes <= cand_budget) {
+                        fits_discrete_vram = true;
+                        discrete_vram_auto_ctx = cand;
+                        discrete_vram_fit_budget = cand_budget;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool known_dense = hints.has_moe_info && !hints.is_moe;
+    const uint64_t effective_fit_budget = has_discrete_gpu ? discrete_vram_fit_budget : uma_fit_budget;
+    const uint64_t effective_pressure_mem = has_discrete_gpu ? gpu_vram_total : total_ram_bytes;
+
     const bool profile_ext_moe =
         !arch.empty() && get_model_convert_profile(arch).requires_external_moe_cache();
-    const bool st_compact_moe_stream =
-        is_safetensors_origin && hints.is_moe && hints.is_compact_quant &&
-        (non_ple_bytes > uma_fit_budget);
-    const bool st_ultra_moe =
-        is_safetensors_origin &&
-        (weight_bytes >= total_ram_bytes * 3ULL || profile_ext_moe || st_compact_moe_stream);
-    const bool gguf_ultra_moe =
-        !is_safetensors_origin &&
-        (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
-        ((weight_bytes >= total_ram_bytes * 2ULL) ||
-         (hints.is_moe && non_ple_bytes > uma_fit_budget));
+    const bool st_compact_moe_stream = has_discrete_gpu
+        ? (is_safetensors_origin && hints.is_moe && hints.is_compact_quant && !fits_discrete_vram)
+        : (is_safetensors_origin && hints.is_moe && hints.is_compact_quant && (non_ple_bytes > uma_fit_budget));
+    const bool st_ultra_moe = has_discrete_gpu
+        ? (is_safetensors_origin &&
+           (profile_ext_moe || st_compact_moe_stream ||
+            (!fits_discrete_vram && !known_dense && weight_bytes >= gpu_vram_total * 3ULL)))
+        : (is_safetensors_origin &&
+           (weight_bytes >= total_ram_bytes * 3ULL || profile_ext_moe || st_compact_moe_stream));
+    const bool gguf_ultra_moe = has_discrete_gpu
+        ? (!is_safetensors_origin &&
+           (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+           !fits_discrete_vram &&
+           (hints.is_moe || (!known_dense && weight_bytes >= gpu_vram_total * 2ULL)))
+        : (!is_safetensors_origin &&
+           (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+           ((weight_bytes >= total_ram_bytes * 2ULL) ||
+            (hints.is_moe && non_ple_bytes > uma_fit_budget)));
 
     auto compute_dense_aware_moe_cache_mib = [&](size_t fallback_mib) -> size_t {
         if (hints.moe_weight_bytes == 0) {
@@ -3961,6 +4151,14 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
         const uint64_t draft_res_b = (arch == "qwen4exp") ? (900ULL << 20) : 0ULL;
         const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : default_agent_ctx();
+        if (has_discrete_gpu) {
+            const uint64_t fixed_vram_b = dense_b + ple_res_b + draft_res_b +
+                kDiscreteVramComputeReserve + vram_kv_bytes_for_ctx(eff_ctx);
+            uint64_t cap_b = (gpu_vram_free > fixed_vram_b) ? (gpu_vram_free - fixed_vram_b) : (512ULL << 20);
+            cap_b = std::min<uint64_t>({cap_b, (gpu_vram_free * 85ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
+            const size_t rounded_mib = static_cast<size_t>((cap_b / (256ULL << 20)) * 256ULL);
+            return std::max<size_t>(512u, rounded_mib);
+        }
         const uint32_t res_eff_ctx = resident_kv_tokens_for_ctx(eff_ctx);
         const uint64_t kv_comp_b = (1280ULL << 20) +
             ((res_eff_ctx > 4096u) ? static_cast<uint64_t>(res_eff_ctx - 4096u) * effective_kv_bpt : 0ULL);
@@ -3989,20 +4187,26 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             lopts.moe_quant = "none";
         }
         if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
-            total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
+            total_ram_bytes > 0 && total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
             lopts.enable_mtp = false;
             applied_items.push_back("--no-mtp");
         }
-        if (!explicit_opts.dense_quant && !hints.is_compact_quant && total_ram_bytes <= 40ULL * kGiBBytes &&
+        if (!explicit_opts.dense_quant && !hints.is_compact_quant && effective_pressure_mem <= 40ULL * kGiBBytes &&
             (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
             lopts.dense_quant = "q4_k";
             applied_items.push_back("--dense-quant q4_k");
         }
         if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
-            const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
-            const size_t fallback_mib = (total_ram_mib <= 20480u)
-                ? std::clamp<size_t>(total_ram_mib / 4u, 512u, 4096u)
-                : std::clamp<size_t>((total_ram_mib * 5u) / 16u, 2048u, 10240u);
+            size_t fallback_mib = 0;
+            if (has_discrete_gpu) {
+                const size_t vram_free_mib = static_cast<size_t>(gpu_vram_free / (1024ULL * 1024ULL));
+                fallback_mib = std::clamp<size_t>((vram_free_mib * 5u) / 16u, 512u, 10240u);
+            } else {
+                const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
+                fallback_mib = (total_ram_mib <= 20480u)
+                    ? std::clamp<size_t>(total_ram_mib / 4u, 512u, 4096u)
+                    : std::clamp<size_t>((total_ram_mib * 5u) / 16u, 2048u, 10240u);
+            }
             lopts.moe_cache_mib = compute_dense_aware_moe_cache_mib(fallback_mib);
             applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
         }
@@ -4043,20 +4247,19 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             lopts.n_batch = 256u;
             applied_items.push_back("--batch-size 256");
         }
-    } else if (is_safetensors_origin && weight_bytes * 100ULL >= total_ram_bytes * 60ULL) {
-        const bool known_dense = hints.has_moe_info && !hints.is_moe;
+    } else if (is_safetensors_origin && weight_bytes * 100ULL >= effective_pressure_mem * 60ULL) {
         if (known_dense) {
             if (!explicit_opts.dense_quant && !hints.is_compact_quant &&
-                non_ple_bytes > uma_fit_budget &&
+                non_ple_bytes > effective_fit_budget &&
                 (lopts.dense_quant.empty() || lopts.dense_quant == "none")) {
                 const uint64_t est_q8_bytes = (non_ple_bytes * 34ULL) / 64ULL;
                 const uint64_t companion_reserve = (arch == "muse-glimmer") ? (2048ULL << 20) : 0ULL;
-                const uint64_t q8_fit_cap = std::min<uint64_t>(uma_fit_budget, (total_ram_bytes * 65ULL) / 100ULL);
+                const uint64_t q8_fit_cap = std::min<uint64_t>(effective_fit_budget, (effective_pressure_mem * 65ULL) / 100ULL);
                 const char* auto_dq = (est_q8_bytes + companion_reserve <= q8_fit_cap) ? "q8_0" : "q4_0";
                 lopts.dense_quant = auto_dq;
                 applied_items.push_back(std::string("--dense-quant ") + auto_dq);
             }
-        } else {
+        } else if (!(has_discrete_gpu && fits_discrete_vram)) {
             const bool user_moe_strategy = explicit_opts.moe_quant || explicit_opts.cpu_moe ||
                                            explicit_opts.n_cpu_moe || explicit_opts.moe_cache_mib ||
                                            explicit_opts.tensor_buft_overrides;
@@ -4084,14 +4287,19 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--parallel 1");
         }
         if (!explicit_opts.context_size && lopts.context_size == 0) {
-            lopts.context_size = (weight_bytes * 100ULL >= total_ram_bytes * 70ULL)
-                                     ? default_agent_ctx()
-                                     : std::max<uint32_t>(8192u, default_agent_ctx());
+            if (has_discrete_gpu && discrete_vram_auto_ctx > 0) {
+                lopts.context_size = discrete_vram_auto_ctx;
+            } else {
+                lopts.context_size = (weight_bytes * 100ULL >= effective_pressure_mem * 70ULL)
+                                         ? default_agent_ctx()
+                                         : std::max<uint32_t>(8192u, default_agent_ctx());
+            }
             applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
         }
     } else if (!is_safetensors_origin &&
                (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
-               (weight_bytes * 100ULL >= total_ram_bytes * 60ULL ||
+               (gguf_ultra_moe ||
+                weight_bytes * 100ULL >= effective_pressure_mem * 60ULL ||
                 hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL))) {
         if (gguf_ultra_moe) {
             if (!explicit_opts.cpu_moe && !explicit_opts.n_cpu_moe && !explicit_opts.tensor_buft_overrides &&
@@ -4100,15 +4308,21 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 applied_items.push_back("--cpu-moe");
             }
             if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
-                total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
+                total_ram_bytes > 0 && total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
                 lopts.enable_mtp = false;
                 applied_items.push_back("--no-mtp");
             }
             if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
-                const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
-                const size_t fallback_mib = (total_ram_mib <= 20480u)
-                    ? std::clamp<size_t>(total_ram_mib / 4u, 512u, 4096u)
-                    : std::clamp<size_t>(total_ram_mib / 4u, 2048u, 8192u);
+                size_t fallback_mib = 0;
+                if (has_discrete_gpu) {
+                    const size_t vram_free_mib = static_cast<size_t>(gpu_vram_free / (1024ULL * 1024ULL));
+                    fallback_mib = std::clamp<size_t>((vram_free_mib * 5u) / 16u, 512u, 10240u);
+                } else {
+                    const size_t total_ram_mib = static_cast<size_t>(total_ram_bytes / (1024ULL * 1024ULL));
+                    fallback_mib = (total_ram_mib <= 20480u)
+                        ? std::clamp<size_t>(total_ram_mib / 4u, 512u, 4096u)
+                        : std::clamp<size_t>(total_ram_mib / 4u, 2048u, 8192u);
+                }
                 lopts.moe_cache_mib = compute_dense_aware_moe_cache_mib(fallback_mib);
                 applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
             }
@@ -4152,7 +4366,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             applied_items.push_back("--parallel 1");
         }
         if (!explicit_opts.context_size && lopts.context_size == 0) {
-            lopts.context_size = default_agent_ctx();
+            if (has_discrete_gpu && !gguf_ultra_moe && discrete_vram_auto_ctx > 0) {
+                lopts.context_size = discrete_vram_auto_ctx;
+            } else {
+                lopts.context_size = default_agent_ctx();
+            }
             applied_items.push_back("--ctx-size " + std::to_string(lopts.context_size));
         }
     }
@@ -4191,11 +4409,20 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
 
     out.applied = true;
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-    char hdr[160];
-    std::snprintf(hdr, sizeof(hdr),
-                  "[phollama] auto-tuned for %.1f GiB model on %.1f GiB RAM: ",
-                  static_cast<double>(weight_bytes) / kGiB,
-                  static_cast<double>(total_ram_bytes) / kGiB);
+    char hdr[224];
+    if (has_discrete_gpu) {
+        std::snprintf(hdr, sizeof(hdr),
+                      "[phollama] auto-tuned for %.1f GiB model on %.1f GiB VRAM (%.1f GiB free) + %.1f GiB RAM: ",
+                      static_cast<double>(weight_bytes) / kGiB,
+                      static_cast<double>(gpu_vram_total) / kGiB,
+                      static_cast<double>(gpu_vram_free) / kGiB,
+                      static_cast<double>(total_ram_bytes) / kGiB);
+    } else {
+        std::snprintf(hdr, sizeof(hdr),
+                      "[phollama] auto-tuned for %.1f GiB model on %.1f GiB RAM: ",
+                      static_cast<double>(weight_bytes) / kGiB,
+                      static_cast<double>(total_ram_bytes) / kGiB);
+    }
     std::ostringstream oss;
     oss << hdr;
     for (size_t i = 0; i < applied_items.size(); ++i) {

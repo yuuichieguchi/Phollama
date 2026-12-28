@@ -2,6 +2,23 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.3] - 2026-12-28
+
+Phollama `v0.19.3` fixes the auto-tuner to evaluate discrete GPU free VRAM rather than host RAM alone, adds Linux `/proc/meminfo` `MemAvailable` parsing, and restores Windows `GlobalMemoryStatusEx` RAM detection across Engine/API, Desktop App, Web UI, and CLI/TUI.
+
+### Fixes & Improvements
+
+- **Discrete GPU VRAM-Aware Auto-Tuner (`include/phollama/safetensors_gguf.hpp`, `src/llama_engine.cpp`, `src/safetensors_gguf.cpp`, `src/registry.cpp`, `src/main.cpp`)**:
+  - Added `query_discrete_gpu_memory()` across CUDA, ROCm/HIP, Vulkan, and SYCL (excluding Apple Metal UMA, integrated `GGML_BACKEND_DEVICE_TYPE_IGPU`, `GGML_CUDA_ENABLE_UNIFIED_MEMORY`, and AMD Ryzen AI Max / Strix Halo APUs, and respecting `--gpu-layers 0`, `--gpus`, `--split-mode none`, `--prefill-gpu`/`--decode-gpu`, and `--peer-device`).
+  - Updated `apply_smart_load_defaults()` so models whose weights, KV cache, and compute headroom fit in discrete GPU free VRAM stay fully GPU-resident without auto-enabling `--cpu-moe` or `--moe-cache-mib` (stepping down auto `--ctx-size` if needed before giving up GPU residency), fixing the default-launch Desktop App and CLI regression on discrete 24 GB GPUs (such as NVIDIA L4).
+  - Sized `--moe-cache-mib` against remaining discrete GPU free VRAM when MoE models exceed VRAM, and preserved exact UMA behavior on Apple Silicon and APU systems.
+- **Cross-Platform Host RAM Detection (`src/safetensors_gguf.cpp`)**:
+  - Updated Linux `query_system_ram_bytes()` to parse `/proc/meminfo` `MemAvailable` via `parse_proc_meminfo_bytes()` (with `MemFree + Buffers + Cached + SReclaimable` fallback) instead of `sysconf(_SC_AVPHYS_PAGES)` (`MemFree`), preventing warm OS page caches from collapsing auto-tuner budgets.
+  - Implemented Windows `GlobalMemoryStatusEx` RAM reporting in `query_system_ram_bytes()`, restoring auto-tuner functionality on Windows.
+- **Hardware Detection, Planner, Docs & Tests (`src/catalog.cpp`, `src/planner.cpp`, `docs/{en,ja,zh-CN}/model-settings.md`, `docs/BENCHMARKS.md`, `tests/test_all.cpp`)**:
+  - Populated discrete GPU VRAM, device name, and backend flags in `detect_hardware()` for Linux and Windows (`Phollama doctor`, Desktop setup wizard, Web UI `/v1/setup/status`), and aligned `compute_launch_plan()` VRAM fit and MoE cache estimates.
+  - Added `[SmartLoadDiscreteGpuAndMeminfo]` regression coverage, synced `model-settings.md` across English/Japanese/Simplified Chinese, and removed the invalid L4 NVMe-VKV benchmark section from `docs/BENCHMARKS.md`.
+
 ## [0.19.2] - 2026-12-28
 
 Phollama `v0.19.2` closes the remaining cross-platform `NVMe-VKV` SIMD, thread-pool, async I/O, and Linux `io_uring` parity gaps across macOS, Linux, and Windows, adds `[SimdScoringAndRepackParity]` regression tests, and records verified Linux CUDA + hardware NVMe long-context benchmarks in `docs/BENCHMARKS.md`.
