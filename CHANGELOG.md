@@ -2,6 +2,23 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.5] - 2026-12-28
+
+Phollama `v0.19.5` adds **NVMe-VKV asynchronous decode prefetch** with GPU compute overlap and batched H2D uploads, hiding the 4-token decode refresh latency spike while preserving constant `O(1)` GPU KV VRAM (`100.94 MiB`), `Swap +0`, and 100% passkey recall.
+
+### Fixes & Improvements
+
+- **NVMe-VKV Asynchronous Decode Prefetch & Batched H2D (`include/phollama/nvme_kv_store.hpp`, `src/nvme_kv_store.cpp`, `src/llama_engine.cpp`, `patches/llama.cpp-mlx-native.patch`)**:
+  - Overlaps the 4-token NVMe-VKV decode refresh (`score_qsa_index`, pure `VkvWorkingSetTracker::preview_refresh_with_config`, single batched multi-layer Direct-I/O read, and `Q4->Q8` repack into a contiguous staging buffer) behind fused single-token GPU decode graphs via persistent `VkvPrefetchWorker` (enabled by default; set `PHOLLAMA_VKV_ASYNC_PREFETCH=0` to force synchronous refreshes).
+  - Keeps prefill (`n_tokens > 1`) and the first generated decode token (`vkv_decode_age == 0`) on the synchronous 0-staleness path, while subsequent decode steps run without mid-graph splits or `ggml_backend_synchronize`, capturing `indexer_q` into a ~20 KiB persistent GPU buffer (`vkv_q_cap_groups`) and committing all 10 layers via batched H2D `ggml_backend_tensor_set_n` (2 calls total), preserving constant `O(1)` GPU KV VRAM (`100.94 MiB`).
+  - Enforces monotonic `vkv_epoch` validation, RAII `active_blk_reads_` read pinning (lock-free against concurrent `append_block_*`), and cancel-and-drain barriers across all lifecycle mutations (`clear`, `seq_rm`, `seq_cp`, `seq_keep`, `seq_add`, `seq_div`, `state_write`, `state_read`, `state_drop`, `set_vkv_callbacks(nullptr)`, destructor, `commit_verify_tree_path`, `HybridRadixEntry` snapshot/restore, and `vkv_evict_if_needed` on slot allocation).
+  - Fixed Linux `liburing 2.1` compatibility (Ubuntu 22.04) by using `io_uring_sqe_set_data` / `io_uring_cqe_get_data` with `uintptr_t`.
+- **Formal Checks, Tests & Benchmarks (`tests/test_nvme_vkv_main.cpp`, `tests/test_nvme_vkv.inc`, `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`, `docs/{en,ja,zh-CN}/model-settings.md`)**:
+  - Added `[VkvAsyncPrefetchModelCheck]` (820-state bounded BFS model check), `[VkvAsyncPrefetchParity]`, `[VkvAsyncPrefetchLifecycleRaces]`, and `[VkvAsyncPrefetchConcurrentAppend]`.
+  - Verified on GCP `g2-standard-16` (NVIDIA L4 24 GiB + 375 GB Local NVMe `ext4`, `O_DIRECT` + `io_uring`, `UD-Q2_K_XL` 252.3K to 253.1K tokens): `jaccard=1.0` improved Turn 1 from `27.38` to `48.53 tok/s` (`+77.2%`, ITL p95 `116.80 -> 28.53 ms`, `-75.6%`) and Turn 2 (`16/16` passkeys) from `23.53` to `46.50 tok/s` (`+97.6%`, ITL p95 `129.57 -> 26.78 ms`, `-79.3%`, zero ITLs `> 80 ms`); `jaccard=0.85` 4-turn improved `+67.5%` to `+99.6%` (`39.09` to `51.14 tok/s`, ITL p95 `-67.2%` to `-75.9%`, `8/8`, `8/8`, `16/16` passkeys), with `100.94 MiB` GPU KV and `Swap +0`.
+  - Verified on Apple M1 Pro 32GB (CLI 41.4K 2-turn CoW: `+38.2%` to `+43.2%` Turn 1 decode, `-60.5%` to `-63.5%` ITL p95, `8/8` passkeys; `PhollamaDesktop.app` `--smoke-test` + 16.1K `--desktop` A/B: `28.54 -> 31.73 tok/s`, `+11.2%`, ITL p95 `-32.9%`, `6/6` passkeys).
+  - Updated `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md` (Section 7), and `docs/{en,ja,zh-CN}/model-settings.md`.
+
 ## [0.19.4] - 2026-12-28
 
 Phollama `v0.19.4` accelerates multi-token `NVMe-VKV` QSA index scoring across macOS, Linux, and Windows with cache-tiled, `B`-packed SIMD GEMM microkernels and parallel SIMD dequantization/reduction, fixes `>32K` CoW `NVMe-VKV` prefix cache restore, and adds verified Linux CUDA 256K and Apple M1 Pro 32GB full 1M-token `NVMe-VKV` benchmarks to `docs/BENCHMARKS.md`.
