@@ -2,6 +2,22 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.4] - 2026-12-28
+
+Phollama `v0.19.4` accelerates multi-token `NVMe-VKV` QSA index scoring across macOS, Linux, and Windows with cache-tiled, `B`-packed SIMD GEMM microkernels and parallel SIMD dequantization/reduction, fixes `>32K` CoW `NVMe-VKV` prefix cache restore, and adds verified Linux CUDA 256K and Apple M1 Pro 32GB full 1M-token `NVMe-VKV` benchmarks to `docs/BENCHMARKS.md`.
+
+### Fixes & Improvements
+
+- **Cache-Tiled `B`-Packed `vkv_sgemm_nt` Microkernels for Linux & Windows (`include/phollama/nvme_kv_store.hpp`, `src/nvme_kv_store.cpp`)**:
+  - Replaced the per-row 1x4 inner-product loop in non-Accelerate `vkv_sgemm_nt` with BLIS-style cache-tiled (`KC=256`, `NC=128`, `MC=96`), 64-byte-aligned thread-local `B`-packed 2D register-blocked microkernels (`6x16` / `4x16` / `2x16` / `1x16` runtime-dispatched AVX2+FMA on `x86_64`, `6x8` / `4x8` / `2x8` / `1x8` NEON `vfmaq_laneq_f32` on `ARM64`, plus small-`M` and scalar fallbacks), parallelized over `(M, N)` tiles via `VkvWorkerPool` with zero external BLAS dependencies while preserving macOS `PHOLLAMA_USE_ACCELERATE` (`cblas_sgemm`).
+  - Eliminated GCC 13.3 `6x16` AVX2 hot-loop `(%rbp)` stack spills via `noinline` microkernels, `a0`/`a3`/`lda` SIB addressing, `VKV_RESTRICT`, and `#pragma GCC unroll 1`, speeding up `QsaScaleProbe` (`512-tok x 131072-blk`) from `636.53 ms` to `226.88 ms` portable (`2.81x`) and `224.95 ms` native (`2.83x`) on GCP `c2-standard-8` (Intel Xeon 3.10 GHz, 4 physical cores / 8 threads, GCC 13.3.0), while maintaining zero non-dispatched AVX/AVX2/FMA instructions under `PHOLLAMA_PORTABLE_BUILD=ON`.
+- **Parallel Multi-Token QSA Scoring & `>32K` CoW VKV Restore (`include/phollama/nvme_kv_store.hpp`, `src/nvme_kv_store.cpp`, `src/llama_engine.cpp`)**:
+  - Added SIMD (ARM NEON / x86_64 AVX2) `vkv_dequantize_q8_0` with 8-way parallel dequantization and L2-tiled parallel SIMD min-heap reduction in `NvmeKvStore::score_qsa_index` (preserving exact `pid` tie-breaking parity), amortized disk-floor checks across 64 blocks, and added explicit geometric `phys_qsa_q8_` reserve in `write_block_record_locked`.
+  - Fixed `has_dflash_draft_mem` in `src/llama_engine.cpp` so prompts exceeding `draft_n_ctx_per_slot_` (32K) reuse `HybridRadix` CoW VKV snapshots, fixed `<think>` chunk-boundary checkpoint splits (`idx <= sl.prompt_cursor + take`), and guarded `active_ckpt_prefix` capture with `!kv_virtual_active_`.
+- **Tests & Benchmarks (`tests/test_nvme_vkv_main.cpp`, `docs/BENCHMARKS.md`, `CHANGELOG.md`)**:
+  - Added `[VkvSgemmNtParity]` (191 cases covering `K=0`, guard canaries, non-multiple `M`/`N`/`K` tails, and parallel tile splits, `max_err < 1e-4`), bit-exact `vkv_dequantize_q8_0` parity, `[MultiChunkMultiTokTieBreak]` (5,000 blocks, 32 tokens), and informational `[QsaScaleProbe]`.
+  - Added Linux CUDA + hardware NVMe `O_DIRECT` + `io_uring` 256K `NVMe-VKV` benchmarks (Section 5) and Apple M1 Pro 32GB Unified Memory + External USB SSD + Local NVMe cache full `1,009,210`-token 2-turn `NVMe-VKV` benchmark (Section 6: `100.94 MiB` GPU KV, `9.96 GiB` NVMe, `14.16 GiB` peak RSS, `Swap +0`, `3/3` verbatim passkeys, `18.44 tok/s` decode, Turn 2 `1.81 s` client TTFT) to `docs/BENCHMARKS.md`, and clarified `v0.19.0` `NVMe-VKV` `O(1)` GPU VRAM vs `O(N)` NVMe paging wording.
+
 ## [0.19.3] - 2026-12-28
 
 Phollama `v0.19.3` fixes the auto-tuner to evaluate discrete GPU free VRAM rather than host RAM alone, adds Linux `/proc/meminfo` `MemAvailable` parsing, and restores Windows `GlobalMemoryStatusEx` RAM detection across Engine/API, Desktop App, Web UI, and CLI/TUI.
