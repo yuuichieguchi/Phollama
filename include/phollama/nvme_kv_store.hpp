@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -179,21 +181,11 @@ struct VkvRefreshDecision {
 
 class VkvWorkingSetTracker {
 public:
-    VkvWorkingSetTracker(float jaccard_threshold = 0.85f,
-                         uint32_t max_age_steps = 64,
-                         size_t priority_top_k = 16);
-
-    void set_params(float jaccard_threshold, uint32_t max_age_steps, size_t priority_top_k = 16);
-
-    void seed_resident(uint32_t seq_id,
-                       uint32_t layer,
-                       uint64_t phys_id,
-                       size_t max_resident_blocks);
-
-    VkvRefreshDecision plan_refresh(uint32_t seq_id,
-                                    uint32_t layer,
-                                    const std::vector<uint64_t>& selected_ids,
-                                    size_t max_resident_blocks);
+    struct Config {
+        float jaccard_threshold = 0.85f;
+        uint32_t max_age_steps = 64;
+        size_t priority_top_k = 16;
+    };
 
     struct SlotState {
         std::unordered_map<uint64_t, uint64_t> resident_last_step;
@@ -202,9 +194,40 @@ public:
         bool initialized = false;
     };
 
+    struct PlannedSlotResult {
+        VkvRefreshDecision decision;
+        SlotState next_state;
+        bool is_hit = false;
+    };
+
     struct SequenceSnapshot {
         std::unordered_map<uint32_t, SlotState> layers;
     };
+
+    VkvWorkingSetTracker(float jaccard_threshold = 0.85f,
+                         uint32_t max_age_steps = 64,
+                         size_t priority_top_k = 16);
+
+    void set_params(float jaccard_threshold, uint32_t max_age_steps, size_t priority_top_k = 16);
+    Config config() const { return Config{jaccard_threshold_, max_age_steps_, priority_top_k_}; }
+
+    void seed_resident(uint32_t seq_id,
+                       uint32_t layer,
+                       uint64_t phys_id,
+                       size_t max_resident_blocks);
+
+    static PlannedSlotResult preview_refresh_with_config(const Config& cfg,
+                                                         const SlotState& current_state,
+                                                         const std::vector<uint64_t>& selected_ids,
+                                                         size_t max_resident_blocks);
+
+    SlotState get_slot_state(uint32_t seq_id, uint32_t layer) const;
+    void commit_slot_state(uint32_t seq_id, uint32_t layer, SlotState next_state, bool is_hit);
+
+    VkvRefreshDecision plan_refresh(uint32_t seq_id,
+                                    uint32_t layer,
+                                    const std::vector<uint64_t>& selected_ids,
+                                    size_t max_resident_blocks);
 
     SequenceSnapshot snapshot_sequence(uint32_t seq_id) const;
     void restore_sequence(uint32_t seq_id, const SequenceSnapshot& snap);
@@ -432,6 +455,7 @@ private:
                                      std::vector<VkvAlignedBuffer>& out_bufs) const;
     int blk_fd_arg() const;
     int idx_fd_arg() const;
+    void wait_for_active_blk_reads_locked(std::unique_lock<std::mutex>& lk);
     void close_locked();
     void release_phys_locked(uint64_t phys_id);
     void rebuild_superboxes_locked(uint32_t seq_id, uint32_t layer);
@@ -460,6 +484,8 @@ private:
     uint64_t v_payload_bytes_ = 0;
 
     mutable std::mutex mu_;
+    mutable std::condition_variable io_cv_;
+    mutable size_t active_blk_reads_ = 0;
     std::unique_ptr<VkvWorkerPool> worker_pool_;
     int blk_fd_ = -1;
     int idx_fd_ = -1;
@@ -485,6 +511,158 @@ private:
     std::unordered_map<uint64_t, std::vector<VkvMinMaxBox>> leaf_box_cache_for_rollup_;
 
     mutable VkvStoreStats stats_;
+};
+
+// Asynchronous decode prefetch worker for NVMe-VKV.
+// State machine: Idle -> Prefetching -> Staged -> Committed / Cancelled.
+// Preconditions & invariants:
+//   - Only one job is in flight at a time (Prefetching rejects concurrent submit()).
+//   - Monotonic epoch_ prevents stale commits: cancel_and_drain(true) bumps epoch_
+//     and blocks until any active worker exits Prefetching.
+//   - Worker never mutates live VkvWorkingSetTracker or slot_phys directly; it operates
+//     on a snapshot copied via SnapshotFn and returns staged next_state/next_slot_phys
+//     plus packed KV bytes for main-thread commit after epoch/seq_id verification.
+//   - Lock order: worker mu_ is never held while invoking snapshot_fn_ or NvmeKvStore.
+enum class VkvPrefetchState : uint8_t {
+    Idle = 0,
+    Prefetching = 1,
+    Staged = 2,
+    Committed = 3,
+    Cancelled = 4,
+};
+
+enum class VkvGpuKvFormat : uint8_t {
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 2,
+    Q4_0 = 3,
+};
+
+struct VkvPrefetchStats {
+    uint64_t submitted = 0;
+    uint64_t staged = 0;
+    uint64_t committed = 0;
+    uint64_t cancelled = 0;
+    uint64_t stale_discarded = 0;
+    uint64_t failed = 0;
+    uint64_t total_bg_us = 0;
+    uint64_t total_wait_us = 0;
+};
+
+struct VkvPrefetchJob {
+    uint64_t epoch = 0;
+    uint32_t seq_id = 0;
+    std::vector<int32_t> layers;
+    std::vector<float> q_idx_all; // [layers.size() * n_idx_heads * idx_dim]
+    uint32_t n_idx_heads = 0;
+    uint32_t idx_dim = 0;
+    uint32_t demand_blocks = 0;
+    uint32_t max_ws_blocks = 0;
+    size_t k_block_bytes = 0;
+    size_t v_block_bytes = 0;
+    VkvGpuKvFormat gpu_type_k = VkvGpuKvFormat::Q8_0;
+    VkvGpuKvFormat gpu_type_v = VkvGpuKvFormat::Q8_0;
+    uint32_t n_head_kv = 0;
+    uint32_t head_dim_k = 0;
+    uint32_t head_dim_v = 0;
+    uint32_t block_tokens = 4;
+    VkvWorkingSetTracker::Config tracker_cfg;
+};
+
+struct VkvPrefetchLayerSnapshot {
+    int32_t layer = 0;
+    VkvWorkingSetTracker::SlotState tracker_state;
+    std::vector<uint64_t> slot_phys;
+};
+
+struct VkvPrefetchLayerStaged {
+    int32_t layer = 0;
+    bool is_hit = false;
+    uint32_t active_slots = 0;
+    uint32_t n_delta = 0;
+    VkvWorkingSetTracker::SlotState next_tracker_state;
+    std::vector<uint64_t> next_slot_phys;
+    std::vector<uint32_t> delta_slot_indices;
+    size_t k_buf_offset = 0; // Offset within VkvPrefetchStagedBatch::flat_kv_buf
+    size_t v_buf_offset = 0; // Offset within VkvPrefetchStagedBatch::flat_kv_buf
+    size_t k_block_bytes = 0;
+    size_t v_block_bytes = 0;
+    std::vector<float> pooled_slot_bufs; // [n_delta * idx_dim]
+    uint32_t idx_dim = 0;
+};
+
+struct VkvPrefetchStagedBatch {
+    uint64_t epoch = 0;
+    uint32_t seq_id = 0;
+    bool valid = false;
+    bool ok = false;
+    std::vector<VkvPrefetchLayerStaged> layers;
+    std::vector<uint8_t> flat_kv_buf;
+};
+
+class VkvPrefetchWorker {
+public:
+    using SnapshotFn = std::function<bool(
+        uint32_t seq_id,
+        const std::vector<int32_t>& layers,
+        uint32_t max_ws_blocks,
+        std::vector<VkvPrefetchLayerSnapshot>& out_snaps)>;
+
+    VkvPrefetchWorker(NvmeKvStore* store, SnapshotFn snapshot_fn);
+    ~VkvPrefetchWorker();
+
+    VkvPrefetchWorker(const VkvPrefetchWorker&) = delete;
+    VkvPrefetchWorker& operator=(const VkvPrefetchWorker&) = delete;
+
+    // Submit a new prefetch job. Returns false if stopped or already Prefetching.
+    bool submit(VkvPrefetchJob&& job);
+
+    // Wait for any active Prefetching job and take staged batch if epoch and seq_id match.
+    // Returns false and discards staged data if cancelled, failed, or mismatched.
+    bool wait_and_take_staged(uint32_t expected_seq_id, VkvPrefetchStagedBatch& out);
+
+    // Return flat_kv_buf capacity after H2D commit to avoid repeated large allocations.
+    void recycle_buffer(std::vector<uint8_t>&& buf);
+
+    // Cancel any in-flight/staged job and block until worker exits Prefetching.
+    void cancel_and_drain(bool bump_epoch = true);
+
+    // Drain, stop background thread, and join.
+    void shutdown();
+
+    // Synchronous execution helper sharing the exact staging logic (for parity testing).
+    bool execute_job_sync(const VkvPrefetchJob& job, VkvPrefetchStagedBatch& out) const;
+
+    VkvPrefetchState state() const;
+    uint64_t epoch() const;
+    VkvPrefetchStats stats() const;
+
+private:
+    bool execute_job_impl(const VkvPrefetchJob& job,
+                          VkvPrefetchStagedBatch& out,
+                          std::vector<uint8_t>& reusable_buf,
+                          bool check_cancel) const;
+    void worker_loop();
+
+    NvmeKvStore* store_ = nullptr;
+    SnapshotFn snapshot_fn_;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::thread worker_;
+    bool thread_started_ = false;
+    bool stop_ = false;
+    bool cancel_flag_ = false;
+    std::atomic<bool> cancel_atomic_{false};
+    uint64_t epoch_ = 0;
+    VkvPrefetchState state_ = VkvPrefetchState::Idle;
+    VkvPrefetchJob active_job_;
+    VkvPrefetchStagedBatch staged_;
+    std::vector<uint8_t> recycle_kv_buf_;
+    VkvPrefetchStats stats_;
+    bool profile_log_ = false;
+    bool profile_printed_ = false;
 };
 
 } // namespace phollama

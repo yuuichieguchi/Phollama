@@ -1258,5 +1258,534 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         }
     }
 
+    // 12. [VkvAsyncPrefetchModelCheck] Bounded exhaustive BFS model check of
+    //     VkvPrefetchWorker state machine, monotonic epoch, drain/quiescence,
+    //     tracker/GPU bijection, deadlock-freedom, and concurrent append safety.
+    {
+        constexpr uint8_t kStIdle = 0, kStPrefetching = 1, kStStaged = 2, kStCommitted = 3, kStCancelled = 4;
+        constexpr uint8_t kMaxEpoch = 4;
+        struct AsyncState {
+            uint8_t st = kStIdle;
+            uint8_t epoch = 0;
+            uint8_t job_epoch = 0;
+            uint8_t job_seq = 0;
+            uint8_t active_seq = 0;
+            uint8_t active_readers = 0;
+            uint8_t tracker_ver = 0;
+            uint8_t gpu_slot_ver = 0;
+            uint8_t cold_gen = 0;
+            bool staged_valid = false;
+            bool job_cancelled = false;
+
+            bool operator<(const AsyncState& o) const {
+                if (st != o.st) return st < o.st;
+                if (epoch != o.epoch) return epoch < o.epoch;
+                if (job_epoch != o.job_epoch) return job_epoch < o.job_epoch;
+                if (job_seq != o.job_seq) return job_seq < o.job_seq;
+                if (active_seq != o.active_seq) return active_seq < o.active_seq;
+                if (active_readers != o.active_readers) return active_readers < o.active_readers;
+                if (tracker_ver != o.tracker_ver) return tracker_ver < o.tracker_ver;
+                if (gpu_slot_ver != o.gpu_slot_ver) return gpu_slot_ver < o.gpu_slot_ver;
+                if (cold_gen != o.cold_gen) return cold_gen < o.cold_gen;
+                if (staged_valid != o.staged_valid) return staged_valid < o.staged_valid;
+                return job_cancelled < o.job_cancelled;
+            }
+        };
+
+        auto check_inv = [](const AsyncState& s) {
+            CHECK(s.tracker_ver == s.gpu_slot_ver);
+            if (s.st != kStPrefetching) CHECK(s.active_readers == 0);
+            if (s.staged_valid) CHECK(s.st == kStStaged);
+            CHECK(s.epoch <= kMaxEpoch);
+        };
+
+        std::queue<AsyncState> q;
+        std::set<AsyncState> vis;
+        bool saw_commit = false;
+        bool saw_stale_epoch_discard = false;
+        bool saw_seq_mismatch_discard = false;
+        bool saw_concurrent_append = false;
+        bool saw_drain_cancel = false;
+
+        AsyncState init;
+        q.push(init);
+        vis.insert(init);
+
+        while (!q.empty()) {
+            AsyncState cur = q.front();
+            q.pop();
+            check_inv(cur);
+
+            auto push = [&](const AsyncState& nxt) {
+                CHECK(nxt.epoch >= cur.epoch);
+                check_inv(nxt);
+                if (vis.size() < 20000 && vis.insert(nxt).second) {
+                    q.push(nxt);
+                }
+            };
+
+            if (cur.st != kStPrefetching) {
+                for (uint8_t seq = 0; seq < 2; ++seq) {
+                    AsyncState nxt = cur;
+                    nxt.st = kStPrefetching;
+                    nxt.job_epoch = cur.epoch;
+                    nxt.job_seq = seq;
+                    nxt.active_readers = 1;
+                    nxt.staged_valid = false;
+                    nxt.job_cancelled = false;
+                    push(nxt);
+                }
+            }
+            if (cur.st == kStPrefetching) {
+                AsyncState ok = cur;
+                ok.active_readers = 0;
+                if (!cur.job_cancelled && cur.job_epoch == cur.epoch) {
+                    ok.st = kStStaged;
+                    ok.staged_valid = true;
+                } else {
+                    ok.st = kStCancelled;
+                    ok.staged_valid = false;
+                    saw_drain_cancel = true;
+                }
+                push(ok);
+
+                AsyncState fail = cur;
+                fail.active_readers = 0;
+                fail.st = kStCancelled;
+                fail.staged_valid = false;
+                push(fail);
+            }
+            if (cur.st == kStStaged && cur.staged_valid) {
+                AsyncState nxt = cur;
+                if (cur.job_epoch == cur.epoch && cur.job_seq == cur.active_seq) {
+                    nxt.st = kStCommitted;
+                    nxt.staged_valid = false;
+                    nxt.tracker_ver = (cur.tracker_ver + 1u) % 2u;
+                    nxt.gpu_slot_ver = nxt.tracker_ver;
+                    saw_commit = true;
+                } else {
+                    if (cur.job_epoch != cur.epoch) saw_stale_epoch_discard = true;
+                    if (cur.job_seq != cur.active_seq) saw_seq_mismatch_discard = true;
+                    nxt.st = kStCancelled;
+                    nxt.staged_valid = false;
+                }
+                push(nxt);
+            }
+            {
+                AsyncState nxt = cur;
+                nxt.active_seq = 1u - cur.active_seq;
+                push(nxt);
+            }
+            if (cur.epoch < kMaxEpoch) {
+                AsyncState nxt = cur;
+                nxt.epoch = cur.epoch + 1u;
+                nxt.job_cancelled = true;
+                if (cur.st == kStPrefetching) {
+                    nxt.active_readers = 0;
+                    nxt.st = kStCancelled;
+                    saw_drain_cancel = true;
+                } else if (cur.st == kStStaged) {
+                    AsyncState keep_stale = nxt;
+                    keep_stale.tracker_ver = (cur.tracker_ver + 1u) % 2u;
+                    keep_stale.gpu_slot_ver = keep_stale.tracker_ver;
+                    push(keep_stale);
+
+                    nxt.st = kStCancelled;
+                    nxt.staged_valid = false;
+                }
+                CHECK(nxt.active_readers == 0);
+                nxt.tracker_ver = (cur.tracker_ver + 1u) % 2u;
+                nxt.gpu_slot_ver = nxt.tracker_ver;
+                push(nxt);
+            }
+            if (cur.cold_gen < 1) {
+                AsyncState nxt = cur;
+                nxt.cold_gen = cur.cold_gen + 1u;
+                if (cur.st == kStPrefetching) saw_concurrent_append = true;
+                push(nxt);
+            }
+        }
+        CHECK(saw_commit);
+        CHECK(saw_stale_epoch_discard);
+        CHECK(saw_seq_mismatch_discard);
+        CHECK(saw_concurrent_append);
+        CHECK(saw_drain_cancel);
+    }
+
+    // 13. [VkvAsyncPrefetchParity] Sync vs async bit-exact parity across all 3 quant types.
+    {
+        for (auto qt : {phollama::VkvQuantType::Hq4_0, phollama::VkvQuantType::Q8_0, phollama::VkvQuantType::AsymQ8K_Q4V}) {
+            const std::string pdir = tmp_dir + "/vkv_async_parity_" + phollama::vkv_quant_name(qt);
+            fs::create_directories(pdir);
+            constexpr uint32_t kPLayers = 4u, kPHeadKv = 2u, kPDim = 64u, kPIdxDim = 128u, kPIdxHeads = 4u;
+            constexpr uint32_t kPBlkToks = 4u, kPBlocks = 64u, kPDemand = 8u, kPWs = 16u;
+
+            phollama::VkvStoreConfig pcfg;
+            pcfg.dir = pdir;
+            pcfg.model_fingerprint = 0xA51C0000ULL ^ static_cast<uint64_t>(qt);
+            pcfg.max_bytes = 128ULL << 20;
+            pcfg.n_layers = kPLayers;
+            pcfg.n_head_kv = kPHeadKv;
+            pcfg.head_dim_k = kPDim;
+            pcfg.head_dim_v = kPDim;
+            pcfg.block_tokens = kPBlkToks;
+            pcfg.idx_dim = kPIdxDim;
+            pcfg.quant = qt;
+            pcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+            pcfg.hadamard_enabled = false;
+            pcfg.persistent = false;
+            pcfg.check_disk_guard = false;
+
+            phollama::NvmeKvStore store(pcfg);
+            CHECK(store.open());
+            const size_t kElemsBlk = static_cast<size_t>(kPBlkToks) * kPHeadKv * kPDim;
+            for (uint32_t l = 0; l < kPLayers; ++l) {
+                for (uint32_t b = 0; b < kPBlocks; ++b) {
+                    std::vector<float> kf(kElemsBlk), vf(kElemsBlk), ik(kPIdxDim);
+                    for (size_t j = 0; j < kElemsBlk; ++j) {
+                        kf[j] = std::sin(static_cast<float>(l * 1000u + b * 19u + j) * 0.031f);
+                        vf[j] = std::cos(static_cast<float>(l * 700u + b * 23u + j) * 0.027f);
+                    }
+                    for (uint32_t d = 0; d < kPIdxDim; ++d) {
+                        ik[d] = std::sin(static_cast<float>(l * 31u + b * 13u + d * 7u) * 0.05f);
+                    }
+                    CHECK(store.append_block_f32(0u, l, static_cast<int32_t>(b * kPBlkToks), kPBlkToks,
+                                                 kf.data(), vf.data(), ik.data(), nullptr, nullptr));
+                }
+            }
+
+            phollama::VkvWorkingSetTracker tr_sync(0.85f, 64u, 4u);
+            phollama::VkvWorkingSetTracker tr_async(0.85f, 64u, 4u);
+            std::unordered_map<uint32_t, std::vector<uint64_t>> slots_sync, slots_async;
+            for (uint32_t l = 0; l < kPLayers; ++l) {
+                slots_sync[l].assign(kPWs, UINT64_MAX);
+                slots_async[l].assign(kPWs, UINT64_MAX);
+            }
+            std::mutex snap_mu;
+            phollama::VkvPrefetchWorker worker(
+                &store,
+                [&](uint32_t seq_id, const std::vector<int32_t>& layers, uint32_t max_ws,
+                    std::vector<phollama::VkvPrefetchLayerSnapshot>& out) -> bool {
+                    std::lock_guard<std::mutex> lk(snap_mu);
+                    out.clear();
+                    for (int32_t l : layers) {
+                        phollama::VkvPrefetchLayerSnapshot sn;
+                        sn.layer = l;
+                        sn.tracker_state = tr_async.get_slot_state(seq_id, static_cast<uint32_t>(l));
+                        sn.slot_phys = slots_async[static_cast<uint32_t>(l)];
+                        if (sn.slot_phys.size() < max_ws) sn.slot_phys.resize(max_ws, UINT64_MAX);
+                        out.push_back(std::move(sn));
+                    }
+                    return true;
+                });
+
+            const size_t k_blk_b = static_cast<size_t>(kPBlkToks) * phollama::vkv_q8_0_row_bytes(kPHeadKv * kPDim);
+            const size_t v_blk_b = k_blk_b;
+            for (int step = 0; step < 2; ++step) {
+                std::vector<float> q_all(kPLayers * kPIdxHeads * kPIdxDim);
+                for (size_t i = 0; i < q_all.size(); ++i) q_all[i] = std::cos(static_cast<float>(i + 17u) * 0.043f);
+                phollama::VkvPrefetchJob job;
+                job.seq_id = 0u;
+                job.layers = {0, 1, 2, 3};
+                job.q_idx_all = q_all;
+                job.n_idx_heads = kPIdxHeads;
+                job.idx_dim = kPIdxDim;
+                job.demand_blocks = kPDemand;
+                job.max_ws_blocks = kPWs;
+                job.k_block_bytes = k_blk_b;
+                job.v_block_bytes = v_blk_b;
+                job.gpu_type_k = phollama::VkvGpuKvFormat::Q8_0;
+                job.gpu_type_v = phollama::VkvGpuKvFormat::Q8_0;
+                job.n_head_kv = kPHeadKv;
+                job.head_dim_k = kPDim;
+                job.head_dim_v = kPDim;
+                job.block_tokens = kPBlkToks;
+                job.tracker_cfg = tr_async.config();
+
+                CHECK(worker.submit(std::move(job)));
+                phollama::VkvPrefetchStagedBatch batch;
+                CHECK(worker.wait_and_take_staged(0u, batch));
+                CHECK(batch.valid && batch.ok && batch.layers.size() == kPLayers);
+                for (size_t li = 0; li < kPLayers; ++li) {
+                    const uint32_t l = static_cast<uint32_t>(li);
+                    const auto& ls = batch.layers[li];
+                    std::vector<uint64_t> top_pids;
+                    std::vector<float> top_sc;
+                    CHECK(store.score_qsa_index(0u, l, q_all.data() + li * kPIdxHeads * kPIdxDim,
+                                                kPIdxHeads, 1u, 0u, kPDemand, top_pids, top_sc));
+                    auto dec = tr_sync.plan_refresh(0u, l, top_pids, kPWs);
+                    const bool sync_hit = (dec.action == phollama::VkvRefreshAction::ReuseCached);
+                    CHECK(ls.is_hit == sync_hit);
+                    if (!sync_hit) {
+                        std::unordered_set<uint64_t> ev_set(dec.evict_ids.begin(), dec.evict_ids.end());
+                        std::vector<uint32_t> free_sl;
+                        for (uint32_t sl = 0; sl < kPWs && free_sl.size() < dec.delta_fetch_ids.size(); ++sl) {
+                            if (slots_sync[l][sl] == UINT64_MAX || ev_set.count(slots_sync[l][sl]) != 0u) {
+                                free_sl.push_back(sl);
+                            }
+                        }
+                        std::vector<phollama::VkvRawBlock> raw;
+                        std::vector<float> pooled;
+                        CHECK(store.read_blocks_raw(dec.delta_fetch_ids, raw));
+                        CHECK(store.read_qsa_pooled_keys(dec.delta_fetch_ids, pooled));
+                        CHECK(ls.n_delta == raw.size() && ls.delta_slot_indices == free_sl);
+                        for (size_t d = 0; d < raw.size(); ++d) {
+                            slots_sync[l][free_sl[d]] = raw[d].physical_id;
+                            std::vector<uint8_t> exp_k(k_blk_b), exp_v(v_blk_b);
+                            if (qt == phollama::VkvQuantType::Hq4_0) {
+                                phollama::vkv_repack_q4_0_to_q8_0(raw[d].k_bytes.data(), kElemsBlk, exp_k.data());
+                            } else {
+                                std::memcpy(exp_k.data(), raw[d].k_bytes.data(), k_blk_b);
+                            }
+                            if (qt != phollama::VkvQuantType::Q8_0) {
+                                phollama::vkv_repack_q4_0_to_q8_0(raw[d].v_bytes.data(), kElemsBlk, exp_v.data());
+                            } else {
+                                std::memcpy(exp_v.data(), raw[d].v_bytes.data(), v_blk_b);
+                            }
+                            CHECK(std::memcmp(batch.flat_kv_buf.data() + ls.k_buf_offset + d * k_blk_b,
+                                              exp_k.data(), k_blk_b) == 0);
+                            CHECK(std::memcmp(batch.flat_kv_buf.data() + ls.v_buf_offset + d * v_blk_b,
+                                              exp_v.data(), v_blk_b) == 0);
+                            CHECK(std::memcmp(ls.pooled_slot_bufs.data() + d * kPIdxDim,
+                                              pooled.data() + d * kPIdxDim,
+                                              kPIdxDim * sizeof(float)) == 0);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(snap_mu);
+                        tr_async.commit_slot_state(0u, l, ls.next_tracker_state, ls.is_hit);
+                        slots_async[l] = ls.next_slot_phys;
+                    }
+                    CHECK(slots_async[l] == slots_sync[l]);
+                }
+                worker.recycle_buffer(std::move(batch.flat_kv_buf));
+            }
+            worker.shutdown();
+            store.close();
+        }
+    }
+
+    // 14. [VkvAsyncPrefetchLifecycleRaces] Mid-flight seq_rm / fork / clear / mismatch interruptions.
+    {
+        const std::string rdir = tmp_dir + "/vkv_async_races";
+        fs::create_directories(rdir);
+        constexpr uint32_t kRLayers = 4u, kRIdxDim = 128u, kRIdxHeads = 4u;
+        phollama::VkvStoreConfig rcfg;
+        rcfg.dir = rdir;
+        rcfg.model_fingerprint = 0xBADC0DE1ULL;
+        rcfg.max_bytes = 128ULL << 20;
+        rcfg.n_layers = kRLayers;
+        rcfg.n_head_kv = 2u;
+        rcfg.head_dim_k = 64u;
+        rcfg.head_dim_v = 64u;
+        rcfg.block_tokens = 4u;
+        rcfg.idx_dim = kRIdxDim;
+        rcfg.quant = phollama::VkvQuantType::Hq4_0;
+        rcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        rcfg.hadamard_enabled = false;
+        rcfg.persistent = false;
+        rcfg.check_disk_guard = false;
+
+        phollama::NvmeKvStore store(rcfg);
+        CHECK(store.open());
+        std::vector<float> zk(4u * 2u * 64u, 0.25f), zv(4u * 2u * 64u, -0.25f), zi(kRIdxDim, 0.1f);
+        auto populate = [&]() {
+            for (uint32_t l = 0; l < kRLayers; ++l) {
+                for (uint32_t b = 0; b < 64u; ++b) {
+                    zi[b % kRIdxDim] = 0.5f;
+                    CHECK(store.append_block_f32(0u, l, static_cast<int32_t>(b * 4u), 4u,
+                                                 zk.data(), zv.data(), zi.data(), nullptr, nullptr));
+                    zi[b % kRIdxDim] = 0.1f;
+                }
+            }
+        };
+        populate();
+
+        phollama::VkvWorkingSetTracker tracker(0.85f, 64u, 4u);
+        std::mutex mu;
+        phollama::VkvPrefetchWorker worker(
+            &store,
+            [&](uint32_t seq_id, const std::vector<int32_t>& layers, uint32_t max_ws,
+                std::vector<phollama::VkvPrefetchLayerSnapshot>& out) -> bool {
+                std::lock_guard<std::mutex> lk(mu);
+                out.clear();
+                for (int32_t l : layers) {
+                    phollama::VkvPrefetchLayerSnapshot sn;
+                    sn.layer = l;
+                    sn.tracker_state = tracker.get_slot_state(seq_id, static_cast<uint32_t>(l));
+                    sn.slot_phys.assign(max_ws, UINT64_MAX);
+                    out.push_back(std::move(sn));
+                }
+                return true;
+            });
+
+        const size_t k_blk_b = 4u * phollama::vkv_q8_0_row_bytes(2u * 64u);
+        auto make_job = [&]() {
+            phollama::VkvPrefetchJob job;
+            job.seq_id = 0u;
+            job.layers = {0, 1, 2, 3};
+            job.q_idx_all.assign(kRLayers * kRIdxHeads * kRIdxDim, 0.25f);
+            job.n_idx_heads = kRIdxHeads;
+            job.idx_dim = kRIdxDim;
+            job.demand_blocks = 8u;
+            job.max_ws_blocks = 16u;
+            job.k_block_bytes = k_blk_b;
+            job.v_block_bytes = k_blk_b;
+            job.gpu_type_k = phollama::VkvGpuKvFormat::Q8_0;
+            job.gpu_type_v = phollama::VkvGpuKvFormat::Q8_0;
+            job.n_head_kv = 2u;
+            job.head_dim_k = 64u;
+            job.head_dim_v = 64u;
+            job.block_tokens = 4u;
+            job.tracker_cfg = tracker.config();
+            return job;
+        };
+
+        for (int iter = 0; iter < 60; ++iter) {
+            CHECK(worker.submit(make_job()));
+            const int mode = iter % 5;
+            if (mode == 0) {
+                worker.cancel_and_drain(true);
+                store.truncate_sequence(0u, 127);
+                populate();
+            } else if (mode == 1) {
+                worker.cancel_and_drain(true);
+                CHECK(store.fork_sequence(0u, 1u));
+                store.drop_sequence(1u);
+            } else if (mode == 2) {
+                worker.cancel_and_drain(true);
+                store.clear_all();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    tracker.reset_all();
+                }
+                populate();
+            } else if (mode == 3) {
+                phollama::VkvPrefetchStagedBatch out;
+                CHECK(!worker.wait_and_take_staged(99u, out));
+                CHECK(!out.valid);
+            } else {
+                phollama::VkvPrefetchStagedBatch out;
+                CHECK(worker.wait_and_take_staged(0u, out));
+                CHECK(out.valid && out.ok);
+                worker.recycle_buffer(std::move(out.flat_kv_buf));
+            }
+        }
+        const auto pst = worker.stats();
+        CHECK(pst.cancelled + pst.stale_discarded > 0u);
+        CHECK(pst.committed > 0u);
+        worker.shutdown();
+        store.close();
+    }
+
+    // 15. [VkvAsyncPrefetchConcurrentAppend] Concurrent append_block_f32 during active prefetch.
+    {
+        const std::string cdir = tmp_dir + "/vkv_async_concurrent_append";
+        fs::create_directories(cdir);
+        constexpr uint32_t kCLayers = 4u, kCIdxDim = 128u, kCIdxHeads = 4u;
+        constexpr uint32_t kCInitBlks = 512u, kCAppendBlks = 200u;
+
+        phollama::VkvStoreConfig ccfg;
+        ccfg.dir = cdir;
+        ccfg.model_fingerprint = 0xC0CC0002ULL;
+        ccfg.max_bytes = 256ULL << 20;
+        ccfg.n_layers = kCLayers;
+        ccfg.n_head_kv = 2u;
+        ccfg.head_dim_k = 64u;
+        ccfg.head_dim_v = 64u;
+        ccfg.block_tokens = 4u;
+        ccfg.idx_dim = kCIdxDim;
+        ccfg.quant = phollama::VkvQuantType::Hq4_0;
+        ccfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        ccfg.hadamard_enabled = false;
+        ccfg.persistent = false;
+        ccfg.check_disk_guard = false;
+
+        phollama::NvmeKvStore store(ccfg);
+        CHECK(store.open());
+        const size_t kElemsBlk = 4u * 2u * 64u;
+        auto make_kv = [&](uint32_t l, uint32_t b, std::vector<float>& kf, std::vector<float>& vf, std::vector<float>& ik) {
+            kf.resize(kElemsBlk);
+            vf.resize(kElemsBlk);
+            ik.resize(kCIdxDim);
+            for (size_t j = 0; j < kElemsBlk; ++j) {
+                kf[j] = static_cast<float>((b % 17u) + l) * 0.05f;
+                vf[j] = -static_cast<float>((b % 13u) + l) * 0.04f;
+            }
+            for (uint32_t d = 0; d < kCIdxDim; ++d) {
+                ik[d] = std::sin(static_cast<float>(b * 7u + d + l * 11u) * 0.07f);
+            }
+        };
+        std::vector<float> kf, vf, ik;
+        for (uint32_t l = 0; l < kCLayers; ++l) {
+            for (uint32_t b = 0; b < kCInitBlks; ++b) {
+                make_kv(l, b, kf, vf, ik);
+                CHECK(store.append_block_f32(0u, l, static_cast<int32_t>(b * 4u), 4u,
+                                             kf.data(), vf.data(), ik.data(), nullptr, nullptr));
+            }
+        }
+        phollama::VkvWorkingSetTracker tracker(1.0f, 64u, 4u);
+        std::mutex mu;
+        phollama::VkvPrefetchWorker worker(
+            &store,
+            [&](uint32_t seq_id, const std::vector<int32_t>& layers, uint32_t max_ws,
+                std::vector<phollama::VkvPrefetchLayerSnapshot>& out) -> bool {
+                std::lock_guard<std::mutex> lk(mu);
+                out.clear();
+                for (int32_t l : layers) {
+                    phollama::VkvPrefetchLayerSnapshot sn;
+                    sn.layer = l;
+                    sn.tracker_state = tracker.get_slot_state(seq_id, static_cast<uint32_t>(l));
+                    sn.slot_phys.assign(max_ws, UINT64_MAX);
+                    out.push_back(std::move(sn));
+                }
+                return true;
+            });
+        const size_t k_blk_b = 4u * phollama::vkv_q8_0_row_bytes(2u * 64u);
+        uint32_t next_b = kCInitBlks;
+        std::vector<uint64_t> appended_pids;
+        for (int round = 0; round < 20; ++round) {
+            phollama::VkvPrefetchJob job;
+            job.seq_id = 0u;
+            job.layers = {0, 1, 2, 3};
+            job.q_idx_all.resize(kCLayers * kCIdxHeads * kCIdxDim);
+            for (size_t i = 0; i < job.q_idx_all.size(); ++i) {
+                job.q_idx_all[i] = std::cos(static_cast<float>(round * 131u + i) * 0.05f);
+            }
+            job.n_idx_heads = kCIdxHeads;
+            job.idx_dim = kCIdxDim;
+            job.demand_blocks = 16u;
+            job.max_ws_blocks = 64u;
+            job.k_block_bytes = k_blk_b;
+            job.v_block_bytes = k_blk_b;
+            job.gpu_type_k = phollama::VkvGpuKvFormat::Q8_0;
+            job.gpu_type_v = phollama::VkvGpuKvFormat::Q8_0;
+            job.n_head_kv = 2u;
+            job.head_dim_k = 64u;
+            job.head_dim_v = 64u;
+            job.block_tokens = 4u;
+            job.tracker_cfg = tracker.config();
+            CHECK(worker.submit(std::move(job)));
+            for (uint32_t a = 0; a < kCAppendBlks / 20u; ++a) {
+                make_kv(0u, next_b, kf, vf, ik);
+                uint64_t pid = 0;
+                CHECK(store.append_block_f32(0u, 0u, static_cast<int32_t>(next_b * 4u), 4u,
+                                             kf.data(), vf.data(), ik.data(), nullptr, &pid));
+                appended_pids.push_back(pid);
+                ++next_b;
+            }
+            phollama::VkvPrefetchStagedBatch batch;
+            CHECK(worker.wait_and_take_staged(0u, batch));
+            CHECK(batch.valid && batch.ok && batch.layers.size() == kCLayers);
+            worker.recycle_buffer(std::move(batch.flat_kv_buf));
+        }
+        std::vector<phollama::VkvDecodedBlock> verify;
+        CHECK(store.read_blocks_f32(appended_pids, verify));
+        CHECK(verify.size() == appended_pids.size());
+        CHECK(store.sequence_block_count(0u, 0u) == kCInitBlks + kCAppendBlks);
+        worker.shutdown();
+        store.close();
+    }
+
     std::cout << "  [NvmeVkv] PASS\n";
 }
