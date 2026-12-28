@@ -5257,6 +5257,7 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
         phollama::ServerConfig cfg;
         cfg.host = "127.0.0.1";
         cfg.port = 0;
+        cfg.sessions_dir = tmp_dir + "/chat_tcp_sessions";
         phollama::HttpServer srv(reg, cfg);
         srv.bind_listener();
         uint16_t port = srv.bound_port();
@@ -5328,6 +5329,7 @@ void test_interactive_chat_repl(const std::string& bin_path, const std::string& 
         reg.register_model(toy_path, "uds-toy", true);
         phollama::ServerConfig cfg;
         cfg.unix_socket_path = sock_path;
+        cfg.sessions_dir = tmp_dir + "/chat_uds_sessions";
         phollama::HttpServer srv(reg, cfg);
         bool uds_bound = false;
         try {
@@ -12814,6 +12816,7 @@ void test_decode_tps_excludes_prefill_first_token(const std::string& tmp_dir) {
         phollama::ServerConfig cfg;
         cfg.host = "127.0.0.1";
         cfg.port = 0;
+        cfg.sessions_dir = tmp_dir + "/decode_tps_sessions";
         phollama::HttpServer srv(*reg, cfg);
         srv.bind_listener();
         uint16_t port = srv.bound_port();
@@ -12942,7 +12945,12 @@ int main(int argc, char** argv) {
     char* dir_ptr = ::mkdtemp(tmpl);
     CHECK(dir_ptr != nullptr);
     std::string tmp_dir(dir_ptr);
+    const std::string test_home = tmp_dir + "/home";
+    std::filesystem::create_directories(test_home);
+    ::setenv("HOME", test_home.c_str(), 1);
+    ::setenv("XDG_CONFIG_HOME", (tmp_dir + "/xdg_config").c_str(), 1);
     ::setenv("XDG_CACHE_HOME", (tmp_dir + "/xdg_cache").c_str(), 1);
+    CHECK(phollama::default_sessions_dir() == test_home + "/.phollama/sessions");
 
     test_json();
     test_tensor_and_quantization();

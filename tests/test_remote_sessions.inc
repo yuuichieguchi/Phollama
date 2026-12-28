@@ -508,6 +508,21 @@
             CHECK(html.find("attachToSessionRun") != std::string::npos);
             CHECK(html.find("/v1/remotes/select") != std::string::npos);
             CHECK(html.find("/v1/sessions/' + encodeURIComponent(sid) + '/runs") != std::string::npos);
+            CHECK(html.find("saveThreadsLocal") != std::string::npos);
+            CHECK(html.find("hydrateGeneration") != std::string::npos);
+            CHECK(html.find("threadMutationSeq") != std::string::npos);
+            const size_t ensure_pos = html.find("async function ensureThreadLoaded(");
+            const size_t hydrate_pos = html.find("async function hydrateServerSessions(");
+            CHECK(ensure_pos != std::string::npos && hydrate_pos != std::string::npos && hydrate_pos > ensure_pos);
+            const std::string ensure_body = html.substr(ensure_pos, hydrate_pos - ensure_pos);
+            CHECK(ensure_body.find("saveThreadsLocal()") != std::string::npos);
+            CHECK(ensure_body.find("saveThreads()") == std::string::npos);
+            const size_t load_pos = html.find("function loadThreads()");
+            const size_t ser_pos = html.find("function serializeSessionMessages(");
+            CHECK(load_pos != std::string::npos && ser_pos != std::string::npos && ser_pos > load_pos);
+            const std::string load_body = html.substr(load_pos, ser_pos - load_pos);
+            CHECK(load_body.find("hydrateServerSessions(gen)") != std::string::npos);
+            CHECK(load_body.find("createThread") == std::string::npos);
         }
 
         std::cout << "  [RemoteSessions] PASS\n";

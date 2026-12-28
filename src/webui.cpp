@@ -1717,6 +1717,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   let threads = [];
   let activeThreadId = null;
+  let hydrateGeneration = 0;
+  let threadMutationSeq = 0;
   let loadedModels = [];
   let modelCtxMap = {};
   let modelSamplingMap = {};
@@ -2913,12 +2915,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const r = await fetch('/v1/sessions/' + encodeURIComponent(safeSessionId(t.id)), {headers: apiHeaders()});
       if (!r.ok) return;
       const rec = await r.json();
+      if (!threads.includes(t)) return;
       if (rec && Array.isArray(rec.messages)) {
         t.messages = rec.messages;
         if (rec.title) t.title = rec.title;
         if (rec.updated_at_ms) t.updated_at_ms = rec.updated_at_ms;
         delete t._lazy;
-        saveThreads();
+        saveThreadsLocal();
       }
       const ar = rec && rec.active_run ? rec.active_run : null;
       if (ar && (ar.status === 'running' || ar.status === 'waiting_approval')) {
@@ -2941,13 +2944,21 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     } catch (_) {}
   }
 
-  async function hydrateServerSessions() {
+  async function hydrateServerSessions(gen) {
+    const isStale = () => (gen !== undefined && gen !== hydrateGeneration);
+    const startMutSeq = threadMutationSeq;
     try {
       const r = await fetch('/v1/sessions', {headers: apiHeaders()});
-      if (!r.ok) return;
+      if (isStale()) return;
+      if (!r.ok) {
+        if (!threads.length) createThread(true, true);
+        return;
+      }
       const j = await r.json();
+      if (isStale()) return;
       const list = Array.isArray(j.sessions) ? j.sessions.slice() : [];
       list.sort((a, b) => Number((b && b.updated_at_ms) || 0) - Number((a && a.updated_at_ms) || 0));
+      const hadActiveThread = !!activeThreadId && threads.some(t => t && t.id === activeThreadId);
       const byId = new Map();
       threads.forEach(t => { if (t && t.id) byId.set(safeSessionId(t.id), t); });
       let changed = false;
@@ -2978,10 +2989,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           }
         }
       });
+      if (!threads.length) {
+        createThread(true, true);
+        return;
+      }
       const promptEmpty = !($('prompt') && $('prompt').value.trim());
       let cur = activeThread();
-      if (list.length > 0 && (!cur || !cur.messages || cur.messages.length === 0) && promptEmpty) {
-        if (cur && (!cur.messages || cur.messages.length === 0) && !list.some(s => s && safeSessionId(s.id) === safeSessionId(cur.id))) {
+      const shouldSelectPreferred = threadMutationSeq === startMutSeq && list.length > 0 && (
+        !hadActiveThread ||
+        ((!cur || !cur.messages || cur.messages.length === 0) && promptEmpty)
+      );
+      if (shouldSelectPreferred) {
+        if (hadActiveThread && cur && (!cur.messages || cur.messages.length === 0) && !list.some(s => s && safeSessionId(s.id) === safeSessionId(cur.id))) {
           threads = threads.filter(t => t.id !== cur.id);
         }
         const preferred = list.find(s => s && (s.run_status === 'running' || s.run_status === 'waiting_approval')) || list[0];
@@ -2989,6 +3008,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           const targetId = safeSessionId(preferred.id);
           activeThreadId = targetId;
           changed = true;
+          saveThreadsLocal();
           renderThreads();
           const chosen = activeThread();
           if (chosen) {
@@ -2997,27 +3017,31 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           }
         }
       }
-      if (changed) renderThreads();
+      if (changed) {
+        saveThreadsLocal();
+        renderThreads();
+      }
       cur = activeThread();
       if (cur && (cur._runStatus === 'running' || cur._runStatus === 'waiting_approval') &&
           (!activeRunInfo || activeRunInfo.sessionId !== safeSessionId(cur.id))) {
         ensureThreadLoaded(cur, true);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (!isStale() && !threads.length) {
+        createThread(true, true);
+      }
+    }
   }
 
   function loadThreads() {
+    const gen = ++hydrateGeneration;
     try { threads = JSON.parse(localStorage.getItem(currentStorageKey()) || '[]'); } catch (_) { threads = []; }
     if (!Array.isArray(threads)) threads = [];
-    if (!threads.length) {
-      createThread(true, true);
-    } else {
-      activeThreadId = threads[0].id;
-      stickToBottom = true;
-      renderThreads();
-      renderMessages();
-    }
-    hydrateServerSessions();
+    activeThreadId = threads.length ? threads[0].id : null;
+    stickToBottom = true;
+    renderThreads();
+    renderMessages();
+    hydrateServerSessions(gen);
   }
   function serializeSessionMessages(msgs) {
     return (msgs || []).map(m => {
@@ -3034,7 +3058,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       return out;
     });
   }
-  function saveThreads() {
+  function saveThreadsLocal() {
     try {
       localStorage.setItem(currentStorageKey(), JSON.stringify(threads));
     } catch (_) {
@@ -3052,6 +3076,9 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         localStorage.setItem(currentStorageKey(), JSON.stringify(slim));
       } catch (__) {}
     }
+  }
+  function saveThreads() {
+    saveThreadsLocal();
     const cur = activeThread();
     if (cur && cur.id && !cur._lazy && !(activeRunInfo && activeRunInfo.sessionId === safeSessionId(cur.id))) {
       fetch('/v1/sessions', {
@@ -3099,6 +3126,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       promptEl.focus();
       return;
     }
+    threadMutationSeq++;
     const t = {id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), title: 'New Chat', messages: [], _runStatus: 'idle'};
     threads.unshift(t);
     activeThreadId = t.id;
@@ -3154,6 +3182,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       del.title = 'Delete chat';
       del.onclick = e => {
         e.stopPropagation();
+        threadMutationSeq++;
         if (activeThreadId === t.id && aborters.length) {
           rejectPendingToolPrompts();
           aborters.forEach(a => a.abort());
@@ -3725,7 +3754,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 )HTML";
     s += R"HTML(    const th = activeThread();
     const prevScroll = messagesEl.scrollTop;
-    if (isStreamingUpdate && th.messages.length) {
+    if (isStreamingUpdate && th && th.messages.length) {
       const lastIdx = th.messages.length - 1;
       const m = th.messages[lastIdx];
       const lastEl = messagesEl.lastElementChild;
@@ -3775,7 +3804,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       });
     });
     messagesEl.innerHTML = '';
-    if (!th.messages.length) {
+    if (!th || !th.messages.length) {
       const welcome = document.createElement('div');
       welcome.className = 'welcome-hero';
       welcome.innerHTML = `<img class="welcome-icon brand-logo-dark" src="/favicon.svg" width="64" height="64" alt="Phollama"><img class="welcome-icon brand-logo-light" src="/logo-light.svg" width="64" height="64" alt="Phollama">
@@ -4708,6 +4737,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 
   async function runCompletion() {
     const th = activeThread();
+    if (!th) return;
     sendBtn.style.display = 'none';
     stopBtn.style.display = '';
     aborters = [];
@@ -4881,7 +4911,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       showToast('No models loaded. Click Models to pull one, or start with --models-dir <path>.', 'warn');
       return;
     }
+    if (!activeThread()) {
+      createThread(true, true);
+    }
     const th = activeThread();
+    threadMutationSeq++;
     const textAtts = attachments.filter(a => !a.isImage);
     const imgAtts = attachments.filter(a => a.isImage && a.dataUrl).map(a => a.dataUrl);
     if (attachments.length) {
