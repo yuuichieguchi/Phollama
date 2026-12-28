@@ -388,3 +388,43 @@ On macOS Direct-I/O (`F_NOCACHE=1`, `F_RDAHEAD=0`), Apple M1 Pro 32GB internal N
 | **64K randread QD=16** | **`3,657.88 MB/s`** (`3,488.43 MiB/s`, `55,815 IOPS`, avg `286.47 us`, p50 `226.58 us`, p99 `821.00 us`) | `655.78 MB/s` (`625.40 MiB/s`, `10,006 IOPS`, avg `1,598.56 us`, p50 `1,352.83 us`, p99 `11,668.00 us`) | `600.32 MB/s` (`572.51 MiB/s`, `9,160 IOPS`, avg `1,746.22 us`, p50 `1,710.46 us`, p99 `2,576.00 us`) | **`5.58x`** |
 
 Methodology (isolated storage microbenchmark, separate from the cold 3-turn chat release gate): 4 KiB-aligned `posix_memalign` `pread` loops (`F_NOCACHE=1`, `F_RDAHEAD=0`, 5.0 s per case, XOR payload checksum) over a freshly written 1 GiB non-zero incompressible PRNG file (`F_NOCACHE=1` + `F_FULLFSYNC`, deleted on exit) on both drives, plus a read-only cold cross-check on an existing 28.3 GiB model file (`/Volumes/SP_SSD_1TB/models/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf`).
+
+## 6. Tiered Virtual KV (NVMe-VKV) Full 1M-Token 2-Turn Benchmark (Apple M1 Pro 32GB)
+
+### Conclusion
+
+On **Apple M1 Pro 32GB Unified Memory + External USB SSD (`/Volumes/SP_SSD_1TB`) + Local NVMe cache**, Phollama (`e4dd5b4`, upcoming `v0.19.4`) runs a full **`1,009,210`-token** `Qwen4-35B-A3B` 2-turn conversation with constant **`100.94 MiB`** GPU KV VRAM, **`9.96 GiB`** active NVMe storage, **`14.16 GiB`** peak RSS, and **`Swap +0`** (`vm_swapouts_delta = 0`). Turn 1 achieves **`3/3` verbatim passkey recall** (at 10%, 50%, and 90% depth) and **`18.44 tok/s`** decode after a **`6,221.40 s`** (`1h 43m 41s`, `162.2 tok/s`) cold prefill. Turn 2 restores all `1,009,210` cached tokens via CoW VKV `HybridRadix` with **`0.94 s` engine prefill (`1.81 s` client TTFT)**, **`18.07 tok/s`** decode, and only **`+0.24 MiB`** additional NVMe storage.
+
+This long-context NVMe-VKV benchmark is separate from the cold 3-turn chat release gate protocol.
+
+### Data
+
+| Turn | Prompt Tokens | Cached Tokens | Engine Prefill / Client TTFT | Decode (`tok/s`, Engine / Client) | Output (`gen` / `think`) | GPU KV | NVMe KV / Cold Blocks | Recall / Quality |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Turn 1 (cold 1M)** | `1,009,210` | `0` | **`6,221.40 s`** (`162.2 tok/s`) / `6,222.13 s` | **`18.44`** / `18.91` | `243` / `190` (`finish=stop`) | **`100.94 MiB`** | `10,199.32 MiB` (`9.96 GiB`, `2,522,350`) | **`3/3`** verbatim (`ALPHA` 10%, `BETA` 50%, `GAMMA` 90% + all 3 facility names) |
+| **Turn 2 (CoW VKV restore)** | `1,009,290` (`80` new) | **`1,009,210`** | **`0.94 s`** (`85.0 tok/s`) / **`1.81 s`** | **`18.07`** / `18.57` | `190` / `157` (`finish=stop`) | **`100.94 MiB`** | `10,199.56 MiB` (`9.96 GiB`, `2,522,410`, **`+0.24 MiB`**) | Verbatim `BETA` confirmation + all 3 facility names |
+
+- **Memory, swap & cleanup**:
+  - Peak RSS: **`14.16 GiB`** (`14,499.7 MiB`); final RSS: `13.75 GiB` (`14,082.9 MiB`); `phys_footprint`: `15.80 GiB` (`16,960,861,552` bytes).
+  - System swap: `0.00M -> 0.00M` (`Swap +0.0 MiB`, `vm_swapouts_delta = 0`).
+  - Live NVMe files prior to shutdown: `10,333,528,064` B `.kvblk` + `363,292,048` B `.kvidx`. After `SIGTERM`, `~/.cache/phollama/vkv` contained zero leftover files.
+- **Turn 2 CoW VKV telemetry**: `vkv_refresh_hits = 35`, `vkv_refresh_misses = 20,605`, cumulative `vkv_pread_ms = 131,948.093 ms` (Turn 1: `26 / 20,124`, `130,033.386 ms`).
+
+### Environment
+
+- **Hardware & Storage**: `Apple M1 Pro 32GB Unified Memory + External USB SSD (/Volumes/SP_SSD_1TB) + Local NVMe cache` (`~/.cache/phollama/vkv`).
+- **Software & Commit**: Phollama `e4dd5b4` (upcoming `v0.19.4`, built from `b53a4fd` with SIMD/parallel multi-token QSA scoring and `>32K` CoW VKV `HybridRadix` restore fix).
+- **Model**: `Qwen4-35B-A3B` (`qwen4:35b-a3b` Ollama SafeTensors manifest, `--fast --moe-quant q2_k`, dense `q4_0` from `.phdc` cache, auto-paired `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` stepping aside past `32K`).
+- **Workload**: Non-repetitive `10,834`-section engineering log archive (`3,116,390` bytes, `1,009,210` tokens) with three planted passkey override codes at 10% (`AMBER-FALCON-7492`), 50% (`COBALT-HERON-3815`), and 90% (`SILVER-CEDAR-9264`) depth, `temperature=0.0`, Turn 1 `reasoning_budget_tokens=512` / `max_tokens=1024`, Turn 2 `reasoning_budget_tokens=256` / `max_tokens=512`.
+- **Unit tests**: `./build/test_nvme_vkv` (`ALL PASS`, including multi-chunk tie-break parity and `512-tok x 131072-blk` QSA scale probe at `66.90 ms/call`) and `./build/test_all` (`ALL PHOLLAMA TESTS PASSED!`).
+- **40K 2-turn smoke pre-check** (same flags): Turn 1 `39,949 tok` (`192.75 s` TTFT, `23.1 tok/s` decode, `3/3` recall, `400.23 MiB` NVMe); Turn 2 `40,038 tok` (`39,949` cached, `1.14 s` TTFT, `23.5 tok/s` decode, `400.56 MiB` NVMe, `Swap +0.0 MiB`).
+
+### Launch Command
+
+```sh
+./build/Phollama serve /Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b \
+  --fast --moe-quant q2_k \
+  --ctx-size 1048576 \
+  --kv-virtual on --kv-virtual-quant hq4_0 --kv-virtual-hot-tokens 512 --kv-virtual-max-mib 16384 \
+  --parallel 1 --no-local-tools --no-web-tools --no-mcp --port 11499
+```
