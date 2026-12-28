@@ -10036,7 +10036,9 @@ void LlamaEngine::scheduler_loop() const {
                     }
                 }
 
-                const bool has_dflash_draft_mem = (draft_is_dflash_family_ && draft_mem != nullptr);
+                const bool has_dflash_draft_mem =
+                    (draft_is_dflash_family_ && draft_mem != nullptr) &&
+                    (draft_n_ctx_per_slot_ == 0u || next_req->prompt.size() + 32u < draft_n_ctx_per_slot_);
                 constexpr size_t kDFlashPreThinkSwaPad = 8u;
                 const size_t dflash_swa_keep =
                     (has_dflash_draft_mem && dspark_swa_win_ > 0)
@@ -11757,7 +11759,7 @@ void LlamaEngine::scheduler_loop() const {
                 const size_t min_idx = (sl.req->prompt.size() > 6) ? (sl.req->prompt.size() - 6) : 0;
                 for (size_t idx = sl.req->prompt.size(); idx-- > min_idx;) {
                     if (sl.req->prompt[idx] == think_tid && idx >= 8 &&
-                        idx > sl.prompt_cursor && idx < sl.prompt_cursor + take) {
+                        idx > sl.prompt_cursor && idx <= sl.prompt_cursor + take) {
                         std::vector<uint32_t> ckpt_prefix(
                             sl.req->prompt.begin(),
                             sl.req->prompt.begin() + static_cast<ptrdiff_t>(idx));
@@ -11772,7 +11774,9 @@ void LlamaEngine::scheduler_loop() const {
                         const bool need_disk = (kv_disk_cache_ && ckpt_prefix.size() >= 32 &&
                                                 !kv_disk_cache_->has_exact_entry(ckpt_prefix));
                         if (need_hybrid || need_disk) {
-                            take = idx - sl.prompt_cursor;
+                            if (idx < sl.prompt_cursor + take) {
+                                take = idx - sl.prompt_cursor;
+                            }
                             plan.snapshot_hybrid_at_chunk_end = true;
                             if (prof_decode) {
                                 std::fprintf(stderr,
@@ -11831,7 +11835,7 @@ void LlamaEngine::scheduler_loop() const {
         std::vector<uint32_t> active_ckpt_prefix;
         size_t active_ckpt_pos = 0;
         std::vector<uint8_t> captured_ckpt_blob;
-        if (opts_.enable_prefix_cache && !supports_partial_seq_rm_ &&
+        if (opts_.enable_prefix_cache && !supports_partial_seq_rm_ && !kv_virtual_active_ &&
             (hybrid_radix_capacity_ > 0 || kv_disk_cache_) &&
             plans.size() == 1 && plans[0].kind == StepKind::PrefillChunk &&
             !slots_[plans[0].slot_idx].req->is_multimodal &&

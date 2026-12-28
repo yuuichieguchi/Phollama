@@ -617,6 +617,180 @@ int main() {
                   << ", 8-tok=" << msm << "ms err=" << max_errm << ")\n";
     }
 
+    // 7. Bit-exact SIMD vkv_dequantize_q8_0 parity, multi-chunk multi-token tie-breaking,
+    //    and 512-token QSA scale timing probe (256K & 512K context equivalents).
+    {
+        // 7a. Bit-exact dequantize parity for n = 128, 256, and non-multiple tail n = 70.
+        for (size_t n_deq : {size_t{128}, size_t{256}, size_t{70}}) {
+            std::vector<float> src(n_deq);
+            for (size_t i = 0; i < n_deq; ++i) {
+                src[i] = std::sin(static_cast<float>(i + 5u) * 0.27f) * 3.5f;
+            }
+            std::vector<uint8_t> q8(phollama::vkv_q8_0_row_bytes(n_deq));
+            phollama::vkv_quantize_q8_0(src.data(), n_deq, q8.data());
+            std::vector<float> got(n_deq, 0.0f);
+            phollama::vkv_dequantize_q8_0(q8.data(), n_deq, got.data());
+            const size_t nb = (n_deq + 31u) / 32u;
+            for (size_t b = 0; b < nb; ++b) {
+                const size_t base_idx = b * 32u;
+                const size_t cnt = std::min<size_t>(32u, n_deq - base_idx);
+                const uint8_t* in = q8.data() + b * 34u;
+                uint16_t d16 = 0;
+                std::memcpy(&d16, in, 2u);
+                const float d = phollama::vkv_f16_to_f32(d16);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const float ref = d * static_cast<float>(static_cast<int8_t>(in[2u + j]));
+                    CHECK(got[base_idx + j] == ref);
+                }
+            }
+        }
+
+        // 7b. Multi-chunk (5000 blocks) multi-token (32 tok) parity with exact duplicate keys
+        //     placed across chunk boundaries to exercise pid tie-breaking.
+        const fs::path mdir = base / "multichunk_qsa";
+        fs::create_directories(mdir, ec);
+        constexpr uint32_t kMBlocks = 5000u;
+        constexpr uint32_t kMDim = 128u;
+        constexpr uint32_t kMHeads = 4u;
+        constexpr uint32_t kMTopK = 32u;
+        constexpr uint32_t kMToks = 32u;
+        phollama::VkvStoreConfig mcfg;
+        mcfg.dir = utf8_from_path(mdir);
+        mcfg.model_fingerprint = fp ^ 0x8888ULL;
+        mcfg.max_bytes = 256ULL << 20;
+        mcfg.n_layers = 1u;
+        mcfg.n_head_kv = 1u;
+        mcfg.head_dim_k = 64u;
+        mcfg.head_dim_v = 64u;
+        mcfg.block_tokens = 4u;
+        mcfg.idx_dim = kMDim;
+        mcfg.quant = phollama::VkvQuantType::Hq4_0;
+        mcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        mcfg.persistent = false;
+        mcfg.check_disk_guard = false;
+
+        phollama::NvmeKvStore mstore(mcfg);
+        std::string merr;
+        CHECK(mstore.open(&merr));
+        std::vector<float> zk(4u * 64u, 0.0f), zv(4u * 64u, 0.0f);
+        std::vector<float> blk_deq(static_cast<size_t>(kMBlocks) * kMDim);
+        std::vector<uint64_t> blk_pids(kMBlocks);
+        std::vector<uint8_t> tmp_q8(phollama::vkv_q8_0_row_bytes(kMDim));
+        std::vector<float> tie_key(kMDim);
+        for (uint32_t d = 0; d < kMDim; ++d) {
+            tie_key[d] = std::sin(static_cast<float>(d + 1u) * 0.13f) * 2.5f;
+        }
+        for (uint32_t b = 0; b < kMBlocks; ++b) {
+            std::vector<float> ik(kMDim);
+            if (b == 10u || b == 1030u || b == 2050u || b == 4100u || b == 4900u) {
+                ik = tie_key;
+            } else {
+                for (uint32_t d = 0; d < kMDim; ++d) {
+                    ik[d] = std::cos(static_cast<float>(b * 17u + d * 11u) * 0.029f);
+                }
+            }
+            CHECK(mstore.append_block_f32(0u, 0u, static_cast<int32_t>(b * 4u), 4u,
+                                          zk.data(), zv.data(), ik.data(), nullptr, &blk_pids[b]));
+            phollama::vkv_quantize_q8_0(ik.data(), kMDim, tmp_q8.data());
+            phollama::vkv_dequantize_q8_0(tmp_q8.data(), kMDim, blk_deq.data() + static_cast<size_t>(b) * kMDim);
+        }
+
+        std::vector<float> qm(static_cast<size_t>(kMToks) * kMHeads * kMDim);
+        for (size_t i = 0; i < qm.size(); ++i) qm[i] = std::sin(static_cast<float>(i + 7u) * 0.07f);
+        std::vector<uint64_t> got_pidsm;
+        std::vector<float> got_scm;
+        CHECK(mstore.score_qsa_index(0u, 0u, qm.data(), kMHeads, kMToks, 0u, kMTopK, got_pidsm, got_scm));
+        CHECK(got_pidsm.size() == kMTopK);
+
+        auto raw_desc = [](const std::pair<float, uint64_t>& a, const std::pair<float, uint64_t>& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        };
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kMDim));
+        const size_t k_tok = std::clamp<size_t>((static_cast<size_t>(kMTopK) * 4u) / kMToks, 16u, 64u);
+        std::unordered_map<uint64_t, std::pair<float, float>> norm_ref;
+        for (uint32_t t = 0; t < kMToks; ++t) {
+            std::vector<std::pair<float, uint64_t>> top_t(kMBlocks);
+            for (uint32_t b = 0; b < kMBlocks; ++b) {
+                const float* kv = blk_deq.data() + static_cast<size_t>(b) * kMDim;
+                float sum_h = 0.0f;
+                for (uint32_t h = 0; h < kMHeads; ++h) {
+                    const float* qv = qm.data() + (static_cast<size_t>(t) * kMHeads + h) * kMDim;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < kMDim; ++d) dot += qv[d] * kv[d];
+                    if (dot > 0.0f) sum_h += dot;
+                }
+                top_t[b] = {sum_h * inv_sqrt_d, blk_pids[b]};
+            }
+            std::partial_sort(top_t.begin(), top_t.begin() + static_cast<std::ptrdiff_t>(k_tok), top_t.end(), raw_desc);
+            top_t.resize(k_tok);
+            const float m_t = top_t[0].first;
+            for (const auto& [raw_sc, pid] : top_t) {
+                const float nsc = raw_sc - m_t;
+                auto it = norm_ref.find(pid);
+                if (it == norm_ref.end()) {
+                    norm_ref.emplace(pid, std::make_pair(nsc, raw_sc));
+                } else {
+                    if (nsc > it->second.first) it->second.first = nsc;
+                    if (raw_sc > it->second.second) it->second.second = raw_sc;
+                }
+            }
+        }
+        struct RefMerged { float norm_sc; float raw_sc; uint64_t pid; };
+        std::vector<RefMerged> refm;
+        for (const auto& [pid, sr] : norm_ref) refm.push_back({sr.first, sr.second, pid});
+        std::sort(refm.begin(), refm.end(), [](const RefMerged& a, const RefMerged& b) {
+            if (a.norm_sc != b.norm_sc) return a.norm_sc > b.norm_sc;
+            if (a.raw_sc != b.raw_sc) return a.raw_sc > b.raw_sc;
+            return a.pid < b.pid;
+        });
+        CHECK(refm.size() >= kMTopK);
+        float max_errm = 0.0f;
+        for (uint32_t i = 0; i < kMTopK; ++i) {
+            CHECK(got_pidsm[i] == refm[i].pid);
+            max_errm = std::max(max_errm, std::fabs(got_scm[i] - refm[i].raw_sc));
+        }
+        CHECK(max_errm < 1e-4f);
+        mstore.close();
+        std::cout << "  [MultiChunkMultiTokTieBreak] PASS (5000 blk, 32 tok, err=" << max_errm << ")\n";
+
+        // 7c. Scale timing probe (informational): 512-tok x 4-head x 128-dim over 65536 and 131072 blocks.
+        const fs::path pdir = base / "scale_probe_qsa";
+        fs::create_directories(pdir, ec);
+        constexpr uint32_t kPBlocks = 131072u;
+        constexpr uint32_t kPToks = 512u;
+        constexpr uint32_t kPTopK = 512u;
+        phollama::VkvStoreConfig pcfg = mcfg;
+        pcfg.dir = utf8_from_path(pdir);
+        pcfg.model_fingerprint = fp ^ 0x9999ULL;
+        pcfg.max_bytes = 1024ULL << 20;
+        phollama::NvmeKvStore pstore(pcfg);
+        CHECK(pstore.open(&merr));
+        std::vector<float> ik_p(kMDim, 0.0f);
+        for (uint32_t b = 0; b < kPBlocks; ++b) {
+            ik_p[b % kMDim] = 0.25f + static_cast<float>(b & 7u) * 0.1f;
+            ik_p[(b + 31u) % kMDim] = -0.15f;
+            CHECK(pstore.append_block_f32(0u, 0u, static_cast<int32_t>(b * 4u), 4u,
+                                          zk.data(), zv.data(), ik_p.data(), nullptr, nullptr));
+            ik_p[b % kMDim] = 0.0f;
+            ik_p[(b + 31u) % kMDim] = 0.0f;
+        }
+        std::vector<float> qp(static_cast<size_t>(kPToks) * kMHeads * kMDim);
+        for (size_t i = 0; i < qp.size(); ++i) qp[i] = std::cos(static_cast<float>(i + 3u) * 0.05f);
+        std::vector<uint64_t> out_p;
+        std::vector<float> out_s;
+        const auto t256_0 = std::chrono::steady_clock::now();
+        CHECK(pstore.score_qsa_index(0u, 0u, qp.data(), kMHeads, kPToks, 65536u, kPTopK, out_p, out_s));
+        const double ms_256k = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t256_0).count();
+        const auto t512_0 = std::chrono::steady_clock::now();
+        CHECK(pstore.score_qsa_index(0u, 0u, qp.data(), kMHeads, kPToks, 131072u, kPTopK, out_p, out_s));
+        const double ms_512k = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t512_0).count();
+        pstore.close();
+        const double proj_1m_s = (ms_512k * 10.0 * 1953.0) / 1000.0;
+        std::cout << "  [QsaScaleProbe] 512-tok x 65536-blk=" << ms_256k
+                  << "ms, 512-tok x 131072-blk=" << ms_512k
+                  << "ms, projected 1M QSA prefill=" << proj_1m_s << "s\n";
+    }
+
     fs::remove_all(base, ec);
     std::cout << "[test_nvme_vkv] ALL PASS\n";
     return 0;

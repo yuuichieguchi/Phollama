@@ -526,6 +526,130 @@ void vkv_sgemm_nt(
     }
 }
 #endif // !defined(PHOLLAMA_USE_ACCELERATE)
+#if defined(__x86_64__) || defined(_M_X64)
+VKV_TARGET_AVX2_FMA
+void vkv_dequantize_q8_0_avx2(const uint8_t* src, size_t nb_full, float* dst) {
+    for (size_t b = 0; b < nb_full; ++b) {
+        const uint8_t* in = src + b * 34u;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, in, 2u);
+        const __m256 dv = _mm256_set1_ps(vkv_f16_to_f32(d16));
+        float* out = dst + b * 32u;
+        _mm256_storeu_ps(out + 0u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 2u))))));
+        _mm256_storeu_ps(out + 8u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 10u))))));
+        _mm256_storeu_ps(out + 16u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 18u))))));
+        _mm256_storeu_ps(out + 24u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 26u))))));
+    }
+}
+#endif
+
+static inline bool vkv_raw_desc(const std::pair<float, uint64_t>& a,
+                                const std::pair<float, uint64_t>& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second < b.second;
+}
+
+static inline void vkv_topk_push(std::vector<std::pair<float, uint64_t>>& heap,
+                                 size_t cap,
+                                 float sc,
+                                 uint64_t pid) {
+    if (cap == 0u) return;
+    if (heap.size() < cap) {
+        heap.emplace_back(sc, pid);
+        if (heap.size() == cap) {
+            std::make_heap(heap.begin(), heap.end(), vkv_raw_desc);
+        }
+        return;
+    }
+    const auto& worst = heap[0];
+    if (sc < worst.first || (sc == worst.first && pid >= worst.second)) {
+        return;
+    }
+    heap[0] = {sc, pid};
+    size_t idx = 0;
+    while (true) {
+        const size_t left = idx * 2u + 1u;
+        if (left >= cap) break;
+        const size_t right = left + 1u;
+        size_t best = left;
+        if (right < cap && vkv_raw_desc(heap[left], heap[right])) {
+            best = right;
+        }
+        if (!vkv_raw_desc(heap[idx], heap[best])) break;
+        std::swap(heap[idx], heap[best]);
+        idx = best;
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+VKV_TARGET_AVX2_FMA
+void vkv_reduce_qsa_token_avx2(
+    const float* scores_mat,
+    size_t t_base,
+    uint32_t n_idx_heads,
+    size_t cnt,
+    float inv_sqrt_d,
+    const uint64_t* base_pids,
+    float* lbest,
+    std::vector<std::pair<float, uint64_t>>& top_t,
+    size_t k_tok,
+    float& thresh) {
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vscale = _mm256_set1_ps(inv_sqrt_d);
+    __m256 vthresh = _mm256_set1_ps(thresh);
+    size_t i = 0;
+    for (; i + 8u <= cnt; i += 8u) {
+        __m256 sum;
+        if (n_idx_heads == 4u) {
+            const __m256 d0 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 0u) * cnt + i), vzero);
+            const __m256 d1 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 1u) * cnt + i), vzero);
+            const __m256 d2 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 2u) * cnt + i), vzero);
+            const __m256 d3 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 3u) * cnt + i), vzero);
+            sum = _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3));
+        } else {
+            sum = vzero;
+            for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                sum = _mm256_add_ps(
+                    sum, _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + h) * cnt + i), vzero));
+            }
+        }
+        const __m256 scv = _mm256_mul_ps(sum, vscale);
+        _mm256_storeu_ps(lbest + i, _mm256_max_ps(_mm256_loadu_ps(lbest + i), scv));
+        const int mask = _mm256_movemask_ps(_mm256_cmp_ps(scv, vthresh, _CMP_GE_OQ));
+        if (mask != 0) {
+            float tmp[8];
+            _mm256_storeu_ps(tmp, scv);
+            for (size_t j = 0; j < 8u; ++j) {
+                if (tmp[j] >= thresh) {
+                    vkv_topk_push(top_t, k_tok, tmp[j], base_pids[i + j]);
+                    if (top_t.size() == k_tok) {
+                        thresh = top_t[0].first;
+                        vthresh = _mm256_set1_ps(thresh);
+                    }
+                }
+            }
+        }
+    }
+    for (; i < cnt; ++i) {
+        float sum_h = 0.0f;
+        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+            const float dot = scores_mat[(t_base + h) * cnt + i];
+            if (dot > 0.0f) sum_h += dot;
+        }
+        const float sc = sum_h * inv_sqrt_d;
+        if (sc > lbest[i]) lbest[i] = sc;
+        if (sc >= thresh) {
+            vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+            if (top_t.size() == k_tok) thresh = top_t[0].first;
+        }
+    }
+}
+#endif
+
 constexpr char kVkvManifestMagic[8] = {'P', 'H', 'V', 'K', '0', '0', '0', '1'};
 constexpr char kVkvBlkMagic[8] = {'P', 'H', 'K', 'B', '0', '0', '0', '1'};
 constexpr char kVkvIdxMagic[8] = {'P', 'H', 'K', 'I', '0', '0', '0', '1'};
@@ -802,8 +926,39 @@ void vkv_quantize_q8_0(const float* src, size_t n, uint8_t* dst) {
 }
 
 void vkv_dequantize_q8_0(const uint8_t* src, size_t n, float* dst) {
+    const size_t nb_full = n / 32u;
+    size_t b_start = 0;
+#if defined(__ARM_NEON)
+    for (size_t b = 0; b < nb_full; ++b) {
+        const uint8_t* in = src + b * 34u;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, in, 2u);
+        const float32x4_t dv = vdupq_n_f32(vkv_f16_to_f32(d16));
+        const int8x16_t k0 = vld1q_s8(reinterpret_cast<const int8_t*>(in + 2u));
+        const int8x16_t k1 = vld1q_s8(reinterpret_cast<const int8_t*>(in + 18u));
+        const int16x8_t k0_lo = vmovl_s8(vget_low_s8(k0));
+        const int16x8_t k0_hi = vmovl_s8(vget_high_s8(k0));
+        const int16x8_t k1_lo = vmovl_s8(vget_low_s8(k1));
+        const int16x8_t k1_hi = vmovl_s8(vget_high_s8(k1));
+        float* out = dst + b * 32u;
+        vst1q_f32(out + 0u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k0_lo)))));
+        vst1q_f32(out + 4u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k0_lo)))));
+        vst1q_f32(out + 8u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k0_hi)))));
+        vst1q_f32(out + 12u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k0_hi)))));
+        vst1q_f32(out + 16u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k1_lo)))));
+        vst1q_f32(out + 20u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k1_lo)))));
+        vst1q_f32(out + 24u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k1_hi)))));
+        vst1q_f32(out + 28u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k1_hi)))));
+    }
+    b_start = nb_full;
+#elif defined(__x86_64__) || defined(_M_X64)
+    if (nb_full > 0 && vkv_cpu_has_avx2_fma()) {
+        vkv_dequantize_q8_0_avx2(src, nb_full, dst);
+        b_start = nb_full;
+    }
+#endif
     const size_t nb = (n + 31u) / 32u;
-    for (size_t b = 0; b < nb; ++b) {
+    for (size_t b = b_start; b < nb; ++b) {
         const size_t base = b * 32u;
         const size_t cnt = std::min<size_t>(32u, n - base);
         const uint8_t* in = src + b * 34u;
@@ -1607,6 +1762,7 @@ bool NvmeKvStore::open(std::string* err_out) {
 #endif
 
     is_open_ = true;
+    disk_guard_verified_blocks_ = 0;
 
     if (had_manifest) {
         std::string merr;
@@ -1617,6 +1773,7 @@ bool NvmeKvStore::open(std::string* err_out) {
         next_phys_id_ = 0;
         allocated_phys_blocks_ = 0;
         free_phys_count_ = 0;
+        disk_guard_verified_blocks_ = 0;
         free_phys_ids_.clear();
         free_phys_by_layer_.clear();
         layer_slabs_.clear();
@@ -1682,6 +1839,7 @@ void NvmeKvStore::close_locked() {
     if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
 #endif
     phys_qsa_q8_.clear();
+    disk_guard_verified_blocks_ = 0;
     blk_direct_io_ = false;
     is_open_ = false;
 }
@@ -1981,10 +2139,18 @@ bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
         return false;
     }
     if (cfg_.check_disk_guard && free_phys_count_ == 0) {
-        if (!check_runtime_disk_floor(cfg_.dir, blk_record_bytes_ + idx_record_bytes_)) {
-            ++stats_.guard_blocked_writes;
-            return false;
+        if (disk_guard_verified_blocks_ == 0) {
+            const uint64_t rec_bytes = blk_record_bytes_ + idx_record_bytes_;
+            if (check_runtime_disk_floor(cfg_.dir, 64ULL * rec_bytes)) {
+                disk_guard_verified_blocks_ = 64u;
+            } else if (check_runtime_disk_floor(cfg_.dir, rec_bytes)) {
+                disk_guard_verified_blocks_ = 1u;
+            } else {
+                ++stats_.guard_blocked_writes;
+                return false;
+            }
         }
+        --disk_guard_verified_blocks_;
     }
 
     const uint64_t t0 = now_us();
@@ -2067,6 +2233,9 @@ bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
     if (cfg_.index_kind == VkvIndexKind::QsaPooledKey && cfg_.idx_dim > 0) {
         const size_t q8_row_b = vkv_q8_0_row_bytes(cfg_.idx_dim);
         const size_t need = static_cast<size_t>(pid + 1u) * q8_row_b;
+        if (need > phys_qsa_q8_.capacity()) {
+            phys_qsa_q8_.reserve(std::max(need, phys_qsa_q8_.capacity() * 2u));
+        }
         if (phys_qsa_q8_.size() < need) phys_qsa_q8_.resize(need, 0);
         std::memcpy(phys_qsa_q8_.data() + static_cast<size_t>(pid) * q8_row_b, irec.data(), q8_row_b);
     }
@@ -2278,6 +2447,7 @@ void NvmeKvStore::drop_sequence(uint32_t seq_id) {
         next_phys_id_ = 0;
         allocated_phys_blocks_ = 0;
         free_phys_count_ = 0;
+        disk_guard_verified_blocks_ = 0;
         stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
         stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
 #if defined(_WIN32)
@@ -2308,6 +2478,7 @@ void NvmeKvStore::clear_all() {
     next_phys_id_ = 0;
     allocated_phys_blocks_ = 0;
     free_phys_count_ = 0;
+    disk_guard_verified_blocks_ = 0;
     stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
     stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
 #if defined(_WIN32)
@@ -2713,28 +2884,36 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
 
     // Multi-token path uses shift-invariant per-token peak normalization (sc - m_t)
     // so high-magnitude boilerplate queries cannot drown out needle queries.
-    const size_t kChunk = (n_tokens == 1u) ? 4096u : 2048u;
+    const size_t kChunk = (n_tokens == 1u)
+                              ? 4096u
+                              : std::clamp<size_t>(
+                                    (8ULL << 20) / std::max<size_t>(1u, static_cast<size_t>(M) * sizeof(float)),
+                                    1024u, 4096u);
+    const size_t max_cnt = std::min(kChunk, n_avail);
     const size_t k_tok = std::clamp<size_t>(
         (static_cast<size_t>(top_k_blocks) * 4u) / std::max<size_t>(1u, n_tokens),
         16u, 64u);
+    const size_t max_workers = (n_tokens >= 8u && max_cnt >= 256u) ? std::min<size_t>(8u, n_tokens) : 1u;
 
     std::vector<std::pair<float, uint64_t>> scored;
     std::vector<std::vector<std::pair<float, uint64_t>>> per_tok_top;
     std::vector<std::pair<float, uint64_t>> global_best_raw;
+    std::vector<float> worker_chunk_best;
     std::vector<float> chunk_best;
     if (n_tokens == 1u) {
         scored.reserve(n_avail);
     } else {
         per_tok_top.resize(n_tokens);
         for (uint32_t t = 0; t < n_tokens; ++t) {
-            per_tok_top[t].reserve(std::min(kChunk, n_avail) + k_tok);
+            per_tok_top[t].reserve(k_tok);
         }
-        global_best_raw.reserve(std::min(kChunk, n_avail) + k);
-        chunk_best.resize(std::min(kChunk, n_avail));
+        global_best_raw.reserve(k);
+        worker_chunk_best.resize(max_workers * max_cnt);
+        chunk_best.resize(max_cnt);
     }
 
-    std::vector<float> k_mat(std::min(kChunk, n_avail) * idx_dim);
-    std::vector<float> scores_mat(static_cast<size_t>(M) * std::min(kChunk, n_avail));
+    std::vector<float> k_mat(max_cnt * idx_dim);
+    std::vector<float> scores_mat(static_cast<size_t>(M) * max_cnt);
     std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
     std::vector<uint8_t> chunk_buf;
 
@@ -2745,9 +2924,42 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
             if (pids[base + i] >= q8_cache_elems) { all_cached = false; break; }
         }
         if (all_cached) {
-            for (size_t i = 0; i < cnt; ++i) {
-                vkv_dequantize_q8_0(phys_qsa_q8_.data() + static_cast<size_t>(pids[base + i]) * q8_row_b,
-                                    idx_dim, k_mat.data() + i * idx_dim);
+            auto deq_range = [&](size_t i_lo, size_t i_hi) {
+                for (size_t i = i_lo; i < i_hi; ++i) {
+                    vkv_dequantize_q8_0(phys_qsa_q8_.data() + static_cast<size_t>(pids[base + i]) * q8_row_b,
+                                        idx_dim, k_mat.data() + i * idx_dim);
+                }
+            };
+            if (cnt >= 512u) {
+                constexpr size_t kDeqChunks = 8u;
+#if defined(__APPLE__)
+                struct DeqCtx {
+                    decltype(deq_range)* fn;
+                    size_t cnt;
+                };
+                DeqCtx dctx{&deq_range, cnt};
+                dispatch_apply_f(kDeqChunks,
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &dctx,
+                                 [](void* raw, size_t c) {
+                                     auto* ctx = static_cast<DeqCtx*>(raw);
+                                     const size_t lo = (c * ctx->cnt) / kDeqChunks;
+                                     const size_t hi = ((c + 1u) * ctx->cnt) / kDeqChunks;
+                                     (*ctx->fn)(lo, hi);
+                                 });
+#else
+                if (worker_pool_) {
+                    worker_pool_->parallel_for(kDeqChunks, [&](size_t c) {
+                        const size_t lo = (c * cnt) / kDeqChunks;
+                        const size_t hi = ((c + 1u) * cnt) / kDeqChunks;
+                        deq_range(lo, hi);
+                    });
+                } else {
+                    deq_range(0u, cnt);
+                }
+#endif
+            } else {
+                deq_range(0u, cnt);
             }
         } else {
             uint64_t min_pid = pids[base];
@@ -2801,36 +3013,147 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
                 scored.emplace_back(sum_h * inv_sqrt_d, pids[base + i]);
             }
         } else {
-            std::fill(chunk_best.begin(), chunk_best.begin() + static_cast<std::ptrdiff_t>(cnt),
-                      -std::numeric_limits<float>::infinity());
-            for (uint32_t t = 0; t < n_tokens; ++t) {
-                const size_t t_base = static_cast<size_t>(t) * n_idx_heads;
-                auto& top_t = per_tok_top[t];
-                for (size_t i = 0; i < cnt; ++i) {
-                    float sum_h = 0.0f;
-                    for (uint32_t h = 0; h < n_idx_heads; ++h) {
-                        const float dot = scores_mat[(t_base + h) * cnt + i];
-                        if (dot > 0.0f) sum_h += dot;
+            const uint64_t* base_pids = pids.data() + base;
+            const size_t n_workers = (n_tokens >= 8u && cnt >= 256u) ? std::min<size_t>(8u, n_tokens) : 1u;
+            auto reduce_worker = [&](size_t w) {
+                const uint32_t t_lo = static_cast<uint32_t>((w * n_tokens) / n_workers);
+                const uint32_t t_hi = static_cast<uint32_t>(((w + 1u) * n_tokens) / n_workers);
+                float* lbest = worker_chunk_best.data() + w * max_cnt;
+                std::fill(lbest, lbest + static_cast<std::ptrdiff_t>(cnt),
+                          -std::numeric_limits<float>::infinity());
+                for (uint32_t t = t_lo; t < t_hi; ++t) {
+                    const size_t t_base = static_cast<size_t>(t) * n_idx_heads;
+                    auto& top_t = per_tok_top[t];
+                    float thresh = (top_t.size() == k_tok)
+                                       ? top_t[0].first
+                                       : -std::numeric_limits<float>::infinity();
+#if defined(__ARM_NEON)
+                    const float32x4_t vzero = vdupq_n_f32(0.0f);
+                    const float32x4_t vscale = vdupq_n_f32(inv_sqrt_d);
+                    float32x4_t vthresh = vdupq_n_f32(thresh);
+                    size_t i = 0;
+                    for (; i + 4u <= cnt; i += 4u) {
+                        float32x4_t sum;
+                        if (n_idx_heads == 4u) {
+                            const float32x4_t d0 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 0u) * cnt + i), vzero);
+                            const float32x4_t d1 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 1u) * cnt + i), vzero);
+                            const float32x4_t d2 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 2u) * cnt + i), vzero);
+                            const float32x4_t d3 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 3u) * cnt + i), vzero);
+                            sum = vaddq_f32(vaddq_f32(d0, d1), vaddq_f32(d2, d3));
+                        } else {
+                            sum = vzero;
+                            for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                                sum = vaddq_f32(
+                                    sum, vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + h) * cnt + i), vzero));
+                            }
+                        }
+                        const float32x4_t scv = vmulq_f32(sum, vscale);
+                        vst1q_f32(lbest + i, vmaxq_f32(vld1q_f32(lbest + i), scv));
+                        const uint32x4_t hit = vcgeq_f32(scv, vthresh);
+                        if (vmaxvq_u32(hit) != 0u) {
+                            float tmp[4];
+                            vst1q_f32(tmp, scv);
+                            for (size_t j = 0; j < 4u; ++j) {
+                                if (tmp[j] >= thresh) {
+                                    vkv_topk_push(top_t, k_tok, tmp[j], base_pids[i + j]);
+                                    if (top_t.size() == k_tok) {
+                                        thresh = top_t[0].first;
+                                        vthresh = vdupq_n_f32(thresh);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    const float sc = sum_h * inv_sqrt_d;
-                    if (sc > chunk_best[i]) chunk_best[i] = sc;
-                    top_t.emplace_back(sc, pids[base + i]);
+                    for (; i < cnt; ++i) {
+                        float sum_h = 0.0f;
+                        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                            const float dot = scores_mat[(t_base + h) * cnt + i];
+                            if (dot > 0.0f) sum_h += dot;
+                        }
+                        const float sc = sum_h * inv_sqrt_d;
+                        if (sc > lbest[i]) lbest[i] = sc;
+                        if (sc >= thresh) {
+                            vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+                            if (top_t.size() == k_tok) thresh = top_t[0].first;
+                        }
+                    }
+#elif defined(__x86_64__) || defined(_M_X64)
+                    if (vkv_cpu_has_avx2_fma()) {
+                        vkv_reduce_qsa_token_avx2(
+                            scores_mat.data(), t_base, n_idx_heads, cnt,
+                            inv_sqrt_d, base_pids, lbest, top_t, k_tok, thresh);
+                    } else {
+                        for (size_t i = 0; i < cnt; ++i) {
+                            float sum_h = 0.0f;
+                            for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                                const float dot = scores_mat[(t_base + h) * cnt + i];
+                                if (dot > 0.0f) sum_h += dot;
+                            }
+                            const float sc = sum_h * inv_sqrt_d;
+                            if (sc > lbest[i]) lbest[i] = sc;
+                            if (sc >= thresh) {
+                                vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+                                if (top_t.size() == k_tok) thresh = top_t[0].first;
+                            }
+                        }
+                    }
+#else
+                    for (size_t i = 0; i < cnt; ++i) {
+                        float sum_h = 0.0f;
+                        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                            const float dot = scores_mat[(t_base + h) * cnt + i];
+                            if (dot > 0.0f) sum_h += dot;
+                        }
+                        const float sc = sum_h * inv_sqrt_d;
+                        if (sc > lbest[i]) lbest[i] = sc;
+                        if (sc >= thresh) {
+                            vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+                            if (top_t.size() == k_tok) thresh = top_t[0].first;
+                        }
+                    }
+#endif
                 }
-                if (top_t.size() > k_tok) {
-                    std::partial_sort(top_t.begin(),
-                                      top_t.begin() + static_cast<std::ptrdiff_t>(k_tok),
-                                      top_t.end(), raw_desc);
-                    top_t.resize(k_tok);
+            };
+
+            if (n_workers > 1u) {
+#if defined(__APPLE__)
+                struct RedCtx {
+                    decltype(reduce_worker)* fn;
+                };
+                RedCtx rctx{&reduce_worker};
+                dispatch_apply_f(n_workers,
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &rctx,
+                                 [](void* raw, size_t w) {
+                                     auto* ctx = static_cast<RedCtx*>(raw);
+                                     (*ctx->fn)(w);
+                                 });
+#else
+                if (worker_pool_) {
+                    worker_pool_->parallel_for(n_workers, reduce_worker);
+                } else {
+                    for (size_t w = 0; w < n_workers; ++w) reduce_worker(w);
+                }
+#endif
+            } else {
+                reduce_worker(0u);
+            }
+
+            std::copy_n(worker_chunk_best.data(), cnt, chunk_best.data());
+            for (size_t w = 1u; w < n_workers; ++w) {
+                const float* lbest = worker_chunk_best.data() + w * max_cnt;
+                for (size_t i = 0; i < cnt; ++i) {
+                    if (lbest[i] > chunk_best[i]) chunk_best[i] = lbest[i];
                 }
             }
+            float gthresh = (global_best_raw.size() == k)
+                                ? global_best_raw[0].first
+                                : -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < cnt; ++i) {
-                global_best_raw.emplace_back(chunk_best[i], pids[base + i]);
-            }
-            if (global_best_raw.size() > k) {
-                std::partial_sort(global_best_raw.begin(),
-                                  global_best_raw.begin() + static_cast<std::ptrdiff_t>(k),
-                                  global_best_raw.end(), raw_desc);
-                global_best_raw.resize(k);
+                const float c = chunk_best[i];
+                if (c < gthresh) continue;
+                vkv_topk_push(global_best_raw, k, c, base_pids[i]);
+                if (global_best_raw.size() == k) gthresh = global_best_raw[0].first;
             }
         }
     }
@@ -2849,12 +3172,10 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
     // Shift-invariant per-token peak normalization: nsc = sc - m_t where m_t = max_b sc(t, b).
     std::unordered_map<uint64_t, std::pair<float, float>> norm_best;
     for (uint32_t t = 0; t < n_tokens; ++t) {
-        const auto& top_t = per_tok_top[t];
+        auto& top_t = per_tok_top[t];
         if (top_t.empty()) continue;
-        float m_t = top_t[0].first;
-        for (size_t j = 1; j < top_t.size(); ++j) {
-            if (top_t[j].first > m_t) m_t = top_t[j].first;
-        }
+        std::sort(top_t.begin(), top_t.end(), vkv_raw_desc);
+        const float m_t = top_t[0].first;
         for (const auto& [raw_sc, pid] : top_t) {
             const float nsc = raw_sc - m_t;
             auto it = norm_best.find(pid);

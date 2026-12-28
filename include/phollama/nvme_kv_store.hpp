@@ -454,6 +454,7 @@ private:
     uint64_t next_phys_id_ = 0;
     uint64_t allocated_phys_blocks_ = 0;
     uint64_t free_phys_count_ = 0;
+    uint64_t disk_guard_verified_blocks_ = 0;
     std::vector<uint64_t> free_phys_ids_;
     std::unordered_map<uint32_t, std::vector<uint64_t>> free_phys_by_layer_;
     std::unordered_map<LayerSeqKey, std::pair<uint64_t, uint64_t>, LayerSeqKeyHash> layer_slabs_;
