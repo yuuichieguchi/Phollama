@@ -7960,7 +7960,25 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
     CHECK(phollama::webui_index_html().find("tok-kw") != std::string::npos);
     CHECK(phollama::webui_index_html().find("code-wrap") != std::string::npos);
     CHECK(phollama::webui_index_html().find("gpuBadge") != std::string::npos);
-    CHECK(phollama::webui_index_html().find("ctxHint") != std::string::npos);
+    {
+        const auto& ui_html = phollama::webui_index_html();
+        CHECK(ui_html.find("id=\"ctxHint\"") == std::string::npos);
+        CHECK(ui_html.find("function updateCtxHint()") != std::string::npos);
+        CHECK(ui_html.find("formatCtxTokens") != std::string::npos);
+        CHECK(ui_html.find("input-warn") != std::string::npos);
+        CHECK(ui_html.find("class=\"vkv-pill\"") != std::string::npos);
+        CHECK(ui_html.find("class=\"vkv-clear-btn\"") != std::string::npos);
+        CHECK(ui_html.find("class=\"vkv-metrics\"") != std::string::npos);
+        CHECK(ui_html.find("id=\"vkvHudNvmeWrap\"") != std::string::npos);
+        CHECK(ui_html.find("b.textContent = 'Clear';") != std::string::npos);
+        const auto pos_vkv_row = ui_html.find("id=\"vkvHudRow\"");
+        const auto pos_clear_kv = ui_html.find("id=\"clearKvBtn\"");
+        const auto pos_controls_h3 = ui_html.find("<h3>Controls</h3>");
+        CHECK(pos_vkv_row != std::string::npos);
+        CHECK(pos_clear_kv != std::string::npos);
+        CHECK(pos_controls_h3 != std::string::npos);
+        CHECK(pos_vkv_row < pos_clear_kv && pos_clear_kv < pos_controls_h3);
+    }
     CHECK(phollama::webui_index_html().find("hit_context_limit") != std::string::npos);
     CHECK(phollama::webui_index_html().find("pendingPostCompEnter") != std::string::npos);
     CHECK(phollama::webui_index_html().find("repPenInput") != std::string::npos);

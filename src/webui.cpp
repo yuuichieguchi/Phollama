@@ -264,6 +264,14 @@ select:focus,input:focus,textarea:focus{
   outline:none;border-color:var(--accent);
   box-shadow:0 0 0 2.5px var(--accent-ring);
 }
+input.input-warn{
+  border-color:var(--warn);
+  box-shadow:0 0 0 1.5px var(--warn-soft);
+}
+input.input-warn:focus{
+  border-color:var(--warn);
+  box-shadow:0 0 0 2.5px var(--warn-soft);
+}
 
 /* Main 3-column Shell */
 .shell{display:grid;grid-template-columns:252px minmax(0,1fr) 286px;min-height:0;overflow:hidden}
@@ -822,16 +830,36 @@ iframe#previewFrame{flex:1;width:100%;border:0;background:#fff}
   color:var(--text);font-variant-numeric:tabular-nums;
 }
 .vkv-hud-row{
-  display:flex;flex-direction:column;gap:4px;
-  margin-top:8px;padding:7px 9px;border-radius:8px;
+  display:flex;flex-direction:column;gap:8px;
+  margin-top:8px;padding:9px 10px;border-radius:10px;
   background:var(--panel2);border:1px solid var(--border);
   font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;
 }
 .vkv-hud-line{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.vkv-hud-title{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .vkv-hud-line b{color:var(--text-soft);font-weight:600;white-space:nowrap}
-.vkv-hud-line .vkv-state{color:var(--muted);font-weight:500;white-space:nowrap}
-.vkv-hud-row.vkv-on .vkv-hud-line .vkv-state{color:var(--text);font-weight:600}
-.vkv-hud-line .vkv-val{color:var(--text-soft);font-weight:500;white-space:nowrap}
+.vkv-pill{
+  display:inline-flex;align-items:center;
+  font-size:10px;font-weight:500;line-height:1;
+  padding:2px 6px;border-radius:999px;
+  background:var(--panel2);color:var(--muted);
+  border:none;
+  white-space:nowrap;
+}
+.vkv-clear-btn{
+  font-size:10.5px;font-weight:500;line-height:1.2;
+  padding:2px 7px;border-radius:6px;
+  background:var(--panel2);color:var(--text-soft);
+  border:1px solid var(--border);
+}
+.vkv-clear-btn:hover{background:var(--panel2-hover);border-color:var(--border-strong);color:var(--text)}
+.vkv-metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.vkv-metric{min-width:0}
+.vkv-metric .k{font-size:10.5px;color:var(--muted);font-weight:500;line-height:1.3}
+.vkv-metric .v{
+  font-size:15px;font-weight:600;margin-top:1px;letter-spacing:-0.02em;line-height:1.25;
+  color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;
+}
 svg.spark{
   width:100%;height:52px;display:block;margin-top:8px;
   background:transparent;border-radius:10px;border:none;
@@ -1171,8 +1199,14 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           <div class="metric"><div class="k">Process Mem</div><div class="v" id="mRss">0 MiB</div></div>
         </div>
         <div class="vkv-hud-row" id="vkvHudRow">
-          <div class="vkv-hud-line"><b>KV Cache</b><span class="vkv-state" id="vkvHudState">Virtual KV: On</span></div>
-          <div class="vkv-hud-line"><span class="vkv-val" id="vkvHudGpu">GPU 0.0 MiB</span><span class="vkv-val" id="vkvHudNvme">NVMe 0.0 MiB</span></div>
+          <div class="vkv-hud-line">
+            <span class="vkv-hud-title"><b>KV Cache</b><span class="vkv-pill" id="vkvHudState" style="display:none">Virtual</span></span>
+            <button id="clearKvBtn" class="vkv-clear-btn" title="Clear Radix KV prefix cache">Clear</button>
+          </div>
+          <div class="vkv-metrics">
+            <div class="vkv-metric"><div class="k">GPU</div><div class="v" id="vkvHudGpu">0.0 MiB</div></div>
+            <div class="vkv-metric" id="vkvHudNvmeWrap"><div class="k">NVMe</div><div class="v" id="vkvHudNvme">0.0 MiB</div></div>
+          </div>
         </div>
         <svg class="spark" id="sparkSvg" viewBox="0 0 280 52" preserveAspectRatio="none">
           <defs>
@@ -1187,10 +1221,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       </div>
 
       <div class="card">
-        <h3>
-          Controls
-          <button id="clearKvBtn" class="sm" title="Clear Radix KV prefix cache">Clear KV</button>
-        </h3>
+        <h3>Controls</h3>
         <div style="display:grid;gap:9px">
           <label style="font-size:11.5px;color:var(--muted)">Thinking Budget
             <select id="thinkBudget" style="width:100%;margin-top:4px">
@@ -1254,7 +1285,6 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             <button id="applyEngineCfgBtn" type="button" class="primary" style="display:none;width:100%;height:32px;box-sizing:border-box">Apply &amp; Reload</button>
             <div id="engineCfgStatus" style="display:none;font-size:11px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
           </div>
-          <div id="ctxHint" style="font-size:11px;color:var(--muted);line-height:1.4"></div>
           <label style="font-size:11.5px;color:var(--muted)">System Prompt
             <select id="sysPreset" style="width:100%;margin-top:4px">
               <option value="">None (Model Default)</option>
@@ -2028,20 +2058,35 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     return mapCtx || telemetryCtx || 0;
   }
+  function formatCtxTokens(ctx) {
+    if (!(ctx > 0)) return '';
+    if (ctx >= 1048576 && ctx % 1048576 === 0) return (ctx / 1048576) + 'M';
+    if (ctx >= 1024 && ctx % 1024 === 0) return (ctx / 1024) + 'K';
+    return String(ctx);
+  }
   function updateCtxHint() {
-    const el = $('ctxHint');
-    if (!el) return;
     const ctx = getActiveCtx();
-    const mv = parseInt($('maxTokInput').value, 10);
-    if (ctx > 0 && Number.isFinite(mv) && mv > ctx) {
-      el.style.color = 'var(--warn)';
-      el.textContent = `Server context is ${ctx} tok; Max Tok (${mv}) is capped to remaining context. Increase Context Window in Controls for more.`;
-    } else if (ctx > 0) {
-      el.style.color = 'var(--muted)';
-      const ctxLbl = (ctx >= 1048576 && ctx % 1048576 === 0) ? ((ctx / 1048576) + 'M') : ((ctx >= 1024 && ctx % 1024 === 0) ? ((ctx / 1024) + 'K') : String(ctx));
-      el.textContent = `Context: ${ctxLbl} tok${telemetryVkvEnabled ? ' · Virtual KV active' : ' (prompt + output)'}`;
-    } else {
-      el.textContent = '';
+    const ctxSel = $('ctxSizeSelect');
+    if (ctxSel) {
+      const autoOpt = ctxSel.querySelector('option[value="0"]');
+      if (autoOpt) {
+        const ctxLbl = formatCtxTokens(ctx);
+        autoOpt.textContent = ctxLbl ? `Auto (${ctxLbl})` : 'Auto';
+      }
+    }
+    const vkvStateEl = $('vkvHudState');
+    if (vkvStateEl) {
+      vkvStateEl.style.display = telemetryVkvEnabled ? 'inline-flex' : 'none';
+      vkvStateEl.textContent = 'Virtual';
+    }
+    const maxTokEl = $('maxTokInput');
+    if (maxTokEl) {
+      const mv = parseInt(maxTokEl.value, 10);
+      const over = ctx > 0 && Number.isFinite(mv) && mv > ctx;
+      maxTokEl.classList.toggle('input-warn', over);
+      maxTokEl.title = over
+        ? `Server context is ${ctx} tok; Max Tok (${mv}) is capped to remaining context. Increase Context Window in Controls for more.`
+        : '';
     }
   }
   function syncModelSamplingDefaults() {
@@ -5369,8 +5414,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     try {
       const r = await fetch('/v1/cache/clear', {method: 'POST', headers: apiHeaders()});
       b.textContent = r.ok ? 'Cleared!' : 'Error';
+      if (r.ok) pollTelemetry().catch(() => {});
     } catch (_) { b.textContent = 'Error'; }
-    setTimeout(() => { b.textContent = 'Clear KV'; }, 1400);
+    if (b._resetTimer) clearTimeout(b._resetTimer);
+    b._resetTimer = setTimeout(() => { b.textContent = 'Clear'; }, 1400);
   };
 
   $('attachBtn').onclick = () => $('fileInput').click();
@@ -7158,13 +7205,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         const nvmeMib = eng.vkv_enabled ? Number(eng.vkv_nvme_mib || 0) : 0;
         const nvmeStr = nvmeMib >= 1024 ? (nvmeMib / 1024).toFixed(2) + ' GiB' : nvmeMib.toFixed(1) + ' MiB';
         const coldBlk = Number(eng.vkv_cold_blocks || 0);
-        if ($('vkvHudState')) {
-          $('vkvHudState').textContent = eng.vkv_enabled
-            ? `Virtual KV: On · ${coldBlk.toLocaleString('en-US')} blk`
-            : 'Virtual KV: Off';
+        const vkvStateEl = $('vkvHudState');
+        if (vkvStateEl) {
+          vkvStateEl.style.display = eng.vkv_enabled ? 'inline-flex' : 'none';
+          vkvStateEl.textContent = 'Virtual';
         }
-        if ($('vkvHudGpu')) $('vkvHudGpu').textContent = `GPU ${gpuStr}`;
-        if ($('vkvHudNvme')) $('vkvHudNvme').textContent = `NVMe ${nvmeStr}`;
+        if ($('vkvHudGpu')) $('vkvHudGpu').textContent = gpuStr;
+        const vkvNvmeEl = $('vkvHudNvme');
+        if (vkvNvmeEl) vkvNvmeEl.textContent = nvmeStr;
+        const vkvNvmeTipEl = $('vkvHudNvmeWrap') || vkvNvmeEl;
+        if (vkvNvmeTipEl) {
+          vkvNvmeTipEl.title = eng.vkv_enabled
+            ? `${coldBlk.toLocaleString('en-US')} cold ${coldBlk === 1 ? 'block' : 'blocks'}`
+            : '';
+        }
         vkvRow.classList.toggle('vkv-on', !!eng.vkv_enabled);
         vkvRow.style.display = 'flex';
       }
