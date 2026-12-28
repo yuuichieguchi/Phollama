@@ -59,7 +59,7 @@ Phollama `v0.19.1` completes cross-platform 4 KiB-aligned **Direct-I/O** for `NV
 
 ## [0.19.0] - 2026-12-27
 
-Phollama `v0.19.0` introduces **Tiered Virtual KV (`NVMe-VKV`)** for constant `O(1)` GPU KV VRAM on long-context workloads, **CoW multi-turn VKV prefix cache restore**, and **deterministic greedy (`temperature=0`) decoding**.
+Phollama `v0.19.0` introduces **Tiered Virtual KV (`NVMe-VKV`)** for constant `O(1)` GPU KV VRAM on long-context workloads (backed by `O(N)` NVMe paging with quantized cold blocks and sparse/top-k selection), **CoW multi-turn VKV prefix cache restore**, and **deterministic greedy (`temperature=0`) decoding**.
 
 ### Highlights
 
