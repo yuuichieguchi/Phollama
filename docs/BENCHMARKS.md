@@ -330,3 +330,61 @@ Measured on `Qwen2.5-Coder-1.5B-Instruct-Q4_K_M` (`1.04 GiB`) and companion draf
 | `131,072` tokens | `3.50 GiB` | `1.86 GiB` | **`1.42 GiB`** |
 
 The companion-draft row used a 0.5B draft and a 1.5B target. Larger target models require their own measurements.
+
+## 5. Tiered Virtual KV (NVMe-VKV) on Linux CUDA + Hardware NVMe
+
+### Conclusion
+
+Under continuous cold 4-token NVMe reads at 256K context on a 100% GPU-resident CUDA setup, decode throughput drops by roughly 60% compared to short context, while GPU KV memory stays constant and passkey recall remains 100%. Roughly one third of the added latency comes from hardware NVMe `O_DIRECT` + `io_uring` reads, and roughly two thirds comes from per-layer CUDA synchronization, CPU QSA scoring, repacking, and PCIe H2D upload on the 4-token refresh cadence.
+
+### Data
+
+| Condition | Prompt Tokens | Prefill | Decode (`tok/s`) | Delta vs 4.8K | ITL `p50 / p95 / p99` (ms) | GPU KV | NVMe KV / Cold Blocks | Decode Hits / Misses (`miss%`) | Decode `pread` (`ms/tok`) | Decode NVMe Read (`MiB`, `KiB/tok`) | Peak VRAM | Passkeys |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Run 1: 4.8K baseline (`jaccard=0.85`, cold) | `4,847` | `5.40 s` (`897.7 tok/s`) | **`48.26`** | `0.0%` | `22.63 / 24.25 / 42.99` | `100.94 MiB` | `44.68 MiB` (`11,050`) | `0 / 0` (`0.0%`) | `0.00` | `0.00` (`0.0`) | `15,270 MiB` | N/A |
+| Run 2 Turn 1 (cold): 251.5K localized (`jaccard=0.85`) | `251,499` | `1,936.61 s` (`129.9 tok/s`) | **`20.44`** | `-57.6%` | `24.10 / 159.38 / 181.60` | `100.94 MiB` | `2,541.07 MiB` (`628,420`) | `86 / 854` (`90.8%`) | `9.44` | `875.09` (`2,339.7`) | `15,330 MiB` | N/A |
+| Run 2 Turn 2: 252.0K 8-needle Set A (`jaccard=0.85`) | `251,983` (`488` new) | `7.80 s` (`62.6 tok/s`) | **`19.56`** | `-59.5%` | `23.92 / 159.24 / 173.46` | `100.94 MiB` | `2,545.60 MiB` (`629,540`) | `39 / 821` (`95.5%`) | `10.33` | `851.00` (`2,496.9`) | `15,330 MiB` | **`8/8`** |
+| Run 2 Turn 3: 252.4K 8-needle Set B (`jaccard=0.85`) | `252,432` (`453` new) | `7.11 s` (`63.7 tok/s`) | **`19.65`** | `-59.3%` | `24.03 / 158.28 / 189.53` | `100.94 MiB` | `2,550.45 MiB` (`630,740`) | `24 / 906` (`97.4%`) | `10.18` | `911.28` (`2,475.2`) | `15,330 MiB` | **`8/8`** |
+| Run 2 Turn 4: 252.9K 16-needle alternating (`jaccard=0.85`) | `252,934` (`506` new) | `7.81 s` (`64.8 tok/s`) | **`23.01`** | `-52.3%` | `23.88 / 128.01 / 140.70` | `100.94 MiB` | `2,557.20 MiB` (`632,410`) | `155 / 1,185` (`88.4%`) | `7.22` | `912.57` (`1,717.8`) | `15,330 MiB` | **`16/16`** |
+| Run 3 Turn 1 (cold): 251.5K Set A (`jaccard=1.0`, forced churn) | `251,555` | `1,951.67 s` (`128.9 tok/s`) | **`19.25`** | `-60.1%` | `24.13 / 159.59 / 178.98` | `100.94 MiB` | `2,541.15 MiB` (`628,440`) | `0 / 820` (`100.0%`) | `10.74` | `844.78` (`2,574.6`) | `15,330 MiB` | **`8/8`** |
+| Run 3 Turn 2: 252.0K 16-needle alternating (`jaccard=1.0`) | `252,016` (`465` new) | `7.47 s` (`62.3 tok/s`) | **`19.78`** | `-59.0%` | `23.93 / 154.89 / 175.91` | `100.94 MiB` | `2,547.82 MiB` (`630,090`) | `0 / 1,320` (`100.0%`) | `10.34` | `1,273.53` (`2,446.7`) | `15,330 MiB` | **`16/16`** |
+
+- **100% miss latency breakdown (`jaccard=1.0`, `20.72` -> `50.55` to `51.95 ms/tok`, `+29.83` to `+31.23 ms/tok`)**:
+  - Non-refresh steps: `ITL p50 = 23.93` to `24.13 ms`.
+  - Every-4th-token refresh steps: `ITL p95 = 154.89` to `159.59 ms`, `p99 = 175.91` to `178.98 ms`.
+  - Hardware NVMe `O_DIRECT` + `io_uring` `pread`: `10.34` to `10.74 ms/tok` (`2.39` to `2.51 MiB/tok`, `411` to `445` read IOs/tok).
+  - Remaining refresh overhead (10-layer CUDA graph split/sync, 8-thread AVX2+FMA QSA CPU scoring across `~62.8K` cold blocks/layer, `Q4->Q8` repack, PCIe H2D): `19.49` to `20.48 ms/tok`.
+- **Memory & cleanup**: GPU KV remained constant at `100.94 MiB`, peak VRAM stayed at `15,330 MiB` (`+60 MiB` vs `4.8K`), `Swap = 0` (`pswpout +0`), and `/mnt/nvme/vkv` contained zero `.kvblk`/`.kvidx` files after `SIGTERM`.
+- **Hardware NVMe baseline (`fio`, 4 KiB random read, `O_DIRECT` + `io_uring`, 2 GiB file on `/mnt/nvme`)**:
+  - `QD=1`: `8,059 IOPS`, `31.5 MiB/s`, avg `117.1 us`, p99 `175.1 us`.
+  - `QD=16`: `99,406 IOPS`, `388.3 MiB/s`, avg `157.7 us`, p99 `346.1 us`.
+
+### Environment
+
+- **VM & GPU**: GCP `g2-standard-16` (`16` vCPU / `8` physical cores Intel Xeon @ 2.20 GHz with AVX2+FMA, `62 GiB` RAM), NVIDIA L4 (`23,034 MiB` VRAM, driver `580.196.07`, bundled CUDA 12 runtime).
+- **Storage**: 375 GB Local NVMe SSD (`ext4` on `/mnt/nvme`), `O_DIRECT` verified on `.kvblk` via `/proc/<pid>/fdinfo` (`flags=0140002`) + static `liburing.a`.
+- **Software & Model**: `Phollama v0.19.3` (`b53a4fd`), `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q2_K_XL`, `25.78 GiB`: `15.05 GiB` non-PLE 100% GPU-resident + `10.73 GiB` PLE shard, `gpu_layers=all`, `moe_offload_active=false`).
+- **Workload**: Non-repetitive 64-section technical ledger (`251,450` corpus tokens, 16 planted passkeys across depth 5% to 97%), `temperature=0`, `chat_template_kwargs.enable_thinking=false`, single-`user` prompt with in-place multi-turn continuation (avoiding a `v0.19.3` `system`-boundary mid-prefill checkpoint bug at `src/llama_engine.cpp:12150` that saved `has_vkv_state=false`).
+- **Launch command**:
+
+```sh
+./Phollama serve Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 11435 \
+  --ctx-size 262144 --batch-size 512 --parallel 1 \
+  --no-mtp --no-spec-ngram \
+  --no-local-tools --no-web-tools --no-mcp \
+  --kv-virtual on --kv-virtual-quant hq4_0 --kv-virtual-jaccard 0.85 \
+  --kv-virtual-dir /mnt/nvme/vkv
+```
+
+### Direct-I/O Storage Random-Read Diagnostics (Internal NVMe vs. External USB SSD)
+
+On macOS Direct-I/O (`F_NOCACHE=1`, `F_RDAHEAD=0`), Apple M1 Pro 32GB internal NVMe (`/tmp`, `/dev/disk3s5`) is **`2.71x`** faster at `4K QD=1` (`62.53` vs `23.07 MB/s`), **`4.70x`** faster at `4K QD=16` (`669.49` vs `142.49 MB/s`), and **`5.58x`** faster at `64K QD=16` (`3,657.88` vs `655.78 MB/s`) than the external USB SSD (`/Volumes/SP_SSD_1TB`, `/dev/disk9s1`). Coalescing `4K` reads into `64K` at `QD=16` increases throughput **`5.46x`** on internal NVMe and **`4.60x`** on the external USB SSD (`5.02x` on a cold 28.3 GiB model file).
+
+| Workload | Internal NVMe (1 GiB) | External USB SSD (1 GiB) | External USB SSD (28.3 GiB cold) | Ratio (NVMe vs. USB 1 GiB) |
+| :--- | :---: | :---: | :---: | :---: |
+| **4K randread QD=1** | **`62.53 MB/s`** (`59.63 MiB/s`, `15,266 IOPS`, avg `65.32 us`, p50 `64.92 us`, p99 `77.21 us`) | `23.07 MB/s` (`22.00 MiB/s`, `5,633 IOPS`, avg `177.48 us`, p50 `176.42 us`, p99 `200.33 us`) | `18.00 MB/s` (`17.17 MiB/s`, `4,394 IOPS`, avg `227.52 us`, p50 `214.50 us`, p99 `310.88 us`) | **`2.71x`** |
+| **4K randread QD=16** | **`669.49 MB/s`** (`638.47 MiB/s`, `163,450 IOPS`, avg `97.59 us`, p50 `94.12 us`, p99 `165.12 us`) | `142.49 MB/s` (`135.89 MiB/s`, `34,787 IOPS`, avg `459.79 us`, p50 `438.42 us`, p99 `1,007.96 us`) | `119.58 MB/s` (`114.04 MiB/s`, `29,193 IOPS`, avg `547.84 us`, p50 `529.21 us`, p99 `953.00 us`) | **`4.70x`** |
+| **64K randread QD=16** | **`3,657.88 MB/s`** (`3,488.43 MiB/s`, `55,815 IOPS`, avg `286.47 us`, p50 `226.58 us`, p99 `821.00 us`) | `655.78 MB/s` (`625.40 MiB/s`, `10,006 IOPS`, avg `1,598.56 us`, p50 `1,352.83 us`, p99 `11,668.00 us`) | `600.32 MB/s` (`572.51 MiB/s`, `9,160 IOPS`, avg `1,746.22 us`, p50 `1,710.46 us`, p99 `2,576.00 us`) | **`5.58x`** |
+
+Methodology (isolated storage microbenchmark, separate from the cold 3-turn chat release gate): 4 KiB-aligned `posix_memalign` `pread` loops (`F_NOCACHE=1`, `F_RDAHEAD=0`, 5.0 s per case, XOR payload checksum) over a freshly written 1 GiB non-zero incompressible PRNG file (`F_NOCACHE=1` + `F_FULLFSYNC`, deleted on exit) on both drives, plus a read-only cold cross-check on an existing 28.3 GiB model file (`/Volumes/SP_SSD_1TB/models/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf`).

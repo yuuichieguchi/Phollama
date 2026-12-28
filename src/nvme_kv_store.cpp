@@ -93,6 +93,8 @@ public:
     VkvWorkerPool(const VkvWorkerPool&) = delete;
     VkvWorkerPool& operator=(const VkvWorkerPool&) = delete;
 
+    size_t max_threads() const { return max_threads_; }
+
     void parallel_for(size_t n_tasks, const std::function<void(size_t)>& fn) {
         if (n_tasks == 0) return;
         if (n_tasks == 1 || max_threads_ <= 1) {
@@ -181,8 +183,10 @@ namespace {
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
 #define VKV_TARGET_AVX2_FMA __declspec(noinline)
+#define VKV_TARGET_AVX2_FMA_INLINE __forceinline
 #else
 #define VKV_TARGET_AVX2_FMA __attribute__((target("avx2,fma"), noinline))
+#define VKV_TARGET_AVX2_FMA_INLINE __attribute__((target("avx2,fma"), always_inline)) inline
 #endif
 
 bool vkv_cpu_has_avx2_fma() {
@@ -344,18 +348,478 @@ void vkv_score_qsa_single_range_avx2_fma(
     }
 }
 
-#if !defined(PHOLLAMA_USE_ACCELERATE)
-VKV_TARGET_AVX2_FMA
-void vkv_sgemm_nt_cols_avx2_fma(
-    uint32_t M,
+#endif // x86_64
+
+// Cache-tiled, B-packed 2D register-blocked microkernels for vkv_sgemm_nt.
+// KC=256 handles K=128 in a single pass with zero C read-modify-write.
+// NC=128 is a multiple of both x86_64 NR=16 and ARM64 NR=8 (max 128 KiB B_pack).
+constexpr size_t kVkvSgemmKC = 256u;
+constexpr size_t kVkvSgemmNC = 128u;
+constexpr uint32_t kVkvSgemmMC = 96u;
+
+struct VkvSgemmPackBuf {
+    float* ptr = nullptr;
+    size_t cap_floats = 0;
+
+    ~VkvSgemmPackBuf() { release(); }
+
+    void release() {
+        if (ptr) {
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+            cap_floats = 0;
+        }
+    }
+
+    float* ensure(size_t n_floats) {
+        if (n_floats <= cap_floats && ptr != nullptr) return ptr;
+        void* raw = nullptr;
+        const size_t n_bytes = n_floats * sizeof(float);
+#if defined(_WIN32)
+        raw = _aligned_malloc(n_bytes, 64u);
+        if (!raw) return nullptr;
+#else
+        if (::posix_memalign(&raw, 64u, n_bytes) != 0 || !raw) return nullptr;
+#endif
+        release();
+        ptr = static_cast<float*>(raw);
+        cap_floats = n_floats;
+        return ptr;
+    }
+};
+
+float* vkv_sgemm_thread_pack_buf(size_t n_floats) {
+    thread_local VkvSgemmPackBuf tl_pack;
+    return tl_pack.ensure(n_floats);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_pack_b_panel16_avx2_fma(
+    const float* B,
+    size_t K,
+    size_t j0,
+    size_t k0,
+    size_t kc,
+    size_t nr,
+    float* dst) {
+    if (nr == 16u) {
+        size_t d = 0;
+        for (; d + 8u <= kc; d += 8u) {
+            const size_t kd = k0 + d;
+            // Lower 8 rows (j0 + 0..7) x 8 cols -> dst[(d+0..7)*16 + 0..7]
+            {
+                const __m256 r0 = _mm256_loadu_ps(B + (j0 + 0u) * K + kd);
+                const __m256 r1 = _mm256_loadu_ps(B + (j0 + 1u) * K + kd);
+                const __m256 r2 = _mm256_loadu_ps(B + (j0 + 2u) * K + kd);
+                const __m256 r3 = _mm256_loadu_ps(B + (j0 + 3u) * K + kd);
+                const __m256 r4 = _mm256_loadu_ps(B + (j0 + 4u) * K + kd);
+                const __m256 r5 = _mm256_loadu_ps(B + (j0 + 5u) * K + kd);
+                const __m256 r6 = _mm256_loadu_ps(B + (j0 + 6u) * K + kd);
+                const __m256 r7 = _mm256_loadu_ps(B + (j0 + 7u) * K + kd);
+
+                const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+                const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+                const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+                const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+                const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+                const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+                const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+                const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+                const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+                const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+                const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+                const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+                _mm256_store_ps(dst + (d + 0u) * 16u + 0u, _mm256_permute2f128_ps(s0, s4, 0x20));
+                _mm256_store_ps(dst + (d + 1u) * 16u + 0u, _mm256_permute2f128_ps(s1, s5, 0x20));
+                _mm256_store_ps(dst + (d + 2u) * 16u + 0u, _mm256_permute2f128_ps(s2, s6, 0x20));
+                _mm256_store_ps(dst + (d + 3u) * 16u + 0u, _mm256_permute2f128_ps(s3, s7, 0x20));
+                _mm256_store_ps(dst + (d + 4u) * 16u + 0u, _mm256_permute2f128_ps(s0, s4, 0x31));
+                _mm256_store_ps(dst + (d + 5u) * 16u + 0u, _mm256_permute2f128_ps(s1, s5, 0x31));
+                _mm256_store_ps(dst + (d + 6u) * 16u + 0u, _mm256_permute2f128_ps(s2, s6, 0x31));
+                _mm256_store_ps(dst + (d + 7u) * 16u + 0u, _mm256_permute2f128_ps(s3, s7, 0x31));
+            }
+            // Upper 8 rows (j0 + 8..15) x 8 cols -> dst[(d+0..7)*16 + 8..15]
+            {
+                const __m256 r0 = _mm256_loadu_ps(B + (j0 + 8u) * K + kd);
+                const __m256 r1 = _mm256_loadu_ps(B + (j0 + 9u) * K + kd);
+                const __m256 r2 = _mm256_loadu_ps(B + (j0 + 10u) * K + kd);
+                const __m256 r3 = _mm256_loadu_ps(B + (j0 + 11u) * K + kd);
+                const __m256 r4 = _mm256_loadu_ps(B + (j0 + 12u) * K + kd);
+                const __m256 r5 = _mm256_loadu_ps(B + (j0 + 13u) * K + kd);
+                const __m256 r6 = _mm256_loadu_ps(B + (j0 + 14u) * K + kd);
+                const __m256 r7 = _mm256_loadu_ps(B + (j0 + 15u) * K + kd);
+
+                const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+                const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+                const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+                const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+                const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+                const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+                const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+                const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+                const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+                const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+                const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+                const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+                const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+                _mm256_store_ps(dst + (d + 0u) * 16u + 8u, _mm256_permute2f128_ps(s0, s4, 0x20));
+                _mm256_store_ps(dst + (d + 1u) * 16u + 8u, _mm256_permute2f128_ps(s1, s5, 0x20));
+                _mm256_store_ps(dst + (d + 2u) * 16u + 8u, _mm256_permute2f128_ps(s2, s6, 0x20));
+                _mm256_store_ps(dst + (d + 3u) * 16u + 8u, _mm256_permute2f128_ps(s3, s7, 0x20));
+                _mm256_store_ps(dst + (d + 4u) * 16u + 8u, _mm256_permute2f128_ps(s0, s4, 0x31));
+                _mm256_store_ps(dst + (d + 5u) * 16u + 8u, _mm256_permute2f128_ps(s1, s5, 0x31));
+                _mm256_store_ps(dst + (d + 6u) * 16u + 8u, _mm256_permute2f128_ps(s2, s6, 0x31));
+                _mm256_store_ps(dst + (d + 7u) * 16u + 8u, _mm256_permute2f128_ps(s3, s7, 0x31));
+            }
+        }
+        for (; d < kc; ++d) {
+            const size_t kd = k0 + d;
+            float* out = dst + d * 16u;
+            for (size_t j = 0; j < 16u; ++j) {
+                out[j] = B[(j0 + j) * K + kd];
+            }
+        }
+        return;
+    }
+
+    for (size_t d = 0; d < kc; ++d) {
+        const size_t kd = k0 + d;
+        float* out = dst + d * 16u;
+        size_t j = 0;
+        for (; j < nr; ++j) {
+            out[j] = B[(j0 + j) * K + kd];
+        }
+        for (; j < 16u; ++j) {
+            out[j] = 0.0f;
+        }
+    }
+}
+
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_store_row16_avx2_fma(float* dst, __m256 c0, __m256 c1, size_t nr, bool accum_c) {
+    if (nr == 16u) {
+        if (accum_c) {
+            c0 = _mm256_add_ps(_mm256_loadu_ps(dst + 0u), c0);
+            c1 = _mm256_add_ps(_mm256_loadu_ps(dst + 8u), c1);
+        }
+        _mm256_storeu_ps(dst + 0u, c0);
+        _mm256_storeu_ps(dst + 8u, c1);
+        return;
+    }
+    alignas(32) float tmp[16];
+    _mm256_store_ps(tmp + 0u, c0);
+    _mm256_store_ps(tmp + 8u, c1);
+    if (accum_c) {
+        for (size_t j = 0; j < nr; ++j) dst[j] += tmp[j];
+    } else {
+        for (size_t j = 0; j < nr; ++j) dst[j] = tmp[j];
+    }
+}
+
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_sgemm_micro_6x16_avx2_fma(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
+    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
+    const float* a2 = A + static_cast<size_t>(m0 + 2u) * K + k0;
+    const float* a3 = A + static_cast<size_t>(m0 + 3u) * K + k0;
+    const float* a4 = A + static_cast<size_t>(m0 + 4u) * K + k0;
+    const float* a5 = A + static_cast<size_t>(m0 + 5u) * K + k0;
+
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+    __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
+    __m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
+
+    size_t d = 0;
+    for (; d + 4u <= kc; d += 4u) {
+        const float* bptr = bp + d * 16u;
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 0u);
+            const __m256 b1 = _mm256_load_ps(bptr + 8u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 0u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 0u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 0u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 0u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+            av = _mm256_broadcast_ss(a4 + d + 0u);
+            c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
+            av = _mm256_broadcast_ss(a5 + d + 0u);
+            c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
+        }
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 16u);
+            const __m256 b1 = _mm256_load_ps(bptr + 24u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 1u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 1u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 1u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 1u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+            av = _mm256_broadcast_ss(a4 + d + 1u);
+            c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
+            av = _mm256_broadcast_ss(a5 + d + 1u);
+            c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
+        }
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 32u);
+            const __m256 b1 = _mm256_load_ps(bptr + 40u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 2u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 2u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 2u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 2u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+            av = _mm256_broadcast_ss(a4 + d + 2u);
+            c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
+            av = _mm256_broadcast_ss(a5 + d + 2u);
+            c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
+        }
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 48u);
+            const __m256 b1 = _mm256_load_ps(bptr + 56u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 3u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 3u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 3u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 3u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+            av = _mm256_broadcast_ss(a4 + d + 3u);
+            c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
+            av = _mm256_broadcast_ss(a5 + d + 3u);
+            c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
+        }
+    }
+    for (; d < kc; ++d) {
+        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
+        __m256 av = _mm256_broadcast_ss(a0 + d);
+        c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+        av = _mm256_broadcast_ss(a1 + d);
+        c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+        av = _mm256_broadcast_ss(a2 + d);
+        c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+        av = _mm256_broadcast_ss(a3 + d);
+        c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+        av = _mm256_broadcast_ss(a4 + d);
+        c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
+        av = _mm256_broadcast_ss(a5 + d);
+        c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
+    }
+
+    float* cptr = C + static_cast<size_t>(m0) * N + j0;
+    vkv_store_row16_avx2_fma(cptr + 0u * N, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 1u * N, c10, c11, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 2u * N, c20, c21, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 3u * N, c30, c31, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 4u * N, c40, c41, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 5u * N, c50, c51, nr, accum_c);
+}
+
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_sgemm_micro_4x16_avx2_fma(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
+    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
+    const float* a2 = A + static_cast<size_t>(m0 + 2u) * K + k0;
+    const float* a3 = A + static_cast<size_t>(m0 + 3u) * K + k0;
+
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+
+    size_t d = 0;
+    for (; d + 4u <= kc; d += 4u) {
+        const float* bptr = bp + d * 16u;
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 0u);
+            const __m256 b1 = _mm256_load_ps(bptr + 8u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 0u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 0u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 0u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 0u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+        }
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 16u);
+            const __m256 b1 = _mm256_load_ps(bptr + 24u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 1u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 1u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 1u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 1u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+        }
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 32u);
+            const __m256 b1 = _mm256_load_ps(bptr + 40u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 2u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 2u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 2u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 2u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+        }
+        {
+            const __m256 b0 = _mm256_load_ps(bptr + 48u);
+            const __m256 b1 = _mm256_load_ps(bptr + 56u);
+            __m256 av = _mm256_broadcast_ss(a0 + d + 3u);
+            c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+            av = _mm256_broadcast_ss(a1 + d + 3u);
+            c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+            av = _mm256_broadcast_ss(a2 + d + 3u);
+            c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+            av = _mm256_broadcast_ss(a3 + d + 3u);
+            c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+        }
+    }
+    for (; d < kc; ++d) {
+        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
+        __m256 av = _mm256_broadcast_ss(a0 + d);
+        c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+        av = _mm256_broadcast_ss(a1 + d);
+        c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+        av = _mm256_broadcast_ss(a2 + d);
+        c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
+        av = _mm256_broadcast_ss(a3 + d);
+        c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+    }
+
+    float* cptr = C + static_cast<size_t>(m0) * N + j0;
+    vkv_store_row16_avx2_fma(cptr + 0u * N, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 1u * N, c10, c11, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 2u * N, c20, c21, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 3u * N, c30, c31, nr, accum_c);
+}
+
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_sgemm_micro_2x16_avx2_fma(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
+    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
+
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+
+    for (size_t d = 0; d < kc; ++d) {
+        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
+        __m256 av = _mm256_broadcast_ss(a0 + d);
+        c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
+        av = _mm256_broadcast_ss(a1 + d);
+        c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+    }
+
+    float* cptr = C + static_cast<size_t>(m0) * N + j0;
+    vkv_store_row16_avx2_fma(cptr + 0u * N, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(cptr + 1u * N, c10, c11, nr, accum_c);
+}
+
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_sgemm_micro_1x16_avx2_fma(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0) * K + k0;
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+
+    for (size_t d = 0; d < kc; ++d) {
+        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
+        const __m256 av = _mm256_broadcast_ss(a0 + d);
+        c00 = _mm256_fmadd_ps(av, b0, c00);
+        c01 = _mm256_fmadd_ps(av, b1, c01);
+    }
+
+    vkv_store_row16_avx2_fma(C + static_cast<size_t>(m0) * N + j0, c00, c01, nr, accum_c);
+}
+
+VKV_TARGET_AVX2_FMA_INLINE
+void vkv_sgemm_nt_small_m_avx2_fma(
     size_t N,
     size_t K,
     const float* A,
     const float* B,
     float* C,
+    uint32_t m_lo,
+    uint32_t m_hi,
     size_t i_lo,
     size_t i_hi) {
-    for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t m = m_lo; m < m_hi; ++m) {
         const float* qv = A + static_cast<size_t>(m) * K;
         float* out_row = C + static_cast<size_t>(m) * N;
         size_t i = i_lo;
@@ -405,21 +869,438 @@ void vkv_sgemm_nt_cols_avx2_fma(
         }
     }
 }
-#endif // !defined(PHOLLAMA_USE_ACCELERATE)
-#endif // x86_64
 
-#if !defined(PHOLLAMA_USE_ACCELERATE)
-#if defined(__ARM_NEON)
-void vkv_sgemm_nt_cols_neon(
-    uint32_t M,
+VKV_TARGET_AVX2_FMA
+void vkv_sgemm_nt_cols_avx2_fma(
     size_t N,
     size_t K,
     const float* A,
     const float* B,
     float* C,
+    uint32_t m_lo,
+    uint32_t m_hi,
     size_t i_lo,
     size_t i_hi) {
-    for (uint32_t m = 0; m < M; ++m) {
+    if (m_hi <= m_lo || i_hi <= i_lo) return;
+    if ((m_hi - m_lo) <= 3u) {
+        vkv_sgemm_nt_small_m_avx2_fma(N, K, A, B, C, m_lo, m_hi, i_lo, i_hi);
+        return;
+    }
+    float* b_pack = vkv_sgemm_thread_pack_buf(kVkvSgemmNC * kVkvSgemmKC);
+    if (!b_pack) {
+        vkv_sgemm_nt_small_m_avx2_fma(N, K, A, B, C, m_lo, m_hi, i_lo, i_hi);
+        return;
+    }
+
+    for (size_t j0 = i_lo; j0 < i_hi; j0 += kVkvSgemmNC) {
+        const size_t nc = std::min(kVkvSgemmNC, i_hi - j0);
+        const size_t n_panels = (nc + 15u) / 16u;
+        for (size_t k0 = 0u; k0 < K; k0 += kVkvSgemmKC) {
+            const size_t kc = std::min(kVkvSgemmKC, K - k0);
+            const bool accum_c = (k0 > 0u);
+            for (size_t p = 0u; p < n_panels; ++p) {
+                const size_t pj = j0 + p * 16u;
+                const size_t nr = std::min<size_t>(16u, i_hi - pj);
+                vkv_pack_b_panel16_avx2_fma(B, K, pj, k0, kc, nr, b_pack + p * kc * 16u);
+            }
+            for (uint32_t ic = m_lo; ic < m_hi; ic += kVkvSgemmMC) {
+                const uint32_t m_end = std::min(m_hi, ic + kVkvSgemmMC);
+                for (size_t p = 0u; p < n_panels; ++p) {
+                    const size_t pj = j0 + p * 16u;
+                    const size_t nr = std::min<size_t>(16u, i_hi - pj);
+                    const float* bp = b_pack + p * kc * 16u;
+                    uint32_t m = ic;
+                    for (; m + 6u <= m_end; m += 6u) {
+                        vkv_sgemm_micro_6x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                    }
+                    if (m + 4u <= m_end) {
+                        vkv_sgemm_micro_4x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        m += 4u;
+                    }
+                    if (m + 2u <= m_end) {
+                        vkv_sgemm_micro_2x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        m += 2u;
+                    }
+                    if (m < m_end) {
+                        vkv_sgemm_micro_1x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif // x86_64
+
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+inline void vkv_pack_b_panel8_neon(
+    const float* B,
+    size_t K,
+    size_t j0,
+    size_t k0,
+    size_t kc,
+    size_t nr,
+    float* dst) {
+    if (nr == 8u) {
+        size_t d = 0;
+        for (; d + 4u <= kc; d += 4u) {
+            const size_t kd = k0 + d;
+            // Lower 4 rows (j0 + 0..3) x 4 cols -> dst[(d+0..3)*8 + 0..3]
+            {
+                const float32x4_t r0 = vld1q_f32(B + (j0 + 0u) * K + kd);
+                const float32x4_t r1 = vld1q_f32(B + (j0 + 1u) * K + kd);
+                const float32x4_t r2 = vld1q_f32(B + (j0 + 2u) * K + kd);
+                const float32x4_t r3 = vld1q_f32(B + (j0 + 3u) * K + kd);
+                const float32x4_t t0 = vtrn1q_f32(r0, r1);
+                const float32x4_t t1 = vtrn2q_f32(r0, r1);
+                const float32x4_t t2 = vtrn1q_f32(r2, r3);
+                const float32x4_t t3 = vtrn2q_f32(r2, r3);
+                vst1q_f32(dst + (d + 0u) * 8u + 0u, vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+                vst1q_f32(dst + (d + 1u) * 8u + 0u, vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+                vst1q_f32(dst + (d + 2u) * 8u + 0u, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+                vst1q_f32(dst + (d + 3u) * 8u + 0u, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+            }
+            // Upper 4 rows (j0 + 4..7) x 4 cols -> dst[(d+0..3)*8 + 4..7]
+            {
+                const float32x4_t r0 = vld1q_f32(B + (j0 + 4u) * K + kd);
+                const float32x4_t r1 = vld1q_f32(B + (j0 + 5u) * K + kd);
+                const float32x4_t r2 = vld1q_f32(B + (j0 + 6u) * K + kd);
+                const float32x4_t r3 = vld1q_f32(B + (j0 + 7u) * K + kd);
+                const float32x4_t t0 = vtrn1q_f32(r0, r1);
+                const float32x4_t t1 = vtrn2q_f32(r0, r1);
+                const float32x4_t t2 = vtrn1q_f32(r2, r3);
+                const float32x4_t t3 = vtrn2q_f32(r2, r3);
+                vst1q_f32(dst + (d + 0u) * 8u + 4u, vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+                vst1q_f32(dst + (d + 1u) * 8u + 4u, vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+                vst1q_f32(dst + (d + 2u) * 8u + 4u, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+                vst1q_f32(dst + (d + 3u) * 8u + 4u, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+            }
+        }
+        for (; d < kc; ++d) {
+            const size_t kd = k0 + d;
+            float* out = dst + d * 8u;
+            for (size_t j = 0; j < 8u; ++j) {
+                out[j] = B[(j0 + j) * K + kd];
+            }
+        }
+        return;
+    }
+
+    for (size_t d = 0; d < kc; ++d) {
+        const size_t kd = k0 + d;
+        float* out = dst + d * 8u;
+        size_t j = 0;
+        for (; j < nr; ++j) {
+            out[j] = B[(j0 + j) * K + kd];
+        }
+        for (; j < 8u; ++j) {
+            out[j] = 0.0f;
+        }
+    }
+}
+
+inline void vkv_store_row8_neon(float* dst, float32x4_t c0, float32x4_t c1, size_t nr, bool accum_c) {
+    if (nr == 8u) {
+        if (accum_c) {
+            c0 = vaddq_f32(vld1q_f32(dst + 0u), c0);
+            c1 = vaddq_f32(vld1q_f32(dst + 4u), c1);
+        }
+        vst1q_f32(dst + 0u, c0);
+        vst1q_f32(dst + 4u, c1);
+        return;
+    }
+    alignas(16) float tmp[8];
+    vst1q_f32(tmp + 0u, c0);
+    vst1q_f32(tmp + 4u, c1);
+    if (accum_c) {
+        for (size_t j = 0; j < nr; ++j) dst[j] += tmp[j];
+    } else {
+        for (size_t j = 0; j < nr; ++j) dst[j] = tmp[j];
+    }
+}
+
+inline void vkv_sgemm_micro_6x8_neon(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
+    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
+    const float* a2 = A + static_cast<size_t>(m0 + 2u) * K + k0;
+    const float* a3 = A + static_cast<size_t>(m0 + 3u) * K + k0;
+    const float* a4 = A + static_cast<size_t>(m0 + 4u) * K + k0;
+    const float* a5 = A + static_cast<size_t>(m0 + 5u) * K + k0;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f);
+    float32x4_t c40 = vdupq_n_f32(0.0f), c41 = vdupq_n_f32(0.0f);
+    float32x4_t c50 = vdupq_n_f32(0.0f), c51 = vdupq_n_f32(0.0f);
+
+    size_t d = 0;
+    for (; d + 4u <= kc; d += 4u) {
+        const float32x4_t a0v = vld1q_f32(a0 + d);
+        const float32x4_t a1v = vld1q_f32(a1 + d);
+        const float32x4_t a2v = vld1q_f32(a2 + d);
+        const float32x4_t a3v = vld1q_f32(a3 + d);
+        const float32x4_t a4v = vld1q_f32(a4 + d);
+        const float32x4_t a5v = vld1q_f32(a5 + d);
+        const float* bptr = bp + d * 8u;
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 0u);
+            const float32x4_t b1 = vld1q_f32(bptr + 4u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 0); c01 = vfmaq_laneq_f32(c01, b1, a0v, 0);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 0); c11 = vfmaq_laneq_f32(c11, b1, a1v, 0);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 0); c21 = vfmaq_laneq_f32(c21, b1, a2v, 0);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 0); c31 = vfmaq_laneq_f32(c31, b1, a3v, 0);
+            c40 = vfmaq_laneq_f32(c40, b0, a4v, 0); c41 = vfmaq_laneq_f32(c41, b1, a4v, 0);
+            c50 = vfmaq_laneq_f32(c50, b0, a5v, 0); c51 = vfmaq_laneq_f32(c51, b1, a5v, 0);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 8u);
+            const float32x4_t b1 = vld1q_f32(bptr + 12u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 1); c01 = vfmaq_laneq_f32(c01, b1, a0v, 1);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 1); c11 = vfmaq_laneq_f32(c11, b1, a1v, 1);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 1); c21 = vfmaq_laneq_f32(c21, b1, a2v, 1);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 1); c31 = vfmaq_laneq_f32(c31, b1, a3v, 1);
+            c40 = vfmaq_laneq_f32(c40, b0, a4v, 1); c41 = vfmaq_laneq_f32(c41, b1, a4v, 1);
+            c50 = vfmaq_laneq_f32(c50, b0, a5v, 1); c51 = vfmaq_laneq_f32(c51, b1, a5v, 1);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 16u);
+            const float32x4_t b1 = vld1q_f32(bptr + 20u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 2); c01 = vfmaq_laneq_f32(c01, b1, a0v, 2);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 2); c11 = vfmaq_laneq_f32(c11, b1, a1v, 2);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 2); c21 = vfmaq_laneq_f32(c21, b1, a2v, 2);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 2); c31 = vfmaq_laneq_f32(c31, b1, a3v, 2);
+            c40 = vfmaq_laneq_f32(c40, b0, a4v, 2); c41 = vfmaq_laneq_f32(c41, b1, a4v, 2);
+            c50 = vfmaq_laneq_f32(c50, b0, a5v, 2); c51 = vfmaq_laneq_f32(c51, b1, a5v, 2);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 24u);
+            const float32x4_t b1 = vld1q_f32(bptr + 28u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 3); c01 = vfmaq_laneq_f32(c01, b1, a0v, 3);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 3); c11 = vfmaq_laneq_f32(c11, b1, a1v, 3);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 3); c21 = vfmaq_laneq_f32(c21, b1, a2v, 3);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 3); c31 = vfmaq_laneq_f32(c31, b1, a3v, 3);
+            c40 = vfmaq_laneq_f32(c40, b0, a4v, 3); c41 = vfmaq_laneq_f32(c41, b1, a4v, 3);
+            c50 = vfmaq_laneq_f32(c50, b0, a5v, 3); c51 = vfmaq_laneq_f32(c51, b1, a5v, 3);
+        }
+    }
+    for (; d < kc; ++d) {
+        const float32x4_t b0 = vld1q_f32(bp + d * 8u + 0u);
+        const float32x4_t b1 = vld1q_f32(bp + d * 8u + 4u);
+        c00 = vfmaq_n_f32(c00, b0, a0[d]); c01 = vfmaq_n_f32(c01, b1, a0[d]);
+        c10 = vfmaq_n_f32(c10, b0, a1[d]); c11 = vfmaq_n_f32(c11, b1, a1[d]);
+        c20 = vfmaq_n_f32(c20, b0, a2[d]); c21 = vfmaq_n_f32(c21, b1, a2[d]);
+        c30 = vfmaq_n_f32(c30, b0, a3[d]); c31 = vfmaq_n_f32(c31, b1, a3[d]);
+        c40 = vfmaq_n_f32(c40, b0, a4[d]); c41 = vfmaq_n_f32(c41, b1, a4[d]);
+        c50 = vfmaq_n_f32(c50, b0, a5[d]); c51 = vfmaq_n_f32(c51, b1, a5[d]);
+    }
+
+    float* cptr = C + static_cast<size_t>(m0) * N + j0;
+    vkv_store_row8_neon(cptr + 0u * N, c00, c01, nr, accum_c);
+    vkv_store_row8_neon(cptr + 1u * N, c10, c11, nr, accum_c);
+    vkv_store_row8_neon(cptr + 2u * N, c20, c21, nr, accum_c);
+    vkv_store_row8_neon(cptr + 3u * N, c30, c31, nr, accum_c);
+    vkv_store_row8_neon(cptr + 4u * N, c40, c41, nr, accum_c);
+    vkv_store_row8_neon(cptr + 5u * N, c50, c51, nr, accum_c);
+}
+
+inline void vkv_sgemm_micro_4x8_neon(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
+    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
+    const float* a2 = A + static_cast<size_t>(m0 + 2u) * K + k0;
+    const float* a3 = A + static_cast<size_t>(m0 + 3u) * K + k0;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f);
+
+    size_t d = 0;
+    for (; d + 4u <= kc; d += 4u) {
+        const float32x4_t a0v = vld1q_f32(a0 + d);
+        const float32x4_t a1v = vld1q_f32(a1 + d);
+        const float32x4_t a2v = vld1q_f32(a2 + d);
+        const float32x4_t a3v = vld1q_f32(a3 + d);
+        const float* bptr = bp + d * 8u;
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 0u);
+            const float32x4_t b1 = vld1q_f32(bptr + 4u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 0); c01 = vfmaq_laneq_f32(c01, b1, a0v, 0);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 0); c11 = vfmaq_laneq_f32(c11, b1, a1v, 0);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 0); c21 = vfmaq_laneq_f32(c21, b1, a2v, 0);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 0); c31 = vfmaq_laneq_f32(c31, b1, a3v, 0);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 8u);
+            const float32x4_t b1 = vld1q_f32(bptr + 12u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 1); c01 = vfmaq_laneq_f32(c01, b1, a0v, 1);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 1); c11 = vfmaq_laneq_f32(c11, b1, a1v, 1);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 1); c21 = vfmaq_laneq_f32(c21, b1, a2v, 1);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 1); c31 = vfmaq_laneq_f32(c31, b1, a3v, 1);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 16u);
+            const float32x4_t b1 = vld1q_f32(bptr + 20u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 2); c01 = vfmaq_laneq_f32(c01, b1, a0v, 2);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 2); c11 = vfmaq_laneq_f32(c11, b1, a1v, 2);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 2); c21 = vfmaq_laneq_f32(c21, b1, a2v, 2);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 2); c31 = vfmaq_laneq_f32(c31, b1, a3v, 2);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 24u);
+            const float32x4_t b1 = vld1q_f32(bptr + 28u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 3); c01 = vfmaq_laneq_f32(c01, b1, a0v, 3);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 3); c11 = vfmaq_laneq_f32(c11, b1, a1v, 3);
+            c20 = vfmaq_laneq_f32(c20, b0, a2v, 3); c21 = vfmaq_laneq_f32(c21, b1, a2v, 3);
+            c30 = vfmaq_laneq_f32(c30, b0, a3v, 3); c31 = vfmaq_laneq_f32(c31, b1, a3v, 3);
+        }
+    }
+    for (; d < kc; ++d) {
+        const float32x4_t b0 = vld1q_f32(bp + d * 8u + 0u);
+        const float32x4_t b1 = vld1q_f32(bp + d * 8u + 4u);
+        c00 = vfmaq_n_f32(c00, b0, a0[d]); c01 = vfmaq_n_f32(c01, b1, a0[d]);
+        c10 = vfmaq_n_f32(c10, b0, a1[d]); c11 = vfmaq_n_f32(c11, b1, a1[d]);
+        c20 = vfmaq_n_f32(c20, b0, a2[d]); c21 = vfmaq_n_f32(c21, b1, a2[d]);
+        c30 = vfmaq_n_f32(c30, b0, a3[d]); c31 = vfmaq_n_f32(c31, b1, a3[d]);
+    }
+
+    float* cptr = C + static_cast<size_t>(m0) * N + j0;
+    vkv_store_row8_neon(cptr + 0u * N, c00, c01, nr, accum_c);
+    vkv_store_row8_neon(cptr + 1u * N, c10, c11, nr, accum_c);
+    vkv_store_row8_neon(cptr + 2u * N, c20, c21, nr, accum_c);
+    vkv_store_row8_neon(cptr + 3u * N, c30, c31, nr, accum_c);
+}
+
+inline void vkv_sgemm_micro_2x8_neon(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
+    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f);
+
+    size_t d = 0;
+    for (; d + 4u <= kc; d += 4u) {
+        const float32x4_t a0v = vld1q_f32(a0 + d);
+        const float32x4_t a1v = vld1q_f32(a1 + d);
+        const float* bptr = bp + d * 8u;
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 0u);
+            const float32x4_t b1 = vld1q_f32(bptr + 4u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 0); c01 = vfmaq_laneq_f32(c01, b1, a0v, 0);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 0); c11 = vfmaq_laneq_f32(c11, b1, a1v, 0);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 8u);
+            const float32x4_t b1 = vld1q_f32(bptr + 12u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 1); c01 = vfmaq_laneq_f32(c01, b1, a0v, 1);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 1); c11 = vfmaq_laneq_f32(c11, b1, a1v, 1);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 16u);
+            const float32x4_t b1 = vld1q_f32(bptr + 20u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 2); c01 = vfmaq_laneq_f32(c01, b1, a0v, 2);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 2); c11 = vfmaq_laneq_f32(c11, b1, a1v, 2);
+        }
+        {
+            const float32x4_t b0 = vld1q_f32(bptr + 24u);
+            const float32x4_t b1 = vld1q_f32(bptr + 28u);
+            c00 = vfmaq_laneq_f32(c00, b0, a0v, 3); c01 = vfmaq_laneq_f32(c01, b1, a0v, 3);
+            c10 = vfmaq_laneq_f32(c10, b0, a1v, 3); c11 = vfmaq_laneq_f32(c11, b1, a1v, 3);
+        }
+    }
+    for (; d < kc; ++d) {
+        const float32x4_t b0 = vld1q_f32(bp + d * 8u + 0u);
+        const float32x4_t b1 = vld1q_f32(bp + d * 8u + 4u);
+        c00 = vfmaq_n_f32(c00, b0, a0[d]); c01 = vfmaq_n_f32(c01, b1, a0[d]);
+        c10 = vfmaq_n_f32(c10, b0, a1[d]); c11 = vfmaq_n_f32(c11, b1, a1[d]);
+    }
+
+    float* cptr = C + static_cast<size_t>(m0) * N + j0;
+    vkv_store_row8_neon(cptr + 0u * N, c00, c01, nr, accum_c);
+    vkv_store_row8_neon(cptr + 1u * N, c10, c11, nr, accum_c);
+}
+
+inline void vkv_sgemm_micro_1x8_neon(
+    size_t K,
+    size_t N,
+    size_t kc,
+    const float* A,
+    const float* bp,
+    float* C,
+    uint32_t m0,
+    size_t j0,
+    size_t k0,
+    size_t nr,
+    bool accum_c) {
+    const float* a0 = A + static_cast<size_t>(m0) * K + k0;
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
+
+    size_t d = 0;
+    for (; d + 4u <= kc; d += 4u) {
+        const float32x4_t a0v = vld1q_f32(a0 + d);
+        const float* bptr = bp + d * 8u;
+        c00 = vfmaq_laneq_f32(c00, vld1q_f32(bptr + 0u), a0v, 0);
+        c01 = vfmaq_laneq_f32(c01, vld1q_f32(bptr + 4u), a0v, 0);
+        c00 = vfmaq_laneq_f32(c00, vld1q_f32(bptr + 8u), a0v, 1);
+        c01 = vfmaq_laneq_f32(c01, vld1q_f32(bptr + 12u), a0v, 1);
+        c00 = vfmaq_laneq_f32(c00, vld1q_f32(bptr + 16u), a0v, 2);
+        c01 = vfmaq_laneq_f32(c01, vld1q_f32(bptr + 20u), a0v, 2);
+        c00 = vfmaq_laneq_f32(c00, vld1q_f32(bptr + 24u), a0v, 3);
+        c01 = vfmaq_laneq_f32(c01, vld1q_f32(bptr + 28u), a0v, 3);
+    }
+    for (; d < kc; ++d) {
+        const float32x4_t b0 = vld1q_f32(bp + d * 8u + 0u);
+        const float32x4_t b1 = vld1q_f32(bp + d * 8u + 4u);
+        c00 = vfmaq_n_f32(c00, b0, a0[d]);
+        c01 = vfmaq_n_f32(c01, b1, a0[d]);
+    }
+
+    vkv_store_row8_neon(C + static_cast<size_t>(m0) * N + j0, c00, c01, nr, accum_c);
+}
+
+inline void vkv_sgemm_nt_small_m_neon(
+    size_t N,
+    size_t K,
+    const float* A,
+    const float* B,
+    float* C,
+    uint32_t m_lo,
+    uint32_t m_hi,
+    size_t i_lo,
+    size_t i_hi) {
+    for (uint32_t m = m_lo; m < m_hi; ++m) {
         const float* qv = A + static_cast<size_t>(m) * K;
         float* out_row = C + static_cast<size_t>(m) * N;
         size_t i = i_lo;
@@ -469,18 +1350,79 @@ void vkv_sgemm_nt_cols_neon(
         }
     }
 }
-#endif // __ARM_NEON
 
-void vkv_sgemm_nt_cols_scalar(
-    uint32_t M,
+void vkv_sgemm_nt_cols_neon(
     size_t N,
     size_t K,
     const float* A,
     const float* B,
     float* C,
+    uint32_t m_lo,
+    uint32_t m_hi,
     size_t i_lo,
     size_t i_hi) {
-    for (uint32_t m = 0; m < M; ++m) {
+    if (m_hi <= m_lo || i_hi <= i_lo) return;
+    if ((m_hi - m_lo) <= 3u) {
+        vkv_sgemm_nt_small_m_neon(N, K, A, B, C, m_lo, m_hi, i_lo, i_hi);
+        return;
+    }
+    float* b_pack = vkv_sgemm_thread_pack_buf(kVkvSgemmNC * kVkvSgemmKC);
+    if (!b_pack) {
+        vkv_sgemm_nt_small_m_neon(N, K, A, B, C, m_lo, m_hi, i_lo, i_hi);
+        return;
+    }
+
+    for (size_t j0 = i_lo; j0 < i_hi; j0 += kVkvSgemmNC) {
+        const size_t nc = std::min(kVkvSgemmNC, i_hi - j0);
+        const size_t n_panels = (nc + 7u) / 8u;
+        for (size_t k0 = 0u; k0 < K; k0 += kVkvSgemmKC) {
+            const size_t kc = std::min(kVkvSgemmKC, K - k0);
+            const bool accum_c = (k0 > 0u);
+            for (size_t p = 0u; p < n_panels; ++p) {
+                const size_t pj = j0 + p * 8u;
+                const size_t nr = std::min<size_t>(8u, i_hi - pj);
+                vkv_pack_b_panel8_neon(B, K, pj, k0, kc, nr, b_pack + p * kc * 8u);
+            }
+            for (uint32_t ic = m_lo; ic < m_hi; ic += kVkvSgemmMC) {
+                const uint32_t m_end = std::min(m_hi, ic + kVkvSgemmMC);
+                for (size_t p = 0u; p < n_panels; ++p) {
+                    const size_t pj = j0 + p * 8u;
+                    const size_t nr = std::min<size_t>(8u, i_hi - pj);
+                    const float* bp = b_pack + p * kc * 8u;
+                    uint32_t m = ic;
+                    for (; m + 6u <= m_end; m += 6u) {
+                        vkv_sgemm_micro_6x8_neon(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                    }
+                    if (m + 4u <= m_end) {
+                        vkv_sgemm_micro_4x8_neon(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        m += 4u;
+                    }
+                    if (m + 2u <= m_end) {
+                        vkv_sgemm_micro_2x8_neon(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        m += 2u;
+                    }
+                    if (m < m_end) {
+                        vkv_sgemm_micro_1x8_neon(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif // __ARM_NEON && AArch64
+
+#if !defined(__ARM_NEON) || (!defined(__aarch64__) && !defined(_M_ARM64))
+void vkv_sgemm_nt_cols_scalar(
+    size_t N,
+    size_t K,
+    const float* A,
+    const float* B,
+    float* C,
+    uint32_t m_lo,
+    uint32_t m_hi,
+    size_t i_lo,
+    size_t i_hi) {
+    for (uint32_t m = m_lo; m < m_hi; ++m) {
         const float* qv = A + static_cast<size_t>(m) * K;
         float* out_row = C + static_cast<size_t>(m) * N;
         for (size_t i = i_lo; i < i_hi; ++i) {
@@ -491,41 +1433,131 @@ void vkv_sgemm_nt_cols_scalar(
         }
     }
 }
-
-void vkv_sgemm_nt(
-    uint32_t M,
-    size_t N,
-    size_t K,
-    const float* A,
-    const float* B,
-    float* C,
-    VkvWorkerPool* pool) {
-    auto run_range = [&](size_t i_lo, size_t i_hi) {
-#if defined(__x86_64__) || defined(_M_X64)
-        if (vkv_cpu_has_avx2_fma()) {
-            vkv_sgemm_nt_cols_avx2_fma(M, N, K, A, B, C, i_lo, i_hi);
-            return;
-        }
-#elif defined(__ARM_NEON)
-        vkv_sgemm_nt_cols_neon(M, N, K, A, B, C, i_lo, i_hi);
-        return;
 #endif
-        vkv_sgemm_nt_cols_scalar(M, N, K, A, B, C, i_lo, i_hi);
-    };
-
-    const size_t work = static_cast<size_t>(M) * N;
-    if (pool && work >= 4096u && N >= 64u) {
-        constexpr size_t kChunks = 8u;
-        pool->parallel_for(kChunks, [&](size_t c) {
-            const size_t i_lo = (c * N) / kChunks;
-            const size_t i_hi = ((c + 1u) * N) / kChunks;
-            if (i_lo < i_hi) run_range(i_lo, i_hi);
-        });
-    } else {
-        run_range(0u, N);
+#if defined(__x86_64__) || defined(_M_X64)
+VKV_TARGET_AVX2_FMA
+void vkv_dequantize_q8_0_avx2(const uint8_t* src, size_t nb_full, float* dst) {
+    for (size_t b = 0; b < nb_full; ++b) {
+        const uint8_t* in = src + b * 34u;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, in, 2u);
+        const __m256 dv = _mm256_set1_ps(vkv_f16_to_f32(d16));
+        float* out = dst + b * 32u;
+        _mm256_storeu_ps(out + 0u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 2u))))));
+        _mm256_storeu_ps(out + 8u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 10u))))));
+        _mm256_storeu_ps(out + 16u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 18u))))));
+        _mm256_storeu_ps(out + 24u, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + 26u))))));
     }
 }
-#endif // !defined(PHOLLAMA_USE_ACCELERATE)
+#endif
+
+static inline bool vkv_raw_desc(const std::pair<float, uint64_t>& a,
+                                const std::pair<float, uint64_t>& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second < b.second;
+}
+
+static inline void vkv_topk_push(std::vector<std::pair<float, uint64_t>>& heap,
+                                 size_t cap,
+                                 float sc,
+                                 uint64_t pid) {
+    if (cap == 0u) return;
+    if (heap.size() < cap) {
+        heap.emplace_back(sc, pid);
+        if (heap.size() == cap) {
+            std::make_heap(heap.begin(), heap.end(), vkv_raw_desc);
+        }
+        return;
+    }
+    const auto& worst = heap[0];
+    if (sc < worst.first || (sc == worst.first && pid >= worst.second)) {
+        return;
+    }
+    heap[0] = {sc, pid};
+    size_t idx = 0;
+    while (true) {
+        const size_t left = idx * 2u + 1u;
+        if (left >= cap) break;
+        const size_t right = left + 1u;
+        size_t best = left;
+        if (right < cap && vkv_raw_desc(heap[left], heap[right])) {
+            best = right;
+        }
+        if (!vkv_raw_desc(heap[idx], heap[best])) break;
+        std::swap(heap[idx], heap[best]);
+        idx = best;
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+VKV_TARGET_AVX2_FMA
+void vkv_reduce_qsa_token_avx2(
+    const float* scores_mat,
+    size_t t_base,
+    uint32_t n_idx_heads,
+    size_t cnt,
+    float inv_sqrt_d,
+    const uint64_t* base_pids,
+    float* lbest,
+    std::vector<std::pair<float, uint64_t>>& top_t,
+    size_t k_tok,
+    float& thresh) {
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vscale = _mm256_set1_ps(inv_sqrt_d);
+    __m256 vthresh = _mm256_set1_ps(thresh);
+    size_t i = 0;
+    for (; i + 8u <= cnt; i += 8u) {
+        __m256 sum;
+        if (n_idx_heads == 4u) {
+            const __m256 d0 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 0u) * cnt + i), vzero);
+            const __m256 d1 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 1u) * cnt + i), vzero);
+            const __m256 d2 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 2u) * cnt + i), vzero);
+            const __m256 d3 = _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + 3u) * cnt + i), vzero);
+            sum = _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3));
+        } else {
+            sum = vzero;
+            for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                sum = _mm256_add_ps(
+                    sum, _mm256_max_ps(_mm256_loadu_ps(scores_mat + (t_base + h) * cnt + i), vzero));
+            }
+        }
+        const __m256 scv = _mm256_mul_ps(sum, vscale);
+        _mm256_storeu_ps(lbest + i, _mm256_max_ps(_mm256_loadu_ps(lbest + i), scv));
+        const int mask = _mm256_movemask_ps(_mm256_cmp_ps(scv, vthresh, _CMP_GE_OQ));
+        if (mask != 0) {
+            float tmp[8];
+            _mm256_storeu_ps(tmp, scv);
+            for (size_t j = 0; j < 8u; ++j) {
+                if (tmp[j] >= thresh) {
+                    vkv_topk_push(top_t, k_tok, tmp[j], base_pids[i + j]);
+                    if (top_t.size() == k_tok) {
+                        thresh = top_t[0].first;
+                        vthresh = _mm256_set1_ps(thresh);
+                    }
+                }
+            }
+        }
+    }
+    for (; i < cnt; ++i) {
+        float sum_h = 0.0f;
+        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+            const float dot = scores_mat[(t_base + h) * cnt + i];
+            if (dot > 0.0f) sum_h += dot;
+        }
+        const float sc = sum_h * inv_sqrt_d;
+        if (sc > lbest[i]) lbest[i] = sc;
+        if (sc >= thresh) {
+            vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+            if (top_t.size() == k_tok) thresh = top_t[0].first;
+        }
+    }
+}
+#endif
+
 constexpr char kVkvManifestMagic[8] = {'P', 'H', 'V', 'K', '0', '0', '0', '1'};
 constexpr char kVkvBlkMagic[8] = {'P', 'H', 'K', 'B', '0', '0', '0', '1'};
 constexpr char kVkvIdxMagic[8] = {'P', 'H', 'K', 'I', '0', '0', '0', '1'};
@@ -661,6 +1693,90 @@ bool pwrite_fd_loop(int fd, const void* src, size_t nbytes, uint64_t offset) {
 #endif
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Portable cache-tiled SGEMM C[M, N] = A[M, K] * B[N, K]^T
+// ---------------------------------------------------------------------------
+
+void vkv_sgemm_nt(uint32_t M,
+                  size_t N,
+                  size_t K,
+                  const float* A,
+                  const float* B,
+                  float* C,
+                  VkvWorkerPool* pool) {
+    if (M == 0u || N == 0u) return;
+    if (K == 0u) {
+        std::fill_n(C, static_cast<size_t>(M) * N, 0.0f);
+        return;
+    }
+
+    auto run_tile = [&](uint32_t m_lo, uint32_t m_hi, size_t j_lo, size_t j_hi) {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (vkv_cpu_has_avx2_fma()) {
+            vkv_sgemm_nt_cols_avx2_fma(N, K, A, B, C, m_lo, m_hi, j_lo, j_hi);
+            return;
+        }
+        vkv_sgemm_nt_cols_scalar(N, K, A, B, C, m_lo, m_hi, j_lo, j_hi);
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        vkv_sgemm_nt_cols_neon(N, K, A, B, C, m_lo, m_hi, j_lo, j_hi);
+#else
+        vkv_sgemm_nt_cols_scalar(N, K, A, B, C, m_lo, m_hi, j_lo, j_hi);
+#endif
+    };
+
+    const uint64_t flops_half = static_cast<uint64_t>(M) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
+    const size_t n_threads = pool ? pool->max_threads() : 1u;
+    if (pool && n_threads > 1u && flops_half >= (1ULL << 19)) {
+        size_t tile_n = kVkvSgemmNC;
+        if (N >= n_threads * 256u) {
+            tile_n = 128u;
+        } else if (N >= n_threads * 64u) {
+            tile_n = 64u;
+        } else {
+            const size_t raw_n = (N + n_threads - 1u) / n_threads;
+            tile_n = std::clamp<size_t>(((raw_n + 15u) / 16u) * 16u, 16u, 128u);
+        }
+        const size_t n_tiles = (N + tile_n - 1u) / tile_n;
+
+        uint32_t m_tiles = 1u;
+        uint32_t tile_m = M;
+        if (n_tiles < n_threads && M >= 24u) {
+            const size_t want_m_tiles = (n_threads + n_tiles - 1u) / n_tiles;
+            const uint32_t raw_m = static_cast<uint32_t>((static_cast<size_t>(M) + want_m_tiles - 1u) / want_m_tiles);
+            tile_m = std::max<uint32_t>(6u, ((raw_m + 5u) / 6u) * 6u);
+            m_tiles = static_cast<uint32_t>((static_cast<size_t>(M) + tile_m - 1u) / tile_m);
+        }
+
+        const size_t total_tiles = static_cast<size_t>(m_tiles) * n_tiles;
+        if (total_tiles > 1u) {
+            pool->parallel_for(total_tiles, [&](size_t tid) {
+                const size_t mt = tid / n_tiles;
+                const size_t nt = tid % n_tiles;
+                const uint32_t m_lo = static_cast<uint32_t>(mt * tile_m);
+                const uint32_t m_hi = std::min<uint32_t>(M, m_lo + tile_m);
+                const size_t j_lo = nt * tile_n;
+                const size_t j_hi = std::min(N, j_lo + tile_n);
+                if (m_lo < m_hi && j_lo < j_hi) {
+                    run_tile(m_lo, m_hi, j_lo, j_hi);
+                }
+            });
+            return;
+        }
+    }
+
+    run_tile(0u, M, 0u, N);
+}
+
+void vkv_sgemm_nt_parallel(uint32_t M,
+                           size_t N,
+                           size_t K,
+                           const float* A,
+                           const float* B,
+                           float* C) {
+    VkvWorkerPool pool;
+    vkv_sgemm_nt(M, N, K, A, B, C, &pool);
+}
 
 // ---------------------------------------------------------------------------
 // Quantization, fp16, and Walsh-Hadamard helpers
@@ -802,8 +1918,39 @@ void vkv_quantize_q8_0(const float* src, size_t n, uint8_t* dst) {
 }
 
 void vkv_dequantize_q8_0(const uint8_t* src, size_t n, float* dst) {
+    const size_t nb_full = n / 32u;
+    size_t b_start = 0;
+#if defined(__ARM_NEON)
+    for (size_t b = 0; b < nb_full; ++b) {
+        const uint8_t* in = src + b * 34u;
+        uint16_t d16 = 0;
+        std::memcpy(&d16, in, 2u);
+        const float32x4_t dv = vdupq_n_f32(vkv_f16_to_f32(d16));
+        const int8x16_t k0 = vld1q_s8(reinterpret_cast<const int8_t*>(in + 2u));
+        const int8x16_t k1 = vld1q_s8(reinterpret_cast<const int8_t*>(in + 18u));
+        const int16x8_t k0_lo = vmovl_s8(vget_low_s8(k0));
+        const int16x8_t k0_hi = vmovl_s8(vget_high_s8(k0));
+        const int16x8_t k1_lo = vmovl_s8(vget_low_s8(k1));
+        const int16x8_t k1_hi = vmovl_s8(vget_high_s8(k1));
+        float* out = dst + b * 32u;
+        vst1q_f32(out + 0u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k0_lo)))));
+        vst1q_f32(out + 4u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k0_lo)))));
+        vst1q_f32(out + 8u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k0_hi)))));
+        vst1q_f32(out + 12u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k0_hi)))));
+        vst1q_f32(out + 16u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k1_lo)))));
+        vst1q_f32(out + 20u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k1_lo)))));
+        vst1q_f32(out + 24u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(k1_hi)))));
+        vst1q_f32(out + 28u, vmulq_f32(dv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(k1_hi)))));
+    }
+    b_start = nb_full;
+#elif defined(__x86_64__) || defined(_M_X64)
+    if (nb_full > 0 && vkv_cpu_has_avx2_fma()) {
+        vkv_dequantize_q8_0_avx2(src, nb_full, dst);
+        b_start = nb_full;
+    }
+#endif
     const size_t nb = (n + 31u) / 32u;
-    for (size_t b = 0; b < nb; ++b) {
+    for (size_t b = b_start; b < nb; ++b) {
         const size_t base = b * 32u;
         const size_t cnt = std::min<size_t>(32u, n - base);
         const uint8_t* in = src + b * 34u;
@@ -1263,7 +2410,7 @@ bool VkvAlignedBuffer::resize_zero(size_t n) {
 // ---------------------------------------------------------------------------
 
 NvmeKvStore::NvmeKvStore(const VkvStoreConfig& cfg) : cfg_(cfg) {
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) || !defined(PHOLLAMA_USE_ACCELERATE)
     worker_pool_ = std::make_unique<VkvWorkerPool>();
 #endif
     if (cfg_.block_tokens == 0) cfg_.block_tokens = 4;
@@ -1607,6 +2754,7 @@ bool NvmeKvStore::open(std::string* err_out) {
 #endif
 
     is_open_ = true;
+    disk_guard_verified_blocks_ = 0;
 
     if (had_manifest) {
         std::string merr;
@@ -1617,6 +2765,7 @@ bool NvmeKvStore::open(std::string* err_out) {
         next_phys_id_ = 0;
         allocated_phys_blocks_ = 0;
         free_phys_count_ = 0;
+        disk_guard_verified_blocks_ = 0;
         free_phys_ids_.clear();
         free_phys_by_layer_.clear();
         layer_slabs_.clear();
@@ -1682,6 +2831,7 @@ void NvmeKvStore::close_locked() {
     if (idx_fd_ >= 0) { ::close(idx_fd_); idx_fd_ = -1; }
 #endif
     phys_qsa_q8_.clear();
+    disk_guard_verified_blocks_ = 0;
     blk_direct_io_ = false;
     is_open_ = false;
 }
@@ -1981,10 +3131,18 @@ bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
         return false;
     }
     if (cfg_.check_disk_guard && free_phys_count_ == 0) {
-        if (!check_runtime_disk_floor(cfg_.dir, blk_record_bytes_ + idx_record_bytes_)) {
-            ++stats_.guard_blocked_writes;
-            return false;
+        if (disk_guard_verified_blocks_ == 0) {
+            const uint64_t rec_bytes = blk_record_bytes_ + idx_record_bytes_;
+            if (check_runtime_disk_floor(cfg_.dir, 64ULL * rec_bytes)) {
+                disk_guard_verified_blocks_ = 64u;
+            } else if (check_runtime_disk_floor(cfg_.dir, rec_bytes)) {
+                disk_guard_verified_blocks_ = 1u;
+            } else {
+                ++stats_.guard_blocked_writes;
+                return false;
+            }
         }
+        --disk_guard_verified_blocks_;
     }
 
     const uint64_t t0 = now_us();
@@ -2067,6 +3225,9 @@ bool NvmeKvStore::write_block_record_locked(uint32_t seq_id,
     if (cfg_.index_kind == VkvIndexKind::QsaPooledKey && cfg_.idx_dim > 0) {
         const size_t q8_row_b = vkv_q8_0_row_bytes(cfg_.idx_dim);
         const size_t need = static_cast<size_t>(pid + 1u) * q8_row_b;
+        if (need > phys_qsa_q8_.capacity()) {
+            phys_qsa_q8_.reserve(std::max(need, phys_qsa_q8_.capacity() * 2u));
+        }
         if (phys_qsa_q8_.size() < need) phys_qsa_q8_.resize(need, 0);
         std::memcpy(phys_qsa_q8_.data() + static_cast<size_t>(pid) * q8_row_b, irec.data(), q8_row_b);
     }
@@ -2278,6 +3439,7 @@ void NvmeKvStore::drop_sequence(uint32_t seq_id) {
         next_phys_id_ = 0;
         allocated_phys_blocks_ = 0;
         free_phys_count_ = 0;
+        disk_guard_verified_blocks_ = 0;
         stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
         stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
 #if defined(_WIN32)
@@ -2308,6 +3470,7 @@ void NvmeKvStore::clear_all() {
     next_phys_id_ = 0;
     allocated_phys_blocks_ = 0;
     free_phys_count_ = 0;
+    disk_guard_verified_blocks_ = 0;
     stats_.total_kv_bytes = is_open_ ? kVkvSectorBytes : 0;
     stats_.total_idx_bytes = is_open_ ? kVkvSectorBytes : 0;
 #if defined(_WIN32)
@@ -2713,28 +3876,36 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
 
     // Multi-token path uses shift-invariant per-token peak normalization (sc - m_t)
     // so high-magnitude boilerplate queries cannot drown out needle queries.
-    const size_t kChunk = (n_tokens == 1u) ? 4096u : 2048u;
+    const size_t kChunk = (n_tokens == 1u)
+                              ? 4096u
+                              : std::clamp<size_t>(
+                                    (8ULL << 20) / std::max<size_t>(1u, static_cast<size_t>(M) * sizeof(float)),
+                                    1024u, 4096u);
+    const size_t max_cnt = std::min(kChunk, n_avail);
     const size_t k_tok = std::clamp<size_t>(
         (static_cast<size_t>(top_k_blocks) * 4u) / std::max<size_t>(1u, n_tokens),
         16u, 64u);
+    const size_t max_workers = (n_tokens >= 8u && max_cnt >= 256u) ? std::min<size_t>(8u, n_tokens) : 1u;
 
     std::vector<std::pair<float, uint64_t>> scored;
     std::vector<std::vector<std::pair<float, uint64_t>>> per_tok_top;
     std::vector<std::pair<float, uint64_t>> global_best_raw;
+    std::vector<float> worker_chunk_best;
     std::vector<float> chunk_best;
     if (n_tokens == 1u) {
         scored.reserve(n_avail);
     } else {
         per_tok_top.resize(n_tokens);
         for (uint32_t t = 0; t < n_tokens; ++t) {
-            per_tok_top[t].reserve(std::min(kChunk, n_avail) + k_tok);
+            per_tok_top[t].reserve(k_tok);
         }
-        global_best_raw.reserve(std::min(kChunk, n_avail) + k);
-        chunk_best.resize(std::min(kChunk, n_avail));
+        global_best_raw.reserve(k);
+        worker_chunk_best.resize(max_workers * max_cnt);
+        chunk_best.resize(max_cnt);
     }
 
-    std::vector<float> k_mat(std::min(kChunk, n_avail) * idx_dim);
-    std::vector<float> scores_mat(static_cast<size_t>(M) * std::min(kChunk, n_avail));
+    std::vector<float> k_mat(max_cnt * idx_dim);
+    std::vector<float> scores_mat(static_cast<size_t>(M) * max_cnt);
     std::vector<uint8_t> irec(static_cast<size_t>(idx_record_bytes_));
     std::vector<uint8_t> chunk_buf;
 
@@ -2745,9 +3916,42 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
             if (pids[base + i] >= q8_cache_elems) { all_cached = false; break; }
         }
         if (all_cached) {
-            for (size_t i = 0; i < cnt; ++i) {
-                vkv_dequantize_q8_0(phys_qsa_q8_.data() + static_cast<size_t>(pids[base + i]) * q8_row_b,
-                                    idx_dim, k_mat.data() + i * idx_dim);
+            auto deq_range = [&](size_t i_lo, size_t i_hi) {
+                for (size_t i = i_lo; i < i_hi; ++i) {
+                    vkv_dequantize_q8_0(phys_qsa_q8_.data() + static_cast<size_t>(pids[base + i]) * q8_row_b,
+                                        idx_dim, k_mat.data() + i * idx_dim);
+                }
+            };
+            if (cnt >= 512u) {
+                constexpr size_t kDeqChunks = 8u;
+#if defined(__APPLE__)
+                struct DeqCtx {
+                    decltype(deq_range)* fn;
+                    size_t cnt;
+                };
+                DeqCtx dctx{&deq_range, cnt};
+                dispatch_apply_f(kDeqChunks,
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &dctx,
+                                 [](void* raw, size_t c) {
+                                     auto* ctx = static_cast<DeqCtx*>(raw);
+                                     const size_t lo = (c * ctx->cnt) / kDeqChunks;
+                                     const size_t hi = ((c + 1u) * ctx->cnt) / kDeqChunks;
+                                     (*ctx->fn)(lo, hi);
+                                 });
+#else
+                if (worker_pool_) {
+                    worker_pool_->parallel_for(kDeqChunks, [&](size_t c) {
+                        const size_t lo = (c * cnt) / kDeqChunks;
+                        const size_t hi = ((c + 1u) * cnt) / kDeqChunks;
+                        deq_range(lo, hi);
+                    });
+                } else {
+                    deq_range(0u, cnt);
+                }
+#endif
+            } else {
+                deq_range(0u, cnt);
             }
         } else {
             uint64_t min_pid = pids[base];
@@ -2801,36 +4005,147 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
                 scored.emplace_back(sum_h * inv_sqrt_d, pids[base + i]);
             }
         } else {
-            std::fill(chunk_best.begin(), chunk_best.begin() + static_cast<std::ptrdiff_t>(cnt),
-                      -std::numeric_limits<float>::infinity());
-            for (uint32_t t = 0; t < n_tokens; ++t) {
-                const size_t t_base = static_cast<size_t>(t) * n_idx_heads;
-                auto& top_t = per_tok_top[t];
-                for (size_t i = 0; i < cnt; ++i) {
-                    float sum_h = 0.0f;
-                    for (uint32_t h = 0; h < n_idx_heads; ++h) {
-                        const float dot = scores_mat[(t_base + h) * cnt + i];
-                        if (dot > 0.0f) sum_h += dot;
+            const uint64_t* base_pids = pids.data() + base;
+            const size_t n_workers = (n_tokens >= 8u && cnt >= 256u) ? std::min<size_t>(8u, n_tokens) : 1u;
+            auto reduce_worker = [&](size_t w) {
+                const uint32_t t_lo = static_cast<uint32_t>((w * n_tokens) / n_workers);
+                const uint32_t t_hi = static_cast<uint32_t>(((w + 1u) * n_tokens) / n_workers);
+                float* lbest = worker_chunk_best.data() + w * max_cnt;
+                std::fill(lbest, lbest + static_cast<std::ptrdiff_t>(cnt),
+                          -std::numeric_limits<float>::infinity());
+                for (uint32_t t = t_lo; t < t_hi; ++t) {
+                    const size_t t_base = static_cast<size_t>(t) * n_idx_heads;
+                    auto& top_t = per_tok_top[t];
+                    float thresh = (top_t.size() == k_tok)
+                                       ? top_t[0].first
+                                       : -std::numeric_limits<float>::infinity();
+#if defined(__ARM_NEON)
+                    const float32x4_t vzero = vdupq_n_f32(0.0f);
+                    const float32x4_t vscale = vdupq_n_f32(inv_sqrt_d);
+                    float32x4_t vthresh = vdupq_n_f32(thresh);
+                    size_t i = 0;
+                    for (; i + 4u <= cnt; i += 4u) {
+                        float32x4_t sum;
+                        if (n_idx_heads == 4u) {
+                            const float32x4_t d0 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 0u) * cnt + i), vzero);
+                            const float32x4_t d1 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 1u) * cnt + i), vzero);
+                            const float32x4_t d2 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 2u) * cnt + i), vzero);
+                            const float32x4_t d3 = vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + 3u) * cnt + i), vzero);
+                            sum = vaddq_f32(vaddq_f32(d0, d1), vaddq_f32(d2, d3));
+                        } else {
+                            sum = vzero;
+                            for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                                sum = vaddq_f32(
+                                    sum, vmaxq_f32(vld1q_f32(scores_mat.data() + (t_base + h) * cnt + i), vzero));
+                            }
+                        }
+                        const float32x4_t scv = vmulq_f32(sum, vscale);
+                        vst1q_f32(lbest + i, vmaxq_f32(vld1q_f32(lbest + i), scv));
+                        const uint32x4_t hit = vcgeq_f32(scv, vthresh);
+                        if (vmaxvq_u32(hit) != 0u) {
+                            float tmp[4];
+                            vst1q_f32(tmp, scv);
+                            for (size_t j = 0; j < 4u; ++j) {
+                                if (tmp[j] >= thresh) {
+                                    vkv_topk_push(top_t, k_tok, tmp[j], base_pids[i + j]);
+                                    if (top_t.size() == k_tok) {
+                                        thresh = top_t[0].first;
+                                        vthresh = vdupq_n_f32(thresh);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    const float sc = sum_h * inv_sqrt_d;
-                    if (sc > chunk_best[i]) chunk_best[i] = sc;
-                    top_t.emplace_back(sc, pids[base + i]);
+                    for (; i < cnt; ++i) {
+                        float sum_h = 0.0f;
+                        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                            const float dot = scores_mat[(t_base + h) * cnt + i];
+                            if (dot > 0.0f) sum_h += dot;
+                        }
+                        const float sc = sum_h * inv_sqrt_d;
+                        if (sc > lbest[i]) lbest[i] = sc;
+                        if (sc >= thresh) {
+                            vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+                            if (top_t.size() == k_tok) thresh = top_t[0].first;
+                        }
+                    }
+#elif defined(__x86_64__) || defined(_M_X64)
+                    if (vkv_cpu_has_avx2_fma()) {
+                        vkv_reduce_qsa_token_avx2(
+                            scores_mat.data(), t_base, n_idx_heads, cnt,
+                            inv_sqrt_d, base_pids, lbest, top_t, k_tok, thresh);
+                    } else {
+                        for (size_t i = 0; i < cnt; ++i) {
+                            float sum_h = 0.0f;
+                            for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                                const float dot = scores_mat[(t_base + h) * cnt + i];
+                                if (dot > 0.0f) sum_h += dot;
+                            }
+                            const float sc = sum_h * inv_sqrt_d;
+                            if (sc > lbest[i]) lbest[i] = sc;
+                            if (sc >= thresh) {
+                                vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+                                if (top_t.size() == k_tok) thresh = top_t[0].first;
+                            }
+                        }
+                    }
+#else
+                    for (size_t i = 0; i < cnt; ++i) {
+                        float sum_h = 0.0f;
+                        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                            const float dot = scores_mat[(t_base + h) * cnt + i];
+                            if (dot > 0.0f) sum_h += dot;
+                        }
+                        const float sc = sum_h * inv_sqrt_d;
+                        if (sc > lbest[i]) lbest[i] = sc;
+                        if (sc >= thresh) {
+                            vkv_topk_push(top_t, k_tok, sc, base_pids[i]);
+                            if (top_t.size() == k_tok) thresh = top_t[0].first;
+                        }
+                    }
+#endif
                 }
-                if (top_t.size() > k_tok) {
-                    std::partial_sort(top_t.begin(),
-                                      top_t.begin() + static_cast<std::ptrdiff_t>(k_tok),
-                                      top_t.end(), raw_desc);
-                    top_t.resize(k_tok);
+            };
+
+            if (n_workers > 1u) {
+#if defined(__APPLE__)
+                struct RedCtx {
+                    decltype(reduce_worker)* fn;
+                };
+                RedCtx rctx{&reduce_worker};
+                dispatch_apply_f(n_workers,
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &rctx,
+                                 [](void* raw, size_t w) {
+                                     auto* ctx = static_cast<RedCtx*>(raw);
+                                     (*ctx->fn)(w);
+                                 });
+#else
+                if (worker_pool_) {
+                    worker_pool_->parallel_for(n_workers, reduce_worker);
+                } else {
+                    for (size_t w = 0; w < n_workers; ++w) reduce_worker(w);
+                }
+#endif
+            } else {
+                reduce_worker(0u);
+            }
+
+            std::copy_n(worker_chunk_best.data(), cnt, chunk_best.data());
+            for (size_t w = 1u; w < n_workers; ++w) {
+                const float* lbest = worker_chunk_best.data() + w * max_cnt;
+                for (size_t i = 0; i < cnt; ++i) {
+                    if (lbest[i] > chunk_best[i]) chunk_best[i] = lbest[i];
                 }
             }
+            float gthresh = (global_best_raw.size() == k)
+                                ? global_best_raw[0].first
+                                : -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < cnt; ++i) {
-                global_best_raw.emplace_back(chunk_best[i], pids[base + i]);
-            }
-            if (global_best_raw.size() > k) {
-                std::partial_sort(global_best_raw.begin(),
-                                  global_best_raw.begin() + static_cast<std::ptrdiff_t>(k),
-                                  global_best_raw.end(), raw_desc);
-                global_best_raw.resize(k);
+                const float c = chunk_best[i];
+                if (c < gthresh) continue;
+                vkv_topk_push(global_best_raw, k, c, base_pids[i]);
+                if (global_best_raw.size() == k) gthresh = global_best_raw[0].first;
             }
         }
     }
@@ -2849,12 +4164,10 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
     // Shift-invariant per-token peak normalization: nsc = sc - m_t where m_t = max_b sc(t, b).
     std::unordered_map<uint64_t, std::pair<float, float>> norm_best;
     for (uint32_t t = 0; t < n_tokens; ++t) {
-        const auto& top_t = per_tok_top[t];
+        auto& top_t = per_tok_top[t];
         if (top_t.empty()) continue;
-        float m_t = top_t[0].first;
-        for (size_t j = 1; j < top_t.size(); ++j) {
-            if (top_t[j].first > m_t) m_t = top_t[j].first;
-        }
+        std::sort(top_t.begin(), top_t.end(), vkv_raw_desc);
+        const float m_t = top_t[0].first;
         for (const auto& [raw_sc, pid] : top_t) {
             const float nsc = raw_sc - m_t;
             auto it = norm_best.find(pid);
