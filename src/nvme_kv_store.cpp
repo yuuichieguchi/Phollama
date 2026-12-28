@@ -184,9 +184,11 @@ namespace {
 #if defined(_MSC_VER)
 #define VKV_TARGET_AVX2_FMA __declspec(noinline)
 #define VKV_TARGET_AVX2_FMA_INLINE __forceinline
+#define VKV_RESTRICT __restrict
 #else
 #define VKV_TARGET_AVX2_FMA __attribute__((target("avx2,fma"), noinline))
 #define VKV_TARGET_AVX2_FMA_INLINE __attribute__((target("avx2,fma"), always_inline)) inline
+#define VKV_RESTRICT __restrict__
 #endif
 
 bool vkv_cpu_has_avx2_fma() {
@@ -398,7 +400,7 @@ float* vkv_sgemm_thread_pack_buf(size_t n_floats) {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-VKV_TARGET_AVX2_FMA_INLINE
+VKV_TARGET_AVX2_FMA
 void vkv_pack_b_panel16_avx2_fma(
     const float* B,
     size_t K,
@@ -522,9 +524,9 @@ void vkv_store_row16_avx2_fma(float* dst, __m256 c0, __m256 c1, size_t nr, bool 
         _mm256_storeu_ps(dst + 8u, c1);
         return;
     }
-    alignas(32) float tmp[16];
-    _mm256_store_ps(tmp + 0u, c0);
-    _mm256_store_ps(tmp + 8u, c1);
+    float tmp[16];
+    _mm256_storeu_ps(tmp + 0u, c0);
+    _mm256_storeu_ps(tmp + 8u, c1);
     if (accum_c) {
         for (size_t j = 0; j < nr; ++j) dst[j] += tmp[j];
     } else {
@@ -532,25 +534,17 @@ void vkv_store_row16_avx2_fma(float* dst, __m256 c0, __m256 c1, size_t nr, bool 
     }
 }
 
-VKV_TARGET_AVX2_FMA_INLINE
+VKV_TARGET_AVX2_FMA
 void vkv_sgemm_micro_6x16_avx2_fma(
-    size_t K,
-    size_t N,
     size_t kc,
-    const float* A,
-    const float* bp,
-    float* C,
-    uint32_t m0,
-    size_t j0,
-    size_t k0,
+    const float* VKV_RESTRICT a0,
+    size_t lda,
+    const float* VKV_RESTRICT bp,
+    float* VKV_RESTRICT c0,
+    size_t ldc,
     size_t nr,
     bool accum_c) {
-    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
-    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
-    const float* a2 = A + static_cast<size_t>(m0 + 2u) * K + k0;
-    const float* a3 = A + static_cast<size_t>(m0 + 3u) * K + k0;
-    const float* a4 = A + static_cast<size_t>(m0 + 4u) * K + k0;
-    const float* a5 = A + static_cast<size_t>(m0 + 5u) * K + k0;
+    const float* VKV_RESTRICT a3 = a0 + 3u * lda;
 
     __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
     __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
@@ -559,256 +553,253 @@ void vkv_sgemm_micro_6x16_avx2_fma(
     __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
     __m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
 
-    size_t d = 0;
-    for (; d + 4u <= kc; d += 4u) {
-        const float* bptr = bp + d * 16u;
+    size_t k = kc;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (; k >= 4u; k -= 4u) {
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 0u);
-            const __m256 b1 = _mm256_load_ps(bptr + 8u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 0u);
+            const __m256 b0 = _mm256_load_ps(bp + 0u);
+            const __m256 b1 = _mm256_load_ps(bp + 8u);
+            __m256 av = _mm256_broadcast_ss(a0 + 0u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 0u);
+            av = _mm256_broadcast_ss(a0 + lda + 0u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 0u);
+            av = _mm256_broadcast_ss(a0 + 2u * lda + 0u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 0u);
+            av = _mm256_broadcast_ss(a3 + 0u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
-            av = _mm256_broadcast_ss(a4 + d + 0u);
+            av = _mm256_broadcast_ss(a3 + lda + 0u);
             c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
-            av = _mm256_broadcast_ss(a5 + d + 0u);
+            av = _mm256_broadcast_ss(a3 + 2u * lda + 0u);
             c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
         }
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 16u);
-            const __m256 b1 = _mm256_load_ps(bptr + 24u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 1u);
+            const __m256 b0 = _mm256_load_ps(bp + 16u);
+            const __m256 b1 = _mm256_load_ps(bp + 24u);
+            __m256 av = _mm256_broadcast_ss(a0 + 1u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 1u);
+            av = _mm256_broadcast_ss(a0 + lda + 1u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 1u);
+            av = _mm256_broadcast_ss(a0 + 2u * lda + 1u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 1u);
+            av = _mm256_broadcast_ss(a3 + 1u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
-            av = _mm256_broadcast_ss(a4 + d + 1u);
+            av = _mm256_broadcast_ss(a3 + lda + 1u);
             c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
-            av = _mm256_broadcast_ss(a5 + d + 1u);
+            av = _mm256_broadcast_ss(a3 + 2u * lda + 1u);
             c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
         }
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 32u);
-            const __m256 b1 = _mm256_load_ps(bptr + 40u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 2u);
+            const __m256 b0 = _mm256_load_ps(bp + 32u);
+            const __m256 b1 = _mm256_load_ps(bp + 40u);
+            __m256 av = _mm256_broadcast_ss(a0 + 2u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 2u);
+            av = _mm256_broadcast_ss(a0 + lda + 2u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 2u);
+            av = _mm256_broadcast_ss(a0 + 2u * lda + 2u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 2u);
+            av = _mm256_broadcast_ss(a3 + 2u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
-            av = _mm256_broadcast_ss(a4 + d + 2u);
+            av = _mm256_broadcast_ss(a3 + lda + 2u);
             c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
-            av = _mm256_broadcast_ss(a5 + d + 2u);
+            av = _mm256_broadcast_ss(a3 + 2u * lda + 2u);
             c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
         }
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 48u);
-            const __m256 b1 = _mm256_load_ps(bptr + 56u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 3u);
+            const __m256 b0 = _mm256_load_ps(bp + 48u);
+            const __m256 b1 = _mm256_load_ps(bp + 56u);
+            __m256 av = _mm256_broadcast_ss(a0 + 3u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 3u);
+            av = _mm256_broadcast_ss(a0 + lda + 3u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 3u);
+            av = _mm256_broadcast_ss(a0 + 2u * lda + 3u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 3u);
+            av = _mm256_broadcast_ss(a3 + 3u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
-            av = _mm256_broadcast_ss(a4 + d + 3u);
+            av = _mm256_broadcast_ss(a3 + lda + 3u);
             c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
-            av = _mm256_broadcast_ss(a5 + d + 3u);
+            av = _mm256_broadcast_ss(a3 + 2u * lda + 3u);
             c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
         }
+        a0 += 4u;
+        a3 += 4u;
+        bp += 64u;
     }
-    for (; d < kc; ++d) {
-        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
-        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
-        __m256 av = _mm256_broadcast_ss(a0 + d);
+    for (; k > 0u; --k) {
+        const __m256 b0 = _mm256_load_ps(bp + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + 8u);
+        __m256 av = _mm256_broadcast_ss(a0);
         c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-        av = _mm256_broadcast_ss(a1 + d);
+        av = _mm256_broadcast_ss(a0 + lda);
         c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-        av = _mm256_broadcast_ss(a2 + d);
+        av = _mm256_broadcast_ss(a0 + 2u * lda);
         c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-        av = _mm256_broadcast_ss(a3 + d);
+        av = _mm256_broadcast_ss(a3);
         c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
-        av = _mm256_broadcast_ss(a4 + d);
+        av = _mm256_broadcast_ss(a3 + lda);
         c40 = _mm256_fmadd_ps(av, b0, c40); c41 = _mm256_fmadd_ps(av, b1, c41);
-        av = _mm256_broadcast_ss(a5 + d);
+        av = _mm256_broadcast_ss(a3 + 2u * lda);
         c50 = _mm256_fmadd_ps(av, b0, c50); c51 = _mm256_fmadd_ps(av, b1, c51);
+        ++a0;
+        ++a3;
+        bp += 16u;
     }
 
-    float* cptr = C + static_cast<size_t>(m0) * N + j0;
-    vkv_store_row16_avx2_fma(cptr + 0u * N, c00, c01, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 1u * N, c10, c11, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 2u * N, c20, c21, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 3u * N, c30, c31, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 4u * N, c40, c41, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 5u * N, c50, c51, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 0u * ldc, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 1u * ldc, c10, c11, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 2u * ldc, c20, c21, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 3u * ldc, c30, c31, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 4u * ldc, c40, c41, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 5u * ldc, c50, c51, nr, accum_c);
 }
 
-VKV_TARGET_AVX2_FMA_INLINE
+VKV_TARGET_AVX2_FMA
 void vkv_sgemm_micro_4x16_avx2_fma(
-    size_t K,
-    size_t N,
     size_t kc,
-    const float* A,
-    const float* bp,
-    float* C,
-    uint32_t m0,
-    size_t j0,
-    size_t k0,
+    const float* VKV_RESTRICT a0,
+    size_t lda,
+    const float* VKV_RESTRICT bp,
+    float* VKV_RESTRICT c0,
+    size_t ldc,
     size_t nr,
     bool accum_c) {
-    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
-    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
-    const float* a2 = A + static_cast<size_t>(m0 + 2u) * K + k0;
-    const float* a3 = A + static_cast<size_t>(m0 + 3u) * K + k0;
+    const float* VKV_RESTRICT a2 = a0 + 2u * lda;
 
     __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
     __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
     __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
     __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
 
-    size_t d = 0;
-    for (; d + 4u <= kc; d += 4u) {
-        const float* bptr = bp + d * 16u;
+    size_t k = kc;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (; k >= 4u; k -= 4u) {
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 0u);
-            const __m256 b1 = _mm256_load_ps(bptr + 8u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 0u);
+            const __m256 b0 = _mm256_load_ps(bp + 0u);
+            const __m256 b1 = _mm256_load_ps(bp + 8u);
+            __m256 av = _mm256_broadcast_ss(a0 + 0u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 0u);
+            av = _mm256_broadcast_ss(a0 + lda + 0u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 0u);
+            av = _mm256_broadcast_ss(a2 + 0u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 0u);
+            av = _mm256_broadcast_ss(a2 + lda + 0u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
         }
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 16u);
-            const __m256 b1 = _mm256_load_ps(bptr + 24u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 1u);
+            const __m256 b0 = _mm256_load_ps(bp + 16u);
+            const __m256 b1 = _mm256_load_ps(bp + 24u);
+            __m256 av = _mm256_broadcast_ss(a0 + 1u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 1u);
+            av = _mm256_broadcast_ss(a0 + lda + 1u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 1u);
+            av = _mm256_broadcast_ss(a2 + 1u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 1u);
+            av = _mm256_broadcast_ss(a2 + lda + 1u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
         }
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 32u);
-            const __m256 b1 = _mm256_load_ps(bptr + 40u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 2u);
+            const __m256 b0 = _mm256_load_ps(bp + 32u);
+            const __m256 b1 = _mm256_load_ps(bp + 40u);
+            __m256 av = _mm256_broadcast_ss(a0 + 2u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 2u);
+            av = _mm256_broadcast_ss(a0 + lda + 2u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 2u);
+            av = _mm256_broadcast_ss(a2 + 2u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 2u);
+            av = _mm256_broadcast_ss(a2 + lda + 2u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
         }
         {
-            const __m256 b0 = _mm256_load_ps(bptr + 48u);
-            const __m256 b1 = _mm256_load_ps(bptr + 56u);
-            __m256 av = _mm256_broadcast_ss(a0 + d + 3u);
+            const __m256 b0 = _mm256_load_ps(bp + 48u);
+            const __m256 b1 = _mm256_load_ps(bp + 56u);
+            __m256 av = _mm256_broadcast_ss(a0 + 3u);
             c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-            av = _mm256_broadcast_ss(a1 + d + 3u);
+            av = _mm256_broadcast_ss(a0 + lda + 3u);
             c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-            av = _mm256_broadcast_ss(a2 + d + 3u);
+            av = _mm256_broadcast_ss(a2 + 3u);
             c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-            av = _mm256_broadcast_ss(a3 + d + 3u);
+            av = _mm256_broadcast_ss(a2 + lda + 3u);
             c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
         }
+        a0 += 4u;
+        a2 += 4u;
+        bp += 64u;
     }
-    for (; d < kc; ++d) {
-        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
-        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
-        __m256 av = _mm256_broadcast_ss(a0 + d);
+    for (; k > 0u; --k) {
+        const __m256 b0 = _mm256_load_ps(bp + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + 8u);
+        __m256 av = _mm256_broadcast_ss(a0);
         c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-        av = _mm256_broadcast_ss(a1 + d);
+        av = _mm256_broadcast_ss(a0 + lda);
         c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
-        av = _mm256_broadcast_ss(a2 + d);
+        av = _mm256_broadcast_ss(a2);
         c20 = _mm256_fmadd_ps(av, b0, c20); c21 = _mm256_fmadd_ps(av, b1, c21);
-        av = _mm256_broadcast_ss(a3 + d);
+        av = _mm256_broadcast_ss(a2 + lda);
         c30 = _mm256_fmadd_ps(av, b0, c30); c31 = _mm256_fmadd_ps(av, b1, c31);
+        ++a0;
+        ++a2;
+        bp += 16u;
     }
 
-    float* cptr = C + static_cast<size_t>(m0) * N + j0;
-    vkv_store_row16_avx2_fma(cptr + 0u * N, c00, c01, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 1u * N, c10, c11, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 2u * N, c20, c21, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 3u * N, c30, c31, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 0u * ldc, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 1u * ldc, c10, c11, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 2u * ldc, c20, c21, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 3u * ldc, c30, c31, nr, accum_c);
 }
 
-VKV_TARGET_AVX2_FMA_INLINE
+VKV_TARGET_AVX2_FMA
 void vkv_sgemm_micro_2x16_avx2_fma(
-    size_t K,
-    size_t N,
     size_t kc,
-    const float* A,
-    const float* bp,
-    float* C,
-    uint32_t m0,
-    size_t j0,
-    size_t k0,
+    const float* VKV_RESTRICT a0,
+    size_t lda,
+    const float* VKV_RESTRICT bp,
+    float* VKV_RESTRICT c0,
+    size_t ldc,
     size_t nr,
     bool accum_c) {
-    const float* a0 = A + static_cast<size_t>(m0 + 0u) * K + k0;
-    const float* a1 = A + static_cast<size_t>(m0 + 1u) * K + k0;
-
     __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
     __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
 
-    for (size_t d = 0; d < kc; ++d) {
-        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
-        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
-        __m256 av = _mm256_broadcast_ss(a0 + d);
+    for (size_t k = 0u; k < kc; ++k) {
+        const __m256 b0 = _mm256_load_ps(bp + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + 8u);
+        __m256 av = _mm256_broadcast_ss(a0 + k);
         c00 = _mm256_fmadd_ps(av, b0, c00); c01 = _mm256_fmadd_ps(av, b1, c01);
-        av = _mm256_broadcast_ss(a1 + d);
+        av = _mm256_broadcast_ss(a0 + lda + k);
         c10 = _mm256_fmadd_ps(av, b0, c10); c11 = _mm256_fmadd_ps(av, b1, c11);
+        bp += 16u;
     }
 
-    float* cptr = C + static_cast<size_t>(m0) * N + j0;
-    vkv_store_row16_avx2_fma(cptr + 0u * N, c00, c01, nr, accum_c);
-    vkv_store_row16_avx2_fma(cptr + 1u * N, c10, c11, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 0u * ldc, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0 + 1u * ldc, c10, c11, nr, accum_c);
 }
 
-VKV_TARGET_AVX2_FMA_INLINE
+VKV_TARGET_AVX2_FMA
 void vkv_sgemm_micro_1x16_avx2_fma(
-    size_t K,
-    size_t N,
     size_t kc,
-    const float* A,
-    const float* bp,
-    float* C,
-    uint32_t m0,
-    size_t j0,
-    size_t k0,
+    const float* VKV_RESTRICT a0,
+    const float* VKV_RESTRICT bp,
+    float* VKV_RESTRICT c0,
     size_t nr,
     bool accum_c) {
-    const float* a0 = A + static_cast<size_t>(m0) * K + k0;
     __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
 
-    for (size_t d = 0; d < kc; ++d) {
-        const __m256 b0 = _mm256_load_ps(bp + d * 16u + 0u);
-        const __m256 b1 = _mm256_load_ps(bp + d * 16u + 8u);
-        const __m256 av = _mm256_broadcast_ss(a0 + d);
+    for (size_t k = 0u; k < kc; ++k) {
+        const __m256 b0 = _mm256_load_ps(bp + 0u);
+        const __m256 b1 = _mm256_load_ps(bp + 8u);
+        const __m256 av = _mm256_broadcast_ss(a0 + k);
         c00 = _mm256_fmadd_ps(av, b0, c00);
         c01 = _mm256_fmadd_ps(av, b1, c01);
+        bp += 16u;
     }
 
-    vkv_store_row16_avx2_fma(C + static_cast<size_t>(m0) * N + j0, c00, c01, nr, accum_c);
+    vkv_store_row16_avx2_fma(c0, c00, c01, nr, accum_c);
 }
 
-VKV_TARGET_AVX2_FMA_INLINE
+VKV_TARGET_AVX2_FMA
 void vkv_sgemm_nt_small_m_avx2_fma(
     size_t N,
     size_t K,
@@ -911,18 +902,26 @@ void vkv_sgemm_nt_cols_avx2_fma(
                     const float* bp = b_pack + p * kc * 16u;
                     uint32_t m = ic;
                     for (; m + 6u <= m_end; m += 6u) {
-                        vkv_sgemm_micro_6x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        vkv_sgemm_micro_6x16_avx2_fma(
+                            kc, A + static_cast<size_t>(m) * K + k0, K, bp,
+                            C + static_cast<size_t>(m) * N + pj, N, nr, accum_c);
                     }
                     if (m + 4u <= m_end) {
-                        vkv_sgemm_micro_4x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        vkv_sgemm_micro_4x16_avx2_fma(
+                            kc, A + static_cast<size_t>(m) * K + k0, K, bp,
+                            C + static_cast<size_t>(m) * N + pj, N, nr, accum_c);
                         m += 4u;
                     }
                     if (m + 2u <= m_end) {
-                        vkv_sgemm_micro_2x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        vkv_sgemm_micro_2x16_avx2_fma(
+                            kc, A + static_cast<size_t>(m) * K + k0, K, bp,
+                            C + static_cast<size_t>(m) * N + pj, N, nr, accum_c);
                         m += 2u;
                     }
                     if (m < m_end) {
-                        vkv_sgemm_micro_1x16_avx2_fma(K, N, kc, A, bp, C, m, pj, k0, nr, accum_c);
+                        vkv_sgemm_micro_1x16_avx2_fma(
+                            kc, A + static_cast<size_t>(m) * K + k0, bp,
+                            C + static_cast<size_t>(m) * N + pj, nr, accum_c);
                     }
                 }
             }
