@@ -1,0 +1,60 @@
+{
+  "modelLabel": "Qwen4-35B-A3B · 252K Context (NVMe-VKV)",
+  "webui": {
+    "thinkBudget": "0",
+    "temperature": "0",
+    "maxTokens": "512",
+    "disableTools": true,
+    "waitForPreloadedSession": true,
+    "typingDelayMs": 16,
+    "prompts": [
+      "List the exact override passkey for KEY-01, KEY-09, KEY-02, KEY-10, KEY-03, KEY-11, KEY-04, KEY-12, KEY-05, KEY-13, KEY-06, KEY-14, KEY-07, KEY-15, KEY-08, KEY-16, one per line."
+    ],
+    "compare": {
+      "kind": "quality",
+      "showSpeedBadges": true,
+      "headerTag": "v0.19.4 vs. v0.19.5",
+      "turnTimeout": 120000,
+      "holdAfterBothMs": 4000,
+      "leftLabel": "v0.19.4 · Sync Refresh (4-tok split)",
+      "rightLabel": "v0.19.5 · Async Prefetch (GPU overlap)",
+      "captions": {
+        "intro": "252K context on NVIDIA L4 24GB: Phollama v0.19.4 (left, sync refresh) vs. v0.19.5 (right, async prefetch)",
+        "turns": [
+          {
+            "typing": "Querying both 252K sessions for all 16 passkeys alternating across archive depth 6% to 94%",
+            "streaming": "1.0x real-time: v0.19.5 overlaps NVMe reads with GPU decode while v0.19.4 stalls every 4 tokens (GPU KV fixed at 100.9 MiB)",
+            "hold": "Complete: v0.19.5 finishes nearly 2x faster with 16/16 exact passkeys, 100.9 MiB GPU KV, and Swap 0"
+          }
+        ]
+      },
+      "footerHw": "GCP g2-standard-16 · NVIDIA L4 24 GiB + 375 GB Local NVMe (O_DIRECT + io_uring) · Swap 0",
+      "footerNote": "252K CoW VKV restore · Qwen4-35B-A3B UD-Q2_K_XL · 1.0x unedited real-time"
+    },
+    "summary": {
+      "badge": "{speedup} AT 252K CONTEXT",
+      "title": "Phollama v0.19.5 · NVMe-VKV Async Prefetch",
+      "subtitle": "GCP g2-standard-16 · NVIDIA L4 24 GiB + 375 GB Local NVMe (O_DIRECT + io_uring)",
+      "headers": [
+        "Release Version",
+        "Decode Speed",
+        "GPU KV / Accuracy"
+      ],
+      "installCommand": "curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh",
+      "rows": [
+        {
+          "label": "Phollama v0.19.4 (Sync 4-tok refresh)",
+          "speed": "{left_tps}",
+          "detail": "100.9 MiB GPU KV · 16/16 Passkeys · Swap 0",
+          "highlight": false
+        },
+        {
+          "label": "Phollama v0.19.5 (Async prefetch + batched H2D)",
+          "speed": "{right_tps}",
+          "detail": "100.9 MiB GPU KV · 16/16 Passkeys · Swap 0",
+          "highlight": true
+        }
+      ]
+    }
+  }
+}

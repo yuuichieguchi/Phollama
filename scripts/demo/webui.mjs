@@ -61,6 +61,11 @@ function parseArgs(argv) {
     compareRightLabel: '',
     disableTools: false,
     renderOnly: false,
+    recordOnly: false,
+    hideSidebar: false,
+    viewportW: 0,
+    viewportH: 0,
+    viewportScale: 0,
     noSummary: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -120,6 +125,16 @@ function parseArgs(argv) {
       }
     } else if (a === '--disable-tools') {
       args.disableTools = true;
+    } else if (a === '--record-only') {
+      args.recordOnly = true;
+    } else if (a === '--hide-sidebar') {
+      args.hideSidebar = true;
+    } else if (a === '--viewport-w' && i + 1 < argv.length) {
+      args.viewportW = Number(argv[++i]);
+    } else if (a === '--viewport-h' && i + 1 < argv.length) {
+      args.viewportH = Number(argv[++i]);
+    } else if (a === '--viewport-scale' && i + 1 < argv.length) {
+      args.viewportScale = Number(argv[++i]);
     } else if (a === '--no-summary') {
       args.noSummary = true;
     } else if (a === '--help' || a === '-h') {
@@ -287,6 +302,19 @@ async function recordFusionTourSession({
     if (!uiReady) {
       throw new Error('Timed out waiting for Web UI online status & telemetry.');
     }
+
+    await evalJs(
+      cdp,
+      `(() => {
+        const btn = document.getElementById('closeWizardBtn');
+        const modal = document.getElementById('setupWizardModal');
+        if (modal && modal.classList.contains('open')) {
+          if (btn) btn.click();
+          modal.classList.remove('open');
+        }
+        if (modal) modal.style.display = 'none';
+      })()`,
+    );
 
     await evalJs(
       cdp,
@@ -961,6 +989,9 @@ async function recordFusionTourSession({
         process_mem_gib: telemetryState.process_mem_gib,
         rss_gib: telemetryState.rss_gib,
         swap_delta: telemetryState.swap_delta,
+        vkv_gpu_mib: telemetryState.vkv_gpu_mib,
+        vkv_nvme_mib: telemetryState.vkv_nvme_mib,
+        vkv_cold_blocks: telemetryState.vkv_cold_blocks,
       },
       frames,
     };
@@ -1270,6 +1301,14 @@ async function recordWebuiSession({
   const webuiCfg = cfg.webui || {};
   const shouldDisableTools = Boolean(disableTools || webuiCfg.disableTools);
   const thinkBudget = String(webuiCfg.thinkBudget ?? '256');
+  const typingDelayMs = Number(webuiCfg.typingDelayMs ?? 22);
+  const waitForPreloadedSession = Boolean(webuiCfg.waitForPreloadedSession);
+  const cfgTemperature = webuiCfg.temperature !== undefined && webuiCfg.temperature !== null && String(webuiCfg.temperature) !== ''
+    ? String(webuiCfg.temperature)
+    : '';
+  const cfgMaxTokens = webuiCfg.maxTokens !== undefined && webuiCfg.maxTokens !== null && String(webuiCfg.maxTokens) !== ''
+    ? String(webuiCfg.maxTokens)
+    : '';
   const prompts = Array.isArray(webuiCfg.prompts) && webuiCfg.prompts.length
     ? webuiCfg.prompts.map(String)
     : [
@@ -1363,6 +1402,19 @@ async function recordWebuiSession({
     await evalJs(
       cdp,
       `(() => {
+        const btn = document.getElementById('closeWizardBtn');
+        const modal = document.getElementById('setupWizardModal');
+        if (modal && modal.classList.contains('open')) {
+          if (btn) btn.click();
+          modal.classList.remove('open');
+        }
+        if (modal) modal.style.display = 'none';
+      })()`,
+    );
+
+    await evalJs(
+      cdp,
+      `(() => {
         if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
           const st = document.createElement('style');
           st.id = 'phollamaHeadlessNoTileDrop';
@@ -1397,6 +1449,82 @@ async function recordWebuiSession({
       await sleep(150);
     }
 
+    if (waitForPreloadedSession) {
+      console.log('[demo:webui] Waiting for preloaded session hydration...');
+      const preloadDeadline = Date.now() + 25_000;
+      let preloaded = false;
+      while (Date.now() < preloadDeadline) {
+        const count = await evalJs(cdp, `document.querySelectorAll('#messages .msg.assistant').length`);
+        if (Number(count || 0) >= 1) {
+          preloaded = true;
+          break;
+        }
+        await evalJs(
+          cdp,
+          `(() => {
+            const items = Array.from(document.querySelectorAll('.thread-item'));
+            const target = items.find((el) => {
+              const t = (el.querySelector('.thread-title')?.textContent || '').trim();
+              return t && (t.includes('252K Context') || t.includes('16-Needle'));
+            }) || items.find((el) => {
+              const t = (el.querySelector('.thread-title')?.textContent || '').trim();
+              return t && t !== 'New Chat';
+            });
+            if (target && !target.classList.contains('active')) {
+              const titleEl = target.querySelector('.thread-title');
+              if (titleEl) titleEl.click();
+            }
+          })()`,
+        );
+        await sleep(250);
+      }
+      if (!preloaded) {
+        throw new Error('Timed out waiting for preloaded session assistant message in Web UI.');
+      }
+      await evalJs(
+        cdp,
+        `(() => {
+          const mb = document.getElementById('messages');
+          if (mb) mb.scrollTop = mb.scrollHeight;
+          const tb = document.getElementById('thinkBudget');
+          if (tb) {
+            tb.value = ${JSON.stringify(thinkBudget)};
+            tb.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const ti = document.getElementById('tempInput');
+          if (ti && ${JSON.stringify(cfgTemperature)} !== '') {
+            ti.value = ${JSON.stringify(cfgTemperature)};
+            ti.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const mi = document.getElementById('maxTokInput');
+          if (mi && ${JSON.stringify(cfgMaxTokens)} !== '') {
+            mi.value = ${JSON.stringify(cfgMaxTokens)};
+            mi.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        })()`,
+      );
+      await sleep(500);
+      await evalJs(
+        cdp,
+        `(() => {
+          const btn = document.getElementById('closeWizardBtn');
+          const modal = document.getElementById('setupWizardModal');
+          if (modal && modal.classList.contains('open')) {
+            if (btn) btn.click();
+            modal.classList.remove('open');
+          }
+          if (modal) modal.style.display = 'none';
+        })()`,
+      );
+      const wizardStillOpen = await evalJs(
+        cdp,
+        `Boolean(document.getElementById('setupWizardModal')?.classList.contains('open'))`,
+      );
+      if (wizardStillOpen) {
+        throw new Error('Setup wizard modal remained open before recording.');
+      }
+    }
+
     const telemetryState = {
       live_tps: 0,
       last_decode_tps: 0,
@@ -1409,6 +1537,9 @@ async function recordWebuiSession({
       process_mem_gib: 0,
       rss_gib: 0,
       swap_delta: 0,
+      vkv_gpu_mib: 0,
+      vkv_nvme_mib: 0,
+      vkv_cold_blocks: 0,
     };
 
     telemetryActive = true;
@@ -1428,6 +1559,7 @@ async function recordWebuiSession({
           const live = rawPhase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
           const physGib = Number(sysM.phys_footprint_bytes || 0) / (1024 ** 3);
           const rssGib = Number(sysM.rss_bytes || 0) / (1024 ** 3);
+          const memGib = physGib > 0 ? physGib : rssGib;
           telemetryState.live_tps = Number(live.toFixed(2));
           telemetryState.last_decode_tps = Number(lastTps.toFixed(2));
           telemetryState.phase = phase;
@@ -1436,9 +1568,12 @@ async function recordWebuiSession({
           telemetryState.active_slots = Number(eng.active_slots || 0);
           telemetryState.total_drafted_tokens = Number(eng.total_drafted_tokens || 0);
           telemetryState.total_accepted_draft_tokens = Number(eng.total_accepted_draft_tokens || 0);
-          if (physGib > 0) telemetryState.process_mem_gib = Number(physGib.toFixed(2));
+          if (memGib > 0) telemetryState.process_mem_gib = Number(memGib.toFixed(2));
           if (rssGib > 0) telemetryState.rss_gib = Number(rssGib.toFixed(2));
           telemetryState.swap_delta = Number(sysM.vm_swapouts_delta || 0);
+          if (eng.vkv_gpu_mib !== undefined) telemetryState.vkv_gpu_mib = Number(Number(eng.vkv_gpu_mib).toFixed(2));
+          if (eng.vkv_nvme_mib !== undefined) telemetryState.vkv_nvme_mib = Number(Number(eng.vkv_nvme_mib).toFixed(2));
+          if (eng.vkv_cold_blocks !== undefined) telemetryState.vkv_cold_blocks = Number(eng.vkv_cold_blocks || 0);
         }
         await sleep(150);
       }
@@ -1479,14 +1614,16 @@ async function recordWebuiSession({
     const turns = [];
     const events = {};
     events.think_budget_ms = Math.round(performance.now() - t0);
-    await evalJs(
-      cdp,
-      `(() => {
-        const sel = document.getElementById('thinkBudget');
-        sel.value = ${JSON.stringify(thinkBudget)};
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
-      })()`,
-    );
+    if (!waitForPreloadedSession) {
+      await evalJs(
+        cdp,
+        `(() => {
+          const sel = document.getElementById('thinkBudget');
+          sel.value = ${JSON.stringify(thinkBudget)};
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`,
+      );
+    }
     events.ui_rects = await evalJs(
       cdp,
       `(() => {
@@ -1533,7 +1670,7 @@ async function recordWebuiSession({
             el.dispatchEvent(new Event('input', { bubbles: true }));
           })()`,
         );
-        await sleep(22);
+        await sleep(typingDelayMs);
       }
       const typeEndMs = Math.round(performance.now() - t0);
       // Pause after finishing typing so cursor moves sequentially to Send before clicking.
@@ -1542,6 +1679,7 @@ async function recordWebuiSession({
       const prevReqs = telemetryState.total_requests;
       const prevDrafted = telemetryState.total_drafted_tokens;
       const prevAccepted = telemetryState.total_accepted_draft_tokens;
+      const prevAssistantCount = Number(await evalJs(cdp, `document.querySelectorAll('#messages .msg.assistant').length`) || 0);
       const submitMs = Math.round(performance.now() - t0);
 
       await evalJs(cdp, `document.getElementById('sendBtn').click()`);
@@ -1557,6 +1695,7 @@ async function recordWebuiSession({
             const send = document.getElementById('sendBtn');
             const stop = document.getElementById('stopBtn');
             const msgs = document.querySelectorAll('#messages .msg.assistant');
+            const assistantCount = msgs.length;
             const last = msgs[msgs.length - 1];
             const rich = last ? last.querySelector('.rich-body') : null;
             const body = last ? last.querySelector('.msg-body') : null;
@@ -1579,6 +1718,7 @@ async function recordWebuiSession({
             }
             return {
               uiDone: Boolean(send && send.style.display !== 'none' && stop && stop.style.display === 'none'),
+              assistantCount,
               textLen,
               richLen,
               thinkLen,
@@ -1586,14 +1726,15 @@ async function recordWebuiSession({
             };
           })()`,
         );
-        if (decodeStartMs === null && (telemetryState.phase === 'decode' || pollRes.textLen > 0 || pollRes.thinkLen > 0)) {
+        const hasNewAssistant = Number(pollRes.assistantCount || 0) > prevAssistantCount;
+        if (decodeStartMs === null && hasNewAssistant && (telemetryState.phase === 'decode' || pollRes.textLen > 0 || pollRes.thinkLen > 0)) {
           decodeStartMs = Math.round(performance.now() - t0);
         }
-        if (!aiStartPt && pollRes.aiPt) {
+        if (!aiStartPt && hasNewAssistant && pollRes.aiPt) {
           aiStartPt = pollRes.aiPt;
         }
         const elapsedSinceSubmit = Math.round(performance.now() - t0) - submitMs;
-        if (pollRes.uiDone && (pollRes.textLen > 0) &&
+        if (pollRes.uiDone && hasNewAssistant && (pollRes.textLen > 0) &&
             telemetryState.active_slots === 0 &&
             (telemetryState.total_requests >= prevReqs + 1 || elapsedSinceSubmit > 1500)) {
           turnCompleted = true;
@@ -1716,6 +1857,9 @@ async function recordWebuiSession({
         process_mem_gib: telemetryState.process_mem_gib,
         rss_gib: telemetryState.rss_gib,
         swap_delta: telemetryState.swap_delta,
+        vkv_gpu_mib: telemetryState.vkv_gpu_mib,
+        vkv_nvme_mib: telemetryState.vkv_nvme_mib,
+        vkv_cold_blocks: telemetryState.vkv_cold_blocks,
       },
       frames,
     };
@@ -2460,6 +2604,10 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
   const rAvgSec = rightTurns.length
     ? rightTurns.reduce((a, t) => a + Math.max(0.1, (Number(t.done_ms || 0) - Number(t.submit_ms || 0)) / 1000), 0) / rightTurns.length
     : 0;
+  const lAvgTps = Number(lm.avg_decode_tps || (leftTurns.length ? leftTurns.reduce((a, t) => a + Number(t.decode_tps || 0), 0) / leftTurns.length : 0));
+  const rAvgTps = Number(rm.avg_decode_tps || (rightTurns.length ? rightTurns.reduce((a, t) => a + Number(t.decode_tps || 0), 0) / rightTurns.length : 0));
+  const tpsRatio = lAvgTps > 0 && rAvgTps > 0 ? rAvgTps / lAvgTps : 0;
+  const showSpeedBadges = Boolean(cmpCfg.showSpeedBadges);
 
   const sumCfg = (cfg.webui && cfg.webui.summary) || cfg.summary || {};
   const tplVars = {
@@ -2467,11 +2615,17 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     modelLabel,
     left_time: `${lAvgSec.toFixed(1)}s / turn`,
     right_time: `${rAvgSec.toFixed(1)}s / turn`,
+    left_tps: `${lAvgTps.toFixed(2)} tok/s`,
+    right_tps: `${rAvgTps.toFixed(2)} tok/s`,
+    speedup: tpsRatio > 0 ? `${tpsRatio.toFixed(2)}x FASTER` : 'FASTER',
     left_mem: fmtMem(lm),
     right_mem: fmtMem(rm),
     swap_label: fmtSwap(maxSwap),
   };
-  const summaryBadge = String(sumCfg.badge || 'THINK RELAY FUSION');
+  const summaryBadge = applyTemplate(String(sumCfg.badge || 'THINK RELAY FUSION'), tplVars);
+  const sumHeaders = Array.isArray(sumCfg.headers) && sumCfg.headers.length === 3
+    ? sumCfg.headers.map((h) => escapeHtml(String(h)))
+    : ['Model Configuration', 'Avg Turn Time', 'Footprint'];
   const headerTag = cmpCfg.headerTag !== undefined ? String(cmpCfg.headerTag) : 'Japanese Quality Comparison';
   const summaryTitle = applyTemplate(
     sumCfg.title || 'Phollama · Qwen4-35B-A3B + Gemma-4-31B',
@@ -2527,6 +2681,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     leftFrames: packFrames(left, leftFramesDir),
     rightFrames: packFrames(right, rightFramesDir),
     summaryBadge,
+    showSpeedBadges,
   };
   const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
 
@@ -2695,8 +2850,9 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
   }
   .done-badge {
     position: absolute;
-    left: 16px;
-    bottom: 72px;
+    left: auto;
+    right: 266px;
+    bottom: 78px;
     padding: 8px 14px;
     border-radius: 10px;
     font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
@@ -2802,7 +2958,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
   }
   .sum-row {
     display: grid;
-    grid-template-columns: 760px 280px 420px;
+    grid-template-columns: 680px 240px 540px;
     align-items: center;
     width: 1520px;
     height: 74px;
@@ -2839,6 +2995,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     font-family: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
     font-size: 18px;
     color: #94a3b8;
+    white-space: nowrap;
   }
   .sum-install {
     margin-top: 26px;
@@ -2874,6 +3031,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
               <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
               <div class="win-label">${escapeHtml(leftLabel)}</div>
             </div>
+            ${showSpeedBadges ? '<div class="pill pill-status" id="tps-left">READY</div>' : ''}
           </div>
           <div class="win-viewport">
             <div class="vp-zoom" id="zoom-left">
@@ -2893,6 +3051,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
               <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
               <div class="win-label">${escapeHtml(rightLabel)}</div>
             </div>
+            ${showSpeedBadges ? '<div class="pill pill-status" id="tps-right">READY</div>' : ''}
           </div>
           <div class="win-viewport">
             <div class="vp-zoom" id="zoom-right">
@@ -2922,9 +3081,9 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
       <div class="sum-title sum-item">${escapeHtml(summaryTitle)}</div>
       <div class="sum-sub sum-item">${escapeHtml(summarySubtitle)}</div>
       <div class="sum-row head sum-item">
-        <span>Model Configuration</span>
-        <span>Avg Turn Time</span>
-        <span>Footprint</span>
+        <span>${sumHeaders[0]}</span>
+        <span>${sumHeaders[1]}</span>
+        <span>${sumHeaders[2]}</span>
       </div>
       ${summaryRowsHtml}
       <div class="sum-install sum-item">${escapeHtml(summaryInstall)}</div>
@@ -2941,6 +3100,8 @@ const imgLeft = document.getElementById('img-left');
 const imgRight = document.getElementById('img-right');
 const doneLeft = document.getElementById('done-left');
 const doneRight = document.getElementById('done-right');
+const tpsLeft = document.getElementById('tps-left');
+const tpsRight = document.getElementById('tps-right');
 const cursorLeft = document.getElementById('cursor-left');
 const cursorRight = document.getElementById('cursor-right');
 const rippleLeft = document.getElementById('ripple-left');
@@ -3076,6 +3237,31 @@ window.__renderFrame = async (frameIndex) => {
       const lDone = local >= seg.lDoneOff;
       const rDone = local >= seg.rDoneOff;
 
+      if (DATA.showSpeedBadges && tpsLeft && tpsRight) {
+        const setPaneTps = (el, fr, activeCls, done, finalTps) => {
+          const tps = fr ? Number(fr.live_tps || 0) : 0;
+          const phase = fr ? String(fr.phase || 'idle') : 'idle';
+          if (local < seg.submitOff) {
+            el.textContent = 'READY';
+            el.className = 'pill pill-status';
+          } else if (done) {
+            el.textContent = finalTps.toFixed(1) + ' tok/s';
+            el.className = 'pill pill-status ' + activeCls;
+          } else if (phase === 'prefill') {
+            el.textContent = 'RESTORING 252K...';
+            el.className = 'pill pill-status';
+          } else if (phase === 'decode' && tps > 0.1) {
+            el.textContent = tps.toFixed(1) + ' tok/s';
+            el.className = 'pill pill-status ' + activeCls;
+          } else {
+            el.textContent = 'RESTORING 252K...';
+            el.className = 'pill pill-status';
+          }
+        };
+        setPaneTps(tpsLeft, fl, 'left-active', lDone, seg.lTps);
+        setPaneTps(tpsRight, fr, 'right-active', rDone, seg.rTps);
+      }
+
       // Zoom each pane's viewport cleanly onto its own composer (0..73.5% width) so neither prompt nor Send button ever clips.
       let zoom = 1.0;
       if (local < 360) {
@@ -3102,14 +3288,21 @@ window.__renderFrame = async (frameIndex) => {
       }
 
       if (lDone) {
-        doneLeft.textContent = 'DONE · ' + DATA.leftDoneLabel;
+        doneLeft.textContent = DATA.showSpeedBadges
+          ? ('DONE ' + seg.lGenSec.toFixed(1) + 's · ' + seg.lTps.toFixed(1) + ' tok/s')
+          : ('DONE · ' + DATA.leftDoneLabel);
         doneLeft.style.opacity = '1';
         doneLeft.style.transform = 'translateY(0)';
       } else {
         doneLeft.style.opacity = '0';
       }
       if (rDone) {
-        doneRight.textContent = 'DONE · ' + DATA.rightDoneLabel;
+        if (DATA.showSpeedBadges) {
+          const sp = seg.lTps > 0 ? (seg.rTps / seg.lTps) : (seg.lGenSec / Math.max(0.1, seg.rGenSec));
+          doneRight.textContent = 'DONE ' + seg.rGenSec.toFixed(1) + 's · ' + seg.rTps.toFixed(1) + ' tok/s · ' + sp.toFixed(2) + 'x FASTER';
+        } else {
+          doneRight.textContent = 'DONE · ' + DATA.rightDoneLabel;
+        }
         doneRight.style.opacity = '1';
         doneRight.style.transform = 'translateY(0)';
       } else {
@@ -3123,6 +3316,12 @@ window.__renderFrame = async (frameIndex) => {
       cursorRight.style.opacity = '0';
       rippleLeft.style.opacity = '0';
       rippleRight.style.opacity = '0';
+      if (DATA.showSpeedBadges && tpsLeft && tpsRight) {
+        tpsLeft.textContent = 'READY';
+        tpsLeft.className = 'pill pill-status';
+        tpsRight.textContent = 'READY';
+        tpsRight.className = 'pill pill-status';
+      }
       captionText.textContent = seg.caption;
       pillTurn.textContent = 'READY';
       doneLeft.style.opacity = '0';
@@ -3661,6 +3860,8 @@ const tpsLeft = document.getElementById('tps-left');
 const tpsRight = document.getElementById('tps-right');
 const doneLeft = document.getElementById('done-left');
 const doneRight = document.getElementById('done-right');
+const tpsLeft = document.getElementById('tps-left');
+const tpsRight = document.getElementById('tps-right');
 const pillTurn = document.getElementById('pill-turn');
 const pillClock = document.getElementById('pill-clock');
 const summaryLayer = document.getElementById('summary-layer');
@@ -4748,6 +4949,9 @@ end tell
         process_mem_gib: telemetryState.process_mem_gib,
         rss_gib: telemetryState.rss_gib,
         swap_delta: telemetryState.swap_delta,
+        vkv_gpu_mib: telemetryState.vkv_gpu_mib,
+        vkv_nvme_mib: telemetryState.vkv_nvme_mib,
+        vkv_cold_blocks: telemetryState.vkv_cold_blocks,
       },
       frames,
     };
@@ -6726,8 +6930,17 @@ async function main() {
       version: ver,
       outPath,
       framesDir,
+      viewportCssW: args.viewportW > 0 ? args.viewportW : VIEWPORT_CSS_W,
+      viewportCssH: args.viewportH > 0 ? args.viewportH : VIEWPORT_CSS_H,
+      viewportScale: args.viewportScale > 0 ? args.viewportScale : VIEWPORT_SCALE,
+      hideSidebar: args.hideSidebar,
       disableTools: args.disableTools,
     });
+  }
+
+  if (args.recordOnly) {
+    console.log(`[demo:webui] Record-only complete: ${outPath}`);
+    return;
   }
 
   const resolvedFramesDir = args.framesDir
