@@ -8080,17 +8080,13 @@ void LlamaEngine::scheduler_loop() const {
 
     auto answer_room_reserve_for = [&](const Slot& sl, size_t eff_max_tokens) -> size_t {
         if (!sl.req || sl.wrapup_tokens_pretokenized.empty()) return 0;
-        size_t desired_room = 0;
-        if (sl.req->params.answer_room_tokens > 0) {
-            desired_room = sl.req->params.answer_room_tokens;
-            if (eff_max_tokens < sl.req->params.max_tokens && eff_max_tokens >= 16) {
-                desired_room = std::min<size_t>(desired_room, eff_max_tokens / 2u);
-            }
-        } else if (sl.req->params.enable_answer_room && eff_max_tokens >= 16) {
-            desired_room = (eff_max_tokens >= 256)
-                               ? std::min<size_t>(std::max<size_t>(224u, eff_max_tokens / 4u), eff_max_tokens / 2u)
-                               : std::max<size_t>(4u, eff_max_tokens / 4u);
-        }
+        const size_t desired_room = compute_desired_answer_room_tokens(
+            sl.req->params.enable_answer_room,
+            sl.req->params.answer_room_tokens,
+            sl.req->params.reasoning_budget_tokens,
+            eff_max_tokens,
+            sl.req->params.max_tokens,
+            sl.wrapup_tokens_pretokenized.size());
         return (desired_room > 0) ? (sl.wrapup_tokens_pretokenized.size() + desired_room) : 0;
     };
 

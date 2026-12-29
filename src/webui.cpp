@@ -1223,15 +1223,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <div class="card">
         <h3>Controls</h3>
         <div style="display:grid;gap:9px">
-          <label style="font-size:11.5px;color:var(--muted)">Thinking Budget
-            <select id="thinkBudget" style="width:100%;margin-top:4px">
-              <option value="-1">Auto (Within Max Tok)</option>
-              <option value="0">Off (No-Think / Fastest)</option>
-              <option value="256">256 tokens (Quick)</option>
-              <option value="1024">1024 tokens (Balanced)</option>
-              <option value="4096">4096 tokens (Deep)</option>
-            </select>
-          </label>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px">
+            <label style="font-size:11.5px;color:var(--muted);min-width:0">Thinking Budget
+              <select id="thinkBudget" style="width:100%;min-width:0;margin-top:4px">
+                <option value="-1">Auto (Within Max Tok)</option>
+                <option value="0">Off (No-Think / Fastest)</option>
+                <option value="256">256 tokens (Quick)</option>
+                <option value="1024">1024 tokens (Balanced)</option>
+                <option value="4096">4096 tokens (Deep)</option>
+              </select>
+            </label>
+            <label style="font-size:11.5px;color:var(--muted);min-width:0">Answer Room
+              <select id="answerRoom" style="width:100%;min-width:0;margin-top:4px" title="Reserve tokens for the final answer before closing &lt;think&gt;">
+                <option value="auto" selected>Auto (25% Reserve)</option>
+                <option value="256">256 tokens</option>
+                <option value="512">512 tokens</option>
+                <option value="1024">1024 tokens</option>
+                <option value="2048">2048 tokens</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+          </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
             <label style="font-size:11px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7" style="width:100%;margin-top:4px;padding:5px 7px"></label>
             <label style="font-size:11px;color:var(--muted)">Max Tok <input id="maxTokInput" type="number" min="16" max="32768" step="64" value="4096" style="width:100%;margin-top:4px;padding:5px 7px"></label>
@@ -4402,7 +4414,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     const tb = parseInt($('thinkBudget').value, 10);
     if (!Number.isNaN(tb) && tb >= 0) payload.reasoning_budget_tokens = tb;
-    if (tb !== 0) payload.answer_room = true;
+    const arVal = $('answerRoom') ? $('answerRoom').value : 'auto';
+    if (tb !== 0) {
+      if (arVal === 'off') {
+        payload.answer_room = false;
+      } else if (arVal === 'auto') {
+        payload.answer_room = true;
+      } else {
+        const arTok = parseInt(arVal, 10);
+        if (!Number.isNaN(arTok) && arTok > 0) {
+          payload.answer_room = true;
+          payload.answer_room_tokens = arTok;
+        }
+      }
+    }
     if (toolsPayload && Array.isArray(toolsPayload.tools) && toolsPayload.tools.length) {
       payload.tools = toolsPayload.tools;
       payload.tool_choice = toolsPayload.tool_choice || 'auto';
@@ -4857,7 +4882,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           if ((repPenUserEdited && Number.isFinite(rp) && rp >= 1.0) || (Number.isFinite(rp) && rp > 1.0)) runPayload.repeat_penalty = rp;
           if ((presPenUserEdited && Number.isFinite(pp) && pp >= 0.0) || (Number.isFinite(pp) && pp > 0.0)) runPayload.presence_penalty = pp;
           if (!Number.isNaN(tb) && tb >= 0) runPayload.reasoning_budget_tokens = tb;
-          if (tb !== 0) runPayload.answer_room = true;
+          const arVal = $('answerRoom') ? $('answerRoom').value : 'auto';
+          if (tb !== 0) {
+            if (arVal === 'off') {
+              runPayload.answer_room = false;
+            } else if (arVal === 'auto') {
+              runPayload.answer_room = true;
+            } else {
+              const arTok = parseInt(arVal, 10);
+              if (!Number.isNaN(arTok) && arTok > 0) {
+                runPayload.answer_room = true;
+                runPayload.answer_room_tokens = arTok;
+              }
+            }
+          }
           if ($('autoCompactChk') && $('autoCompactChk').checked) {
             runPayload.x_auto_compact = true;
             runPayload.x_compaction_reasoning_effort = $('compactEffortSel') ? $('compactEffortSel').value : 'off';
@@ -5120,6 +5158,16 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     updateCtxHint();
   };
+  if ($('answerRoom')) {
+    $('answerRoom').onchange = () => {
+      const arTok = parseInt($('answerRoom').value, 10);
+      const mv = parseInt($('maxTokInput').value, 10);
+      if (!Number.isNaN(arTok) && arTok > 0 && (!Number.isFinite(mv) || mv <= arTok)) {
+        $('maxTokInput').value = String(Math.min(32768, arTok + 1024));
+      }
+      updateCtxHint();
+    };
+  }
   $('tempInput').addEventListener('input', () => { tempUserEdited = true; });
   $('tempInput').addEventListener('change', () => { tempUserEdited = true; });
   $('repPenInput').addEventListener('input', () => { repPenUserEdited = true; });

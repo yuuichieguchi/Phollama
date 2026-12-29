@@ -1053,7 +1053,7 @@ void SessionRunManager::execute_run_loop(std::shared_ptr<RunContext> ctx) {
             } else if (is_orch) {
                 gen = engine->generate_chat(messages, openai_tools, sp, token_cb);
             } else {
-                gen = engine->generate(prompt_ids, sp, token_cb);
+                gen = run_engine_with_budget_guard(*engine, prompt_ids, sp, token_cb);
             }
             if (!ctx->cancel_flag->load(std::memory_order_acquire)) {
                 splitter.finish(scb);

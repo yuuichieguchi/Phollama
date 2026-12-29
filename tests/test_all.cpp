@@ -2208,6 +2208,23 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
         CHECK(pres.stats.thinking_tokens == 3);
         CHECK(pres.text.find("wrap-now\n</think>\n\n") != std::string::npos);
         CHECK(pres.token_ids.size() == 24);
+
+        // Default SamplingParams enables Answer Room automatically (triggers before random EOS at tok 9)
+        phollama::SamplingParams sp_def;
+        CHECK(sp_def.enable_answer_room == true);
+        CHECK(sp_def.reasoning_budget_tokens == -1);
+        sp_def.temperature = 0.0f;
+        sp_def.max_tokens = 20;
+        sp_def.prompt_opens_think = true;
+        auto pres_def = peng.generate({1, 20, 30, 40}, sp_def);
+        CHECK(pres_def.stats.thinking_budget_forced_close == true);
+        CHECK(pres_def.text.find("</think>") != std::string::npos);
+
+        // Explicit enable_answer_room = false disables Answer Room forced close
+        phollama::SamplingParams sp_off = sp_def;
+        sp_off.enable_answer_room = false;
+        auto pres_off = peng.generate({1, 20, 30, 40}, sp_off);
+        CHECK(pres_off.stats.thinking_budget_forced_close == false);
     }
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -2232,6 +2249,23 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
         CHECK(lres.stats.thinking_tokens == 4);
         CHECK(lres.text.find("stop-think\n</think>\n\n") != std::string::npos);
         CHECK(lres.token_ids.size() == 28);
+
+        // Default SamplingParams enables Answer Room automatically on LlamaEngine
+        {
+            phollama::SamplingParams sp_ldef;
+            CHECK(sp_ldef.enable_answer_room == true);
+            sp_ldef.temperature = 0.0f;
+            sp_ldef.max_tokens = 48;
+            sp_ldef.prompt_opens_think = true;
+            auto lres_def = leng->generate(leng->tokenize("Solve:<think>", true), sp_ldef);
+            CHECK(lres_def.stats.thinking_budget_forced_close == true);
+            CHECK(lres_def.text.find("</think>") != std::string::npos);
+
+            phollama::SamplingParams sp_loff = sp_ldef;
+            sp_loff.enable_answer_room = false;
+            auto lres_off = leng->generate(leng->tokenize("Solve:<think>", true), sp_loff);
+            CHECK(lres_off.stats.thinking_budget_forced_close == false);
+        }
 
         // Context-clamped Answer Room: max_tokens >> context_size still forces </think> before context exhaustion
         phollama::EngineLoadOptions lopts_small;
@@ -2460,12 +2494,74 @@ void test_thinking_budget_and_answer_room_enforcement(const std::string& tmp_dir
     }
 #endif
 
-    // 3. HTTP Server Thinking Budget + Answer Room (non-streaming & SSE streaming)
+    // 3. HTTP Server Thinking Budget + Answer Room (non-streaming, SSE streaming & /v1/sessions/<id>/runs)
     {
         phollama::ModelRegistry reg;
         reg.register_external_engine(std::make_shared<MockEndlessThinkEngine>());
         phollama::ServerConfig scfg;
+        CHECK(scfg.default_answer_room == true);
+        scfg.sessions_dir = tmp_dir + "/sessions_ar_test";
         phollama::HttpServer srv(reg, scfg);
+
+        // Default Answer Room enabled on /v1/chat/completions (no answer_room key in JSON)
+        std::string def_body = R"({"model":"mock-endless-think","messages":[{"role":"user","content":"Default AR"}],"max_tokens":48,"stream":false})";
+        std::string def_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                              std::to_string(def_body.size()) + "\r\n\r\n" + def_body;
+        auto def_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, def_req)));
+        const auto& def_msg = def_j.at_or_null("choices").as_array()[0].at_or_null("message");
+        CHECK(def_msg.at_or_null("content").as_string() == "Final answer: 42");
+        CHECK(def_j.at_or_null("x_phollama_metrics").at_or_null("thinking_budget_forced_close").as_bool() == true);
+
+        // Explicit answer_room: false disables Answer Room on /v1/chat/completions
+        std::string off_body = R"({"model":"mock-endless-think","messages":[{"role":"user","content":"Off AR"}],"max_tokens":48,"answer_room":false,"stream":false})";
+        std::string off_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                              std::to_string(off_body.size()) + "\r\n\r\n" + off_body;
+        auto off_j = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, off_req)));
+        const auto& off_msg = off_j.at_or_null("choices").as_array()[0].at_or_null("message");
+        CHECK(off_msg.at_or_null("content").as_string().empty());
+        CHECK(off_j.at_or_null("x_phollama_metrics").at_or_null("thinking_budget_forced_close").as_bool() == false);
+
+        // Default Answer Room enabled on /v1/sessions/<id>/runs (no answer_room key in JSON)
+        {
+            std::string s_def_body = R"({"model":"mock-endless-think","max_tokens":48,"append_user_message":{"role":"user","content":"Session default AR"}})";
+            std::string s_def_req = "POST /v1/sessions/sess_ar_default/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(s_def_body.size()) + "\r\n\r\n" + s_def_body;
+            std::string s_def_resp = http_request_socketpair(srv, s_def_req);
+            CHECK(s_def_resp.find("200 OK") != std::string::npos);
+            std::string s_def_rid = phollama::JsonValue::parse(extract_http_body(s_def_resp)).at_or_null("run_id").as_string();
+            CHECK(!s_def_rid.empty());
+            std::string ev_resp = http_request_socketpair(
+                srv, "GET /v1/sessions/sess_ar_default/events?after_seq=0&run_id=" + s_def_rid +
+                     " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            CHECK(ev_resp.find("data: [DONE]") != std::string::npos);
+            std::string get_resp = http_request_socketpair(
+                srv, "GET /v1/sessions/sess_ar_default HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            auto gj = phollama::JsonValue::parse(extract_http_body(get_resp));
+            CHECK(gj.at_or_null("messages").is_array());
+            CHECK(!gj.at_or_null("messages").as_array().empty());
+            CHECK(gj.at_or_null("messages").as_array().back().at_or_null("content").as_string() == "Final answer: 42");
+        }
+
+        // Explicit answer_room: false disables Answer Room on /v1/sessions/<id>/runs
+        {
+            std::string s_off_body = R"({"model":"mock-endless-think","max_tokens":48,"answer_room":false,"append_user_message":{"role":"user","content":"Session off AR"}})";
+            std::string s_off_req = "POST /v1/sessions/sess_ar_off/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(s_off_body.size()) + "\r\n\r\n" + s_off_body;
+            std::string s_off_resp = http_request_socketpair(srv, s_off_req);
+            CHECK(s_off_resp.find("200 OK") != std::string::npos);
+            std::string s_off_rid = phollama::JsonValue::parse(extract_http_body(s_off_resp)).at_or_null("run_id").as_string();
+            CHECK(!s_off_rid.empty());
+            std::string ev_resp = http_request_socketpair(
+                srv, "GET /v1/sessions/sess_ar_off/events?after_seq=0&run_id=" + s_off_rid +
+                     " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            CHECK(ev_resp.find("data: [DONE]") != std::string::npos);
+            std::string get_resp = http_request_socketpair(
+                srv, "GET /v1/sessions/sess_ar_off HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            auto gj = phollama::JsonValue::parse(extract_http_body(get_resp));
+            CHECK(gj.at_or_null("messages").is_array());
+            CHECK(!gj.at_or_null("messages").as_array().empty());
+            CHECK(gj.at_or_null("messages").as_array().back().at_or_null("content").as_string().empty());
+        }
 
         // Non-streaming with reasoning_budget_tokens = 4 -> wraps up thinking and emits "Final answer: 42"
         std::string body = R"({"model":"mock-endless-think","messages":[{"role":"user","content":"What is 6*7?"}],"max_tokens":32,"reasoning_budget_tokens":4})";
@@ -7978,6 +8074,8 @@ void test_strata_surpass_features(const std::string& tmp_dir) {
         CHECK(pos_clear_kv != std::string::npos);
         CHECK(pos_controls_h3 != std::string::npos);
         CHECK(pos_vkv_row < pos_clear_kv && pos_clear_kv < pos_controls_h3);
+        CHECK(ui_html.find("id=\"answerRoom\"") != std::string::npos);
+        CHECK(ui_html.find("Auto (25% Reserve)") != std::string::npos);
     }
     CHECK(phollama::webui_index_html().find("hit_context_limit") != std::string::npos);
     CHECK(phollama::webui_index_html().find("pendingPostCompEnter") != std::string::npos);
