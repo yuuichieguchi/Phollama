@@ -1402,7 +1402,7 @@ void render_server_tui_frame(ScreenBuffer& buf,
 
     // Overview Tab
     if (W >= 100) {
-        int slot_extra = static_cast<int>(std::min<size_t>(snap.engine.slots.size(), 4));
+        int slot_extra = static_cast<int>(std::min<size_t>(snap.engine.slots.size(), 8));
         int top_h = std::clamp(9 + slot_extra, 9, std::max(9, body_h / 2));
         if (top_h > body_h - 4) top_h = std::max(4, body_h / 2);
         int left_w = W / 2;

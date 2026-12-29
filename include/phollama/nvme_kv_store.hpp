@@ -341,7 +341,9 @@ public:
     // fork_sequence increments refcounts for every block mapped to src with zero disk writes.
     bool fork_sequence(uint32_t src_seq_id, uint32_t dst_seq_id);
     void truncate_sequence(uint32_t seq_id, int32_t max_keep_pos_inclusive);
+    void truncate_sequences_below(uint32_t limit_exclusive, int32_t max_keep_pos_inclusive);
     void drop_sequence(uint32_t seq_id);
+    void drop_sequences_below(uint32_t limit_exclusive, int64_t keep_seq_id = -1);
     void clear_all();
 
     // Query sequence logical block inventory.
@@ -502,6 +504,7 @@ private:
     mutable std::condition_variable io_cv_;
     mutable size_t active_blk_reads_ = 0;
     std::unique_ptr<VkvWorkerPool> worker_pool_;
+    std::unique_ptr<VkvWorkerPool> io_pool_;
     int blk_fd_ = -1;
     int idx_fd_ = -1;
     bool blk_direct_io_ = false;
@@ -698,6 +701,144 @@ private:
     VkvPrefetchStats stats_;
     bool profile_log_ = false;
     bool profile_printed_ = false;
+};
+
+// Reserved sequence ID base for RAII VkvSnapshotHandle entries.
+// Live context sequences always satisfy seq_id < kVkvSnapshotSeqBase.
+constexpr uint32_t kVkvSnapshotSeqBase = 0x40000000u;
+
+struct VkvSeqLayerWorkingSet {
+    VkvWorkingSetTracker::SlotState tracker_state;
+    std::vector<uint64_t> slot_phys;
+};
+
+class VkvSessionCore;
+
+// Move-only RAII handle owning one CoW snapshot sequence in NvmeKvStore and its
+// working-set snapshot in VkvSessionCore. Automatically drops both on destruction,
+// eviction, overwrite, or shutdown regardless of manager destruction order.
+class VkvSnapshotHandle {
+public:
+    VkvSnapshotHandle() = default;
+    ~VkvSnapshotHandle();
+
+    VkvSnapshotHandle(const VkvSnapshotHandle&) = delete;
+    VkvSnapshotHandle& operator=(const VkvSnapshotHandle&) = delete;
+    VkvSnapshotHandle(VkvSnapshotHandle&& other) noexcept;
+    VkvSnapshotHandle& operator=(VkvSnapshotHandle&& other) noexcept;
+
+    bool valid() const { return core_ != nullptr && seq_id_ != UINT32_MAX; }
+    explicit operator bool() const { return valid(); }
+    uint32_t snap_seq_id() const { return seq_id_; }
+    void reset();
+
+private:
+    friend class VkvSessionManager;
+    VkvSnapshotHandle(std::shared_ptr<VkvSessionCore> core, uint32_t seq_id)
+        : core_(std::move(core)), seq_id_(seq_id) {}
+
+    std::shared_ptr<VkvSessionCore> core_;
+    uint32_t seq_id_ = UINT32_MAX;
+};
+
+// Single host-side owner of live & snapshot NVMe-VKV sequence state.
+// Unifies NvmeKvStore blocks, VkvWorkingSetTracker::SlotState, Region A slot_phys
+// mappings, VkvPrefetchWorker coordination, and RAII VkvSnapshotHandle lifetime.
+class VkvSessionManager {
+public:
+    struct Config {
+        VkvWorkingSetTracker::Config tracker_cfg;
+        VkvGpuKvFormat gpu_type_k = VkvGpuKvFormat::Q8_0;
+        VkvGpuKvFormat gpu_type_v = VkvGpuKvFormat::Q8_0;
+        uint32_t n_head_kv = 0;
+        uint32_t head_dim_k = 0;
+        uint32_t head_dim_v = 0;
+        uint32_t block_tokens = 4;
+        size_t max_prefetch_workers = 1;
+    };
+
+    VkvSessionManager(std::shared_ptr<NvmeKvStore> store, const Config& cfg);
+    ~VkvSessionManager();
+
+    VkvSessionManager(const VkvSessionManager&) = delete;
+    VkvSessionManager& operator=(const VkvSessionManager&) = delete;
+
+    NvmeKvStore* store() const;
+    std::shared_ptr<NvmeKvStore> shared_store() const;
+    const Config& config() const { return cfg_; }
+    VkvPrefetchWorker* prefetch_worker() const { return prefetch_worker_.get(); }
+
+    void seed_ws_slot(uint32_t seq_id,
+                      uint32_t layer,
+                      uint32_t slot,
+                      uint64_t phys_id,
+                      uint32_t max_ws_blocks);
+
+    bool snapshot_layers(uint32_t seq_id,
+                         const std::vector<int32_t>& layers,
+                         uint32_t max_ws_blocks,
+                         std::vector<VkvPrefetchLayerSnapshot>& out_snaps) const;
+
+    bool fork_sequence(uint32_t src_seq_id, uint32_t dst_seq_id);
+
+    // seq_id < 0 operates on all live sequences (< kVkvSnapshotSeqBase) and preserves snapshots.
+    void remove_sequence(int64_t seq_id, int64_t p0, int64_t p1);
+
+    // Drops all live sequences (< kVkvSnapshotSeqBase) except keep_seq_id, preserving snapshots.
+    void keep_only_sequence(int64_t keep_seq_id);
+
+    // Cancels all in-flight prefetches and drops all live sequences (< kVkvSnapshotSeqBase),
+    // leaving RAII VkvSnapshotHandle entries intact.
+    void clear_live_sequences();
+
+    VkvSnapshotHandle create_snapshot(uint32_t src_seq_id);
+    bool restore_snapshot(const VkvSnapshotHandle& snap, uint32_t dst_seq_id);
+
+    // Shared delta fetch + pack helper (used by both sync score_and_fetch and tests).
+    bool score_and_fetch_sync(uint32_t layer,
+                              uint32_t seq_id,
+                              const float* q_idx_f32,
+                              uint32_t n_idx_heads,
+                              uint32_t n_tokens,
+                              uint32_t idx_dim,
+                              uint32_t demand_blocks,
+                              uint32_t max_ws_blocks,
+                              uint32_t* out_active_slots,
+                              bool* out_reused,
+                              void* out_k_slot_bufs,
+                              size_t k_block_bytes,
+                              void* out_v_slot_bufs,
+                              size_t v_block_bytes,
+                              float* out_pooled_slot_bufs,
+                              uint32_t* out_delta_slot_indices,
+                              uint32_t* out_n_delta);
+
+    bool submit_prefetch(uint32_t seq_id,
+                         const int32_t* layers,
+                         uint32_t n_layers,
+                         const float* q_idx_all_f32,
+                         uint32_t n_idx_heads,
+                         uint32_t idx_dim,
+                         uint32_t demand_blocks,
+                         uint32_t max_ws_blocks,
+                         size_t k_block_bytes,
+                         size_t v_block_bytes);
+
+    bool commit_prefetch(uint32_t expected_seq_id, VkvPrefetchStagedBatch& out_batch);
+    void recycle_buffer(std::vector<uint8_t>&& buf);
+    void cancel_sequence(int64_t seq_id, bool bump_epoch = true);
+    void cancel_all(bool bump_epoch = true);
+    void shutdown_prefetch();
+
+    // Inspection helpers for bijection and lifecycle tests.
+    bool get_working_set(uint32_t seq_id, uint32_t layer, VkvSeqLayerWorkingSet& out) const;
+    size_t tracked_working_set_count() const;
+    size_t live_snapshot_count() const;
+
+private:
+    std::shared_ptr<VkvSessionCore> core_;
+    Config cfg_;
+    std::unique_ptr<VkvPrefetchWorker> prefetch_worker_;
 };
 
 } // namespace phollama

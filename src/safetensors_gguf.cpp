@@ -4021,40 +4021,6 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint32_t cap = std::max<uint32_t>(512u, lopts.kv_virtual_hot_tokens) + 8192u;
         return std::min<uint32_t>(ctx_tokens, cap);
     };
-    uint64_t os_and_kv_reserve = std::max<uint64_t>(2560ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
-    if (!is_safetensors_origin &&
-        (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
-        is_hybrid_sparse_kv_arch &&
-        hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL)) {
-        // Zero-copy mmap GGUF trunk pages are clean/reclaimable; lazy PLE shard stays on disk cache.
-        os_and_kv_reserve = std::max<uint64_t>(4608ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
-    }
-    if (explicit_opts.context_size && lopts.context_size > 4096u) {
-        const uint32_t res_ctx = resident_kv_tokens_for_ctx(lopts.context_size);
-        if (res_ctx > 4096u) {
-            os_and_kv_reserve += static_cast<uint64_t>(res_ctx - 4096u) * effective_kv_bpt;
-        }
-    }
-    uint64_t uma_fit_budget = (total_ram_bytes > os_and_kv_reserve)
-        ? (total_ram_bytes - os_and_kv_reserve)
-        : (total_ram_bytes / 2ULL);
-    if (hints.avail_ram_bytes > 0) {
-        const bool mmap_gguf_reclaimable_fit =
-            !is_safetensors_origin &&
-            (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
-            (non_ple_bytes + (10ULL << 30) <= total_ram_bytes) &&
-            (hints.avail_ram_bytes * 4ULL >= non_ple_bytes * 3ULL);
-        if (!mmap_gguf_reclaimable_fit) {
-            const uint64_t avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
-                ? (512ULL * 1024ULL * 1024ULL)
-                : (1536ULL * 1024ULL * 1024ULL);
-            const uint64_t avail_budget = (hints.avail_ram_bytes > avail_reserve)
-                ? (hints.avail_ram_bytes - avail_reserve)
-                : (hints.avail_ram_bytes / 2ULL);
-            uma_fit_budget = std::min(uma_fit_budget, avail_budget);
-        }
-    }
-
     constexpr uint64_t kDiscreteVramComputeReserve = 1024ULL * 1024ULL * 1024ULL;
     auto kv_dtype_scale_x2 = [](std::string_view dt) -> uint64_t {
         std::string low(dt);
@@ -4080,6 +4046,44 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
     const uint64_t eff_v_x2 = explicit_opts.cache_type_v ? kv_dtype_scale_x2(lopts.cache_type_v) : 2ULL;
     const uint64_t kv_mult_x4 = eff_k_x2 + eff_v_x2;
     const uint32_t eff_parallel_for_vram = explicit_opts.n_parallel ? std::max<uint32_t>(1u, lopts.n_parallel) : 1u;
+
+    uint64_t os_and_kv_reserve = std::max<uint64_t>(2560ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
+    if (!is_safetensors_origin &&
+        (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+        is_hybrid_sparse_kv_arch &&
+        hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL)) {
+        // Zero-copy mmap GGUF trunk pages are clean/reclaimable; lazy PLE shard stays on disk cache.
+        os_and_kv_reserve = std::max<uint64_t>(4608ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
+    }
+    if ((explicit_opts.context_size || (explicit_opts.n_parallel && lopts.n_parallel > 1u)) && lopts.context_size > 0u) {
+        const uint32_t res_ctx = resident_kv_tokens_for_ctx(lopts.context_size);
+        const uint64_t total_res_tokens =
+            static_cast<uint64_t>(res_ctx) * static_cast<uint64_t>(eff_parallel_for_vram);
+        if (total_res_tokens > 4096ULL) {
+            os_and_kv_reserve +=
+                ((total_res_tokens - 4096ULL) * effective_kv_bpt * kv_mult_x4) / 4ULL;
+        }
+    }
+    uint64_t uma_fit_budget = (total_ram_bytes > os_and_kv_reserve)
+        ? (total_ram_bytes - os_and_kv_reserve)
+        : (total_ram_bytes / 2ULL);
+    if (hints.avail_ram_bytes > 0) {
+        const bool mmap_gguf_reclaimable_fit =
+            !is_safetensors_origin &&
+            (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
+            (non_ple_bytes + (10ULL << 30) <= total_ram_bytes) &&
+            (hints.avail_ram_bytes * 4ULL >= non_ple_bytes * 3ULL);
+        if (!mmap_gguf_reclaimable_fit) {
+            const uint64_t avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
+                ? (512ULL * 1024ULL * 1024ULL)
+                : (1536ULL * 1024ULL * 1024ULL);
+            const uint64_t avail_budget = (hints.avail_ram_bytes > avail_reserve)
+                ? (hints.avail_ram_bytes - avail_reserve)
+                : (hints.avail_ram_bytes / 2ULL);
+            uma_fit_budget = std::min(uma_fit_budget, avail_budget);
+        }
+    }
+
     auto vram_kv_bytes_for_ctx = [&](uint32_t ctx_tokens) -> uint64_t {
         const uint64_t res_ctx = static_cast<uint64_t>(resident_kv_tokens_for_ctx(ctx_tokens));
         return (res_ctx * effective_kv_bpt * kv_mult_x4 * static_cast<uint64_t>(eff_parallel_for_vram)) / 4ULL;
@@ -4160,8 +4164,12 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             return std::max<size_t>(512u, rounded_mib);
         }
         const uint32_t res_eff_ctx = resident_kv_tokens_for_ctx(eff_ctx);
+        const uint64_t total_res_tokens =
+            static_cast<uint64_t>(res_eff_ctx) * static_cast<uint64_t>(eff_parallel_for_vram);
         const uint64_t kv_comp_b = (1280ULL << 20) +
-            ((res_eff_ctx > 4096u) ? static_cast<uint64_t>(res_eff_ctx - 4096u) * effective_kv_bpt : 0ULL);
+            ((total_res_tokens > 4096ULL)
+                 ? ((total_res_tokens - 4096ULL) * effective_kv_bpt * kv_mult_x4) / 4ULL
+                 : 0ULL);
         const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
         const uint64_t fixed_b = os_res_b + dense_b + ple_res_b + draft_res_b + kv_comp_b;
         uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : (512ULL << 20);

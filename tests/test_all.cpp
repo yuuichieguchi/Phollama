@@ -12959,6 +12959,7 @@ void test_decode_tps_excludes_prefill_first_token(const std::string& tmp_dir) {
 }
 
 int main(int argc, char** argv) {
+    const std::string real_user_home = std::getenv("HOME") ? std::getenv("HOME") : "";
     char tmpl[] = "/tmp/phollama_test_XXXXXX";
     char* dir_ptr = ::mkdtemp(tmpl);
     CHECK(dir_ptr != nullptr);
@@ -12981,6 +12982,9 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    const char* q4_only_env = std::getenv("PHOLLAMA_TEST_QWEN4_ONLY");
+    const bool qwen4_only = (q4_only_env && q4_only_env[0] == '1');
+    if (!qwen4_only) {
     test_tokenizer();
     test_safetensors_converter(tmp_dir);
     test_theorem_a6_and_arbitrary_prompt_lengths(tmp_dir);
@@ -17220,19 +17224,54 @@ int main(int argc, char** argv) {
             std::cout << "  [MetalFaVecNsgSmemParity] SKIP (no GPU backend)\n";
         }
     }
+    } // end if (!qwen4_only)
 
-    // [Qwen4ExpVerifyTreeParity] Verify 16-node Horton-Strahler branching tree logits + commit_verify_tree_path on real Ora-2.6bpw
+    // Shared safe-VRAM Qwen4 loader for [Qwen4ExpVerifyTreeParity] and [Qwen4VkvLifecycleAndWholeContextRestore]
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     {
-        const char* ora_path = "/Volumes/SP_SSD_1TB/models/Qwen4-35B-A3B-Ora-GGUF/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf";
-        std::ifstream fcheck(ora_path);
-        if (fcheck.good()) {
-            fcheck.close();
+        std::string qwen4_model_path;
+        std::vector<std::string> qwen4_cands;
+        if (const char* env_p = std::getenv("PHOLLAMA_TEST_QWEN4_GGUF"); env_p && env_p[0] != '\0') {
+            qwen4_cands.emplace_back(env_p);
+        }
+        qwen4_cands.emplace_back("/Volumes/SP_SSD_1TB/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b");
+        qwen4_cands.emplace_back("/Volumes/SP_SSD_1TB/models/Qwen4-35B-A3B-Ora-GGUF/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf");
+        if (!real_user_home.empty()) {
+            qwen4_cands.emplace_back(real_user_home + "/.ollama/models/manifests/registry.ollama.ai/library/qwen4/35b-a3b");
+        }
+        for (const auto& cand : qwen4_cands) {
+            std::error_code fec;
+            if (std::filesystem::exists(cand, fec)) {
+                qwen4_model_path = cand;
+                break;
+            }
+        }
+        if (!qwen4_model_path.empty()) {
             llama_model_params mparams = llama_model_default_params();
             mparams.n_gpu_layers = 999;
             mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+            mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
             mparams.load_mtp = false;
-            llama_model* model = llama_model_load_from_file(ora_path, mparams);
+            mparams.tensor_buft_overrides = nullptr;
+
+            llama_model* model = nullptr;
+            const auto fmt = phollama::detect_model_format(qwen4_model_path);
+            if (fmt == phollama::ModelFormat::OllamaManifest) {
+                phollama::OllamaManifestInfo mi;
+                std::string merr;
+                CHECK(phollama::parse_ollama_manifest(qwen4_model_path, mi, &merr));
+                if (mi.is_gguf && !mi.gguf_blob_path.empty()) {
+                    model = llama_model_load_from_file(mi.gguf_blob_path.c_str(), mparams);
+                } else {
+                    auto res = phollama::load_safetensors_model_native(qwen4_model_path, mparams, false, "none", "q4_k");
+                    model = res.model;
+                }
+            } else if (fmt == phollama::ModelFormat::SafeTensors) {
+                auto res = phollama::load_safetensors_model_native(qwen4_model_path, mparams, false, "none", "q4_k");
+                model = res.model;
+            } else {
+                model = llama_model_load_from_file(qwen4_model_path.c_str(), mparams);
+            }
             CHECK(model != nullptr);
             const llama_vocab* vocab = llama_model_get_vocab(model);
             const int32_t n_vocab = llama_vocab_n_tokens(vocab);
@@ -17247,6 +17286,7 @@ int main(int argc, char** argv) {
                 cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
                 cp.type_k = GGML_TYPE_F16;
                 cp.type_v = GGML_TYPE_F16;
+                cp.moe_cache_size = 0;
                 return llama_init_from_model(model, cp);
             };
             const llama_token prompt[8] = { 1, 2, 100, 200, 300, 400, 500, 600 };
@@ -17409,11 +17449,316 @@ int main(int argc, char** argv) {
                 llama_free(c_tree);
                 CHECK(commit_ok && ok_all);
             }
-            llama_model_free(model);
             std::cout << "  [Qwen4ExpVerifyTreeParity] PASS (min_cos=" << min_cos
                       << ", max_logit_diff=" << max_diff << ")\n";
+
+            // [Qwen4VkvLifecycleAndWholeContextRestore]
+            {
+                struct EnvGuard {
+                    const char* name;
+                    bool had;
+                    std::string val;
+                    explicit EnvGuard(const char* n) : name(n) {
+                        const char* cur = std::getenv(n);
+                        had = (cur != nullptr);
+                        if (had) val = cur;
+                    }
+                    ~EnvGuard() {
+                        if (had) ::setenv(name, val.c_str(), 1);
+                        else ::unsetenv(name);
+                    }
+                };
+                EnvGuard g_vkv("PHOLLAMA_KV_VIRTUAL");
+                EnvGuard g_hot("PHOLLAMA_KV_VIRTUAL_HOT_TOKENS");
+                ::setenv("PHOLLAMA_KV_VIRTUAL", "1", 1);
+                ::setenv("PHOLLAMA_KV_VIRTUAL_HOT_TOKENS", "128", 1);
+
+                // 1. v_trans == true (flash_attn disabled) must disable VKV cleanly.
+                {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx = 16384;
+                    cp.n_batch = 256;
+                    cp.n_ubatch = 256;
+                    cp.n_seq_max = 1;
+                    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                    cp.type_k = GGML_TYPE_F16;
+                    cp.type_v = GGML_TYPE_F16;
+                    cp.moe_cache_size = 0;
+                    llama_context* c_vt = llama_init_from_model(model, cp);
+                    CHECK(c_vt != nullptr);
+                    llama_kv_runtime_stats st{};
+                    CHECK(llama_get_kv_runtime_stats(c_vt, &st));
+                    CHECK(!st.vkv_enabled);
+                    llama_free(c_vt);
+                }
+
+                // 2. n_ubatch = 1536 > 1024 must succeed with VKV enabled.
+                {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx = 16384;
+                    cp.n_batch = 1536;
+                    cp.n_ubatch = 1536;
+                    cp.n_seq_max = 1;
+                    cp.kv_unified = true;
+                    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    cp.type_k = GGML_TYPE_Q8_0;
+                    cp.type_v = GGML_TYPE_Q8_0;
+                    cp.moe_cache_size = 0;
+                    llama_context* c_ub = llama_init_from_model(model, cp);
+                    CHECK(c_ub != nullptr);
+                    llama_kv_runtime_stats st{};
+                    CHECK(llama_get_kv_runtime_stats(c_ub, &st));
+                    CHECK(st.vkv_enabled);
+                    llama_batch_ext* b = llama_batch_ext_init(c_ub);
+                    for (int32_t i = 0; i < 1536; ++i) {
+                        const llama_token tok = static_cast<llama_token>(100 + (i % 500));
+                        const int32_t bi = llama_batch_ext_add_token(b, 0, tok);
+                        llama_pos pa[4] = { i, i, i, 0 };
+                        llama_batch_ext_set_pos(b, bi, pa);
+                        llama_batch_ext_set_output_logits(b, bi, i == 1535);
+                    }
+                    CHECK(llama_process(c_ub, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                    llama_batch_ext_free(b);
+                    llama_free(c_ub);
+                }
+
+                // 3-5. Real NvmeKvStore + VkvSessionManager: cold eviction (n_seq_max=2),
+                //      whole-context save/restore (dest_seq_id == -1) logits parity,
+                //      seq_keep(1), and seq_rm(-1, -1, -1).
+                {
+                    const std::string vdir = tmp_dir + "/qwen4_vkv_lifecycle";
+                    std::filesystem::create_directories(vdir);
+
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx = 32768;
+                    cp.n_batch = 512;
+                    cp.n_ubatch = 512;
+                    cp.n_seq_max = 2;
+                    cp.kv_unified = true;
+                    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    cp.type_k = GGML_TYPE_Q8_0;
+                    cp.type_v = GGML_TYPE_Q8_0;
+                    cp.moe_cache_size = 0;
+                    llama_context* c1 = llama_init_from_model(model, cp);
+                    CHECK(c1 != nullptr);
+                    llama_kv_runtime_stats st0{};
+                    CHECK(llama_get_kv_runtime_stats(c1, &st0));
+                    CHECK(st0.vkv_enabled);
+
+                    phollama::VkvStoreConfig vcfg;
+                    vcfg.dir = vdir;
+                    vcfg.model_fingerprint = 0x9E4A1001ULL;
+                    vcfg.max_bytes = 2048ULL << 20;
+                    vcfg.n_layers = static_cast<uint32_t>(std::max(1, llama_model_n_layer(model)));
+                    vcfg.n_head_kv = st0.vkv_n_head_kv;
+                    vcfg.head_dim_k = st0.vkv_head_dim_k;
+                    vcfg.head_dim_v = st0.vkv_head_dim_v;
+                    vcfg.block_tokens = st0.vkv_block_tokens;
+                    vcfg.idx_dim = st0.vkv_idx_dim;
+                    vcfg.quant = phollama::VkvQuantType::Q8_0;
+                    vcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+                    vcfg.hadamard_enabled = false;
+                    vcfg.persistent = false;
+                    vcfg.check_disk_guard = false;
+                    auto store = std::make_shared<phollama::NvmeKvStore>(vcfg);
+                    CHECK(store->open());
+
+                    phollama::VkvSessionManager::Config sm_cfg;
+                    sm_cfg.tracker_cfg.jaccard_threshold = 1.0f;
+                    sm_cfg.tracker_cfg.max_age_steps = 4u;
+                    sm_cfg.tracker_cfg.priority_top_k = 4u;
+                    sm_cfg.gpu_type_k = phollama::VkvGpuKvFormat::Q8_0;
+                    sm_cfg.gpu_type_v = phollama::VkvGpuKvFormat::Q8_0;
+                    sm_cfg.n_head_kv = vcfg.n_head_kv;
+                    sm_cfg.head_dim_k = vcfg.head_dim_k;
+                    sm_cfg.head_dim_v = vcfg.head_dim_v;
+                    sm_cfg.block_tokens = vcfg.block_tokens;
+                    sm_cfg.max_prefetch_workers = 2u;
+                    phollama::VkvSessionManager sm1(store, sm_cfg);
+
+                    uint32_t first_qsa_layer = UINT32_MAX;
+                    auto make_cbs = [&](phollama::VkvSessionManager* sm, uint32_t* out_first_layer) {
+                        llama_vkv_callbacks cbs{};
+                        cbs.append_cold_block = [](int32_t layer, llama_seq_id seq_id, llama_pos start_pos,
+                                                   uint32_t n_valid, const void* k_bytes, size_t k_nbytes,
+                                                   const void* v_bytes, size_t v_nbytes,
+                                                   const float* pooled_idx_f32, uint32_t idx_dim,
+                                                   uint64_t* out_phys_id, void* ud) -> bool {
+                            (void)idx_dim;
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (!m || !m->store() || layer < 0 || seq_id < 0) return false;
+                            return m->store()->append_block_raw(
+                                static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
+                                start_pos, n_valid, k_bytes, k_nbytes, v_bytes, v_nbytes,
+                                pooled_idx_f32, nullptr, nullptr, out_phys_id);
+                        };
+                        cbs.on_seed_ws_slot = [](int32_t layer, llama_seq_id seq_id,
+                                                 uint32_t slot, uint64_t phys_id,
+                                                 uint32_t max_ws_blocks, void* ud) {
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (!m || layer < 0 || seq_id < 0) return;
+                            m->seed_ws_slot(static_cast<uint32_t>(seq_id), static_cast<uint32_t>(layer),
+                                            slot, phys_id, max_ws_blocks);
+                        };
+                        cbs.score_and_fetch = [](int32_t layer, llama_seq_id seq_id, const float* q_idx_f32,
+                                                 uint32_t n_idx_heads, uint32_t n_tokens, uint32_t idx_dim,
+                                                 uint32_t demand_blocks, uint32_t max_ws_blocks,
+                                                 bool /*is_decode_single*/,
+                                                 uint32_t* out_active_slots, bool* out_reused,
+                                                 void* out_k_slot_bufs, size_t k_block_bytes,
+                                                 void* out_v_slot_bufs, size_t v_block_bytes,
+                                                 float* out_pooled_slot_bufs, uint32_t* out_delta_slot_indices,
+                                                 uint32_t* out_n_delta, void* ud) -> bool {
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (!m || layer < 0 || seq_id < 0) return false;
+                            return m->score_and_fetch_sync(
+                                static_cast<uint32_t>(layer), static_cast<uint32_t>(seq_id),
+                                q_idx_f32, n_idx_heads, n_tokens, idx_dim,
+                                demand_blocks, max_ws_blocks,
+                                out_active_slots, out_reused,
+                                out_k_slot_bufs, k_block_bytes,
+                                out_v_slot_bufs, v_block_bytes,
+                                out_pooled_slot_bufs, out_delta_slot_indices, out_n_delta);
+                        };
+                        cbs.on_seq_fork = [](llama_seq_id src, llama_seq_id dst, void* ud) {
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (m && src >= 0 && dst >= 0) {
+                                (void)m->fork_sequence(static_cast<uint32_t>(src), static_cast<uint32_t>(dst));
+                            }
+                        };
+                        cbs.on_seq_rm = [](llama_seq_id seq_id, llama_pos p0, llama_pos p1, void* ud) {
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (m) m->remove_sequence(seq_id, p0, p1);
+                        };
+                        cbs.on_seq_keep = [](llama_seq_id seq_id, void* ud) {
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (m) m->keep_only_sequence(seq_id);
+                        };
+                        cbs.on_clear = [](void* ud) {
+                            auto* m = static_cast<phollama::VkvSessionManager*>(ud);
+                            if (m) m->clear_live_sequences();
+                        };
+                        cbs.user_data = sm;
+                        (void)out_first_layer;
+                        return cbs;
+                    };
+                    llama_vkv_callbacks cbs1 = make_cbs(&sm1, &first_qsa_layer);
+                    llama_set_vkv_callbacks(c1, &cbs1);
+
+                    // Prefill seq 0 and seq 1 with 448 tokens each to trigger cold eviction (> 128 hot).
+                    constexpr int32_t kPrefill = 448;
+                    for (llama_seq_id s = 0; s < 2; ++s) {
+                        llama_batch_ext* b = llama_batch_ext_init(c1);
+                        for (int32_t i = 0; i < kPrefill; ++i) {
+                            const llama_token tok = static_cast<llama_token>(200 + s * 300 + (i % 197));
+                            const int32_t bi = llama_batch_ext_add_token(b, s, tok);
+                            llama_pos pa[4] = { i, i, i, 0 };
+                            llama_batch_ext_set_pos(b, bi, pa);
+                            llama_batch_ext_set_output_logits(b, bi, false);
+                        }
+                        CHECK(llama_process(c1, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                        llama_batch_ext_free(b);
+                    }
+                    llama_kv_runtime_stats st1{};
+                    CHECK(llama_get_kv_runtime_stats(c1, &st1));
+                    CHECK(st1.vkv_cold_blocks > 0u);
+                    CHECK(store->stats().active_bytes > 0u);
+                    for (uint32_t l = 0; l < vcfg.n_layers; ++l) {
+                        if (store->sequence_block_count(0u, l) > 0u) {
+                            first_qsa_layer = l;
+                            break;
+                        }
+                    }
+                    CHECK(first_qsa_layer != UINT32_MAX);
+                    CHECK(store->sequence_block_count(1u, first_qsa_layer) > 0u);
+
+                    // Save whole-context state BEFORE reference decode step.
+                    const size_t state_sz = llama_state_get_size(c1);
+                    CHECK(state_sz > 0u);
+                    std::vector<uint8_t> state_buf(state_sz);
+                    CHECK(llama_state_get_data(c1, state_buf.data(), state_buf.size()) == state_sz);
+
+                    auto eval_next_token = [&](llama_context* ctx, llama_seq_id s, llama_token tok, llama_pos pos,
+                                               std::vector<float>& out_logits) {
+                        llama_batch_ext* b = llama_batch_ext_init(ctx);
+                        const int32_t bi = llama_batch_ext_add_token(b, s, tok);
+                        llama_pos pa[4] = { pos, pos, pos, 0 };
+                        llama_batch_ext_set_pos(b, bi, pa);
+                        llama_batch_ext_set_output_logits(b, bi, true);
+                        CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+                        const float* lg = llama_get_logits_ith(ctx, bi);
+                        CHECK(lg != nullptr);
+                        out_logits.assign(lg, lg + n_vocab);
+                        llama_batch_ext_free(b);
+                    };
+
+                    std::vector<float> ref_lg[2], got_lg[2];
+                    eval_next_token(c1, 0, 777, kPrefill, ref_lg[0]);
+                    eval_next_token(c1, 1, 888, kPrefill, ref_lg[1]);
+
+                    // Snapshot seq 0 and seq 1 before restoring into c2 sharing store.
+                    phollama::VkvSnapshotHandle sn0 = sm1.create_snapshot(0u);
+                    phollama::VkvSnapshotHandle sn1 = sm1.create_snapshot(1u);
+                    CHECK(sn0.valid() && sn1.valid());
+
+                    // Verify whole-context restore into a fresh context (dest_seq_id == -1).
+                    llama_context* c2 = llama_init_from_model(model, cp);
+                    CHECK(c2 != nullptr);
+                    phollama::VkvSessionManager sm2(store, sm_cfg);
+                    CHECK(sm2.restore_snapshot(sn0, 0u));
+                    CHECK(sm2.restore_snapshot(sn1, 1u));
+                    llama_vkv_callbacks cbs2 = make_cbs(&sm2, nullptr);
+                    llama_set_vkv_callbacks(c2, &cbs2);
+                    CHECK(llama_state_set_data(c2, state_buf.data(), state_buf.size()) == state_sz);
+
+                    eval_next_token(c2, 0, 777, kPrefill, got_lg[0]);
+                    eval_next_token(c2, 1, 888, kPrefill, got_lg[1]);
+
+                    float min_vkv_cos = 1.0f;
+                    for (int s = 0; s < 2; ++s) {
+                        double dot = 0.0, na = 0.0, nb = 0.0;
+                        int32_t top_ref = 0, top_got = 0;
+                        for (int32_t i = 0; i < n_vocab; ++i) {
+                            const double a = ref_lg[s][static_cast<size_t>(i)];
+                            const double b = got_lg[s][static_cast<size_t>(i)];
+                            dot += a * b;
+                            na += a * a;
+                            nb += b * b;
+                            if (ref_lg[s][static_cast<size_t>(i)] > ref_lg[s][static_cast<size_t>(top_ref)]) top_ref = i;
+                            if (got_lg[s][static_cast<size_t>(i)] > got_lg[s][static_cast<size_t>(top_got)]) top_got = i;
+                        }
+                        const float cos_sim = static_cast<float>(dot / std::sqrt(na * nb));
+                        if (cos_sim < min_vkv_cos) min_vkv_cos = cos_sim;
+                        CHECK(cos_sim > 0.9999f);
+                        CHECK(top_ref == top_got);
+                    }
+                    llama_set_vkv_callbacks(c2, nullptr);
+                    llama_free(c2);
+                    sn0.reset();
+                    sn1.reset();
+
+                    // seq_keep(1) must drop seq 0 VKV while preserving seq 1.
+                    llama_memory_seq_keep(llama_get_memory(c1), 1);
+                    CHECK(store->sequence_block_count(0u, first_qsa_layer) == 0u);
+                    CHECK(store->sequence_block_count(1u, first_qsa_layer) > 0u);
+
+                    // seq_rm(-1, -1, -1) must succeed and release all active NVMe bytes.
+                    CHECK(llama_memory_seq_rm(llama_get_memory(c1), -1, -1, -1));
+                    CHECK(store->stats().active_bytes == 0u);
+
+                    llama_set_vkv_callbacks(c1, nullptr);
+                    llama_free(c1);
+                    sm1.shutdown_prefetch();
+                    sm2.shutdown_prefetch();
+                    store->close();
+                    std::cout << "  [Qwen4VkvLifecycleAndWholeContextRestore] PASS (min_cos=" << min_vkv_cos << ")\n";
+                }
+            }
+
+            llama_model_free(model);
         } else {
-            std::cout << "  [Qwen4ExpVerifyTreeParity] SKIP (Ora-2.6bpw not found)\n";
+            std::cout << "  [Qwen4ExpVerifyTreeParity] SKIP (Qwen4 model not found)\n";
+            std::cout << "  [Qwen4VkvLifecycleAndWholeContextRestore] SKIP (Qwen4 model not found)\n";
         }
     }
 #endif
@@ -17604,8 +17949,7 @@ int main(int argc, char** argv) {
 #if defined(PHOLLAMA_HAS_LLAMACPP)
     {
         ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-        const char* gname = gpu_dev ? ggml_backend_dev_name(gpu_dev) : nullptr;
-        if (gpu_dev != nullptr && gname != nullptr && std::strstr(gname, "MTL") != nullptr) {
+        if (gpu_dev != nullptr) {
             ggml_backend_t gpu_be = ggml_backend_dev_init(gpu_dev, nullptr);
             CHECK(gpu_be != nullptr);
 
@@ -17784,8 +18128,8 @@ int main(int argc, char** argv) {
 
             ggml_backend_free(gpu_be);
         } else {
-            std::cout << "  [MetalQ5KLmHeadNsg1Parity] SKIP (no Metal GPU)\n";
-            std::cout << "  [MetalMoe4PassAndHalfMmaParity] SKIP (no Metal GPU)\n";
+            std::cout << "  [MetalQ5KLmHeadNsg1Parity] SKIP (no GPU backend)\n";
+            std::cout << "  [MetalMoe4PassAndHalfMmaParity] SKIP (no GPU backend)\n";
         }
     }
 #endif
@@ -18226,6 +18570,77 @@ int main(int argc, char** argv) {
         auto opts0 = reg.default_load_options_copy();
         CHECK(!opts0.n_parallel_explicit);
         std::cout << "  [EngineConfigParallelPersistence] PASS\n";
+    }
+
+    // [UmaSmartDefaultsParallelKvReserve]
+    {
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        phollama::SmartLoadModelHints hints;
+        hints.has_moe_info = true;
+        hints.is_moe = true;
+        hints.moe_weight_bytes = 30ULL * kGiB;
+        hints.kv_q8_bytes_per_token = 20480ULL;
+        hints.avail_ram_bytes = 30ULL * kGiB;
+
+        size_t cache_mib[4] = {};
+        const uint32_t pars[4] = {1u, 2u, 4u, 8u};
+        for (size_t i = 0; i < 4; ++i) {
+            phollama::EngineLoadOptions lo;
+            lo.context_size = 32768u;
+            lo.n_parallel = pars[i];
+            lo.kv_virtual_mode = "off";
+            phollama::ExplicitEngineOptions ex;
+            ex.context_size = true;
+            ex.n_parallel = true;
+            (void)phollama::apply_smart_load_defaults(
+                lo, ex, phollama::ModelFormat::Gguf, false, 36ULL * kGiB, 32ULL * kGiB, "qwen4exp", hints);
+            cache_mib[i] = lo.moe_cache_mib;
+        }
+        // Baseline n_parallel=1 must match omitting explicit n_parallel.
+        {
+            phollama::EngineLoadOptions lo_base;
+            lo_base.context_size = 32768u;
+            lo_base.kv_virtual_mode = "off";
+            phollama::ExplicitEngineOptions ex_base;
+            ex_base.context_size = true;
+            (void)phollama::apply_smart_load_defaults(
+                lo_base, ex_base, phollama::ModelFormat::Gguf, false, 36ULL * kGiB, 32ULL * kGiB, "qwen4exp", hints);
+            CHECK(cache_mib[0] == lo_base.moe_cache_mib);
+        }
+        CHECK(cache_mib[0] >= cache_mib[1]);
+        CHECK(cache_mib[1] >= cache_mib[2]);
+        CHECK(cache_mib[2] >= cache_mib[3]);
+        CHECK(cache_mib[0] > cache_mib[3]);
+        std::cout << "  [UmaSmartDefaultsParallelKvReserve] PASS (p1=" << cache_mib[0]
+                  << " p2=" << cache_mib[1] << " p4=" << cache_mib[2]
+                  << " p8=" << cache_mib[3] << " MiB)\n";
+    }
+
+    // [TuiOverviewEightSlotsParity]
+    {
+        phollama::ServerTelemetrySnapshot snap;
+        snap.engine.model_name = "qwen4-35b-a3b";
+        snap.engine.n_slots = 8u;
+        snap.engine.active_slots = 8u;
+        snap.engine.slots.resize(8u);
+        for (uint32_t s = 0; s < 8u; ++s) {
+            auto& sl = snap.engine.slots[s];
+            sl.seq_id = static_cast<int32_t>(s);
+            sl.phase = phollama::SlotPhase::Decode;
+            sl.prompt_tokens = 1024u + s * 10u;
+            sl.generated_tokens = 64u + s;
+            sl.max_tokens = 256u;
+            sl.n_ctx_slot = 4096u;
+            sl.current_tok_per_sec = 12.5;
+        }
+        phollama::TuiState st;
+        phollama::ScreenBuffer buf(120, 40);
+        phollama::render_server_tui_frame(buf, snap, st);
+        const std::string text = buf.to_plain_text();
+        for (uint32_t s = 0; s < 8u; ++s) {
+            CHECK(text.find("#" + std::to_string(s)) != std::string::npos);
+        }
+        std::cout << "  [TuiOverviewEightSlotsParity] PASS\n";
     }
 
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
