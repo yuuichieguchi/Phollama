@@ -4,6 +4,7 @@
 #include "phollama/kv_disk_cache.hpp"
 #include "phollama/nvme_kv_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -629,5 +630,39 @@ private:
                                                     llama_batch_ext* l1_batch = nullptr) const;
 #endif
 };
+
+inline bool is_redundant_post_think_hybrid_prefix(const std::vector<uint32_t>& existing_tokens,
+                                                  const std::vector<uint32_t>& candidate_tokens,
+                                                  int32_t think_token_id) {
+    if (think_token_id < 0 || existing_tokens.size() < 8) return false;
+    if (candidate_tokens.size() <= existing_tokens.size()) return false;
+    if (candidate_tokens.size() - existing_tokens.size() > 6) return false;
+    if (candidate_tokens[existing_tokens.size()] != static_cast<uint32_t>(think_token_id)) return false;
+    return std::equal(existing_tokens.begin(), existing_tokens.end(), candidate_tokens.begin());
+}
+
+inline size_t select_hybrid_radix_victim_index(const std::vector<uint64_t>& entry_ids,
+                                               const std::vector<uint64_t>& last_used_ticks,
+                                               const std::vector<uint64_t>& protected_entry_ids) {
+    if (entry_ids.empty() || entry_ids.size() != last_used_ticks.size()) return 0;
+    bool have_unprotected = false;
+    size_t best_unprotected = 0;
+    size_t best_any = 0;
+    for (size_t i = 0; i < entry_ids.size(); ++i) {
+        if (last_used_ticks[i] < last_used_ticks[best_any]) {
+            best_any = i;
+        }
+        const bool is_prot =
+            std::find(protected_entry_ids.begin(), protected_entry_ids.end(), entry_ids[i]) !=
+            protected_entry_ids.end();
+        if (!is_prot) {
+            if (!have_unprotected || last_used_ticks[i] < last_used_ticks[best_unprotected]) {
+                best_unprotected = i;
+                have_unprotected = true;
+            }
+        }
+    }
+    return have_unprotected ? best_unprotected : best_any;
+}
 
 } // namespace phollama

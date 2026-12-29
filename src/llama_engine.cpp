@@ -3262,25 +3262,25 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         constexpr uint64_t k28GiB = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         constexpr uint64_t k36GiB = 36ULL * 1024ULL * 1024ULL * 1024ULL;
         constexpr size_t kMiB = 1024ULL * 1024ULL;
-        const size_t multi_slot_cap = (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 2u) : 4u;
+        const size_t multi_slot_cap = (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 3u) : 4u;
         const size_t multi_slot_budget =
-            (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 384ULL * kMiB) : (640ULL * kMiB);
+            (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 448ULL * kMiB) : (640ULL * kMiB);
         if (total_ram > 0 && total_ram < k28GiB) {
-            hybrid_radix_capacity_ = 4u;
-            hybrid_radix_max_bytes_ = 512ULL * kMiB;
+            hybrid_radix_capacity_ = (n_slots_ > 1u) ? std::min<size_t>(multi_slot_cap, 12u) : 4u;
+            hybrid_radix_max_bytes_ = (n_slots_ > 1u) ? (768ULL * kMiB) : (512ULL * kMiB);
         } else if (total_ram > 0 && total_ram <= k36GiB) {
-            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(multi_slot_cap, 4u), 8u);
+            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(multi_slot_cap, 4u), 16u);
             hybrid_radix_max_bytes_ = (n_slots_ > 1u)
-                ? std::max<size_t>(640ULL * kMiB, std::min<size_t>(1536ULL * kMiB, multi_slot_budget))
+                ? std::max<size_t>(640ULL * kMiB, std::min<size_t>(1920ULL * kMiB, multi_slot_budget))
                 : (640ULL * kMiB);
         } else {
             const size_t high_ram_cap = (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 3u) : 4u;
             const size_t base_cap = std::max<size_t>(opts_.radix_cache_sequences, high_ram_cap);
-            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(base_cap, 4u), 16u);
+            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(base_cap, 4u), 24u);
             const size_t high_ram_budget = (n_slots_ > 1u)
-                ? (static_cast<size_t>(n_slots_) * 512ULL * kMiB)
+                ? (static_cast<size_t>(n_slots_) * 768ULL * kMiB)
                 : (640ULL * kMiB);
-            const size_t ram_cap = (total_ram > 0) ? static_cast<size_t>(total_ram / 16ULL) : (2048ULL * kMiB);
+            const size_t ram_cap = (total_ram > 0) ? static_cast<size_t>(total_ram / 16ULL) : (3072ULL * kMiB);
             hybrid_radix_max_bytes_ = (n_slots_ > 1u)
                 ? std::max<size_t>(640ULL * kMiB, std::min<size_t>(ram_cap, high_ram_budget))
                 : (640ULL * kMiB);
@@ -7543,9 +7543,10 @@ void LlamaEngine::scheduler_loop() const {
             return;
         }
         for (auto& e : hybrid_radix_entries_) {
-            if (e.tokens == tokens) {
+            if (e.tokens == tokens ||
+                is_redundant_post_think_hybrid_prefix(e.tokens, tokens, think_token_id_)) {
                 e.last_used_tick = ++radix_tick_;
-                if (!e.has_dflash_state && has_dflash_state && !dflash_blob.empty()) {
+                if (e.tokens == tokens && !e.has_dflash_state && has_dflash_state && !dflash_blob.empty()) {
                     e.dflash_blob = std::move(dflash_blob);
                     e.dflash_kv_min_pos = dflash_kv_min_pos;
                     e.has_dflash_state = true;
@@ -7561,15 +7562,41 @@ void LlamaEngine::scheduler_loop() const {
             }
             return tot;
         };
+        std::vector<uint64_t> protected_ids;
+        if (!hybrid_radix_entries_.empty() &&
+            (hybrid_radix_entries_.size() >= hybrid_radix_capacity_ ||
+             calc_total_bytes() + new_bytes > hybrid_radix_max_bytes_)) {
+            std::vector<std::shared_ptr<ActiveRequest>> queued_reqs;
+            {
+                std::lock_guard<std::mutex> qlk(sched_mutex_);
+                queued_reqs.assign(pending_queue_.begin(), pending_queue_.end());
+            }
+            for (const auto& qreq : queued_reqs) {
+                if (!qreq || qreq->prompt.size() < 8) continue;
+                size_t best_lcp = 0;
+                uint64_t best_eid = 0;
+                for (const auto& he : hybrid_radix_entries_) {
+                    if (he.tokens.size() >= qreq->prompt.size() || he.tokens.size() <= best_lcp) continue;
+                    if (longest_common_prefix(he.tokens, qreq->prompt) == he.tokens.size()) {
+                        best_lcp = he.tokens.size();
+                        best_eid = he.entry_id;
+                    }
+                }
+                if (best_eid != 0) protected_ids.push_back(best_eid);
+            }
+        }
         while (!hybrid_radix_entries_.empty() &&
                (hybrid_radix_entries_.size() >= hybrid_radix_capacity_ ||
                 calc_total_bytes() + new_bytes > hybrid_radix_max_bytes_)) {
-            size_t victim = 0;
-            for (size_t i = 1; i < hybrid_radix_entries_.size(); ++i) {
-                if (hybrid_radix_entries_[i].last_used_tick < hybrid_radix_entries_[victim].last_used_tick) {
-                    victim = i;
-                }
+            std::vector<uint64_t> eids;
+            std::vector<uint64_t> eticks;
+            eids.reserve(hybrid_radix_entries_.size());
+            eticks.reserve(hybrid_radix_entries_.size());
+            for (const auto& he : hybrid_radix_entries_) {
+                eids.push_back(he.entry_id);
+                eticks.push_back(he.last_used_tick);
             }
+            const size_t victim = select_hybrid_radix_victim_index(eids, eticks, protected_ids);
             hybrid_radix_entries_.erase(hybrid_radix_entries_.begin() + static_cast<ptrdiff_t>(victim));
         }
 
@@ -7598,7 +7625,8 @@ void LlamaEngine::scheduler_loop() const {
         if (!supports_partial_seq_rm_ && hybrid_radix_capacity_ > 0 && tokens.size() >= 8) {
             bool already = false;
             for (auto& entry : hybrid_radix_entries_) {
-                if (entry.tokens == tokens) {
+                if (entry.tokens == tokens ||
+                    is_redundant_post_think_hybrid_prefix(entry.tokens, tokens, think_token_id_)) {
                     entry.last_used_tick = ++radix_tick_;
                     already = true;
                     break;

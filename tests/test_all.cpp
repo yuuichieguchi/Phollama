@@ -18741,6 +18741,48 @@ int main(int argc, char** argv) {
         std::cout << "  [TuiOverviewEightSlotsParity] PASS\n";
     }
 
+    // [HybridRadixMultiSeqEvictionProtection]
+    {
+        const int32_t kThinkTid = 248068;
+        const std::vector<uint32_t> base = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        std::vector<uint32_t> think_nl = base;
+        think_nl.push_back(static_cast<uint32_t>(kThinkTid));
+        think_nl.push_back(198u);
+        std::vector<uint32_t> think_empty_closed = base;
+        think_empty_closed.push_back(static_cast<uint32_t>(kThinkTid));
+        think_empty_closed.push_back(271u);
+        think_empty_closed.push_back(248069u);
+        think_empty_closed.push_back(271u);
+        CHECK(phollama::is_redundant_post_think_hybrid_prefix(base, think_nl, kThinkTid));
+        CHECK(phollama::is_redundant_post_think_hybrid_prefix(base, think_empty_closed, kThinkTid));
+
+        std::vector<uint32_t> long_cont = think_nl;
+        for (uint32_t i = 0; i < 6; ++i) long_cont.push_back(50u + i);
+        CHECK(!phollama::is_redundant_post_think_hybrid_prefix(base, long_cont, kThinkTid));
+
+        std::vector<uint32_t> non_think = base;
+        non_think.push_back(999u);
+        non_think.push_back(198u);
+        CHECK(!phollama::is_redundant_post_think_hybrid_prefix(base, non_think, kThinkTid));
+        CHECK(!phollama::is_redundant_post_think_hybrid_prefix(base, think_nl, -1));
+        CHECK(!phollama::is_redundant_post_think_hybrid_prefix({1, 2, 3}, {1, 2, 3, static_cast<uint32_t>(kThinkTid)}, kThinkTid));
+
+        // Staggered batch=2, batch=4, batch=8 eviction traces: oldest pinned sibling must survive.
+        for (size_t batch : {size_t(2), size_t(4), size_t(8)}) {
+            std::vector<uint64_t> ids, ticks;
+            for (size_t i = 0; i < batch; ++i) {
+                ids.push_back(100u + i);
+                ticks.push_back(10u + i);
+            }
+            const std::vector<uint64_t> pinned = {100u};
+            const size_t victim = phollama::select_hybrid_radix_victim_index(ids, ticks, pinned);
+            CHECK(victim == 1u);
+            // When every entry is pinned, fallback is deterministic global LRU (index 0).
+            CHECK(phollama::select_hybrid_radix_victim_index(ids, ticks, ids) == 0u);
+        }
+        std::cout << "  [HybridRadixMultiSeqEvictionProtection] PASS\n";
+    }
+
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
 
