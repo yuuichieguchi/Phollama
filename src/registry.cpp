@@ -48,7 +48,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     ExplicitEngineOptions eo;
     eo.context_size = (base_opts.context_size != def.context_size);
     eo.n_batch = (base_opts.n_batch != def.n_batch);
-    eo.n_parallel = (base_opts.n_parallel != def.n_parallel);
+    eo.n_parallel = base_opts.n_parallel_explicit || (base_opts.n_parallel != def.n_parallel);
     eo.cache_type_k = (base_opts.cache_type_k != def.cache_type_k);
     eo.cache_type_v = (base_opts.cache_type_v != def.cache_type_v);
     eo.moe_quant = (base_opts.moe_quant != def.moe_quant);
@@ -629,7 +629,8 @@ std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
     const std::string& kv_virtual_quant,
     uint32_t kv_virtual_hot_tokens,
     size_t kv_virtual_max_mib,
-    const std::string& kv_virtual_dir) {
+    const std::string& kv_virtual_dir,
+    uint32_t n_parallel) {
     // Lock ordering invariant: always lock load_mutex_ before mutex_ (matches acquire()).
     std::lock_guard<std::mutex> load_lock(load_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -639,6 +640,13 @@ std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
     default_opts_.kv_virtual_hot_tokens = kv_virtual_hot_tokens;
     default_opts_.kv_virtual_max_mib = kv_virtual_max_mib;
     default_opts_.kv_virtual_dir = kv_virtual_dir;
+    if (n_parallel == 0u) {
+        default_opts_.n_parallel = 4u;
+        default_opts_.n_parallel_explicit = false;
+    } else {
+        default_opts_.n_parallel = n_parallel;
+        default_opts_.n_parallel_explicit = true;
+    }
 
     std::vector<std::string> unloaded;
     for (auto& e : entries_) {

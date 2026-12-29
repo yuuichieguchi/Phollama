@@ -18196,6 +18196,38 @@ int main(int argc, char** argv) {
         std::cout << "  [UnigramUgmAndHarmony] PASS\n";
     }
 
+    // [EngineConfigParallelPersistence] Verify AppStorageConfig::n_parallel round-trip
+    // and ModelRegistry preserving explicit n_parallel = 4 against smart defaults.
+    {
+        const std::string cfg_path = tmp_dir + "/phollama_test_parallel_cfg.json";
+        const char* prev_cfg = std::getenv("PHOLLAMA_CONFIG_PATH");
+        std::string saved_cfg = prev_cfg ? prev_cfg : "";
+        ::setenv("PHOLLAMA_CONFIG_PATH", cfg_path.c_str(), 1);
+        phollama::AppStorageConfig sc;
+        sc.context_size = 262144;
+        sc.kv_virtual_mode = "on";
+        sc.kv_virtual_quant = "hq4_0";
+        sc.n_parallel = 4;
+        std::string serr;
+        CHECK(phollama::save_app_storage_config(sc, &serr));
+        bool found = false;
+        const phollama::AppStorageConfig loaded = phollama::load_app_storage_config(&found);
+        CHECK(found);
+        CHECK(loaded.n_parallel == 4u);
+        CHECK(loaded.context_size == 262144u);
+        if (prev_cfg) ::setenv("PHOLLAMA_CONFIG_PATH", saved_cfg.c_str(), 1);
+        else ::unsetenv("PHOLLAMA_CONFIG_PATH");
+
+        phollama::ModelRegistry reg;
+        (void)reg.update_engine_config_and_unload(262144u, "on", "hq4_0", 512u, 16384u, "", 4u);
+        auto opts4 = reg.default_load_options_copy();
+        CHECK(opts4.n_parallel == 4u && opts4.n_parallel_explicit);
+        (void)reg.update_engine_config_and_unload(262144u, "on", "hq4_0", 512u, 16384u, "", 0u);
+        auto opts0 = reg.default_load_options_copy();
+        CHECK(!opts0.n_parallel_explicit);
+        std::cout << "  [EngineConfigParallelPersistence] PASS\n";
+    }
+
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
 

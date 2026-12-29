@@ -387,6 +387,7 @@ struct EngineLoadOptions {
     bool use_mmap = true;
     bool verbose = false;
     uint32_t n_parallel = 4;         // Concurrent continuous-batching slots for LlamaEngine
+    bool n_parallel_explicit = false; // True when n_parallel was explicitly requested via CLI or Engine Config
     std::string model_alias;
 
     // Cross-Slot Radix Prefix KV Cache & KV Cache Quantization

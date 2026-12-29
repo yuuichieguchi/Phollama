@@ -495,3 +495,92 @@ These NVMe-VKV A/B measurements are separate from the cold 3-turn chat release g
 - **Stage 2 (GCP Linux CUDA)**: `g2-standard-16` (`us-west1-a`, `16` vCPU / `8` physical cores Intel Xeon @ 2.20 GHz with AVX2+FMA+AVX-512, `62 GiB` RAM, Ubuntu 22.04 kernel `6.8.0-1077-gcp`), NVIDIA L4 (`23,034 MiB` VRAM, driver `580.196.07`, CUDA `12.9.41`, `sm_89`), 375 GB Local NVMe SSD (`ext4` on `/mnt/nvme`), `liburing 2.1-2build1`, `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q2_K_XL`, `gpu_layers=all`), `--ctx-size 262144 --batch-size 512 --parallel 1 --no-mtp --no-spec-ngram --no-local-tools --no-web-tools --no-mcp --kv-virtual on --kv-virtual-quant hq4_0 --kv-virtual-dir /mnt/nvme/vkv`. Build `Phollama v0.19.4` (worktree branch `perf/vkv-async-prefetch`).
 - **Stage 1 (macOS Metal)**: `Apple M1 Pro 32GB Unified Memory + External USB SSD (/Volumes/SP_SSD_1TB) + Local NVMe cache` (`~/.cache/phollama/vkv`), `Qwen4-35B-A3B` (`qwen4:35b-a3b` manifest, `--fast --moe-quant q2_k`, `--ctx-size 262144 --batch-size 512 --parallel 1 --no-mtp --no-spec-ngram --no-local-tools --no-web-tools --no-mcp --kv-virtual on --kv-virtual-quant hq4_0`).
 - **Unit & formal tests**: `./build/test_nvme_vkv` (`ALL PASS` on both macOS and Linux, including `VkvAsyncPrefetchModelCheck` 820 BFS states, `VkvAsyncPrefetchParity`, `VkvAsyncPrefetchLifecycleRaces`, and `VkvAsyncPrefetchConcurrentAppend`) and `./build/test_all` (`ALL PHOLLAMA TESTS PASSED!`).
+
+## 8. Multi-Sequence NVMe-VKV Async Decode Prefetch (`batch=1/2/4`, Desktop App, `g2-standard-32`, and `g2-standard-16` Zero-Regression Gate)
+
+### Conclusion
+
+Extending NVMe-VKV asynchronous decode prefetch to multi-sequence execution (`--parallel 2/4/...`) with disjoint per-sequence Region A slabs, 4D `vkv_q_cap_groups`, dynamic staggered refresh phases, multi-worker `VkvPrefetchWorker`, physical-core detection (`vkv_detect_physical_cores`), persistent thread-local sliding-window Linux `io_uring` (`QD=64`), batched `score_qsa_index_multi_layer`, and multi-slot `HybridRadix` capacity scaling delivers large aggregate throughput and ITL p95 improvements across both Apple Silicon Desktop and GCP NVIDIA L4, while beating `v0.19.5` on every single `batch=1` turn in a direct same-VM head-to-head comparison on `g2-standard-16`:
+
+- **Apple M1 Pro 32GB `PhollamaDesktop.app` (`serve --desktop`, final binary, `finish=stop`, `Swap +0.0 MiB`)**:
+  - `batch=1` (`41.4K`, 2-turn CoW): Turn 1 `22.88` to **`27.74 tok/s` (`+21.2%`)**, p95 `73.82` to **`62.62 ms` (`-15.2%`)**, `8/8`; Turn 2 `23.02` to **`28.53 tok/s` (`+23.9%`)**, p95 `76.02` to **`38.01 ms` (`-50.0%`)**, `16/16`, `avg_wait_ms = 0.00 ms`.
+  - `batch=2` (`23.7K x 2`, 2/2 cache hits): `33.34` to **`42.19 tok/s` (`+26.5%`)**, p95 `93.66` to **`71.87 ms` (`-23.3%`)**, `12/12`, `leaked = 0`, `avg_wait_ms = 0.00 ms`, `workers = 2`.
+  - `batch=4` (`16K x 4`, 4/4 cache hits): `44.96` to **`54.66 tok/s` (`+21.6%`)**, p95 `119.30` to **`99.22 ms` (`-16.8%`)**, `>80 ms` spikes `195` to `24` per stream (`-88%`), `24/24` exact verbatim on `=1` (`23/24` on `=0`, `S2-KEY-06` lowercase `SILVER-ORIOle-8743`), `leaked = 0`, `avg_wait_ms = 0.00 ms`, `workers = 3`.
+- **GCP `g2-standard-32` (`1x NVIDIA L4 24 GiB`, `32` vCPU / `16` physical cores, `125 GiB` RAM, `1x 375 GiB` Local NVMe `ext4`, `O_DIRECT` + `io_uring QD=64`)**:
+  - `fio` `4K randread`: `QD=16` `101k IOPS / 395 MiB/s` to **`QD=64` `180k IOPS / 703 MiB/s` (`+78%`)**.
+  - `batch=2` (`246.9K x 2 = 494K` independent context, `j=1.0`, 2/2 cache hits): Turn 1 `27.69` to **`62.54 tok/s` (`2.26x`)**, p95 `206.76` to **`39.89 ms` (`-80.7%`)**, `16/16`; Turn 2 `31.27` to **`68.69 tok/s` (`2.20x`)**, p95 `128.58` to **`33.73 ms` (`-73.8%`)**, `32/32`, `leaked = 0`, `avg_wait_ms = 0.02 ms`, `VRAM = 15,528 MiB`, `Swap +0.0 MiB`.
+  - `batch=4` (`247.0K x 4 = 988K` independent context, `j=1.0`, 4/4 cache hits): Turn 1 `32.83` to **`87.10 tok/s` (`2.65x`)**, p95 `231.30` to **`52.30 ms` (`-77.4%`)**, `32/32`; Turn 2 `31.84` to **`87.02 tok/s` (`2.73x`)**, p95 `162.65` to **`49.39 ms` (`-69.6%`)**, `>80 ms` spikes `927` to `1..2` per stream (`-99.8%`), `64/64`, `leaked = 0`, `avg_wait_ms = 0.03 ms`, `workers = 3`, `VRAM = 15,982 MiB`, `Swap +0.0 MiB`.
+- **GCP `g2-standard-16` Mandatory Zero-Regression Gate (same-VM, same-compiler CUDA 12.9 / GCC 11 head-to-head vs. `v0.19.5` `26b0cd8`)**:
+  - `16K` `[profile]`: `v0.19.5` `47.25 tok/s` (`21.15 ms/st`) vs. branch **`47.25 tok/s` (`21.16 ms/st`, `0.0%`)**, `avg_bg_ms` `15.98` to **`10.28 ms` (`-35.7%`)**.
+  - `252K` `j=1.0` & `j=0.85` (6 turns total, all `finish=stop`, 100% verbatim passkeys): branch beat `v0.19.5` on **6/6 turns** for both decode `tok/s` (`+2.1%` to `+6.9%`) and ITL p95 (`-0.7%` to `-28.1%`), reducing `avg_bg_ms` by **`-31.0%` to `-31.9%`** and `avg_wait_ms` by **`-96.7%` to `-98.4%`**.
+
+These NVMe-VKV measurements are separate from the cold 3-turn chat release gate protocol.
+
+### Data
+
+#### Stage 1: Apple M1 Pro 32GB `PhollamaDesktop.app` (`serve --desktop`, primary macOS surface)
+
+| Run / Turn | `batch` | Mode (`=0`/`=1`) | Prompt Tokens (Cached) | Decode (`tok/s`, agg / per-stream) | Delta vs `=0` | ITL `p50 / p95 / p99` (ms) | `>80` ms | GPU KV | NVMe KV | Passkeys / Leaked | `finish` | `[vkv-async-prof]` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 41.4K Turn 1 (Set A) | `1` | `=0` | `42,088` (`0`) | `22.88` | baseline | `35.88 / 73.82 / 93.90` | `8` | `100.94 MiB` | `428.42 MiB` | `8/8` / `0` | `stop` | N/A |
+| 41.4K Turn 1 (Set A) | `1` | `=1` | `42,088` (`0`) | **`27.74`** | **`+21.2%`** | `35.08 / 62.62 / 89.48` | `5` | `100.94 MiB` | `428.42 MiB` | `8/8` / `0` | `stop` | `220/220/218, bg=32.14 ms, wait=0.00 ms, w=1` |
+| 41.4K Turn 2 (16 alt) | `1` | `=0` | `42,349` (`42,088`) | `23.02` | baseline | `35.22 / 76.02 / 93.48` | `19` | `100.94 MiB` | `428.42 MiB` | `16/16` / `0` | `stop` | N/A |
+| 41.4K Turn 2 (16 alt) | `1` | `=1` | `42,349` (`42,088`) | **`28.53`** | **`+23.9%`** | `34.79 / 38.01 / 65.59` | `3` | `100.94 MiB` | `428.42 MiB` | `16/16` / `0` | `stop` | (shared process total above) |
+| 23.7K x 2 (Set A) | `2` | `=0` | `23,738..23,776` (`2/2` hit) | `33.34` (`16.63..16.80`) | baseline | `62.28 / 93.66 / 131.40` | `26/26` | `191.25 MiB` | `475.24 MiB` | `12/12` / `0` | `stop` | N/A |
+| 23.7K x 2 (Set A) | `2` | `=1` | `23,738..23,776` (`2/2` hit) | **`42.19`** (`21.30..21.43`) | **`+26.5%`** | `44.81 / 71.87 / 104.39` | `6/5` | `191.25 MiB` | `475.24 MiB` | `12/12` / `0` | `stop` | `142/142/138, bg=21.67 ms, wait=0.00 ms, w=2` |
+| 16K x 4 (Set A) | `4` | `=0` | `15,902..15,965` (`4/4` hit) | `44.96` (`11.26..11.46`) | baseline | `88.24 / 119.30 / 176.99` | `194..195` | `371.88 MiB` | `634.60 MiB` | `23/24`* / `0` | `stop` | N/A |
+| 16K x 4 (Set A) | `4` | `=1` | `15,902..15,965` (`4/4` hit) | **`54.66`** (`13.61..13.83`) | **`+21.6%`** | `71.74 / 99.22 / 140.79` | `23..24` | `371.88 MiB` | `634.60 MiB` | **`24/24`** / `0` | `stop` | `286/286/278, bg=15.09 ms, wait=0.00 ms, w=3` |
+
+- `*` On `batch=4` `async=0`, `S2-KEY-06` output was `SILVER-ORIOle-8743` (expected `SILVER-ORIOLE-8743`, lowercase typo). On `async=1`, all `24/24` matched verbatim.
+- `PhollamaDesktop.app` `--smoke-test` passed (`health=200 setup=200 engine_cfg=200 ui=200`); live `serve --desktop` confirmed `is_desktop: true`, `POST /v1/engine/config` (`n_parallel: 2 -> 0`, `persist: false`), and `id="nParallelSelect"` in `/` HTML. `Swap +0.0 MiB` and zero leftover `vkv_*` files across all runs.
+
+#### Stage 2: GCP `g2-standard-32` (`1x NVIDIA L4 24 GiB`, `32` vCPU / `16` physical cores, `125 GiB` RAM, `1x 375 GiB` Local NVMe `ext4`)
+
+| Run / Turn | `batch` | `jaccard` | Mode (`=0`/`=1`) | Per-Stream Tokens (Cache) | Agg Decode (`tok/s`) | Speedup vs `=0` | Avg / Worst `p95` (ms) | `>80` ms / stream | GPU KV | NVMe KV | Peak VRAM | Passkeys / Leaked | `finish` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Smoke 16K x 4 | `4` | `1.0` | `=1` | `15,988..16,053` (`4/4` hit) | **`103.17`** | N/A | **`41.48 / 41.55`** | `1..3` | `371.88 MiB` | `~635 MiB` | `15,914 MiB` | `32/32` / `0` | `stop` |
+| 243.9K Turn 1 (Set A) | `1` | `1.0` | `=1` | `243,869` (`0`) | **`45.37`** | N/A | **`30.92 / 30.92`** | `1` | `100.94 MiB` | `2,468.52 MiB` | `15,328 MiB` | `8/8` / `0` | `stop` |
+| 243.9K Turn 2 (16 alt) | `1` | `1.0` | `=1` | `244,130` (`243,869`) | **`44.93`** | N/A | **`29.81 / 29.81`** | `1` | `100.94 MiB` | `2,468.52 MiB` | `15,328 MiB` | `16/16` / `0` | `stop` |
+| 246.5K x 2 Turn 1 (Set A) | `2` | `1.0` | `=0` | `246,464..246,546` (`2/2` hit) | `27.69` | baseline | `206.76 / 216.90` | `114..227` | `191.25 MiB` | `4,999.16 MiB` | `15,576 MiB` | `16/16` / `0` | `stop` |
+| 246.5K x 2 Turn 1 (Set A) | `2` | `1.0` | `=1` | `246,464..246,546` (`2/2` hit) | **`62.54`** | **`2.26x`** | **`39.89 / 40.27`** (`-80.7%`) | `1` | `191.25 MiB` | `4,999.04 MiB` | `15,528 MiB` | `16/16` / `0` | `stop` |
+| 246.8K x 2 Turn 2 (16 alt) | `2` | `1.0` | `=0` | `246,794..246,876` (`2/2` hit) | `31.27` | baseline | `128.58 / 128.59` | `430..434` | `191.25 MiB` | `4,999.16 MiB` | `15,576 MiB` | `32/32` / `0` | `stop` |
+| 246.8K x 2 Turn 2 (16 alt) | `2` | `1.0` | `=1` | `246,794..246,876` (`2/2` hit) | **`68.69`** | **`2.20x`** | **`33.73 / 33.74`** (`-73.8%`) | `1` | `191.25 MiB` | `4,999.04 MiB` | `15,528 MiB` | `32/32` / `0` | `stop` |
+| 246.5K x 2 Turn 1 (Set A) | `2` | `0.85` | `=1` | `246,463..246,546` (`2/2` hit) | **`63.54`** | N/A | **`38.84 / 39.44`** | `1` | `191.25 MiB` | `4,995.96 MiB` | `15,528 MiB` | `16/16` / `0` | `stop` |
+| 246.8K x 2 Turn 2 (16 alt) | `2` | `0.85` | `=1` | `246,793..246,876` (`2/2` hit) | **`63.71`** | N/A | **`35.80 / 36.03`** | `1` | `191.25 MiB` | `4,995.96 MiB` | `15,528 MiB` | `32/32` / `0` | `stop` |
+| 246.6K x 4 Turn 1 (Set A) | `4` | `1.0` | `=0` | `246,464..246,702` (`4/4` hit) | `32.83` | baseline | `231.30 / 231.50` | `478..493` | `371.88 MiB` | `10,002.20 MiB` | `16,018 MiB` | `32/32` / `0` | `stop` |
+| 246.6K x 4 Turn 1 (Set A) | `4` | `1.0` | `=1` | `246,464..246,703` (`4/4` hit) | **`87.10`** | **`2.65x`** | **`52.30 / 52.88`** (`-77.4%`) | `1..4` | `371.88 MiB` | `9,999.89 MiB` | `15,982 MiB` | `32/32` / `0` | `stop` |
+| 247.0K x 4 Turn 2 (16 alt) | `4` | `1.0` | `=0` | `246,794..247,034` (`4/4` hit) | `31.84` | baseline | `162.65 / 163.03` | `925..931` | `371.88 MiB` | `10,002.20 MiB` | `16,018 MiB` | `64/64` / `0` | `stop` |
+| 247.0K x 4 Turn 2 (16 alt) | `4` | `1.0` | `=1` | `246,794..247,035` (`4/4` hit) | **`87.02`** | **`2.73x`** | **`49.39 / 49.64`** (`-69.6%`) | `1..2` | `371.88 MiB` | `9,999.89 MiB` | `15,982 MiB` | `64/64` / `0` | `stop` |
+
+- **`g2-standard-32` `[vkv-async-prof]`**:
+  - `batch=1` (`243.9K`, `j=1.0`): `submitted=256 staged=256 committed=254 cancelled=0 stale_discarded=1 failed=0 avg_bg_ms=35.76 avg_wait_ms=0.01 workers=1`.
+  - `batch=2` (`494K`, `j=1.0`): `submitted=755 staged=755 committed=749 cancelled=0 stale_discarded=4 failed=0 avg_bg_ms=38.09 avg_wait_ms=0.02 workers=2`.
+  - `batch=2` (`494K`, `j=0.85`): `submitted=807 staged=807 committed=801 cancelled=0 stale_discarded=4 failed=0 avg_bg_ms=39.22 avg_wait_ms=0.01 workers=2`.
+  - `batch=4` (`988K`, `j=1.0`): `submitted=1673 staged=1673 committed=1661 cancelled=0 stale_discarded=8 failed=0 avg_bg_ms=37.26 avg_wait_ms=0.03 workers=3`.
+- **`g2-standard-32` `fio` (`io_uring`, `direct=1`, 1 GiB file on `/mnt/nvme` `ext4`)**:
+  - `4k qd=16 nj=1`: `101k IOPS`, `395 MiB/s` (`clat avg=153.94 us`)
+  - `4k qd=64 nj=1`: **`180k IOPS`, `703 MiB/s`** (`clat avg=351.71 us`, `+78%` vs `QD=16`)
+  - `64k qd=16 nj=1`: `11.3k IOPS`, `703 MiB/s`; `64k qd=64 nj=1`: `11.2k IOPS`, `703 MiB/s` (GCP single-Local-SSD bandwidth cap)
+- `O_DIRECT` verified via `/proc/<pid>/fdinfo` (`flags=0140002`, `o_direct=True`), `Swap +0.0 MiB`, peak RSS `15,778.7 MiB`, zero leftover `vkv_*` files after `SIGTERM`.
+
+#### Stage 3: GCP `g2-standard-16` Same-VM Zero-Regression Gate (`v0.19.5` vs. `perf/vkv-batch-async-prefetch`)
+
+| Workload (`batch=1`, `async=1`, `finish=stop`) | Prompt Tokens | `v0.19.5` (`tok/s` / p95 ms) | This Branch (`tok/s` / p95 ms) | Delta (`tok/s` / p95) | Passkeys | `avg_bg_ms` (`v0.19.5` -> branch) | `avg_wait_ms` (`v0.19.5` -> branch) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 16K Smoke (`[profile]`) | `16,030` | `47.25` (`21.15 ms/st`) | **`47.25`** (`21.16 ms/st`) | `0.0%` / `+0.01 ms` | `8/8` | `15.98` -> **`10.28 ms`** (`-35.7%`) | `0.00` -> `0.00 ms` |
+| 252K `j=1.0` Turn 1 (Set A) | `252,194` | `44.32` / `30.86` | **`45.27`** / **`29.47`** | **`+2.1%` / `-4.5%`** | `8/8` | `56.49` -> **`38.49 ms`** (`-31.9%`) | `0.90` -> **`0.03 ms`** (`-96.7%`) |
+| 252K `j=1.0` Turn 2 (16 alt) | `252,455` | `42.43` / `25.17` | **`45.00`** / **`24.99`** | **`+6.1%` / `-0.7%`** | `16/16` | (shared process total above) | (shared process total above) |
+| 255K `j=0.85` Turn 1 (cold) | `254,905` | `41.37` / `44.87` | **`44.22`** / **`32.28`** | **`+6.9%` / `-28.1%`** | N/A (`stop`) | `60.13` -> **`41.47 ms`** (`-31.0%`) | `2.43` -> **`0.04 ms`** (`-98.4%`) |
+| 255K `j=0.85` Turn 2 (Set A) | `255,315` | `42.11` / `25.19` | **`44.81`** / **`24.84`** | **`+6.4%` / `-1.4%`** | `8/8` | (shared process total above) | (shared process total above) |
+| 255K `j=0.85` Turn 3 (Set B) | `255,536` | `43.89` / `31.88` | **`45.05`** / **`27.15`** | **`+2.6%` / `-14.8%`** | `8/8` | (shared process total above) | (shared process total above) |
+| 255K `j=0.85` Turn 4 (16 alt) | `255,796` | `44.10` / `27.11` | **`45.26`** / **`25.02`** | **`+2.6%` / `-7.7%`** | `16/16` | (shared process total above) | (shared process total above) |
+
+- Both `v0.19.5` (`26b0cd8`) and `perf/vkv-batch-async-prefetch` were built with identical Ubuntu 22.04 GCC 11.4.0, CUDA 12.9.86 (`sm_89`), and static `liburing 2.1-2build1`, and run back-to-back on the same `g2-standard-16` VM (`asia-northeast1-a`, `1x NVIDIA L4 24 GiB`, `16` vCPU / `8` physical cores, `62 GiB` RAM, `1x 375 GiB` Local NVMe `ext4` on `/mnt/nvme`).
+- GPU KV remained constant at `100.94 MiB`, peak VRAM `15,308 MiB`, `O_DIRECT` verified (`flags=0140002`, `o_direct=True`), `Swap +0.0 MiB`, and zero leftover `vkv_*` files after `SIGTERM`.
+
+### Environment & Verification
+
+- **Stage 1 (macOS Metal, Desktop App)**: `Apple M1 Pro 32GB Unified Memory + External USB SSD (/Volumes/SP_SSD_1TB) + Local NVMe cache` (`~/.cache/phollama/vkv`), `PhollamaDesktop.app/Contents/MacOS/Phollama serve --desktop`, `qwen4:35b-a3b` (`--fast --moe-quant q2_k --ctx-size 262144 --batch-size 512 --kv-virtual on --kv-virtual-quant hq4_0 --no-mtp --no-spec-ngram --no-local-tools --no-web-tools --no-mcp`).
+- **Stage 2 (GCP Linux CUDA)**: `g2-standard-32` (`asia-northeast1-a`, `1x NVIDIA L4 23,034 MiB`, driver `580.196.07`, CUDA `12.9.86`, `32` vCPU / `16` physical cores Intel Xeon @ 2.20 GHz, `125 GiB` RAM, `1x 375 GiB` Local NVMe `ext4` on `/mnt/nvme`, `liburing 2.1-2build1`), `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q2_K_XL` 2-shard GGUF). Note: GCP caps `g2-standard-32` at 1 Local SSD (`[0, 1]`).
+- **Stage 3 (GCP Linux CUDA)**: `g2-standard-16` (`asia-northeast1-a`, `1x NVIDIA L4 23,034 MiB`, driver `580.196.07`, CUDA `12.9.86`, `16` vCPU / `8` physical cores, `62 GiB` RAM, `1x 375 GiB` Local NVMe `ext4` on `/mnt/nvme`, `liburing 2.1-2build1`).
+- **Unit & formal tests**: `./build/test_nvme_vkv` (`ALL PASS` on macOS, `g2-standard-32`, and `g2-standard-16`, including `VkvMultiSeqPrefetchModelCheck` 841 BFS states, `VkvMultiLayerScoringParity` 10-layer tie-break parity, and `VkvMultiSeqAsyncPrefetchConcurrent` 4-seq stress test) and `./build/test_all` (`ALL PHOLLAMA TESTS PASSED!`, including `EngineConfigParallelPersistence`).

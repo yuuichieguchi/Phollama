@@ -3204,6 +3204,8 @@ JsonValue HttpServer::build_engine_config_json() const {
     root["kv_virtual_max_mib"] = static_cast<int64_t>(opts.kv_virtual_max_mib);
     root["kv_virtual_dir"] = opts.kv_virtual_dir;
     root["kv_virtual_dir_effective"] = opts.kv_virtual_dir.empty() ? default_vkv_dir : opts.kv_virtual_dir;
+    root["n_parallel"] = static_cast<int64_t>(opts.n_parallel_explicit ? opts.n_parallel : 0u);
+    root["active_n_parallel"] = static_cast<int64_t>(snap.engine.n_slots);
     JsonArray varr;
     for (const auto& v : list_storage_volumes(opts.kv_virtual_dir)) {
         if (!v.writable) continue;
@@ -4698,6 +4700,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             uint32_t new_hot = cur.kv_virtual_hot_tokens;
             size_t new_max_mib = cur.kv_virtual_max_mib;
             std::string new_dir = cur.kv_virtual_dir;
+            uint32_t new_parallel = cur.n_parallel_explicit ? cur.n_parallel : 0u;
 
             if (body_json.contains("context_size")) {
                 const JsonValue& v = body_json.at_or_null("context_size");
@@ -4805,6 +4808,25 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     new_dir = (!ec && !canon.empty()) ? canon.string() : dir;
                 }
             }
+            if (body_json.contains("n_parallel")) {
+                const JsonValue& pv = body_json.at_or_null("n_parallel");
+                if (!pv.is_number()) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "n_parallel must be 0 (auto) or an integer in [1, 16]",
+                                      "invalid_request_error", "invalid_n_parallel", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                const int64_t np = pv.as_int(-1);
+                if (!(np == 0 || (np >= 1 && np <= 16))) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "n_parallel must be 0 (auto) or in [1, 16]",
+                                      "invalid_request_error", "invalid_n_parallel", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_parallel = static_cast<uint32_t>(np);
+            }
 
             bool busy = false;
             {
@@ -4832,7 +4854,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             const std::string new_eff_dir =
                 new_dir.empty() ? (default_user_cache_root() + "/vkv") : new_dir;
             const std::vector<std::string> unloaded = registry_.update_engine_config_and_unload(
-                new_ctx, new_mode, new_quant, new_hot, new_max_mib, new_dir);
+                new_ctx, new_mode, new_quant, new_hot, new_max_mib, new_dir, new_parallel);
             if (old_eff_dir != new_eff_dir) {
                 (void)NvmeKvStore::cleanup_orphaned_files(old_eff_dir);
                 (void)NvmeKvStore::cleanup_orphaned_files(new_eff_dir);
@@ -4849,6 +4871,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 sc.kv_virtual_hot_tokens = new_hot;
                 sc.kv_virtual_max_mib = new_max_mib;
                 sc.kv_virtual_dir = new_dir;
+                sc.n_parallel = new_parallel;
                 std::string serr;
                 if (!save_app_storage_config(sc, &serr)) {
                     send_openai_error(out_fd, 500, "Internal Server Error", serr,

@@ -299,6 +299,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--parallel" && i + 1 < argc) {
         lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
+        lopts.n_parallel_explicit = true;
         if (explicit_opts) explicit_opts->n_parallel = true;
         return true;
     }
@@ -1859,6 +1860,11 @@ int main(int argc, char** argv) {
                 if (!explicit_opts.kv_virtual_hot_tokens) lopts.kv_virtual_hot_tokens = sc.kv_virtual_hot_tokens;
                 if (!explicit_opts.kv_virtual_max_mib) lopts.kv_virtual_max_mib = sc.kv_virtual_max_mib;
                 if (!explicit_opts.kv_virtual_dir) lopts.kv_virtual_dir = sc.kv_virtual_dir;
+                if (!explicit_opts.n_parallel && sc.n_parallel > 0u) {
+                    lopts.n_parallel = sc.n_parallel;
+                    lopts.n_parallel_explicit = true;
+                    explicit_opts.n_parallel = true;
+                }
             }
             (void)phollama::NvmeKvStore::cleanup_orphaned_files(phollama::default_user_cache_root() + "/vkv");
             if (!lopts.kv_virtual_dir.empty()) {

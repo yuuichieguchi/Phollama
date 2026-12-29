@@ -1468,6 +1468,12 @@ struct LlamaEngine::VkvBridgeState {
     std::mutex mu;
     std::unordered_map<uint64_t, std::vector<uint64_t>> slot_phys;
 
+    void cancel_sequence(llama_seq_id seq_id, bool bump_epoch = true) {
+        if (prefetch_worker && seq_id >= 0) {
+            prefetch_worker->cancel_sequence(static_cast<uint32_t>(seq_id), bump_epoch);
+        }
+    }
+
     void cancel_and_drain(bool bump_epoch = true) {
         if (prefetch_worker) {
             prefetch_worker->cancel_and_drain(bump_epoch);
@@ -3290,15 +3296,29 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         query_system_ram_bytes(avail_ram, total_ram);
         constexpr uint64_t k28GiB = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         constexpr uint64_t k36GiB = 36ULL * 1024ULL * 1024ULL * 1024ULL;
+        constexpr size_t kMiB = 1024ULL * 1024ULL;
+        const size_t multi_slot_cap = (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 2u) : 4u;
+        const size_t multi_slot_budget =
+            (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 384ULL * kMiB) : (640ULL * kMiB);
         if (total_ram > 0 && total_ram < k28GiB) {
             hybrid_radix_capacity_ = 4u;
-            hybrid_radix_max_bytes_ = 512ULL * 1024ULL * 1024ULL;
+            hybrid_radix_max_bytes_ = 512ULL * kMiB;
         } else if (total_ram > 0 && total_ram <= k36GiB) {
-            hybrid_radix_capacity_ = 4u;
-            hybrid_radix_max_bytes_ = 640ULL * 1024ULL * 1024ULL;
+            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(multi_slot_cap, 4u), 8u);
+            hybrid_radix_max_bytes_ = (n_slots_ > 1u)
+                ? std::max<size_t>(640ULL * kMiB, std::min<size_t>(1536ULL * kMiB, multi_slot_budget))
+                : (640ULL * kMiB);
         } else {
-            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(opts_.radix_cache_sequences, 2u), 4u);
-            hybrid_radix_max_bytes_ = 640ULL * 1024ULL * 1024ULL;
+            const size_t high_ram_cap = (n_slots_ > 1u) ? (static_cast<size_t>(n_slots_) * 3u) : 4u;
+            const size_t base_cap = std::max<size_t>(opts_.radix_cache_sequences, high_ram_cap);
+            hybrid_radix_capacity_ = std::min<size_t>(std::max<size_t>(base_cap, 4u), 16u);
+            const size_t high_ram_budget = (n_slots_ > 1u)
+                ? (static_cast<size_t>(n_slots_) * 512ULL * kMiB)
+                : (640ULL * kMiB);
+            const size_t ram_cap = (total_ram > 0) ? static_cast<size_t>(total_ram / 16ULL) : (2048ULL * kMiB);
+            hybrid_radix_max_bytes_ = (n_slots_ > 1u)
+                ? std::max<size_t>(640ULL * kMiB, std::min<size_t>(ram_cap, high_ram_budget))
+                : (640ULL * kMiB);
         }
     }
 
@@ -3741,7 +3761,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                         out_snaps.push_back(std::move(snap));
                                     }
                                     return true;
-                                });
+                                },
+                                std::clamp<size_t>(n_slots_, 1u, 4u));
                         }
 
                         llama_vkv_callbacks vcbs{};
@@ -3802,7 +3823,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                                   uint32_t max_ws_blocks, void* ud) {
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (!b || !b->tracker || layer < 0 || seq_id < 0 || slot >= max_ws_blocks) return;
-                            b->cancel_and_drain(true);
+                            b->cancel_sequence(seq_id, true);
                             const uint64_t skey = (static_cast<uint64_t>(static_cast<uint32_t>(seq_id)) << 32) |
                                                   static_cast<uint32_t>(layer);
                             std::lock_guard<std::mutex> lk(b->mu);
@@ -3958,14 +3979,40 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                         vcbs.on_seq_fork = [](llama_seq_id src, llama_seq_id dst, void* ud) {
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (b && b->store && src >= 0 && dst >= 0) {
-                                b->cancel_and_drain(true);
-                                (void)b->store->fork_sequence(static_cast<uint32_t>(src), static_cast<uint32_t>(dst));
+                                b->cancel_sequence(src, false);
+                                b->cancel_sequence(dst, true);
+                                const uint32_t src_u = static_cast<uint32_t>(src);
+                                const uint32_t dst_u = static_cast<uint32_t>(dst);
+                                (void)b->store->fork_sequence(src_u, dst_u);
+                                std::lock_guard<std::mutex> lk(b->mu);
+                                for (auto it = b->slot_phys.begin(); it != b->slot_phys.end();) {
+                                    if ((it->first >> 32) == static_cast<uint64_t>(dst_u)) {
+                                        it = b->slot_phys.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                                std::vector<std::pair<uint64_t, std::vector<uint64_t>>> copies;
+                                for (const auto& [skey, vec] : b->slot_phys) {
+                                    if ((skey >> 32) == static_cast<uint64_t>(src_u)) {
+                                        const uint64_t dst_key = (static_cast<uint64_t>(dst_u) << 32) |
+                                                                 (skey & 0xFFFFFFFFULL);
+                                        copies.emplace_back(dst_key, vec);
+                                    }
+                                }
+                                for (auto& [dkey, vec] : copies) {
+                                    b->slot_phys[dkey] = std::move(vec);
+                                }
+                                if (b->tracker) {
+                                    auto snap = b->tracker->snapshot_sequence(src_u);
+                                    b->tracker->restore_sequence(dst_u, snap);
+                                }
                             }
                         };
                         vcbs.on_seq_rm = [](llama_seq_id seq_id, llama_pos p0, llama_pos p1, void* ud) {
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (!b || !b->store || seq_id < 0) return;
-                            b->cancel_and_drain(true);
+                            b->cancel_sequence(seq_id, true);
                             if (p0 <= 0 && p1 < 0) {
                                 b->store->drop_sequence(static_cast<uint32_t>(seq_id));
                                 std::lock_guard<std::mutex> lk(b->mu);
@@ -4098,10 +4145,14 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             b->prefetch_worker->recycle_buffer(std::move(batch.flat_kv_buf));
                             return true;
                         };
-                        vcbs.prefetch_cancel = [](bool bump_epoch, void* ud) {
+                        vcbs.prefetch_cancel = [](llama_seq_id seq_id, bool bump_epoch, void* ud) {
                             auto* b = static_cast<VkvBridgeState*>(ud);
                             if (b) {
-                                b->cancel_and_drain(bump_epoch);
+                                if (seq_id < 0) {
+                                    b->cancel_and_drain(bump_epoch);
+                                } else {
+                                    b->cancel_sequence(seq_id, bump_epoch);
+                                }
                             }
                         };
                         vcbs.user_data = vkv_bridge_.get();
@@ -7963,7 +8014,7 @@ void LlamaEngine::scheduler_loop() const {
             VkvWorkingSetTracker::SequenceSnapshot vkv_tracker_snap;
             if (kv_virtual_active_ && nvme_kv_store_ && vkv_bridge_ &&
                 ctx_blob.size() + dflash_blob.size() <= hybrid_radix_max_bytes_) {
-                vkv_bridge_->cancel_and_drain(true);
+                vkv_bridge_->cancel_sequence(sl.seq_id, true);
                 const uint32_t snap_seq = next_vkv_snap_seq_id_++;
                 if (nvme_kv_store_->fork_sequence(static_cast<uint32_t>(sl.seq_id), snap_seq)) {
                     has_vkv_state = true;
@@ -10803,18 +10854,29 @@ void LlamaEngine::scheduler_loop() const {
                             }
                         }
                     }
-                } else if (opts_.enable_prefix_cache && !used_disk_cache && best_hybrid_radix_idx >= 0) {
+                } else if (opts_.enable_prefix_cache && !used_disk_cache && best_hybrid_radix_idx >= 0 &&
+                           static_cast<size_t>(best_hybrid_radix_idx) < hybrid_radix_entries_.size()) {
+                    const std::vector<uint32_t> target_hybrid_tokens =
+                        hybrid_radix_entries_[static_cast<size_t>(best_hybrid_radix_idx)].tokens;
                     if (!sl.cached_tokens.empty()) {
                         snapshot_to_radix(sl.seq_id, sl.cached_tokens, sl.cached_cell_next_pos);
                     }
                     llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                     sl.cached_tokens.clear();
                     sl.cached_cell_next_pos.clear();
-                    auto& hentry = hybrid_radix_entries_[static_cast<size_t>(best_hybrid_radix_idx)];
+                    int resolved_hybrid_idx = -1;
+                    for (size_t hi = 0; hi < hybrid_radix_entries_.size(); ++hi) {
+                        if (hybrid_radix_entries_[hi].tokens == target_hybrid_tokens) {
+                            resolved_hybrid_idx = static_cast<int>(hi);
+                            break;
+                        }
+                    }
+                    if (resolved_hybrid_idx >= 0) {
+                    auto& hentry = hybrid_radix_entries_[static_cast<size_t>(resolved_hybrid_idx)];
                     if (!hentry.ctx_blob.empty() &&
                         llama_state_seq_set_data(ctx_, hentry.ctx_blob.data(), hentry.ctx_blob.size(), sl.seq_id) > 0) {
                         if (kv_virtual_active_ && hentry.has_vkv_state && nvme_kv_store_ && vkv_bridge_) {
-                            vkv_bridge_->cancel_and_drain(true);
+                            vkv_bridge_->cancel_sequence(sl.seq_id, true);
                             const uint32_t dst_seq = static_cast<uint32_t>(sl.seq_id);
                             (void)nvme_kv_store_->fork_sequence(hentry.vkv_snap_seq_id, dst_seq);
                             std::lock_guard<std::mutex> lk(vkv_bridge_->mu);
@@ -10870,6 +10932,15 @@ void LlamaEngine::scheduler_loop() const {
                         llama_memory_seq_rm(mem, sl.seq_id, -1, -1);
                         sl.cached_tokens.clear();
                         sl.cached_cell_next_pos.clear();
+                        common = 0;
+                        if (mtp_mem) {
+                            llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);
+                            sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
+                            sl.mtp_pos = 0;
+                            sl.mtp_kv_synced = true;
+                        }
+                    }
+                    } else {
                         common = 0;
                         if (mtp_mem) {
                             llama_memory_seq_rm(mtp_mem, sl.seq_id, -1, -1);

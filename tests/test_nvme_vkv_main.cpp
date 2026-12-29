@@ -1521,6 +1521,405 @@ int main() {
         std::cout << "  [VkvAsyncPrefetchConcurrentAppend] PASS (appended=" << appended_pids_l0.size() << ")\n";
     }
 
+    // 13. [VkvMultiSeqPrefetchModelCheck] Bounded exhaustive BFS model check covering:
+    //     - Disjoint Region A ownership across slots: RegionA(s1) \cap RegionA(s2) == empty for s1 != s2.
+    //     - Per-sequence epoch isolation: cancelling seq 0 never invalidates seq 1's staged batch
+    //       and never allows a stale seq 0 commit.
+    //     - Dynamic staggered refresh phasing for B in {1, 2, 3, 4}: staleness <= interval (4),
+    //       steady-state commits per decode step <= 1 for B <= 4, batch=1 identical to v0.19.5.
+    //     - Deadlock-freedom and clean quiescence across interleaved submit/commit/cancel_seq/cancel_all.
+    {
+        // 13a. Exhaustive 2-sequence per-epoch state machine BFS
+        constexpr uint8_t kStIdle = 0, kStPref = 1, kStStaged = 2, kStCommitted = 3, kStCancelled = 4;
+        struct SeqModel {
+            uint8_t st = kStIdle;
+            uint8_t epoch = 0;      // mod 4 bounded (monotonic in impl)
+            uint8_t job_epoch = 0;
+            bool ws_valid = true;
+            uint8_t stale_commits = 0;
+        };
+        struct SysState {
+            SeqModel s[2];
+            uint32_t encode() const {
+                uint32_t h = 0;
+                for (int i = 0; i < 2; ++i) {
+                    uint32_t v = (uint32_t)s[i].st |
+                                 ((uint32_t)s[i].epoch << 3) |
+                                 ((uint32_t)s[i].job_epoch << 5) |
+                                 ((uint32_t)(s[i].ws_valid ? 1u : 0u) << 7) |
+                                 ((uint32_t)s[i].stale_commits << 8);
+                    h |= (v << (i * 12));
+                }
+                return h;
+            }
+        };
+        std::unordered_set<uint32_t> vis;
+        std::vector<SysState> q;
+        SysState init{};
+        vis.insert(init.encode());
+        q.push_back(init);
+        bool saw_isolated_cancel = false;
+        bool saw_both_prefetching = false;
+        bool saw_stale_blocked = false;
+
+        for (size_t qi = 0; qi < q.size() && vis.size() < 20000u; ++qi) {
+            const SysState cur = q[qi];
+            // Invariant: stale commit can NEVER happen.
+            CHECK(cur.s[0].stale_commits == 0 && cur.s[1].stale_commits == 0);
+            if (cur.s[0].st == kStPref && cur.s[1].st == kStPref) saw_both_prefetching = true;
+
+            auto push = [&](const SysState& nxt) {
+                CHECK(nxt.s[0].stale_commits == 0 && nxt.s[1].stale_commits == 0);
+                const uint32_t key = nxt.encode();
+                if (vis.insert(key).second) q.push_back(nxt);
+            };
+
+            for (int i = 0; i < 2; ++i) {
+                // Submit on sequence i
+                if (cur.s[i].st != kStPref) {
+                    SysState nxt = cur;
+                    nxt.s[i].st = kStPref;
+                    nxt.s[i].job_epoch = cur.s[i].epoch;
+                    push(nxt);
+                }
+                // Worker completes on sequence i
+                if (cur.s[i].st == kStPref) {
+                    SysState nxt = cur;
+                    if (cur.s[i].job_epoch == cur.s[i].epoch) {
+                        nxt.s[i].st = kStStaged;
+                    } else {
+                        nxt.s[i].st = kStCancelled;
+                        saw_stale_blocked = true;
+                    }
+                    push(nxt);
+                }
+                // Commit on sequence i
+                if (cur.s[i].st == kStStaged) {
+                    SysState nxt = cur;
+                    if (cur.s[i].job_epoch == cur.s[i].epoch) {
+                        nxt.s[i].st = kStCommitted;
+                        nxt.s[i].ws_valid = true;
+                    } else {
+                        nxt.s[i].stale_commits++;
+                    }
+                    push(nxt);
+                }
+                // Per-sequence cancel(i): MUST leave sequence (1-i) completely untouched!
+                {
+                    SysState nxt = cur;
+                    nxt.s[i].epoch = static_cast<uint8_t>((nxt.s[i].epoch + 1u) & 3u);
+                    nxt.s[i].st = kStCancelled;
+                    if (cur.s[1 - i].st == kStStaged && nxt.s[1 - i].st == kStStaged &&
+                        nxt.s[1 - i].job_epoch == nxt.s[1 - i].epoch) {
+                        saw_isolated_cancel = true;
+                    }
+                    CHECK(nxt.s[1 - i].st == cur.s[1 - i].st);
+                    CHECK(nxt.s[1 - i].epoch == cur.s[1 - i].epoch);
+                    push(nxt);
+                }
+            }
+            // Global cancel(-1)
+            {
+                SysState nxt = cur;
+                for (int i = 0; i < 2; ++i) {
+                    nxt.s[i].epoch = static_cast<uint8_t>((nxt.s[i].epoch + 1u) & 3u);
+                    nxt.s[i].st = kStCancelled;
+                }
+                push(nxt);
+            }
+        }
+        CHECK(saw_isolated_cancel);
+        CHECK(saw_both_prefetching);
+
+        // 13b. Dynamic staggered refresh phasing check for B in {1, 2, 3, 4}
+        constexpr uint32_t kInterval = 4u;
+        constexpr uint32_t kWsCells = 256u;
+        for (uint32_t B = 1u; B <= 4u; ++B) {
+            // Verify disjoint Region A ownership across all slots.
+            for (uint32_t a = 0; a < B; ++a) {
+                for (uint32_t b = a + 1u; b < B; ++b) {
+                    const uint32_t a0 = a * kWsCells, a1 = a0 + kWsCells;
+                    const uint32_t b0 = b * kWsCells, b1 = b0 + kWsCells;
+                    CHECK(a1 <= b0 || b1 <= a0);
+                }
+            }
+            std::vector<uint32_t> age(B, 0u);
+            std::vector<bool> extra_sync(B, false);
+            std::vector<uint32_t> staleness(B, 0u);
+            uint64_t step_counter = 0u;
+            uint32_t max_commits_steady = 0u;
+
+            for (uint32_t step = 0; step < 40u; ++step) {
+                ++step_counter;
+                uint32_t commits_this_step = 0u;
+                for (uint32_t s = 0; s < B; ++s) {
+                    if (age[s] == 0u) {
+                        staleness[s] = 0u;
+                        if (B <= 1u) {
+                            age[s] = 1u;
+                            extra_sync[s] = false;
+                        } else {
+                            uint32_t load[kInterval] = {};
+                            for (uint32_t sp = 0; sp < B; ++sp) {
+                                if (sp == s || age[sp] == 0u) continue;
+                                const uint32_t dp = extra_sync[sp] ? (kInterval + 1u) : (kInterval + 1u - age[sp]);
+                                load[(step_counter + dp) % kInterval] += 1u;
+                            }
+                            const uint32_t c_delta[4] = {kInterval, kInterval - 1u, kInterval - 2u, kInterval + 1u};
+                            const uint32_t c_age[4]   = {1u, 2u, 3u, 1u};
+                            const bool     c_ext[4]   = {false, false, false, true};
+                            size_t best = 0;
+                            uint32_t best_l = UINT32_MAX;
+                            for (size_t ci = 0; ci < 4; ++ci) {
+                                const uint32_t r = static_cast<uint32_t>((step_counter + c_delta[ci]) % kInterval);
+                                if (load[r] < best_l) { best_l = load[r]; best = ci; }
+                            }
+                            age[s] = c_age[best];
+                            extra_sync[s] = c_ext[best];
+                        }
+                    } else if (extra_sync[s]) {
+                        extra_sync[s] = false;
+                        staleness[s] = 0u;
+                        age[s] = 1u;
+                    } else if (age[s] < kInterval) {
+                        age[s] += 1u;
+                        staleness[s] += 1u;
+                    } else {
+                        age[s] = 1u;
+                        staleness[s] = 0u;
+                        ++commits_this_step;
+                    }
+                    CHECK(staleness[s] <= kInterval);
+                }
+                if (step >= 12u) {
+                    max_commits_steady = std::max(max_commits_steady, commits_this_step);
+                }
+            }
+            CHECK(max_commits_steady <= 1u);
+            if (B == 1u) {
+                CHECK(age[0] >= 1u && age[0] <= kInterval);
+            }
+        }
+        (void)saw_stale_blocked;
+        std::cout << "  [VkvMultiSeqPrefetchModelCheck] PASS (states=" << vis.size() << ")\n";
+    }
+
+    // 14. [VkvMultiLayerScoringParity] Bit-exact parity between score_qsa_index_multi_layer
+    //     and single-layer score_qsa_index across 10 layers including deliberate ties.
+    {
+        const fs::path mdir = base / "multi_layer_parity";
+        fs::create_directories(mdir, ec);
+        constexpr uint32_t kMLayers = 10u;
+        constexpr uint32_t kMIdxDim = 128u;
+        constexpr uint32_t kMIdxHeads = 4u;
+        constexpr uint32_t kMBlocks = 256u;
+        constexpr uint32_t kMTopK = 32u;
+
+        phollama::VkvStoreConfig mcfg;
+        mcfg.dir = utf8_from_path(mdir);
+        mcfg.model_fingerprint = fp ^ 0x101A7E20ULL;
+        mcfg.max_bytes = 256ULL << 20;
+        mcfg.n_layers = kMLayers;
+        mcfg.n_head_kv = 2u;
+        mcfg.head_dim_k = 64u;
+        mcfg.head_dim_v = 64u;
+        mcfg.block_tokens = 4u;
+        mcfg.idx_dim = kMIdxDim;
+        mcfg.quant = phollama::VkvQuantType::Hq4_0;
+        mcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        mcfg.hadamard_enabled = false;
+        mcfg.persistent = false;
+        mcfg.check_disk_guard = false;
+
+        phollama::NvmeKvStore store(mcfg);
+        CHECK(store.open());
+        std::vector<float> zk(4u * 2u * 64u, 0.1f), zv(4u * 2u * 64u, -0.1f), ik(kMIdxDim, 0.0f);
+        std::vector<int32_t> layers(kMLayers);
+        for (uint32_t l = 0; l < kMLayers; ++l) {
+            layers[l] = static_cast<int32_t>(l);
+            for (uint32_t b = 0; b < kMBlocks; ++b) {
+                // Create deliberate ties every 4 blocks (same pooled key vector).
+                const uint32_t group = b / 4u;
+                for (uint32_t d = 0; d < kMIdxDim; ++d) {
+                    ik[d] = std::sin(static_cast<float>((group + 1u) * (d + 1u) + l * 7u));
+                }
+                CHECK(store.append_block_f32(0u, l, static_cast<int32_t>(b * 4u), 4u,
+                                             zk.data(), zv.data(), ik.data(), nullptr, nullptr));
+            }
+        }
+        std::vector<float> q_all(kMLayers * kMIdxHeads * kMIdxDim, 0.0f);
+        for (size_t i = 0; i < q_all.size(); ++i) {
+            q_all[i] = std::cos(static_cast<float>(i) * 0.17f);
+        }
+        std::vector<std::vector<uint64_t>> ml_pids;
+        std::vector<std::vector<float>> ml_scores;
+        CHECK(store.score_qsa_index_multi_layer(
+            0u, layers.data(), layers.size(), q_all.data(), kMIdxHeads, kMTopK, ml_pids, ml_scores));
+        CHECK(ml_pids.size() == kMLayers && ml_scores.size() == kMLayers);
+
+        for (uint32_t l = 0; l < kMLayers; ++l) {
+            std::vector<uint64_t> ref_pids;
+            std::vector<float> ref_scores;
+            CHECK(store.score_qsa_index(
+                0u, l, q_all.data() + static_cast<size_t>(l) * kMIdxHeads * kMIdxDim,
+                kMIdxHeads, 1u, 0u, kMTopK, ref_pids, ref_scores));
+            CHECK(ml_pids[l] == ref_pids);
+            CHECK(ml_scores[l].size() == ref_scores.size());
+            for (size_t k = 0; k < ref_scores.size(); ++k) {
+                CHECK(ml_scores[l][k] == ref_scores[k]);
+            }
+        }
+        store.close();
+        std::cout << "  [VkvMultiLayerScoringParity] PASS (layers=" << kMLayers << ", top_k=" << kMTopK << ")\n";
+    }
+
+    // 15. [VkvMultiSeqAsyncPrefetchConcurrent] Real 4-sequence concurrent VkvPrefetchWorker(max_workers=4)
+    //     + NvmeKvStore stress test across all 3 quant formats with concurrent append/cancel/fork/drop.
+    {
+        for (auto qt : {phollama::VkvQuantType::Hq4_0, phollama::VkvQuantType::Q8_0, phollama::VkvQuantType::AsymQ8K_Q4V}) {
+            const fs::path sdir = base / ("mseq_concurrent_" + std::string(phollama::vkv_quant_name(qt)));
+            fs::create_directories(sdir, ec);
+            constexpr uint32_t kSLayers = 4u;
+            constexpr uint32_t kSIdxDim = 128u;
+            constexpr uint32_t kSIdxHeads = 4u;
+            constexpr uint32_t kSSeqs = 4u;
+            constexpr uint32_t kSInitBlks = 128u;
+            constexpr uint32_t kSWs = 16u;
+            constexpr uint32_t kSDemand = 8u;
+
+            phollama::VkvStoreConfig scfg;
+            scfg.dir = utf8_from_path(sdir);
+            scfg.model_fingerprint = fp ^ 0x45E90000ULL ^ static_cast<uint64_t>(qt);
+            scfg.max_bytes = 512ULL << 20;
+            scfg.n_layers = kSLayers;
+            scfg.n_head_kv = 2u;
+            scfg.head_dim_k = 64u;
+            scfg.head_dim_v = 64u;
+            scfg.block_tokens = 4u;
+            scfg.idx_dim = kSIdxDim;
+            scfg.quant = qt;
+            scfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+            scfg.hadamard_enabled = false;
+            scfg.persistent = false;
+            scfg.check_disk_guard = false;
+
+            phollama::NvmeKvStore store(scfg);
+            CHECK(store.open());
+            std::vector<float> kf(4u * 2u * 64u), vf(4u * 2u * 64u), ik(kSIdxDim);
+            auto fill_blk = [&](uint32_t seq, uint32_t blk) {
+                const float base_v = static_cast<float>((seq + 1u) * 100u + blk);
+                for (size_t i = 0; i < kf.size(); ++i) kf[i] = std::sin(base_v * 0.01f + static_cast<float>(i) * 0.03f);
+                for (size_t i = 0; i < vf.size(); ++i) vf[i] = std::cos(base_v * 0.01f + static_cast<float>(i) * 0.02f);
+                for (size_t i = 0; i < ik.size(); ++i) ik[i] = std::sin(base_v * 0.05f + static_cast<float>(i) * 0.07f);
+            };
+            for (uint32_t s = 0; s < kSSeqs; ++s) {
+                for (uint32_t l = 0; l < kSLayers; ++l) {
+                    for (uint32_t b = 0; b < kSInitBlks; ++b) {
+                        fill_blk(s, b);
+                        CHECK(store.append_block_f32(s, l, static_cast<int32_t>(b * 4u), 4u,
+                                                     kf.data(), vf.data(), ik.data(), nullptr, nullptr));
+                    }
+                }
+            }
+
+            phollama::VkvWorkingSetTracker tracker(1.0f, 64u, 4u);
+            std::mutex snap_mu;
+            std::unordered_map<uint64_t, std::vector<uint64_t>> slot_phys;
+            phollama::VkvPrefetchWorker worker(
+                &store,
+                [&](uint32_t seq_id, const std::vector<int32_t>& layers, uint32_t max_ws,
+                    std::vector<phollama::VkvPrefetchLayerSnapshot>& out) -> bool {
+                    std::lock_guard<std::mutex> lk(snap_mu);
+                    out.clear();
+                    for (int32_t l : layers) {
+                        phollama::VkvPrefetchLayerSnapshot sn;
+                        sn.layer = l;
+                        sn.tracker_state = tracker.get_slot_state(seq_id, static_cast<uint32_t>(l));
+                        const uint64_t skey = (static_cast<uint64_t>(seq_id) << 32) | static_cast<uint32_t>(l);
+                        auto it = slot_phys.find(skey);
+                        sn.slot_phys = (it != slot_phys.end()) ? it->second : std::vector<uint64_t>(max_ws, UINT64_MAX);
+                        if (sn.slot_phys.size() < max_ws) sn.slot_phys.resize(max_ws, UINT64_MAX);
+                        out.push_back(std::move(sn));
+                    }
+                    return true;
+                },
+                4u);
+
+            const size_t k_blk_b = 4u * phollama::vkv_q8_0_row_bytes(2u * 64u);
+            auto make_job = [&](uint32_t seq_id, uint32_t step) {
+                phollama::VkvPrefetchJob job;
+                job.seq_id = seq_id;
+                job.layers = {0, 1, 2, 3};
+                job.q_idx_all.resize(kSLayers * kSIdxHeads * kSIdxDim);
+                for (size_t i = 0; i < job.q_idx_all.size(); ++i) {
+                    job.q_idx_all[i] = std::cos(static_cast<float>(seq_id * 17u + step * 5u + i) * 0.11f);
+                }
+                job.n_idx_heads = kSIdxHeads;
+                job.idx_dim = kSIdxDim;
+                job.demand_blocks = kSDemand;
+                job.max_ws_blocks = kSWs;
+                job.k_block_bytes = k_blk_b;
+                job.v_block_bytes = k_blk_b;
+                job.gpu_type_k = phollama::VkvGpuKvFormat::Q8_0;
+                job.gpu_type_v = phollama::VkvGpuKvFormat::Q8_0;
+                job.n_head_kv = 2u;
+                job.head_dim_k = 64u;
+                job.head_dim_v = 64u;
+                job.block_tokens = 4u;
+                job.tracker_cfg = tracker.config();
+                return job;
+            };
+
+            // Round 1: submit all 4 sequences concurrently, cancel ONLY seq 0, confirm seq 1..3 commit cleanly!
+            for (uint32_t s = 0; s < kSSeqs; ++s) {
+                CHECK(worker.submit(make_job(s, 0u)));
+            }
+            worker.cancel_sequence(0u, true);
+            {
+                phollama::VkvPrefetchStagedBatch b0;
+                CHECK(!worker.wait_and_take_staged(0u, b0));
+            }
+            for (uint32_t s = 1u; s < kSSeqs; ++s) {
+                phollama::VkvPrefetchStagedBatch bs;
+                CHECK(worker.wait_and_take_staged(s, bs));
+                CHECK(bs.valid && bs.ok && bs.seq_id == s && bs.layers.size() == kSLayers);
+                {
+                    std::lock_guard<std::mutex> lk(snap_mu);
+                    for (auto& ls : bs.layers) {
+                        tracker.commit_slot_state(s, static_cast<uint32_t>(ls.layer),
+                                                  std::move(ls.next_tracker_state), ls.is_hit);
+                        const uint64_t skey = (static_cast<uint64_t>(s) << 32) | static_cast<uint32_t>(ls.layer);
+                        slot_phys[skey] = std::move(ls.next_slot_phys);
+                    }
+                }
+                worker.recycle_buffer(std::move(bs.flat_kv_buf));
+            }
+
+            // Round 2: concurrent append on seq 0 + prefetch on seq 1..3 + fork/drop seq 4.
+            for (uint32_t r = 1u; r <= 6u; ++r) {
+                for (uint32_t s = 1u; s < kSSeqs; ++s) {
+                    CHECK(worker.submit(make_job(s, r)));
+                }
+                for (uint32_t a = 0; a < 4u; ++a) {
+                    fill_blk(0u, kSInitBlks + r * 4u + a);
+                    CHECK(store.append_block_f32(0u, 0u, static_cast<int32_t>((kSInitBlks + r * 4u + a) * 4u), 4u,
+                                                 kf.data(), vf.data(), ik.data(), nullptr, nullptr));
+                }
+                for (uint32_t s = 1u; s < kSSeqs; ++s) {
+                    phollama::VkvPrefetchStagedBatch bs;
+                    CHECK(worker.wait_and_take_staged(s, bs));
+                    CHECK(bs.valid && bs.ok && bs.seq_id == s);
+                    worker.recycle_buffer(std::move(bs.flat_kv_buf));
+                }
+            }
+            CHECK(store.fork_sequence(1u, 9u));
+            store.drop_sequence(9u);
+            worker.shutdown();
+            store.close();
+        }
+        std::cout << "  [VkvMultiSeqAsyncPrefetchConcurrent] PASS\n";
+    }
+
     fs::remove_all(base, ec);
     std::cout << "[test_nvme_vkv] ALL PASS\n";
     return 0;

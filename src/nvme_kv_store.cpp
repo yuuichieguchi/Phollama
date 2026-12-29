@@ -11,12 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -24,6 +27,7 @@
 
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #endif
 
 #if defined(__ARM_NEON)
@@ -69,12 +73,78 @@
 
 namespace phollama {
 
+static size_t vkv_detect_physical_cores() {
+    if (const char* ev = std::getenv("PHOLLAMA_VKV_THREADS"); ev && *ev != '\0') {
+        const long v = std::strtol(ev, nullptr, 10);
+        if (v >= 1 && v <= 64) {
+            return static_cast<size_t>(v);
+        }
+    }
+#if defined(__APPLE__)
+    int32_t p_cores = 0;
+    size_t sz = sizeof(p_cores);
+    if (::sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) == 0 && p_cores > 0) {
+        return std::clamp<size_t>(static_cast<size_t>(p_cores), 2u, 32u);
+    }
+    int32_t phys = 0;
+    sz = sizeof(phys);
+    if (::sysctlbyname("hw.physicalcpu", &phys, &sz, nullptr, 0) == 0 && phys > 0) {
+        return std::clamp<size_t>(static_cast<size_t>(phys), 2u, 32u);
+    }
+#elif defined(__linux__)
+    std::set<std::pair<int, int>> cores;
+    std::error_code ec;
+    const std::filesystem::path cpu_root("/sys/devices/system/cpu");
+    if (std::filesystem::exists(cpu_root, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(cpu_root, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.size() < 4 || name.compare(0, 3, "cpu") != 0 ||
+                !std::isdigit(static_cast<unsigned char>(name[3]))) {
+                continue;
+            }
+            std::ifstream pkg_f(entry.path() / "topology/physical_package_id");
+            std::ifstream core_f(entry.path() / "topology/core_id");
+            int pkg = -1, cid = -1;
+            if ((pkg_f >> pkg) && (core_f >> cid) && pkg >= 0 && cid >= 0) {
+                cores.emplace(pkg, cid);
+            }
+        }
+    }
+    if (!cores.empty()) {
+        return std::clamp<size_t>(cores.size(), 2u, 32u);
+    }
+#elif defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &len)) {
+            size_t count = 0;
+            size_t off = 0;
+            while (off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len) {
+                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (info->Size == 0) break;
+                if (info->Relationship == RelationProcessorCore) ++count;
+                off += info->Size;
+            }
+            if (count > 0) {
+                return std::clamp<size_t>(count, 2u, 32u);
+            }
+        }
+    }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    return std::clamp<size_t>(hc == 0 ? 4u : static_cast<size_t>(hc), 2u, 32u);
+}
+
 class VkvWorkerPool {
 public:
     explicit VkvWorkerPool(size_t max_threads = 0) {
         if (max_threads == 0) {
-            const unsigned hc = std::thread::hardware_concurrency();
-            max_threads = std::min<size_t>(std::max<size_t>(2u, hc == 0 ? 4u : static_cast<size_t>(hc)), 8u);
+            max_threads = vkv_detect_physical_cores();
         }
         max_threads_ = max_threads;
     }
@@ -2439,7 +2509,19 @@ NvmeKvStore::NvmeKvStore(const VkvStoreConfig& cfg) : cfg_(cfg) {
 #endif
     if (cfg_.block_tokens == 0) cfg_.block_tokens = 4;
     if (cfg_.superbox_fanout == 0) cfg_.superbox_fanout = 16;
-    if (cfg_.io_queue_depth == 0) cfg_.io_queue_depth = 16;
+    if (const char* qd_env = std::getenv("PHOLLAMA_VKV_IO_QD"); qd_env && *qd_env != '\0') {
+        const long v = std::strtol(qd_env, nullptr, 10);
+        if (v >= 1 && v <= 256) {
+            cfg_.io_queue_depth = static_cast<uint32_t>(v);
+        }
+    }
+    if (cfg_.io_queue_depth == 0) {
+#if defined(__linux__) && defined(PHOLLAMA_HAS_IO_URING)
+        cfg_.io_queue_depth = 64;
+#else
+        cfg_.io_queue_depth = 16;
+#endif
+    }
     std::string base = cfg_.dir + "/vkv_" + hex16(cfg_.model_fingerprint);
     if (!cfg_.persistent) {
         static std::atomic<uint64_t> s_ephemeral_seq{0};
@@ -2484,7 +2566,7 @@ uint64_t NvmeKvStore::compute_idx_record_bytes() const {
 }
 
 bool NvmeKvStore::is_direct_io_active() const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     return is_open_ && blk_direct_io_;
 }
 
@@ -2505,8 +2587,13 @@ int NvmeKvStore::idx_fd_arg() const {
 }
 
 VkvStoreStats NvmeKvStore::stats() const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     VkvStoreStats out = stats_;
+    out.pread_ops = pread_ops_.load(std::memory_order_relaxed);
+    out.pread_blocks = pread_blocks_.load(std::memory_order_relaxed);
+    out.pread_us = pread_us_.load(std::memory_order_relaxed);
+    out.refresh_hits = refresh_hits_.load(std::memory_order_relaxed);
+    out.refresh_misses = refresh_misses_.load(std::memory_order_relaxed);
     out.total_physical_blocks = allocated_phys_blocks_;
     out.free_physical_blocks = free_phys_count_;
     out.disk_bytes = out.total_kv_bytes + out.total_idx_bytes;
@@ -2595,7 +2682,7 @@ size_t NvmeKvStore::cleanup_orphaned_files(const std::string& dir) {
 }
 
 bool NvmeKvStore::open(std::string* err_out) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     if (is_open_) return true;
 
     if (cfg_.dir.empty() || cfg_.n_head_kv == 0 || cfg_.head_dim_k == 0 || cfg_.head_dim_v == 0) {
@@ -2821,13 +2908,14 @@ bool NvmeKvStore::open(std::string* err_out) {
     return true;
 }
 
-void NvmeKvStore::wait_for_active_blk_reads_locked(std::unique_lock<std::mutex>& lk) {
+void NvmeKvStore::wait_for_active_blk_reads_locked() {
+    std::unique_lock<std::mutex> lk(io_mu_);
     io_cv_.wait(lk, [this]() { return active_blk_reads_ == 0u; });
 }
 
 void NvmeKvStore::close() {
-    std::unique_lock<std::mutex> lock(mu_);
-    wait_for_active_blk_reads_locked(lock);
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    wait_for_active_blk_reads_locked();
     close_locked();
 }
 
@@ -2913,50 +3001,95 @@ bool NvmeKvStore::read_coalesced_bytes_locked(
 
 #if defined(__linux__) && defined(PHOLLAMA_HAS_IO_URING)
     if (blk_fd_ >= 0 && runs_off_len.size() >= 2) {
-        struct io_uring ring{};
-        const unsigned qd = static_cast<unsigned>(std::min<size_t>(cfg_.io_queue_depth, runs_off_len.size()));
-        if (io_uring_queue_init(qd, &ring, 0) == 0) {
-            bool all_ok = true;
-            for (size_t base = 0; base < runs_off_len.size() && all_ok; base += qd) {
-                const size_t cnt = std::min<size_t>(qd, runs_off_len.size() - base);
-                for (size_t k = 0; k < cnt; ++k) {
-                    const uint64_t len = runs_off_len[base + k].second;
-                    if (len > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
-                        !out_bufs[base + k].resize(static_cast<size_t>(len))) {
-                        all_ok = false;
-                        break;
-                    }
-                    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-                    if (!sqe) {
-                        all_ok = false;
-                        break;
-                    }
-                    io_uring_prep_read(sqe, blk_fd_, out_bufs[base + k].data(),
-                                       static_cast<unsigned>(len),
-                                       runs_off_len[base + k].first);
-                    io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(static_cast<uintptr_t>(base + k)));
+        struct VkvIoUringCache {
+            struct io_uring ring{};
+            unsigned qd = 0;
+            bool initialized = false;
+            ~VkvIoUringCache() { reset(); }
+            void reset() {
+                if (initialized) {
+                    io_uring_queue_exit(&ring);
+                    initialized = false;
+                    qd = 0;
                 }
-                if (!all_ok) break;
-                if (io_uring_submit(&ring) < 0) {
+            }
+            bool ensure(unsigned target_qd) {
+                if (initialized && qd >= target_qd) return true;
+                reset();
+                const unsigned init_qd = std::clamp<unsigned>(target_qd, 2u, 256u);
+                if (io_uring_queue_init(init_qd, &ring, 0) == 0) {
+                    qd = init_qd;
+                    initialized = true;
+                    return true;
+                }
+                return false;
+            }
+        };
+        thread_local VkvIoUringCache tl_ring;
+        const unsigned desired_qd = std::clamp<unsigned>(std::max<unsigned>(cfg_.io_queue_depth, 2u), 2u, 256u);
+        const size_t n_runs = runs_off_len.size();
+        const unsigned qd = static_cast<unsigned>(std::min<size_t>(desired_qd, n_runs));
+        if (tl_ring.ensure(desired_qd)) {
+            bool all_ok = true;
+            for (size_t i = 0; i < n_runs; ++i) {
+                if (runs_off_len[i].second > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                    !out_bufs[i].resize(static_cast<size_t>(runs_off_len[i].second))) {
                     all_ok = false;
                     break;
                 }
-                for (size_t k = 0; k < cnt; ++k) {
+            }
+            if (all_ok) {
+                size_t next_submit = 0;
+                size_t completed = 0;
+                size_t inflight = 0;
+                while (all_ok && completed < n_runs) {
+                    unsigned pushed = 0;
+                    while (next_submit < n_runs && inflight < qd) {
+                        struct io_uring_sqe* sqe = io_uring_get_sqe(&tl_ring.ring);
+                        if (!sqe) break;
+                        io_uring_prep_read(sqe, blk_fd_, out_bufs[next_submit].data(),
+                                           static_cast<unsigned>(runs_off_len[next_submit].second),
+                                           runs_off_len[next_submit].first);
+                        io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(static_cast<uintptr_t>(next_submit)));
+                        ++next_submit;
+                        ++inflight;
+                        ++pushed;
+                    }
+                    if (pushed > 0) {
+                        if (io_uring_submit(&tl_ring.ring) < 0) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if (inflight == 0) break;
                     struct io_uring_cqe* cqe = nullptr;
-                    if (io_uring_wait_cqe(&ring, &cqe) < 0) {
+                    if (io_uring_wait_cqe(&tl_ring.ring, &cqe) < 0) {
                         all_ok = false;
                         break;
                     }
-                    const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqe)));
-                    const int res = cqe->res;
-                    io_uring_cqe_seen(&ring, cqe);
-                    if (res != static_cast<int>(runs_off_len[idx].second)) {
-                        all_ok = false;
+                    while (true) {
+                        const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(io_uring_cqe_get_data(cqe)));
+                        const int res = cqe->res;
+                        io_uring_cqe_seen(&tl_ring.ring, cqe);
+                        --inflight;
+                        ++completed;
+                        if (idx >= n_runs || res != static_cast<int>(runs_off_len[idx].second)) {
+                            all_ok = false;
+                        }
+                        if (inflight == 0 || io_uring_peek_cqe(&tl_ring.ring, &cqe) != 0) break;
                     }
                 }
+                while (inflight > 0) {
+                    struct io_uring_cqe* cqe = nullptr;
+                    if (io_uring_wait_cqe(&tl_ring.ring, &cqe) < 0) {
+                        tl_ring.reset();
+                        break;
+                    }
+                    io_uring_cqe_seen(&tl_ring.ring, cqe);
+                    --inflight;
+                }
+                if (all_ok) return true;
             }
-            io_uring_queue_exit(&ring);
-            if (all_ok) return true;
         }
     }
 #endif
@@ -3317,7 +3450,7 @@ bool NvmeKvStore::append_block_f32(uint32_t seq_id,
         }
     }
 
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     return write_block_record_locked(seq_id, layer, start_pos, n_valid,
                                      k_buf.data(), k_buf.size(),
                                      v_buf.data(), v_buf.size(),
@@ -3339,7 +3472,7 @@ bool NvmeKvStore::append_block_raw(uint32_t seq_id,
                                    const int32_t* token_pos,
                                    uint64_t* out_phys_id) {
     if (!k_bytes || !v_bytes) return false;
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     return write_block_record_locked(seq_id, layer, start_pos, n_valid,
                                      static_cast<const uint8_t*>(k_bytes), k_nbytes,
                                      static_cast<const uint8_t*>(v_bytes), v_nbytes,
@@ -3362,8 +3495,8 @@ void NvmeKvStore::release_phys_locked(uint64_t phys_id) {
 
 bool NvmeKvStore::fork_sequence(uint32_t src_seq_id, uint32_t dst_seq_id) {
     if (src_seq_id == dst_seq_id) return true;
-    std::unique_lock<std::mutex> lock(mu_);
-    wait_for_active_blk_reads_locked(lock);
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    wait_for_active_blk_reads_locked();
     // Drop any previous blocks owned by dst_seq_id first.
     for (auto it = seq_blocks_.begin(); it != seq_blocks_.end();) {
         if (it->first.seq_id == dst_seq_id) {
@@ -3407,8 +3540,8 @@ bool NvmeKvStore::fork_sequence(uint32_t src_seq_id, uint32_t dst_seq_id) {
 }
 
 void NvmeKvStore::truncate_sequence(uint32_t seq_id, int32_t max_keep_pos_inclusive) {
-    std::unique_lock<std::mutex> lock(mu_);
-    wait_for_active_blk_reads_locked(lock);
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    wait_for_active_blk_reads_locked();
     std::vector<uint32_t> touched_layers;
     for (auto& kv : seq_blocks_) {
         if (kv.first.seq_id != seq_id) continue;
@@ -3437,8 +3570,8 @@ void NvmeKvStore::truncate_sequence(uint32_t seq_id, int32_t max_keep_pos_inclus
 }
 
 void NvmeKvStore::drop_sequence(uint32_t seq_id) {
-    std::unique_lock<std::mutex> lock(mu_);
-    wait_for_active_blk_reads_locked(lock);
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    wait_for_active_blk_reads_locked();
     for (auto it = seq_blocks_.begin(); it != seq_blocks_.end();) {
         if (it->first.seq_id == seq_id) {
             for (uint64_t pid : it->second) release_phys_locked(pid);
@@ -3485,8 +3618,8 @@ void NvmeKvStore::drop_sequence(uint32_t seq_id) {
 }
 
 void NvmeKvStore::clear_all() {
-    std::unique_lock<std::mutex> lock(mu_);
-    wait_for_active_blk_reads_locked(lock);
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    wait_for_active_blk_reads_locked();
     for (auto& kv : phys_table_) {
         kv.second.alive = false;
         kv.second.refcount = 0;
@@ -3516,19 +3649,19 @@ void NvmeKvStore::clear_all() {
 }
 
 size_t NvmeKvStore::sequence_block_count(uint32_t seq_id, uint32_t layer) const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     auto it = seq_blocks_.find(LayerSeqKey{seq_id, layer});
     return (it == seq_blocks_.end()) ? 0u : it->second.size();
 }
 
 std::vector<uint64_t> NvmeKvStore::sequence_physical_blocks(uint32_t seq_id, uint32_t layer) const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     auto it = seq_blocks_.find(LayerSeqKey{seq_id, layer});
     return (it == seq_blocks_.end()) ? std::vector<uint64_t>{} : it->second;
 }
 
 bool NvmeKvStore::get_block_meta(uint64_t physical_id, VkvBlockMeta& out) const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     auto it = phys_table_.find(physical_id);
     if (it == phys_table_.end() || !it->second.alive) return false;
     out.physical_id = it->second.physical_id;
@@ -3607,7 +3740,7 @@ bool NvmeKvStore::read_blocks_raw(const std::vector<uint64_t>& physical_ids,
     std::vector<Run> runs;
     std::vector<std::pair<uint64_t, uint64_t>> off_lens;
 
-    std::unique_lock<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     if (!is_open_) return false;
     metas.reserve(sorted.size());
     for (uint64_t pid : sorted) {
@@ -3628,28 +3761,27 @@ bool NvmeKvStore::read_blocks_raw(const std::vector<uint64_t>& physical_ids,
         }
     }
 
-    // Pin active block reads so drop/truncate/clear/close/fork wait until I/O finishes,
-    // while allowing append_block_* to proceed concurrently on distinct sectors.
-    ++active_blk_reads_;
+    // Pin active block reads under io_mu_ (lock order: mu_ < io_mu_) so drop/truncate/clear/close/fork
+    // wait until I/O finishes, while allowing concurrent reads and append_block_* on distinct sectors.
+    {
+        std::lock_guard<std::mutex> io_lk(io_mu_);
+        ++active_blk_reads_;
+    }
     struct ReadPinGuard {
-        std::mutex& mu;
+        std::mutex& io_mu;
         std::condition_variable& cv;
         size_t& active;
         bool released = false;
-        void release_locked() {
+        void release() {
             if (!released) {
                 released = true;
+                std::lock_guard<std::mutex> lk(io_mu);
                 if (active > 0u) --active;
                 if (active == 0u) cv.notify_all();
             }
         }
-        ~ReadPinGuard() {
-            if (!released) {
-                std::lock_guard<std::mutex> lk(mu);
-                release_locked();
-            }
-        }
-    } pin{mu_, io_cv_, active_blk_reads_};
+        ~ReadPinGuard() { release(); }
+    } pin{io_mu_, io_cv_, active_blk_reads_};
     const uint64_t rec_bytes = blk_record_bytes_;
     const uint64_t k_bytes = k_payload_bytes_;
     const uint64_t v_bytes = v_payload_bytes_;
@@ -3680,11 +3812,10 @@ bool NvmeKvStore::read_blocks_raw(const std::vector<uint64_t>& physical_ids,
         }
     }
 
-    lock.lock();
-    stats_.pread_ops += runs.size();
-    stats_.pread_blocks += metas.size();
-    stats_.pread_us += (now_us() - t0);
-    pin.release_locked();
+    pread_ops_.fetch_add(runs.size(), std::memory_order_relaxed);
+    pread_blocks_.fetch_add(metas.size(), std::memory_order_relaxed);
+    pread_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
+    pin.release();
     return true;
 }
 
@@ -3709,7 +3840,7 @@ bool NvmeKvStore::read_blocks_f32(const std::vector<uint64_t>& physical_ids,
     std::vector<Run> runs;
     std::vector<std::pair<uint64_t, uint64_t>> off_lens;
 
-    std::unique_lock<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     if (!is_open_) return false;
     metas.reserve(sorted.size());
     for (uint64_t pid : sorted) {
@@ -3730,26 +3861,25 @@ bool NvmeKvStore::read_blocks_f32(const std::vector<uint64_t>& physical_ids,
         }
     }
 
-    ++active_blk_reads_;
+    {
+        std::lock_guard<std::mutex> io_lk(io_mu_);
+        ++active_blk_reads_;
+    }
     struct ReadPinGuard {
-        std::mutex& mu;
+        std::mutex& io_mu;
         std::condition_variable& cv;
         size_t& active;
         bool released = false;
-        void release_locked() {
+        void release() {
             if (!released) {
                 released = true;
+                std::lock_guard<std::mutex> lk(io_mu);
                 if (active > 0u) --active;
                 if (active == 0u) cv.notify_all();
             }
         }
-        ~ReadPinGuard() {
-            if (!released) {
-                std::lock_guard<std::mutex> lk(mu);
-                release_locked();
-            }
-        }
-    } pin{mu_, io_cv_, active_blk_reads_};
+        ~ReadPinGuard() { release(); }
+    } pin{io_mu_, io_cv_, active_blk_reads_};
     const uint64_t rec_bytes = blk_record_bytes_;
     lock.unlock();
 
@@ -3772,11 +3902,10 @@ bool NvmeKvStore::read_blocks_f32(const std::vector<uint64_t>& physical_ids,
         }
     }
 
-    lock.lock();
-    stats_.pread_ops += runs.size();
-    stats_.pread_blocks += metas.size();
-    stats_.pread_us += (now_us() - t0);
-    pin.release_locked();
+    pread_ops_.fetch_add(runs.size(), std::memory_order_relaxed);
+    pread_blocks_.fetch_add(metas.size(), std::memory_order_relaxed);
+    pread_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
+    pin.release();
     return true;
 }
 
@@ -3788,14 +3917,14 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
                                   uint32_t n_complete_blocks,
                                   uint32_t top_k_blocks,
                                   std::vector<uint64_t>& out_phys_ids,
-                                  std::vector<float>& out_scores) {
+                                  std::vector<float>& out_scores) const {
     out_phys_ids.clear();
     out_scores.clear();
     if (!q_idx || n_idx_heads == 0 || n_tokens == 0 || top_k_blocks == 0 || cfg_.idx_dim == 0) {
         return true;
     }
 
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     if (!is_open_ || cfg_.index_kind != VkvIndexKind::QsaPooledKey) return false;
     auto sit = seq_blocks_.find(LayerSeqKey{seq_id, layer});
     if (sit == seq_blocks_.end() || sit->second.empty()) return true;
@@ -3924,27 +4053,28 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
             };
 
             if (n_avail >= 4096u) {
-                constexpr size_t kChunks = 8u;
+                const size_t n_chunks = worker_pool_ ? worker_pool_->max_threads() : 8u;
 #if defined(__APPLE__)
                 struct ScoreCtx {
                     decltype(score_range)* fn;
                     size_t n_avail;
+                    size_t n_chunks;
                 };
-                ScoreCtx sctx{&score_range, n_avail};
-                dispatch_apply_f(kChunks,
+                ScoreCtx sctx{&score_range, n_avail, n_chunks};
+                dispatch_apply_f(n_chunks,
                                  dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                                  &sctx,
                                  [](void* raw, size_t c) {
                                      auto* ctx = static_cast<ScoreCtx*>(raw);
-                                     const size_t lo = (c * ctx->n_avail) / kChunks;
-                                     const size_t hi = ((c + 1u) * ctx->n_avail) / kChunks;
+                                     const size_t lo = (c * ctx->n_avail) / ctx->n_chunks;
+                                     const size_t hi = ((c + 1u) * ctx->n_avail) / ctx->n_chunks;
                                      (*ctx->fn)(lo, hi);
                                  });
 #else
                 if (worker_pool_) {
-                    worker_pool_->parallel_for(kChunks, [&](size_t c) {
-                        const size_t lo = (c * n_avail) / kChunks;
-                        const size_t hi = ((c + 1u) * n_avail) / kChunks;
+                    worker_pool_->parallel_for(n_chunks, [&](size_t c) {
+                        const size_t lo = (c * n_avail) / n_chunks;
+                        const size_t hi = ((c + 1u) * n_avail) / n_chunks;
                         score_range(lo, hi);
                     });
                 } else {
@@ -4312,11 +4442,233 @@ bool NvmeKvStore::score_qsa_index(uint32_t seq_id,
     return true;
 }
 
+bool NvmeKvStore::score_qsa_index_multi_layer(uint32_t seq_id,
+                                              const int32_t* layers,
+                                              size_t n_layers,
+                                              const float* q_idx_all,
+                                              uint32_t n_idx_heads,
+                                              uint32_t top_k_blocks,
+                                              std::vector<std::vector<uint64_t>>& out_phys_ids,
+                                              std::vector<std::vector<float>>& out_scores) const {
+    out_phys_ids.assign(n_layers, {});
+    out_scores.assign(n_layers, {});
+    if (n_layers == 0 || !layers || !q_idx_all || n_idx_heads == 0 || top_k_blocks == 0 || cfg_.idx_dim == 0) {
+        return true;
+    }
+
+    const size_t idx_dim = cfg_.idx_dim;
+    const size_t q_per_layer = static_cast<size_t>(n_idx_heads) * idx_dim;
+    const size_t q8_row_b = vkv_q8_0_row_bytes(idx_dim);
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(idx_dim));
+
+#if defined(__ARM_NEON) || defined(__x86_64__) || defined(_M_X64)
+    if ((idx_dim % 32u) == 0u && n_idx_heads <= 8u) {
+        bool use_fast = true;
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (!is_open_ || cfg_.index_kind != VkvIndexKind::QsaPooledKey) return false;
+        const size_t q8_cache_elems = phys_qsa_q8_.size() / q8_row_b;
+        std::vector<const std::vector<uint64_t>*> layer_pids(n_layers, nullptr);
+        std::vector<std::vector<std::pair<float, uint64_t>>> layer_scored(n_layers);
+        size_t total_blocks = 0;
+
+        for (size_t li = 0; li < n_layers; ++li) {
+            if (layers[li] < 0) return false;
+            auto sit = seq_blocks_.find(LayerSeqKey{seq_id, static_cast<uint32_t>(layers[li])});
+            if (sit == seq_blocks_.end() || sit->second.empty()) continue;
+            const auto& pids = sit->second;
+            for (uint64_t pid : pids) {
+                if (pid >= q8_cache_elems) {
+                    use_fast = false;
+                    break;
+                }
+            }
+            if (!use_fast) break;
+            layer_pids[li] = &pids;
+            layer_scored[li].resize(pids.size());
+            total_blocks += pids.size();
+        }
+
+        if (use_fast) {
+            if (total_blocks == 0) return true;
+            const size_t n_sb = idx_dim / 32u;
+            const size_t n_threads = worker_pool_ ? worker_pool_->max_threads() : vkv_detect_physical_cores();
+            const size_t chunks_per_layer = (total_blocks >= 4096u)
+                ? std::clamp<size_t>((n_threads * 2u + n_layers - 1u) / n_layers, 1u, 16u)
+                : 1u;
+
+            struct LayerTask {
+                size_t li = 0;
+                size_t lo = 0;
+                size_t hi = 0;
+            };
+            std::vector<LayerTask> tasks;
+            tasks.reserve(n_layers * chunks_per_layer);
+            for (size_t li = 0; li < n_layers; ++li) {
+                if (!layer_pids[li]) continue;
+                const size_t n_avail = layer_pids[li]->size();
+                const size_t nc = (n_avail >= 1024u) ? chunks_per_layer : 1u;
+                for (size_t c = 0; c < nc; ++c) {
+                    const size_t lo = (c * n_avail) / nc;
+                    const size_t hi = ((c + 1u) * n_avail) / nc;
+                    if (lo < hi) tasks.push_back({li, lo, hi});
+                }
+            }
+
+            auto run_task = [&](size_t tidx) {
+                const auto& t = tasks[tidx];
+                const auto& pids = *layer_pids[t.li];
+                const float* q_idx = q_idx_all + t.li * q_per_layer;
+                auto& scored_fast = layer_scored[t.li];
+#if defined(__ARM_NEON)
+                for (size_t i = t.lo; i < t.hi; ++i) {
+                    const uint64_t pid = pids[i];
+                    const uint8_t* krec = phys_qsa_q8_.data() + static_cast<size_t>(pid) * q8_row_b;
+                    float32x4_t hacc[8];
+                    for (uint32_t h = 0; h < n_idx_heads; ++h) hacc[h] = vdupq_n_f32(0.0f);
+                    for (size_t sb = 0; sb < n_sb; ++sb) {
+                        const uint8_t* sb_ptr = krec + sb * 34u;
+                        uint16_t d16 = 0;
+                        std::memcpy(&d16, sb_ptr, 2u);
+                        const float d = vkv_f16_to_f32(d16);
+                        const int8x16_t k0 = vld1q_s8(reinterpret_cast<const int8_t*>(sb_ptr + 2u));
+                        const int8x16_t k1 = vld1q_s8(reinterpret_cast<const int8_t*>(sb_ptr + 18u));
+                        const int16x8_t k0_lo = vmovl_s8(vget_low_s8(k0));
+                        const int16x8_t k0_hi = vmovl_s8(vget_high_s8(k0));
+                        const int16x8_t k1_lo = vmovl_s8(vget_low_s8(k1));
+                        const int16x8_t k1_hi = vmovl_s8(vget_high_s8(k1));
+                        const float32x4_t kf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(k0_lo)));
+                        const float32x4_t kf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(k0_lo)));
+                        const float32x4_t kf2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(k0_hi)));
+                        const float32x4_t kf3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(k0_hi)));
+                        const float32x4_t kf4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(k1_lo)));
+                        const float32x4_t kf5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(k1_lo)));
+                        const float32x4_t kf6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(k1_hi)));
+                        const float32x4_t kf7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(k1_hi)));
+                        const float32x4_t dv = vdupq_n_f32(d);
+                        const size_t q_off = sb * 32u;
+                        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                            const float* qv = q_idx + static_cast<size_t>(h) * idx_dim + q_off;
+                            float32x4_t s = vmulq_f32(vld1q_f32(qv + 0u), kf0);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 4u), kf1);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 8u), kf2);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 12u), kf3);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 16u), kf4);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 20u), kf5);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 24u), kf6);
+                            s = vfmaq_f32(s, vld1q_f32(qv + 28u), kf7);
+                            hacc[h] = vfmaq_f32(hacc[h], s, dv);
+                        }
+                    }
+                    float sum_h = 0.0f;
+                    for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                        const float dot = vaddvq_f32(hacc[h]);
+                        if (dot > 0.0f) sum_h += dot;
+                    }
+                    scored_fast[i] = {sum_h * inv_sqrt_d, pid};
+                }
+#else
+                if (vkv_cpu_has_avx2_fma()) {
+                    vkv_score_qsa_single_range_avx2_fma(
+                        pids.data(), t.lo, t.hi, phys_qsa_q8_.data(), q8_row_b,
+                        q_idx, n_idx_heads, idx_dim, inv_sqrt_d, scored_fast.data());
+                    return;
+                }
+                for (size_t i = t.lo; i < t.hi; ++i) {
+                    const uint64_t pid = pids[i];
+                    const uint8_t* krec = phys_qsa_q8_.data() + static_cast<size_t>(pid) * q8_row_b;
+                    float hacc[8] = {};
+                    for (size_t sb = 0; sb < n_sb; ++sb) {
+                        const uint8_t* sb_ptr = krec + sb * 34u;
+                        uint16_t d16 = 0;
+                        std::memcpy(&d16, sb_ptr, 2u);
+                        const float d = vkv_f16_to_f32(d16);
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(sb_ptr + 2u);
+                        const size_t q_off = sb * 32u;
+                        for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                            const float* qv = q_idx + static_cast<size_t>(h) * idx_dim + q_off;
+                            float s = 0.0f;
+                            for (size_t j = 0; j < 32u; ++j) s += qv[j] * static_cast<float>(qs[j]);
+                            hacc[h] += s * d;
+                        }
+                    }
+                    float sum_h = 0.0f;
+                    for (uint32_t h = 0; h < n_idx_heads; ++h) {
+                        if (hacc[h] > 0.0f) sum_h += hacc[h];
+                    }
+                    scored_fast[i] = {sum_h * inv_sqrt_d, pid};
+                }
+#endif
+            };
+
+            auto run_sort = [&](size_t li) {
+                if (!layer_pids[li]) return;
+                auto& scored_fast = layer_scored[li];
+                const size_t k = std::min<size_t>(top_k_blocks, scored_fast.size());
+                if (k == 0) return;
+                auto raw_desc = [](const std::pair<float, uint64_t>& a, const std::pair<float, uint64_t>& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                };
+                std::partial_sort(scored_fast.begin(),
+                                  scored_fast.begin() + static_cast<std::ptrdiff_t>(k),
+                                  scored_fast.end(), raw_desc);
+                out_phys_ids[li].reserve(k);
+                out_scores[li].reserve(k);
+                for (size_t i = 0; i < k; ++i) {
+                    out_scores[li].push_back(scored_fast[i].first);
+                    out_phys_ids[li].push_back(scored_fast[i].second);
+                }
+            };
+
+            if (tasks.size() > 1u && total_blocks >= 4096u) {
+#if defined(__APPLE__)
+                struct TaskCtx { decltype(run_task)* fn; };
+                TaskCtx tctx{&run_task};
+                dispatch_apply_f(tasks.size(),
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &tctx,
+                                 [](void* raw, size_t c) { (*static_cast<TaskCtx*>(raw)->fn)(c); });
+                struct SortCtx { decltype(run_sort)* fn; };
+                SortCtx sctx{&run_sort};
+                dispatch_apply_f(n_layers,
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &sctx,
+                                 [](void* raw, size_t c) { (*static_cast<SortCtx*>(raw)->fn)(c); });
+#else
+                if (worker_pool_) {
+                    worker_pool_->parallel_for(tasks.size(), run_task);
+                    worker_pool_->parallel_for(n_layers, run_sort);
+                } else {
+                    for (size_t i = 0; i < tasks.size(); ++i) run_task(i);
+                    for (size_t li = 0; li < n_layers; ++li) run_sort(li);
+                }
+#endif
+            } else {
+                for (size_t i = 0; i < tasks.size(); ++i) run_task(i);
+                for (size_t li = 0; li < n_layers; ++li) run_sort(li);
+            }
+            return true;
+        }
+    }
+#endif
+
+    // Fallback: per-layer score_qsa_index
+    for (size_t li = 0; li < n_layers; ++li) {
+        if (layers[li] < 0) return false;
+        if (!score_qsa_index(seq_id, static_cast<uint32_t>(layers[li]),
+                             q_idx_all + li * q_per_layer, n_idx_heads, 1u, 0u,
+                             top_k_blocks, out_phys_ids[li], out_scores[li])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NvmeKvStore::read_qsa_pooled_keys(const std::vector<uint64_t>& physical_ids,
                                        std::vector<float>& out_flat_f32) const {
     out_flat_f32.clear();
     if (physical_ids.empty()) return true;
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     if (!is_open_ || cfg_.index_kind != VkvIndexKind::QsaPooledKey || cfg_.idx_dim == 0) return false;
     out_flat_f32.resize(physical_ids.size() * cfg_.idx_dim, 0.0f);
     const size_t q8_row_b = vkv_q8_0_row_bytes(cfg_.idx_dim);
@@ -4387,7 +4739,7 @@ bool NvmeKvStore::query_hierarchical_box(uint32_t seq_id,
     out_phys_ids.clear();
     if (!q_vecs || n_q == 0 || top_leaf_boxes == 0) return true;
 
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> lock(mu_);
     if (!is_open_ || cfg_.index_kind != VkvIndexKind::HierarchicalBox) return false;
     auto it = superboxes_.find(BoxGroupKey{seq_id, layer, kv_group});
     if (it == superboxes_.end() || it->second.empty()) return true;
@@ -4490,9 +4842,8 @@ bool NvmeKvStore::query_hierarchical_box(uint32_t seq_id,
 }
 
 void NvmeKvStore::record_refresh_result(bool is_hit) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (is_hit) ++stats_.refresh_hits;
-    else ++stats_.refresh_misses;
+    if (is_hit) refresh_hits_.fetch_add(1u, std::memory_order_relaxed);
+    else refresh_misses_.fetch_add(1u, std::memory_order_relaxed);
 }
 
 bool NvmeKvStore::persist_manifest(std::string* err_out) const {
@@ -4775,13 +5126,37 @@ bool vkv_env_profile_enabled() {
 
 } // namespace
 
-VkvPrefetchWorker::VkvPrefetchWorker(NvmeKvStore* store, SnapshotFn snapshot_fn)
+VkvPrefetchWorker::VkvPrefetchWorker(NvmeKvStore* store, SnapshotFn snapshot_fn, size_t max_workers)
     : store_(store),
       snapshot_fn_(std::move(snapshot_fn)),
+      max_workers_(std::clamp<size_t>(max_workers, 1u, 16u)),
       profile_log_(vkv_env_profile_enabled()) {}
 
 VkvPrefetchWorker::~VkvPrefetchWorker() {
     shutdown();
+}
+
+void VkvPrefetchWorker::ensure_workers_locked(size_t desired) {
+    const size_t target = std::clamp<size_t>(desired, 1u, max_workers_);
+    while (workers_.size() < target) {
+        workers_.emplace_back(&VkvPrefetchWorker::worker_loop, this);
+    }
+}
+
+void VkvPrefetchWorker::recycle_buffer_locked(std::vector<uint8_t>&& buf) {
+    if (buf.empty()) return;
+    buf.clear();
+    const size_t cap_limit = max_workers_ + 1u;
+    if (recycle_kv_bufs_.size() < cap_limit) {
+        recycle_kv_bufs_.push_back(std::move(buf));
+    } else {
+        auto it = std::min_element(
+            recycle_kv_bufs_.begin(), recycle_kv_bufs_.end(),
+            [](const auto& a, const auto& b) { return a.capacity() < b.capacity(); });
+        if (it != recycle_kv_bufs_.end() && buf.capacity() > it->capacity()) {
+            *it = std::move(buf);
+        }
+    }
 }
 
 bool VkvPrefetchWorker::submit(VkvPrefetchJob&& job) {
@@ -4789,19 +5164,29 @@ bool VkvPrefetchWorker::submit(VkvPrefetchJob&& job) {
         return false;
     }
     std::lock_guard<std::mutex> lk(mu_);
-    if (stop_ || state_ == VkvPrefetchState::Prefetching) {
+    if (stop_) {
         return false;
     }
-    if (!thread_started_) {
-        thread_started_ = true;
-        worker_ = std::thread(&VkvPrefetchWorker::worker_loop, this);
+    const uint32_t sid = job.seq_id;
+    SeqSlot& slot = slots_[sid];
+    if (slot.state == VkvPrefetchState::Prefetching || slot.queued || slot.running) {
+        return false;
     }
-    job.epoch = epoch_;
-    staged_ = VkvPrefetchStagedBatch{};
-    active_job_ = std::move(job);
-    cancel_flag_ = false;
-    cancel_atomic_.store(false, std::memory_order_release);
-    state_ = VkvPrefetchState::Prefetching;
+    size_t active_count = 0;
+    for (const auto& [k, s] : slots_) {
+        (void)k;
+        if (s.queued || s.running) ++active_count;
+    }
+    ensure_workers_locked(active_count + 1u);
+
+    job.epoch = slot.epoch;
+    slot.staged = VkvPrefetchStagedBatch{};
+    slot.pending_job = std::move(job);
+    slot.cancel_token = std::make_shared<std::atomic<bool>>(false);
+    slot.state = VkvPrefetchState::Prefetching;
+    slot.queued = true;
+    last_state_ = VkvPrefetchState::Prefetching;
+    ready_queue_.push_back(sid);
     ++stats_.submitted;
     cv_work_.notify_one();
     return true;
@@ -4810,28 +5195,70 @@ bool VkvPrefetchWorker::submit(VkvPrefetchJob&& job) {
 bool VkvPrefetchWorker::wait_and_take_staged(uint32_t expected_seq_id, VkvPrefetchStagedBatch& out) {
     out = VkvPrefetchStagedBatch{};
     std::unique_lock<std::mutex> lk(mu_);
-    if (state_ == VkvPrefetchState::Prefetching) {
-        const uint64_t t_wait0 = now_us();
-        cv_done_.wait(lk, [this]() { return state_ != VkvPrefetchState::Prefetching; });
-        stats_.total_wait_us += (now_us() - t_wait0);
+    auto it = slots_.find(expected_seq_id);
+    if (it == slots_.end()) {
+        // Backwards compatibility for single-worker callers/tests that wait with a mismatched seq_id.
+        if (max_workers_ == 1u) {
+            for (auto& [sid, sl] : slots_) {
+                (void)sid;
+                if (sl.state == VkvPrefetchState::Prefetching || sl.state == VkvPrefetchState::Staged) {
+                    const uint32_t other_sid = sid;
+                    if (sl.state == VkvPrefetchState::Prefetching) {
+                        const uint64_t t_wait0 = now_us();
+                        cv_done_.wait(lk, [&]() {
+                            auto oit = slots_.find(other_sid);
+                            return oit == slots_.end() || (!oit->second.queued && !oit->second.running);
+                        });
+                        stats_.total_wait_us += (now_us() - t_wait0);
+                    }
+                    auto oit = slots_.find(other_sid);
+                    if (oit != slots_.end() && oit->second.state == VkvPrefetchState::Staged) {
+                        ++stats_.stale_discarded;
+                        recycle_buffer_locked(std::move(oit->second.staged.flat_kv_buf));
+                        oit->second.staged = VkvPrefetchStagedBatch{};
+                        oit->second.state = VkvPrefetchState::Cancelled;
+                        last_state_ = VkvPrefetchState::Cancelled;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
     }
-    if (state_ == VkvPrefetchState::Staged &&
-        staged_.valid &&
-        staged_.ok &&
-        staged_.epoch == epoch_ &&
-        staged_.seq_id == expected_seq_id) {
-        out = std::move(staged_);
-        staged_ = VkvPrefetchStagedBatch{};
-        state_ = VkvPrefetchState::Committed;
+
+    if (it->second.queued || it->second.running) {
+        const uint64_t t_wait0 = now_us();
+        cv_done_.wait(lk, [&]() {
+            auto wit = slots_.find(expected_seq_id);
+            return wit == slots_.end() || (!wit->second.queued && !wit->second.running);
+        });
+        stats_.total_wait_us += (now_us() - t_wait0);
+        it = slots_.find(expected_seq_id);
+        if (it == slots_.end()) return false;
+    }
+
+    SeqSlot& slot = it->second;
+    if (slot.state == VkvPrefetchState::Staged &&
+        slot.staged.valid &&
+        slot.staged.ok &&
+        slot.staged.epoch == slot.epoch &&
+        slot.staged.seq_id == expected_seq_id) {
+        out = std::move(slot.staged);
+        slot.staged = VkvPrefetchStagedBatch{};
+        slot.state = VkvPrefetchState::Committed;
+        last_state_ = VkvPrefetchState::Committed;
         ++stats_.committed;
         return true;
     }
-    if (state_ == VkvPrefetchState::Staged) {
+    if (slot.state == VkvPrefetchState::Staged) {
         ++stats_.stale_discarded;
-        staged_ = VkvPrefetchStagedBatch{};
-        state_ = VkvPrefetchState::Cancelled;
-    } else if (staged_.valid) {
-        staged_ = VkvPrefetchStagedBatch{};
+        recycle_buffer_locked(std::move(slot.staged.flat_kv_buf));
+        slot.staged = VkvPrefetchStagedBatch{};
+        slot.state = VkvPrefetchState::Cancelled;
+        last_state_ = VkvPrefetchState::Cancelled;
+    } else if (slot.staged.valid) {
+        recycle_buffer_locked(std::move(slot.staged.flat_kv_buf));
+        slot.staged = VkvPrefetchStagedBatch{};
     }
     return false;
 }
@@ -4839,52 +5266,142 @@ bool VkvPrefetchWorker::wait_and_take_staged(uint32_t expected_seq_id, VkvPrefet
 void VkvPrefetchWorker::recycle_buffer(std::vector<uint8_t>&& buf) {
     if (buf.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    if (buf.capacity() >= recycle_kv_buf_.capacity()) {
-        buf.clear();
-        recycle_kv_buf_ = std::move(buf);
+    recycle_buffer_locked(std::move(buf));
+}
+
+void VkvPrefetchWorker::cancel_sequence(uint32_t seq_id, bool bump_epoch) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (bump_epoch) {
+        ++global_epoch_;
+    }
+    auto it = slots_.find(seq_id);
+    if (it == slots_.end()) {
+        if (bump_epoch) {
+            slots_[seq_id].epoch = global_epoch_;
+        }
+        return;
+    }
+    SeqSlot& slot = it->second;
+    if (bump_epoch) {
+        ++slot.epoch;
+    }
+    if (slot.cancel_token) {
+        slot.cancel_token->store(true, std::memory_order_release);
+    }
+    if (slot.queued) {
+        ready_queue_.erase(
+            std::remove(ready_queue_.begin(), ready_queue_.end(), seq_id),
+            ready_queue_.end());
+        slot.queued = false;
+        slot.pending_job = VkvPrefetchJob{};
+        slot.staged = VkvPrefetchStagedBatch{};
+        slot.state = VkvPrefetchState::Cancelled;
+        last_state_ = VkvPrefetchState::Cancelled;
+        ++stats_.cancelled;
+    }
+    if (slot.running) {
+        cv_done_.wait(lk, [&]() {
+            auto wit = slots_.find(seq_id);
+            return wit == slots_.end() || !wit->second.running;
+        });
+        it = slots_.find(seq_id);
+        if (it == slots_.end()) return;
+    }
+    SeqSlot& after = it->second;
+    if (after.staged.valid) {
+        ++stats_.stale_discarded;
+        recycle_buffer_locked(std::move(after.staged.flat_kv_buf));
+        after.staged = VkvPrefetchStagedBatch{};
+    }
+    if (after.state != VkvPrefetchState::Idle) {
+        after.state = VkvPrefetchState::Cancelled;
+        last_state_ = VkvPrefetchState::Cancelled;
     }
 }
 
 void VkvPrefetchWorker::cancel_and_drain(bool bump_epoch) {
     std::unique_lock<std::mutex> lk(mu_);
     if (bump_epoch) {
-        ++epoch_;
+        ++global_epoch_;
     }
-    cancel_flag_ = true;
-    cancel_atomic_.store(true, std::memory_order_release);
-    cv_done_.wait(lk, [this]() { return state_ != VkvPrefetchState::Prefetching; });
-    if (staged_.valid) {
-        ++stats_.stale_discarded;
-        staged_ = VkvPrefetchStagedBatch{};
+    ready_queue_.clear();
+    for (auto& [sid, slot] : slots_) {
+        (void)sid;
+        if (bump_epoch) {
+            ++slot.epoch;
+        }
+        if (slot.cancel_token) {
+            slot.cancel_token->store(true, std::memory_order_release);
+        }
+        if (slot.queued) {
+            slot.queued = false;
+            slot.pending_job = VkvPrefetchJob{};
+            slot.staged = VkvPrefetchStagedBatch{};
+            slot.state = VkvPrefetchState::Cancelled;
+            ++stats_.cancelled;
+        }
     }
-    if (state_ != VkvPrefetchState::Idle) {
-        state_ = VkvPrefetchState::Cancelled;
+    cv_done_.wait(lk, [this]() {
+        for (const auto& [sid, slot] : slots_) {
+            (void)sid;
+            if (slot.running) return false;
+        }
+        return true;
+    });
+    for (auto& [sid, slot] : slots_) {
+        (void)sid;
+        if (slot.staged.valid) {
+            ++stats_.stale_discarded;
+            recycle_buffer_locked(std::move(slot.staged.flat_kv_buf));
+            slot.staged = VkvPrefetchStagedBatch{};
+        }
+        if (slot.state != VkvPrefetchState::Idle) {
+            slot.state = VkvPrefetchState::Cancelled;
+            last_state_ = VkvPrefetchState::Cancelled;
+        }
     }
 }
 
 void VkvPrefetchWorker::shutdown() {
-    std::thread to_join;
+    std::vector<std::thread> to_join;
     VkvPrefetchStats snap{};
+    size_t n_workers = 0;
     bool do_print = false;
     {
         std::unique_lock<std::mutex> lk(mu_);
-        ++epoch_;
-        cancel_flag_ = true;
-        cancel_atomic_.store(true, std::memory_order_release);
+        ++global_epoch_;
+        ready_queue_.clear();
+        for (auto& [sid, slot] : slots_) {
+            (void)sid;
+            ++slot.epoch;
+            if (slot.cancel_token) {
+                slot.cancel_token->store(true, std::memory_order_release);
+            }
+            if (slot.queued) {
+                slot.queued = false;
+                slot.pending_job = VkvPrefetchJob{};
+            }
+            slot.staged = VkvPrefetchStagedBatch{};
+        }
         stop_ = true;
         cv_work_.notify_all();
-        if (thread_started_ && worker_.joinable()) {
-            to_join = std::move(worker_);
-        }
-        staged_ = VkvPrefetchStagedBatch{};
+        to_join = std::move(workers_);
+        n_workers = to_join.size();
     }
-    if (to_join.joinable()) {
-        to_join.join();
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
-        state_ = VkvPrefetchState::Idle;
-        recycle_kv_buf_.clear();
+        for (auto& [sid, slot] : slots_) {
+            (void)sid;
+            slot.state = VkvPrefetchState::Idle;
+            slot.running = false;
+            slot.queued = false;
+            slot.staged = VkvPrefetchStagedBatch{};
+        }
+        last_state_ = VkvPrefetchState::Idle;
+        recycle_kv_bufs_.clear();
         if (profile_log_ && !profile_printed_ && stats_.submitted > 0) {
             profile_printed_ = true;
             snap = stats_;
@@ -4898,25 +5415,45 @@ void VkvPrefetchWorker::shutdown() {
                                    static_cast<double>(std::max<uint64_t>(1u, snap.committed));
         std::fprintf(stderr,
                      "[vkv-async-prof] submitted=%llu staged=%llu committed=%llu cancelled=%llu "
-                     "stale_discarded=%llu failed=%llu avg_bg_ms=%.2f avg_wait_ms=%.2f\n",
+                     "stale_discarded=%llu failed=%llu avg_bg_ms=%.2f avg_wait_ms=%.2f workers=%zu\n",
                      static_cast<unsigned long long>(snap.submitted),
                      static_cast<unsigned long long>(snap.staged),
                      static_cast<unsigned long long>(snap.committed),
                      static_cast<unsigned long long>(snap.cancelled),
                      static_cast<unsigned long long>(snap.stale_discarded),
                      static_cast<unsigned long long>(snap.failed),
-                     avg_bg_ms, avg_wait_ms);
+                     avg_bg_ms, avg_wait_ms, n_workers);
     }
 }
 
 VkvPrefetchState VkvPrefetchWorker::state() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return state_;
+    for (const auto& [sid, slot] : slots_) {
+        (void)sid;
+        if (slot.state == VkvPrefetchState::Prefetching) return VkvPrefetchState::Prefetching;
+    }
+    for (const auto& [sid, slot] : slots_) {
+        (void)sid;
+        if (slot.state == VkvPrefetchState::Staged) return VkvPrefetchState::Staged;
+    }
+    return last_state_;
+}
+
+VkvPrefetchState VkvPrefetchWorker::state(uint32_t seq_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = slots_.find(seq_id);
+    return (it == slots_.end()) ? VkvPrefetchState::Idle : it->second.state;
 }
 
 uint64_t VkvPrefetchWorker::epoch() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return epoch_;
+    return global_epoch_;
+}
+
+uint64_t VkvPrefetchWorker::epoch(uint32_t seq_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = slots_.find(seq_id);
+    return (it == slots_.end()) ? global_epoch_ : it->second.epoch;
 }
 
 VkvPrefetchStats VkvPrefetchWorker::stats() const {
@@ -4926,13 +5463,13 @@ VkvPrefetchStats VkvPrefetchWorker::stats() const {
 
 bool VkvPrefetchWorker::execute_job_sync(const VkvPrefetchJob& job, VkvPrefetchStagedBatch& out) const {
     std::vector<uint8_t> tmp;
-    return execute_job_impl(job, out, tmp, /*check_cancel=*/false);
+    return execute_job_impl(job, out, tmp, nullptr);
 }
 
 bool VkvPrefetchWorker::execute_job_impl(const VkvPrefetchJob& job,
                                          VkvPrefetchStagedBatch& out,
                                          std::vector<uint8_t>& reusable_buf,
-                                         bool check_cancel) const {
+                                         const std::atomic<bool>* cancel_token) const {
     out = VkvPrefetchStagedBatch{};
     out.epoch = job.epoch;
     out.seq_id = job.seq_id;
@@ -4946,7 +5483,7 @@ bool VkvPrefetchWorker::execute_job_impl(const VkvPrefetchJob& job,
     }
 
     auto cancelled = [&]() -> bool {
-        return check_cancel && cancel_atomic_.load(std::memory_order_acquire);
+        return cancel_token != nullptr && cancel_token->load(std::memory_order_acquire);
     };
 
     if (cancelled()) return false;
@@ -4966,23 +5503,25 @@ bool VkvPrefetchWorker::execute_job_impl(const VkvPrefetchJob& job,
         std::vector<uint32_t> free_slots;
     };
 
+    if (cancelled()) return false;
+
+    std::vector<std::vector<uint64_t>> all_top_pids;
+    std::vector<std::vector<float>> all_top_sc;
+    if (!store_->score_qsa_index_multi_layer(
+            job.seq_id, job.layers.data(), job.layers.size(),
+            job.q_idx_all.data(), job.n_idx_heads, job.demand_blocks,
+            all_top_pids, all_top_sc)) {
+        return false;
+    }
+
     std::vector<LayerPlan> plans(job.layers.size());
     std::vector<uint64_t> unique_pids;
     unique_pids.reserve(job.layers.size() * job.demand_blocks);
 
-    std::vector<uint64_t> top_pids;
-    std::vector<float> top_sc;
     for (size_t i = 0; i < job.layers.size(); ++i) {
         if (cancelled()) return false;
         const int32_t layer = job.layers[i];
-        const float* q_il = job.q_idx_all.data() + i * q_per_layer;
-        top_pids.clear();
-        top_sc.clear();
-        if (!store_->score_qsa_index(job.seq_id, static_cast<uint32_t>(layer),
-                                     q_il, job.n_idx_heads, 1u, 0u,
-                                     job.demand_blocks, top_pids, top_sc)) {
-            return false;
-        }
+        const auto& top_pids = all_top_pids[i];
 
         auto planned = VkvWorkingSetTracker::preview_refresh_with_config(
             job.tracker_cfg, snaps[i].tracker_state, top_pids, job.max_ws_blocks);
@@ -5162,52 +5701,71 @@ bool VkvPrefetchWorker::execute_job_impl(const VkvPrefetchJob& job,
 
 void VkvPrefetchWorker::worker_loop() {
     while (true) {
+        uint32_t sid = 0;
         VkvPrefetchJob job;
+        std::shared_ptr<std::atomic<bool>> cancel_token;
         std::vector<uint8_t> buf;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_work_.wait(lk, [this]() { return stop_ || state_ == VkvPrefetchState::Prefetching; });
+            cv_work_.wait(lk, [this]() { return stop_ || !ready_queue_.empty(); });
             if (stop_) {
-                if (state_ == VkvPrefetchState::Prefetching) {
-                    state_ = VkvPrefetchState::Cancelled;
-                    cv_done_.notify_all();
-                }
                 return;
             }
-            job = std::move(active_job_);
-            active_job_ = VkvPrefetchJob{};
-            buf = std::move(recycle_kv_buf_);
+            sid = ready_queue_.front();
+            ready_queue_.pop_front();
+            auto it = slots_.find(sid);
+            if (it == slots_.end() || !it->second.queued) {
+                continue;
+            }
+            SeqSlot& slot = it->second;
+            job = std::move(slot.pending_job);
+            slot.pending_job = VkvPrefetchJob{};
+            cancel_token = slot.cancel_token;
+            slot.queued = false;
+            slot.running = true;
+            if (!recycle_kv_bufs_.empty()) {
+                buf = std::move(recycle_kv_bufs_.back());
+                recycle_kv_bufs_.pop_back();
+            }
         }
 
         const uint64_t t0 = now_us();
         VkvPrefetchStagedBatch local_res;
-        const bool ok = execute_job_impl(job, local_res, buf, /*check_cancel=*/true);
+        const bool ok = execute_job_impl(job, local_res, buf, cancel_token.get());
         const uint64_t elapsed_us = now_us() - t0;
 
         std::lock_guard<std::mutex> lk(mu_);
         stats_.total_bg_us += elapsed_us;
-        if (stop_ || cancel_flag_ || job.epoch != epoch_) {
+        auto it = slots_.find(sid);
+        if (it == slots_.end()) {
+            recycle_buffer_locked(std::move(local_res.flat_kv_buf));
+            recycle_buffer_locked(std::move(buf));
+            cv_done_.notify_all();
+            continue;
+        }
+        SeqSlot& slot = it->second;
+        slot.running = false;
+        const bool was_cancelled = stop_ ||
+                                   (cancel_token && cancel_token->load(std::memory_order_acquire)) ||
+                                   (job.epoch != slot.epoch);
+        if (was_cancelled) {
             ++stats_.cancelled;
-            if (local_res.flat_kv_buf.capacity() >= recycle_kv_buf_.capacity()) {
-                local_res.flat_kv_buf.clear();
-                recycle_kv_buf_ = std::move(local_res.flat_kv_buf);
-            } else if (buf.capacity() >= recycle_kv_buf_.capacity()) {
-                buf.clear();
-                recycle_kv_buf_ = std::move(buf);
-            }
-            staged_ = VkvPrefetchStagedBatch{};
-            state_ = VkvPrefetchState::Cancelled;
+            recycle_buffer_locked(std::move(local_res.flat_kv_buf));
+            recycle_buffer_locked(std::move(buf));
+            slot.staged = VkvPrefetchStagedBatch{};
+            slot.state = VkvPrefetchState::Cancelled;
+            last_state_ = VkvPrefetchState::Cancelled;
         } else if (!ok || !local_res.ok) {
             ++stats_.failed;
-            if (buf.capacity() >= recycle_kv_buf_.capacity()) {
-                buf.clear();
-                recycle_kv_buf_ = std::move(buf);
-            }
-            staged_ = VkvPrefetchStagedBatch{};
-            state_ = VkvPrefetchState::Cancelled;
+            recycle_buffer_locked(std::move(local_res.flat_kv_buf));
+            recycle_buffer_locked(std::move(buf));
+            slot.staged = VkvPrefetchStagedBatch{};
+            slot.state = VkvPrefetchState::Cancelled;
+            last_state_ = VkvPrefetchState::Cancelled;
         } else {
-            staged_ = std::move(local_res);
-            state_ = VkvPrefetchState::Staged;
+            slot.staged = std::move(local_res);
+            slot.state = VkvPrefetchState::Staged;
+            last_state_ = VkvPrefetchState::Staged;
             ++stats_.staged;
         }
         cv_done_.notify_all();

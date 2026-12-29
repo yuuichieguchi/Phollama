@@ -4,9 +4,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -363,7 +365,18 @@ public:
                          uint32_t n_complete_blocks,
                          uint32_t top_k_blocks,
                          std::vector<uint64_t>& out_phys_ids,
-                         std::vector<float>& out_scores);
+                         std::vector<float>& out_scores) const;
+
+    // Batched single-token multi-layer QSA scoring under a single shared_lock.
+    // Preserves exact (score desc, pid asc) tie-breaking parity with score_qsa_index.
+    bool score_qsa_index_multi_layer(uint32_t seq_id,
+                                     const int32_t* layers,
+                                     size_t n_layers,
+                                     const float* q_idx_all, // [n_layers, n_idx_heads, idx_dim]
+                                     uint32_t n_idx_heads,
+                                     uint32_t top_k_blocks,
+                                     std::vector<std::vector<uint64_t>>& out_phys_ids,
+                                     std::vector<std::vector<float>>& out_scores) const;
 
     // Read dequantized pooled indexer keys ([physical_ids.size() * idx_dim]) from .kvidx.
     bool read_qsa_pooled_keys(const std::vector<uint64_t>& physical_ids,
@@ -455,7 +468,7 @@ private:
                                      std::vector<VkvAlignedBuffer>& out_bufs) const;
     int blk_fd_arg() const;
     int idx_fd_arg() const;
-    void wait_for_active_blk_reads_locked(std::unique_lock<std::mutex>& lk);
+    void wait_for_active_blk_reads_locked();
     void close_locked();
     void release_phys_locked(uint64_t phys_id);
     void rebuild_superboxes_locked(uint32_t seq_id, uint32_t layer);
@@ -483,7 +496,9 @@ private:
     uint64_t k_payload_bytes_ = 0;
     uint64_t v_payload_bytes_ = 0;
 
-    mutable std::mutex mu_;
+    // Strict lock ordering: mu_ < io_mu_.
+    mutable std::shared_mutex mu_;
+    mutable std::mutex io_mu_;
     mutable std::condition_variable io_cv_;
     mutable size_t active_blk_reads_ = 0;
     std::unique_ptr<VkvWorkerPool> worker_pool_;
@@ -510,6 +525,11 @@ private:
     std::unordered_map<BoxGroupKey, std::vector<SuperBoxEntry>, BoxGroupKeyHash> superboxes_;
     std::unordered_map<uint64_t, std::vector<VkvMinMaxBox>> leaf_box_cache_for_rollup_;
 
+    mutable std::atomic<uint64_t> pread_ops_{0};
+    mutable std::atomic<uint64_t> pread_blocks_{0};
+    mutable std::atomic<uint64_t> pread_us_{0};
+    mutable std::atomic<uint64_t> refresh_hits_{0};
+    mutable std::atomic<uint64_t> refresh_misses_{0};
     mutable VkvStoreStats stats_;
 };
 
@@ -608,58 +628,73 @@ public:
         uint32_t max_ws_blocks,
         std::vector<VkvPrefetchLayerSnapshot>& out_snaps)>;
 
-    VkvPrefetchWorker(NvmeKvStore* store, SnapshotFn snapshot_fn);
+    VkvPrefetchWorker(NvmeKvStore* store, SnapshotFn snapshot_fn, size_t max_workers = 1);
     ~VkvPrefetchWorker();
 
     VkvPrefetchWorker(const VkvPrefetchWorker&) = delete;
     VkvPrefetchWorker& operator=(const VkvPrefetchWorker&) = delete;
 
-    // Submit a new prefetch job. Returns false if stopped or already Prefetching.
+    // Submit a new prefetch job for job.seq_id. Returns false if stopped or seq_id is already Prefetching.
     bool submit(VkvPrefetchJob&& job);
 
-    // Wait for any active Prefetching job and take staged batch if epoch and seq_id match.
+    // Wait for any active Prefetching job for expected_seq_id and take staged batch if epoch matches.
     // Returns false and discards staged data if cancelled, failed, or mismatched.
     bool wait_and_take_staged(uint32_t expected_seq_id, VkvPrefetchStagedBatch& out);
 
     // Return flat_kv_buf capacity after H2D commit to avoid repeated large allocations.
     void recycle_buffer(std::vector<uint8_t>&& buf);
 
-    // Cancel any in-flight/staged job and block until worker exits Prefetching.
+    // Cancel any in-flight/staged job for a single sequence and block until it exits Prefetching.
+    void cancel_sequence(uint32_t seq_id, bool bump_epoch = true);
+
+    // Cancel all in-flight/staged jobs across all sequences and block until workers exit Prefetching.
     void cancel_and_drain(bool bump_epoch = true);
 
-    // Drain, stop background thread, and join.
+    // Drain, stop background threads, and join.
     void shutdown();
 
     // Synchronous execution helper sharing the exact staging logic (for parity testing).
     bool execute_job_sync(const VkvPrefetchJob& job, VkvPrefetchStagedBatch& out) const;
 
     VkvPrefetchState state() const;
+    VkvPrefetchState state(uint32_t seq_id) const;
     uint64_t epoch() const;
+    uint64_t epoch(uint32_t seq_id) const;
     VkvPrefetchStats stats() const;
 
 private:
+    struct SeqSlot {
+        VkvPrefetchState state = VkvPrefetchState::Idle;
+        uint64_t epoch = 0;
+        std::shared_ptr<std::atomic<bool>> cancel_token;
+        VkvPrefetchJob pending_job;
+        VkvPrefetchStagedBatch staged;
+        bool queued = false;
+        bool running = false;
+    };
+
     bool execute_job_impl(const VkvPrefetchJob& job,
                           VkvPrefetchStagedBatch& out,
                           std::vector<uint8_t>& reusable_buf,
-                          bool check_cancel) const;
+                          const std::atomic<bool>* cancel_token) const;
+    void ensure_workers_locked(size_t desired);
+    void recycle_buffer_locked(std::vector<uint8_t>&& buf);
     void worker_loop();
 
     NvmeKvStore* store_ = nullptr;
     SnapshotFn snapshot_fn_;
+    size_t max_workers_ = 1;
 
     mutable std::mutex mu_;
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
-    std::thread worker_;
-    bool thread_started_ = false;
+    std::vector<std::thread> workers_;
     bool stop_ = false;
-    bool cancel_flag_ = false;
-    std::atomic<bool> cancel_atomic_{false};
-    uint64_t epoch_ = 0;
-    VkvPrefetchState state_ = VkvPrefetchState::Idle;
-    VkvPrefetchJob active_job_;
-    VkvPrefetchStagedBatch staged_;
-    std::vector<uint8_t> recycle_kv_buf_;
+    uint64_t global_epoch_ = 0;
+    VkvPrefetchState last_state_ = VkvPrefetchState::Idle;
+    std::unordered_map<uint32_t, SeqSlot> slots_;
+    std::deque<uint32_t> ready_queue_;
+    std::vector<std::vector<uint8_t>> recycle_kv_bufs_;
     VkvPrefetchStats stats_;
     bool profile_log_ = false;
     bool profile_printed_ = false;

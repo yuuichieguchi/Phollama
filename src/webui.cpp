@@ -1266,13 +1266,24 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                 </select>
               </label>
             </div>
-            <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Quant
-              <select id="kvVirtualQuantSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
-                <option value="hq4_0">HQ4_0</option>
-                <option value="q8_0">Q8_0</option>
-                <option value="asym">Asym Q8/Q4</option>
-              </select>
-            </label>
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px">
+              <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Quant
+                <select id="kvVirtualQuantSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="hq4_0">HQ4_0</option>
+                  <option value="q8_0">Q8_0</option>
+                  <option value="asym">Asym Q8/Q4</option>
+                </select>
+              </label>
+              <label id="nParallelWrap" style="font-size:11px;color:var(--muted);min-width:0">Concurrent Slots
+                <select id="nParallelSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="0">Auto</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="4">4</option>
+                  <option value="8">8</option>
+                </select>
+              </label>
+            </div>
             <div id="vkvDirWrap" style="display:grid;gap:6px;min-width:0">
               <label style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Storage
                 <select id="kvVirtualDirSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
@@ -6932,7 +6943,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '' };
+  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '', n_parallel: 0 };
 
   function syncVkvQuantVisibility() {
     const wrap = $('vkvQuantWrap');
@@ -7009,15 +7020,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const ctxSel = $('ctxSizeSelect');
     const vkvSel = $('kvVirtualSelect');
     const qSel = $('kvVirtualQuantSelect');
+    const npSel = $('nParallelSelect');
     if (!btn || !ctxSel || !vkvSel || !qSel) return;
     const ctxVal = parseInt(ctxSel.value || '0', 10) || 0;
     const modeVal = vkvSel.value || 'auto';
     const quantVal = qSel.value || 'hq4_0';
     const dirVal = currentVkvDirValue();
+    const npVal = npSel ? (parseInt(npSel.value || '0', 10) || 0) : 0;
     const dirty = (ctxVal !== savedEngineCfg.context_size) ||
                   (modeVal !== savedEngineCfg.kv_virtual_mode) ||
                   (modeVal !== 'off' && quantVal !== savedEngineCfg.kv_virtual_quant) ||
-                  (modeVal !== 'off' && dirVal !== savedEngineCfg.kv_virtual_dir);
+                  (modeVal !== 'off' && dirVal !== savedEngineCfg.kv_virtual_dir) ||
+                  (npVal !== savedEngineCfg.n_parallel);
     btn.style.display = dirty ? 'block' : 'none';
   }
 
@@ -7041,9 +7055,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const qSel = $('kvVirtualQuantSelect');
     const dirSel = $('kvVirtualDirSelect');
     const dirInp = $('kvVirtualDirInput');
+    const npSel = $('nParallelSelect');
     if (!ctxSel || !vkvSel || !qSel) return;
     if (!force && (document.activeElement === ctxSel || document.activeElement === vkvSel || document.activeElement === qSel ||
-                   document.activeElement === dirSel || document.activeElement === dirInp)) {
+                   document.activeElement === dirSel || document.activeElement === dirInp || document.activeElement === npSel)) {
       return;
     }
     try {
@@ -7054,11 +7069,22 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const modeStr = (cfg.kv_virtual_mode === 'on' || cfg.kv_virtual_mode === 'off') ? cfg.kv_virtual_mode : 'auto';
       const quantStr = (cfg.kv_virtual_quant === 'q8_0' || cfg.kv_virtual_quant === 'asym') ? cfg.kv_virtual_quant : 'hq4_0';
       const dirStr = String(cfg.kv_virtual_dir || '').trim();
-      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr };
+      const npNum = Number(cfg.n_parallel || 0);
+      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr, n_parallel: npNum };
       ensureCtxOption(ctxNum);
       ctxSel.value = String(ctxNum);
       vkvSel.value = modeStr;
       qSel.value = quantStr;
+      if (npSel) {
+        const npStr = String(npNum);
+        if (!Array.from(npSel.options).some(o => o.value === npStr) && npNum > 0) {
+          const opt = document.createElement('option');
+          opt.value = npStr;
+          opt.textContent = npStr;
+          npSel.appendChild(opt);
+        }
+        npSel.value = npStr;
+      }
       populateVkvDirOptions(cfg.volumes || [], dirStr, String(cfg.kv_virtual_dir_effective || ''));
       syncVkvDirInputVisibility();
       telemetryVkvEnabled = !!cfg.vkv_enabled;
@@ -7080,6 +7106,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     syncEngineCfgDirty();
   });
   if ($('kvVirtualDirInput')) $('kvVirtualDirInput').addEventListener('input', syncEngineCfgDirty);
+  if ($('nParallelSelect')) $('nParallelSelect').addEventListener('change', syncEngineCfgDirty);
   if ($('applyEngineCfgBtn')) {
     $('applyEngineCfgBtn').onclick = async () => {
       const btn = $('applyEngineCfgBtn');
@@ -7088,6 +7115,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const modeVal = ($('kvVirtualSelect') && $('kvVirtualSelect').value) || 'auto';
       const quantVal = ($('kvVirtualQuantSelect') && $('kvVirtualQuantSelect').value) || 'hq4_0';
       const dirVal = currentVkvDirValue();
+      const npVal = parseInt(($('nParallelSelect') && $('nParallelSelect').value) || '0', 10) || 0;
       btn.disabled = true;
       btn.textContent = 'Applying…';
       if (st) { st.style.display = 'block'; st.style.color = 'var(--muted)'; st.textContent = modelSelect.value ? 'Reloading model…' : 'Saving…'; }
@@ -7100,6 +7128,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             kv_virtual_mode: modeVal,
             kv_virtual_quant: quantVal,
             kv_virtual_dir: dirVal,
+            n_parallel: npVal,
             reload: !!modelSelect.value,
             model: modelSelect.value || ''
           })
@@ -7113,7 +7142,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           showToast('Engine config error: ' + msg, 'err');
         } else {
           const appliedDir = (data && typeof data.kv_virtual_dir === 'string') ? data.kv_virtual_dir : dirVal;
-          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir };
+          const appliedNp = (data && typeof data.n_parallel === 'number') ? data.n_parallel : npVal;
+          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir, n_parallel: appliedNp };
           telemetryCtx = Number((data && data.active_n_ctx) || ctxVal || telemetryCtx || 0);
           telemetryVkvEnabled = !!(data && data.vkv_enabled);
           syncEngineCfgDirty();

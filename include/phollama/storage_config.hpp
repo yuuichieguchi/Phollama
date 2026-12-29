@@ -20,6 +20,7 @@ struct AppStorageConfig {
     uint32_t kv_virtual_hot_tokens = 512;    // [64, 16384]
     size_t kv_virtual_max_mib = 16384;       // [256, 1048576]
     std::string kv_virtual_dir;              // empty = default ~/.cache/phollama/vkv
+    uint32_t n_parallel = 0;                 // 0 = auto, or [1, 16] concurrent slots
 };
 
 struct StorageVolumeInfo {

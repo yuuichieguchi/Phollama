@@ -70,7 +70,8 @@ public:
         const std::string& kv_virtual_quant,
         uint32_t kv_virtual_hot_tokens,
         size_t kv_virtual_max_mib,
-        const std::string& kv_virtual_dir = "");
+        const std::string& kv_virtual_dir = "",
+        uint32_t n_parallel = 0);
 
 private:
     struct Entry {
