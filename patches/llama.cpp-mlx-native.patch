@@ -1,10 +1,3 @@
-diff --git a/.phollama_patch_stamp b/.phollama_patch_stamp
-new file mode 100644
-index 0000000..3337534
---- /dev/null
-+++ b/.phollama_patch_stamp
-@@ -0,0 +1 @@
-+7b923e60af99239b876f33c192b736623ab573cf:8dbc7226d9c52d90e4be15dc3c22e9a224bf129aba3ed6bbf2f31796ed99b9a8
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index 359314f..e5b366f 100644
 --- a/ggml/include/ggml-backend.h
@@ -67,7 +60,7 @@ index 433838f..19c0099 100644
  }
  #endif
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd988ce..a1ef151 100644
+index fd988ce..4d46609 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,8 +260,10 @@ extern "C" {
@@ -155,7 +148,21 @@ index fd988ce..a1ef151 100644
      // main
  
      GGML_API struct ggml_context * ggml_init (struct ggml_init_params params);
-@@ -2599,6 +2650,14 @@ extern "C" {
+@@ -2372,6 +2423,13 @@ extern "C" {
+             struct ggml_tensor  * sx,
+             struct ggml_tensor  * c);
+ 
++    // optional tree_meta: contiguous I32 [n_s, >= 9] packed replay + tree verify metadata
++    GGML_API struct ggml_tensor * ggml_ssm_conv_ext(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * sx,
++            struct ggml_tensor  * c,
++            struct ggml_tensor  * tree_meta);
++
+     GGML_API struct ggml_tensor * ggml_ssm_scan(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * s,
+@@ -2599,6 +2657,14 @@ extern "C" {
              struct ggml_tensor  * post,
              struct ggml_tensor  * comb);
  
@@ -731,7 +738,7 @@ index bd05bfb..2af7269 100644
              if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                  return false;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 44135fa..7274ef4 100644
+index 44135fa..f602222 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -1,5 +1,6 @@
@@ -2692,7 +2699,153 @@ index 44135fa..7274ef4 100644
          case GGML_TYPE_COUNT:
              {
                  GGML_ABORT("fatal error");
-@@ -11861,6 +13784,7 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -10104,7 +12027,18 @@ static void ggml_compute_forward_ssm_conv_t(
+     const int ir1 = MIN(ir0 + dr, nr);
+     const int ir  = ir1 - ir0;
+ 
++    const ggml_tensor * tmeta = dst->src[2];
++    const bool has_tree_meta = (tmeta != nullptr && tmeta->type == GGML_TYPE_I32 &&
++                                tmeta->ne[0] == n_s && tmeta->ne[1] >= 9 && tmeta->data != nullptr);
++    const int32_t * tree_ptr = has_tree_meta ? ((const int32_t *) tmeta->data + 7 * n_s) : nullptr;
++
+     for (int i3 = 0; i3 < n_s; ++i3) {
++        uint64_t tree_parents_packed = 0xFFFFFFFFFFFFFFFFULL;
++        if (tree_ptr != nullptr) {
++            const uint32_t lo = (uint32_t) tree_ptr[i3];
++            const uint32_t hi = (uint32_t) tree_ptr[n_s + i3];
++            tree_parents_packed = (uint64_t) lo | ((uint64_t) hi << 32);
++        }
+         for (int i2 = 0; i2 < n_t; ++i2) {
+             // {d_conv - 1 + n_t, d_inner, n_seqs}
+             // sliding window
+@@ -10119,9 +12053,40 @@ static void ggml_compute_forward_ssm_conv_t(
+                 // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+                 float sumf = 0.0f;
+ 
+-                // d_conv
+-                for (int i0 = 0; i0 < nc; ++i0) {
+-                    sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
++                if (tree_parents_packed != 0xFFFFFFFFFFFFFFFFULL && i2 < 16) {
++                    const T * s_row = (const T *) ((const char *) src0->data + (ir0 + i1)*(src0->nb[1]) + i3*(src0->nb[2]));
++                    int node = i2;
++                    if (nc <= 16) {
++                        int tap_cols[16];
++                        for (int i0 = nc - 1; i0 >= 0; --i0) {
++                            tap_cols[i0] = (nc - 1) + node;
++                            if (node >= 0) {
++                                const uint32_t p = (uint32_t) ((tree_parents_packed >> (4 * node)) & 0xFULL);
++                                node = (p == 0xFu) ? -1 : (int) p;
++                            } else {
++                                node--;
++                            }
++                        }
++                        for (int i0 = 0; i0 < nc; ++i0) {
++                            sumf += type_conversion_table<T>::to_f32(s_row[tap_cols[i0]]) * c[i0 + i1*nc];
++                        }
++                    } else {
++                        for (int i0 = nc - 1; i0 >= 0; --i0) {
++                            const int col_idx = (nc - 1) + node;
++                            sumf += type_conversion_table<T>::to_f32(s_row[col_idx]) * c[i0 + i1*nc];
++                            if (node >= 0) {
++                                const uint32_t p = (uint32_t) ((tree_parents_packed >> (4 * node)) & 0xFULL);
++                                node = (p == 0xFu) ? -1 : (int) p;
++                            } else {
++                                node--;
++                            }
++                        }
++                    }
++                } else {
++                    // d_conv
++                    for (int i0 = 0; i0 < nc; ++i0) {
++                        sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
++                    }
+                 }
+                 x[i1] = type_conversion_table<T>::from_f32(sumf);
+             }
+@@ -11380,6 +13345,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+ 
+     const float scale = 1.0f / sqrtf((float) S_v);
+ 
++    const bool has_tree_meta = (src_pk != nullptr && src_n_rep != nullptr &&
++                                src_n_rep->type == GGML_TYPE_I32 &&
++                                src_n_rep->ne[0] == n_seqs && src_n_rep->ne[1] >= 7 &&
++                                src_n_rep->data != nullptr);
++    std::vector<float> branch_s(has_tree_meta ? (size_t) (4 * S_v * S_v) : 0u);
++
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
+         const int64_t iv1 = ir % H; // head_index
+         const int64_t iv3 = ir / H; // sequence
+@@ -11402,14 +13373,22 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+ 
+         if (src_pk) {
+-            const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
++            const int32_t * rep_data = (const int32_t *) src_n_rep->data;
++            const int64_t n_r = rep_data[iv3];
+             GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
++            uint64_t rep_idx_packed = 0xFEDCBA9876543210ULL;
++            if (has_tree_meta) {
++                const uint32_t lo = (uint32_t) rep_data[1 * n_seqs + iv3];
++                const uint32_t hi = (uint32_t) rep_data[2 * n_seqs + iv3];
++                rep_idx_packed = (uint64_t) lo | ((uint64_t) hi << 32);
++            }
+ 
+             const char * pk  = (const char *) src_pk->data  + iv3*src_pk->nb[3]  + ik1*src_pk->nb[1];
+             const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
+             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
+ 
+-            for (int64_t t = 0; t < n_r; t++) {
++            for (int64_t r = 0; r < n_r; r++) {
++                const int64_t t = (r < 16) ? (int64_t) ((rep_idx_packed >> (4 * r)) & 0xFULL) : r;
+                 const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
+                 const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
+                 const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
+@@ -11443,10 +13422,30 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             }
+         }
+ 
++        uint64_t tree_load_packed = 0xFFFFFFFFFFFFFFFFULL;
++        uint64_t tree_save_packed = 0xFFFFFFFFFFFFFFFFULL;
++        bool     tree_active      = false;
++        if (has_tree_meta) {
++            const int32_t * rep_data = (const int32_t *) src_n_rep->data;
++            const uint32_t l_lo = (uint32_t) rep_data[3 * n_seqs + iv3];
++            const uint32_t l_hi = (uint32_t) rep_data[4 * n_seqs + iv3];
++            const uint32_t s_lo = (uint32_t) rep_data[5 * n_seqs + iv3];
++            const uint32_t s_hi = (uint32_t) rep_data[6 * n_seqs + iv3];
++            tree_load_packed = (uint64_t) l_lo | ((uint64_t) l_hi << 32);
++            tree_save_packed = (uint64_t) s_lo | ((uint64_t) s_hi << 32);
++            tree_active = (tree_load_packed != 0xFFFFFFFFFFFFFFFFULL) || (tree_save_packed != 0xFFFFFFFFFFFFFFFFULL);
++        }
++
+         // attn output pointer for first token of this (head, seq)
+         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+ 
+         for (int64_t t = 0; t < n_tokens; t++) {
++            if (tree_active && t < 16) {
++                const uint32_t lslot = (uint32_t) ((tree_load_packed >> (4 * t)) & 0xFULL);
++                if (lslot < 4u) {
++                    memcpy(s_out, branch_s.data() + (size_t) lslot * S_v * S_v, S_v * S_v * sizeof(float));
++                }
++            }
+             const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+             const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+             const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+@@ -11507,6 +13506,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 attn_data[j] = sum * scale;
+             }
+ 
++            if (tree_active && t < 16) {
++                const uint32_t sslot = (uint32_t) ((tree_save_packed >> (4 * t)) & 0xFULL);
++                if (sslot < 4u) {
++                    memcpy(branch_s.data() + (size_t) sslot * S_v * S_v, s_out, S_v * S_v * sizeof(float));
++                }
++            }
++
+             attn_data += S_v * H; // advance to next token
+ 
+             if (K > 1) {
+@@ -11861,6 +13867,7 @@ static void ggml_compute_forward_dsv4_hc_post_t(
      const int64_t dr  = (nr + nth - 1) / nth;
      const int64_t ir0 = dr * ith;
      const int64_t ir1 = MIN(ir0 + dr, nr);
@@ -2700,7 +2853,7 @@ index 44135fa..7274ef4 100644
  
      for (int64_t ir = ir0; ir < ir1; ++ir) {
          const int64_t i0     = ir % n_embd;
-@@ -11868,7 +13792,10 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -11868,7 +13875,10 @@ static void ggml_compute_forward_dsv4_hc_post_t(
          const int64_t it     = ir / (n_embd * hc);
  
          const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
@@ -2737,11 +2890,46 @@ index 658d2cd..d735c66 100644
  
      GGML_ASSERT(x->type == dst->type);
      GGML_ASSERT(residual->type == dst->type);
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 0e9a6ac..f641432 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -987,9 +987,17 @@ void launch_fattn(
+             const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
+                 ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
+                 : 100;
+-            const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
++            int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
+                 ? nblocks_stream_k_rounded
+                 : nblocks_stream_k_raw;
++            // Keep Stream-K blocks aligned to Q->ne[3] so no block crosses a sequence boundary
++            // and every slice receives identical kb0_rot splitting and FP16/FP32 reduction order.
++            const int n_seqs = int(Q->ne[3]);
++            if (n_seqs > 1 && nblocks_stream_k > 0 && nblocks_stream_k % n_seqs != 0) {
++                nblocks_stream_k = nblocks_stream_k >= n_seqs
++                    ? (nblocks_stream_k / n_seqs) * n_seqs
++                    : ntiles_dst;
++            }
+ 
+             blocks_num.x = nblocks_stream_k;
+         }
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 450c4f0..94d05d1 100644
+index 450c4f0..2e38e6c 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -1114,11 +1114,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -531,6 +531,11 @@ static int ggml_cuda_try_gdn_cache_fusion(
+                 d->nb[0] != sizeof(float) || d->nb[1] != d->ne[0]*sizeof(float) || d->nb[2] != d->ne[0]*d->ne[1]*sizeof(float)) {
+                 break;
+             }
++            if ((gdn->src[6] != nullptr && ggml_cuda_tensors_overlap(d, gdn->src[6])) ||
++                (gdn->src[7] != nullptr && ggml_cuda_tensors_overlap(d, gdn->src[7])) ||
++                (gdn->src[8] != nullptr && ggml_cuda_tensors_overlap(d, gdn->src[8]))) {
++                break;
++            }
+             in_dst[i] = (float *) d->data;
+             in_nb2[i] = d->nb[2] / sizeof(float);
+             in_nb3[i] = d->nb[3] / sizeof(float);
+@@ -1114,11 +1119,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
  
      if ((is_equal(mul_mat_id_glu_ops, ops) || is_equal(mul_mat_glu_ops, ops)) &&
          ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
@@ -2758,7 +2946,7 @@ index 450c4f0..94d05d1 100644
              // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
              const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
              int out_nodes[] = { node_idx + 2 };
-@@ -1126,6 +1128,27 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -1126,6 +1133,27 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
          }
      }
  
@@ -2786,7 +2974,40 @@ index 450c4f0..94d05d1 100644
      std::initializer_list<enum ggml_op> rms_norm_mul_rope_ops          = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
      std::initializer_list<enum ggml_op> rms_norm_mul_rope_cpy_ops      = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CPY };
      std::initializer_list<enum ggml_op> rms_norm_mul_rope_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-@@ -2425,6 +2448,64 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -1528,6 +1556,10 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
+             return 0;
+         }
+     }
++    const ggml_tensor * tmeta = conv->src[2];
++    if (tmeta != nullptr && (ggml_cuda_tensors_overlap(silu, tmeta) || ggml_cuda_tensors_overlap(store, tmeta))) {
++        return 0;
++    }
+ 
+     ggml_cuda_ssm_conv_state args = {};
+     args.state    = (const float *) hist->data;
+@@ -1544,6 +1576,10 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
+     args.store_sj = store->nb[1]/sizeof(float);
+     args.store_ss = store->nb[2]/sizeof(float);
+     args.n_dst    = n_dst;
++    if (n_t <= 16 && tmeta != nullptr && tmeta->type == GGML_TYPE_I32 &&
++        tmeta->ne[0] == S && tmeta->ne[1] >= 9 && tmeta->data != nullptr) {
++        args.tree_parents = (const int32_t *) tmeta->data + 7 * S;
++    }
+ 
+     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+     return n - 1;
+@@ -1574,6 +1610,10 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
+     const ggml_tensor * conv  = nd[4];
+     ggml_tensor *       silu  = nd[5];
+ 
++    if (conv->src[2] != nullptr) {
++        return 0;
++    }
++
+     const ggml_tensor * state = cat->src[0];
+     const ggml_tensor * xt    = cat->src[1];
+     const ggml_tensor * w     = conv->src[1];
+@@ -2425,6 +2465,64 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                  fused_node_count  = 3;
                  break;
              }
@@ -2851,7 +3072,7 @@ index 450c4f0..94d05d1 100644
          }
      }
  
-@@ -2639,12 +2720,30 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+@@ -2639,12 +2737,30 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
              ggml_tensor * gate = glu->src[0];
              ggml_tensor * up   = glu->src[1];
              const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
@@ -2883,6 +3104,132 @@ index 450c4f0..94d05d1 100644
  
          ggml_cuda_moe_weighted_reduction_match match;
          if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 2106526..9198e52 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -21,6 +21,7 @@ struct gdn_replay_args {
+     int64_t         sg1, sg2, sg3;
+     int             n_pend;
+     bool            keep;  // write the state after the replay, not the final one
++    bool            has_tree_meta; // n_rep points to full I32 [n_seqs, >= 7] packed tree verify metadata
+ 
+     // optional: store the k, v, g, beta inputs of the new tokens (fused cpys)
+     float *         st[4];
+@@ -115,11 +116,18 @@ gated_delta_net_cuda(const T *     q,
+ 
+     if constexpr (replay) {
+         const int     n_r = rep.n_rep[sequence];
++        uint64_t      rep_idx_packed = 0xFEDCBA9876543210ULL;
++        if (rep.has_tree_meta) {
++            const uint32_t lo = (uint32_t) rep.n_rep[1 * n_seqs + sequence];
++            const uint32_t hi = (uint32_t) rep.n_rep[2 * n_seqs + sequence];
++            rep_idx_packed = (uint64_t) lo | ((uint64_t) hi << 32);
++        }
+         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
+         const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
+         const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+ 
+-        for (int t = 0; t < n_r; t++) {
++        for (int r = 0; r < n_r; r++) {
++            const int     t        = (r < 16) ? (int) ((rep_idx_packed >> (4 * r)) & 0xFULL) : r;
+             const float * k_t      = pk + t * rep.sk2;
+             const float   v_col    = pv[t * rep.sv2 + col];
+             const float * g_t      = pgb + t * rep.sg2;
+@@ -160,7 +168,44 @@ gated_delta_net_cuda(const T *     q,
+         }
+     }
+ 
++    uint64_t tree_load_packed = 0xFFFFFFFFFFFFFFFFULL;
++    uint64_t tree_save_packed = 0xFFFFFFFFFFFFFFFFULL;
++    bool     tree_active      = false;
++    float    branch_s0[rows_per_lane];
++    float    branch_s1[rows_per_lane];
++    float    branch_s2[rows_per_lane];
++    float    branch_s3[rows_per_lane];
++    if constexpr (replay) {
++        if (rep.has_tree_meta) {
++            const uint32_t l_lo = (uint32_t) rep.n_rep[3 * n_seqs + sequence];
++            const uint32_t l_hi = (uint32_t) rep.n_rep[4 * n_seqs + sequence];
++            const uint32_t s_lo = (uint32_t) rep.n_rep[5 * n_seqs + sequence];
++            const uint32_t s_hi = (uint32_t) rep.n_rep[6 * n_seqs + sequence];
++            tree_load_packed = (uint64_t) l_lo | ((uint64_t) l_hi << 32);
++            tree_save_packed = (uint64_t) s_lo | ((uint64_t) s_hi << 32);
++            tree_active = (tree_load_packed != 0xFFFFFFFFFFFFFFFFULL) || (tree_save_packed != 0xFFFFFFFFFFFFFFFFULL);
++        }
++    }
++
+     for (int t = 0; t < n_tokens; t++) {
++        if constexpr (replay) {
++            if (tree_active) {
++                const uint32_t lslot = (t < 16) ? (uint32_t) ((tree_load_packed >> (4 * t)) & 0xFULL) : 0xFu;
++                if (lslot == 0u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) s_shard[r] = branch_s0[r];
++                } else if (lslot == 1u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) s_shard[r] = branch_s1[r];
++                } else if (lslot == 2u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) s_shard[r] = branch_s2[r];
++                } else if (lslot == 3u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) s_shard[r] = branch_s3[r];
++                }
++            }
++        }
+         const T * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+         const T * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+         const T * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+@@ -289,6 +334,25 @@ gated_delta_net_cuda(const T *     q,
+             }
+         }
+ 
++        if constexpr (replay) {
++            if (tree_active) {
++                const uint32_t sslot = (t < 16) ? (uint32_t) ((tree_save_packed >> (4 * t)) & 0xFULL) : 0xFu;
++                if (sslot == 0u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) branch_s0[r] = s_shard[r];
++                } else if (sslot == 1u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) branch_s1[r] = s_shard[r];
++                } else if (sslot == 2u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) branch_s2[r] = s_shard[r];
++                } else if (sslot == 3u) {
++#pragma unroll
++                    for (int r = 0; r < rows_per_lane; r++) branch_s3[r] = s_shard[r];
++                }
++            }
++        }
++
+         attn_data += S_v * H;
+ 
+         if constexpr (keep_rs_t) {
+@@ -540,10 +604,12 @@ static void ggml_cuda_op_gated_delta_net_t(
+         const ggml_tensor * src_pgb = dst->src[8];
+ 
+         GGML_ASSERT(K == 1);
++        const ggml_tensor * src_rep = dst->src[9];
+         rep.pk     = (const float *) src_pend->data;
+         rep.pv     = (const float *) src_pv->data;
+         rep.pgb    = (const float *) src_pgb->data;
+-        rep.n_rep  = (const int32_t *) dst->src[9]->data;
++        rep.n_rep  = (const int32_t *) src_rep->data;
++        rep.has_tree_meta = (src_rep->ne[0] == n_seqs && src_rep->ne[1] >= 7);
+         rep.sk1    = src_pend->nb[1] / sizeof(float);
+         rep.sk2    = src_pend->nb[2] / sizeof(float);
+         rep.sk3    = src_pend->nb[3] / sizeof(float);
+@@ -594,7 +660,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+             return;
+         }
+-    } else if (!rep.keep && rep.st[0] == nullptr) {
++    } else if (!rep.keep && rep.st[0] == nullptr && (!rep.has_tree_meta || n_tokens > 16)) {
+         // the chunked kernels (not KDA) do not replay: replay the pending tokens into the state output, then
+         // run the new tokens from there in place (each thread reads and writes the same state elements)
+         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index bb8bbac..90a6989 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -3337,6 +3684,184 @@ index e27db82..cba4f8e 100644
      mul_mat_vec_q_switch_type(
          src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
          ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index ce69a25..25f6b5d 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -10,7 +10,8 @@ static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
+                                 const float * bias_ptr,
+                                 const int src0_nb0, const int src0_nb1, const int src0_nb2, const int src1_nb1,
+                                 T * dst_ptr, const int dst_nb0, const int dst_nb1, const int dst_nb2,
+-                                const int64_t n_t) {
++                                const int64_t n_t,
++                                const int32_t * tree_parents_ptr = nullptr) {
+     ggml_cuda_pdl_lc();
+     const T     * GGML_CUDA_RESTRICT src0 = src0_ptr;
+     const float * GGML_CUDA_RESTRICT src1 = src1_ptr;
+@@ -40,20 +41,46 @@ static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
+ 
+     float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+ 
++    uint64_t tree_parents_packed = 0xFFFFFFFFFFFFFFFFULL;
++    if (tree_parents_ptr != nullptr) {
++        const uint32_t lo = (uint32_t) tree_parents_ptr[bidx];
++        const uint32_t hi = (uint32_t) tree_parents_ptr[gridDim.x + bidx];
++        tree_parents_packed = (uint64_t) lo | ((uint64_t) hi << 32);
++    }
++
+     for (int64_t i = 0; i < n_t; i++) {
+         float sumf = 0.0f;
+ 
+-        if (i == 0) {
++        if (tree_parents_packed != 0xFFFFFFFFFFFFFFFFULL && i < 16) {
++            int tap_cols[d_conv];
++            int node = (int) i;
++#pragma unroll
++            for (int k = (int) d_conv - 1; k >= 0; --k) {
++                tap_cols[k] = (int) (d_conv - 1) + node;
++                if (node >= 0) {
++                    const uint32_t p = (uint32_t) ((tree_parents_packed >> (4 * node)) & 0xFULL);
++                    node = (p == 0xFu) ? -1 : (int) p;
++                } else {
++                    node--;
++                }
++            }
++#pragma unroll
+             for (size_t j = 0; j < d_conv; j++) {
+-                x[j] = ggml_cuda_cast<float>(x_block[tid * stride_x + j]);
++                sumf += ggml_cuda_cast<float>(x_block[tid * stride_x + tap_cols[j]]) * w[j];
+             }
+         } else {
+-            x[(i - 1) % d_conv] = ggml_cuda_cast<float>(x_block[tid * stride_x + i + d_conv - 1]);
+-        }
++            if (i == 0) {
++                for (size_t j = 0; j < d_conv; j++) {
++                    x[j] = ggml_cuda_cast<float>(x_block[tid * stride_x + j]);
++                }
++            } else {
++                x[(i - 1) % d_conv] = ggml_cuda_cast<float>(x_block[tid * stride_x + i + d_conv - 1]);
++            }
+ 
+ #pragma unroll
+-        for (size_t j = 0; j < d_conv; j++) {
+-            sumf += x[(i + j) % d_conv] * w[j];
++            for (size_t j = 0; j < d_conv; j++) {
++                sumf += x[(i + j) % d_conv] * w[j];
++            }
+         }
+         sumf += b;
+         y_block[i * stride_y + tid] = ggml_cuda_cast<T>(apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf);
+@@ -168,20 +195,46 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
+ 
+     const float b = 0.0f;
+ 
++    uint64_t tree_parents_packed = 0xFFFFFFFFFFFFFFFFULL;
++    if (args.tree_parents != nullptr) {
++        const uint32_t lo = (uint32_t) args.tree_parents[bidx];
++        const uint32_t hi = (uint32_t) args.tree_parents[gridDim.x + bidx];
++        tree_parents_packed = (uint64_t) lo | ((uint64_t) hi << 32);
++    }
++
+     for (int64_t i = 0; i < n_t; i++) {
+         float sumf = 0.0f;
+ 
+-        if (i == 0) {
++        if (tree_parents_packed != 0xFFFFFFFFFFFFFFFFULL && i < 16) {
++            int tap_cols[d_conv];
++            int node = (int) i;
++#pragma unroll
++            for (int k = (int) d_conv - 1; k >= 0; --k) {
++                tap_cols[k] = (int) (d_conv - 1) + node;
++                if (node >= 0) {
++                    const uint32_t p = (uint32_t) ((tree_parents_packed >> (4 * node)) & 0xFULL);
++                    node = (p == 0xFu) ? -1 : (int) p;
++                } else {
++                    node--;
++                }
++            }
++#pragma unroll
+             for (size_t j = 0; j < d_conv; j++) {
+-                x[j] = col(j);
++                sumf += col(tap_cols[j]) * w[j];
+             }
+         } else {
+-            x[(i - 1) % d_conv] = col(i + d_conv - 1);
+-        }
++            if (i == 0) {
++                for (size_t j = 0; j < d_conv; j++) {
++                    x[j] = col(j);
++                }
++            } else {
++                x[(i - 1) % d_conv] = col(i + d_conv - 1);
++            }
+ 
+ #pragma unroll
+-        for (size_t j = 0; j < d_conv; j++) {
+-            sumf += x[(i + j) % d_conv] * w[j];
++            for (size_t j = 0; j < d_conv; j++) {
++                sumf += x[(i + j) % d_conv] * w[j];
++            }
+         }
+         sumf += b;
+         y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+@@ -217,7 +270,8 @@ template <typename T, bool apply_silu>
+ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
+                           const int src0_nb2, const int src1_nb1, T * dst, const int dst_nb0, const int dst_nb1,
+                           const int dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
+-                          const int64_t n_s, cudaStream_t stream) {
++                          const int64_t n_s, cudaStream_t stream,
++                          const int32_t * tree_parents_ptr = nullptr) {
+     const int threads = 128;
+     GGML_ASSERT(nr % threads == 0);
+ 
+@@ -227,7 +281,8 @@ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias
+             const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
+             ggml_cuda_kernel_launch(ssm_conv<T, apply_silu, threads, kNC>, launch_params, src0, src1, bias, src0_nb0, src0_nb1,
+-                                                                        src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
++                                                                        src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t,
++                                                                        tree_parents_ptr);
+         } else {
+             const int64_t split_n_t = 32;
+             dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
+@@ -286,16 +341,23 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+         GGML_ASSERT(ggml_nelements(bias) == nr);
+     }
+ 
++    const struct ggml_tensor * tmeta = dst->src[2];
++    const int32_t * tree_parents_ptr =
++        (n_t <= 16 && tmeta != nullptr && tmeta->type == GGML_TYPE_I32 &&
++         tmeta->ne[0] == n_s && tmeta->ne[1] >= 9 && tmeta->data != nullptr)
++            ? ((const int32_t *) tmeta->data + 7 * n_s)
++            : nullptr;
++
+     auto launch = [&](auto type_tag) {
+         using T = decltype(type_tag);
+         const T * src0_d = (const T *) src0->data;
+         T *       dst_d  = (T *) out->data;
+         if (fuse_silu) {
+             ssm_conv_cuda<T, true>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
+-                                   out->nb[2], nc, nr, n_t, n_s, stream);
++                                   out->nb[2], nc, nr, n_t, n_s, stream, tree_parents_ptr);
+         } else {
+             ssm_conv_cuda<T, false>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
+-                                    out->nb[2], nc, nr, n_t, n_s, stream);
++                                    out->nb[2], nc, nr, n_t, n_s, stream, tree_parents_ptr);
+         }
+     };
+ 
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
+index 7e0dcdd..389497c 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cuh
++++ b/ggml/src/ggml-cuda/ssm-conv.cuh
+@@ -11,6 +11,7 @@ struct ggml_cuda_ssm_conv_state {
+     int64_t         state_ss;
+     const int32_t * cols;     // [d_conv - 1] window columns per seq, null: the first d_conv - 1 columns
+     int64_t         cols_ss;
++    const int32_t * tree_parents; // optional [2] uint64 packed 4-bit parent nibbles per seq, null: linear window
+     const float *   x;        // [channels, n_t] per seq
+     int64_t         x_st;
+     int64_t         x_ss;
 diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
 index 9a04f64..dfea328 100644
 --- a/ggml/src/ggml-impl.h
@@ -13790,10 +14315,10 @@ index 84d5258..c7ea6ac 100644
  kernel void kernel_cpy_f8_e4m3_t(
          constant ggml_metal_kargs_cpy & args,
 diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
-index c9db898..437b4e1 100644
+index c9db898..295366c 100644
 --- a/ggml/src/ggml-metal/kernels/ssm.metal
 +++ b/ggml/src/ggml-metal/kernels/ssm.metal
-@@ -3,6 +3,30 @@
+@@ -3,6 +3,47 @@
  constant bool FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
  constant int  FC_ssm_conv_nc    [[function_constant(FC_SSM_CONV + 2)]];
  
@@ -13807,15 +14332,32 @@ index c9db898..437b4e1 100644
 +    float sumf = 0.0f;
 +    const int64_t n_conv = nc - 1;
 +    int node = (int) i2;
-+    for (int64_t k = nc - 1; k >= 0; --k) {
-+        const int64_t col_idx = n_conv + (int64_t) node;
-+        const float sv = *(device const float *) (row_base + (uint64_t) col_idx * nb00);
-+        sumf += sv * c[k];
-+        if (node >= 0) {
-+            const uint p = (uint) ((tree_parents_packed >> (4 * node)) & 0xFULL);
-+            node = (p == 0xFu) ? -1 : (int) p;
-+        } else {
-+            node--;
++    if (nc <= 16) {
++        int64_t tap_cols[16];
++        for (int64_t k = nc - 1; k >= 0; --k) {
++            tap_cols[k] = n_conv + (int64_t) node;
++            if (node >= 0) {
++                const uint p = (uint) ((tree_parents_packed >> (4 * node)) & 0xFULL);
++                node = (p == 0xFu) ? -1 : (int) p;
++            } else {
++                node--;
++            }
++        }
++        for (int64_t k = 0; k < nc; ++k) {
++            const float sv = *(device const float *) (row_base + (uint64_t) tap_cols[k] * nb00);
++            sumf += sv * c[k];
++        }
++    } else {
++        for (int64_t k = nc - 1; k >= 0; --k) {
++            const int64_t col_idx = n_conv + (int64_t) node;
++            const float sv = *(device const float *) (row_base + (uint64_t) col_idx * nb00);
++            sumf += sv * c[k];
++            if (node >= 0) {
++                const uint p = (uint) ((tree_parents_packed >> (4 * node)) & 0xFULL);
++                node = (p == 0xFu) ? -1 : (int) p;
++            } else {
++                node--;
++            }
 +        }
 +    }
 +    return sumf;
@@ -13824,7 +14366,7 @@ index c9db898..437b4e1 100644
  // ref: ggml-cpu/ops.cpp:ggml_compute_forward_ssm_conv
  kernel void kernel_ssm_conv_f32_f32(
          constant ggml_metal_kargs_ssm_conv & args,
-@@ -28,8 +52,12 @@ kernel void kernel_ssm_conv_f32_f32(
+@@ -28,8 +69,12 @@ kernel void kernel_ssm_conv_f32_f32(
  
      float sumf = 0.0f;
  
@@ -13839,7 +14381,7 @@ index c9db898..437b4e1 100644
      }
  
      x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
-@@ -59,8 +87,12 @@ kernel void kernel_ssm_conv_f32_f32_4(
+@@ -59,8 +104,12 @@ kernel void kernel_ssm_conv_f32_f32_4(
  
      float sumf = 0.0f;
  
@@ -13854,7 +14396,7 @@ index c9db898..437b4e1 100644
      }
  
      x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
-@@ -108,8 +140,12 @@ kernel void kernel_ssm_conv_f32_f32_batched(
+@@ -108,8 +157,12 @@ kernel void kernel_ssm_conv_f32_f32_batched(
      device float * x = (device float *) ((device char *) dst + ir*args.nb0 + i2*args.nb1 + i3*args.nb2);
  
      float sumf = 0.0f;
@@ -13869,7 +14411,7 @@ index c9db898..437b4e1 100644
      }
  
      x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
-@@ -153,13 +189,49 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
+@@ -153,13 +206,49 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
      device float * x = (device float *) ((device char *) dst + ir*args.nb0 + i2*args.nb1 + i3*args.nb2);
  
      float sumf = 0.0f;
@@ -13921,7 +14463,7 @@ index c9db898..437b4e1 100644
  // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
  // Optimized version: reduces redundant memory loads by having one thread load shared values
  // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.
-@@ -474,3 +546,62 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
+@@ -474,3 +563,64 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
          threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
      }
  }
@@ -13967,18 +14509,20 @@ index c9db898..437b4e1 100644
 +                s += cols[t + k] * kw[k];
 +            }
 +        } else {
++            int tap_cols[16];
 +            int node = t;
 +            for (int k = args.n_conv; k >= 0; --k) {
-+                int col_idx;
 +                if (node >= 0) {
-+                    col_idx = args.n_conv + node;
++                    tap_cols[k] = args.n_conv + node;
 +                    const uint p = (uint) ((args.tree_parents_packed >> (4 * node)) & 0xFULL);
 +                    node = (p == 0xFu) ? -1 : (int) p;
 +                } else {
-+                    col_idx = args.n_conv + node;
++                    tap_cols[k] = args.n_conv + node;
 +                    node--;
 +                }
-+                s += cols[col_idx] * kw[k];
++            }
++            for (int k = 0; k <= args.n_conv; ++k) {
++                s += cols[tap_cols[k]] * kw[k];
 +            }
 +        }
 +        *(device float *) (dst_out + (uint64_t) seq * args.nb_o2 + (uint64_t) t * args.nb_o1 + (uint64_t) c * sizeof(float)) = s / (1.0f + exp(-s));
@@ -14040,7 +14584,7 @@ index 337f4af..6f7ece9 100644
      };
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 741da34..98805e4 100644
+index 741da34..9e87bfc 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -782,6 +782,18 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
@@ -14082,7 +14626,59 @@ index 741da34..98805e4 100644
      };
  
      // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
-@@ -6867,6 +6883,19 @@ struct ggml_tensor * ggml_dsv4_hc_post(
+@@ -5834,10 +5850,11 @@ struct ggml_tensor * ggml_flash_attn_back(
+ 
+ // ggml_ssm_conv
+ 
+-struct ggml_tensor * ggml_ssm_conv(
++struct ggml_tensor * ggml_ssm_conv_ext(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * sx,
+-        struct ggml_tensor  * c) {
++        struct ggml_tensor  * c,
++        struct ggml_tensor  * tree_meta) {
+     GGML_ASSERT(ggml_is_3d(sx));
+     GGML_ASSERT(ggml_is_matrix(c));
+     GGML_ASSERT(sx->type == GGML_TYPE_F32 || sx->type == GGML_TYPE_F16 || sx->type == GGML_TYPE_BF16);
+@@ -5852,15 +5869,28 @@ struct ggml_tensor * ggml_ssm_conv(
+     GGML_ASSERT(sx->ne[1] == d_inner);
+     GGML_ASSERT(n_t >= 0);
+ 
++    if (tree_meta != NULL) {
++        GGML_ASSERT(tree_meta->type == GGML_TYPE_I32 && ggml_is_contiguous(tree_meta) &&
++                    tree_meta->ne[0] == n_s && tree_meta->ne[2] == 1 && tree_meta->ne[3] == 1);
++    }
++
+     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, sx->type, d_inner, n_t, n_s);
+ 
+     result->op     = GGML_OP_SSM_CONV;
+     result->src[0] = sx;
+     result->src[1] = c;
++    result->src[2] = tree_meta;
+ 
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_ssm_conv(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * sx,
++        struct ggml_tensor  * c) {
++    return ggml_ssm_conv_ext(ctx, sx, c, NULL);
++}
++
+ // ggml_ssm_scan
+ 
+ struct ggml_tensor * ggml_ssm_scan(
+@@ -6638,7 +6668,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+         GGML_ASSERT(pend_k->ne[0]  == k->ne[0] && pend_k->ne[1]  == k->ne[1] && pend_k->ne[3]  == n_seqs);
+         GGML_ASSERT(pend_v->ne[0]  == S_v      && pend_v->ne[1]  == H        && pend_v->ne[2]  == n_pend   && pend_v->ne[3]  == n_seqs);
+         GGML_ASSERT(pend_gb->ne[0] == g->ne[0] && pend_gb->ne[1] == H        && pend_gb->ne[2] == 2*n_pend && pend_gb->ne[3] == n_seqs);
+-        GGML_ASSERT(ggml_is_contiguous(n_rep) && ggml_nelements(n_rep) == n_seqs);
++        GGML_ASSERT(ggml_is_contiguous(n_rep) && n_rep->ne[0] == n_seqs && n_rep->ne[2] == 1 && n_rep->ne[3] == 1);
+ 
+         ggml_set_op_params_i32(result, 1, (int32_t) n_pend);
+         ggml_set_op_params_i32(result, 2, keep ? 1 : 0);
+@@ -6867,6 +6897,19 @@ struct ggml_tensor * ggml_dsv4_hc_post(
      result->src[2] = post;
      result->src[3] = comb;
  
@@ -14102,7 +14698,7 @@ index 741da34..98805e4 100644
      return result;
  }
  
-@@ -8313,6 +8342,70 @@ void ggml_set_loss(struct ggml_tensor * tensor) {
+@@ -8313,6 +8356,70 @@ void ggml_set_loss(struct ggml_tensor * tensor) {
      tensor->flags |= GGML_TENSOR_FLAG_LOSS;
  }
  
@@ -16460,7 +17056,7 @@ index 096c3d8..2676d64 100644
  
      enum llama_context_type ctx_type;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cb3c929..f71e21c 100644
+index cb3c929..b3ff3c5 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -17,6 +17,10 @@
@@ -16484,7 +17080,7 @@ index cb3c929..f71e21c 100644
  
      const int64_t n_tokens = ubatch->n_tokens;
  
-@@ -590,26 +597,76 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+@@ -590,26 +597,81 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
  
  void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
      if (!has_rep) {
@@ -16518,28 +17114,33 @@ index cb3c929..f71e21c 100644
 +        ggml_backend_metal_set_tree_verify_meta(0xFFFFFFFFFFFFFFFFULL, 0xFEDCBA9876543210ULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL);
 +    }
 +#endif
-+    const int64_t cols_stride = n_conv_r + n_conv_p + 1;
++    const int64_t cols_stride = n_conv_r + n_conv_p;
 +
      for (int64_t s = 0; s < n_seqs; ++s) {
          const int64_t n_rep = mctx->get_rs_rep(s);
          GGML_ASSERT(n_rep <= n_pend);
  
 -        reps[s] = n_rep;
++        const uint64_t rep_idx = mctx->get_rs_rep_idx_packed(s);
 +        reps_all[0 * n_seqs + s] = (int32_t) n_rep;
-+        reps_all[1 * n_seqs + s] = (int32_t) mctx->get_rs_rep_idx_packed(s);
-+        reps_all[2 * n_seqs + s] = (int32_t) t_load;
-+        reps_all[3 * n_seqs + s] = (int32_t) t_save;
- 
--        // the conv history is [window | pending]: the window after the kept tokens
--        for (int64_t c = 0; c < n_conv; ++c) {
--            cols[s*n_conv + c] = n_rep + c;
++        reps_all[1 * n_seqs + s] = (int32_t) (uint32_t) (rep_idx & 0xFFFFFFFFULL);
++        reps_all[2 * n_seqs + s] = (int32_t) (uint32_t) (rep_idx >> 32);
++        reps_all[3 * n_seqs + s] = (int32_t) (uint32_t) (t_load & 0xFFFFFFFFULL);
++        reps_all[4 * n_seqs + s] = (int32_t) (uint32_t) (t_load >> 32);
++        reps_all[5 * n_seqs + s] = (int32_t) (uint32_t) (t_save & 0xFFFFFFFFULL);
++        reps_all[6 * n_seqs + s] = (int32_t) (uint32_t) (t_save >> 32);
++        reps_all[7 * n_seqs + s] = (int32_t) (uint32_t) (t_parents & 0xFFFFFFFFULL);
++        reps_all[8 * n_seqs + s] = (int32_t) (uint32_t) (t_parents >> 32);
++
 +        mctx->fill_conv_win_cols(s, n_conv_r, cols + s * cols_stride);
 +        if (n_conv_p > 0) {
 +            mctx->fill_conv_win_cols(s, n_conv_p, cols + s * cols_stride + n_conv_r);
 +        }
-+        cols[s * cols_stride + n_conv_r + n_conv_p] = (int32_t) t_parents;
 +    }
-+
+ 
+-        // the conv history is [window | pending]: the window after the kept tokens
+-        for (int64_t c = 0; c < n_conv; ++c) {
+-            cols[s*n_conv + c] = n_rep + c;
 +    if (ple_tree_taps != nullptr && ple_tree_taps->buffer != nullptr && n_conv_p > 0) {
 +        GGML_ASSERT(ggml_backend_buffer_is_host(ple_tree_taps->buffer));
 +        int32_t * taps = (int32_t *) ple_tree_taps->data;
@@ -16568,7 +17169,7 @@ index cb3c929..f71e21c 100644
          }
      }
  }
-@@ -629,6 +686,11 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+@@ -629,6 +691,11 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
      res &= rs_z == mctx->get_rs_z();
      res &= rs_in_place == mctx->get_rs_in_place();
  
@@ -16580,7 +17181,7 @@ index cb3c929..f71e21c 100644
      return res;
  }
  
-@@ -1317,15 +1379,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+@@ -1317,15 +1384,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
  }
  
  void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
@@ -16603,18 +17204,18 @@ index cb3c929..f71e21c 100644
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1335,7 +1401,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1335,7 +1406,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
          }
      }
  
 -    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
-+    if (inp_rs->has_rep && inp_rs->rep_n && inp_rs->rep_n->buffer) {
++    if (inp_rs->has_rep && inp_rs->rep_n_all && inp_rs->rep_n_all->buffer) {
 +        inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 +    }
  }
  
  bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
-@@ -1634,7 +1702,11 @@ void llm_graph_result::reset() {
+@@ -1634,7 +1707,11 @@ void llm_graph_result::reset() {
      t_embd        = nullptr;
      t_embd_pooled = nullptr;
      t_embd_span   = nullptr;
@@ -16627,7 +17228,7 @@ index cb3c929..f71e21c 100644
  
      t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
      std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
-@@ -1692,6 +1764,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+@@ -1692,6 +1769,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
      if (t_h_nextn != nullptr) {
          ggml_set_output(t_h_nextn);
      }
@@ -16640,7 +17241,7 @@ index cb3c929..f71e21c 100644
      {
          const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
          for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
-@@ -1806,6 +1884,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1806,6 +1889,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      mctx             (params.mctx),
      cross            (params.cross),
      moe_cache        (params.moe_cache),
@@ -16648,7 +17249,7 @@ index cb3c929..f71e21c 100644
      hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
      layer_inp_dev    (params.layer_inp_dev),
      layer_inp_src    (params.layer_inp_src),
-@@ -2009,10 +2088,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2009,10 +2093,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
      ggml_tensor * x_s = get_input_scale(w);
      // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
@@ -16668,7 +17269,7 @@ index cb3c929..f71e21c 100644
              w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
              x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
  
-@@ -2210,6 +2296,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
+@@ -2210,6 +2301,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
  }
  
  
@@ -16682,7 +17283,7 @@ index cb3c929..f71e21c 100644
  ggml_tensor * llm_graph_context::build_ffn(
           ggml_tensor * cur,
           ggml_tensor * up,
-@@ -2323,7 +2416,7 @@ ggml_tensor * llm_graph_context::build_ffn(
+@@ -2323,7 +2421,7 @@ ggml_tensor * llm_graph_context::build_ffn(
              } break;
          case LLM_FFN_RELU_SQR:
              {
@@ -16691,7 +17292,7 @@ index cb3c929..f71e21c 100644
                  cb(cur, "ffn_relu", il);
  
                  cur = ggml_sqr(ctx0, cur);
-@@ -2404,7 +2497,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2404,7 +2502,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * gate_up_exps,
           ggml_tensor * selected_experts_in,
           ggml_tensor * post_exp_norm,
@@ -16701,7 +17302,7 @@ index cb3c929..f71e21c 100644
      return build_moe_ffn(
          cur,
          gate_inp,  /* gate_inp_b  */ nullptr,
-@@ -2424,7 +2518,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2424,7 +2523,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          /* gate_up_exps_b */ nullptr,
          selected_experts_in,
          post_exp_norm,
@@ -16711,7 +17312,7 @@ index cb3c929..f71e21c 100644
      );
  }
  
-@@ -2451,12 +2546,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2451,12 +2551,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * gate_up_exps_b,
           ggml_tensor * selected_experts_in,
           ggml_tensor * post_exp_norm,
@@ -16736,7 +17337,7 @@ index cb3c929..f71e21c 100644
      ggml_tensor * logits = nullptr;
  
      if (probs_in == nullptr) {
-@@ -2471,6 +2577,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2471,6 +2582,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(logits, "ffn_moe_logits_biased", il);
      }
  
@@ -16762,7 +17363,7 @@ index cb3c929..f71e21c 100644
      ggml_tensor * probs = nullptr;
      switch (gating_op) {
          case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
-@@ -2497,10 +2622,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2497,10 +2627,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // add experts selection bias - introduced in DeepSeek V3
      // leave probs unbiased as it's later used to get expert weights
      ggml_tensor * selection_probs = probs;
@@ -16782,7 +17383,7 @@ index cb3c929..f71e21c 100644
  
      // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
      // see: https://github.com/meta-llama/llama-models/blob/699a02993512fb36936b1b0741e13c06790bcf98/models/llama4/moe.py#L183-L198
-@@ -2616,9 +2748,86 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2616,9 +2753,86 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
      ggml_build_forward_expand(gf, cur);
  
@@ -16871,7 +17472,7 @@ index cb3c929..f71e21c 100644
  
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
-@@ -2749,7 +2958,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2749,7 +2963,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                      // TODO: add support for gated squared relu
                      GGML_ABORT("fatal error: gated squared relu not implemented");
                  } else {
@@ -16880,7 +17481,7 @@ index cb3c929..f71e21c 100644
                      cur = ggml_sqr(ctx0, cur);
                      cb(cur, "ffn_moe_relu_sqr", il);
                  } break;
-@@ -3543,7 +3752,8 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3543,7 +3757,8 @@ ggml_tensor * llm_graph_context::build_attn(
          ggml_tensor * sinks,
          ggml_tensor * v_mla, // TODO: remove
              float     kq_scale,
@@ -16890,7 +17491,7 @@ index cb3c929..f71e21c 100644
      GGML_ASSERT(v_mla == nullptr);
  
      if (inp->self_k_rot[il]) {
-@@ -3588,7 +3798,7 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3588,7 +3803,7 @@ ggml_tensor * llm_graph_context::build_attn(
          v = mctx_cur->get_v(ctx0, il);
      }
  
@@ -16899,7 +17500,7 @@ index cb3c929..f71e21c 100644
      const auto & kv_rows = inp->self_attn_mask.rows;
  
      ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-@@ -4301,22 +4511,31 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4301,22 +4516,31 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
          const int64_t n_conv_r = hparams.ssm_d_conv - 1;
          const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
  
@@ -16911,7 +17512,7 @@ index cb3c929..f71e21c 100644
 +        inp->n_pend   = cparams.n_rs_seq + 1;
  
 -        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
-+        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv_r + n_conv_p + 1, n_seqs);
++        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv_r + n_conv_p, n_seqs);
          ggml_set_input(inp->rep_cols);
          ggml_set_name(inp->rep_cols, "rs_rep_cols");
  
@@ -16934,7 +17535,7 @@ index cb3c929..f71e21c 100644
  
 -        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
 -        ggml_set_input(inp->rep_n);
-+        inp->rep_n_all = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, 4);
++        inp->rep_n_all = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, 9);
 +        ggml_set_input(inp->rep_n_all);
 +        ggml_set_name(inp->rep_n_all, "rs_rep_n_all");
 +        inp->rep_n = ggml_view_1d(ctx0, inp->rep_n_all, n_seqs, 0);
@@ -16942,7 +17543,7 @@ index cb3c929..f71e21c 100644
      }
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index af382cc..160946c 100644
+index af382cc..856aff2 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -12,6 +12,7 @@
@@ -16962,9 +17563,9 @@ index af382cc..160946c 100644
      int64_t       n_pend   = 0;       // pending slots per seq
 -    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
 -    ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
-+    ggml_tensor * rep_n_all = nullptr; // I32 [n_seqs, 4]: rep_n, rep_idx_packed, tree_load_packed, tree_save_packed
-+    ggml_tensor * rep_n    = nullptr;  // view I32 [n_seqs], kept pending tokens
-+    ggml_tensor * rep_cols = nullptr;  // I32 [n_conv_r + n_conv_p + 1, n_seqs]
++    ggml_tensor * rep_n_all = nullptr; // I32 [n_seqs, 9]: rep_n, rep_idx(2), tree_load(2), tree_save(2), tree_parents(2)
++    ggml_tensor * rep_n     = nullptr; // view I32 [n_seqs], kept pending tokens
++    ggml_tensor * rep_cols  = nullptr; // I32 [n_conv_r + n_conv_p, n_seqs]
  
      // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
 -    ggml_tensor * rep_cols_r = nullptr;
@@ -20703,7 +21304,7 @@ index 3866d59..95418ed 100644
              }
          }
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ebd082a..12afbed 100644
+index ebd082a..118e3e1 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
 @@ -1,10 +1,12 @@
@@ -20875,11 +21476,14 @@ index ebd082a..12afbed 100644
      //
      // llama_memory_hybrid_idx_context specific API
      //
-@@ -187,6 +301,12 @@ public:
+@@ -187,6 +301,15 @@ public:
      // nullptr with no indexer
      const llama_kv_cache_context * get_idx() const;
  
 +    bool vkv_has_cold_blocks() const { return mem && mem->vkv_has_cold_blocks(); }
++    bool is_verify_tree_active(const llama_ubatch & ubatch) const {
++        return mem && mem->tree_n > 0 && ubatch.n_tokens == mem->tree_n && ubatch.n_seqs_unq == 1;
++    }
 +    uint32_t get_vkv_q_cap_max_tokens() const { return mem ? mem->get_vkv_q_cap_max_tokens() : 1u; }
 +    ggml_tensor * cpy_vkv_q_capture(ggml_context * ctx, ggml_tensor * q, int32_t il) const {
 +        return mem ? mem->cpy_vkv_q_capture(ctx, q, il) : nullptr;
@@ -20888,7 +21492,7 @@ index ebd082a..12afbed 100644
      // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
      uint32_t get_n_stream() const;
  
-@@ -226,6 +346,10 @@ private:
+@@ -226,6 +349,10 @@ private:
      // unique_ptr because kpool_state is incomplete here.
      std::unique_ptr<kpool_state> kpool_st;
  
@@ -36887,6 +37491,19 @@ index cee6a7d..db8fd75 100644
  }
  
  void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
+diff --git a/src/models/clover-moe.cpp b/src/models/clover-moe.cpp
+index bc1519d..84061f8 100644
+--- a/src/models/clover-moe.cpp
++++ b/src/models/clover-moe.cpp
+@@ -333,7 +333,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++    ggml_tensor * conv_output_proper = ggml_ssm_conv_ext(ctx0, conv_input, conv_kernel, (inp && inp->rep_n_all) ? inp->rep_n_all : nullptr);
+     cb(conv_output_proper, "conv_output_raw", il);
+ 
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
 index 00cb596..3c377d0 100644
 --- a/src/models/deepseek4.cpp
@@ -36981,9 +37598,18 @@ index 8011859..979395c 100644
          ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
          ggml_set_input(ids);
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index 4ea6fb7..39d8216 100644
+index 4ea6fb7..c5d6480 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
+@@ -117,7 +117,7 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
+     }
+ 
+     ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
+-    ggml_tensor * conv_out    = ggml_ssm_conv(ctx0, conv_x, conv_weight);
++    ggml_tensor * conv_out    = ggml_ssm_conv_ext(ctx0, conv_x, conv_weight, (inp && inp->rep_n_all) ? inp->rep_n_all : nullptr);
+     conv_out = ggml_reshape_2d(ctx0, conv_out, d_inner, n_tokens);
+     conv_out = ggml_silu(ctx0, conv_out);
+ 
 @@ -192,6 +192,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
      ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
      ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
@@ -37020,6 +37646,15 @@ index 4ea6fb7..39d8216 100644
      ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
  
      // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+@@ -265,7 +272,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     };
+ 
+     // the gdn op replays the kept pending tokens, then runs the new tokens
+-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
++    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n_all ? inp->rep_n_all : inp->rep_n, keep);
+ 
+     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+             ggml_row_size(result->type, S_v),
 @@ -279,7 +286,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
              ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
      ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
@@ -37398,6 +38033,19 @@ index 445c2de..e088dfe 100644
 +        build_dspark_markov_head(*this, model, inp_tokens, cur, draw_state);
      }
  }
+diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
+index 1d8c8d7..c8a226a 100644
+--- a/src/models/glm5-next.cpp
++++ b/src/models/glm5-next.cpp
+@@ -219,7 +219,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
+     }
+ 
+     ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
+-    ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
++    ggml_tensor * Xcur = ggml_ssm_conv_ext(ctx0, conv_x, conv_weight, (inp_rs && inp_rs->rep_n_all) ? inp_rs->rep_n_all : nullptr);
+     Xcur = ggml_reshape_2d(ctx0, Xcur, d_inner, n_tokens);
+     Xcur = ggml_silu(ctx0, Xcur);
+ 
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
 index e50004c..6f40a62 100644
 --- a/src/models/inkling2.cpp
@@ -37413,6 +38061,19 @@ index e50004c..6f40a62 100644
  
      hparams.f_final_logit_softcapping = 0.0f;
      ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
+diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
+index a37f37e..f4bd09b 100644
+--- a/src/models/kimi-k31.cpp
++++ b/src/models/kimi-k31.cpp
+@@ -416,7 +416,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_conv1d(
+     }
+ 
+     ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
+-    ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
++    ggml_tensor * Xcur = ggml_ssm_conv_ext(ctx0, conv_x, conv_weight, (inp_rs && inp_rs->rep_n_all) ? inp_rs->rep_n_all : nullptr);
+     Xcur = ggml_reshape_2d(ctx0, Xcur, d_inner, n_tokens);
+     Xcur = ggml_silu(ctx0, Xcur);
+ 
 diff --git a/src/models/mimo2.cpp b/src/models/mimo2.cpp
 index 06f0adf..6c6b50a 100644
 --- a/src/models/mimo2.cpp
@@ -37916,6 +38577,32 @@ index 3b87603..482af2e 100644
          cb(moe_out, "ffn_moe_out", il);
  
          if (model.layers[il].ffn_latent_up) {
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 2746b43..dd1bf33 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -443,7 +443,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++    ggml_tensor * conv_output_proper = ggml_ssm_conv_ext(ctx0, conv_input, conv_kernel, (inp && inp->rep_n_all) ? inp->rep_n_all : nullptr);
+     cb(conv_output_proper, "conv_output_raw", il);
+ 
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 42c8638..6eb08ea 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -416,7 +416,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++    ggml_tensor * conv_output_proper = ggml_ssm_conv_ext(ctx0, conv_input, conv_kernel, (inp && inp->rep_n_all) ? inp->rep_n_all : nullptr);
+     cb(conv_output_proper, "conv_output_raw", il);
+ 
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
 diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
 index 53e2304..97f2b98 100644
 --- a/src/models/qwen3moe.cpp
@@ -38021,8 +38708,21 @@ index 53e2304..97f2b98 100644
      ggml_tensor * cur;
      ggml_tensor * inpL;
  
+diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index 2c093cd..b6cf4de 100644
+--- a/src/models/qwen3next.cpp
++++ b/src/models/qwen3next.cpp
+@@ -455,7 +455,7 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++    ggml_tensor * conv_output_proper = ggml_ssm_conv_ext(ctx0, conv_input, conv_kernel, (inp && inp->rep_n_all) ? inp->rep_n_all : nullptr);
+     cb(conv_output_proper, "conv_output_raw", il);
+ 
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f8b5b05..7c8dde1 100644
+index f8b5b05..e3e10ec 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -5,6 +5,7 @@
@@ -38327,7 +39027,31 @@ index f8b5b05..7c8dde1 100644
      ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
      res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
      cb(res->t_h_nextn, "h_nextn", il);
-@@ -856,6 +1021,7 @@ public:
+@@ -822,7 +987,7 @@ public:
+         // the scatter mask shape follows n_kv
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
+-        res &= n_group           == sel_group(params.cparams, params.ubatch);
++        res &= n_group           == sel_group(params.cparams, params.ubatch, mctx);
+ 
+         return res;
+     }
+@@ -840,10 +1005,13 @@ public:
+     // the query tile of the flash attention kernels
+     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+     // the growing graphs of a prompt then re-plan it at every ubatch
+-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
++    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, const llama_memory_hybrid_idx_context * mctx = nullptr) {
+         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+             return 0;
+         }
++        if (mctx != nullptr && mctx->is_verify_tree_active(ubatch)) {
++            return 1;
++        }
+         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+     }
+ 
+@@ -856,6 +1024,7 @@ public:
      ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
      ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
      ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
@@ -38335,7 +39059,7 @@ index f8b5b05..7c8dde1 100644
  
      const llama_memory_hybrid_idx_context * mctx;
      const uint32_t kpool;
-@@ -878,7 +1044,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -878,7 +1047,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
      inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
      inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
      inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
@@ -38344,18 +39068,20 @@ index f8b5b05..7c8dde1 100644
      ggml_set_input(inp->pool_cells);
      ggml_set_input(inp->pool_idxs);
      ggml_set_input(inp->pool_mask);
-@@ -892,8 +1058,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -892,9 +1061,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
  
      inp->n_kv  = mctx_idx->get_n_kv();
      inp->n_new = mctx_hyb->get_n_kpool_new();
 -    // the top blocks plus the tail
 -    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
 +    // the top blocks plus the tail (+ up to 16 tree verify ancestor slots)
 +    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + (kpool - 1) + 16;
-     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
++    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, mctx_hyb);
  
      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
-@@ -1028,11 +1194,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     ggml_set_input(inp->new_pool_idxs);
+@@ -1028,11 +1197,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
@@ -38388,7 +39114,7 @@ index f8b5b05..7c8dde1 100644
  }
  
  // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
-@@ -1078,17 +1264,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1078,17 +1267,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          ggml_tensor *           cur,
          ggml_tensor *           inp_pos,
          ggml_tensor **          sel_rows,
@@ -38416,7 +39142,7 @@ index f8b5b05..7c8dde1 100644
  
      // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
      // which is the lightning indexer with every head weight set to that scale
-@@ -1096,6 +1286,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1096,6 +1289,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
      cb(score, "indexer_score", il);
  
@@ -38424,7 +39150,7 @@ index f8b5b05..7c8dde1 100644
      const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
      ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
      cb(top_k, "indexer_top_k", il);
-@@ -1134,6 +1325,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1134,6 +1328,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
          res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
          cb(sel, "indexer_sel", il);
@@ -38434,7 +39160,7 @@ index f8b5b05..7c8dde1 100644
  
          return sel;
      }
-@@ -1187,6 +1381,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1187,6 +1384,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
      sel = ggml_cont(ctx0, sel);
      cb(sel, "indexer_sel", il);
@@ -38444,7 +39170,7 @@ index f8b5b05..7c8dde1 100644
  
      return sel;
  }
-@@ -1425,9 +1622,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1425,9 +1625,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
      const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
  
@@ -38454,16 +39180,17 @@ index f8b5b05..7c8dde1 100644
      ggml_tensor * state = nullptr;
      if (inp) {
          state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-@@ -1437,11 +1631,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1437,11 +1634,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
      cb(state, "state_predelta", il);
  
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
 +    // Build conv replay state immediately before ssm_conv + silu so GGML_METAL_FUSION_CONV_REPLAY_SILU
 +    // matches all 30 GDN layers (required for both performance and tree-verify ancestor convolution).
 +    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
 +            conv_kernel_size - 1, conv_channels, il);
 +
-     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++    ggml_tensor * conv_output_proper = ggml_ssm_conv_ext(ctx0, conv_input, conv_kernel, (inp && inp->rep_n_all) ? inp->rep_n_all : nullptr);
      cb(conv_output_proper, "conv_output_raw", il);
  
      ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -38472,7 +39199,7 @@ index f8b5b05..7c8dde1 100644
  
      ggml_tensor * conv_qkv_mix = conv_output_silu;
  
-@@ -1502,7 +1702,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1502,7 +1705,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -38481,7 +39208,7 @@ index f8b5b05..7c8dde1 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1525,7 +1725,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1525,7 +1728,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              LLM_FFN_SILU, true,
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
@@ -38491,7 +39218,7 @@ index f8b5b05..7c8dde1 100644
      cb(moe_out, "ffn_moe_out", il);
  
      // shared experts, as in the Qwen3Next reference
-@@ -1572,10 +1773,16 @@ public:
+@@ -1572,10 +1776,16 @@ public:
  
      bool can_reuse(const llm_graph_params & params) override {
          mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
@@ -38510,7 +39237,7 @@ index f8b5b05..7c8dde1 100644
  
      const llama_model & model;
  
-@@ -1584,6 +1791,8 @@ public:
+@@ -1584,6 +1794,8 @@ public:
  
      // scratch, reused across set_input() calls
      std::vector<llama_token> prev;
@@ -38519,7 +39246,7 @@ index f8b5b05..7c8dde1 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1607,7 +1816,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1607,7 +1819,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      const int64_t eos      = hparams.ple_eos_token_id;
      const int64_t n_prev   = n_gram - 1;
  
@@ -38529,7 +39256,7 @@ index f8b5b05..7c8dde1 100644
  
      for (int64_t i = 0; i < n_tokens; ++i) {
          // the preceding tokens would be ambiguous, see get_prev_tokens()
-@@ -1659,9 +1869,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1659,9 +1872,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -38557,7 +39284,7 @@ index f8b5b05..7c8dde1 100644
          const bool prefetch = model.can_prefetch.count(ple);
          if (prefetch) {
              llama_prefetch_rows(ple, idx.data(), idx.size());
-@@ -1719,6 +1945,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1719,6 +1948,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      // the attention cells see every ubatch regardless of the layer types
      auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
  
@@ -38580,7 +39307,7 @@ index f8b5b05..7c8dde1 100644
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
      ggml_tensor * rows = ple_inp->rows;
-@@ -1795,7 +2037,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1795,7 +2040,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
      ggml_tensor * w = model.layers[il].ple_conv1d;
  
      ggml_tensor * conv_out;

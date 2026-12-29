@@ -396,9 +396,20 @@ static void run_all_desktop_storage_dist_tests(const std::string& tmp_dir, const
             fs::permissions(p, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
         };
         auto run_dry = [&](const fs::path& bin_dir, const std::string& extra_env) -> std::string {
+            for (const char* tool : {"cat", "dirname"}) {
+                const fs::path dst = bin_dir / tool;
+                if (fs::exists(dst)) continue;
+                for (const char* prefix : {"/usr/bin/", "/bin/"}) {
+                    const fs::path src = std::string(prefix) + tool;
+                    if (fs::exists(src)) {
+                        fs::create_symlink(src, dst);
+                        break;
+                    }
+                }
+            }
             const fs::path out_f = base / "dry_out.txt";
-            const std::string cmd = "PATH=\"" + bin_dir.string() + ":/usr/bin:/bin\" PHOLLAMA_DRY_RUN=1 " +
-                                    extra_env + " sh \"" + repo_root + "/install.sh\" > \"" + out_f.string() + "\"";
+            const std::string cmd = "PATH=\"" + bin_dir.string() + "\" PHOLLAMA_DRY_RUN=1 " +
+                                    extra_env + " /bin/sh \"" + repo_root + "/install.sh\" > \"" + out_f.string() + "\"";
             CHECK(std::system(cmd.c_str()) == 0);
             std::ifstream ifs(out_f);
             std::ostringstream oss;
