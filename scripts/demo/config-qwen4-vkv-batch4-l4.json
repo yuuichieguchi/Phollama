@@ -1,0 +1,92 @@
+{
+  "modelLabel": "Qwen4-35B-A3B · 4 x 248K (993K Active)",
+  "webui": {
+    "batchCompare": {
+      "batchCount": 4,
+      "targetCorpusTokens": 248000,
+      "ctxSize": 262144,
+      "maxTokens": 512,
+      "typingDelayMs": 14,
+      "turnTimeoutMs": 600000,
+      "holdAfterBothMs": 3000,
+      "headerTag": "v0.19.5 Batch=1 vs v0.19.6 Batch=4",
+      "leftLabel": "v0.19.5 (--parallel 1 · Queued)",
+      "rightLabel": "v0.19.6 (--parallel 4 · Parallel)",
+      "leftServeArgs": [
+        "--ctx-size", "262144",
+        "--batch-size", "512",
+        "--parallel", "1",
+        "--no-mtp",
+        "--no-spec-ngram",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp",
+        "--kv-virtual", "on",
+        "--kv-virtual-quant", "hq4_0",
+        "--kv-virtual-jaccard", "1.0"
+      ],
+      "rightServeArgs": [
+        "--ctx-size", "262144",
+        "--batch-size", "512",
+        "--parallel", "4",
+        "--no-mtp",
+        "--no-spec-ngram",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp",
+        "--kv-virtual", "on",
+        "--kv-virtual-quant", "hq4_0",
+        "--kv-virtual-jaccard", "1.0"
+      ],
+      "controlsServeArgs": [
+        "--ctx-size", "262144",
+        "--batch-size", "512",
+        "--parallel", "1",
+        "--no-mtp",
+        "--no-spec-ngram",
+        "--no-local-tools",
+        "--no-web-tools",
+        "--no-mcp",
+        "--kv-virtual", "on",
+        "--kv-virtual-quant", "hq4_0",
+        "--kv-virtual-jaccard", "1.0"
+      ],
+      "captions": {
+        "controlsIntro": "Phollama v0.19.6 Controls: switching Concurrent Slots from 1 to 4 with Virtual KV enabled",
+        "controlsApply": "Clicking Apply & Reload to activate 4 independent NVMe-VKV slots on a single 24 GiB NVIDIA L4",
+        "intro": "1.0x real-time: 4 independent 248K sessions (993K total) sent simultaneously to v0.19.5 (left) vs v0.19.6 (right)",
+        "typing": "Entering 4 disjoint 16-passkey queries across archive depths 4% to 98% (unseen Turn 2 queries)",
+        "streaming": "1.0x real-time: v0.19.6 streams all 4 sessions in parallel with async NVMe prefetch; v0.19.5 queues 3 sessions behind Slot 0",
+        "rightDone": "v0.19.6 finished all 64/64 passkeys in parallel while v0.19.5 is still draining its serial queue",
+        "hold": "Complete: both sides returned 64/64 exact passkeys with 0 cross-stream leaks and Swap 0"
+      },
+      "footerHw": "GCP g2-standard-32 · NVIDIA L4 24 GiB + 375 GB Local NVMe (O_DIRECT + io_uring QD=64) · Swap 0",
+      "footerNote": "4 x 248K CoW VKV · Qwen4-35B-A3B UD-Q2_K_XL · 1.0x unedited real-time"
+    },
+    "summary": {
+      "badge": "{speedup} · 4 x 248K CONCURRENT",
+      "title": "Phollama v0.19.6 · Multi-Sequence NVMe-VKV",
+      "subtitle": "GCP g2-standard-32 · NVIDIA L4 24 GiB + 375 GB Local NVMe (O_DIRECT + io_uring QD=64)",
+      "headers": [
+        "Release Version",
+        "Total Time / Agg Tok/s",
+        "GPU KV / Accuracy / Swap"
+      ],
+      "installCommand": "curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh",
+      "rows": [
+        {
+          "label": "Phollama v0.19.5 (--parallel 1, serial queue)",
+          "speed": "{left_wall} · {left_tps}",
+          "detail": "{left_gpu_kv} GPU KV · {left_keys} · Swap 0",
+          "highlight": false
+        },
+        {
+          "label": "Phollama v0.19.6 (--parallel 4, async prefetch)",
+          "speed": "{right_wall} · {right_tps}",
+          "detail": "{right_gpu_kv} GPU KV · {right_keys} · Swap 0",
+          "highlight": true
+        }
+      ]
+    }
+  }
+}

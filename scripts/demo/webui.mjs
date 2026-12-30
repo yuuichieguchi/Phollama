@@ -5,8 +5,11 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -37,6 +40,7 @@ function parseArgs(argv) {
   const args = {
     config: fs.existsSync(defaultConfig) ? defaultConfig : '',
     bin: './build/Phollama',
+    leftBin: '',
     model: '',
     extraModels: [],
     modelLabel: '',
@@ -74,6 +78,8 @@ function parseArgs(argv) {
       args.config = argv[++i];
     } else if (a === '--bin' && i + 1 < argv.length) {
       args.bin = argv[++i];
+    } else if (a === '--left-bin' && i + 1 < argv.length) {
+      args.leftBin = argv[++i];
     } else if (a === '--model' && i + 1 < argv.length) {
       args.model = argv[++i];
     } else if (a === '--extra-model' && i + 1 < argv.length) {
@@ -150,23 +156,58 @@ function parseArgs(argv) {
 }
 
 async function httpPostJson(url, body, timeoutMs = 60_000) {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: ac.signal,
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`POST ${url} failed (${res.status}): ${text}`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
+  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+  const u = new URL(url);
+  const transport = u.protocol === 'https:' ? https : http;
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(val);
+    };
+    const req = transport.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': payload.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', (err) => done(reject, err));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const code = Number(res.statusCode || 0);
+          if (code < 200 || code >= 300) {
+            done(reject, new Error(`POST ${url} failed (${code}): ${text}`));
+            return;
+          }
+          try {
+            done(resolve, JSON.parse(text));
+          } catch (err) {
+            done(reject, new Error(`POST ${url} invalid JSON (${code}): ${err.message}`));
+          }
+        });
+      },
+    );
+    // Avoid socket/undici 300s default headers timeout on long 248K prefills.
+    req.on('socket', (sock) => sock.setTimeout(0));
+    req.on('error', (err) => done(reject, err));
+    timer = setTimeout(() => {
+      req.destroy(new Error(`POST ${url} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    req.write(payload);
+    req.end();
+  });
 }
 
 async function recordFusionTourSession({
@@ -322,7 +363,7 @@ async function recordFusionTourSession({
         if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
           const st = document.createElement('style');
           st.id = 'phollamaHeadlessNoTileDrop';
-          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}.composer-box:focus-within,input:focus,select:focus,textarea:focus{border-color:rgba(255,255,255,.26)!important;box-shadow:none!important;outline:none!important}';
           document.head.appendChild(st);
         }
       })()`,
@@ -1418,7 +1459,7 @@ async function recordWebuiSession({
         if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
           const st = document.createElement('style');
           st.id = 'phollamaHeadlessNoTileDrop';
-          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}.composer-box:focus-within,input:focus,select:focus,textarea:focus{border-color:rgba(255,255,255,.26)!important;box-shadow:none!important;outline:none!important}';
           document.head.appendChild(st);
         }
       })()`,
@@ -5068,7 +5109,7 @@ async function recordRemoteTourSession({
         if (!document.getElementById('phollamaHeadlessNoTileDrop')) {
           const st = document.createElement('style');
           st.id = 'phollamaHeadlessNoTileDrop';
-          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}';
+          st.textContent = '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}.composer-box:focus-within,input:focus,select:focus,textarea:focus{border-color:rgba(255,255,255,.26)!important;box-shadow:none!important;outline:none!important}';
           document.head.appendChild(st);
         }
       })()`,
@@ -6541,6 +6582,1663 @@ window.__renderFrame = async (frameIndex) => {
 </html>`;
 }
 
+function sha256Hex(str) {
+  return crypto.createHash('sha256').update(String(str), 'utf8').digest('hex');
+}
+
+function makeBatchArchivePasskeys(batchCount = 4, keysPerStream = 16) {
+  const wordsA = ['AMBER', 'COBALT', 'SILVER', 'CEDAR', 'CORAL', 'JADE', 'ONYX', 'OPAL', 'MAPLE', 'QUARTZ', 'FLINT', 'BASALT', 'INDIGO', 'BRONZE', 'CRIMSON', 'IVORY'];
+  const wordsB = ['FALCON', 'HERON', 'ORIOLE', 'BADGER', 'OTTER', 'OSPREY', 'SPARROW', 'LYNX', 'MARMOT', 'FINCH', 'CONDOR', 'JACKAL', 'PUFFIN', 'RAVEN', 'STORK', 'BISON'];
+  const sets = [];
+  const usedCodes = new Set();
+  for (let s = 0; s < batchCount; s += 1) {
+    const keys = [];
+    for (let k = 1; k <= keysPerStream; k += 1) {
+      const wa = wordsA[(s * 5 + k * 3) % wordsA.length];
+      const wb = wordsB[(s * 7 + k * 5 + s) % wordsB.length];
+      let num = 1000 + ((s * 977 + k * 419 + 137) % 8999);
+      let code = `${wa}-${wb}-${num}`;
+      while (usedCodes.has(code)) {
+        num = 1000 + ((num + 17) % 8999);
+        code = `${wa}-${wb}-${num}`;
+      }
+      usedCodes.add(code);
+      keys.push({ label: `S${s + 1}-KEY-${String(k).padStart(2, '0')}`, code });
+    }
+    sets.push(keys);
+  }
+  return sets;
+}
+
+function buildBatchArchiveLedger(nSections, keySets) {
+  const topics = ['hydraulics', 'telemetry', 'cryogenics', 'metallurgy', 'optics', 'acoustics', 'geodesy', 'avionics', 'photonics', 'tribology', 'magnetics', 'fluidics'];
+  const verbs = ['calibrated', 'stabilized', 'verified', 'reindexed', 'attenuated', 'isolated', 'synchronized', 'pressurized', 'compensated', 'partitioned'];
+  const nouns = ['manifold', 'resonator', 'coupler', 'transducer', 'regulator', 'interferometer', 'capacitor', 'oscillator', 'waveguide', 'compressor', 'actuator', 'sensor'];
+  const allKeys = [];
+  for (const ks of keySets) {
+    for (const k of ks) allKeys.push(k);
+  }
+  const bySec = new Map();
+  for (let i = 0; i < allKeys.length; i += 1) {
+    const frac = 0.04 + (0.94 * i) / Math.max(1, allKeys.length - 1);
+    const secIdx = Math.min(nSections - 1, Math.max(0, Math.round(frac * (nSections - 1))));
+    if (!bySec.has(secIdx)) bySec.set(secIdx, []);
+    bySec.get(secIdx).push(allKeys[i]);
+  }
+  const parts = [
+    'MULTI-STREAM SHARED ENGINEERING ARCHIVE.\n' +
+    'Record every stream checkpoint code accurately for exact retrieval.\n',
+  ];
+  for (let i = 0; i < nSections; i += 1) {
+    const x = 100003 + (i + 1) * 7919;
+    const t = topics[x % topics.length];
+    const v = verbs[(x >> 3) % verbs.length];
+    const n1 = nouns[(x >> 5) % nouns.length];
+    const n2 = nouns[(x >> 9) % nouns.length];
+    const valA = (((x * 37) % 997) / 10).toFixed(1);
+    const valB = (((x * 61) % 883) / 100).toFixed(2);
+    let sec = `\n[SEC-${String(i).padStart(4, '0')}] Subsystem ${t} unit ${String(x % 97).padStart(2, '0')}: ` +
+      `operators ${v} ${n1} against ${n2} at ${valA} kPa (drift ${valB} mm, hash ${(x & 0xfffff).toString(16).padStart(5, '0')}).`;
+    const placed = bySec.get(i);
+    if (placed) {
+      for (const k of placed) sec += ` CHECKPOINT ${k.label} = ${k.code}.`;
+    }
+    parts.push(sec);
+  }
+  return parts.join('\n') + '\n';
+}
+
+function makeBatchPasskeyQuery(keys) {
+  const odd = keys.filter((_, i) => i % 2 === 0);
+  const even = keys.filter((_, i) => i % 2 === 1);
+  const ordered = [];
+  for (let i = 0; i < Math.max(odd.length, even.length); i += 1) {
+    if (odd[i]) ordered.push(odd[i].label);
+    if (even[i]) ordered.push(even[i].label);
+  }
+  return `List the exact checkpoint code for ${ordered.join(', ')}, one per line, no extra commentary.`;
+}
+
+function parseServerReqAndDoneLogs(logLines) {
+  const joined = logLines.join('\n');
+  const reqs = [...joined.matchAll(/req:\s*prompt=(\d+)\s*tok\s*\(cached=(\d+)(?:\s*\([^)]*\))?\),\s*to_prefill=(\d+)/g)].map((m) => ({
+    prompt: Number(m[1]),
+    cached: Number(m[2]),
+    to_prefill: Number(m[3]),
+  }));
+  const dones = [...joined.matchAll(/done:\s*gen=(\d+)\s*tok\s*\(think=(\d+)\),\s*decode=([0-9.]+)s\s*\(([0-9.]+)\s*tok\/s\),\s*finish=(\w+)/g)].map((m) => ({
+    gen: Number(m[1]),
+    think: Number(m[2]),
+    decode_s: Number(m[3]),
+    tok_s: Number(m[4]),
+    finish: m[5],
+  }));
+  const asyncProf = [...joined.matchAll(/\[vkv-async-prof\][^\n]*/g)].map((m) => m[0]);
+  return { reqs, dones, asyncProf };
+}
+
+async function waitForServerReady(baseUrl, proc, logs, timeoutMs = 240_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`Phollama serve exited prematurely (${proc.exitCode}):\n${logs.slice(-40).join('\n')}`);
+    }
+    const health = await httpGetJson(`${baseUrl}/health`, 800);
+    if (health && health.status === 'ok') {
+      const models = await httpGetJson(`${baseUrl}/v1/models`, 800);
+      if (models && Array.isArray(models.data) && models.data.length > 0) {
+        return models.data[0].id;
+      }
+    }
+    await sleep(300);
+  }
+  throw new Error(`Timed out waiting for Phollama serve readiness at ${baseUrl}:\n${logs.slice(-40).join('\n')}`);
+}
+
+async function calibrateBatchArchive(baseUrl, targetTokens, keySets) {
+  const tokCount = async (text) => {
+    const res = await httpPostJson(`${baseUrl}/v1/tokenize`, { text }, 120_000);
+    if (typeof res.count === 'number') return res.count;
+    if (Array.isArray(res.tokens)) return res.tokens.length;
+    throw new Error(`Unexpected /v1/tokenize payload: ${Object.keys(res).join(',')}`);
+  };
+  let lo = 16;
+  let hi = Math.max(48, Math.floor(targetTokens / 35));
+  let bestText = '';
+  let bestTok = 0;
+  while (true) {
+    const cand = buildBatchArchiveLedger(hi, keySets);
+    const n = await tokCount(cand);
+    bestText = cand;
+    bestTok = n;
+    if (n >= targetTokens || hi >= 40000) break;
+    lo = hi;
+    hi = Math.floor(hi * 1.6) + 16;
+  }
+  const tol = Math.max(64, Math.floor(targetTokens * 0.002));
+  for (let i = 0; i < 14; i += 1) {
+    if (Math.abs(bestTok - targetTokens) <= tol || lo >= hi) break;
+    const mid = Math.floor((lo + hi) / 2);
+    const cand = buildBatchArchiveLedger(mid, keySets);
+    const n = await tokCount(cand);
+    if (Math.abs(n - targetTokens) < Math.abs(bestTok - targetTokens)) {
+      bestText = cand;
+      bestTok = n;
+    }
+    if (n < targetTokens) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  if (bestTok <= 0) throw new Error(`Archive calibration returned ${bestTok} tokens`);
+  return { corpus: bestText, corpusTokens: bestTok, corpusSha256: sha256Hex(bestText) };
+}
+
+function injectCleanDemoCss(hideHeaderExtras = false) {
+  return `(() => {
+    const closeBtn = document.getElementById('closeWizardBtn');
+    const modal = document.getElementById('setupWizardModal');
+    if (modal && modal.classList.contains('open')) {
+      if (closeBtn) closeBtn.click();
+      modal.classList.remove('open');
+    }
+    if (modal) modal.style.display = 'none';
+    if (!document.getElementById('phollamaBatchDemoCss')) {
+      const st = document.createElement('style');
+      st.id = 'phollamaBatchDemoCss';
+      st.textContent =
+        '.topbar,.sidebar,.hud,.arena-bar,.composer-box{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}' +
+        '.composer-box:focus-within,input:focus,select:focus,textarea:focus{border-color:rgba(255,255,255,.26)!important;box-shadow:none!important;outline:none!important}' +
+        ( ${hideHeaderExtras ? 'true' : 'false'}
+          ? 'header{padding:0 10px!important;gap:6px!important}header .controls{gap:4px!important}header .controls button{padding:3px 6px!important;font-size:11px!important}' +
+            '#toggleSidebarBtn,#remoteBtn,#arenaBtn,#fusionBtn,#modelsBtn,#connectBtn,#themeBtn,#toolsBtn,#compactBtn,#workspaceBtn{display:none!important}' +
+            '#modelSelect{max-width:210px!important;min-width:120px!important}' +
+            '.messages{padding:12px 14px!important}.msg{font-size:12.5px!important;line-height:1.42!important}.msg.assistant .md p,.msg.assistant{white-space:pre-wrap!important}' +
+            '.composer{padding:6px 12px 10px!important}'
+          : '' );
+      document.head.appendChild(st);
+    }
+  })()`;
+}
+
+async function recordBatchControlsScene({
+  binPath,
+  modelPath,
+  serveArgs,
+  port,
+  framesDir,
+  batchCount = 4,
+  targetCtx = 262144,
+  version = '',
+}) {
+  const chromeBin = resolveChromeBinary();
+  const sessDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'phollama-demo-ctrl-sess-'));
+  const vkvDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'phollama-demo-ctrl-vkv-'));
+  const cfgDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'phollama-demo-ctrl-cfg-'));
+  const logs = [];
+  const pushLog = (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      if (!line) continue;
+      logs.push(line);
+      if (logs.length > 200) logs.shift();
+    }
+  };
+  const cmdArgs = ['serve', modelPath, ...serveArgs.filter((a) => a !== '--tui'), '--port', String(port), '--sessions-dir', sessDir];
+  if (!serveArgs.includes('--no-persist-kv') && !serveArgs.includes('--kv-cache-dir')) {
+    cmdArgs.push('--no-persist-kv');
+  }
+  if (serveArgs.includes('--kv-virtual') && !serveArgs.includes('--kv-virtual-dir')) {
+    cmdArgs.push('--kv-virtual-dir', vkvDir);
+  }
+  console.log(`[demo:batch] Scene 1 Controls: starting ${binPath} on port ${port}...`);
+  const proc = spawn(binPath, cmdArgs, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PHOLLAMA_CONFIG_PATH: path.join(cfgDir, 'config.json') },
+  });
+  proc.stdout.setEncoding('utf8').on('data', pushLog);
+  proc.stderr.setEncoding('utf8').on('data', pushLog);
+
+  const vw = VIEWPORT_CSS_W;
+  const vh = VIEWPORT_CSS_H;
+  const vs = VIEWPORT_SCALE;
+  let chromeSession;
+  let captureActive = false;
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    await waitForServerReady(baseUrl, proc, logs, 240_000);
+    chromeSession = await launchChromePage(chromeBin, vw, vh, vs);
+    const { cdp } = chromeSession;
+    await cdp.call('Page.navigate', { url: `${baseUrl}/` });
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const ok = await evalJs(
+        cdp,
+        `Boolean(document.getElementById('statusBadge')?.classList.contains('online') && document.getElementById('nParallelSelect') && document.getElementById('modelSelect')?.value)`,
+      );
+      if (ok) break;
+      await sleep(120);
+    }
+    await evalJs(cdp, injectCleanDemoCss(false));
+    if (version) {
+      const dispVer = `Phollama v${String(version).replace(/^v/, '')}`;
+      await evalJs(
+        cdp,
+        `(() => {
+          const vl = document.getElementById('versionLabel');
+          if (vl) vl.textContent = ${JSON.stringify(dispVer)};
+        })()`,
+      );
+    }
+    await evalJs(
+      cdp,
+      `(() => {
+        const np = document.getElementById('nParallelSelect');
+        if (np) np.scrollIntoView({ block: 'center', behavior: 'instant' });
+      })()`,
+    );
+    await sleep(300);
+
+    const uiRects = await evalJs(
+      cdp,
+      `(() => {
+        const box = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            norm_x: Number(((r.left + r.width * 0.5) / ${vw}).toFixed(4)),
+            norm_y: Number(((r.top + r.height * 0.5) / ${vh}).toFixed(4)),
+            norm_left: Number((r.left / ${vw}).toFixed(4)),
+            norm_top: Number((r.top / ${vh}).toFixed(4)),
+            norm_w: Number((r.width / ${vw}).toFixed(4)),
+            norm_h: Number((r.height / ${vh}).toFixed(4)),
+          };
+        };
+        return {
+          nParallelSelect: box('#nParallelSelect'),
+          kvVirtualSelect: box('#kvVirtualSelect'),
+          applyEngineCfgBtn: box('#applyEngineCfgBtn'),
+          vkvHudRow: box('#vkvHudRow'),
+          hud: box('.hud'),
+        };
+      })()`,
+    );
+
+    fs.rmSync(framesDir, { recursive: true, force: true });
+    fs.mkdirSync(framesDir, { recursive: true });
+    const frames = [];
+    const t0 = performance.now();
+    captureActive = true;
+    const capLoop = (async () => {
+      let idx = 0;
+      while (captureActive) {
+        const s0 = performance.now();
+        const tMs = Math.max(0, Math.round(s0 - t0));
+        try {
+          const shot = await cdp.call('Page.captureScreenshot', { format: 'jpeg', quality: 92 });
+          const fn = `frame_${String(idx).padStart(5, '0')}.jpg`;
+          fs.writeFileSync(path.join(framesDir, fn), Buffer.from(shot.data, 'base64'));
+          frames.push({ t_ms: tMs, file: fn });
+          idx += 1;
+        } catch (err) {
+          if (captureActive) throw err;
+        }
+        const waitMs = 60 - (performance.now() - s0);
+        if (waitMs > 2) await sleep(waitMs);
+      }
+    })();
+
+    await sleep(1600);
+    const selectMs = Math.round(performance.now() - t0);
+    await evalJs(
+      cdp,
+      `(() => {
+        const np = document.getElementById('nParallelSelect');
+        if (np) {
+          np.scrollIntoView({ block: 'center', behavior: 'instant' });
+          np.value = '${batchCount}';
+          np.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await sleep(250);
+    const updatedRects = await evalJs(
+      cdp,
+      `(() => {
+        const box = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            norm_x: Number(((r.left + r.width * 0.5) / ${vw}).toFixed(4)),
+            norm_y: Number(((r.top + r.height * 0.5) / ${vh}).toFixed(4)),
+          };
+        };
+        return {
+          nParallelSelect: box('#nParallelSelect'),
+          applyEngineCfgBtn: box('#applyEngineCfgBtn'),
+          vkvHudRow: box('#vkvHudRow'),
+        };
+      })()`,
+    );
+    if (updatedRects.nParallelSelect) uiRects.nParallelSelect = updatedRects.nParallelSelect;
+    if (updatedRects.applyEngineCfgBtn) uiRects.applyEngineCfgBtn = updatedRects.applyEngineCfgBtn;
+    if (updatedRects.vkvHudRow) uiRects.vkvHudRow = updatedRects.vkvHudRow;
+    await sleep(1400);
+    const applyClickMs = Math.round(performance.now() - t0);
+    await evalJs(cdp, `document.getElementById('applyEngineCfgBtn')?.click()`);
+
+    const reloadDeadline = Date.now() + 240_000;
+    let reloaded = false;
+    while (Date.now() < reloadDeadline) {
+      const tel = await httpGetJson(`${baseUrl}/v1/telemetry`, 600);
+      if (tel && Number(tel.engine?.n_slots || 0) === batchCount && !(tel.loading && tel.loading.active)) {
+        reloaded = true;
+        break;
+      }
+      await sleep(200);
+    }
+    if (!reloaded) {
+      throw new Error(`Controls reload did not switch n_slots to ${batchCount}:\n${logs.slice(-20).join('\n')}`);
+    }
+    const reloadedMs = Math.round(performance.now() - t0);
+    await sleep(1100);
+    captureActive = false;
+    await capLoop;
+
+    return {
+      frames_dir: path.basename(framesDir),
+      duration_ms: Math.round(performance.now() - t0),
+      viewport_css_w: vw,
+      viewport_css_h: vh,
+      viewport_scale: vs,
+      select_ms: selectMs,
+      apply_click_ms: applyClickMs,
+      reloaded_ms: reloadedMs,
+      ui_rects: uiRects,
+      frames,
+    };
+  } finally {
+    captureActive = false;
+    if (chromeSession) chromeSession.cleanup();
+    await stopProcess(proc, 'controls-server');
+    fs.rmSync(sessDir, { recursive: true, force: true });
+    fs.rmSync(vkvDir, { recursive: true, force: true });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+  }
+}
+
+async function recordBatchSideSession({
+  sideLabel,
+  binPath,
+  modelPath,
+  serveArgs,
+  port,
+  framesDir,
+  batchCount,
+  targetCorpusTokens,
+  maxTokens,
+  typingDelayMs,
+  turnTimeoutMs,
+  archiveData,
+  keySets,
+  queries,
+  version,
+}) {
+  const chromeBin = resolveChromeBinary();
+  if (!fs.existsSync(binPath)) throw new Error(`Binary not found: ${binPath}`);
+  const sessDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'phollama-demo-sess-'));
+  const vkvDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'phollama-demo-vkv-'));
+  const cfgDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'phollama-demo-cfg-'));
+  const logs = [];
+  const pushLog = (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      if (!line) continue;
+      logs.push(line);
+      if (logs.length > 400) logs.shift();
+    }
+  };
+  const cleanArgs = serveArgs.filter((a) => a !== '--tui');
+  const cmdArgs = ['serve', modelPath, ...cleanArgs, '--port', String(port), '--sessions-dir', sessDir];
+  if (!cleanArgs.includes('--no-persist-kv') && !cleanArgs.includes('--kv-cache-dir')) {
+    cmdArgs.push('--no-persist-kv');
+  }
+  if (cleanArgs.includes('--kv-virtual') && !cleanArgs.includes('--kv-virtual-dir')) {
+    cmdArgs.push('--kv-virtual-dir', vkvDir);
+  }
+  console.log(`[demo:batch] ${sideLabel}: starting ${binPath} ${cleanArgs.join(' ')}`);
+  const proc = spawn(binPath, cmdArgs, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PHOLLAMA_CONFIG_PATH: path.join(cfgDir, 'config.json') },
+  });
+  proc.stdout.setEncoding('utf8').on('data', pushLog);
+  proc.stderr.setEncoding('utf8').on('data', pushLog);
+
+  const vw = 680;
+  const vh = 540;
+  const vs = 1.35;
+  const chromeSessions = [];
+  let captureActive = false;
+  let telemetryActive = false;
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const modelId = await waitForServerReady(baseUrl, proc, logs, 240_000);
+
+    // Calibrate once if not yet calibrated (right side reuses exact archiveData).
+    let activeArchive = archiveData;
+    if (!activeArchive) {
+      console.log(`[demo:batch] ${sideLabel}: calibrating ~${targetCorpusTokens} tok archive via /v1/tokenize...`);
+      activeArchive = await calibrateBatchArchive(baseUrl, targetCorpusTokens, keySets);
+      console.log(`[demo:batch] ${sideLabel}: calibrated ${activeArchive.corpusTokens} tok sha256=${activeArchive.corpusSha256.slice(0, 16)}`);
+    }
+
+    // Turn 1 warmup (shared archive -> READY). Never pre-run Turn 2 passkey queries!
+    const ackPrompt = `${activeArchive.corpus}\nAcknowledge archive ingestion with strictly: READY`;
+    console.log(`[demo:batch] ${sideLabel}: running Turn 1 shared archive warmup (${activeArchive.corpusTokens} tok)...`);
+    const warmStartMs = Date.now();
+    let warmActive = true;
+    const warmTimer = setInterval(async () => {
+      if (!warmActive) return;
+      const elapsedS = Math.round((Date.now() - warmStartMs) / 1000);
+      const data = await httpGetJson(`${baseUrl}/v1/telemetry`, 1200);
+      const sl = Array.isArray(data?.engine?.slots) ? data.engine.slots[0] : null;
+      const pfDone = Number(sl?.prefill_done_tokens || 0);
+      const pfTot = Number(sl?.prompt_tokens || activeArchive.corpusTokens);
+      const ph = sl?.phase || 'prefill';
+      console.log(`[demo:batch] ${sideLabel}: Turn 1 prefill progress ${elapsedS}s phase=${ph} ${pfDone}/${pfTot}`);
+    }, 20_000);
+    let warmRes;
+    try {
+      warmRes = await httpPostJson(
+        `${baseUrl}/v1/chat/completions`,
+        {
+          model: modelId,
+          messages: [{ role: 'user', content: ackPrompt }],
+          temperature: 0.0,
+          max_tokens: 16,
+          stream: false,
+          chat_template_kwargs: { enable_thinking: false },
+        },
+        1_800_000,
+      );
+    } finally {
+      warmActive = false;
+      clearInterval(warmTimer);
+    }
+    const warmText = String(warmRes?.choices?.[0]?.message?.content || 'READY').trim() || 'READY';
+    console.log(`[demo:batch] ${sideLabel}: Turn 1 warmup complete in ${((Date.now() - warmStartMs) / 1000).toFixed(1)}s (${warmText.slice(0, 24)})`);
+
+    // Seed 4 isolated session threads sharing Turn 1 history.
+    const nowMs = Date.now();
+    for (let i = 0; i < batchCount; i += 1) {
+      await httpPostJson(`${baseUrl}/v1/sessions`, {
+        id: `demo_s${i + 1}`,
+        title: `Session ${i + 1} · ${Math.round(activeArchive.corpusTokens / 1000)}K Archive`,
+        model: modelId,
+        created_at_ms: nowMs + i,
+        updated_at_ms: nowMs + i,
+        messages: [
+          { role: 'user', content: ackPrompt },
+          { role: 'assistant', content: warmText },
+        ],
+      }, 60_000);
+    }
+
+    // Launch 4 independent Chrome instances (isolated localStorage per sub-pane).
+    for (let i = 0; i < batchCount; i += 1) {
+      const cs = await launchChromePage(chromeBin, vw, vh, vs);
+      chromeSessions.push(cs);
+      await cs.cdp.call('Page.navigate', { url: `${baseUrl}/` });
+    }
+
+    for (let i = 0; i < batchCount; i += 1) {
+      const cdp = chromeSessions[i].cdp;
+      const deadline = Date.now() + 60_000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        const ok = await evalJs(
+          cdp,
+          `Boolean(document.getElementById('statusBadge')?.classList.contains('online') && document.getElementById('modelSelect')?.value)`,
+        );
+        if (ok) { ready = true; break; }
+        await sleep(120);
+      }
+      if (!ready) throw new Error(`Pane ${i} Web UI did not reach online state`);
+      await evalJs(cdp, injectCleanDemoCss(true));
+      // Select this pane's dedicated session thread.
+      const targetTitle = `Session ${i + 1} ·`;
+      const pickedDeadline = Date.now() + 60_000;
+      let picked = false;
+      while (Date.now() < pickedDeadline) {
+        const done = await evalJs(
+          cdp,
+          `(() => {
+            const items = Array.from(document.querySelectorAll('.thread-item'));
+            const t = items.find(el => (el.querySelector('.thread-title')?.textContent || '').includes(${JSON.stringify(targetTitle)}));
+            if (t && !t.classList.contains('active')) {
+              const titleEl = t.querySelector('.thread-title');
+              if (titleEl) titleEl.click();
+            }
+            const cur = document.querySelector('.thread-item.active .thread-title')?.textContent || '';
+            const nAsst = document.querySelectorAll('#messages .msg.assistant').length;
+            return cur.includes(${JSON.stringify(targetTitle)}) && nAsst >= 1;
+          })()`,
+        );
+        if (done) { picked = true; break; }
+        await sleep(200);
+      }
+      if (!picked) throw new Error(`Pane ${i} could not load thread '${targetTitle}'`);
+      await evalJs(
+        cdp,
+        `(() => {
+          const btn = document.getElementById('presetDisableToolsBtn');
+          if (btn) btn.click();
+          const tb = document.getElementById('thinkBudget');
+          if (tb) { tb.value = '0'; tb.dispatchEvent(new Event('change', { bubbles: true })); }
+          const ti = document.getElementById('tempInput');
+          if (ti) { ti.value = '0'; ti.dispatchEvent(new Event('change', { bubbles: true })); }
+          const mi = document.getElementById('maxTokInput');
+          if (mi) { mi.value = '${maxTokens}'; mi.dispatchEvent(new Event('change', { bubbles: true })); }
+          const mb = document.getElementById('messages');
+          if (mb) mb.scrollTop = mb.scrollHeight;
+        })()`,
+      );
+      await sleep(150);
+    }
+
+    const paneRects = [];
+    for (let i = 0; i < batchCount; i += 1) {
+      const r = await evalJs(
+        chromeSessions[i].cdp,
+        `(() => {
+          const box = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const b = el.getBoundingClientRect();
+            return {
+              norm_x: Number(((b.left + b.width * 0.5) / ${vw}).toFixed(4)),
+              norm_y: Number(((b.top + b.height * 0.5) / ${vh}).toFixed(4)),
+            };
+          };
+          return { prompt: box('#prompt'), sendBtn: box('#sendBtn') };
+        })()`,
+      );
+      paneRects.push(r);
+    }
+
+    fs.rmSync(framesDir, { recursive: true, force: true });
+    for (let i = 0; i < batchCount; i += 1) {
+      fs.mkdirSync(path.join(framesDir, `pane_${i}`), { recursive: true });
+    }
+
+    const logStartIdx = logs.length;
+    const telState = {
+      live_agg_tps: 0,
+      active_slots: 0,
+      queued_requests: 0,
+      vkv_gpu_mib: 0,
+      vkv_nvme_mib: 0,
+      vkv_cold_blocks: 0,
+      process_mem_gib: 0,
+      rss_gib: 0,
+      swap_delta: 0,
+    };
+    telemetryActive = true;
+    const telLoop = (async () => {
+      while (telemetryActive) {
+        const data = await httpGetJson(`${baseUrl}/v1/telemetry`, 600);
+        if (data) {
+          const eng = data.engine || {};
+          const sysM = data.system || {};
+          const slots = Array.isArray(eng.slots) ? eng.slots : [];
+          let sumTps = 0;
+          let active = 0;
+          for (const sl of slots) {
+            if (sl.phase && sl.phase !== 'idle') active += 1;
+            if (sl.phase === 'decode' && Number(sl.current_tok_per_sec || 0) > 0) {
+              sumTps += Number(sl.current_tok_per_sec || 0);
+            }
+          }
+          const physGib = Number(sysM.phys_footprint_bytes || 0) / (1024 ** 3);
+          const rssGib = Number(sysM.rss_bytes || 0) / (1024 ** 3);
+          telState.live_agg_tps = Number(sumTps.toFixed(2));
+          telState.active_slots = Number(eng.active_slots ?? active);
+          telState.queued_requests = Number(eng.pending_requests ?? 0);
+          if (eng.vkv_gpu_mib !== undefined) telState.vkv_gpu_mib = Number(Number(eng.vkv_gpu_mib).toFixed(2));
+          if (eng.vkv_nvme_mib !== undefined) telState.vkv_nvme_mib = Number(Number(eng.vkv_nvme_mib).toFixed(2));
+          if (eng.vkv_cold_blocks !== undefined) telState.vkv_cold_blocks = Number(eng.vkv_cold_blocks || 0);
+          if (physGib > 0 || rssGib > 0) telState.process_mem_gib = Number((physGib > 0 ? physGib : rssGib).toFixed(2));
+          if (rssGib > 0) telState.rss_gib = Number(rssGib.toFixed(2));
+          telState.swap_delta = Number(sysM.vm_swapouts_delta || 0);
+        }
+        await sleep(120);
+      }
+    })();
+
+    const paneStates = Array.from({ length: batchCount }, (_, i) => ({
+      idx: i,
+      first_token_ms: 0,
+      last_token_ms: 0,
+      done_ms: 0,
+      last_len: 0,
+      final_text: '',
+      phase: 'ready',
+    }));
+
+    const frames = [];
+    const t0 = performance.now();
+    captureActive = true;
+    const capLoop = (async () => {
+      let fidx = 0;
+      while (captureActive) {
+        const s0 = performance.now();
+        const tMs = Math.max(0, Math.round(s0 - t0));
+        const fn = `frame_${String(fidx).padStart(5, '0')}.jpg`;
+        try {
+          for (let i = 0; i < batchCount; i += 1) {
+            const shot = await chromeSessions[i].cdp.call('Page.captureScreenshot', { format: 'jpeg', quality: 88 });
+            fs.writeFileSync(path.join(framesDir, `pane_${i}`, fn), Buffer.from(shot.data, 'base64'));
+          }
+          frames.push({
+            t_ms: tMs,
+            file: fn,
+            live_agg_tps: telState.live_agg_tps,
+            active_slots: telState.active_slots,
+            queued_requests: telState.queued_requests,
+            pane_phases: paneStates.map((p) => p.phase),
+          });
+          fidx += 1;
+        } catch (err) {
+          if (captureActive) throw err;
+        }
+        const waitMs = 100 - (performance.now() - s0);
+        if (waitMs > 2) await sleep(waitMs);
+      }
+    })();
+
+    await sleep(750);
+    const typeStartMs = Math.round(performance.now() - t0);
+    // Focus all prompt inputs cleanly, then type simultaneously character by character (cursor stationary!).
+    await Promise.all(
+      chromeSessions.map((cs) => evalJs(cs.cdp, `document.getElementById('prompt')?.focus()`)),
+    );
+    const maxLen = Math.max(...queries.map((q) => q.length));
+    for (let c = 1; c <= maxLen; c += 1) {
+      await Promise.all(
+        chromeSessions.map((cs, i) => {
+          const slice = queries[i].slice(0, Math.min(c, queries[i].length));
+          return evalJs(
+            cs.cdp,
+            `(() => {
+              const ta = document.getElementById('prompt');
+              if (ta) {
+                ta.value = ${JSON.stringify(slice)};
+                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                ta.scrollTop = ta.scrollHeight;
+              }
+            })()`,
+          );
+        }),
+      );
+      await sleep(typingDelayMs);
+    }
+    const typeEndMs = Math.round(performance.now() - t0);
+    // Mandatory pause after finishing typing before cursor moves to Send.
+    await sleep(220);
+    const submitMs = Math.round(performance.now() - t0);
+    for (const p of paneStates) p.phase = 'queued';
+    await Promise.all(
+      chromeSessions.map((cs) => evalJs(cs.cdp, `document.getElementById('sendBtn')?.click()`)),
+    );
+
+    // Poll all 4 panes until every assistant message finishes streaming.
+    const pollDeadline = Date.now() + turnTimeoutMs;
+    let allDone = false;
+    while (Date.now() < pollDeadline) {
+      const stats = await Promise.all(
+        chromeSessions.map((cs) =>
+          evalJs(
+            cs.cdp,
+            `(() => {
+              const assts = document.querySelectorAll('#messages .msg.assistant');
+              const last = assts.length >= 2 ? assts[assts.length - 1] : null;
+              const isWaiting = Boolean(last && (last.querySelector('.wait-box') || last.querySelector('.wait-bar')));
+              const mdEl = last ? last.querySelector('.md') : null;
+              const rawTxt = (last && !isWaiting) ? ((mdEl ? mdEl.innerText : last.innerText) || '') : '';
+              const txt = rawTxt.replace(/^(Reading prompt|Generating|Thinking)[^\\n]*\\n?/i, '');
+              const stopVisible = Boolean(document.getElementById('stopBtn') && document.getElementById('stopBtn').style.display !== 'none');
+              const mb = document.getElementById('messages');
+              if (mb) mb.scrollTop = mb.scrollHeight;
+              return { nAsst: assts.length, txtLen: txt.trim().length, txt, stopVisible, isWaiting };
+            })()`,
+          ),
+        ),
+      );
+      const nowRel = Math.round(performance.now() - t0);
+      let doneCnt = 0;
+      for (let i = 0; i < batchCount; i += 1) {
+        const st = stats[i];
+        const ps = paneStates[i];
+        if (!st.isWaiting && st.txtLen > ps.last_len) {
+          if (ps.first_token_ms === 0) ps.first_token_ms = nowRel;
+          ps.last_token_ms = nowRel;
+          ps.last_len = st.txtLen;
+          ps.phase = 'streaming';
+        } else if (st.isWaiting && ps.last_len === 0) {
+          ps.phase = 'queued';
+        }
+        if (!st.isWaiting) ps.final_text = st.txt;
+        if (!st.stopVisible && nowRel > submitMs + 600 && (st.txtLen > 0 || st.nAsst >= 2)) {
+          if (ps.done_ms === 0) ps.done_ms = nowRel;
+          ps.phase = 'done';
+          doneCnt += 1;
+        }
+      }
+      if (doneCnt === batchCount) {
+        allDone = true;
+        break;
+      }
+      await sleep(140);
+    }
+    if (!allDone) {
+      throw new Error(`Timed out waiting for all ${batchCount} streams on ${sideLabel}`);
+    }
+    await sleep(1200);
+    captureActive = false;
+    telemetryActive = false;
+    await capLoop;
+    await telLoop;
+
+    const tailParsed = parseServerReqAndDoneLogs(logs.slice(logStartIdx));
+    let totalHits = 0;
+    let totalExpected = 0;
+    let totalLeaked = 0;
+    const streams = paneStates.map((ps, i) => {
+      const exp = keySets[i];
+      const otherCodes = keySets.flatMap((ks, oi) => (oi === i ? [] : ks.map((k) => k.code)));
+      const hits = exp.filter((k) => ps.final_text.includes(k.code)).length;
+      const leaked = otherCodes.filter((c) => ps.final_text.includes(c)).length;
+      totalHits += hits;
+      totalExpected += exp.length;
+      totalLeaked += leaked;
+      return {
+        idx: i,
+        first_token_ms: ps.first_token_ms,
+        last_token_ms: ps.last_token_ms,
+        done_ms: ps.done_ms,
+        final_text: ps.final_text,
+        passkey_hits: hits,
+        passkey_total: exp.length,
+        passkey_leaked: leaked,
+      };
+    });
+
+    const serverGenTotal = tailParsed.dones.reduce((a, d) => a + d.gen, 0);
+    const maxDoneMs = Math.max(...streams.map((s) => s.done_ms));
+    const wallS = Math.max(0.1, (maxDoneMs - submitMs) / 1000);
+    const aggTokS = Number((serverGenTotal / wallS).toFixed(2));
+    const minCached = targetCorpusTokens > 10000 ? 240000 : Math.floor(activeArchive.corpusTokens * 0.5);
+    console.log(
+      `[demo:batch] ${sideLabel} DONE: wall=${wallS.toFixed(2)}s server_gen=${serverGenTotal} wall_agg=${aggTokS} tok/s ` +
+      `keys=${totalHits}/${totalExpected} leaked=${totalLeaked} gpu_kv=${telState.vkv_gpu_mib}MiB swap=${telState.swap_delta} ` +
+      `reqs=${JSON.stringify(tailParsed.reqs)}`,
+    );
+
+    const tailLogsStr = `\nServer logs:\n${logs.slice(logStartIdx).join('\n')}`;
+    if (totalHits !== totalExpected || totalLeaked !== 0) {
+      throw new Error(`${sideLabel} passkey check failed: hits=${totalHits}/${totalExpected}, leaked=${totalLeaked}${tailLogsStr}`);
+    }
+    if (tailParsed.reqs.length !== batchCount) {
+      throw new Error(`${sideLabel} expected ${batchCount} Turn-2 req log lines, got ${tailParsed.reqs.length}${tailLogsStr}`);
+    }
+    for (const rq of tailParsed.reqs) {
+      if (rq.cached < minCached || rq.to_prefill < 32) {
+        throw new Error(`${sideLabel} invalid Turn-2 cache metrics: ${JSON.stringify(rq)} (minCached=${minCached})${tailLogsStr}`);
+      }
+    }
+    if (telState.swap_delta > 0) {
+      throw new Error(`${sideLabel} swap_delta > 0: ${telState.swap_delta}`);
+    }
+
+    return {
+      archive: activeArchive,
+      data: {
+        meta: {
+          mode: 'webui-batch',
+          version: version || '',
+          batch_count: batchCount,
+          frames_dir: path.basename(framesDir),
+          duration_ms: Math.round(performance.now() - t0),
+          viewport_css_w: vw,
+          viewport_css_h: vh,
+          viewport_scale: vs,
+        },
+        events: {
+          type_start_ms: typeStartMs,
+          type_end_ms: typeEndMs,
+          submit_ms: submitMs,
+          pane_rects: paneRects,
+        },
+        streams,
+        metrics: {
+          wall_s: Number(wallS.toFixed(2)),
+          aggregate_decode_tok_s: aggTokS,
+          server_gen_total: serverGenTotal,
+          server_reqs: tailParsed.reqs,
+          server_dones: tailParsed.dones,
+          vkv_async_prof: tailParsed.asyncProf,
+          vkv_gpu_mib: telState.vkv_gpu_mib,
+          vkv_nvme_mib: telState.vkv_nvme_mib,
+          vkv_cold_blocks: telState.vkv_cold_blocks,
+          process_mem_gib: telState.process_mem_gib,
+          rss_gib: telState.rss_gib,
+          swap_delta: telState.swap_delta,
+          total_passkey_hits: totalHits,
+          total_passkey_expected: totalExpected,
+          total_passkey_leaked: totalLeaked,
+        },
+        frames,
+      },
+    };
+  } finally {
+    captureActive = false;
+    telemetryActive = false;
+    for (const cs of chromeSessions) cs.cleanup();
+    await stopProcess(proc, `${sideLabel}-server`);
+    fs.rmSync(sessDir, { recursive: true, force: true });
+    fs.rmSync(vkvDir, { recursive: true, force: true });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+  }
+}
+
+async function recordBatchCompareSession({
+  cfg,
+  leftBin,
+  rightBin,
+  modelPath,
+  modelLabel,
+  port,
+  version,
+  outPath,
+  framesDir,
+}) {
+  const bc = cfg.webui.batchCompare;
+  const batchCount = Number(bc.batchCount || 4);
+  const targetCorpusTokens = Number(bc.targetCorpusTokens || 248000);
+  const maxTokens = Number(bc.maxTokens || 512);
+  const typingDelayMs = Number(bc.typingDelayMs || 14);
+  const turnTimeoutMs = Number(bc.turnTimeoutMs || 300000);
+  const ctxSize = Number(bc.ctxSize || 262144);
+  const leftServeArgs = Array.isArray(bc.leftServeArgs) ? bc.leftServeArgs.map(String) : [];
+  const rightServeArgs = Array.isArray(bc.rightServeArgs) ? bc.rightServeArgs.map(String) : [];
+  const controlsServeArgs = Array.isArray(bc.controlsServeArgs) ? bc.controlsServeArgs.map(String) : leftServeArgs;
+
+  const keySets = makeBatchArchivePasskeys(batchCount, 16);
+  const queries = keySets.map((ks) => makeBatchPasskeyQuery(ks));
+
+  // Scene 1: v0.19.6 Controls setting Concurrent Slots = 4 + Apply & Reload.
+  const controls = await recordBatchControlsScene({
+    binPath: rightBin,
+    modelPath,
+    serveArgs: controlsServeArgs,
+    port,
+    framesDir: `${framesDir}-controls`,
+    batchCount,
+    targetCtx: ctxSize,
+    version,
+  });
+  await sleep(1500);
+
+  // Scene 2 Left: v0.19.5 (--parallel 1, serial queue).
+  const leftRes = await recordBatchSideSession({
+    sideLabel: 'LEFT (v0.19.5 --parallel 1)',
+    binPath: leftBin,
+    modelPath,
+    serveArgs: leftServeArgs,
+    port,
+    framesDir: `${framesDir}-left`,
+    batchCount,
+    targetCorpusTokens,
+    maxTokens,
+    typingDelayMs,
+    turnTimeoutMs,
+    archiveData: null,
+    keySets,
+    queries,
+    version: '0.19.5',
+  });
+  await sleep(1500);
+
+  // Scene 2 Right: v0.19.6 (--parallel 4, parallel async prefetch) reusing identical SHA-256 archive.
+  const rightRes = await recordBatchSideSession({
+    sideLabel: 'RIGHT (v0.19.6 --parallel 4)',
+    binPath: rightBin,
+    modelPath,
+    serveArgs: rightServeArgs,
+    port,
+    framesDir: `${framesDir}-right`,
+    batchCount,
+    targetCorpusTokens,
+    maxTokens,
+    typingDelayMs,
+    turnTimeoutMs,
+    archiveData: leftRes.archive,
+    keySets,
+    queries,
+    version,
+  });
+
+  const recording = {
+    meta: {
+      mode: 'webui-batch-compare',
+      version,
+      batch_count: batchCount,
+      model: modelPath,
+      model_label: modelLabel,
+      corpus_tokens: leftRes.archive.corpusTokens,
+      corpus_sha256: leftRes.archive.corpusSha256,
+      left_label: String(bc.leftLabel || 'v0.19.5 (--parallel 1 · Queued)'),
+      right_label: String(bc.rightLabel || 'v0.19.6 (--parallel 4 · Parallel)'),
+      recorded_at: new Date().toISOString(),
+    },
+    controls,
+    left: leftRes.data,
+    right: rightRes.data,
+  };
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(`${outPath}.tmp`, JSON.stringify(recording), 'utf8');
+  fs.renameSync(`${outPath}.tmp`, outPath);
+  console.log(`[demo:batch] Saved batch-compare recording to ${outPath}`);
+  return recording;
+}
+
+function buildBatchCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noSummary }) {
+  const meta = recording.meta || {};
+  const ctrl = recording.controls || null;
+  const left = recording.left || {};
+  const right = recording.right || {};
+  const bc = (cfg.webui && cfg.webui.batchCompare) || {};
+  const cap = bc.captions || {};
+  const ver = String(version || meta.version || readRepoVersion()).replace(/^v/, '');
+  const modelLabel = String(meta.model_label || cfg.modelLabel || 'Qwen4-35B-A3B');
+  const headerTag = String(bc.headerTag || 'v0.19.5 Batch=1 vs v0.19.6 Batch=4');
+  const leftLabel = String(meta.left_label || bc.leftLabel || 'v0.19.5 (--parallel 1)');
+  const rightLabel = String(meta.right_label || bc.rightLabel || 'v0.19.6 (--parallel 4)');
+  const batchCount = Number(meta.batch_count || 4);
+
+  const packSingle = (arr, dir) =>
+    (arr || []).map((f) => ({
+      t_ms: Number(f.t_ms || 0),
+      url: pathToFileURL(path.resolve(dir, f.file)).href,
+      live_agg_tps: Number(f.live_agg_tps || 0),
+      active_slots: Number(f.active_slots || 0),
+      queued_requests: Number(f.queued_requests || 0),
+      pane_phases: Array.isArray(f.pane_phases) ? f.pane_phases : [],
+    }));
+  const packBatch = (rec, dir) =>
+    (rec.frames || []).map((f) => ({
+      t_ms: Number(f.t_ms || 0),
+      urls: Array.from({ length: batchCount }, (_, i) => pathToFileURL(path.resolve(dir, `pane_${i}`, f.file)).href),
+      live_agg_tps: Number(f.live_agg_tps || 0),
+      active_slots: Number(f.active_slots || 0),
+      queued_requests: Number(f.queued_requests || 0),
+      pane_phases: Array.isArray(f.pane_phases) ? f.pane_phases : [],
+    }));
+
+  const ctrlDir = ctrl ? path.resolve(baseDir, ctrl.frames_dir || '.') : '';
+  const leftDir = path.resolve(baseDir, left.meta?.frames_dir || '.');
+  const rightDir = path.resolve(baseDir, right.meta?.frames_dir || '.');
+
+  const ctrlDurMs = ctrl ? Number(ctrl.duration_ms || 4000) : 0;
+  const introMs = 1800;
+  const holdAfterBothMs = Number(bc.holdAfterBothMs || 3000);
+  const preLeadMs = 550;
+
+  const lTypeStart = Number(left.events?.type_start_ms || 0);
+  const rTypeStart = Number(right.events?.type_start_ms || 0);
+  const l0 = Math.max(0, lTypeStart - preLeadMs);
+  const r0 = Math.max(0, rTypeStart - preLeadMs);
+  const lSubmitOff = Math.max(0, Number(left.events?.submit_ms || 0) - l0);
+  const rSubmitOff = Math.max(0, Number(right.events?.submit_ms || 0) - r0);
+  const lTypeEndOff = Math.max(0, Number(left.events?.type_end_ms || 0) - l0);
+  const rTypeEndOff = Math.max(0, Number(right.events?.type_end_ms || 0) - r0);
+  const lMaxDoneOff = Math.max(...(left.streams || []).map((s) => Number(s.done_ms || 0) - l0), 1000);
+  const rMaxDoneOff = Math.max(...(right.streams || []).map((s) => Number(s.done_ms || 0) - r0), 1000);
+  const raceDurMs = Math.max(lMaxDoneOff, rMaxDoneOff) + holdAfterBothMs;
+
+  const summarySec = noSummary ? 0 : 4.4;
+  const raceStartMs = ctrlDurMs + introMs;
+  const totalMainMs = raceStartMs + raceDurMs;
+
+  const lm = left.metrics || {};
+  const rm = right.metrics || {};
+  const lWall = Number(lm.wall_s || 0);
+  const rWall = Number(rm.wall_s || 0);
+  const lTps = Number(lm.aggregate_decode_tok_s || 0);
+  const rTps = Number(rm.aggregate_decode_tok_s || 0);
+  const speedup = lWall > 0 && rWall > 0 ? lWall / rWall : (lTps > 0 ? rTps / lTps : 1);
+
+  const sumCfg = (cfg.webui && cfg.webui.summary) || {};
+  const tplVars = {
+    version: ver,
+    modelLabel,
+    speedup: `${speedup.toFixed(2)}x FASTER`,
+    left_wall: `${lWall.toFixed(1)}s`,
+    right_wall: `${rWall.toFixed(1)}s`,
+    left_tps: `${lTps.toFixed(1)} tok/s`,
+    right_tps: `${rTps.toFixed(1)} tok/s`,
+    left_gpu_kv: `${Number(lm.vkv_gpu_mib || 0).toFixed(1)} MiB`,
+    right_gpu_kv: `${Number(rm.vkv_gpu_mib || 0).toFixed(1)} MiB`,
+    left_keys: `${lm.total_passkey_hits || 0}/${lm.total_passkey_expected || 64} codes`,
+    right_keys: `${rm.total_passkey_hits || 0}/${rm.total_passkey_expected || 64} codes`,
+  };
+  const sumHeaders = Array.isArray(sumCfg.headers) && sumCfg.headers.length === 3
+    ? sumCfg.headers.map((h) => escapeHtml(String(h)))
+    : ['Release Version', 'Total Time / Agg Tok/s', 'GPU KV / Accuracy / Swap'];
+  const summaryRowsHtml = (Array.isArray(sumCfg.rows) && sumCfg.rows.length
+    ? sumCfg.rows
+    : [
+        { label: leftLabel, speed: '{left_wall} · {left_tps}', detail: '{left_gpu_kv} GPU KV · {left_keys} · Swap 0', highlight: false },
+        { label: rightLabel, speed: '{right_wall} · {right_tps}', detail: '{right_gpu_kv} GPU KV · {right_keys} · Swap 0', highlight: true },
+      ]
+  )
+    .map((r) => `<div class="sum-row sum-item${r.highlight ? ' highlight' : ''}">
+      <span>${escapeHtml(applyTemplate(r.label, tplVars))}</span>
+      <span class="sum-num">${escapeHtml(applyTemplate(r.speed, tplVars))}</span>
+      <span class="sum-detail">${escapeHtml(applyTemplate(r.detail, tplVars))}</span>
+    </div>`)
+    .join('\n');
+
+  const footerHw = String(bc.footerHw || 'GCP g2-standard-32 · NVIDIA L4 24 GiB + 375 GB Local NVMe (O_DIRECT + io_uring QD=64) · Swap 0');
+  const footerNote = String(bc.footerNote || '4 x 248K CoW VKV · Qwen4-35B-A3B UD-Q2_K_XL · 1.0x unedited real-time');
+
+  const payload = {
+    fps: VIDEO_FPS,
+    ctrlDurMs,
+    introMs,
+    raceStartMs,
+    raceDurMs,
+    totalMainMs,
+    summarySec,
+    xfadeSec: XFADE_SEC,
+    batchCount,
+    corpusLabel: `${Math.max(1, Math.round(Number(meta.corpus_tokens || 248000) / 1000))}K`,
+    ctrl: ctrl
+      ? {
+          selectMs: Number(ctrl.select_ms || 900),
+          applyClickMs: Number(ctrl.apply_click_ms || 2000),
+          reloadedMs: Number(ctrl.reloaded_ms || 3200),
+          uiRects: ctrl.ui_rects || {},
+          frames: packSingle(ctrl.frames, ctrlDir),
+        }
+      : null,
+    l0,
+    r0,
+    typeStartOff: Math.min(preLeadMs, Math.min(lTypeStart - l0, rTypeStart - r0)),
+    typeEndOff: Math.max(lTypeEndOff, rTypeEndOff),
+    submitOff: Math.max(lSubmitOff, rSubmitOff),
+    lDoneOff: lMaxDoneOff,
+    rDoneOff: rMaxDoneOff,
+    lRects: left.events?.pane_rects || [],
+    rRects: right.events?.pane_rects || [],
+    leftFrames: packBatch(left, leftDir),
+    rightFrames: packBatch(right, rightDir),
+    caps: {
+      controlsIntro: String(cap.controlsIntro || 'Phollama v0.19.6 Controls: switching Concurrent Slots from 1 to 4 with Virtual KV enabled'),
+      controlsApply: String(cap.controlsApply || 'Clicking Apply & Reload to activate 4 independent NVMe-VKV slots'),
+      intro: String(cap.intro || '1.0x real-time: 4 independent 248K sessions sent simultaneously to v0.19.5 (left) vs v0.19.6 (right)'),
+      typing: String(cap.typing || 'Entering 4 disjoint 16-passkey queries across archive depths 4% to 98%'),
+      streaming: String(cap.streaming || '1.0x real-time: v0.19.6 streams all 4 sessions in parallel while v0.19.5 queues 3 sessions'),
+      rightDone: String(cap.rightDone || 'v0.19.6 finished all 64/64 passkeys while v0.19.5 is still draining its serial queue'),
+      hold: String(cap.hold || 'Complete: both sides returned 64/64 exact passkeys with 0 leaks and Swap 0'),
+    },
+  };
+  const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${fontFaceCss()}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    overflow: hidden;
+    background: #0b1018;
+    color: #e2e8f0;
+    font-family: "Hiragino Sans", "Noto Sans", "DejaVu Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage {
+    position: relative;
+    width: ${VIDEO_WIDTH}px;
+    height: ${VIDEO_HEIGHT}px;
+    background: #0b1018;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .top-banner {
+    height: 64px;
+    flex-shrink: 0;
+    padding: 0 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid #243041;
+    background: #0f1621;
+    z-index: 20;
+  }
+  .tb-left { display: flex; align-items: center; gap: 14px; }
+  .tb-brand { font-size: 22px; font-weight: 700; color: #f1f5f9; letter-spacing: -0.02em; }
+  .tb-sep { color: #475569; font-size: 18px; }
+  .tb-model { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 16px; font-weight: 600; color: #9cb4cc; }
+  .tb-right { display: flex; align-items: center; gap: 10px; }
+  .pill {
+    font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: #151e2c;
+    border: 1px solid #2f3e52;
+    border-radius: 999px;
+    padding: 5px 13px;
+    white-space: nowrap;
+  }
+  .pill-status.streaming { color: #d1e8dc; background: rgba(77, 124, 102, 0.22); border-color: #54836d; }
+  .pill-status.left-s { color: #cddceb; background: rgba(100, 132, 163, 0.18); border-color: #5a7794; }
+  .content-area { position: relative; height: 900px; flex-shrink: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .ctrl-scene {
+    position: absolute;
+    inset: 18px 40px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1.5px solid #35455a;
+    background: #0f1621;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.48);
+  }
+  .ctrl-zoom { position: relative; width: 100%; height: 100%; transform-origin: 0% 0%; }
+  .ctrl-zoom img { display: block; width: 100%; height: 100%; object-fit: contain; background: #0f1621; }
+  .race-scene {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    padding: 14px 28px 10px;
+    opacity: 0;
+  }
+  .win {
+    width: 920px;
+    height: 874px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #0f1621;
+    border: 1.5px solid #35455a;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .win.win-right { border-color: #4d7c66; }
+  .win-head {
+    height: 44px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: #131c2a;
+    border-bottom: 1px solid #263346;
+  }
+  .win-head-left { display: flex; align-items: center; gap: 10px; }
+  .dots { display: flex; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; opacity: 0.78; }
+  .dot.r { background: #a86c71; }
+  .dot.y { background: #b39b69; }
+  .dot.g { background: #6b9475; }
+  .win-label { font-size: 14px; font-weight: 700; color: #9bb8d4; }
+  .win-right .win-label { color: #8bc0a5; }
+  .grid-clip { flex: 1; overflow: hidden; padding: 8px; background: #0c121b; }
+  .grid-zoom { width: 100%; height: 100%; transform-origin: 0% 100%; }
+  .grid-2x2 {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+    gap: 8px;
+  }
+  .subpane {
+    position: relative;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #283548;
+    background: #0f1621;
+    display: flex;
+    flex-direction: column;
+  }
+  .sub-head {
+    height: 24px;
+    flex-shrink: 0;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #141d2b;
+    border-bottom: 1px solid #233042;
+    font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace;
+    font-size: 10.5px;
+    color: #94a3b8;
+  }
+  .sub-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    border: 1px solid #334155;
+    color: #94a3b8;
+    background: #0f172a;
+  }
+  .sub-badge.queued { color: #cbd5e1; border-color: #64748b; background: #1e293b; }
+  .sub-badge.streaming { color: #c7e2d4; border-color: #4d7c66; background: rgba(77, 124, 102, 0.22); }
+  .sub-badge.done { color: #e2e8f0; border-color: #6b8ead; background: rgba(107, 142, 173, 0.18); }
+  .sub-vp { position: relative; flex: 1; overflow: hidden; background: #0f1621; }
+  .sub-vp img { display: block; width: 100%; height: 100%; object-fit: contain; background: #0f1621; }
+  .demo-cursor { position: absolute; width: 20px; height: 20px; pointer-events: none; opacity: 0; z-index: 30; transform: translate(-3px, -2px); filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.7)); }
+  .demo-ripple { position: absolute; width: 32px; height: 32px; margin-left: -16px; margin-top: -16px; border-radius: 50%; border: 2px solid #cbd5e1; background: rgba(203, 213, 225, 0.15); pointer-events: none; opacity: 0; z-index: 25; }
+  .caption-bar { height: 62px; flex-shrink: 0; padding: 0 36px; display: flex; align-items: center; justify-content: center; z-index: 20; }
+  .caption-pill {
+    max-width: 1800px;
+    padding: 9px 24px;
+    border-radius: 10px;
+    background: #141d2b;
+    border: 1px solid #2c3a4f;
+    color: #f1f5f9;
+    font-size: 18px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .footer-bar {
+    height: 54px;
+    flex-shrink: 0;
+    padding: 0 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid #1d2736;
+    background: #0d131d;
+    z-index: 20;
+  }
+  .footer-hw { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 12.5px; color: #94a3b8; }
+  .footer-note { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 12.5px; color: #8bc0a5; font-weight: 600; }
+  .summary-layer {
+    position: absolute;
+    inset: 0;
+    background: #0b1018;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 40;
+  }
+  .sum-badge { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 18px; font-weight: 700; color: #8bc0a5; background: rgba(77, 124, 102, 0.16); border: 1.5px solid #4d7c66; border-radius: 999px; padding: 7px 22px; margin-bottom: 18px; }
+  .sum-title { font-size: 42px; font-weight: 700; letter-spacing: -0.02em; color: #f1f5f9; margin-bottom: 10px; text-align: center; }
+  .sum-sub { font-size: 19px; color: #94a3b8; margin-bottom: 32px; text-align: center; }
+  .sum-row {
+    display: grid;
+    grid-template-columns: 620px 360px 500px;
+    align-items: center;
+    width: 1540px;
+    height: 76px;
+    margin-bottom: 14px;
+    padding: 0 28px;
+    border-radius: 12px;
+    background: #131c2a;
+    border: 1.5px solid #2b384d;
+    font-size: 21px;
+    color: #e2e8f0;
+  }
+  .sum-row.head { height: 40px; background: transparent; border-color: transparent; font-size: 14px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: #7c8da3; margin-bottom: 6px; }
+  .sum-row.highlight { background: rgba(77, 124, 102, 0.14); border-color: #4d7c66; }
+  .sum-num { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-weight: 700; font-size: 22px; }
+  .sum-row.highlight .sum-num { color: #9ad0b4; }
+  .sum-detail { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 17px; color: #94a3b8; white-space: nowrap; }
+  .sum-install { margin-top: 26px; padding: 14px 28px; border-radius: 10px; background: #131c2a; border: 1px solid #2b384d; font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 17px; color: #9bb8d4; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="top-banner">
+      <div class="tb-left">
+        <div class="tb-brand">Phollama</div>
+        <div class="tb-sep">|</div>
+        <div class="tb-model">${escapeHtml(modelLabel)} · ${escapeHtml(headerTag)}</div>
+      </div>
+      <div class="tb-right">
+        <div class="pill" id="pill-scene">SETUP</div>
+        <div class="pill" id="pill-clock">1.0x REAL-TIME · 00.0s</div>
+      </div>
+    </div>
+
+    <div class="content-area">
+      <div class="ctrl-scene" id="ctrl-scene">
+        <div class="ctrl-zoom" id="ctrl-zoom">
+          <img id="ctrl-img" alt="Phollama Controls" />
+          <div class="demo-ripple" id="ctrl-ripple"></div>
+          <svg class="demo-cursor" id="ctrl-cursor" viewBox="0 0 24 24" fill="none">
+            <path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="race-scene" id="race-scene">
+        <div class="win win-left">
+          <div class="win-head">
+            <div class="win-head-left">
+              <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
+              <div class="win-label">${escapeHtml(leftLabel)}</div>
+            </div>
+            <div class="pill pill-status" id="tps-left">READY</div>
+          </div>
+          <div class="grid-clip">
+            <div class="grid-zoom" id="zoom-left">
+              <div class="grid-2x2" id="grid-left">
+                ${Array.from({ length: batchCount }, (_, i) => `
+                  <div class="subpane">
+                    <div class="sub-head"><span>Session ${i + 1} · ${escapeHtml(String(Math.max(1, Math.round(Number(meta.corpus_tokens || 248000) / 1000))))}K</span><span class="sub-badge" id="l-badge-${i}">READY</span></div>
+                    <div class="sub-vp">
+                      <img id="l-img-${i}" alt="Left Session ${i + 1}" />
+                      ${i === 0 ? `<div class="demo-ripple" id="l-rip"></div><svg class="demo-cursor" id="l-cur" viewBox="0 0 24 24" fill="none"><path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/></svg>` : ''}
+                    </div>
+                  </div>`).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="win win-right">
+          <div class="win-head">
+            <div class="win-head-left">
+              <div class="dots"><div class="dot r"></div><div class="dot y"></div><div class="dot g"></div></div>
+              <div class="win-label">${escapeHtml(rightLabel)}</div>
+            </div>
+            <div class="pill pill-status" id="tps-right">READY</div>
+          </div>
+          <div class="grid-clip">
+            <div class="grid-zoom" id="zoom-right">
+              <div class="grid-2x2" id="grid-right">
+                ${Array.from({ length: batchCount }, (_, i) => `
+                  <div class="subpane">
+                    <div class="sub-head"><span>Session ${i + 1} · ${escapeHtml(String(Math.max(1, Math.round(Number(meta.corpus_tokens || 248000) / 1000))))}K</span><span class="sub-badge" id="r-badge-${i}">READY</span></div>
+                    <div class="sub-vp">
+                      <img id="r-img-${i}" alt="Right Session ${i + 1}" />
+                      ${i === 0 ? `<div class="demo-ripple" id="r-rip"></div><svg class="demo-cursor" id="r-cur" viewBox="0 0 24 24" fill="none"><path d="M5 3L19 12L12 13.5L9 20L5 3Z" fill="#f1f5f9" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round"/></svg>` : ''}
+                    </div>
+                  </div>`).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="caption-bar">
+      <div class="caption-pill" id="caption-text">${escapeHtml(payload.caps.controlsIntro)}</div>
+    </div>
+
+    <div class="footer-bar">
+      <div class="footer-hw">${escapeHtml(footerHw)}</div>
+      <div class="footer-note">${escapeHtml(footerNote)}</div>
+    </div>
+
+    <div class="summary-layer" id="summary-layer">
+      <div class="sum-badge sum-item">${escapeHtml(applyTemplate(String(sumCfg.badge || '{speedup}'), tplVars))}</div>
+      <div class="sum-title sum-item">${escapeHtml(applyTemplate(String(sumCfg.title || 'Phollama v0.19.6 · Multi-Sequence NVMe-VKV'), tplVars))}</div>
+      <div class="sum-sub sum-item">${escapeHtml(applyTemplate(String(sumCfg.subtitle || footerHw), tplVars))}</div>
+      <div class="sum-row head sum-item"><span>${sumHeaders[0]}</span><span>${sumHeaders[1]}</span><span>${sumHeaders[2]}</span></div>
+      ${summaryRowsHtml}
+      <div class="sum-install sum-item">${escapeHtml(String(sumCfg.installCommand || 'curl -fsSL https://raw.githubusercontent.com/yuuichieguchi/Phollama/main/install.sh | sh'))}</div>
+    </div>
+  </div>
+<script>
+const DATA = ${payloadJson};
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const easeOut = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+const easeIO = (t) => { const x = clamp01(t); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const frameAt = (arr, tMs) => {
+  if (!arr || !arr.length) return null;
+  let lo = 0, hi = arr.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (arr[m].t_ms <= tMs) lo = m; else hi = m - 1; }
+  return arr[lo];
+};
+
+const ctrlScene = document.getElementById('ctrl-scene');
+const ctrlZoom = document.getElementById('ctrl-zoom');
+const ctrlImg = document.getElementById('ctrl-img');
+const ctrlCur = document.getElementById('ctrl-cursor');
+const ctrlRip = document.getElementById('ctrl-ripple');
+const raceScene = document.getElementById('race-scene');
+const zoomLeft = document.getElementById('zoom-left');
+const zoomRight = document.getElementById('zoom-right');
+const lCur = document.getElementById('l-cur');
+const lRip = document.getElementById('l-rip');
+const rCur = document.getElementById('r-cur');
+const rRip = document.getElementById('r-rip');
+const tpsLeft = document.getElementById('tps-left');
+const tpsRight = document.getElementById('tps-right');
+const pillScene = document.getElementById('pill-scene');
+const pillClock = document.getElementById('pill-clock');
+const capEl = document.getElementById('caption-text');
+const sumLayer = document.getElementById('summary-layer');
+const sumItems = Array.from(document.querySelectorAll('.sum-item'));
+
+const mainFrames = Math.ceil((DATA.totalMainMs / 1000) * DATA.fps);
+const summaryFrames = DATA.summarySec > 0 ? Math.ceil(DATA.summarySec * DATA.fps) : 0;
+const xfadeFrames = DATA.summarySec > 0 ? Math.max(2, Math.round(DATA.xfadeSec * DATA.fps)) : 0;
+window.__totalFrames = mainFrames + summaryFrames;
+
+let loadedCtrl = '';
+const loadedL = new Array(DATA.batchCount).fill('');
+const loadedR = new Array(DATA.batchCount).fill('');
+
+const applySumReveal = (sec) => {
+  for (let i = 0; i < sumItems.length; i += 1) {
+    const u = easeOut((sec - i * 0.06) / 0.28);
+    sumItems[i].style.opacity = String(u);
+    sumItems[i].style.transform = 'translateY(' + ((1 - u) * 10).toFixed(2) + 'px)';
+  }
+};
+
+window.__renderFrame = async (fi) => {
+  if (fi >= mainFrames) {
+    sumLayer.style.opacity = '1';
+    ctrlScene.style.opacity = '0';
+    raceScene.style.opacity = '0';
+    pillScene.textContent = 'SUMMARY';
+    pillClock.textContent = '1.0x REAL-TIME';
+    applySumReveal(0.25 + (fi - mainFrames) / DATA.fps);
+    return;
+  }
+  const tMs = Math.min(DATA.totalMainMs, Math.round((fi / DATA.fps) * 1000));
+  if (xfadeFrames > 0 && fi >= mainFrames - xfadeFrames) {
+    const a = easeOut((fi - (mainFrames - xfadeFrames)) / xfadeFrames);
+    sumLayer.style.opacity = String(a);
+    applySumReveal(a * 0.25);
+  } else {
+    sumLayer.style.opacity = '0';
+  }
+
+  // Scene 1: Controls zoom
+  if (DATA.ctrl && tMs < DATA.ctrlDurMs) {
+    ctrlScene.style.opacity = '1';
+    raceScene.style.opacity = '0';
+    pillScene.textContent = 'SCENE 1 · CONTROLS';
+    pillClock.textContent = '1.0x REAL-TIME · ' + (tMs / 1000).toFixed(1).padStart(4, '0') + 's';
+    const fr = frameAt(DATA.ctrl.frames, tMs);
+    if (fr && fr.url !== loadedCtrl) {
+      ctrlImg.src = fr.url;
+      loadedCtrl = fr.url;
+      try { await ctrlImg.decode(); } catch (_) {}
+    }
+    const rNp = DATA.ctrl.uiRects.nParallelSelect || { norm_x: 0.87, norm_y: 0.56 };
+    const rAp = DATA.ctrl.uiRects.applyEngineCfgBtn || { norm_x: 0.87, norm_y: 0.72 };
+    // Map normalized coords of object-fit:contain 1440x776 inside 1840x864 container.
+    const cW = 1840, cH = 864, sAsp = 1440 / 776;
+    const iH = cH, iW = cH * sAsp, iOX = (cW - iW) * 0.5, iOY = 0;
+    const mapC = (r) => ({ x: iOX + r.norm_x * iW, y: iOY + r.norm_y * iH });
+    const pNp = mapC(rNp);
+    const pAp = mapC(rAp);
+    const zIn = easeIO(tMs / 650);
+    const z = 1 + 0.62 * zIn;
+    const fx = (pNp.x + pAp.x) * 0.5;
+    const fy = (pNp.y + pAp.y) * 0.5;
+    const tx = Math.max(cW * (1 - z), Math.min(0, cW * 0.5 - z * fx));
+    const ty = Math.max(cH * (1 - z), Math.min(0, cH * 0.5 - z * fy));
+    ctrlZoom.style.transform = 'translate(' + tx.toFixed(1) + 'px,' + ty.toFixed(1) + 'px) scale(' + z.toFixed(3) + ')';
+
+    const tSel = DATA.ctrl.selectMs;
+    const tAp = DATA.ctrl.applyClickMs;
+    let cx = pNp.x, cy = pNp.y, op = 1;
+    if (tMs < tSel) {
+      const u = easeIO((tMs - 250) / Math.max(150, tSel - 320));
+      cx = (pNp.x - 160) + 160 * u;
+      cy = (pNp.y - 90) + 90 * u;
+      op = clamp01(tMs / 220);
+      capEl.textContent = DATA.caps.controlsIntro;
+    } else if (tMs < tAp) {
+      const u = easeIO((tMs - tSel - 350) / Math.max(150, tAp - tSel - 420));
+      cx = pNp.x + (pAp.x - pNp.x) * u;
+      cy = pNp.y + (pAp.y - pNp.y) * u;
+      capEl.textContent = tMs < tSel + 400 ? DATA.caps.controlsIntro : DATA.caps.controlsApply;
+    } else {
+      cx = pAp.x; cy = pAp.y;
+      op = 1 - clamp01((tMs - tAp - 250) / 350);
+      capEl.textContent = DATA.caps.controlsApply;
+    }
+    ctrlCur.style.left = cx.toFixed(1) + 'px';
+    ctrlCur.style.top = cy.toFixed(1) + 'px';
+    ctrlCur.style.opacity = op.toFixed(3);
+    const ripT = (Math.abs(tMs - tSel) < 350) ? (tMs - tSel) / 350 : (Math.abs(tMs - tAp) < 350 ? (tMs - tAp) / 350 : -1);
+    if (ripT >= 0 && ripT <= 1) {
+      ctrlRip.style.left = cx.toFixed(1) + 'px'; ctrlRip.style.top = cy.toFixed(1) + 'px';
+      ctrlRip.style.opacity = ((1 - ripT) * 0.72).toFixed(3);
+      ctrlRip.style.transform = 'scale(' + (0.4 + ripT * 1.3).toFixed(2) + ')';
+    } else {
+      ctrlRip.style.opacity = '0';
+    }
+    return;
+  }
+
+  // Scene 2: Split-screen 2x2 race
+  ctrlScene.style.opacity = '0';
+  raceScene.style.opacity = '1';
+  const isIntro = tMs < DATA.raceStartMs;
+  const local = isIntro ? 0 : Math.max(0, tMs - DATA.raceStartMs);
+  pillScene.textContent = isIntro ? ('SCENE 2 · ' + DATA.batchCount + ' x ' + DATA.corpusLabel + ' RACE') : '1.0x REAL-TIME RACE';
+  pillClock.textContent = '1.0x REAL-TIME · ' + (local / 1000).toFixed(1).padStart(4, '0') + 's';
+
+  const fl = frameAt(DATA.leftFrames, DATA.l0 + local);
+  const fr = frameAt(DATA.rightFrames, DATA.r0 + local);
+  if (fl) {
+    for (let i = 0; i < DATA.batchCount; i += 1) {
+      const el = document.getElementById('l-img-' + i);
+      if (el && fl.urls[i] !== loadedL[i]) { el.src = fl.urls[i]; loadedL[i] = fl.urls[i]; try { await el.decode(); } catch (_) {} }
+      const b = document.getElementById('l-badge-' + i);
+      const ph = isIntro ? 'ready' : (fl.pane_phases[i] || 'ready');
+      if (b) { b.textContent = ph.toUpperCase(); b.className = 'sub-badge ' + ph; }
+    }
+  }
+  if (fr) {
+    for (let i = 0; i < DATA.batchCount; i += 1) {
+      const el = document.getElementById('r-img-' + i);
+      if (el && fr.urls[i] !== loadedR[i]) { el.src = fr.urls[i]; loadedR[i] = fr.urls[i]; try { await el.decode(); } catch (_) {} }
+      const b = document.getElementById('r-badge-' + i);
+      const ph = isIntro ? 'ready' : (fr.pane_phases[i] || 'ready');
+      if (b) { b.textContent = ph.toUpperCase(); b.className = 'sub-badge ' + ph; }
+    }
+  }
+
+  // Zoom onto sub-pane 0 composer while typing, keeping cursor strictly stationary while typing!
+  let gz = 1.0;
+  if (!isIntro && local < DATA.submitOff + 300) {
+    gz = 1.0 + 0.55 * easeIO(local / 360);
+  } else if (!isIntro && local < DATA.submitOff + 900) {
+    gz = 1.55 - 0.55 * easeIO((local - (DATA.submitOff + 300)) / 600);
+  }
+  const zStr = gz > 1.001 ? ('scale(' + gz.toFixed(3) + ') translate(0%, ' + ((gz - 1) * 44).toFixed(1) + '%)') : 'none';
+  zoomLeft.style.transform = zStr;
+  zoomRight.style.transform = zStr;
+
+  const animPaneCur = (curEl, ripEl, rectObj) => {
+    if (!curEl || !ripEl || isIntro || !rectObj) { if (curEl) curEl.style.opacity = '0'; if (ripEl) ripEl.style.opacity = '0'; return; }
+    // Map normalized coords of object-fit:contain 680x540 inside 446x358 sub-vp.
+    const vpEl = curEl.parentElement;
+    const pw = vpEl ? vpEl.clientWidth : 446;
+    const ph = vpEl ? vpEl.clientHeight : 358;
+    const imgAsp = 680 / 540;
+    const boxAsp = pw / Math.max(1, ph);
+    const iW = boxAsp > imgAsp ? ph * imgAsp : pw;
+    const iH = boxAsp > imgAsp ? ph : pw / imgAsp;
+    const iOX = (pw - iW) * 0.5;
+    const iOY = (ph - iH) * 0.5;
+    const px = iOX + rectObj.prompt.norm_x * iW;
+    const py = iOY + rectObj.prompt.norm_y * iH;
+    const sx = iOX + rectObj.sendBtn.norm_x * iW;
+    const sy = iOY + rectObj.sendBtn.norm_y * iH;
+    let cx = px, cy = py, op = 0;
+    if (local < DATA.typeStartOff) {
+      const u = easeIO(local / Math.max(120, DATA.typeStartOff - 40));
+      cx = (px - 36) + 36 * u; cy = (py - 36) + 36 * u; op = clamp01(local / 120);
+    } else if (local <= DATA.typeEndOff) {
+      cx = px; cy = py; op = 1; // 100% stationary during typing
+    } else if (local <= DATA.submitOff) {
+      const u = easeIO((local - DATA.typeEndOff) / Math.max(80, DATA.submitOff - DATA.typeEndOff - 20));
+      cx = px + (sx - px) * u; cy = py + (sy - py) * u; op = 1;
+    } else {
+      cx = sx; cy = sy; op = 1 - clamp01((local - DATA.submitOff - 180) / 260);
+    }
+    curEl.style.left = cx.toFixed(1) + 'px'; curEl.style.top = cy.toFixed(1) + 'px'; curEl.style.opacity = op.toFixed(3);
+    if (local >= DATA.submitOff && local <= DATA.submitOff + 360) {
+      const rt = clamp01((local - DATA.submitOff) / 360);
+      ripEl.style.left = sx.toFixed(1) + 'px'; ripEl.style.top = sy.toFixed(1) + 'px';
+      ripEl.style.opacity = ((1 - rt) * 0.72).toFixed(3);
+      ripEl.style.transform = 'scale(' + (0.4 + rt * 1.3).toFixed(2) + ')';
+    } else {
+      ripEl.style.opacity = '0';
+    }
+  };
+  animPaneCur(lCur, lRip, DATA.lRects[0]);
+  animPaneCur(rCur, rRip, DATA.rRects[0]);
+
+  const lDone = !isIntro && local >= DATA.lDoneOff;
+  const rDone = !isIntro && local >= DATA.rDoneOff;
+  if (isIntro || local < DATA.submitOff) {
+    tpsLeft.textContent = 'READY'; tpsLeft.className = 'pill pill-status';
+    tpsRight.textContent = 'READY'; tpsRight.className = 'pill pill-status';
+  } else {
+    tpsLeft.textContent = lDone ? ('DONE · ' + ((DATA.lDoneOff - DATA.submitOff) / 1000).toFixed(1) + 's') : ((fl ? fl.live_agg_tps.toFixed(1) : '0.0') + ' tok/s · ' + (fl ? fl.active_slots : 0) + '/1');
+    tpsLeft.className = 'pill pill-status left-s';
+    tpsRight.textContent = rDone ? ('DONE · ' + ((DATA.rDoneOff - DATA.submitOff) / 1000).toFixed(1) + 's') : ((fr ? fr.live_agg_tps.toFixed(1) : '0.0') + ' tok/s · ' + (fr ? fr.active_slots : 0) + '/4');
+    tpsRight.className = 'pill pill-status streaming';
+  }
+
+  if (isIntro) capEl.textContent = DATA.caps.intro;
+  else if (local < DATA.submitOff) capEl.textContent = DATA.caps.typing;
+  else if (lDone && rDone) capEl.textContent = DATA.caps.hold;
+  else if (rDone && !lDone) capEl.textContent = DATA.caps.rightDone;
+  else capEl.textContent = DATA.caps.streaming;
+};
+</script>
+</body>
+</html>`;
+}
+
 async function encodeGifPass(ffmpeg, mp4Path, gifPath, width, height, fps, maxColors) {
   await execFileAsync(
     ffmpeg,
@@ -6568,18 +8266,21 @@ async function renderWebuiVideo({ recording, cfg, version, framesDir, baseDir, m
   const tmpMp4 = path.join(workRoot, 'output.mp4');
   const tmpGif = path.join(workRoot, 'output.gif');
   const isCompare = recording?.meta?.mode === 'webui-compare';
+  const isBatchCompare = recording?.meta?.mode === 'webui-batch-compare';
   const isFusionTour = recording?.meta?.mode === 'webui-fusion-tour';
   const isComputerUseTour = recording?.meta?.mode === 'webui-computer-use-tour';
   const isRemoteTour = recording?.meta?.mode === 'webui-remote-tour';
-  const html = isCompare
-    ? buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
-    : isFusionTour
-      ? buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary })
-      : isComputerUseTour
-        ? buildComputerUseTourCompositorHtml(recording, { version, framesDir, noSummary })
-        : isRemoteTour
-          ? buildRemoteTourCompositorHtml(recording, { version, framesDir, noSummary })
-          : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
+  const html = isBatchCompare
+    ? buildBatchCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
+    : isCompare
+      ? buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir: baseDir || framesDir, noSummary })
+      : isFusionTour
+        ? buildFusionTourCompositorHtml(recording, { version, framesDir, noSummary })
+        : isComputerUseTour
+          ? buildComputerUseTourCompositorHtml(recording, { version, framesDir, noSummary })
+          : isRemoteTour
+            ? buildRemoteTourCompositorHtml(recording, { version, framesDir, noSummary })
+            : buildWebuiCompositorHtml(recording, { version, cfg, framesDir, noSummary });
   fs.writeFileSync(htmlPath, html, 'utf8');
 
   let chromeSession;
@@ -6746,11 +8447,28 @@ async function main() {
   const gifPath = path.resolve(args.gif || `dist/demo/phollama-v${ver}-webui.gif`);
 
   const cmpCfg = cfg.webui && cfg.webui.compare ? cfg.webui.compare : null;
+  const isBatchCompareCfg = Boolean(cfg.webui && cfg.webui.batchCompare);
   const hasCompare = Boolean(args.compareServeArgs || (cmpCfg && cmpCfg.leftServeArgs));
 
   let recording;
   if (args.renderOnly) {
     recording = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+  } else if (isBatchCompareCfg) {
+    const modelPath = args.model || String(cfg.model || '');
+    const rightBin = path.resolve(args.bin);
+    const leftBin = path.resolve(args.leftBin || args.bin);
+    const modelLabel = args.modelLabel || String(cfg.modelLabel || deriveShortModel(modelPath));
+    recording = await recordBatchCompareSession({
+      cfg,
+      leftBin,
+      rightBin,
+      modelPath,
+      modelLabel,
+      port: args.port,
+      version: ver,
+      outPath,
+      framesDir,
+    });
   } else if (args.fusionTour) {
     const modelPaths = [];
     if (args.model) modelPaths.push(args.model);

@@ -13,6 +13,7 @@ fi
 VER="${DEFAULT_VER}"
 CONFIG_PATH="${ROOT_DIR}/scripts/demo/config.json"
 BIN_PATH="${PHOLLAMA_BIN:-${ROOT_DIR}/build/Phollama}"
+LEFT_BIN_PATH="${PHOLLAMA_LEFT_BIN:-}"
 MODEL_PATH="${PHOLLAMA_MODEL:-}"
 EXTRA_MODELS=()
 MODEL_LABEL=""
@@ -48,6 +49,7 @@ Options:
   --version <ver>            Version label (default: contents of VERSION)
   --config <path>            Config JSON (default: scripts/demo/config.json)
   --bin <path>               Phollama binary (default: ./build/Phollama or $PHOLLAMA_BIN)
+  --left-bin <path>          Left-side Phollama binary for side-by-side comparison (optional)
   --model <path>             Model path/manifest override (or $PHOLLAMA_MODEL)
   --extra-model <path>       Additional model path to register (repeatable, e.g. for --fusion-tour)
   --model-label <str>        Display model name in titlebar & summary card
@@ -91,6 +93,10 @@ while [ $# -gt 0 ]; do
             ;;
         --bin)
             BIN_PATH="$2"
+            shift 2
+            ;;
+        --left-bin)
+            LEFT_BIN_PATH="$2"
             shift 2
             ;;
         --model)
@@ -226,6 +232,9 @@ if [ "${MODE}" = "webui" ]; then
         --mp4 "${MP4_OUT}"
         --gif "${GIF_OUT}"
     )
+    if [ -n "${LEFT_BIN_PATH}" ]; then
+        WEBUI_CMD+=(--left-bin "${LEFT_BIN_PATH}")
+    fi
     if [ -n "${MODEL_PATH}" ]; then
         WEBUI_CMD+=(--model "${MODEL_PATH}")
     fi
