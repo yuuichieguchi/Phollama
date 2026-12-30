@@ -602,3 +602,30 @@ These NVMe-VKV measurements are separate from the cold 3-turn chat release gate 
 - **Stage 2 (GCP Linux CUDA)**: `g2-standard-32` (`asia-southeast1-b`, Ubuntu 22.04 kernel `6.8.0-1081-gcp`, `1x NVIDIA L4 23,034 MiB`, driver `580.196.07`, CUDA `12.9.86`, GCC `11.4.0`, `32` vCPU / `16` physical cores Intel Xeon @ 2.20 GHz, `125 GiB` RAM, `1x 375 GiB` Local NVMe `ext4` on `/mnt/nvme`, `liburing 2.1-2build1`), `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q2_K_XL` 2-shard GGUF).
 - **Stage 3 (GCP Linux CUDA)**: `g2-standard-16` (`asia-southeast1-b`, Ubuntu 22.04 kernel `6.8.0-1081-gcp`, `1x NVIDIA L4 23,034 MiB`, driver `580.196.07`, CUDA `12.9.86`, GCC `11.4.0`, `16` vCPU / `8` physical cores, `62 GiB` RAM, `1x 375 GiB` Local NVMe `ext4` on `/mnt/nvme`, `liburing 2.1-2build1`).
 - **Unit & formal tests**: `./build/test_nvme_vkv` (`ALL PASS` on macOS, `g2-standard-16`, and `g2-standard-32`, including production `VkvSessionManager` + `VkvDecodeScheduler` `B=1..8` checks, `VkvMultiLayerScoringParity`, and `VkvMultiSeqAsyncPrefetchConcurrent`) and `./build/test_all` (`0 SKIPs`, `ALL PHOLLAMA TESTS PASSED!` on macOS, `g2-standard-16`, and `g2-standard-32`, including `[GpuFlashAttnKvRowsSliceInvarianceParity] max_perm_diff=0` and `[Qwen4ExpVerifyTreeParity] min_cos=1, max_logit_diff=0`).
+
+## 9. Standalone 4-bit `Qwen4-35B-A3B` NVMe Direct-I/O Streaming (`v0.19.6` vs `v0.19.7`, Zero Flags)
+
+**Hardware & Storage**: **Apple M1 Pro 32GB Unified Memory + Internal NVMe SSD**.
+**Model**: Standalone 4-bit `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, `34.09 GiB` 2-shard GGUF, zero external `DFlash2` draft model).
+**Methodology**: Cold NVMe inodes (each `.gguf` shard rewritten sequentially with `F_NOCACHE=1` before each run), isolated empty `HOME` (`/tmp/phollama_clean_home`), zero CLI tuning flags (`env_overrides=[]` except `PHOLLAMA_UMA_CAP_MIB` for `24 GiB` and `18 GiB` cap tiers), `draft_model_enabled: false`, `max_tokens=192`, `Swap +0` (`swap_delta == 0`) on every run. Baseline is release tag `v0.19.6` (`2649bd4`); candidate is `v0.19.7` (`e3aed9f`).
+
+### 5-Workload Comparison (`v0.19.6` vs `v0.19.7`)
+
+| Workload | Prompt / Gen Tokens | Decode (`v0.19.6` -> `v0.19.7`) | Speedup | MTP Accept (`v0.19.7`) | Prefill (`v0.19.6` -> `v0.19.7`) | NVMe Decode Avg (Peak) MB/s | Total SSD Read (GB) | `v0.19.7` Process Mem / RSS | Swap Delta |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`32 GiB` default chat** | `31 / 191` | `12.58` -> **`24.55 tok/s`** | **`1.95x`** (`+11.97`) | `100/196` (`51.0%`) | `2,227.0` -> **`2,043.4 ms`** | `857.1 (2,231.9)` -> **`1,354.4 (2,522.2)`** | `20.21` -> **`17.59`** | `16.48 / 19.49 GiB` | `0` |
+| **`24 GiB` cap chat** (`24576`) | `31 / 191` | `10.90` -> **`25.16 tok/s`** | **`2.31x`** (`+14.26`) | `100/196` (`51.0%`) | `1,999.8` -> **`1,811.0 ms`** | `768.0 (2,295.7)` -> **`1,470.0 (2,586.6)`** | `20.14` -> **`18.05`** | `12.84 / 16.25 GiB` | `0` |
+| **`18 GiB` cap chat** (`18432`) | `31 / 191` | `9.73` -> **`22.03 tok/s`** | **`2.26x`** (`+12.30`) | `100/196` (`51.0%`) | `1,398.0` -> `1,909.9 ms` | `604.1 (1,942.3)` -> **`1,720.8 (2,488.0)`** | `17.22` -> `23.91` | `8.63 / 12.04 GiB` | `0` |
+| **`32 GiB` coding-agent** | `7,366 / 191` | `8.93` -> **`23.81 tok/s`** | **`2.67x`** (`+14.88`) | `95/208` (`45.7%`) | `94,130.7` -> **`42,715.3 ms`** (`2.20x`) | `209.3 (426.7)` -> **`331.0 (648.6)`** | `61.48` -> **`28.35`** (`-53.9%`) | `17.82 / 20.34 GiB` | `0` |
+| **`24 GiB` cap coding-agent** (`24576`) | `7,366 / 191` | `10.02` -> **`22.65 tok/s`** | **`2.26x`** (`+12.63`) | `95/208` (`45.7%`) | `133,909.6` -> **`40,947.1 ms`** (`3.27x`) | `587.7 (2,118.1)` -> **`642.4 (1,018.7)`** | `247.22` -> **`31.71`** (`-87.2%`) | `14.20 / 17.63 GiB` | `0` |
+
+### Embedded Web UI Side-by-Side Recording (`1.0x` Real-Time, Cold NVMe)
+
+Recorded via `./scripts/demo-video.sh --webui --no-readme-gif --version 0.19.7 --config scripts/demo/config-qwen4-nvme-moe-v0.19.7.json --left-bin /tmp/Phollama_v0_19_6 --bin ./build/Phollama` (`dist/demo/recording-v0.19.7-webui.json`, `thinkBudget=0`, `maxTokens=384`, Tools OFF, isolated empty `HOME`, cold `.gguf` inode refresh before each server):
+
+| Side | Decode Speed | Spec Accept | Prefill (HUD) | NVMe Decode Avg (Peak) MB/s | Process Mem / RSS | Swap Delta |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v0.19.6` (Left, Zero Flags)** | `11.16 tok/s` | `0.0%` (`0/0`) | `2.34 s` | `903.5` (`2,227.7`) | `13.31 / 16.19 GiB` | `0` |
+| **`v0.19.7` (Right, Zero Flags)** | **`19.61 tok/s`** (`1.76x`) | `45.2%` (`71/157`) | `2.36 s` | **`1,377.2` (`2,596.8`)** | `15.29 / 17.94 GiB` | `0` |
+
+These standalone NVMe streaming benchmarks are separate from the cold 3-turn external USB SSD chat release gate protocol.

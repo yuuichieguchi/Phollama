@@ -90,7 +90,7 @@ Phollama serve /path/to/model.gguf --port 11435
 サーバーを停止するには、起動したターミナルで `Ctrl+C` を押します。
 
 **16〜32 GB メモリ環境や外付け SSD での大規模 MoE・Dense モデル実行：**
-重みがスワップなしの空きメモリを超えるモデル（`1x-3x RAM` の MoE GGUF、MLX 4-bit SafeTensors、`DeepSeek-V4.1-Flash-1214` など）では、追加フラグなしで Direct-I/O エキスパートストリーミング（`--cpu-moe`、`--moe-cache-mib`、`--moe-cache-aware`、`--lazy-mode on`）とローカル同階層の `DFlash2` ドラフト自動ペアリングが有効になります。また、`Muse-Glimmer-1.5-30B` や `gemma-4-31B-it` のような大規模 16-bit Dense SafeTensors モデルがスワップなしの UMA 空き容量を超える場合は、`--dense-quant q8_0` または `q4_0` とローカルの `DFlash-2` ドラフト自動ペアリングが自動で適用されます。
+重みがスワップなしの空きメモリを超えるモデル（`1x-3x RAM` の MoE GGUF、MLX 4-bit SafeTensors、`DeepSeek-V4.1-Flash-1214` など）では、追加フラグなしでスワップゼロの Direct-I/O エキスパートストリーミング（`--cpu-moe`、`--moe-cache-mib`、`--lazy-mode on`、`450 MB/s` 未満の低速ドライブのみ `--moe-cache-aware` を自動有効化し、高速 NVMe では厳密ルーティング・2 パス UMA 非同期 GPU/NVMe オーバーラップ・`256 KiB` デコードストライピングを適用）、`qwen4exp`（`16 GiB` 以上）での `128K` `NVMe-VKV` 共存内蔵 NextN MTP（`blk.40`）、およびローカル同階層の `DFlash2` ドラフト自動ペアリングが有効になります。また、`Muse-Glimmer-1.5-30B` や `gemma-4-31B-it` のような大規模 16-bit Dense SafeTensors モデルがスワップなしの UMA 空き容量を超える場合は、`--dense-quant q8_0` または `q4_0` とローカルの `DFlash-2` ドラフト自動ペアリングが自動で適用されます。
 読み込み時の量子化（`--fast`、`--moe-quant`、`--hyper-fast`）も併用できます。
 
 ```sh
