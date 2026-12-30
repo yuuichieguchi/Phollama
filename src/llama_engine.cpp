@@ -1629,7 +1629,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     bool long_vkv_ctx =
         (vkv_explicit_on && (opts_.context_size == 0u || opts_.context_size > 4096u)) ||
         (!vkv_explicit_off && opts_.context_size >= 65536u);
-    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty()) {
+    if ((opts_.hyper_fast || opts_.enable_mtp || opts_.mtp_auto_disabled_for_ram) && opts_.draft_model_path.empty()) {
         std::string auto_draft = resolve_hyper_fast_companion_draft(
             model_path, /*allow_pull=*/opts_.hyper_fast, opts_.verbose);
         if (!auto_draft.empty()) {
@@ -2416,6 +2416,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         size_t safe_cap = active_moe_bytes;
         if (avail_ram > 0) {
+            // query_system_ram_bytes() already accounts for faulted/wired Metal UMA pages on macOS;
+            // do not subtract max_gpu_used again here (total_uma_cap below enforces the physical RAM bound).
             const size_t ram_cap = (avail_ram > kReserveBytes)
                 ? std::max<size_t>(kMinCacheBytes, (size_t) ((avail_ram - kReserveBytes) & ~(kAlignBytes - 1ULL)))
                 : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
@@ -2423,15 +2425,23 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         if (cap_gpu_total > 0) {
             const size_t cap_gpu_free = (cap_gpu_total > max_gpu_used) ? (cap_gpu_total - max_gpu_used) : 0;
+            const size_t gpu_cap = (cap_gpu_free > kGpuReserveBytes)
+                ? std::max<size_t>(kMinCacheBytes, (size_t) ((cap_gpu_free - kGpuReserveBytes) & ~(kAlignBytes - 1ULL)))
+                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
+            safe_cap = std::min(safe_cap, gpu_cap);
             if (min_gpu_free_target == std::numeric_limits<size_t>::max() || cap_gpu_free < min_gpu_free_target) {
                 min_gpu_free_target = cap_gpu_free;
             }
-        }
-        if (min_gpu_free_target != std::numeric_limits<size_t>::max()) {
-            const size_t gpu_cap = (min_gpu_free_target > kGpuReserveBytes)
-                ? std::max<size_t>(kMinCacheBytes, (size_t) ((min_gpu_free_target - kGpuReserveBytes) & ~(kAlignBytes - 1ULL)))
+        } else if (total_ram > 0) {
+            // Enforce the true unified-RAM zero-swap invariant:
+            //   max_gpu_used + active_moe_bytes + kReserveBytes <= total_ram
+            // Do not clamp against recommendedMaxWorkingSetSize (66% of physical RAM), which
+            // under-allocates the MoE L1 cache on Apple Silicon unified memory.
+            const size_t uma_headroom = (total_ram > max_gpu_used) ? (total_ram - max_gpu_used) : 0;
+            const size_t total_uma_cap = (uma_headroom > kReserveBytes)
+                ? std::max<size_t>(kMinCacheBytes, (size_t) ((uma_headroom - kReserveBytes) & ~(kAlignBytes - 1ULL)))
                 : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
-            safe_cap = std::min(safe_cap, gpu_cap);
+            safe_cap = std::min(safe_cap, total_uma_cap);
         }
         if (active_moe_bytes > safe_cap) {
             std::fprintf(stderr,
@@ -2444,6 +2454,14 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     : -1.0,
                 (double) kReserveBytes / (1024.0 * 1024.0 * 1024.0));
             active_moe_bytes = safe_cap;
+            if (!opts_.moe_cache_aware && opts_.moe_cache_aware_auto_suppressed &&
+                opts_.auto_moe_weight_bytes > 0 &&
+                static_cast<uint64_t>(active_moe_bytes) * 100ULL < opts_.auto_moe_weight_bytes * 45ULL) {
+                opts_.moe_cache_aware = true;
+                std::fprintf(stderr,
+                    "[phollama] macOS UMA safety clamp dropped MoE L1 coverage to %.1f%% (< 45%%); auto-enabling --moe-cache-aware\n",
+                    100.0 * static_cast<double>(active_moe_bytes) / static_cast<double>(opts_.auto_moe_weight_bytes));
+            }
         }
     }
 #endif

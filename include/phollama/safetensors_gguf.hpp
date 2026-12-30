@@ -180,7 +180,10 @@ struct SmartLoadModelHints {
     uint64_t kv_q8_bytes_per_token = 0;
     uint64_t discrete_gpu_vram_total_bytes = 0;
     uint64_t discrete_gpu_vram_free_bytes = 0;
+    double backing_read_mbps = 0.0;
 };
+
+double probe_model_uncached_read_mbps(const std::string& model_path);
 
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               const ExplicitEngineOptions& explicit_opts,

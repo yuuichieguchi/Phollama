@@ -6229,6 +6229,141 @@ void test_smart_load_defaults() {
             CHECK(lo.dense_quant == "none");
             CHECK(lo.moe_quant == "none");
         }
+        // Unified all-layer --cpu-moe + fast-NVMe lossless streaming probe
+        {
+            // Fast NVMe (>= 450 MB/s) on 24 GiB RAM with >= 45% L1 MoE coverage keeps unified --cpu-moe,
+            // disables --moe-cache-aware (recording auto-suppression for post-clamp re-check), and marks
+            // auto-disabled MTP for DFlash2 companion pairing when non-PLE weight bytes exceed total RAM.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(22.41 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(12.14 * kGiB);
+            hints.avail_ram_bytes = 20ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(40.22 * kGiB), 24ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.n_cpu_moe == 0);
+            CHECK(!lo.moe_cache_aware);
+            CHECK(lo.moe_cache_mib >= 512u);
+            CHECK(lo.moe_cache_aware_auto_suppressed);
+            CHECK(lo.auto_moe_weight_bytes == hints.moe_weight_bytes);
+            CHECK(!lo.enable_mtp);
+            CHECK(lo.mtp_auto_disabled_for_ram);
+        }
+        {
+            // Explicit --no-moe-cache-aware must NOT set moe_cache_aware_auto_suppressed.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            eo.moe_cache_aware = true;
+            lo.moe_cache_aware = false;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(22.41 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(12.14 * kGiB);
+            hints.avail_ram_bytes = 20ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(40.22 * kGiB), 24ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(!lo.moe_cache_aware);
+            CHECK(!lo.moe_cache_aware_auto_suppressed);
+        }
+        {
+            // Fast NVMe (>= 450 MB/s) under severe L1 starvation (< 35% MoE coverage) keeps --moe-cache-aware enabled.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(22.41 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.73 * kGiB);
+            hints.avail_ram_bytes = 12ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(40.22 * kGiB), 16ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.n_cpu_moe == 0);
+            CHECK(lo.moe_cache_aware);
+            CHECK(!lo.enable_mtp);
+            CHECK(lo.mtp_auto_disabled_for_ram);
+        }
+        {
+            // Explicit --no-mtp must NOT set mtp_auto_disabled_for_ram.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            eo.enable_mtp = true;
+            lo.enable_mtp = false;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(18.77 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.73 * kGiB);
+            hints.avail_ram_bytes = 20ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(32.77 * kGiB), 24ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(!lo.enable_mtp);
+            CHECK(!lo.mtp_auto_disabled_for_ram);
+        }
+        {
+            // 32 GiB RAM keeps MTP enabled and mtp_auto_disabled_for_ram false.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(22.41 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.73 * kGiB);
+            hints.avail_ram_bytes = 22ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(40.22 * kGiB), 32ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(lo.enable_mtp);
+            CHECK(!lo.mtp_auto_disabled_for_ram);
+            CHECK(!lo.moe_cache_aware);
+        }
+        {
+            // Slow external USB/HDD storage (< 450 MB/s) on 16 GiB RAM keeps --moe-cache-aware enabled
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(18.77 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.73 * kGiB);
+            hints.avail_ram_bytes = 12ULL * kGiB;
+            hints.backing_read_mbps = 180.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(32.77 * kGiB), 16ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(lo.n_cpu_moe == 0);
+            CHECK(lo.moe_cache_aware);
+        }
+        {
+            // Real file uncached read probe on a temporary 6 MiB file
+            const std::filesystem::path probe_tmp = std::filesystem::temp_directory_path() / "phollama_nvme_probe_test.gguf";
+            {
+                std::ofstream out(probe_tmp, std::ios::binary | std::ios::trunc);
+                std::vector<char> chunk(1024 * 1024, 0x5A);
+                for (int i = 0; i < 6; ++i) {
+                    out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                }
+            }
+            const double measured = phollama::probe_model_uncached_read_mbps(probe_tmp.string());
+            std::error_code rm_ec;
+            std::filesystem::remove(probe_tmp, rm_ec);
+            CHECK(measured > 0.0);
+        }
     }
 }
 

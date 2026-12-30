@@ -3938,6 +3938,159 @@ void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     }
 }
 
+double probe_model_uncached_read_mbps(const std::string& model_path) {
+    if (model_path.empty()) {
+        return 0.0;
+    }
+    namespace fs = std::filesystem;
+    std::string target = model_path;
+    std::error_code ec;
+    const ModelFormat fmt = detect_model_format(model_path);
+    if (fmt == ModelFormat::OllamaManifest) {
+        OllamaManifestInfo mi;
+        if (!parse_ollama_manifest(model_path, mi, nullptr) || !mi.is_gguf || mi.gguf_blob_path.empty()) {
+            return 0.0;
+        }
+        target = mi.gguf_blob_path;
+    } else if (fs::is_directory(target, ec) && !ec) {
+        std::string best_path;
+        uint64_t best_size = 0;
+        for (const auto& entry : fs::directory_iterator(target, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || ec) continue;
+            std::string ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (ext != ".gguf" && ext != ".safetensors") continue;
+            const uint64_t sz = entry.file_size(ec);
+            if (!ec && sz > best_size) {
+                best_size = sz;
+                best_path = entry.path().string();
+            }
+        }
+        if (best_path.empty()) {
+            return 0.0;
+        }
+        target = std::move(best_path);
+    }
+
+    const uint64_t fsize = fs::is_regular_file(target, ec) && !ec ? fs::file_size(target, ec) : 0ULL;
+    constexpr uint64_t kMinProbeFileBytes = 4ULL * 1024ULL * 1024ULL;
+    if (ec || fsize < kMinProbeFileBytes) {
+        return 0.0;
+    }
+
+    const std::string cache_key = target + "#" + std::to_string(fsize);
+    static std::mutex s_probe_mtx;
+    static std::unordered_map<std::string, double> s_probe_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_probe_mtx);
+        if (auto it = s_probe_cache.find(cache_key); it != s_probe_cache.end()) {
+            return it->second;
+        }
+    }
+
+    constexpr size_t kBlockBytes = 256ULL * 1024ULL;
+    constexpr size_t kNumBlocks = 8u;
+    const uint64_t span = (fsize > kBlockBytes) ? (fsize - kBlockBytes) : 0ULL;
+    double mbps = 0.0;
+    size_t total_read = 0;
+
+#if defined(_WIN32)
+    void* aligned_buf = _aligned_malloc(kBlockBytes, 4096);
+    if (aligned_buf != nullptr) {
+        const std::wstring wpath = fs::path(target).wstring();
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < kNumBlocks; ++i) {
+                uint64_t off = (kNumBlocks > 1) ? (span * static_cast<uint64_t>(i)) / (kNumBlocks - 1ULL) : 0ULL;
+                off &= ~4095ULL;
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(off);
+                if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+                    break;
+                }
+                DWORD nread = 0;
+                if (!ReadFile(h, aligned_buf, static_cast<DWORD>(kBlockBytes), &nread, nullptr) || nread == 0) {
+                    break;
+                }
+                total_read += static_cast<size_t>(nread);
+            }
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            CloseHandle(h);
+            if (total_read > 0 && elapsed > 0.0) {
+                mbps = (static_cast<double>(total_read) / (1024.0 * 1024.0)) / elapsed;
+            }
+        }
+        _aligned_free(aligned_buf);
+    }
+#elif defined(__APPLE__) || defined(__linux__)
+    void* aligned_buf = nullptr;
+    if (posix_memalign(&aligned_buf, 4096, kBlockBytes) == 0 && aligned_buf != nullptr) {
+        int fd = -1;
+#if defined(__linux__)
+        fd = ::open(target.c_str(), O_RDONLY | O_DIRECT);
+        bool used_direct = (fd >= 0);
+        if (fd < 0) {
+            fd = ::open(target.c_str(), O_RDONLY);
+        }
+        if (fd >= 0 && !used_direct) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#else
+        fd = ::open(target.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            (void)::fcntl(fd, F_NOCACHE, 1);
+        }
+#endif
+        if (fd >= 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < kNumBlocks; ++i) {
+                uint64_t off = (kNumBlocks > 1) ? (span * static_cast<uint64_t>(i)) / (kNumBlocks - 1ULL) : 0ULL;
+                off &= ~4095ULL;
+                size_t got = 0;
+                while (got < kBlockBytes) {
+                    const ssize_t n = ::pread(fd, static_cast<uint8_t*>(aligned_buf) + got,
+                                              kBlockBytes - got, static_cast<off_t>(off + got));
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (n <= 0) {
+                        break;
+                    }
+                    got += static_cast<size_t>(n);
+                }
+                if (got == 0) {
+                    break;
+                }
+                total_read += got;
+            }
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            ::close(fd);
+            if (total_read > 0 && elapsed > 0.0) {
+                mbps = (static_cast<double>(total_read) / (1024.0 * 1024.0)) / elapsed;
+            }
+        }
+        std::free(aligned_buf);
+    }
+#endif
+
+    {
+        std::lock_guard<std::mutex> lk(s_probe_mtx);
+        s_probe_cache[cache_key] = mbps;
+    }
+    return mbps;
+}
+
 SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                                               const ExplicitEngineOptions& explicit_opts,
                                               ModelFormat fmt,
@@ -4146,10 +4299,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
            ((weight_bytes >= total_ram_bytes * 2ULL) ||
             (hints.is_moe && non_ple_bytes > uma_fit_budget)));
 
-    auto compute_dense_aware_moe_cache_mib = [&](size_t fallback_mib) -> size_t {
-        if (hints.moe_weight_bytes == 0) {
-            return fallback_mib;
-        }
+    auto compute_moe_budget_bytes = [&]() -> uint64_t {
         const uint64_t moe_b = std::min<uint64_t>(hints.moe_weight_bytes, non_ple_bytes);
         const uint64_t dense_b = (non_ple_bytes > moe_b) ? (non_ple_bytes - moe_b) : (non_ple_bytes / 5ULL);
         const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
@@ -4158,10 +4308,9 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         if (has_discrete_gpu) {
             const uint64_t fixed_vram_b = dense_b + ple_res_b + draft_res_b +
                 kDiscreteVramComputeReserve + vram_kv_bytes_for_ctx(eff_ctx);
-            uint64_t cap_b = (gpu_vram_free > fixed_vram_b) ? (gpu_vram_free - fixed_vram_b) : (512ULL << 20);
-            cap_b = std::min<uint64_t>({cap_b, (gpu_vram_free * 85ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
-            const size_t rounded_mib = static_cast<size_t>((cap_b / (256ULL << 20)) * 256ULL);
-            return std::max<size_t>(512u, rounded_mib);
+            uint64_t cap_b = (gpu_vram_free > fixed_vram_b) ? (gpu_vram_free - fixed_vram_b) : 0ULL;
+            cap_b = std::min<uint64_t>(cap_b, (gpu_vram_free * 85ULL) / 100ULL);
+            return cap_b;
         }
         const uint32_t res_eff_ctx = resident_kv_tokens_for_ctx(eff_ctx);
         const uint64_t total_res_tokens =
@@ -4172,15 +4321,28 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                  : 0ULL);
         const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
         const uint64_t fixed_b = os_res_b + dense_b + ple_res_b + draft_res_b + kv_comp_b;
-        uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : (512ULL << 20);
+        uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : 0ULL;
         if (hints.avail_ram_bytes > 0) {
             const uint64_t avail_floor_b = (1536ULL << 20) + dense_b + ple_res_b + draft_res_b + kv_comp_b;
             const uint64_t avail_cap_b = (hints.avail_ram_bytes > avail_floor_b)
                 ? (hints.avail_ram_bytes - avail_floor_b)
-                : (512ULL << 20);
+                : 0ULL;
             cap_b = std::min(cap_b, avail_cap_b);
         }
-        cap_b = std::min<uint64_t>({cap_b, (total_ram_bytes * 58ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
+        return cap_b;
+    };
+    auto compute_dense_aware_moe_cache_mib = [&](size_t fallback_mib) -> size_t {
+        if (hints.moe_weight_bytes == 0) {
+            return fallback_mib;
+        }
+        const uint64_t moe_b = std::min<uint64_t>(hints.moe_weight_bytes, non_ple_bytes);
+        uint64_t cap_b = compute_moe_budget_bytes();
+        if (cap_b < (512ULL << 20)) cap_b = (512ULL << 20);
+        if (has_discrete_gpu) {
+            cap_b = std::min<uint64_t>(cap_b, (moe_b * 90ULL) / 100ULL);
+        } else {
+            cap_b = std::min<uint64_t>({cap_b, (total_ram_bytes * 58ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
+        }
         const size_t rounded_mib = static_cast<size_t>((cap_b / (256ULL << 20)) * 256ULL);
         return std::max<size_t>(512u, rounded_mib);
     };
@@ -4197,6 +4359,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
             total_ram_bytes > 0 && total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
             lopts.enable_mtp = false;
+            lopts.mtp_auto_disabled_for_ram = true;
             applied_items.push_back("--no-mtp");
         }
         if (!explicit_opts.dense_quant && !hints.is_compact_quant && effective_pressure_mem <= 40ULL * kGiBBytes &&
@@ -4224,6 +4387,9 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             if (!high_l1_dflash) {
                 lopts.moe_cache_aware = true;
                 applied_items.push_back("--moe-cache-aware");
+            } else {
+                lopts.moe_cache_aware_auto_suppressed = true;
+                lopts.auto_moe_weight_bytes = hints.moe_weight_bytes;
             }
         }
         if (!explicit_opts.moe_cache_cpu_share) {
@@ -4318,6 +4484,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
                 total_ram_bytes > 0 && total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
                 lopts.enable_mtp = false;
+                lopts.mtp_auto_disabled_for_ram = true;
                 applied_items.push_back("--no-mtp");
             }
             if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
@@ -4335,11 +4502,17 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 applied_items.push_back("--moe-cache-mib " + std::to_string(lopts.moe_cache_mib));
             }
             if (!explicit_opts.moe_cache_aware && !lopts.moe_cache_aware) {
+                const uint64_t resident_moe_b = static_cast<uint64_t>(lopts.moe_cache_mib) * 1024ULL * 1024ULL;
                 const bool high_l1_dflash = (arch == "qwen4exp") && (hints.moe_weight_bytes > 0) &&
-                    (static_cast<uint64_t>(lopts.moe_cache_mib) * 1024ULL * 1024ULL * 100ULL >= hints.moe_weight_bytes * 45ULL);
-                if (!high_l1_dflash) {
+                    (resident_moe_b * 100ULL >= hints.moe_weight_bytes * 45ULL);
+                const bool fast_nvme_gguf = (hints.backing_read_mbps >= 450.0) &&
+                    (hints.moe_weight_bytes == 0 || resident_moe_b * 100ULL >= hints.moe_weight_bytes * 45ULL);
+                if (!high_l1_dflash && !fast_nvme_gguf) {
                     lopts.moe_cache_aware = true;
                     applied_items.push_back("--moe-cache-aware");
+                } else {
+                    lopts.moe_cache_aware_auto_suppressed = true;
+                    lopts.auto_moe_weight_bytes = hints.moe_weight_bytes;
                 }
             }
             if (!explicit_opts.moe_cache_cpu_share) {
