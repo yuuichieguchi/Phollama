@@ -294,6 +294,7 @@ if(PHOLLAMA_ENABLE_LLAMACPP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/
         target_compile_options(ggml-hip PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fPIC>)
     endif()
     target_link_libraries(phollama_core PUBLIC llama)
+    target_include_directories(llama PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_definitions(phollama_core PUBLIC PHOLLAMA_HAS_LLAMACPP=1)
     if(UNIX AND NOT APPLE AND PHOLLAMA_ENABLE_IO_URING AND PHOLLAMA_LIBURING_LIBRARY AND PHOLLAMA_LIBURING_INCLUDE_DIR)
         target_include_directories(llama PRIVATE ${PHOLLAMA_LIBURING_INCLUDE_DIR})

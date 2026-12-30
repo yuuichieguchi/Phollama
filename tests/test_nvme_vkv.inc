@@ -1787,5 +1787,57 @@ static void run_all_nvme_vkv_tests(const std::string& tmp_dir) {
         store.close();
     }
 
+    // 16. [VkvMultiLayerScoringParity] Multi-layer vs single-layer scoring parity
+    {
+        const std::string mdir = tmp_dir + "/vkv_ml_parity";
+        fs::create_directories(mdir);
+        constexpr uint32_t kMLayers = 6u;
+        constexpr uint32_t kMIdxDim = 128u;
+        constexpr uint32_t kMIdxHeads = 4u;
+        phollama::VkvStoreConfig mcfg;
+        mcfg.dir = mdir;
+        mcfg.model_fingerprint = 0x101A7E21ULL;
+        mcfg.max_bytes = 128ULL << 20;
+        mcfg.n_layers = kMLayers;
+        mcfg.n_head_kv = 2u;
+        mcfg.head_dim_k = 64u;
+        mcfg.head_dim_v = 64u;
+        mcfg.block_tokens = 4u;
+        mcfg.idx_dim = kMIdxDim;
+        mcfg.quant = phollama::VkvQuantType::Hq4_0;
+        mcfg.index_kind = phollama::VkvIndexKind::QsaPooledKey;
+        mcfg.hadamard_enabled = false;
+        mcfg.persistent = false;
+        mcfg.check_disk_guard = false;
+        phollama::NvmeKvStore store(mcfg);
+        CHECK(store.open());
+        std::vector<float> zk(4u * 2u * 64u, 0.1f), zv(4u * 2u * 64u, -0.1f), ik(kMIdxDim, 0.0f);
+        std::vector<int32_t> layers(kMLayers);
+        for (uint32_t l = 0; l < kMLayers; ++l) {
+            layers[l] = static_cast<int32_t>(l);
+            for (uint32_t b = 0; b < 64u; ++b) {
+                for (uint32_t d = 0; d < kMIdxDim; ++d) ik[d] = std::sin(static_cast<float>((b / 4u + 1u) * (d + 1u) + l));
+                CHECK(store.append_block_f32(0u, l, static_cast<int32_t>(b * 4u), 4u,
+                                             zk.data(), zv.data(), ik.data(), nullptr, nullptr));
+            }
+        }
+        std::vector<float> q_all(kMLayers * kMIdxHeads * kMIdxDim, 0.0f);
+        for (size_t i = 0; i < q_all.size(); ++i) q_all[i] = std::cos(static_cast<float>(i) * 0.13f);
+        std::vector<std::vector<uint64_t>> ml_pids;
+        std::vector<std::vector<float>> ml_scores;
+        CHECK(store.score_qsa_index_multi_layer(
+            0u, layers.data(), layers.size(), q_all.data(), kMIdxHeads, 16u, ml_pids, ml_scores));
+        for (uint32_t l = 0; l < kMLayers; ++l) {
+            std::vector<uint64_t> ref_pids;
+            std::vector<float> ref_scores;
+            CHECK(store.score_qsa_index(
+                0u, l, q_all.data() + static_cast<size_t>(l) * kMIdxHeads * kMIdxDim,
+                kMIdxHeads, 1u, 0u, 16u, ref_pids, ref_scores));
+            CHECK(ml_pids[l] == ref_pids);
+            CHECK(ml_scores[l] == ref_scores);
+        }
+        store.close();
+    }
+
     std::cout << "  [NvmeVkv] PASS\n";
 }

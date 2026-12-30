@@ -1014,12 +1014,13 @@ GenerationResult PhotonEngine::generate(const std::vector<uint32_t>& prompt_toke
                                 (params.reasoning_budget_tokens >= 0 &&
                                  thinking_tokens >= static_cast<size_t>(params.reasoning_budget_tokens));
                             size_t wrap_len = wrapup_tokens_pretokenized.size();
-                            size_t desired_room = 0;
-                            if (params.answer_room_tokens > 0) {
-                                desired_room = params.answer_room_tokens;
-                            } else if (params.enable_answer_room && params.max_tokens >= 16) {
-                                desired_room = std::max<size_t>(4u, params.max_tokens / 4u);
-                            }
+                            size_t desired_room = compute_desired_answer_room_tokens(
+                                params.enable_answer_room,
+                                params.answer_room_tokens,
+                                params.reasoning_budget_tokens,
+                                params.max_tokens,
+                                params.max_tokens,
+                                wrap_len);
                             size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
                             bool hit_answer_room =
                                 (effective_reserve > 0 &&

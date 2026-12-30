@@ -1456,11 +1456,10 @@ void prepare_prompt_for_thinking(std::string& prompt_str,
         sp.prompt_opens_think = false;
     } else {
         sp.prompt_opens_think = true;
-        if (sp.reasoning_budget_tokens < 0 && !sp.enable_answer_room && sp.answer_room_tokens == 0 && sp.max_tokens >= 256) {
-            sp.enable_answer_room = true;
-        }
     }
 }
+
+} // namespace
 
 // Executes generation while providing a universal Thinking Budget & Answer Room safety guard:
 // - Native engines (LlamaEngine, PhotonEngine) inject forced wrap-up tokens inside their own KV loop
@@ -1471,7 +1470,7 @@ GenerationResult run_engine_with_budget_guard(
     const InferenceEngine& engine,
     const std::vector<uint32_t>& prompt_ids,
     const SamplingParams& sp,
-    const std::function<bool(uint32_t, std::string_view)>& downstream_cb = nullptr) {
+    const std::function<bool(uint32_t, std::string_view)>& downstream_cb) {
 
     bool guard_active =
         (sp.reasoning_budget_tokens >= 0 || sp.enable_answer_room || sp.answer_room_tokens > 0);
@@ -1500,17 +1499,13 @@ GenerationResult run_engine_with_budget_guard(
                                       ? std::min<size_t>(sp.max_tokens, ctx_gen_cap)
                                       : static_cast<size_t>(sp.max_tokens);
 
-    size_t desired_room = 0;
-    if (sp.answer_room_tokens > 0) {
-        desired_room = sp.answer_room_tokens;
-        if (eff_max_tokens < sp.max_tokens && eff_max_tokens >= 16) {
-            desired_room = std::min<size_t>(desired_room, eff_max_tokens / 2u);
-        }
-    } else if (sp.enable_answer_room && eff_max_tokens >= 16) {
-        desired_room = (eff_max_tokens >= 256)
-                           ? std::min<size_t>(std::max<size_t>(224u, eff_max_tokens / 4u), eff_max_tokens / 2u)
-                           : std::max<size_t>(4u, eff_max_tokens / 4u);
-    }
+    size_t desired_room = compute_desired_answer_room_tokens(
+        sp.enable_answer_room,
+        sp.answer_room_tokens,
+        sp.reasoning_budget_tokens,
+        eff_max_tokens,
+        sp.max_tokens,
+        wrap_len);
     size_t effective_reserve = (desired_room > 0) ? (wrap_len + desired_room) : 0;
 
     bool saw_open = sp.prompt_opens_think;
@@ -1688,6 +1683,8 @@ GenerationResult run_engine_with_budget_guard(
     combined.stats.has_decode_tokens = true;
     return combined;
 }
+
+namespace {
 
 void prepare_prompt_for_thinking(std::string& prompt_str,
                                  SamplingParams& sp,
@@ -3204,6 +3201,8 @@ JsonValue HttpServer::build_engine_config_json() const {
     root["kv_virtual_max_mib"] = static_cast<int64_t>(opts.kv_virtual_max_mib);
     root["kv_virtual_dir"] = opts.kv_virtual_dir;
     root["kv_virtual_dir_effective"] = opts.kv_virtual_dir.empty() ? default_vkv_dir : opts.kv_virtual_dir;
+    root["n_parallel"] = static_cast<int64_t>(opts.n_parallel_explicit ? opts.n_parallel : 0u);
+    root["active_n_parallel"] = static_cast<int64_t>(snap.engine.n_slots);
     JsonArray varr;
     for (const auto& v : list_storage_volumes(opts.kv_virtual_dir)) {
         if (!v.writable) continue;
@@ -4698,6 +4697,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             uint32_t new_hot = cur.kv_virtual_hot_tokens;
             size_t new_max_mib = cur.kv_virtual_max_mib;
             std::string new_dir = cur.kv_virtual_dir;
+            uint32_t new_parallel = cur.n_parallel_explicit ? cur.n_parallel : 0u;
 
             if (body_json.contains("context_size")) {
                 const JsonValue& v = body_json.at_or_null("context_size");
@@ -4805,6 +4805,25 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     new_dir = (!ec && !canon.empty()) ? canon.string() : dir;
                 }
             }
+            if (body_json.contains("n_parallel")) {
+                const JsonValue& pv = body_json.at_or_null("n_parallel");
+                if (!pv.is_number()) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "n_parallel must be 0 (auto) or an integer in [1, 16]",
+                                      "invalid_request_error", "invalid_n_parallel", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                const int64_t np = pv.as_int(-1);
+                if (!(np == 0 || (np >= 1 && np <= 16))) {
+                    send_openai_error(out_fd, 400, "Bad Request",
+                                      "n_parallel must be 0 (auto) or in [1, 16]",
+                                      "invalid_request_error", "invalid_n_parallel", stay_alive, allowed_cors);
+                    if (!stay_alive) break;
+                    continue;
+                }
+                new_parallel = static_cast<uint32_t>(np);
+            }
 
             bool busy = false;
             {
@@ -4832,7 +4851,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
             const std::string new_eff_dir =
                 new_dir.empty() ? (default_user_cache_root() + "/vkv") : new_dir;
             const std::vector<std::string> unloaded = registry_.update_engine_config_and_unload(
-                new_ctx, new_mode, new_quant, new_hot, new_max_mib, new_dir);
+                new_ctx, new_mode, new_quant, new_hot, new_max_mib, new_dir, new_parallel);
             if (old_eff_dir != new_eff_dir) {
                 (void)NvmeKvStore::cleanup_orphaned_files(old_eff_dir);
                 (void)NvmeKvStore::cleanup_orphaned_files(new_eff_dir);
@@ -4849,6 +4868,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 sc.kv_virtual_hot_tokens = new_hot;
                 sc.kv_virtual_max_mib = new_max_mib;
                 sc.kv_virtual_dir = new_dir;
+                sc.n_parallel = new_parallel;
                 std::string serr;
                 if (!save_app_storage_config(sc, &serr)) {
                     send_openai_error(out_fd, 500, "Internal Server Error", serr,
@@ -5979,10 +5999,20 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     rp.sampling.reasoning_budget_tokens = static_cast<int32_t>(bj.at_or_null("reasoning_budget_tokens").as_int(-1));
                 }
                 if (bj.contains("answer_room")) {
-                    rp.sampling.enable_answer_room = bj.at_or_null("answer_room").as_bool(false);
+                    const JsonValue& ar = bj.at_or_null("answer_room");
+                    if (ar.is_bool()) {
+                        rp.sampling.enable_answer_room = ar.as_bool(false);
+                        if (!rp.sampling.enable_answer_room) rp.sampling.answer_room_tokens = 0;
+                    } else if (ar.is_number()) {
+                        int64_t n = ar.as_int(0);
+                        rp.sampling.enable_answer_room = (n > 0);
+                        rp.sampling.answer_room_tokens = (n > 0) ? static_cast<uint32_t>(n) : 0u;
+                    }
                 }
                 if (bj.contains("answer_room_tokens")) {
-                    rp.sampling.answer_room_tokens = static_cast<uint32_t>(std::max<int64_t>(0, bj.at_or_null("answer_room_tokens").as_int(0)));
+                    int64_t n = bj.at_or_null("answer_room_tokens").as_int(0);
+                    rp.sampling.enable_answer_room = (n > 0);
+                    rp.sampling.answer_room_tokens = (n > 0) ? static_cast<uint32_t>(n) : 0u;
                 }
                 if (bj.contains("seed")) {
                     rp.sampling.seed = static_cast<uint64_t>(std::max<int64_t>(0, bj.at_or_null("seed").as_int(12345)));

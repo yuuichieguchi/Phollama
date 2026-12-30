@@ -211,9 +211,15 @@ bool try_parse_chat_sampling_opt(int& i,
         copts.sampling.enable_answer_room = true;
         return true;
     }
+    if (arg == "--no-answer-room") {
+        copts.sampling.enable_answer_room = false;
+        copts.sampling.answer_room_tokens = 0;
+        return true;
+    }
     if (arg == "--answer-room-tokens" && i + 1 < argc) {
-        copts.sampling.enable_answer_room = true;
-        copts.sampling.answer_room_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        uint32_t n = static_cast<uint32_t>(std::stoul(argv[++i]));
+        copts.sampling.enable_answer_room = (n > 0);
+        copts.sampling.answer_room_tokens = n;
         return true;
     }
     if (arg == "--temp" && i + 1 < argc) {
@@ -299,6 +305,7 @@ bool try_parse_engine_opt(int& i,
     }
     if (arg == "--parallel" && i + 1 < argc) {
         lopts.n_parallel = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(argv[++i])));
+        lopts.n_parallel_explicit = true;
         if (explicit_opts) explicit_opts->n_parallel = true;
         return true;
     }
@@ -878,7 +885,7 @@ Usage:
   Phollama serve [<path> | --model <path> [--model <path> ...] | --models-dir <dir>]
                  [--host 127.0.0.1] [--port 11435] [--access local|lan] [--cors-origin <origin>] [--no-ui]
                  [--socket <uds.sock>] [--stdio] [--tui] [--desktop] [--ollama-compat]
-                 [--api-key <token>] [--reasoning-budget <n>] [--answer-room] [--answer-room-tokens <n>]
+                 [--api-key <token>] [--reasoning-budget <n>] [--answer-room | --no-answer-room] [--answer-room-tokens <n>]
                  [--mode recgen|hiergen] [--ctx-size <n>] [--gpu-layers <n>] [--threads <n>]
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
                  [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--radix-seqs <n>]
@@ -924,11 +931,12 @@ Usage:
                 [--host 127.0.0.1] [--port 11435]
                 [--socket <uds.sock>] [--api-key <token>] [--model <id>] [--system <text>]
                 [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
+                [--answer-room | --no-answer-room] [--answer-room-tokens <n>]
                 [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>]
                 [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
   Phollama run <model> [-p <prompt>] [--interactive] [--chat] [--system <text>] [--mode recgen|hiergen]
                [--max-tokens <n>] [--reasoning-budget <n>] [--no-think] [--hide-think] [--no-stats]
-               [--answer-room] [--answer-room-tokens <n>]
+               [--answer-room | --no-answer-room] [--answer-room-tokens <n>]
                [--temp <f>] [--top-p <f>] [--top-k <n>] [--min-p <f>] [--repeat-penalty <f>]
                [--presence-penalty <f>] [--frequency-penalty <f>] [--seed <n>]
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>]
@@ -1673,9 +1681,14 @@ int main(int argc, char** argv) {
                 else if (arg == "--max-loaded-models" && i + 1 < argc) max_loaded = std::max<size_t>(1, std::stoull(argv[++i]));
                 else if (arg == "--reasoning-budget" && i + 1 < argc) scfg.default_reasoning_budget = std::stoi(argv[++i]);
                 else if (arg == "--answer-room") scfg.default_answer_room = true;
+                else if (arg == "--no-answer-room") {
+                    scfg.default_answer_room = false;
+                    scfg.default_answer_room_tokens = 0;
+                }
                 else if (arg == "--answer-room-tokens" && i + 1 < argc) {
-                    scfg.default_answer_room = true;
-                    scfg.default_answer_room_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+                    uint32_t n = static_cast<uint32_t>(std::stoul(argv[++i]));
+                    scfg.default_answer_room = (n > 0);
+                    scfg.default_answer_room_tokens = n;
                 }
                 else if (arg == "--api-key" && i + 1 < argc) scfg.api_key = argv[++i];
                 else if (arg == "--no-claude-fallback") scfg.anthropic_model_fallback = false;
@@ -1859,6 +1872,11 @@ int main(int argc, char** argv) {
                 if (!explicit_opts.kv_virtual_hot_tokens) lopts.kv_virtual_hot_tokens = sc.kv_virtual_hot_tokens;
                 if (!explicit_opts.kv_virtual_max_mib) lopts.kv_virtual_max_mib = sc.kv_virtual_max_mib;
                 if (!explicit_opts.kv_virtual_dir) lopts.kv_virtual_dir = sc.kv_virtual_dir;
+                if (!explicit_opts.n_parallel && sc.n_parallel > 0u) {
+                    lopts.n_parallel = sc.n_parallel;
+                    lopts.n_parallel_explicit = true;
+                    explicit_opts.n_parallel = true;
+                }
             }
             (void)phollama::NvmeKvStore::cleanup_orphaned_files(phollama::default_user_cache_root() + "/vkv");
             if (!lopts.kv_virtual_dir.empty()) {

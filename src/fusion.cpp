@@ -1385,11 +1385,13 @@ GenerationResult LogitFusionEngine::generate(
         if (!is_forced && in_think && !budget_wrapup_injected && !wrapup_toks.empty()) {
             const bool hit_budget = (params.reasoning_budget_tokens >= 0 &&
                                      thinking_tokens >= static_cast<size_t>(params.reasoning_budget_tokens));
-            size_t desired_room = 0;
-            if (params.answer_room_tokens > 0) desired_room = params.answer_room_tokens;
-            else if (params.enable_answer_room && params.max_tokens >= 16) {
-                desired_room = std::max<size_t>(4u, params.max_tokens / 4u);
-            }
+            const size_t desired_room = compute_desired_answer_room_tokens(
+                params.enable_answer_room,
+                params.answer_room_tokens,
+                params.reasoning_budget_tokens,
+                params.max_tokens,
+                params.max_tokens,
+                wrapup_toks.size());
             const size_t eff_reserve = (desired_room > 0) ? (wrapup_toks.size() + desired_room) : 0;
             const bool hit_room = (eff_reserve > 0 && params.max_tokens > eff_reserve &&
                                    result.token_ids.size() + eff_reserve >= params.max_tokens);

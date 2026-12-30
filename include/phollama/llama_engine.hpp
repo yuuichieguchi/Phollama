@@ -4,6 +4,7 @@
 #include "phollama/kv_disk_cache.hpp"
 #include "phollama/nvme_kv_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -215,6 +216,7 @@ private:
     struct SchedulerTask;
 
     struct HybridRadixEntry {
+        uint64_t entry_id = 0;
         std::vector<uint32_t> tokens;
         std::vector<int32_t> cell_next_pos; // empty for pure-text entries
         std::vector<uint8_t> ctx_blob;
@@ -223,10 +225,7 @@ private:
         std::vector<uint8_t> dflash_blob;
         size_t dflash_kv_min_pos = 0;
         bool has_dflash_state = false;
-        bool has_vkv_state = false;
-        uint32_t vkv_snap_seq_id = 0;
-        std::unordered_map<uint32_t, std::vector<uint64_t>> vkv_slot_phys_snap;
-        VkvWorkingSetTracker::SequenceSnapshot vkv_tracker_snap;
+        VkvSnapshotHandle vkv_snapshot;
         uint64_t last_used_tick = 0;
     };
 
@@ -440,10 +439,8 @@ private:
     mutable std::mutex mtmd_mutex_;
     mutable std::unique_ptr<KvSpillStore> kv_spill_store_;
     mutable std::unique_ptr<MoeCoactivationTracker> coactivation_tracker_;
-    mutable std::unique_ptr<NvmeKvStore> nvme_kv_store_;
-    mutable std::unique_ptr<VkvWorkingSetTracker> vkv_tracker_;
-    struct VkvBridgeState;
-    mutable std::unique_ptr<VkvBridgeState> vkv_bridge_;
+    mutable std::shared_ptr<NvmeKvStore> nvme_kv_store_;
+    mutable std::unique_ptr<VkvSessionManager> vkv_session_;
     mutable uint64_t kv_spill_writes_ = 0;
     mutable uint64_t kv_spill_reads_ = 0;
     bool kv_virtual_active_ = false;
@@ -502,7 +499,7 @@ private:
     mutable std::deque<std::shared_ptr<SchedulerTask>> sched_tasks_;
     mutable std::vector<RadixEntry> radix_entries_;
     mutable std::vector<HybridRadixEntry> hybrid_radix_entries_;
-    mutable uint32_t next_vkv_snap_seq_id_ = 0x40000000u;
+    mutable uint64_t next_hybrid_radix_entry_id_ = 1u;
     mutable uint64_t radix_tick_ = 0;
     mutable bool stop_scheduler_ = false;
     mutable bool clear_cache_requested_ = false;
@@ -633,5 +630,39 @@ private:
                                                     llama_batch_ext* l1_batch = nullptr) const;
 #endif
 };
+
+inline bool is_redundant_post_think_hybrid_prefix(const std::vector<uint32_t>& existing_tokens,
+                                                  const std::vector<uint32_t>& candidate_tokens,
+                                                  int32_t think_token_id) {
+    if (think_token_id < 0 || existing_tokens.size() < 8) return false;
+    if (candidate_tokens.size() <= existing_tokens.size()) return false;
+    if (candidate_tokens.size() - existing_tokens.size() > 6) return false;
+    if (candidate_tokens[existing_tokens.size()] != static_cast<uint32_t>(think_token_id)) return false;
+    return std::equal(existing_tokens.begin(), existing_tokens.end(), candidate_tokens.begin());
+}
+
+inline size_t select_hybrid_radix_victim_index(const std::vector<uint64_t>& entry_ids,
+                                               const std::vector<uint64_t>& last_used_ticks,
+                                               const std::vector<uint64_t>& protected_entry_ids) {
+    if (entry_ids.empty() || entry_ids.size() != last_used_ticks.size()) return 0;
+    bool have_unprotected = false;
+    size_t best_unprotected = 0;
+    size_t best_any = 0;
+    for (size_t i = 0; i < entry_ids.size(); ++i) {
+        if (last_used_ticks[i] < last_used_ticks[best_any]) {
+            best_any = i;
+        }
+        const bool is_prot =
+            std::find(protected_entry_ids.begin(), protected_entry_ids.end(), entry_ids[i]) !=
+            protected_entry_ids.end();
+        if (!is_prot) {
+            if (!have_unprotected || last_used_ticks[i] < last_used_ticks[best_unprotected]) {
+                best_unprotected = i;
+                have_unprotected = true;
+            }
+        }
+    }
+    return have_unprotected ? best_unprotected : best_any;
+}
 
 } // namespace phollama

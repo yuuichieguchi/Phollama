@@ -935,9 +935,9 @@ public:
             if (sp.presence_penalty != 0.0f) payload["presence_penalty"] = static_cast<double>(sp.presence_penalty);
             if (sp.frequency_penalty != 0.0f) payload["frequency_penalty"] = static_cast<double>(sp.frequency_penalty);
             if (sp.reasoning_budget_tokens >= 0) payload["reasoning_budget_tokens"] = static_cast<int64_t>(sp.reasoning_budget_tokens);
-            if (sp.enable_answer_room) {
-                payload["answer_room"] = true;
-                if (sp.answer_room_tokens > 0) payload["answer_room_tokens"] = static_cast<int64_t>(sp.answer_room_tokens);
+            payload["answer_room"] = sp.enable_answer_room;
+            if (sp.enable_answer_room && sp.answer_room_tokens > 0) {
+                payload["answer_room_tokens"] = static_cast<int64_t>(sp.answer_room_tokens);
             }
             if (sp.seed != 12345) payload["seed"] = static_cast<int64_t>(sp.seed);
             JsonArray msgs;
@@ -998,11 +998,9 @@ public:
         if (sp.reasoning_budget_tokens >= 0) {
             payload["reasoning_budget_tokens"] = static_cast<int64_t>(sp.reasoning_budget_tokens);
         }
-        if (sp.enable_answer_room) {
-            payload["answer_room"] = true;
-            if (sp.answer_room_tokens > 0) {
-                payload["answer_room_tokens"] = static_cast<int64_t>(sp.answer_room_tokens);
-            }
+        payload["answer_room"] = sp.enable_answer_room;
+        if (sp.enable_answer_room && sp.answer_room_tokens > 0) {
+            payload["answer_room_tokens"] = static_cast<int64_t>(sp.answer_room_tokens);
         }
         if (sp.seed != 12345) {
             payload["seed"] = static_cast<int64_t>(sp.seed);

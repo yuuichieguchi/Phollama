@@ -248,8 +248,8 @@ struct SamplingParams {
 
     // Thinking Budget & Answer Room controls
     int32_t reasoning_budget_tokens = -1; // -1 = unrestricted, 0 = disabled/immediate close, >0 = max thinking tokens
-    bool enable_answer_room = false;      // When true, reserves answer_room_tokens (or 25% of max_tokens) for post-think output
-    uint32_t answer_room_tokens = 0;      // Explicit answer room token reserve (0 = auto max(4, max_tokens / 4) when enabled)
+    bool enable_answer_room = true;       // Default true: reserves answer_room_tokens (or auto 25% of max_tokens) for post-think output
+    uint32_t answer_room_tokens = 0;      // Explicit answer room token reserve (0 = auto when enabled)
     std::string reasoning_budget_message; // Optional wrap-up note injected right before </think>
     bool prompt_opens_think = false;      // True if the formatted prompt ends inside an unclosed <think> block
 
@@ -287,6 +287,36 @@ struct SamplingParams {
     uint32_t soft_thinking_cold_stop_patience = 10;
     bool soft_thinking_cold_stop_close = true;
 };
+
+inline size_t compute_desired_answer_room_tokens(bool enable_answer_room,
+                                                 uint32_t answer_room_tokens,
+                                                 int32_t reasoning_budget_tokens,
+                                                 size_t eff_max_tokens,
+                                                 uint32_t requested_max_tokens,
+                                                 size_t wrapup_tokens_len) {
+    if (answer_room_tokens > 0) {
+        size_t desired = answer_room_tokens;
+        if (eff_max_tokens < requested_max_tokens && eff_max_tokens >= 16) {
+            desired = std::min<size_t>(desired, eff_max_tokens / 2u);
+        }
+        return desired;
+    }
+    if (!enable_answer_room || eff_max_tokens < 16 || reasoning_budget_tokens == 0) {
+        return 0;
+    }
+    const size_t auto_room =
+        (eff_max_tokens >= 256)
+            ? std::min<size_t>(std::max<size_t>(224u, eff_max_tokens / 4u), eff_max_tokens / 2u)
+            : std::max<size_t>(4u, eff_max_tokens / 4u);
+    if (reasoning_budget_tokens > 0) {
+        const size_t need_for_budget =
+            static_cast<size_t>(reasoning_budget_tokens) + wrapup_tokens_len + 4u;
+        if (need_for_budget <= eff_max_tokens) {
+            return 0;
+        }
+    }
+    return auto_room;
+}
 
 struct GenerationStats {
     InferenceMode mode = InferenceMode::RecGen;
@@ -387,6 +417,7 @@ struct EngineLoadOptions {
     bool use_mmap = true;
     bool verbose = false;
     uint32_t n_parallel = 4;         // Concurrent continuous-batching slots for LlamaEngine
+    bool n_parallel_explicit = false; // True when n_parallel was explicitly requested via CLI or Engine Config
     std::string model_alias;
 
     // Cross-Slot Radix Prefix KV Cache & KV Cache Quantization

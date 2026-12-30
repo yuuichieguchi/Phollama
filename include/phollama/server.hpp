@@ -46,7 +46,7 @@ struct ServerConfig {
 
     // Thinking Budget, Anthropic/OpenAI Agent Compatibility & Optional Auth
     int32_t default_reasoning_budget = -1; // -1 = unrestricted, 0 = disabled, >0 = default max thinking tokens
-    bool default_answer_room = false;      // Default answer-room reservation on reasoning requests
+    bool default_answer_room = true;       // Default answer-room reservation on reasoning requests
     uint32_t default_answer_room_tokens = 0;
     bool anthropic_model_fallback = true;  // Route unregistered claude-* model names to default registered model
     std::string api_key;                   // Optional Bearer / x-api-key authentication token (empty = disabled)
@@ -261,5 +261,11 @@ private:
     mutable UpdateCacheState update_cache_;
     mutable std::thread update_thread_;
 };
+
+GenerationResult run_engine_with_budget_guard(
+    const InferenceEngine& engine,
+    const std::vector<uint32_t>& prompt_ids,
+    const SamplingParams& sp,
+    const std::function<bool(uint32_t, std::string_view)>& downstream_cb = nullptr);
 
 } // namespace phollama

@@ -385,6 +385,14 @@ AppStorageConfig load_app_storage_config(bool* found_file) {
         if (j.contains("kv_virtual_dir")) {
             cfg.kv_virtual_dir = j.at_or_null("kv_virtual_dir").as_string();
         }
+        if (j.contains("n_parallel")) {
+            const int64_t np = j.at_or_null("n_parallel").as_int(0);
+            if (np == 0 || (np >= 1 && np <= 16)) {
+                cfg.n_parallel = static_cast<uint32_t>(np);
+            } else {
+                cfg.n_parallel = 0;
+            }
+        }
     } catch (...) {
         return cfg;
     }
@@ -412,6 +420,7 @@ bool save_app_storage_config(const AppStorageConfig& cfg, std::string* err_out) 
     obj["kv_virtual_hot_tokens"] = static_cast<int64_t>(std::clamp<uint32_t>(cfg.kv_virtual_hot_tokens, 64u, 16384u));
     obj["kv_virtual_max_mib"] = static_cast<int64_t>(std::clamp<size_t>(cfg.kv_virtual_max_mib, 256u, 1048576u));
     obj["kv_virtual_dir"] = cfg.kv_virtual_dir;
+    obj["n_parallel"] = static_cast<int64_t>(cfg.n_parallel <= 16u ? cfg.n_parallel : 0u);
     const std::string payload = JsonValue(std::move(obj)).dump(2) + "\n";
 
     const fs::path tmp_path(unique_temp_sibling(path));

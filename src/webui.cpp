@@ -54,6 +54,11 @@ const std::string& webui_index_html() {
   --border:rgba(255,255,255,.085);
   --border-strong:rgba(255,255,255,.14);
   --inset-hi:inset 0 1px 0 rgba(255,255,255,.07);
+  --focus-bg:rgba(255,255,255,.08);
+  --focus-border:rgba(255,255,255,.28);
+  --focus-outline:rgba(255,255,255,.24);
+  --select-bg:rgba(255,255,255,.10);
+  --select-border:rgba(255,255,255,.22);
   --text:#f5f5f7;
   --text-soft:#d1d1d6;
   --muted:#8e8e93;
@@ -85,6 +90,7 @@ const std::string& webui_index_html() {
   --tok-del:#e58882;
   --tok-del-bg:rgba(255,69,58,.11);
   --composer-bg:rgba(36,36,40,.78);
+  --composer-focus-bg:rgba(43,43,48,.86);
   --composer-fade:linear-gradient(to top,rgba(18,18,20,.96) 55%,rgba(18,18,20,0));
   --shadow-sm:0 1px 2px rgba(0,0,0,.35);
   --shadow-md:0 8px 28px rgba(0,0,0,.38),0 2px 6px rgba(0,0,0,.28);
@@ -108,6 +114,11 @@ const std::string& webui_index_html() {
   --border:rgba(0,0,0,.08);
   --border-strong:rgba(0,0,0,.14);
   --inset-hi:inset 0 1px 0 rgba(255,255,255,.9);
+  --focus-bg:rgba(255,255,255,.95);
+  --focus-border:rgba(0,0,0,.28);
+  --focus-outline:rgba(0,0,0,.26);
+  --select-bg:rgba(0,0,0,.075);
+  --select-border:rgba(0,0,0,.22);
   --text:#1d1d1f;
   --text-soft:#3a3a3c;
   --muted:#6e6e73;
@@ -139,6 +150,7 @@ const std::string& webui_index_html() {
   --tok-del:#a82820;
   --tok-del-bg:rgba(255,59,48,.10);
   --composer-bg:rgba(255,255,255,.86);
+  --composer-focus-bg:rgba(255,255,255,.98);
   --composer-fade:linear-gradient(to top,rgba(245,245,247,.96) 55%,rgba(245,245,247,0));
   --shadow-sm:0 1px 2px rgba(0,0,0,.06);
   --shadow-md:0 10px 30px rgba(0,0,0,.08),0 1px 4px rgba(0,0,0,.05);
@@ -212,6 +224,8 @@ button,select,input,textarea{
 }
 input[type="checkbox"]{padding:0;width:15px;height:15px;border-radius:4px;accent-color:var(--accent);flex-shrink:0;cursor:pointer;vertical-align:middle}
 button{cursor:pointer;white-space:nowrap;font-weight:500;font-size:12.5px}
+button:focus{outline:none}
+button:focus-visible{outline:1.5px solid var(--focus-outline);outline-offset:2px}
 button:hover{background:var(--panel2-hover);border-color:var(--border-strong)}
 button:active{transform:scale(.98)}
 button.primary{
@@ -221,8 +235,9 @@ button.primary{
 }
 button.primary:hover{filter:brightness(1.08);border-color:rgba(255,255,255,.2)}
 button.active-tab{
-  background:var(--accent-soft);color:var(--accent);
-  border-color:rgba(10,132,255,.32);
+  background:var(--select-bg);color:var(--text);
+  border-color:var(--select-border);
+  box-shadow:var(--inset-hi);
 }
 button.danger{border-color:rgba(255,69,58,.32);color:var(--danger);background:var(--danger-soft)}
 button.danger:hover{border-color:var(--danger)}
@@ -234,7 +249,7 @@ header .controls button{
   padding:5px 9px;border-radius:8px;font-size:12.5px;
 }
 header .controls button:hover{background:var(--panel2-hover);color:var(--text)}
-header .controls button.active-tab{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+header .controls button.active-tab{background:var(--select-bg);color:var(--text);border-color:var(--border-strong);box-shadow:var(--inset-hi)}
 #toggleSidebarBtn{
   width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;
   background:transparent;border-color:transparent;color:var(--muted);border-radius:7px;font-size:15px;
@@ -251,6 +266,7 @@ header .controls button.active-tab{background:var(--accent-soft);color:var(--acc
   box-shadow:var(--shadow-sm);
 }
 #modelSelect:hover{background-color:var(--panel2-hover);border-color:var(--border-strong)}
+#modelSelect:focus{background-color:var(--focus-bg);border-color:var(--focus-border);box-shadow:var(--inset-hi),var(--shadow-sm)}
 
 select{
   -webkit-appearance:none;appearance:none;
@@ -261,9 +277,12 @@ select{
   background-size:12px 12px;
 }
 select:focus,input:focus,textarea:focus{
-  outline:none;border-color:var(--accent);
-  box-shadow:0 0 0 2.5px var(--accent-ring);
+  outline:none;border-color:var(--focus-border);
+  background-color:var(--focus-bg);
+  box-shadow:var(--inset-hi);
 }
+input[type="checkbox"]:focus{background-color:transparent;border-color:var(--border);box-shadow:none}
+input[type="checkbox"]:focus-visible{outline:1.5px solid var(--focus-outline);outline-offset:2px}
 input.input-warn{
   border-color:var(--warn);
   box-shadow:0 0 0 1.5px var(--warn-soft);
@@ -307,7 +326,7 @@ input.input-warn:focus{
 }
 )HTML";
     s += R"HTML(#threadSearch::placeholder{color:var(--muted)}
-#threadSearch:focus{background:var(--panel2-hover);border-color:var(--accent)}
+#threadSearch:focus{background-color:var(--focus-bg);border-color:var(--focus-border);box-shadow:var(--inset-hi)}
 .sidebar-section-label{
   font-size:10.5px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;
   color:var(--muted);padding:4px 8px 0;
@@ -509,7 +528,7 @@ details.think{
 details.think summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none;list-style:none;outline:none}
 details.think summary::-webkit-details-marker{display:none}
 details.think summary:hover{color:var(--text)}
-details.think summary:focus-visible{outline:2px solid var(--accent-ring);outline-offset:2px;border-radius:4px}
+details.think summary:focus-visible{outline:1.5px solid var(--focus-outline);outline-offset:2px;border-radius:4px}
 .think-sum-head{display:flex;align-items:center;gap:6px}
 .think-sum-head::before{content:"\25B8";display:inline-block;font-size:11px;width:10px;transition:transform .14s ease}
 details.think[open] .think-sum-head::before{transform:rotate(90deg)}
@@ -615,18 +634,19 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
   backdrop-filter:blur(28px) saturate(180%);
   -webkit-backdrop-filter:blur(28px) saturate(180%);
   box-shadow:var(--shadow-md),var(--inset-hi);
-  transition:border-color .16s ease,box-shadow .16s ease;
+  transition:background .16s ease,border-color .16s ease,box-shadow .16s ease;
 }
 .composer-box:focus-within{
-  border-color:rgba(10,132,255,.55);
-  box-shadow:var(--shadow-md),0 0 0 2.5px var(--accent-ring),var(--inset-hi);
+  border-color:var(--focus-border);
+  background:var(--composer-focus-bg);
+  box-shadow:var(--shadow-md),var(--inset-hi);
 }
 .composer-box textarea{
   flex:1;border:none;background:transparent;outline:none;box-shadow:none;
   resize:none;padding:6px 4px;line-height:22px;min-height:34px;max-height:180px;overflow-y:auto;
   font-size:14px;
 }
-.composer-box textarea:focus{box-shadow:none;border:none}
+.composer-box textarea:focus{background-color:transparent;box-shadow:none;border:none}
 .composer-box textarea::placeholder{color:var(--muted)}
 .icon-btn{
 )HTML";
@@ -684,7 +704,7 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
   cursor:pointer;list-style:none;outline:none;display:flex;align-items:center;justify-content:space-between;
   gap:8px;font-size:12px;font-weight:500;color:var(--text-soft);user-select:none;
 }
-.msg.system-summary details.sys-sum-det summary:focus-visible{outline:2px solid var(--accent-ring);outline-offset:2px;border-radius:6px}
+.msg.system-summary details.sys-sum-det summary:focus-visible{outline:1.5px solid var(--focus-outline);outline-offset:2px;border-radius:6px}
 .msg.system-summary details.sys-sum-det summary::-webkit-details-marker{display:none}
 .sys-sum-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
 .sys-sum-badge{
@@ -759,7 +779,7 @@ details.think pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;fo
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:6px;
 }
 .ws-file-btn:hover{background:var(--panel2-hover);color:var(--text);border-color:transparent}
-.ws-file-btn.active{background:var(--accent-soft);color:var(--accent);border-color:rgba(10,132,255,.28)}
+.ws-file-btn.active{background:var(--select-bg);color:var(--text);border-color:var(--border-strong);box-shadow:var(--inset-hi)}
 .ws-kind-tag{
   width:38px;height:18px;padding:0;display:inline-flex;align-items:center;justify-content:center;
   font-size:9.5px;font-weight:600;border-radius:5px;line-height:1;
@@ -903,15 +923,15 @@ svg.spark{
 .input-row{display:flex;align-items:stretch;gap:8px;min-width:0;width:100%;margin-bottom:12px;flex-shrink:0}
 .input-row > input{flex:1;min-width:0;height:36px;padding:0 12px;font-size:13px;border-radius:9px}
 .input-row > button{flex-shrink:0;height:36px;padding:0 14px;min-width:98px;font-size:12.5px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center}
-.model-input-bar{display:flex;align-items:center;gap:10px;height:50px;padding:0 14px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);width:100%;min-width:0;margin-bottom:12px;transition:border-color .15s,box-shadow .15s}
-.model-input-bar:focus-within{border-color:var(--accent);box-shadow:0 0 0 2.5px var(--accent-ring)}
+.model-input-bar{display:flex;align-items:center;gap:10px;height:50px;padding:0 14px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);width:100%;min-width:0;margin-bottom:12px;transition:background-color .15s,border-color .15s,box-shadow .15s}
+.model-input-bar:focus-within{border-color:var(--focus-border);background-color:var(--focus-bg);box-shadow:var(--inset-hi)}
 .model-input-bar > input{flex:1;min-width:0;height:32px;padding:0 2px;border:none;background:transparent;box-shadow:none;font-size:13px;border-radius:0}
-.model-input-bar > input:focus{border:none;box-shadow:none;outline:none}
-.model-search-bar{display:flex;align-items:center;gap:8px;height:38px;padding:0 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);width:100%;min-width:0;margin-bottom:10px;flex-shrink:0;transition:border-color .15s,box-shadow .15s}
-.model-search-bar:focus-within{border-color:var(--accent);box-shadow:0 0 0 2.5px var(--accent-ring)}
+.model-input-bar > input:focus{background-color:transparent;border:none;box-shadow:none;outline:none}
+.model-search-bar{display:flex;align-items:center;gap:8px;height:38px;padding:0 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);width:100%;min-width:0;margin-bottom:10px;flex-shrink:0;transition:background-color .15s,border-color .15s,box-shadow .15s}
+.model-search-bar:focus-within{border-color:var(--focus-border);background-color:var(--focus-bg);box-shadow:var(--inset-hi)}
 .model-search-bar svg{width:15px;height:15px;color:var(--muted);flex-shrink:0}
 .model-search-bar > input{flex:1;min-width:0;height:34px;padding:0;border:none;background:transparent;box-shadow:none;font-size:13px;border-radius:0}
-.model-search-bar > input:focus{border:none;box-shadow:none;outline:none}
+.model-search-bar > input:focus{background-color:transparent;border:none;box-shadow:none;outline:none}
 .model-list-box{border:1px solid var(--border);border-radius:12px;background:var(--panel2);overflow-y:auto;overflow-x:hidden;scrollbar-width:none;width:100%}
 .model-list-box::-webkit-scrollbar{width:0;height:0;display:none}
 #wizRecList.model-list-box{max-height:250px}
@@ -925,7 +945,7 @@ svg.spark{
 #wizLocalModelsList .model-row,#localModelsList .model-row{height:46px;padding:0 14px}
 .model-row:last-child{border-bottom:none}
 .model-row:hover{background:var(--panel2-hover)}
-.model-row.selected{background:var(--accent-soft)}
+.model-row.selected{background:var(--select-bg)}
 .model-row-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .model-row-title{font-size:13px;font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .model-row-desc{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -969,7 +989,7 @@ svg.spark{
 /* Tool Cards inside Chat */
 details.tool-card{margin:6px 0 8px;padding:8px 11px;border-radius:11px;background:var(--panel2);border:1px solid var(--border)}
 details.tool-card summary{cursor:pointer;font-size:12px;font-weight:500;display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;outline:none}
-details.tool-card summary:focus-visible{outline:2px solid var(--accent-ring);outline-offset:2px;border-radius:6px}
+details.tool-card summary:focus-visible{outline:1.5px solid var(--focus-outline);outline-offset:2px;border-radius:6px}
 )HTML";
     s += R"HTML(details.tool-card summary::-webkit-details-marker{display:none}
 details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;background:var(--code);overflow-x:auto;font:12px/1.48 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:280px;overflow-y:auto}
@@ -1021,7 +1041,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   background:var(--panel2);margin-bottom:8px;flex-wrap:nowrap;
 }
 .remote-card:last-child{margin-bottom:0}
-.remote-card.active{border-color:var(--accent);background:var(--accent-soft)}
+.remote-card.active{border-color:var(--select-border);background:var(--select-bg);box-shadow:var(--inset-hi)}
 .remote-card-main{flex:1;min-width:0;overflow:hidden}
 .remote-card-title{font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;min-width:0}
 .remote-card-sub{font-size:11.5px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1223,15 +1243,27 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       <div class="card">
         <h3>Controls</h3>
         <div style="display:grid;gap:9px">
-          <label style="font-size:11.5px;color:var(--muted)">Thinking Budget
-            <select id="thinkBudget" style="width:100%;margin-top:4px">
-              <option value="-1">Auto (Within Max Tok)</option>
-              <option value="0">Off (No-Think / Fastest)</option>
-              <option value="256">256 tokens (Quick)</option>
-              <option value="1024">1024 tokens (Balanced)</option>
-              <option value="4096">4096 tokens (Deep)</option>
-            </select>
-          </label>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px">
+            <label style="font-size:11.5px;color:var(--muted);min-width:0">Thinking Budget
+              <select id="thinkBudget" style="width:100%;min-width:0;margin-top:4px">
+                <option value="-1">Auto (Within Max Tok)</option>
+                <option value="0">Off (No-Think / Fastest)</option>
+                <option value="256">256 tokens (Quick)</option>
+                <option value="1024">1024 tokens (Balanced)</option>
+                <option value="4096">4096 tokens (Deep)</option>
+              </select>
+            </label>
+            <label style="font-size:11.5px;color:var(--muted);min-width:0">Answer Room
+              <select id="answerRoom" style="width:100%;min-width:0;margin-top:4px" title="Reserve tokens for the final answer before closing &lt;think&gt;">
+                <option value="auto" selected>Auto (25% Reserve)</option>
+                <option value="256">256 tokens</option>
+                <option value="512">512 tokens</option>
+                <option value="1024">1024 tokens</option>
+                <option value="2048">2048 tokens</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+          </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
             <label style="font-size:11px;color:var(--muted)">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.7" style="width:100%;margin-top:4px;padding:5px 7px"></label>
             <label style="font-size:11px;color:var(--muted)">Max Tok <input id="maxTokInput" type="number" min="16" max="32768" step="64" value="4096" style="width:100%;margin-top:4px;padding:5px 7px"></label>
@@ -1266,13 +1298,24 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                 </select>
               </label>
             </div>
-            <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Quant
-              <select id="kvVirtualQuantSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
-                <option value="hq4_0">HQ4_0</option>
-                <option value="q8_0">Q8_0</option>
-                <option value="asym">Asym Q8/Q4</option>
-              </select>
-            </label>
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px">
+              <label id="vkvQuantWrap" style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Quant
+                <select id="kvVirtualQuantSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="hq4_0">HQ4_0</option>
+                  <option value="q8_0">Q8_0</option>
+                  <option value="asym">Asym Q8/Q4</option>
+                </select>
+              </label>
+              <label id="nParallelWrap" style="font-size:11px;color:var(--muted);min-width:0">Concurrent Slots
+                <select id="nParallelSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                  <option value="0">Auto</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="4">4</option>
+                  <option value="8">8</option>
+                </select>
+              </label>
+            </div>
             <div id="vkvDirWrap" style="display:grid;gap:6px;min-width:0">
               <label style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Storage
                 <select id="kvVirtualDirSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
@@ -1425,7 +1468,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
 .vol-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:0 0 12px;align-items:stretch;width:100%}
 .vol-card{padding:11px 12px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);cursor:pointer;text-align:left;white-space:normal;min-width:0;width:100%;overflow:hidden;display:flex;flex-direction:column;gap:4px;transition:border-color .15s,background .15s}
 .vol-card:hover{border-color:var(--border-strong);background:var(--panel2-hover)}
-.vol-card.selected{border-color:var(--accent);background:var(--accent-soft)}
+.vol-card.selected{border-color:var(--select-border);background:var(--select-bg);box-shadow:var(--inset-hi)}
 .vol-head{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;min-width:0;font-weight:600;font-size:13px;color:var(--text)}
 .vol-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .vol-head .tool-where{flex-shrink:0;min-width:62px;text-align:center}
@@ -4391,7 +4434,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     const tb = parseInt($('thinkBudget').value, 10);
     if (!Number.isNaN(tb) && tb >= 0) payload.reasoning_budget_tokens = tb;
-    if (tb !== 0) payload.answer_room = true;
+    const arVal = $('answerRoom') ? $('answerRoom').value : 'auto';
+    if (tb !== 0) {
+      if (arVal === 'off') {
+        payload.answer_room = false;
+      } else if (arVal === 'auto') {
+        payload.answer_room = true;
+      } else {
+        const arTok = parseInt(arVal, 10);
+        if (!Number.isNaN(arTok) && arTok > 0) {
+          payload.answer_room = true;
+          payload.answer_room_tokens = arTok;
+        }
+      }
+    }
     if (toolsPayload && Array.isArray(toolsPayload.tools) && toolsPayload.tools.length) {
       payload.tools = toolsPayload.tools;
       payload.tool_choice = toolsPayload.tool_choice || 'auto';
@@ -4846,7 +4902,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           if ((repPenUserEdited && Number.isFinite(rp) && rp >= 1.0) || (Number.isFinite(rp) && rp > 1.0)) runPayload.repeat_penalty = rp;
           if ((presPenUserEdited && Number.isFinite(pp) && pp >= 0.0) || (Number.isFinite(pp) && pp > 0.0)) runPayload.presence_penalty = pp;
           if (!Number.isNaN(tb) && tb >= 0) runPayload.reasoning_budget_tokens = tb;
-          if (tb !== 0) runPayload.answer_room = true;
+          const arVal = $('answerRoom') ? $('answerRoom').value : 'auto';
+          if (tb !== 0) {
+            if (arVal === 'off') {
+              runPayload.answer_room = false;
+            } else if (arVal === 'auto') {
+              runPayload.answer_room = true;
+            } else {
+              const arTok = parseInt(arVal, 10);
+              if (!Number.isNaN(arTok) && arTok > 0) {
+                runPayload.answer_room = true;
+                runPayload.answer_room_tokens = arTok;
+              }
+            }
+          }
           if ($('autoCompactChk') && $('autoCompactChk').checked) {
             runPayload.x_auto_compact = true;
             runPayload.x_compaction_reasoning_effort = $('compactEffortSel') ? $('compactEffortSel').value : 'off';
@@ -5109,6 +5178,16 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
     updateCtxHint();
   };
+  if ($('answerRoom')) {
+    $('answerRoom').onchange = () => {
+      const arTok = parseInt($('answerRoom').value, 10);
+      const mv = parseInt($('maxTokInput').value, 10);
+      if (!Number.isNaN(arTok) && arTok > 0 && (!Number.isFinite(mv) || mv <= arTok)) {
+        $('maxTokInput').value = String(Math.min(32768, arTok + 1024));
+      }
+      updateCtxHint();
+    };
+  }
   $('tempInput').addEventListener('input', () => { tempUserEdited = true; });
   $('tempInput').addEventListener('change', () => { tempUserEdited = true; });
   $('repPenInput').addEventListener('input', () => { repPenUserEdited = true; });
@@ -6932,7 +7011,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '' };
+  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '', n_parallel: 0 };
 
   function syncVkvQuantVisibility() {
     const wrap = $('vkvQuantWrap');
@@ -7009,15 +7088,18 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const ctxSel = $('ctxSizeSelect');
     const vkvSel = $('kvVirtualSelect');
     const qSel = $('kvVirtualQuantSelect');
+    const npSel = $('nParallelSelect');
     if (!btn || !ctxSel || !vkvSel || !qSel) return;
     const ctxVal = parseInt(ctxSel.value || '0', 10) || 0;
     const modeVal = vkvSel.value || 'auto';
     const quantVal = qSel.value || 'hq4_0';
     const dirVal = currentVkvDirValue();
+    const npVal = npSel ? (parseInt(npSel.value || '0', 10) || 0) : 0;
     const dirty = (ctxVal !== savedEngineCfg.context_size) ||
                   (modeVal !== savedEngineCfg.kv_virtual_mode) ||
                   (modeVal !== 'off' && quantVal !== savedEngineCfg.kv_virtual_quant) ||
-                  (modeVal !== 'off' && dirVal !== savedEngineCfg.kv_virtual_dir);
+                  (modeVal !== 'off' && dirVal !== savedEngineCfg.kv_virtual_dir) ||
+                  (npVal !== savedEngineCfg.n_parallel);
     btn.style.display = dirty ? 'block' : 'none';
   }
 
@@ -7041,9 +7123,10 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const qSel = $('kvVirtualQuantSelect');
     const dirSel = $('kvVirtualDirSelect');
     const dirInp = $('kvVirtualDirInput');
+    const npSel = $('nParallelSelect');
     if (!ctxSel || !vkvSel || !qSel) return;
     if (!force && (document.activeElement === ctxSel || document.activeElement === vkvSel || document.activeElement === qSel ||
-                   document.activeElement === dirSel || document.activeElement === dirInp)) {
+                   document.activeElement === dirSel || document.activeElement === dirInp || document.activeElement === npSel)) {
       return;
     }
     try {
@@ -7054,11 +7137,22 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const modeStr = (cfg.kv_virtual_mode === 'on' || cfg.kv_virtual_mode === 'off') ? cfg.kv_virtual_mode : 'auto';
       const quantStr = (cfg.kv_virtual_quant === 'q8_0' || cfg.kv_virtual_quant === 'asym') ? cfg.kv_virtual_quant : 'hq4_0';
       const dirStr = String(cfg.kv_virtual_dir || '').trim();
-      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr };
+      const npNum = Number(cfg.n_parallel || 0);
+      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr, n_parallel: npNum };
       ensureCtxOption(ctxNum);
       ctxSel.value = String(ctxNum);
       vkvSel.value = modeStr;
       qSel.value = quantStr;
+      if (npSel) {
+        const npStr = String(npNum);
+        if (!Array.from(npSel.options).some(o => o.value === npStr) && npNum > 0) {
+          const opt = document.createElement('option');
+          opt.value = npStr;
+          opt.textContent = npStr;
+          npSel.appendChild(opt);
+        }
+        npSel.value = npStr;
+      }
       populateVkvDirOptions(cfg.volumes || [], dirStr, String(cfg.kv_virtual_dir_effective || ''));
       syncVkvDirInputVisibility();
       telemetryVkvEnabled = !!cfg.vkv_enabled;
@@ -7080,6 +7174,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     syncEngineCfgDirty();
   });
   if ($('kvVirtualDirInput')) $('kvVirtualDirInput').addEventListener('input', syncEngineCfgDirty);
+  if ($('nParallelSelect')) $('nParallelSelect').addEventListener('change', syncEngineCfgDirty);
   if ($('applyEngineCfgBtn')) {
     $('applyEngineCfgBtn').onclick = async () => {
       const btn = $('applyEngineCfgBtn');
@@ -7088,6 +7183,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const modeVal = ($('kvVirtualSelect') && $('kvVirtualSelect').value) || 'auto';
       const quantVal = ($('kvVirtualQuantSelect') && $('kvVirtualQuantSelect').value) || 'hq4_0';
       const dirVal = currentVkvDirValue();
+      const npVal = parseInt(($('nParallelSelect') && $('nParallelSelect').value) || '0', 10) || 0;
       btn.disabled = true;
       btn.textContent = 'Applying…';
       if (st) { st.style.display = 'block'; st.style.color = 'var(--muted)'; st.textContent = modelSelect.value ? 'Reloading model…' : 'Saving…'; }
@@ -7100,6 +7196,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             kv_virtual_mode: modeVal,
             kv_virtual_quant: quantVal,
             kv_virtual_dir: dirVal,
+            n_parallel: npVal,
             reload: !!modelSelect.value,
             model: modelSelect.value || ''
           })
@@ -7113,7 +7210,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
           showToast('Engine config error: ' + msg, 'err');
         } else {
           const appliedDir = (data && typeof data.kv_virtual_dir === 'string') ? data.kv_virtual_dir : dirVal;
-          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir };
+          const appliedNp = (data && typeof data.n_parallel === 'number') ? data.n_parallel : npVal;
+          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir, n_parallel: appliedNp };
           telemetryCtx = Number((data && data.active_n_ctx) || ctxVal || telemetryCtx || 0);
           telemetryVkvEnabled = !!(data && data.vkv_enabled);
           syncEngineCfgDirty();
