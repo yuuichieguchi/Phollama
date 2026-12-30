@@ -2,6 +2,27 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.6] - 2026-12-30
+
+Phollama `v0.19.6` extends **NVMe-VKV asynchronous decode prefetch** to multi-sequence execution (`--parallel 2..16`), unifies VKV session ownership and lifecycle management, wires **Concurrent Slots** parity across Engine/API, Desktop App, Web UI, and CLI/TUI, aligns CUDA multi-slice FlashAttention Stream-K blocks and forward `ssm_conv` tree-verification tap order, and enables **Auto Answer Room** by default.
+
+### Fixes & Improvements
+
+- **Multi-Sequence NVMe-VKV Asynchronous Decode Prefetch & Concurrent Slots Parity (`include/phollama/vkv_decode_scheduler.hpp`, `include/phollama/nvme_kv_store.hpp`, `src/nvme_kv_store.cpp`, `src/llama_engine.cpp`, `src/safetensors_gguf.cpp`, `src/server.cpp`, `src/webui.cpp`, `src/tui.cpp`, `patches/llama.cpp-mlx-native.patch`)**:
+  - Unified VKV sequence ownership under `VkvSessionManager` with RAII `VkvSnapshotHandle` lifetime management, header-only two-pass `VkvDecodeScheduler` decode phasing (eliminating idle-slot pollution and zero-overlap stalls), disjoint per-sequence Region A slabs, persistent thread-local sliding-window Linux `io_uring` (`QD=64`) with safe submit/error handling, batched `score_qsa_index_multi_layer`, and bounded `VkvWorkerPool` scaling while preserving the macOS `batch=1` GCD `QOS_CLASS_USER_INITIATED` fast path.
+  - Added full Concurrent Slots (`--parallel` / `n_parallel`, up to 8 slots in Web UI/TUI) parity including dynamic UMA KV reservation, multi-slot `HybridRadix` scaling, KV Cache HUD control consolidation, and `v_trans` / `n_ubatch > 1024` / `seq_keep` / `seq_rm(-1)` / `state_read_meta(-1)` safety fixes.
+  - Verified on GCP `g2-standard-32` (`NVIDIA L4 24 GiB + 375 GB Local NVMe`, `O_DIRECT` + `io_uring QD=64`, `UD-Q2_K_XL`): `248.3K x 4` (`993K` independent context, `j=1.0`, `4/4` CoW hits) improved Turn 1 from `30.80` to `72.78 tok/s` (`2.36x`, client `89.88 tok/s`, p95 `141.50 -> 49.91 ms`, `-64.7%`) and Turn 2 from `31.12` to `70.20 tok/s` (`2.26x`, client `91.16 tok/s`, p95 `147.86 -> 52.41 ms`, `>80 ms = 0`), with `64/64` passkeys, `leaked = 0`, `371.88 MiB` GPU KV, and `Swap +0.0 MiB`; `248.3K x 2` (`j=1.0`) improved `1.95x` to `2.04x` (`53.25 / 57.05 tok/s`, `32/32` passkeys).
+  - Verified zero regression on GCP `g2-standard-16` same-VM head-to-head vs `v0.19.5` (`26b0cd8`): beat `v0.19.5` on `7/7` turns (`+1.1%` to `+10.6%` server `tok/s`, `avg_bg_ms` `-16.6%` to `-19.1%`, `avg_wait_ms` `-91.6%` to `-92.1%`).
+  - Verified on Apple M1 Pro 32GB `PhollamaDesktop.app` (`serve --desktop`): `40.8K / 41.0K` `batch=1` `+22.6% / +26.9%` (`26.19 / 27.70 tok/s`), `24.1K x 2` `batch=2` `+27.4% / +41.2%` (`41.47 / 43.03 tok/s`), `16.0K x 4` `batch=4` `+15.3% / +17.3%` (`44.27 / 43.25 tok/s`), and symmetric `41K` ABBA parity vs `main` (`80773de`), with `Swap +0.0 MiB`.
+  - Synced `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md` (Section 8), and `docs/{en,ja,zh-CN}/{model-settings,usage}.md`.
+- **CUDA Multi-Slice Tree Verification & Forward `ssm_conv` Tap Alignment (`patches/llama.cpp-mlx-native.patch`, `tests/test_all.cpp`, `tests/test_nvme_vkv_main.cpp`)**:
+  - Aligned CUDA FlashAttention Stream-K block counts to `Q->ne[3]` so no block crosses sequence boundaries, achieving bit-for-bit `0 ULP` Horton-Strahler slice-invariance on NVIDIA L4 (`[GpuFlashAttnKvRowsSliceInvarianceParity] max_perm_diff=0`, `[Qwen4ExpVerifyTreeParity] min_cos=1, max_logit_diff=0`).
+  - Unified tree `ggml_ssm_conv_ext` forward tap accumulation order across CUDA, Metal, and CPU, guarded tree conv fusion and per-node QSA row selection, and replaced standalone dummy model checks with production `VkvSessionManager` + `VkvDecodeScheduler` tests (`B=1..8`).
+- **Default Auto Answer Room, Hybrid Radix Protection & Web UI Polish (`src/llama_engine.cpp`, `src/server.cpp`, `src/webui.cpp`, `src/chat.cpp`, `src/fusion.cpp`, `src/main.cpp`)**:
+  - Enabled Auto Answer Room (`25%` thinking budget reserve) by default across Engine, API, Desktop App, Web UI, and CLI (`--no-answer-room` to opt out).
+  - Deduplicated redundant post-`<think>` `HybridRadix` snapshots and protected queued sibling prefixes from eviction.
+  - Hydrated existing sessions on Web UI startup, replaced neon blue focus and selection rings with neutral monochrome borders, and added `v0.19.6` batch=4 Web UI demo video scripts (`scripts/demo/config-qwen4-vkv-batch4-l4.json`).
+
 ## [0.19.5] - 2026-12-28
 
 Phollama `v0.19.5` adds **NVMe-VKV asynchronous decode prefetch** with GPU compute overlap and batched H2D uploads, hiding the 4-token decode refresh latency spike while preserving constant `O(1)` GPU KV VRAM (`100.94 MiB`), `Swap +0`, and 100% passkey recall.
