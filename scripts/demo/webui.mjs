@@ -1309,6 +1309,65 @@ async function stopProcess(proc, label) {
   await once(proc, 'close').catch(() => {});
 }
 
+async function refreshColdGgufInodes(modelPaths) {
+  if (process.platform !== 'darwin' || !Array.isArray(modelPaths) || !modelPaths.length) return;
+  const dir = path.dirname(path.resolve(String(modelPaths[0])));
+  if (!fs.existsSync(dir)) return;
+  const files = fs.readdirSync(dir)
+    .filter((name) => name.endsWith('.gguf'))
+    .sort()
+    .map((name) => path.join(dir, name));
+  if (!files.length) return;
+  let maxFileBytes = 0;
+  for (const fp of files) {
+    try {
+      const sz = fs.statSync(fp).size;
+      if (sz > maxFileBytes) maxFileBytes = sz;
+    } catch {}
+  }
+  const st = fs.statfsSync(dir);
+  const freeBytes = Number(st.bavail) * Number(st.bsize);
+  const neededBytes = maxFileBytes + 4 * 1024 ** 3;
+  if (freeBytes < neededBytes) {
+    throw new Error(
+      `Insufficient free space in ${dir} for cold NVMe inode refresh: ${(freeBytes / 1024 ** 3).toFixed(1)} GiB free, need ${(neededBytes / 1024 ** 3).toFixed(1)} GiB.`,
+    );
+  }
+  const py = [
+    'import fcntl, os, sys',
+    'F_NOCACHE = 48',
+    'CHUNK = 4 * 1024 * 1024',
+    'for p in sys.argv[1:]:',
+    '    tmp = p + ".cold"',
+    '    if os.path.exists(tmp): os.unlink(tmp)',
+    '    old_ino = os.stat(p).st_ino',
+    '    sfd = os.open(p, os.O_RDONLY)',
+    '    dfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)',
+    '    total = 0',
+    '    try:',
+    '        fcntl.fcntl(sfd, F_NOCACHE, 1)',
+    '        fcntl.fcntl(dfd, F_NOCACHE, 1)',
+    '        while True:',
+    '            buf = os.read(sfd, CHUNK)',
+    '            if not buf: break',
+    '            mv = memoryview(buf)',
+    '            while mv:',
+    '                n = os.write(dfd, mv)',
+    '                mv = mv[n:]',
+    '            total += len(buf)',
+    '        os.fsync(dfd)',
+    '    finally:',
+    '        os.close(sfd)',
+    '        os.close(dfd)',
+    '    os.unlink(p)',
+    '    os.rename(tmp, p)',
+    '    print(f"[demo:cold] {os.path.basename(p)} ({total / (1024**3):.2f} GiB, ino {old_ino} -> {os.stat(p).st_ino})", flush=True)',
+  ].join('\n');
+  console.log(`[demo:cold] Refreshing ${files.length} GGUF shard(s) in ${dir} with F_NOCACHE=1...`);
+  const { stdout } = await execFileAsync('python3', ['-c', py, ...files], { timeout: 600_000 });
+  if (stdout && stdout.trim()) console.log(stdout.trim());
+}
+
 async function recordWebuiSession({
   cfg,
   binPath,
@@ -1327,6 +1386,7 @@ async function recordWebuiSession({
   viewportScale = VIEWPORT_SCALE,
   hideSidebar = false,
   disableTools = false,
+  isolateServerHome = false,
   writeOutput = true,
 }) {
   const chromeBin = resolveChromeBinary();
@@ -1374,13 +1434,27 @@ async function recordWebuiSession({
   };
 
   let serverProc = null;
+  let isolatedHome = '';
   if (externalUrl) {
     console.log(`[demo:webui] Connecting to existing server at ${baseUrl}...`);
   } else {
-    console.log(`[demo:webui] Starting server on port ${port}...`);
-    serverProc = spawn(binPath, ['serve', ...resolvedModelPaths, ...serveCmd], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const spawnOpts = { stdio: ['ignore', 'pipe', 'pipe'] };
+    if (isolateServerHome || webuiCfg.isolateServerHome) {
+      isolatedHome = fs.mkdtempSync(path.join('/tmp', 'phollama-webui-home-'));
+      const isolatedTmp = path.join(isolatedHome, 'tmp');
+      fs.mkdirSync(isolatedTmp, { recursive: true });
+      fs.mkdirSync(path.join(isolatedHome, '.phollama'), { recursive: true });
+      spawnOpts.env = {
+        ...process.env,
+        HOME: isolatedHome,
+        TMPDIR: isolatedTmp,
+        PHOLLAMA_CONFIG_PATH: path.join(isolatedHome, '.phollama', 'config.json'),
+      };
+      console.log(`[demo:webui] Starting server on port ${port} (isolated HOME=${isolatedHome})...`);
+    } else {
+      console.log(`[demo:webui] Starting server on port ${port}...`);
+    }
+    serverProc = spawn(binPath, ['serve', ...resolvedModelPaths, ...serveCmd], spawnOpts);
     serverProc.stdout.setEncoding('utf8').on('data', pushLog);
     serverProc.stderr.setEncoding('utf8').on('data', pushLog);
   }
@@ -1569,6 +1643,8 @@ async function recordWebuiSession({
     const telemetryState = {
       live_tps: 0,
       last_decode_tps: 0,
+      live_ssd_mbps: 0,
+      peak_ssd_mbps: 0,
       phase: 'idle',
       version: version || readRepoVersion(),
       total_requests: 0,
@@ -1581,6 +1657,7 @@ async function recordWebuiSession({
       vkv_gpu_mib: 0,
       vkv_nvme_mib: 0,
       vkv_cold_blocks: 0,
+      _active_ssd_samples: null,
     };
 
     telemetryActive = true;
@@ -1598,11 +1675,19 @@ async function recordWebuiSession({
           const curTps = Number(slot0.current_tok_per_sec || 0);
           const lastTps = Number(eng.last_decode_tps || 0);
           const live = rawPhase === 'decode' && curTps > 0 ? curTps : (lastTps > 0 ? lastTps : curTps);
+          const ssdMbps = Number(sysM.disk_read_mb_per_sec || 0);
           const physGib = Number(sysM.phys_footprint_bytes || 0) / (1024 ** 3);
           const rssGib = Number(sysM.rss_bytes || 0) / (1024 ** 3);
           const memGib = physGib > 0 ? physGib : rssGib;
           telemetryState.live_tps = Number(live.toFixed(2));
           telemetryState.last_decode_tps = Number(lastTps.toFixed(2));
+          telemetryState.live_ssd_mbps = Number(ssdMbps.toFixed(1));
+          if (telemetryState.live_ssd_mbps > telemetryState.peak_ssd_mbps) {
+            telemetryState.peak_ssd_mbps = telemetryState.live_ssd_mbps;
+          }
+          if (rawPhase === 'decode' && ssdMbps > 1.0 && Array.isArray(telemetryState._active_ssd_samples)) {
+            telemetryState._active_ssd_samples.push(ssdMbps);
+          }
           telemetryState.phase = phase;
           telemetryState.version = version || String(data.version || telemetryState.version);
           telemetryState.total_requests = Number(eng.total_requests || 0);
@@ -1632,12 +1717,13 @@ async function recordWebuiSession({
         const startLoop = performance.now();
         const tMs = Math.max(0, Math.round(startLoop - t0));
         const liveTps = telemetryState.live_tps;
+        const liveSsdMbps = telemetryState.live_ssd_mbps;
         const phase = telemetryState.phase;
         try {
           const shot = await cdp.call('Page.captureScreenshot', { format: 'jpeg', quality: 95 });
           const fileName = `frame_${String(idx).padStart(5, '0')}.jpg`;
           fs.writeFileSync(path.join(framesDir, fileName), Buffer.from(shot.data, 'base64'));
-          frames.push({ t_ms: tMs, file: fileName, live_tps: liveTps, phase });
+          frames.push({ t_ms: tMs, file: fileName, live_tps: liveTps, live_ssd_mbps: liveSsdMbps, phase });
           idx += 1;
         } catch (err) {
           if (captureActive) throw err;
@@ -1651,7 +1737,7 @@ async function recordWebuiSession({
     // 1. Hold initial ready Web UI
     await sleep(800);
 
-    // 2. Set Thinking Budget (Quick = 256)
+    // 2. Set Thinking Budget (and optional temperature / maxTokens)
     const turns = [];
     const events = {};
     events.think_budget_ms = Math.round(performance.now() - t0);
@@ -1660,8 +1746,20 @@ async function recordWebuiSession({
         cdp,
         `(() => {
           const sel = document.getElementById('thinkBudget');
-          sel.value = ${JSON.stringify(thinkBudget)};
-          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          if (sel) {
+            sel.value = ${JSON.stringify(thinkBudget)};
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const ti = document.getElementById('tempInput');
+          if (ti && ${JSON.stringify(cfgTemperature)} !== '') {
+            ti.value = ${JSON.stringify(cfgTemperature)};
+            ti.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const mi = document.getElementById('maxTokInput');
+          if (mi && ${JSON.stringify(cfgMaxTokens)} !== '') {
+            mi.value = ${JSON.stringify(cfgMaxTokens)};
+            mi.dispatchEvent(new Event('change', { bubbles: true }));
+          }
         })()`,
       );
     }
@@ -1722,6 +1820,8 @@ async function recordWebuiSession({
       const prevAccepted = telemetryState.total_accepted_draft_tokens;
       const prevAssistantCount = Number(await evalJs(cdp, `document.querySelectorAll('#messages .msg.assistant').length`) || 0);
       const submitMs = Math.round(performance.now() - t0);
+      const turnSsdSamples = [];
+      telemetryState._active_ssd_samples = turnSsdSamples;
 
       await evalJs(cdp, `document.getElementById('sendBtn').click()`);
 
@@ -1788,6 +1888,13 @@ async function recordWebuiSession({
       }
 
       const doneMs = Math.round(performance.now() - t0);
+      telemetryState._active_ssd_samples = null;
+      const avgDecodeSsdMbps = turnSsdSamples.length
+        ? Number((turnSsdSamples.reduce((a, b) => a + b, 0) / turnSsdSamples.length).toFixed(1))
+        : 0;
+      const peakDecodeSsdMbps = turnSsdSamples.length
+        ? Number(Math.max(...turnSsdSamples).toFixed(1))
+        : 0;
       // Let HUD pollTelemetry() refresh after completion
       await sleep(500);
 
@@ -1831,7 +1938,7 @@ async function recordWebuiSession({
       const decodeTps = telemetryState.last_decode_tps > 0 ? telemetryState.last_decode_tps : parsedUiTps;
 
       console.log(
-        `[demo:webui] Turn ${turnIdx + 1} done: decode ${decodeTps.toFixed(2)} tok/s (spec ${specPct.toFixed(1)}%, mem=${telemetryState.process_mem_gib.toFixed(2)} GiB, swap_delta=${telemetryState.swap_delta})`,
+        `[demo:webui] Turn ${turnIdx + 1} done: decode ${decodeTps.toFixed(2)} tok/s (spec ${specPct.toFixed(1)}%, ssd_avg=${avgDecodeSsdMbps.toFixed(1)} MB/s, ssd_peak=${peakDecodeSsdMbps.toFixed(1)} MB/s, mem=${telemetryState.process_mem_gib.toFixed(2)} GiB, swap_delta=${telemetryState.swap_delta})`,
       );
 
       turns.push({
@@ -1845,6 +1952,8 @@ async function recordWebuiSession({
         ai_start_pt: aiStartPt,
         ai_end_pt: turnInspect.ai_end_pt,
         decode_tps: decodeTps,
+        avg_decode_ssd_mbps: avgDecodeSsdMbps,
+        peak_decode_ssd_mbps: peakDecodeSsdMbps,
         spec_pct: specPct,
         drafted_tokens: draftedDelta,
         accepted_tokens: acceptedDelta,
@@ -1867,6 +1976,8 @@ async function recordWebuiSession({
 
     const tpsList = turns.map((t) => Number(t.decode_tps || 0)).filter((v) => v > 0);
     const avgTps = tpsList.length ? Number((tpsList.reduce((a, b) => a + b, 0) / tpsList.length).toFixed(2)) : 0;
+    const ssdList = turns.map((t) => Number(t.avg_decode_ssd_mbps || 0)).filter((v) => v > 0);
+    const avgSsdMbps = ssdList.length ? Number((ssdList.reduce((a, b) => a + b, 0) / ssdList.length).toFixed(1)) : 0;
     const totalDrafted = telemetryState.total_drafted_tokens;
     const totalAccepted = telemetryState.total_accepted_draft_tokens;
     const overallSpecPct = totalDrafted > 0 ? Number(((totalAccepted / totalDrafted) * 100).toFixed(1)) : 0;
@@ -1894,6 +2005,8 @@ async function recordWebuiSession({
         min_decode_tps: tpsList.length ? Math.min(...tpsList) : 0,
         max_decode_tps: tpsList.length ? Math.max(...tpsList) : 0,
         avg_decode_tps: avgTps,
+        avg_decode_ssd_mbps: avgSsdMbps,
+        peak_ssd_mbps: telemetryState.peak_ssd_mbps,
         overall_spec_pct: overallSpecPct,
         process_mem_gib: telemetryState.process_mem_gib,
         rss_gib: telemetryState.rss_gib,
@@ -1917,6 +2030,9 @@ async function recordWebuiSession({
     telemetryActive = false;
     if (chromeSession) chromeSession.cleanup();
     await stopProcess(serverProc, 'Phollama serve');
+    if (isolatedHome) {
+      try { fs.rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+    }
   }
 }
 
@@ -2541,6 +2657,7 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
       t_ms: Number(f.t_ms || 0),
       url: pathToFileURL(path.resolve(dir, f.file)).href,
       live_tps: Number(f.live_tps || 0),
+      live_ssd_mbps: Number(f.live_ssd_mbps || 0),
       phase: String(f.phase || 'idle'),
     }));
 
@@ -2625,9 +2742,14 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
       rGenSec,
       lTps: Number(lt.decode_tps || 0),
       rTps: Number(rt.decode_tps || 0),
-      capTyping: String(turnCap.typing || `Turn ${i + 1}: Entering the exact same Japanese prompt into both models`),
-      capStreaming: String(turnCap.streaming || `Turn ${i + 1}: Left generates directly with Qwen4; Right relays reasoning into Gemma-4-31B`),
-      capHold: String(turnCap.hold || `Turn ${i + 1} complete: Compare Japanese naturalness, phrasing, and nuance side by side`),
+      lSsdAvg: Number(lt.avg_decode_ssd_mbps || 0),
+      rSsdAvg: Number(rt.avg_decode_ssd_mbps || 0),
+      lSsdPeak: Number(lt.peak_decode_ssd_mbps || 0),
+      rSsdPeak: Number(rt.peak_decode_ssd_mbps || 0),
+      capTyping: String(turnCap.typing || `Turn ${i + 1}: Entering the exact same prompt into both models`),
+      capStreaming: String(turnCap.streaming || `Turn ${i + 1}: Left generates with baseline; Right streams with updated engine`),
+      capRightDone: String(turnCap.rightDone || ''),
+      capHold: String(turnCap.hold || `Turn ${i + 1} complete: Compare outputs and telemetry side by side`),
     });
     cursorMs += segDur;
   }
@@ -2647,8 +2769,19 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     : 0;
   const lAvgTps = Number(lm.avg_decode_tps || (leftTurns.length ? leftTurns.reduce((a, t) => a + Number(t.decode_tps || 0), 0) / leftTurns.length : 0));
   const rAvgTps = Number(rm.avg_decode_tps || (rightTurns.length ? rightTurns.reduce((a, t) => a + Number(t.decode_tps || 0), 0) / rightTurns.length : 0));
+  const lSsdAvgVal = Number(lm.avg_decode_ssd_mbps || (leftTurns.length ? leftTurns.reduce((a, t) => a + Number(t.avg_decode_ssd_mbps || 0), 0) / leftTurns.length : 0));
+  const rSsdAvgVal = Number(rm.avg_decode_ssd_mbps || (rightTurns.length ? rightTurns.reduce((a, t) => a + Number(t.avg_decode_ssd_mbps || 0), 0) / rightTurns.length : 0));
+  const lSsdPeakVal = Number(lm.peak_ssd_mbps || (leftTurns.length ? Math.max(...leftTurns.map((t) => Number(t.peak_decode_ssd_mbps || 0))) : 0));
+  const rSsdPeakVal = Number(rm.peak_ssd_mbps || (rightTurns.length ? Math.max(...rightTurns.map((t) => Number(t.peak_decode_ssd_mbps || 0))) : 0));
+  const fmtSsd = (mbps) => {
+    const v = Number(mbps || 0);
+    if (v >= 1000) return `${Math.round(v).toLocaleString('en-US')} MB/s`;
+    return `${Math.round(v)} MB/s`;
+  };
   const tpsRatio = lAvgTps > 0 && rAvgTps > 0 ? rAvgTps / lAvgTps : 0;
   const showSpeedBadges = Boolean(cmpCfg.showSpeedBadges);
+  const showSsdMbps = Boolean(cmpCfg.showSsdMbps);
+  const prefillBadge = String(cmpCfg.prefillBadge || (showSsdMbps ? 'PREFILL...' : 'RESTORING 252K...'));
 
   const sumCfg = (cfg.webui && cfg.webui.summary) || cfg.summary || {};
   const tplVars = {
@@ -2658,6 +2791,10 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     right_time: `${rAvgSec.toFixed(1)}s / turn`,
     left_tps: `${lAvgTps.toFixed(2)} tok/s`,
     right_tps: `${rAvgTps.toFixed(2)} tok/s`,
+    left_ssd_avg: fmtSsd(lSsdAvgVal),
+    right_ssd_avg: fmtSsd(rSsdAvgVal),
+    left_ssd_peak: fmtSsd(lSsdPeakVal),
+    right_ssd_peak: fmtSsd(rSsdPeakVal),
     speedup: tpsRatio > 0 ? `${tpsRatio.toFixed(2)}x FASTER` : 'FASTER',
     left_mem: fmtMem(lm),
     right_mem: fmtMem(rm),
@@ -2708,6 +2845,8 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
 
   const leftDoneLabel = leftLabel.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   const rightDoneLabel = rightLabel.replace(/^Fused:\s*/i, '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  const imgAspW = Number((left.meta && left.meta.viewport_css && left.meta.viewport_css.width) || 1100);
+  const imgAspH = Number((left.meta && left.meta.viewport_css && left.meta.viewport_css.height) || 1040);
   const payload = {
     version: ver,
     fps: VIDEO_FPS,
@@ -2717,12 +2856,15 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
     segments,
     nTurns,
     cursorPts,
+    imgAsp: imgAspW / Math.max(1, imgAspH),
     leftDoneLabel,
     rightDoneLabel,
     leftFrames: packFrames(left, leftFramesDir),
     rightFrames: packFrames(right, rightFramesDir),
     summaryBadge,
     showSpeedBadges,
+    showSsdMbps,
+    prefillBadge,
   };
   const payloadJson = JSON.stringify(payload).replaceAll('<', '\\u003c');
 
@@ -2999,12 +3141,12 @@ function buildQualityCompareWebuiCompositorHtml(recording, { version, cfg, baseD
   }
   .sum-row {
     display: grid;
-    grid-template-columns: 680px 240px 540px;
+    grid-template-columns: 660px 210px 690px;
     align-items: center;
-    width: 1520px;
+    width: 1620px;
     height: 74px;
     margin-bottom: 14px;
-    padding: 0 28px;
+    padding: 0 30px;
     border-radius: 12px;
     background: #131c2a;
     border: 1.5px solid #2b384d;
@@ -3198,10 +3340,17 @@ let loadedLeft = '';
 let loadedRight = '';
 
 const positionCursor = (curEl, ripEl, ptPrompt, ptSend, local, typeStart, typeEnd, submitOff) => {
-  const px0 = ptPrompt.x * VP_W;
-  const py0 = ptPrompt.y * VP_H;
-  const sx = ptSend.x * VP_W;
-  const sy = ptSend.y * VP_H;
+  // Map normalized coordinates onto the object-fit:contain image box inside VP_W x VP_H.
+  const imgAsp = Number(DATA.imgAsp || (1100 / 1040));
+  const boxAsp = VP_W / Math.max(1, VP_H);
+  const iW = boxAsp > imgAsp ? VP_H * imgAsp : VP_W;
+  const iH = boxAsp > imgAsp ? VP_H : VP_W / imgAsp;
+  const iOX = (VP_W - iW) * 0.5;
+  const iOY = (VP_H - iH) * 0.5;
+  const px0 = iOX + ptPrompt.x * iW;
+  const py0 = iOY + ptPrompt.y * iH;
+  const sx = iOX + ptSend.x * iW;
+  const sy = iOY + ptSend.y * iH;
   const startX = px0 - 65;
   const startY = py0 - 90;
 
@@ -3279,28 +3428,33 @@ window.__renderFrame = async (frameIndex) => {
       const rDone = local >= seg.rDoneOff;
 
       if (DATA.showSpeedBadges && tpsLeft && tpsRight) {
-        const setPaneTps = (el, fr, activeCls, done, finalTps) => {
+        const setPaneTps = (el, fr, activeCls, done, finalTps, avgSsd) => {
           const tps = fr ? Number(fr.live_tps || 0) : 0;
+          const ssd = fr ? Number(fr.live_ssd_mbps || 0) : 0;
           const phase = fr ? String(fr.phase || 'idle') : 'idle';
           if (local < seg.submitOff) {
             el.textContent = 'READY';
             el.className = 'pill pill-status';
           } else if (done) {
-            el.textContent = finalTps.toFixed(1) + ' tok/s';
+            el.textContent = DATA.showSsdMbps && avgSsd > 0
+              ? (finalTps.toFixed(1) + ' tok/s · avg ' + Math.round(avgSsd) + ' MB/s')
+              : (finalTps.toFixed(1) + ' tok/s');
             el.className = 'pill pill-status ' + activeCls;
           } else if (phase === 'prefill') {
-            el.textContent = 'RESTORING 252K...';
+            el.textContent = DATA.prefillBadge;
             el.className = 'pill pill-status';
           } else if (phase === 'decode' && tps > 0.1) {
-            el.textContent = tps.toFixed(1) + ' tok/s';
+            el.textContent = DATA.showSsdMbps && ssd >= 10
+              ? (tps.toFixed(1) + ' tok/s · ' + Math.round(ssd) + ' MB/s')
+              : (tps.toFixed(1) + ' tok/s');
             el.className = 'pill pill-status ' + activeCls;
           } else {
-            el.textContent = 'RESTORING 252K...';
+            el.textContent = DATA.prefillBadge;
             el.className = 'pill pill-status';
           }
         };
-        setPaneTps(tpsLeft, fl, 'left-active', lDone, seg.lTps);
-        setPaneTps(tpsRight, fr, 'right-active', rDone, seg.rTps);
+        setPaneTps(tpsLeft, fl, 'left-active', lDone, seg.lTps, seg.lSsdAvg);
+        setPaneTps(tpsRight, fr, 'right-active', rDone, seg.rTps, seg.rSsdAvg);
       }
 
       // Zoom each pane's viewport cleanly onto its own composer (0..73.5% width) so neither prompt nor Send button ever clips.
@@ -3322,6 +3476,8 @@ window.__renderFrame = async (frameIndex) => {
 
       if (local <= seg.submitOff + 120) {
         captionText.textContent = seg.capTyping;
+      } else if (rDone && !lDone && seg.capRightDone) {
+        captionText.textContent = seg.capRightDone;
       } else if (!lDone || !rDone) {
         captionText.textContent = seg.capStreaming;
       } else {
@@ -3414,6 +3570,7 @@ function buildCompareWebuiCompositorHtml(recording, { version, cfg, baseDir, noS
       t_ms: Number(f.t_ms || 0),
       url: pathToFileURL(path.resolve(dir, f.file)).href,
       live_tps: Number(f.live_tps || 0),
+      live_ssd_mbps: Number(f.live_ssd_mbps || 0),
       phase: String(f.phase || 'idle'),
     }));
 
@@ -3901,8 +4058,6 @@ const tpsLeft = document.getElementById('tps-left');
 const tpsRight = document.getElementById('tps-right');
 const doneLeft = document.getElementById('done-left');
 const doneRight = document.getElementById('done-right');
-const tpsLeft = document.getElementById('tps-left');
-const tpsRight = document.getElementById('tps-right');
 const pillTurn = document.getElementById('pill-turn');
 const pillClock = document.getElementById('pill-clock');
 const summaryLayer = document.getElementById('summary-layer');
@@ -8448,7 +8603,7 @@ async function main() {
 
   const cmpCfg = cfg.webui && cfg.webui.compare ? cfg.webui.compare : null;
   const isBatchCompareCfg = Boolean(cfg.webui && cfg.webui.batchCompare);
-  const hasCompare = Boolean(args.compareServeArgs || (cmpCfg && cmpCfg.leftServeArgs));
+  const hasCompare = Boolean(args.compareServeArgs || cmpCfg);
 
   let recording;
   if (args.renderOnly) {
@@ -8557,10 +8712,16 @@ async function main() {
 
     const leftFramesDir = `${framesDir}-left`;
     const rightFramesDir = `${framesDir}-right`;
-    console.log(`[demo:webui] Compare 1/2 LEFT (${leftLabel}): ${leftModels.join(' ')} ${leftServeArgs.join(' ')}`);
+    const rightBin = path.resolve(args.bin);
+    const leftBin = path.resolve(args.leftBin || cmpCfg?.leftBin || args.bin);
+    const isolateHome = Boolean(cmpCfg?.isolateServerHome || cfg.webui?.isolateServerHome);
+    if (cmpCfg?.coldInodeRefresh && process.platform === 'darwin') {
+      await refreshColdGgufInodes(leftModels);
+    }
+    console.log(`[demo:webui] Compare 1/2 LEFT (${leftLabel}): ${leftBin} ${leftModels.join(' ')} ${leftServeArgs.join(' ')}`);
     const leftRec = await recordWebuiSession({
       cfg,
-      binPath: path.resolve(args.bin),
+      binPath: leftBin,
       modelPath: leftModels[0],
       modelPaths: leftModels,
       modelLabel,
@@ -8568,7 +8729,7 @@ async function main() {
       port: args.port,
       url: '',
       turnTimeout: compareTurnTimeout,
-      version: ver,
+      version: leftBin !== rightBin ? '' : ver,
       outPath,
       framesDir: leftFramesDir,
       viewportCssW: 1100,
@@ -8576,13 +8737,17 @@ async function main() {
       viewportScale: 1.0,
       hideSidebar: true,
       disableTools: args.disableTools,
+      isolateServerHome: isolateHome,
       writeOutput: false,
     });
     await sleep(2000);
-    console.log(`[demo:webui] Compare 2/2 RIGHT (${rightLabel}): ${rightModels.join(' ')} ${rightServeArgs.join(' ')}`);
+    if (cmpCfg?.coldInodeRefresh && process.platform === 'darwin') {
+      await refreshColdGgufInodes(rightModels);
+    }
+    console.log(`[demo:webui] Compare 2/2 RIGHT (${rightLabel}): ${rightBin} ${rightModels.join(' ')} ${rightServeArgs.join(' ')}`);
     const rightRec = await recordWebuiSession({
       cfg,
-      binPath: path.resolve(args.bin),
+      binPath: rightBin,
       modelPath: rightModels[0],
       modelPaths: rightModels,
       modelLabel,
@@ -8598,6 +8763,7 @@ async function main() {
       viewportScale: 1.0,
       hideSidebar: true,
       disableTools: args.disableTools,
+      isolateServerHome: isolateHome,
       writeOutput: false,
     });
 

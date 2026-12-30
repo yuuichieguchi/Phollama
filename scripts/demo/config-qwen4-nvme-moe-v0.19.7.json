@@ -1,0 +1,65 @@
+{
+  "model": "/tmp/phollama_qwen4_q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "modelLabel": "unsloth/Qwen4-35B-A3B (UD-Q4_K_XL · 34.1 GiB)",
+  "webui": {
+    "thinkBudget": "0",
+    "maxTokens": "384",
+    "disableTools": true,
+    "isolateServerHome": true,
+    "prompts": [
+      "In three concise bullet points (under 100 words total), explain why 4 KiB alignment matters for NVMe Direct I/O."
+    ],
+    "compare": {
+      "kind": "quality",
+      "headerTag": "v0.19.6 vs v0.19.7 · Cold NVMe Direct-I/O",
+      "showSpeedBadges": true,
+      "showSsdMbps": true,
+      "prefillBadge": "PREFILL...",
+      "coldInodeRefresh": true,
+      "turnTimeout": 240000,
+      "holdAfterBothMs": 3800,
+      "leftServeArgs": [],
+      "rightServeArgs": [],
+      "leftLabel": "Phollama v0.19.6 (Zero Flags)",
+      "rightLabel": "Phollama v0.19.7 (Zero Flags)",
+      "captions": {
+        "intro": "1.0x real-time: Standalone 34.1 GiB 4-bit Qwen4-35B-A3B from cold internal NVMe (zero CLI flags, empty HOME)",
+        "turns": [
+          {
+            "typing": "Entering the identical prompt on both releases (no external DFlash2 draft model, Tools OFF)",
+            "streaming": "1.0x real-time: v0.19.7 overlaps L1 hits + NVMe reads (256 KiB striping + built-in MTP); v0.19.6 stalls per miss",
+            "rightDone": "v0.19.7 finished cleanly at 1.76x decode speed while v0.19.6 is still streaming experts from NVMe",
+            "hold": "Both completed with Swap 0: v0.19.7 delivers higher NVMe read throughput and built-in MTP acceleration out of the box"
+          }
+        ]
+      },
+      "footerHw": "Apple M1 Pro (32 GiB Unified Memory) · Internal NVMe SSD · Swap 0",
+      "footerNote": "34.1 GiB 4-bit GGUF · Empty HOME (no external DFlash2) · Zero CLI flags · 1.0x real-time"
+    },
+    "summary": {
+      "badge": "{speedup} · COLD NVME DIRECT-I/O",
+      "title": "Phollama v0.19.7 · Qwen4-35B-A3B (4-bit GGUF)",
+      "subtitle": "Apple M1 Pro (32 GiB Unified Memory) · Internal NVMe SSD · Zero CLI Flags · {swap_label}",
+      "headers": [
+        "Release (Empty HOME, Zero Flags)",
+        "Decode Speed",
+        "NVMe Read & Memory"
+      ],
+      "installCommand": "Phollama serve Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "rows": [
+        {
+          "label": "Phollama v0.19.6 (Baseline)",
+          "speed": "{left_tps}",
+          "detail": "avg {left_ssd_avg} (peak {left_ssd_peak}) · {left_mem}",
+          "highlight": false
+        },
+        {
+          "label": "Phollama v0.19.7 (Two-Pass UMA + 256K Stripe + MTP)",
+          "speed": "{right_tps}",
+          "detail": "avg {right_ssd_avg} (peak {right_ssd_peak}) · {right_mem}",
+          "highlight": true
+        }
+      ]
+    }
+  }
+}
