@@ -2,6 +2,32 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.7] - 2026-12-31
+
+Phollama `v0.19.7` accelerates standalone **4-bit MoE Direct-I/O NVMe streaming** (zero CLI flags, empty `HOME`, zero external draft models) with **Two-Pass UMA Async GPU/NVMe Overlap**, **256 KiB decode piece striping**, **NVMe-VKV layer-major prefill with L1 pre-seeding**, and **built-in NextN MTP coexistence** under `128K` `NVMe-VKV`, achieving `1.95x` to `2.67x` faster decode and up to `3.27x` faster coding-agent prefill over `v0.19.6` on Apple M1 Pro 32GB internal NVMe with `Swap +0`.
+
+### Fixes & Improvements
+
+- **Two-Pass UMA Async GPU/NVMe Overlap & 256 KiB Direct-I/O Striping (`patches/llama.cpp-mlx-native.patch`, `src/llama_engine.cpp`, `include/phollama/llama_engine.hpp`)**:
+  - Allocated a second host slot-map (`slot_map_miss`) per cached layer so Split A executes L1-hit routed experts and the Shared Expert (`ffn_shexp`) on the Metal GPU concurrently while background worker threads `pread` missed experts (`F_NOCACHE=1` Direct I/O) into disjoint UMA cache/scratch slots, followed by a sync-free Split B (`wait_uma_async` + async blit without `ggml_backend_synchronize`), enabled even when `use_gpu_scratch=true` on Apple Silicon.
+  - Added adaptive `256 KiB` sub-chunk striping (`moe_cache_reader::prepare_uma_pieces`) for `<= 16 MiB` GGUF Direct-I/O decode batches with elevator-sorted file offsets to saturate `QD=9..12` across 12 NVMe worker threads, while keeping `2 MiB` pieces for large layer-major prefills.
+  - Added Metal 4-row SIMD `mul_mv_id` dispatch improvements for `Q4_K`/`Q5_K`/`Q6_K`.
+- **NVMe-VKV Layer-Major Prefill & L1 Pre-Seeding (`patches/llama.cpp-mlx-native.patch`, `src/llama_engine.cpp`)**:
+  - Enabled `decode_layer_major` prefill under `NVMe-VKV` (`n_batch` up to `8192` inside `16384`/`8192` VKV hot-token prefill windows) and marked `selected_experts` as a graph output (`GGML_TENSOR_FLAG_OUTPUT`) in `use_stationary` mode so `ggml-alloc` preserves router IDs for zero-extra-I/O `seed_layer_from_stationary` L1 pre-seeding.
+- **Built-In NextN MTP Coexistence & Smart-Load Auto-Tuning (`src/safetensors_gguf.cpp`, `src/llama_engine.cpp`, `src/main.cpp`, `src/registry.cpp`, `include/phollama/safetensors_gguf.hpp`, `tests/test_all.cpp`)**:
+  - Kept built-in NextN MTP (`blk.40`) GPU-resident under `--cpu-moe` on `qwen4exp` (`>= 16 GiB` RAM) and bounded `mtp_ctx_` per-slot KV windows to `min(base_slot_ctx, 32768)` under `NVMe-VKV`, enabling self-speculative decoding out of the box with zero external `DFlash2` draft model.
+  - Upgraded `probe_model_uncached_read_mbps` to `QD=4` `1 MiB` `F_NOCACHE=1` probing; on fast NVMe (`>= 450 MB/s`), preserves exact router selection (skipping `--moe-cache-aware`) and sets `moe_cache_cpu_share = 0.0f` when `moe_cache_mib >= 4096`.
+  - Refined zero-swap macOS UMA fit budgeting in `safetensors_gguf.cpp` to account for PLE, OS, KV, and compute reserves.
+- **Verified Apple M1 Pro 32GB Internal NVMe Results (Standalone `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL` `34.09 GiB`, Empty `HOME`, Zero CLI Flags, `Swap +0`, vs `v0.19.6` `2649bd4`)**:
+  - `32 GiB` default chat (`31` prompt / `191` gen tok): `12.58` to `24.55 tok/s` (`1.95x`, MTP `51.0%`), NVMe decode avg `857.1` to `1,354.4 MB/s` (peak `2,231.9` to `2,522.2 MB/s`), `Process Mem 16.48 GiB`, `RSS 19.49 GiB`.
+  - `24 GiB` cap chat (`PHOLLAMA_UMA_CAP_MIB=24576`): `10.90` to `25.16 tok/s` (`2.31x`, MTP `51.0%`), NVMe decode avg `768.0` to `1,470.0 MB/s` (peak `2,295.7` to `2,586.6 MB/s`), `Process Mem 12.84 GiB`, `RSS 16.25 GiB`.
+  - `18 GiB` cap chat (`PHOLLAMA_UMA_CAP_MIB=18432`): `9.73` to `22.03 tok/s` (`2.26x`, MTP `51.0%`), NVMe decode avg `604.1` to `1,720.8 MB/s` (peak `1,942.3` to `2,488.0 MB/s`), `Process Mem 8.63 GiB`, `RSS 12.04 GiB`.
+  - `32 GiB` coding-agent (`7,366` prompt / `191` gen tok): decode `8.93` to `23.81 tok/s` (`2.67x`, MTP `45.7%`), prefill `94.13` to `42.72 s` (`2.20x` faster), total SSD read `61.48` to `28.35 GB` (`-53.9%`).
+  - `24 GiB` cap coding-agent (`7,366` prompt / `191` gen tok): decode `10.02` to `22.65 tok/s` (`2.26x`, MTP `45.7%`), prefill `133.91` to `40.95 s` (`3.27x` faster), total SSD read `247.22` to `31.71 GB` (`-87.2%`).
+- **Demo Scripts & Docs Sync (`scripts/demo/webui.mjs`, `scripts/demo/config-qwen4-nvme-moe-v0.19.7.json`, `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`, `docs/{en,ja,zh-CN}/model-settings.md`)**:
+  - Added `v0.19.6` vs `v0.19.7` cold NVMe Web UI comparison recording config, per-server isolated `HOME`, cold GGUF inode refresh, live `SSD Read MB/s` telemetry badges, and `object-fit: contain` cursor mapping.
+  - Fixed duplicate `tpsLeft`/`tpsRight` declaration in `buildCompareWebuiCompositorHtml`.
+
 ## [0.19.6] - 2026-12-30
 
 Phollama `v0.19.6` extends **NVMe-VKV asynchronous decode prefetch** to multi-sequence execution (`--parallel 2..16`), unifies VKV session ownership and lifecycle management, wires **Concurrent Slots** parity across Engine/API, Desktop App, Web UI, and CLI/TUI, aligns CUDA multi-slice FlashAttention Stream-K blocks and forward `ssm_conv` tree-verification tap order, and enables **Auto Answer Room** by default.
