@@ -427,9 +427,6 @@ struct EngineLoadOptions {
 
     // Speculative Decoding (Built-In MTP Self-Speculative, Draft GGUF Model & Zero-Weight N-gram Lookup)
     bool enable_mtp = true;           // Auto-use built-in MTP head (e.g. qwen4exp) when present
-    bool mtp_auto_disabled_for_ram = false; // True only when smart-load auto-disabled in-graph MTP for <=24 GiB RAM
-    bool moe_cache_aware_auto_suppressed = false; // True only when smart-load auto-suppressed --moe-cache-aware due to pre-clamp L1 >= 45%
-    uint64_t auto_moe_weight_bytes = 0;           // Total MoE routed weight bytes observed by smart-load
     std::string draft_model_path;     // Companion draft GGUF model path (empty = none)
     int32_t draft_gpu_layers = -1;    // GPU layers for draft model (-1 = follow main model)
     bool spec_ngram = true;           // Enable zero-weight O(1) suffix-hash N-gram + MTP hybrid speculative decoding

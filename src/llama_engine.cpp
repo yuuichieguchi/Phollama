@@ -1629,7 +1629,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     bool long_vkv_ctx =
         (vkv_explicit_on && (opts_.context_size == 0u || opts_.context_size > 4096u)) ||
         (!vkv_explicit_off && opts_.context_size >= 65536u);
-    if ((opts_.hyper_fast || opts_.enable_mtp || opts_.mtp_auto_disabled_for_ram) && opts_.draft_model_path.empty()) {
+    if ((opts_.hyper_fast || opts_.enable_mtp) && opts_.draft_model_path.empty()) {
         std::string auto_draft = resolve_hyper_fast_companion_draft(
             model_path, /*allow_pull=*/opts_.hyper_fast, opts_.verbose);
         if (!auto_draft.empty()) {
@@ -1790,36 +1790,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     (void) primary_gpu_dev_early;
     (void) moe_pinned_layers_budget;
     std::vector<std::pair<size_t, ggml_backend_buffer_type_t>> override_specs;
-    if (opts_.cpu_moe) {
-        owned_override_patterns_.emplace_back(kMoeExpsRegex);
-        override_specs.emplace_back(owned_override_patterns_.size() - 1, moe_offload_buft);
-    } else if (opts_.n_cpu_moe > 0) {
-        for (int32_t il = 0; il < opts_.n_cpu_moe; ++il) {
-            owned_override_patterns_.push_back("blk\\." + std::to_string(il) + kMoeExpsRegex);
-            override_specs.emplace_back(owned_override_patterns_.size() - 1, moe_offload_buft);
-        }
-    }
-    for (const auto& ov_str : opts_.tensor_buft_overrides) {
-        if (ov_str.empty()) continue;
-        size_t eq = ov_str.find('=');
-        if (eq == std::string::npos || eq == 0 || eq + 1 >= ov_str.size()) {
-            throw std::runtime_error("Invalid tensor buffer override '" + ov_str + "' (expected <regex>=<buft>)");
-        }
-        std::string pat = ov_str.substr(0, eq);
-        ggml_backend_buffer_type_t buft = resolve_buffer_type_by_name(ov_str.substr(eq + 1));
-        owned_override_patterns_.push_back(std::move(pat));
-        override_specs.emplace_back(owned_override_patterns_.size() - 1, buft);
-    }
-
     std::vector<llama_model_tensor_buft_override> tbo_list;
-    if (!override_specs.empty()) {
-        tbo_list.reserve(override_specs.size() + 1);
-        for (const auto& [pat_idx, buft] : override_specs) {
-            tbo_list.push_back({owned_override_patterns_[pat_idx].c_str(), buft});
-        }
-        tbo_list.push_back({nullptr, nullptr});
-        moe_offload_active_ = true;
-    }
+    bool mtp_experts_gpu_resident = false;
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_dev_t no_gpu_devs[2] = {cpu_dev, nullptr};
@@ -2151,6 +2123,36 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             }
         }
     }
+    if (opts_.cpu_moe) {
+        // llama-model-loader already skips NextN MTP layers (e.g. blk.40) unless the pattern names their bid.
+        owned_override_patterns_.emplace_back(kMoeExpsRegex);
+        override_specs.emplace_back(owned_override_patterns_.size() - 1, moe_offload_buft);
+        mtp_experts_gpu_resident = (uma_budget.load_mtp && req_gpu_layers > 0 && !use_native_safetensors);
+    } else if (opts_.n_cpu_moe > 0) {
+        for (int32_t il = 0; il < opts_.n_cpu_moe; ++il) {
+            owned_override_patterns_.push_back("^blk\\." + std::to_string(il) + kMoeExpsRegex);
+            override_specs.emplace_back(owned_override_patterns_.size() - 1, moe_offload_buft);
+        }
+    }
+    for (const auto& ov_str : opts_.tensor_buft_overrides) {
+        if (ov_str.empty()) continue;
+        size_t eq = ov_str.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= ov_str.size()) {
+            throw std::runtime_error("Invalid tensor buffer override '" + ov_str + "' (expected <regex>=<buft>)");
+        }
+        std::string pat = ov_str.substr(0, eq);
+        ggml_backend_buffer_type_t buft = resolve_buffer_type_by_name(ov_str.substr(eq + 1));
+        owned_override_patterns_.push_back(std::move(pat));
+        override_specs.emplace_back(owned_override_patterns_.size() - 1, buft);
+    }
+    if (!override_specs.empty()) {
+        tbo_list.reserve(override_specs.size() + 1);
+        for (const auto& [pat_idx, buft] : override_specs) {
+            tbo_list.push_back({owned_override_patterns_[pat_idx].c_str(), buft});
+        }
+        tbo_list.push_back({nullptr, nullptr});
+        moe_offload_active_ = true;
+    }
     if (!tbo_list.empty()) {
         mparams.tensor_buft_overrides = tbo_list.data();
     }
@@ -2271,13 +2273,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     };
 
     uint32_t req_rs_seq = compute_req_rs_seq(model_);
-    // When unmasked NextN, DSpark, NVMe-VKV, or external DFlash/DFlash2 device layer-inp embeddings are active,
-    // keep n_batch bounded to target_batch so every forward pass stays <= 1 ubatch and saves unused logits memory.
+    // Allow logical_batch up to 8192 when --cpu-moe / moe_cache is active so decode_layer_major
+    // streams each layer's experts from NVMe once per long prompt instead of once per ubatch.
     uint32_t logical_batch =
-        (want_dflash_external || want_dspark_native || long_vkv_ctx ||
-         (req_rs_seq > 0 && llama_model_n_layer_nextn(model_) > 0))
-            ? target_batch
-            : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
+        ((opts_.moe_cache_mib > 0 || opts_.cpu_moe) && !want_dflash_external && !want_dspark_native)
+            ? std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 8192u))
+            : ((want_dflash_external || want_dspark_native || long_vkv_ctx ||
+                (req_rs_seq > 0 && llama_model_n_layer_nextn(model_) > 0))
+                   ? target_batch
+                   : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u)));
 
     uint32_t optimal_thr = detect_optimal_cpu_threads();
     uint32_t n_thr = (opts_.n_threads > 0) ? opts_.n_threads : optimal_thr;
@@ -2370,9 +2374,17 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         size_t kv_compute_reserve = 512ULL * 1024ULL * 1024ULL;
         if (model_ != nullptr) {
+            uint32_t est_kv_ctx = total_ctx;
+            if (long_vkv_ctx) {
+                const uint32_t vkv_res_per_slot = std::max<uint32_t>(512u, opts_.kv_virtual_hot_tokens) + 8192u;
+                est_kv_ctx = std::min<uint32_t>(total_ctx, vkv_res_per_slot * n_slots_);
+            }
             const uint64_t kv_b = llama_model_estimate_memory_bytes(
-                model_, total_ctx, target_batch, n_slots_, active_tk, active_tv, req_rs_seq);
+                model_, est_kv_ctx, target_batch, n_slots_, active_tk, active_tv, req_rs_seq);
             kv_compute_reserve += static_cast<size_t>(std::min<uint64_t>(kv_b, 8ULL * 1024ULL * 1024ULL * 1024ULL));
+            if (uma_budget.load_mtp && long_vkv_ctx) {
+                kv_compute_reserve += 96ULL * 1024ULL * 1024ULL;
+            }
         }
         const size_t kReserveBytes    = os_headroom + draft_reserve + kv_compute_reserve;
         const size_t kGpuReserveBytes = (1024ULL * 1024ULL * 1024ULL) + draft_reserve + kv_compute_reserve;
@@ -2454,14 +2466,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     : -1.0,
                 (double) kReserveBytes / (1024.0 * 1024.0 * 1024.0));
             active_moe_bytes = safe_cap;
-            if (!opts_.moe_cache_aware && opts_.moe_cache_aware_auto_suppressed &&
-                opts_.auto_moe_weight_bytes > 0 &&
-                static_cast<uint64_t>(active_moe_bytes) * 100ULL < opts_.auto_moe_weight_bytes * 45ULL) {
-                opts_.moe_cache_aware = true;
-                std::fprintf(stderr,
-                    "[phollama] macOS UMA safety clamp dropped MoE L1 coverage to %.1f%% (< 45%%); auto-enabling --moe-cache-aware\n",
-                    100.0 * static_cast<double>(active_moe_bytes) / static_cast<double>(opts_.auto_moe_weight_bytes));
-            }
         }
     }
 #endif
@@ -2548,9 +2552,11 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             total_ctx = per_slot_ctx * n_slots_;
             target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
             if (target_batch < n_slots_) target_batch = n_slots_;
-            logical_batch = (req_rs_seq > 0 && (llama_model_n_layer_nextn(model_) > 0 || want_dspark_native))
-                                ? target_batch
-                                : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u));
+            logical_batch = ((active_moe_bytes > 0 || opts_.cpu_moe) && !want_dflash_external && !want_dspark_native)
+                                ? std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 8192u))
+                                : ((req_rs_seq > 0 && (llama_model_n_layer_nextn(model_) > 0 || want_dspark_native))
+                                       ? target_batch
+                                       : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u)));
         };
 
         // Stage 1: try reducing parallel slots on GPU before shedding layers or falling back to CPU
@@ -2715,22 +2721,33 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
 
     // Optional built-in MTP self-speculative context sharing model_ weights.
-    // Skip when NVMe-VKV is active: MTP holds no virtualized cold store and its KV would waste VRAM.
+    // When NVMe-VKV is active, bound MTP KV per slot to 32768 tokens so it adds minimal VRAM
+    // and gracefully pauses MTP if a session exceeds that window.
     if (opts_.enable_mtp && opts_.draft_model_path.empty() &&
-        !vkv_enabled_ctx &&
         llama_model_n_layer_nextn(model_) > 0 && supports_spec_rollback_) {
         report_load_progress("initializing MTP", 0.99);
-        const size_t mtp_moe_bytes = llama_has_ext_moe_cache(ctx_)
-            ? std::min<size_t>(active_moe_bytes > 0 ? active_moe_bytes : (512ULL * 1024ULL * 1024ULL),
-                               512ULL * 1024ULL * 1024ULL)
-            : 0;
+        const uint32_t base_slot_ctx = (n_slots_ > 0) ? std::max<uint32_t>(1u, total_ctx / n_slots_) : total_ctx;
+        const uint32_t mtp_slot_ctx = vkv_enabled_ctx
+            ? std::min<uint32_t>(base_slot_ctx, 32768u)
+            : base_slot_ctx;
+        const uint32_t mtp_total_ctx = std::max<uint32_t>(target_batch, mtp_slot_ctx * n_slots_);
+        size_t mtp_moe_bytes = 0;
+        if (!mtp_experts_gpu_resident) {
+            if (llama_has_ext_moe_cache(ctx_)) {
+                mtp_moe_bytes = std::min<size_t>(
+                    active_moe_bytes > 0 ? active_moe_bytes : (512ULL * 1024ULL * 1024ULL),
+                    512ULL * 1024ULL * 1024ULL);
+            } else if (active_moe_bytes > 0 && req_gpu_layers <= 0) {
+                mtp_moe_bytes = std::min<size_t>(active_moe_bytes, 256ULL * 1024ULL * 1024ULL);
+            }
+        }
         llama_context_params mcp = make_ctx_params(
-            total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, mtp_moe_bytes, 0);
+            mtp_total_ctx, target_batch, std::min<uint32_t>(logical_batch, 2048u), opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, mtp_moe_bytes, 0);
         mcp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         mtp_ctx_ = llama_init_from_model(model_, mcp);
         if (!mtp_ctx_ && req_gpu_layers > 0) {
             llama_context_params mcp_cpu = make_ctx_params(
-                total_ctx, target_batch, logical_batch, opts_.flash_attn, false, active_tk, active_tv, mtp_moe_bytes, 0);
+                mtp_total_ctx, target_batch, std::min<uint32_t>(logical_batch, 2048u), opts_.flash_attn, false, active_tk, active_tv, mtp_moe_bytes, 0);
             mcp_cpu.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             mtp_ctx_ = llama_init_from_model(model_, mcp_cpu);
         }
@@ -2738,10 +2755,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             int32_t out_w = llama_model_n_embd_out(model_);
             mtp_n_embd_ = (out_w > 0) ? static_cast<uint32_t>(out_w) : 0u;
             if (mtp_n_embd_ > 0) {
+                mtp_n_ctx_per_slot_ = mtp_slot_ctx;
                 llama_set_abort_callback(mtp_ctx_, &LlamaEngine::abort_callback_trampoline, &abort_ctx_);
             } else {
                 llama_free(mtp_ctx_);
                 mtp_ctx_ = nullptr;
+                mtp_n_ctx_per_slot_ = 0u;
             }
         }
     }
@@ -3212,7 +3231,10 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             (ctx_seq > 0) ? ctx_seq : (n_ctx_total_ / n_slots_),
             std::max<uint32_t>(32u, per_slot_ctx));
     }
-    n_batch_ = (draft_is_dflash_family_ || partial_cpu_offload || vkv_enabled_ctx)
+    const bool allow_layer_major_vkv =
+        vkv_enabled_ctx && (moe_offload_active_ || effective_moe_cache_bytes_ > 0) &&
+        !draft_is_dflash_family_ && !partial_cpu_offload;
+    n_batch_ = ((draft_is_dflash_family_ || partial_cpu_offload || vkv_enabled_ctx) && !allow_layer_major_vkv)
                    ? std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_))
                    : llama_n_batch(ctx_);
     n_layer_ = llama_model_n_layer(model_);
@@ -4065,6 +4087,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             if (mtp_ctx_) {
                 llama_free(mtp_ctx_);
                 mtp_ctx_ = nullptr;
+                mtp_n_ctx_per_slot_ = 0u;
             }
             if (draft_ctx_) {
                 llama_free(draft_ctx_);
@@ -4269,6 +4292,7 @@ LlamaEngine::~LlamaEngine() {
     if (mtp_ctx_) {
         llama_free(mtp_ctx_);
         mtp_ctx_ = nullptr;
+        mtp_n_ctx_per_slot_ = 0u;
     }
     if (draft_ctx_) {
         llama_free(draft_ctx_);
@@ -5062,7 +5086,9 @@ bool LlamaEngine::eval_next_logits(const std::vector<uint32_t>& context_tokens,
 namespace {
 
 inline float resolve_mtp_p_min(bool moe_offload_active, float temperature) {
-    float p_min = moe_offload_active ? 0.55f : ((temperature >= 0.25f) ? 0.55f : 0.25f);
+    float p_min = moe_offload_active
+        ? ((temperature > 0.0f) ? 0.10f : 0.20f)
+        : ((temperature >= 0.25f) ? 0.55f : 0.25f);
     if (const char* env_p = std::getenv("PHOLLAMA_MTP_P_MIN"); env_p != nullptr && *env_p != '\0') {
         try {
             p_min = std::clamp(std::stof(env_p), 0.0f, 0.99f);
@@ -5269,6 +5295,11 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
     if (!mtp_ctx_ || !mtp_batch || mtp_n_embd_ == 0 || n_toks == 0 || !toks || !h_rows) {
         return true;
     }
+    if (mtp_n_ctx_per_slot_ > 0 &&
+        start_pos + n_toks + (fuse_next_step0 ? 1u : 0u) >= mtp_n_ctx_per_slot_) {
+        sl.mtp_kv_synced = false;
+        return false;
+    }
     if (sl.mtp_pending_h.size() != mtp_n_embd_) {
         sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
     }
@@ -5375,7 +5406,7 @@ bool LlamaEngine::mtp_catchup_tokens(Slot& sl,
                 const char* env_p_min_raw = std::getenv("PHOLLAMA_MTP_P_MIN");
                 const bool has_env_p_min = (env_p_min_raw != nullptr && *env_p_min_raw != '\0');
                 const float ple_conf_thresh = (req_temp > 0.0f && !has_env_p_min)
-                                                  ? (moe_offload_active_ ? std::min(p_min, 0.45f) : 0.05f)
+                                                  ? (moe_offload_active_ ? std::min(p_min, 0.10f) : 0.05f)
                                                   : p_min;
                 if (model_ && sl.req && sl.has_next_token && conf0 >= ple_conf_thresh) {
                     std::vector<int32_t> ple_window;
@@ -5401,6 +5432,11 @@ bool LlamaEngine::mtp_catchup_embds(Slot& sl,
     sl.mtp_prop0_ready = false;
     if (!mtp_ctx_ || !mtp_batch || mtp_n_embd_ == 0 || n_rows == 0 || !embd_rows || !pos4 || !h_rows) {
         return true;
+    }
+    if (mtp_n_ctx_per_slot_ > 0 &&
+        static_cast<uint32_t>(std::max<int32_t>(0, end_pos)) + 2u >= mtp_n_ctx_per_slot_) {
+        sl.mtp_kv_synced = false;
+        return false;
     }
     if (sl.mtp_pending_h.size() != mtp_n_embd_) {
         sl.mtp_pending_h.assign(mtp_n_embd_, 0.0f);
@@ -5511,6 +5547,10 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         sl.mtp_pending_h.size() != mtp_n_embd_) {
         return proposals;
     }
+    if (mtp_n_ctx_per_slot_ > 0 &&
+        sl.n_pos + max_draft + 2u >= mtp_n_ctx_per_slot_) {
+        return proposals;
+    }
 
     const int32_t n_vocab = llama_vocab_n_tokens(vocab_);
     if (n_vocab <= 0) {
@@ -5523,12 +5563,12 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
     const char* env_p_min = std::getenv("PHOLLAMA_MTP_P_MIN");
     const bool has_env_p_min = (env_p_min != nullptr && *env_p_min != '\0');
     const float p_min_step0 = (req_temp > 0.0f && !has_env_p_min)
-                                  ? (moe_offload_active_ ? std::min(p_min, 0.45f) : 0.05f)
+                                  ? (moe_offload_active_ ? std::min(p_min, 0.10f) : 0.05f)
                                   : p_min;
     const char* env_max_draft = std::getenv("PHOLLAMA_MTP_MAX_DRAFT");
     const bool has_env_max_draft = (env_max_draft != nullptr && *env_max_draft != '\0');
     float p_min_later = (req_temp > 0.0f && !has_env_p_min)
-                            ? (moe_offload_active_ ? std::max(p_min, 0.65f) : (has_env_max_draft ? 0.55f : 0.85f))
+                            ? (moe_offload_active_ ? std::max(p_min, 0.18f) : (has_env_max_draft ? 0.55f : 0.85f))
                             : p_min;
     if (const char* env_p_later = std::getenv("PHOLLAMA_MTP_P_MIN_LATER");
         env_p_later != nullptr && *env_p_later != '\0') {
@@ -5537,7 +5577,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_mtp_tokens(
         } catch (...) {
         }
     }
-    float p_min_chain = 0.55f;
+    float p_min_chain = moe_offload_active_ ? 0.18f : 0.55f;
     if (const char* env_p_chain = std::getenv("PHOLLAMA_MTP_P_CHAIN");
         env_p_chain != nullptr && *env_p_chain != '\0') {
         try {
@@ -6986,12 +7026,15 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_draft_tokens(
         uint32_t neural_cap = std::min<uint32_t>(max_draft, effective_mtp_neural_cap(moe_offload_active_));
         const char* env_md = std::getenv("PHOLLAMA_MTP_MAX_DRAFT");
         if (sl.req->params.temperature > 0.0f && (env_md == nullptr || *env_md == '\0')) {
-            const uint32_t stoch_cap = (!moe_offload_active_) ? 1u : ((sl.spec_acc_ema >= 0.72) ? 2u : 1u);
+            uint32_t stoch_cap = 1u;
+            if (moe_offload_active_) {
+                stoch_cap = (sl.spec_acc_ema >= 0.55) ? 4u : 3u;
+            }
             neural_cap = std::min<uint32_t>(max_draft, stoch_cap);
         }
         proposals = propose_mtp_tokens(sl, mtp_batch, neural_cap);
         if (!proposals.empty()) {
-            if (!use_ngram || proposals.size() >= max_draft ||
+            if ((moe_offload_active_ && proposals.size() >= 2) || !use_ngram || proposals.size() >= max_draft ||
                 llama_vocab_is_eog(vocab_, static_cast<llama_token>(proposals.back().token))) {
                 return proposals;
             }
@@ -11325,6 +11368,8 @@ void LlamaEngine::scheduler_loop() const {
             const bool soft_active =
                 sl.req->params.enable_soft_thinking && sl.in_think && !sl.think_closed && !sl.soft_thinking_converged;
             const bool qsa_vkv_active = kv_virtual_active_ && kv_virtual_is_qsa_;
+            const bool mtp_fits_ctx = (mtp_ctx_ != nullptr) &&
+                                      (mtp_n_ctx_per_slot_ == 0u || (sl.n_pos + 32u < mtp_n_ctx_per_slot_));
             const bool draft_fits_ctx = (draft_ctx_ != nullptr) &&
                                         (supports_partial_seq_rm_ || draft_is_dflash_family_) &&
                                         (!qsa_vkv_active || (sl.n_pos + 32u < draft_n_ctx_per_slot_));
@@ -11332,7 +11377,7 @@ void LlamaEngine::scheduler_loop() const {
                 !soft_active &&
                 sl.req->params.enable_speculative &&
                 supports_spec_rollback_ &&
-                (mtp_ctx_ != nullptr ||
+                (mtp_fits_ctx ||
                  draft_fits_ctx ||
                  (!qsa_vkv_active && (l1_self_spec_enabled_ || opts_.spec_ngram || sl.req->params.spec_ngram_override)));
             if (spec_enabled && sl.generated_count + 1 < sl.req->params.max_tokens) {
@@ -11710,6 +11755,15 @@ void LlamaEngine::scheduler_loop() const {
                                     ? (cur_mm_seg->cell_start + cur_mm_seg->cell_count - sl.prompt_cursor)
                                     : (sl.req->prompt.size() - sl.prompt_cursor);
             size_t take = std::min(rem_prompt, n_batch_ - batch_count);
+            if (kv_virtual_active_) {
+                const size_t vkv_hot_limit = std::max<size_t>(512u, opts_.kv_virtual_hot_tokens);
+                const size_t ubatch_cap = std::max<size_t>(1u, llama_n_ubatch(ctx_));
+                if (sl.prompt_cursor < vkv_hot_limit && (moe_offload_active_ || effective_moe_cache_bytes_ > 0)) {
+                    take = std::min<size_t>(take, vkv_hot_limit - sl.prompt_cursor);
+                } else {
+                    take = std::min<size_t>(take, ubatch_cap);
+                }
+            }
             if (take == 0) continue;
 
             SlotBatchPlan plan;
@@ -13554,18 +13608,19 @@ void LlamaEngine::scheduler_loop() const {
                 }
                 uint32_t wanted = effective_wanted_draft(*req);
                 if (wanted > 0 && !draft_is_dflash_family_) {
+                    const bool mtp_moe_stream = (mtp_ctx_ != nullptr && moe_offload_active_);
                     if (accepted_in_step == m) {
                         sl.adaptive_draft_cap =
                             std::min<uint32_t>(wanted, std::max<uint32_t>(2u, sl.adaptive_draft_cap * 2u));
                     } else if (accepted_in_step > 0) {
                         const uint32_t next_pad =
-                            (req->params.temperature > 0.0f && effective_gpu_layers_ > 0) ? 1u : 2u;
+                            mtp_moe_stream ? 2u : ((req->params.temperature > 0.0f && effective_gpu_layers_ > 0) ? 1u : 2u);
                         sl.adaptive_draft_cap =
                             std::clamp<uint32_t>(static_cast<uint32_t>(accepted_in_step + next_pad), 1u, wanted);
                     } else {
                         sl.adaptive_draft_cap =
                             (effective_gpu_layers_ > 0)
-                                ? std::max<uint32_t>(1u, sl.adaptive_draft_cap / 2u)
+                                ? std::max<uint32_t>(mtp_moe_stream ? 2u : 1u, sl.adaptive_draft_cap / 2u)
                                 : 1u;
                     }
                 }

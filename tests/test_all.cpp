@@ -6231,9 +6231,8 @@ void test_smart_load_defaults() {
         }
         // Unified all-layer --cpu-moe + fast-NVMe lossless streaming probe
         {
-            // Fast NVMe (>= 450 MB/s) on 24 GiB RAM with >= 45% L1 MoE coverage keeps unified --cpu-moe,
-            // disables --moe-cache-aware (recording auto-suppression for post-clamp re-check), and marks
-            // auto-disabled MTP for DFlash2 companion pairing when non-PLE weight bytes exceed total RAM.
+            // Fast NVMe (>= 450 MB/s) on 24 GiB RAM keeps unified --cpu-moe and lossless streaming
+            // (!moe_cache_aware), and disables in-graph MTP when non-PLE weight bytes exceed total RAM.
             phollama::EngineLoadOptions lo;
             phollama::ExplicitEngineOptions eo;
             phollama::SmartLoadModelHints hints;
@@ -6250,13 +6249,10 @@ void test_smart_load_defaults() {
             CHECK(lo.n_cpu_moe == 0);
             CHECK(!lo.moe_cache_aware);
             CHECK(lo.moe_cache_mib >= 512u);
-            CHECK(lo.moe_cache_aware_auto_suppressed);
-            CHECK(lo.auto_moe_weight_bytes == hints.moe_weight_bytes);
-            CHECK(!lo.enable_mtp);
-            CHECK(lo.mtp_auto_disabled_for_ram);
+            CHECK(lo.enable_mtp);
         }
         {
-            // Explicit --no-moe-cache-aware must NOT set moe_cache_aware_auto_suppressed.
+            // Explicit --no-moe-cache-aware keeps moe_cache_aware disabled.
             phollama::EngineLoadOptions lo;
             phollama::ExplicitEngineOptions eo;
             eo.moe_cache_aware = true;
@@ -6272,10 +6268,9 @@ void test_smart_load_defaults() {
                 lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(40.22 * kGiB), 24ULL * kGiB, "qwen4exp", hints);
             CHECK(tr.applied);
             CHECK(!lo.moe_cache_aware);
-            CHECK(!lo.moe_cache_aware_auto_suppressed);
         }
         {
-            // Fast NVMe (>= 450 MB/s) under severe L1 starvation (< 35% MoE coverage) keeps --moe-cache-aware enabled.
+            // Fast NVMe (>= 450 MB/s) on 16 GiB RAM keeps lossless streaming (!moe_cache_aware) and built-in MTP.
             phollama::EngineLoadOptions lo;
             phollama::ExplicitEngineOptions eo;
             phollama::SmartLoadModelHints hints;
@@ -6290,12 +6285,28 @@ void test_smart_load_defaults() {
             CHECK(tr.applied);
             CHECK(lo.cpu_moe);
             CHECK(lo.n_cpu_moe == 0);
-            CHECK(lo.moe_cache_aware);
-            CHECK(!lo.enable_mtp);
-            CHECK(lo.mtp_auto_disabled_for_ram);
+            CHECK(!lo.moe_cache_aware);
+            CHECK(lo.enable_mtp);
         }
         {
-            // Explicit --no-mtp must NOT set mtp_auto_disabled_for_ram.
+            // Below 16 GiB RAM (e.g. 12 GiB) auto-disables built-in MTP on qwen4exp --cpu-moe.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(20.44 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.77 * kGiB);
+            hints.avail_ram_bytes = 9ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(34.09 * kGiB), 12ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(lo.cpu_moe);
+            CHECK(!lo.enable_mtp);
+        }
+        {
+            // Explicit --no-mtp keeps MTP disabled.
             phollama::EngineLoadOptions lo;
             phollama::ExplicitEngineOptions eo;
             eo.enable_mtp = true;
@@ -6311,10 +6322,9 @@ void test_smart_load_defaults() {
                 lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(32.77 * kGiB), 24ULL * kGiB, "qwen4exp", hints);
             CHECK(tr.applied);
             CHECK(!lo.enable_mtp);
-            CHECK(!lo.mtp_auto_disabled_for_ram);
         }
         {
-            // 32 GiB RAM keeps MTP enabled and mtp_auto_disabled_for_ram false.
+            // 32 GiB RAM keeps MTP enabled and lossless streaming (!moe_cache_aware).
             phollama::EngineLoadOptions lo;
             phollama::ExplicitEngineOptions eo;
             phollama::SmartLoadModelHints hints;
@@ -6328,7 +6338,6 @@ void test_smart_load_defaults() {
                 lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(40.22 * kGiB), 32ULL * kGiB, "qwen4exp", hints);
             CHECK(tr.applied);
             CHECK(lo.enable_mtp);
-            CHECK(!lo.mtp_auto_disabled_for_ram);
             CHECK(!lo.moe_cache_aware);
         }
         {

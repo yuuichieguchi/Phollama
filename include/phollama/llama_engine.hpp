@@ -380,6 +380,7 @@ private:
     // Optional built-in MTP draft context sharing model_ weights
     mutable llama_context* mtp_ctx_ = nullptr;
     uint32_t mtp_n_embd_ = 0;
+    uint32_t mtp_n_ctx_per_slot_ = 0;
     uint32_t n_rs_seq_ = 0;
 
     // Optional companion draft GGUF/SafeTensors or native DSpark model for speculative decoding

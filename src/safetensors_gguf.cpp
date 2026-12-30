@@ -35,6 +35,7 @@
 #include <unordered_set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -3991,96 +3992,118 @@ double probe_model_uncached_read_mbps(const std::string& model_path) {
         }
     }
 
-    constexpr size_t kBlockBytes = 256ULL * 1024ULL;
-    constexpr size_t kNumBlocks = 8u;
+    constexpr size_t kBlockBytes = 1024ULL * 1024ULL;
+    constexpr size_t kNumThreads = 4u;
+    constexpr size_t kBlocksPerThread = 2u;
+    constexpr size_t kTotalBlocks = kNumThreads * kBlocksPerThread;
     const uint64_t span = (fsize > kBlockBytes) ? (fsize - kBlockBytes) : 0ULL;
     double mbps = 0.0;
-    size_t total_read = 0;
+    std::atomic<size_t> total_read{0};
 
 #if defined(_WIN32)
-    void* aligned_buf = _aligned_malloc(kBlockBytes, 4096);
-    if (aligned_buf != nullptr) {
-        const std::wstring wpath = fs::path(target).wstring();
-        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            h = CreateFileW(wpath.c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        }
-        if (h != INVALID_HANDLE_VALUE) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < kNumBlocks; ++i) {
-                uint64_t off = (kNumBlocks > 1) ? (span * static_cast<uint64_t>(i)) / (kNumBlocks - 1ULL) : 0ULL;
-                off &= ~4095ULL;
-                LARGE_INTEGER li{};
-                li.QuadPart = static_cast<LONGLONG>(off);
-                if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
-                    break;
-                }
-                DWORD nread = 0;
-                if (!ReadFile(h, aligned_buf, static_cast<DWORD>(kBlockBytes), &nread, nullptr) || nread == 0) {
-                    break;
-                }
-                total_read += static_cast<size_t>(nread);
+    const std::wstring wpath = fs::path(target).wstring();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> workers;
+    workers.reserve(kNumThreads);
+    for (size_t tid = 0; tid < kNumThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            void* aligned_buf = _aligned_malloc(kBlockBytes, 4096);
+            if (aligned_buf == nullptr) return;
+            HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             }
-            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            CloseHandle(h);
-            if (total_read > 0 && elapsed > 0.0) {
-                mbps = (static_cast<double>(total_read) / (1024.0 * 1024.0)) / elapsed;
-            }
-        }
-        _aligned_free(aligned_buf);
-    }
-#elif defined(__APPLE__) || defined(__linux__)
-    void* aligned_buf = nullptr;
-    if (posix_memalign(&aligned_buf, 4096, kBlockBytes) == 0 && aligned_buf != nullptr) {
-        int fd = -1;
-#if defined(__linux__)
-        fd = ::open(target.c_str(), O_RDONLY | O_DIRECT);
-        bool used_direct = (fd >= 0);
-        if (fd < 0) {
-            fd = ::open(target.c_str(), O_RDONLY);
-        }
-        if (fd >= 0 && !used_direct) {
-            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        }
-#else
-        fd = ::open(target.c_str(), O_RDONLY);
-        if (fd >= 0) {
-            (void)::fcntl(fd, F_NOCACHE, 1);
-        }
-#endif
-        if (fd >= 0) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < kNumBlocks; ++i) {
-                uint64_t off = (kNumBlocks > 1) ? (span * static_cast<uint64_t>(i)) / (kNumBlocks - 1ULL) : 0ULL;
-                off &= ~4095ULL;
-                size_t got = 0;
-                while (got < kBlockBytes) {
-                    const ssize_t n = ::pread(fd, static_cast<uint8_t*>(aligned_buf) + got,
-                                              kBlockBytes - got, static_cast<off_t>(off + got));
-                    if (n < 0 && errno == EINTR) {
-                        continue;
-                    }
-                    if (n <= 0) {
+            if (h != INVALID_HANDLE_VALUE) {
+                size_t local_read = 0;
+                for (size_t bi = 0; bi < kBlocksPerThread; ++bi) {
+                    const size_t idx = tid * kBlocksPerThread + bi;
+                    uint64_t off = (kTotalBlocks > 1) ? (span * static_cast<uint64_t>(idx)) / (kTotalBlocks - 1ULL) : 0ULL;
+                    off &= ~4095ULL;
+                    LARGE_INTEGER li{};
+                    li.QuadPart = static_cast<LONGLONG>(off);
+                    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
                         break;
                     }
-                    got += static_cast<size_t>(n);
+                    DWORD nread = 0;
+                    if (!ReadFile(h, aligned_buf, static_cast<DWORD>(kBlockBytes), &nread, nullptr) || nread == 0) {
+                        break;
+                    }
+                    local_read += static_cast<size_t>(nread);
                 }
-                if (got == 0) {
-                    break;
+                CloseHandle(h);
+                total_read.fetch_add(local_read, std::memory_order_relaxed);
+            }
+            _aligned_free(aligned_buf);
+        });
+    }
+    for (auto& w : workers) w.join();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const size_t read_bytes = total_read.load(std::memory_order_relaxed);
+    if (read_bytes > 0 && elapsed > 0.0) {
+        mbps = (static_cast<double>(read_bytes) / (1024.0 * 1024.0)) / elapsed;
+    }
+#elif defined(__APPLE__) || defined(__linux__)
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> workers;
+    workers.reserve(kNumThreads);
+    for (size_t tid = 0; tid < kNumThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            void* aligned_buf = nullptr;
+            if (posix_memalign(&aligned_buf, 4096, kBlockBytes) != 0 || aligned_buf == nullptr) return;
+            int fd = -1;
+#if defined(__linux__)
+            fd = ::open(target.c_str(), O_RDONLY | O_DIRECT);
+            bool used_direct = (fd >= 0);
+            if (fd < 0) {
+                fd = ::open(target.c_str(), O_RDONLY);
+            }
+            if (fd >= 0 && !used_direct) {
+                (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+#else
+            fd = ::open(target.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                (void)::fcntl(fd, F_NOCACHE, 1);
+            }
+#endif
+            if (fd >= 0) {
+                size_t local_read = 0;
+                for (size_t bi = 0; bi < kBlocksPerThread; ++bi) {
+                    const size_t idx = tid * kBlocksPerThread + bi;
+                    uint64_t off = (kTotalBlocks > 1) ? (span * static_cast<uint64_t>(idx)) / (kTotalBlocks - 1ULL) : 0ULL;
+                    off &= ~4095ULL;
+                    size_t got = 0;
+                    while (got < kBlockBytes) {
+                        const ssize_t n = ::pread(fd, static_cast<uint8_t*>(aligned_buf) + got,
+                                                  kBlockBytes - got, static_cast<off_t>(off + got));
+                        if (n < 0 && errno == EINTR) {
+                            continue;
+                        }
+                        if (n <= 0) {
+                            break;
+                        }
+                        got += static_cast<size_t>(n);
+                    }
+                    if (got == 0) {
+                        break;
+                    }
+                    local_read += got;
                 }
-                total_read += got;
+                ::close(fd);
+                total_read.fetch_add(local_read, std::memory_order_relaxed);
             }
-            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            ::close(fd);
-            if (total_read > 0 && elapsed > 0.0) {
-                mbps = (static_cast<double>(total_read) / (1024.0 * 1024.0)) / elapsed;
-            }
-        }
-        std::free(aligned_buf);
+            std::free(aligned_buf);
+        });
+    }
+    for (auto& w : workers) w.join();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const size_t read_bytes = total_read.load(std::memory_order_relaxed);
+    if (read_bytes > 0 && elapsed > 0.0) {
+        mbps = (static_cast<double>(read_bytes) / (1024.0 * 1024.0)) / elapsed;
     }
 #endif
 
@@ -4205,8 +4228,8 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) &&
         is_hybrid_sparse_kv_arch &&
         hints.ple_weight_bytes >= (256ULL * 1024ULL * 1024ULL)) {
-        // Zero-copy mmap GGUF trunk pages are clean/reclaimable; lazy PLE shard stays on disk cache.
-        os_and_kv_reserve = std::max<uint64_t>(4608ULL * 1024ULL * 1024ULL, total_ram_bytes / 5ULL);
+        const uint64_t ple_ws_reserve = std::min<uint64_t>(2048ULL * 1024ULL * 1024ULL, hints.ple_weight_bytes / 4ULL);
+        os_and_kv_reserve = std::max<uint64_t>(4608ULL * 1024ULL * 1024ULL, total_ram_bytes / 4ULL) + ple_ws_reserve;
     }
     if ((explicit_opts.context_size || (explicit_opts.n_parallel && lopts.n_parallel > 1u)) && lopts.context_size > 0u) {
         const uint32_t res_ctx = resident_kv_tokens_for_ctx(lopts.context_size);
@@ -4227,9 +4250,12 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             (non_ple_bytes + (10ULL << 30) <= total_ram_bytes) &&
             (hints.avail_ram_bytes * 4ULL >= non_ple_bytes * 3ULL);
         if (!mmap_gguf_reclaimable_fit) {
-            const uint64_t avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
+            const uint64_t base_avail_reserve = (non_ple_bytes + (6ULL << 30) <= total_ram_bytes)
                 ? (512ULL * 1024ULL * 1024ULL)
                 : (1536ULL * 1024ULL * 1024ULL);
+            const uint64_t avail_reserve = (hints.ple_weight_bytes >= (1024ULL * 1024ULL * 1024ULL))
+                ? std::max<uint64_t>(base_avail_reserve, 2560ULL * 1024ULL * 1024ULL)
+                : base_avail_reserve;
             const uint64_t avail_budget = (hints.avail_ram_bytes > avail_reserve)
                 ? (hints.avail_ram_bytes - avail_reserve)
                 : (hints.avail_ram_bytes / 2ULL);
@@ -4299,11 +4325,17 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
            ((weight_bytes >= total_ram_bytes * 2ULL) ||
             (hints.is_moe && non_ple_bytes > uma_fit_budget)));
 
+    if (!explicit_opts.kv_virtual_hot_tokens && arch == "qwen4exp" &&
+        !is_vkv_explicit_off() && lopts.kv_virtual_hot_tokens <= 512u &&
+        ctx_mem_ref >= 16ULL * kGiBBytes) {
+        lopts.kv_virtual_hot_tokens = (ctx_mem_ref >= 24ULL * kGiBBytes) ? 16384u : 8192u;
+    }
+
     auto compute_moe_budget_bytes = [&]() -> uint64_t {
         const uint64_t moe_b = std::min<uint64_t>(hints.moe_weight_bytes, non_ple_bytes);
         const uint64_t dense_b = (non_ple_bytes > moe_b) ? (non_ple_bytes - moe_b) : (non_ple_bytes / 5ULL);
         const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
-        const uint64_t draft_res_b = (arch == "qwen4exp") ? (900ULL << 20) : 0ULL;
+        const uint64_t draft_res_b = (arch == "qwen4exp" && (lopts.enable_mtp || !lopts.draft_model_path.empty())) ? (576ULL << 20) : 0ULL;
         const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : default_agent_ctx();
         if (has_discrete_gpu) {
             const uint64_t fixed_vram_b = dense_b + ple_res_b + draft_res_b +
@@ -4315,11 +4347,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint32_t res_eff_ctx = resident_kv_tokens_for_ctx(eff_ctx);
         const uint64_t total_res_tokens =
             static_cast<uint64_t>(res_eff_ctx) * static_cast<uint64_t>(eff_parallel_for_vram);
-        const uint64_t kv_comp_b = (1280ULL << 20) +
+        const uint64_t kv_comp_b = (896ULL << 20) +
             ((total_res_tokens > 4096ULL)
                  ? ((total_res_tokens - 4096ULL) * effective_kv_bpt * kv_mult_x4) / 4ULL
                  : 0ULL);
-        const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 22ULL) / 100ULL);
+        const uint64_t os_res_b = std::max<uint64_t>(3072ULL << 20, (total_ram_bytes * 12ULL) / 100ULL);
         const uint64_t fixed_b = os_res_b + dense_b + ple_res_b + draft_res_b + kv_comp_b;
         uint64_t cap_b = (total_ram_bytes > fixed_b) ? (total_ram_bytes - fixed_b) : 0ULL;
         if (hints.avail_ram_bytes > 0) {
@@ -4341,7 +4373,7 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         if (has_discrete_gpu) {
             cap_b = std::min<uint64_t>(cap_b, (moe_b * 90ULL) / 100ULL);
         } else {
-            cap_b = std::min<uint64_t>({cap_b, (total_ram_bytes * 58ULL) / 100ULL, (moe_b * 90ULL) / 100ULL});
+            cap_b = std::min<uint64_t>({cap_b, (total_ram_bytes * 72ULL) / 100ULL, (moe_b * 95ULL) / 100ULL});
         }
         const size_t rounded_mib = static_cast<size_t>((cap_b / (256ULL << 20)) * 256ULL);
         return std::max<size_t>(512u, rounded_mib);
@@ -4357,9 +4389,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             lopts.moe_quant = "none";
         }
         if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
-            total_ram_bytes > 0 && total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
+            total_ram_bytes > 0 && non_ple_bytes > total_ram_bytes &&
+            ((lopts.cpu_moe && arch == "qwen4exp")
+                 ? (total_ram_bytes < 16ULL * kGiBBytes)
+                 : (total_ram_bytes <= 24ULL * kGiBBytes))) {
             lopts.enable_mtp = false;
-            lopts.mtp_auto_disabled_for_ram = true;
             applied_items.push_back("--no-mtp");
         }
         if (!explicit_opts.dense_quant && !hints.is_compact_quant && effective_pressure_mem <= 40ULL * kGiBBytes &&
@@ -4387,9 +4421,6 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
             if (!high_l1_dflash) {
                 lopts.moe_cache_aware = true;
                 applied_items.push_back("--moe-cache-aware");
-            } else {
-                lopts.moe_cache_aware_auto_suppressed = true;
-                lopts.auto_moe_weight_bytes = hints.moe_weight_bytes;
             }
         }
         if (!explicit_opts.moe_cache_cpu_share) {
@@ -4482,9 +4513,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 applied_items.push_back("--cpu-moe");
             }
             if (!explicit_opts.enable_mtp && !explicit_opts.draft_model_path && lopts.enable_mtp &&
-                total_ram_bytes > 0 && total_ram_bytes <= 24ULL * kGiBBytes && non_ple_bytes > total_ram_bytes) {
+                total_ram_bytes > 0 && non_ple_bytes > total_ram_bytes &&
+                ((lopts.cpu_moe && arch == "qwen4exp")
+                     ? (total_ram_bytes < 16ULL * kGiBBytes)
+                     : (total_ram_bytes <= 24ULL * kGiBBytes))) {
                 lopts.enable_mtp = false;
-                lopts.mtp_auto_disabled_for_ram = true;
                 applied_items.push_back("--no-mtp");
             }
             if (!explicit_opts.moe_cache_mib && lopts.moe_cache_mib == 0) {
@@ -4505,18 +4538,15 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
                 const uint64_t resident_moe_b = static_cast<uint64_t>(lopts.moe_cache_mib) * 1024ULL * 1024ULL;
                 const bool high_l1_dflash = (arch == "qwen4exp") && (hints.moe_weight_bytes > 0) &&
                     (resident_moe_b * 100ULL >= hints.moe_weight_bytes * 45ULL);
-                const bool fast_nvme_gguf = (hints.backing_read_mbps >= 450.0) &&
-                    (hints.moe_weight_bytes == 0 || resident_moe_b * 100ULL >= hints.moe_weight_bytes * 45ULL);
+                const bool fast_nvme_gguf = (hints.backing_read_mbps >= 450.0);
                 if (!high_l1_dflash && !fast_nvme_gguf) {
                     lopts.moe_cache_aware = true;
                     applied_items.push_back("--moe-cache-aware");
-                } else {
-                    lopts.moe_cache_aware_auto_suppressed = true;
-                    lopts.auto_moe_weight_bytes = hints.moe_weight_bytes;
                 }
             }
             if (!explicit_opts.moe_cache_cpu_share) {
-                lopts.moe_cache_cpu_share = 0.5f;
+                const bool fast_nvme_l1_retain = (hints.backing_read_mbps >= 450.0) && (lopts.moe_cache_mib >= 4096u);
+                lopts.moe_cache_cpu_share = fast_nvme_l1_retain ? 0.0f : 0.5f;
             }
             if (!explicit_opts.lazy_mode && lopts.lazy_mode != "on") {
                 lopts.lazy_mode = "on";
