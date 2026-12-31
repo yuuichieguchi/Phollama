@@ -225,6 +225,7 @@ JsonValue telemetry_to_json(const ServerTelemetrySnapshot& snap) {
     eo["active_gpu_count"] = static_cast<int64_t>(eng.active_gpu_count);
     eo["moe_offload_active"] = eng.moe_offload_active;
     eo["moe_cache_bytes"] = eng.moe_cache_bytes;
+    eo["moe_cache_bias"] = static_cast<double>(eng.moe_cache_bias);
     eo["moe_quant"] = eng.moe_quant;
     eo["dense_quant"] = eng.dense_quant;
     eo["mtp_enabled"] = eng.mtp_enabled;
@@ -388,6 +389,7 @@ ServerTelemetrySnapshot telemetry_from_json(const JsonValue& val) {
         eng.active_gpu_count = static_cast<int32_t>(eo.at_or_null("active_gpu_count").as_int(1));
         eng.moe_offload_active = eo.at_or_null("moe_offload_active").as_bool(false);
         eng.moe_cache_bytes = static_cast<size_t>(std::max<int64_t>(0, eo.at_or_null("moe_cache_bytes").as_int(0)));
+        eng.moe_cache_bias = static_cast<float>(std::max(0.0, eo.at_or_null("moe_cache_bias").as_double(0.0)));
         eng.moe_quant = eo.at_or_null("moe_quant").as_string_or("none");
         eng.dense_quant = eo.at_or_null("dense_quant").as_string_or("none");
         eng.mtp_enabled = eo.at_or_null("mtp_enabled").as_bool(false);

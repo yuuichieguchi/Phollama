@@ -71,7 +71,8 @@ public:
         uint32_t kv_virtual_hot_tokens,
         size_t kv_virtual_max_mib,
         const std::string& kv_virtual_dir = "",
-        uint32_t n_parallel = 0);
+        uint32_t n_parallel = 0,
+        float moe_cache_bias = 0.30f);
 
 private:
     struct Entry {

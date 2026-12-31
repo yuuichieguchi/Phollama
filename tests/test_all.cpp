@@ -17396,6 +17396,99 @@ int main(int argc, char** argv) {
         }
     }
 
+    // [MetalTopkMoeBiasParity] Verify fused kernel_topk_moe_f32 with pre-softmax selection bias
+    // (ops_topk_moe_bias_norm) picks top-k from (logits + bias) while emitting unbiased softmax weights.
+    {
+        ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+        if (gpu) {
+            const int64_t top_k = 8;
+            float worst_err = 0.0f;
+            for (int64_t n_exp : {128LL, 256LL}) {
+                std::vector<float> bias(static_cast<size_t>(n_exp), 0.0f);
+                for (int64_t e = 0; e < n_exp; ++e) {
+                    bias[static_cast<size_t>(e)] = (e % 2 == 0) ? 0.30f : 0.0f;
+                }
+                for (int64_t n_tok : {1LL, 2LL, 8LL}) {
+                    std::vector<float> logits(static_cast<size_t>(n_tok * n_exp));
+                    for (size_t i = 0; i < logits.size(); ++i) {
+                        logits[i] = 2.0f * std::sin(static_cast<float>(i) * 0.213f + 0.07f)
+                                  + 0.35f * std::cos(static_cast<float>(i) * 0.617f);
+                    }
+                    ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+                    ggml_context* ctx = ggml_init(gp);
+                    ggml_tensor* L = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_exp, n_tok);
+                    ggml_tensor* B = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_exp);
+                    ggml_tensor* P = ggml_soft_max(ctx, L);
+                    ggml_tensor* SEL = ggml_add(ctx, L, B);
+                    ggml_tensor* PR = ggml_reshape_3d(ctx, P, 1, n_exp, n_tok);
+                    ggml_tensor* IDX_ALL = ggml_argsort(ctx, SEL, GGML_SORT_ORDER_DESC);
+                    ggml_tensor* IDS = ggml_view_2d(ctx, IDX_ALL, top_k, n_tok, IDX_ALL->nb[1], 0);
+                    ggml_tensor* W_RAW = ggml_get_rows(ctx, PR, IDS);
+                    ggml_tensor* W_2D = ggml_reshape_2d(ctx, W_RAW, top_k, n_tok);
+                    ggml_tensor* W_SUM = ggml_sum_rows(ctx, W_2D);
+                    ggml_tensor* W_CL = ggml_clamp(ctx, W_SUM, 1e-6f, INFINITY);
+                    ggml_tensor* W_N = ggml_div(ctx, W_2D, W_CL);
+                    ggml_tensor* W_OUT = ggml_reshape_3d(ctx, W_N, 1, top_k, n_tok);
+                    ggml_tensor* IDS_C = ggml_cont(ctx, IDS);
+                    ggml_cgraph* gf = ggml_new_graph_custom(ctx, 128, false);
+                    ggml_build_forward_expand(gf, W_OUT);
+                    ggml_build_forward_expand(gf, IDS_C);
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+                    CHECK(buf != nullptr);
+                    ggml_backend_tensor_set(L, logits.data(), 0, logits.size() * sizeof(float));
+                    ggml_backend_tensor_set(B, bias.data(), 0, bias.size() * sizeof(float));
+                    ggml_backend_graph_compute(gpu, gf);
+                    std::vector<float> w_gpu(static_cast<size_t>(n_tok * top_k));
+                    std::vector<int32_t> id_gpu(static_cast<size_t>(n_tok * top_k));
+                    ggml_backend_tensor_get(W_OUT, w_gpu.data(), 0, w_gpu.size() * sizeof(float));
+                    ggml_backend_tensor_get(IDS_C, id_gpu.data(), 0, id_gpu.size() * sizeof(int32_t));
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(ctx);
+
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        const float* row = logits.data() + t * n_exp;
+                        double mx = -1e30;
+                        for (int64_t e = 0; e < n_exp; ++e) mx = std::max(mx, static_cast<double>(row[e]));
+                        std::vector<double> probs(static_cast<size_t>(n_exp));
+                        std::vector<float> sel_scores(static_cast<size_t>(n_exp));
+                        double sm = 0.0;
+                        for (int64_t e = 0; e < n_exp; ++e) {
+                            probs[static_cast<size_t>(e)] = std::exp(static_cast<double>(row[e]) - mx);
+                            sm += probs[static_cast<size_t>(e)];
+                            sel_scores[static_cast<size_t>(e)] = row[e] + bias[static_cast<size_t>(e)];
+                        }
+                        std::vector<int32_t> ord(static_cast<size_t>(n_exp));
+                        for (int64_t e = 0; e < n_exp; ++e) {
+                            probs[static_cast<size_t>(e)] /= sm;
+                            ord[static_cast<size_t>(e)] = static_cast<int32_t>(e);
+                        }
+                        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
+                            if (sel_scores[static_cast<size_t>(a)] != sel_scores[static_cast<size_t>(b)]) {
+                                return sel_scores[static_cast<size_t>(a)] > sel_scores[static_cast<size_t>(b)];
+                            }
+                            return a < b;
+                        });
+                        double top_sm = 0.0;
+                        for (int64_t k = 0; k < top_k; ++k) top_sm += probs[static_cast<size_t>(ord[static_cast<size_t>(k)])];
+                        top_sm = std::max(top_sm, 1e-6);
+                        for (int64_t k = 0; k < top_k; ++k) {
+                            const size_t oi = static_cast<size_t>(t * top_k + k);
+                            CHECK(id_gpu[oi] == ord[static_cast<size_t>(k)]);
+                            const float ref_w = static_cast<float>(probs[static_cast<size_t>(ord[static_cast<size_t>(k)])] / top_sm);
+                            const float err = std::fabs(w_gpu[oi] - ref_w);
+                            if (err > worst_err) worst_err = err;
+                            CHECK(err < 1e-5f);
+                        }
+                    }
+                }
+            }
+            ggml_backend_free(gpu);
+            std::cout << "  [MetalTopkMoeBiasParity] PASS (max_abs_err=" << worst_err << ")\n";
+        } else {
+            std::cout << "  [MetalTopkMoeBiasParity] SKIP (no GPU backend)\n";
+        }
+    }
+
     // [HybridLinearUmaBudget] Verify hybrid linear-attention GGUF counts recurrent layers
     // at 3 MiB * n_slots each rather than full-attention KV cache.
     {
@@ -20063,6 +20156,59 @@ int main(int argc, char** argv) {
         auto opts0 = reg.default_load_options_copy();
         CHECK(!opts0.n_parallel_explicit);
         std::cout << "  [EngineConfigParallelPersistence] PASS\n";
+    }
+
+    // [MoECacheRoutingConfigParity] Verify default moe_cache_bias=0.30, storage round-trip,
+    // and HTTP GET/POST /v1/engine/config handling for moe_cache_routing / moe_cache_bias.
+    {
+        const std::string cfg_path = tmp_dir + "/phollama_test_mcr_cfg.json";
+        const char* prev_cfg = std::getenv("PHOLLAMA_CONFIG_PATH");
+        std::string saved_cfg = prev_cfg ? prev_cfg : "";
+        ::setenv("PHOLLAMA_CONFIG_PATH", cfg_path.c_str(), 1);
+
+        phollama::AppStorageConfig def_sc;
+        CHECK(std::fabs(def_sc.moe_cache_bias - 0.30f) < 1e-6f);
+        def_sc.moe_cache_bias = 0.0f;
+        std::string serr;
+        CHECK(phollama::save_app_storage_config(def_sc, &serr));
+        bool found = false;
+        const phollama::AppStorageConfig loaded_off = phollama::load_app_storage_config(&found);
+        CHECK(found);
+        CHECK(std::fabs(loaded_off.moe_cache_bias - 0.0f) < 1e-6f);
+
+        phollama::ModelRegistry reg;
+        phollama::HttpServer srv(reg, phollama::ServerConfig{});
+        const std::string get_resp1 = http_request_socketpair(srv,
+            "GET /v1/engine/config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        CHECK(get_resp1.find("200 OK") != std::string::npos);
+        CHECK(get_resp1.find("\"moe_cache_routing\":\"on\"") != std::string::npos);
+
+        const std::string post_off_body = "{\"moe_cache_routing\":\"off\"}";
+        const std::string post_off = http_request_socketpair(srv,
+            "POST /v1/engine/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(post_off_body.size()) + "\r\nConnection: close\r\n\r\n" + post_off_body);
+        CHECK(post_off.find("200 OK") != std::string::npos);
+        CHECK(post_off.find("\"moe_cache_routing\":\"off\"") != std::string::npos);
+        CHECK(std::fabs(reg.default_load_options_copy().moe_cache_bias - 0.0f) < 1e-6f);
+
+        const std::string post_on_body = "{\"moe_cache_routing\":\"on\"}";
+        const std::string post_on = http_request_socketpair(srv,
+            "POST /v1/engine/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(post_on_body.size()) + "\r\nConnection: close\r\n\r\n" + post_on_body);
+        CHECK(post_on.find("200 OK") != std::string::npos);
+        CHECK(post_on.find("\"moe_cache_routing\":\"on\"") != std::string::npos);
+        CHECK(std::fabs(reg.default_load_options_copy().moe_cache_bias - 0.30f) < 1e-6f);
+
+        const std::string post_num_body = "{\"moe_cache_bias\":0.45}";
+        const std::string post_num = http_request_socketpair(srv,
+            "POST /v1/engine/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(post_num_body.size()) + "\r\nConnection: close\r\n\r\n" + post_num_body);
+        CHECK(post_num.find("200 OK") != std::string::npos);
+        CHECK(std::fabs(reg.default_load_options_copy().moe_cache_bias - 0.45f) < 1e-5f);
+
+        if (prev_cfg) ::setenv("PHOLLAMA_CONFIG_PATH", saved_cfg.c_str(), 1);
+        else ::unsetenv("PHOLLAMA_CONFIG_PATH");
+        std::cout << "  [MoECacheRoutingConfigParity] PASS\n";
     }
 
     // [UmaSmartDefaultsParallelKvReserve]

@@ -62,6 +62,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
     eo.n_cpu_moe = (base_opts.n_cpu_moe != def.n_cpu_moe);
     eo.moe_cache_mib = (base_opts.moe_cache_mib != def.moe_cache_mib);
     eo.moe_cache_aware = (base_opts.moe_cache_aware != def.moe_cache_aware);
+    eo.moe_cache_bias = (base_opts.moe_cache_bias != def.moe_cache_bias);
     eo.moe_cache_cpu_share = (base_opts.moe_cache_cpu_share != def.moe_cache_cpu_share);
     eo.tensor_buft_overrides = (base_opts.tensor_buft_overrides != def.tensor_buft_overrides);
     eo.kv_virtual_mode = (base_opts.kv_virtual_mode != def.kv_virtual_mode);
@@ -633,7 +634,8 @@ std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
     uint32_t kv_virtual_hot_tokens,
     size_t kv_virtual_max_mib,
     const std::string& kv_virtual_dir,
-    uint32_t n_parallel) {
+    uint32_t n_parallel,
+    float moe_cache_bias) {
     // Lock ordering invariant: always lock load_mutex_ before mutex_ (matches acquire()).
     std::lock_guard<std::mutex> load_lock(load_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -643,6 +645,7 @@ std::vector<std::string> ModelRegistry::update_engine_config_and_unload(
     default_opts_.kv_virtual_hot_tokens = kv_virtual_hot_tokens;
     default_opts_.kv_virtual_max_mib = kv_virtual_max_mib;
     default_opts_.kv_virtual_dir = kv_virtual_dir;
+    default_opts_.moe_cache_bias = std::clamp(moe_cache_bias, 0.0f, 5.0f);
     if (n_parallel == 0u) {
         default_opts_.n_parallel = 4u;
         default_opts_.n_parallel_explicit = false;

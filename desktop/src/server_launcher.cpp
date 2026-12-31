@@ -385,7 +385,9 @@ int ServerLauncher::run_smoke_test() {
     int st_cfg = 0;
     std::string body_cfg;
     if (!http_get_local(launcher.port(), "/v1/engine/config", st_cfg, body_cfg, 3000) ||
-        st_cfg != 200 || body_cfg.find("\"kv_virtual_mode\"") == std::string::npos) {
+        st_cfg != 200 ||
+        body_cfg.find("\"kv_virtual_mode\"") == std::string::npos ||
+        body_cfg.find("\"moe_cache_routing\"") == std::string::npos) {
         std::cerr << "[smoke-test] FAIL: /v1/engine/config status=" << st_cfg << " body=" << body_cfg << "\n";
         launcher.stop();
         return 4;
@@ -398,6 +400,7 @@ int ServerLauncher::run_smoke_test() {
         body_ui.find("ctxSizeSelect") == std::string::npos ||
         body_ui.find("kvVirtualSelect") == std::string::npos ||
         body_ui.find("kvVirtualQuantSelect") == std::string::npos ||
+        body_ui.find("moeCacheRoutingSelect") == std::string::npos ||
         body_ui.find("applyEngineCfgBtn") == std::string::npos ||
         body_ui.find("vkvHudRow") == std::string::npos) {
         std::cerr << "[smoke-test] FAIL: Web UI missing expected controls (status=" << st_ui << ")\n";

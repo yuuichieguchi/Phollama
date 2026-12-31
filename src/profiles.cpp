@@ -125,6 +125,8 @@ bool apply_profile_key_value(const std::string& key_raw,
         } else if (key == "moe_cache_aware") {
             if (!parse_bool_val(value, b)) { err_out = "Invalid bool for " + key; return false; }
             opts.moe_cache_aware = b;
+        } else if (key == "moe_cache_bias") {
+            opts.moe_cache_bias = std::clamp(std::stof(value), 0.0f, 5.0f);
         } else if (key == "moe_adapt_mid") {
             if (!parse_bool_val(value, b)) { err_out = "Invalid bool for " + key; return false; }
             opts.moe_adapt_mid = b;
@@ -247,6 +249,7 @@ bool save_model_profile(const ModelProfile& profile, std::string& saved_path_out
     eo["cpu_moe"] = o.cpu_moe;
     eo["moe_cache_mib"] = static_cast<int64_t>(o.moe_cache_mib);
     eo["moe_cache_aware"] = o.moe_cache_aware;
+    eo["moe_cache_bias"] = static_cast<double>(std::clamp(o.moe_cache_bias, 0.0f, 5.0f));
     eo["moe_adapt_mid"] = o.moe_adapt_mid;
     eo["vision_mode"] = o.vision_mode;
     if (!o.mmproj_path.empty()) eo["mmproj_path"] = o.mmproj_path;

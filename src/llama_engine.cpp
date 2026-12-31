@@ -2341,7 +2341,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                                ggml_type tk,
                                ggml_type tv,
                                size_t moe_bytes,
-                               uint32_t n_rs_seq_req) {
+                               uint32_t n_rs_seq_req,
+                               size_t prefill_swap_bytes = 0) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = ctx_sz;
         cp.n_batch = logical_batch_sz;
@@ -2356,7 +2357,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         cp.type_k = tk;
         cp.type_v = tv;
         cp.moe_cache_size = gpu_offload ? moe_bytes : 0;
+        cp.moe_cache_prefill_swap_size = gpu_offload ? prefill_swap_bytes : 0;
         cp.moe_cache_cpu_share = clamped_moe_cpu_share;
+        cp.moe_cache_bias = std::clamp(opts_.moe_cache_bias, 0.0f, 5.0f);
         cp.n_rs_seq = n_rs_seq_req;
         cp.no_perf = true;
         cp.offload_kqv = gpu_offload;
@@ -2378,6 +2381,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_type active_tk = req_type_k;
     ggml_type active_tv = req_type_v;
     size_t active_moe_bytes = (req_gpu_layers > 0) ? req_moe_cache_bytes : 0;
+    size_t active_prefill_swap_bytes = 0;
 
     bool is_uma_gpu = false;
 #if defined(__APPLE__)
@@ -2430,6 +2434,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             }
         }
         size_t kv_compute_reserve = 512ULL * 1024ULL * 1024ULL;
+        uint64_t stationary_b_uma = 0;
+        uint64_t prefill_act_b_uma = 0;
         if (model_ != nullptr) {
             uint32_t est_kv_ctx = total_ctx;
             if (long_vkv_ctx) {
@@ -2449,6 +2455,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             const uint64_t max_host_moe_layer_b = llama_model_max_host_moe_layer_bytes(model_);
             if (max_host_moe_layer_b > 0) {
                 const uint64_t stationary_b = max_host_moe_layer_b * 2ULL;
+                stationary_b_uma = stationary_b;
                 const uint64_t n_embd = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd(model_)));
                 const uint64_t n_embd_out = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd_out(model_)));
                 const llama_vocab* v_est = llama_model_get_vocab(model_);
@@ -2462,6 +2469,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     : 0ULL;
                 const uint64_t prefill_logits_b = static_cast<uint64_t>(target_batch) * n_vocab * sizeof(float);
                 const uint64_t prefill_act_b = static_cast<uint64_t>(target_batch) * n_embd * 16ULL * sizeof(float);
+                prefill_act_b_uma = prefill_act_b;
                 const uint64_t layer_major_reserve_b =
                     stationary_b + h_host_b + ple_host_b + prefill_logits_b + prefill_act_b;
                 kv_compute_reserve += static_cast<size_t>(
@@ -2526,11 +2534,35 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         clamp_in.gpu_reserve_bytes = kGpuReserveBytes;
         clamp_in.cap_gpu_total_bytes = cap_gpu_total;
         const size_t safe_cap = compute_uma_moe_cache_safe_cap_bytes(clamp_in);
+        const char* env_ps = std::getenv("PHOLLAMA_PREFILL_SWAP");
+        const bool allow_prefill_swap = (env_ps == nullptr || std::atoi(env_ps) != 0);
+        const uint64_t tg_short_sched_b = std::min<uint64_t>(prefill_act_b_uma, 128ULL * 1024ULL * 1024ULL);
+        const uint64_t mtp_decode_b     = uma_budget.load_mtp ? (160ULL * 1024ULL * 1024ULL) : 0ULL;
+        const uint64_t pred_decode_b    = 64ULL * 1024ULL * 1024ULL;
+        const uint64_t decode_coexist_b = tg_short_sched_b + mtp_decode_b + pred_decode_b;
+        const uint64_t net_reclaim_b    = (stationary_b_uma > decode_coexist_b)
+            ? (stationary_b_uma - decode_coexist_b)
+            : 0ULL;
+        if (allow_prefill_swap && net_reclaim_b > 0 && active_moe_bytes > safe_cap) {
+            UmaMoeSafetyClampInput decode_in = clamp_in;
+            decode_in.reserve_bytes = (decode_in.reserve_bytes > net_reclaim_b)
+                ? (decode_in.reserve_bytes - static_cast<size_t>(net_reclaim_b))
+                : 0;
+            decode_in.gpu_reserve_bytes = (decode_in.gpu_reserve_bytes > net_reclaim_b)
+                ? (decode_in.gpu_reserve_bytes - static_cast<size_t>(net_reclaim_b))
+                : 0;
+            const size_t decode_cap = compute_uma_moe_cache_safe_cap_bytes(decode_in);
+            if (decode_cap > safe_cap) {
+                active_prefill_swap_bytes = std::min<size_t>(
+                    decode_cap - safe_cap, static_cast<size_t>(net_reclaim_b));
+            }
+        }
         if (active_moe_bytes > safe_cap) {
             std::fprintf(stderr,
-                "[phollama] UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, gpu_free %.1f GiB, reserve %.1f GiB) for zero swap\n",
+                "[phollama] UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB resident + %llu MiB prefill_swap (avail %.1f GiB, gpu_free %.1f GiB, reserve %.1f GiB) for zero swap\n",
                 (unsigned long long) (active_moe_bytes / (1024ULL * 1024ULL)),
                 (unsigned long long) (safe_cap / (1024ULL * 1024ULL)),
+                (unsigned long long) (active_prefill_swap_bytes / (1024ULL * 1024ULL)),
                 (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
                 (min_gpu_free_target != std::numeric_limits<size_t>::max())
                     ? (double) min_gpu_free_target / (1024.0 * 1024.0 * 1024.0)
@@ -2561,17 +2593,25 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
     ctx_ = llama_init_from_model(
         model_,
-        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, req_rs_seq));
+        make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, req_rs_seq, active_prefill_swap_bytes));
+
+    if (!ctx_ && active_prefill_swap_bytes > 0) {
+        active_prefill_swap_bytes = 0;
+        ctx_ = llama_init_from_model(
+            model_,
+            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, req_rs_seq, 0));
+    }
 
     if (!ctx_ && req_rs_seq > 0) {
         req_rs_seq = 0;
         ctx_ = llama_init_from_model(
             model_,
-            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, 0));
+            make_ctx_params(total_ctx, target_batch, logical_batch, opts_.flash_attn, req_gpu_layers > 0, active_tk, active_tv, active_moe_bytes, 0, 0));
     }
 
     // Retry with stepped-down MoE VRAM cache sizes before disabling it completely
     if (!ctx_ && active_moe_bytes > 0) {
+        active_prefill_swap_bytes = 0;
         constexpr size_t kMinRetryBytes = 256ULL * 1024ULL * 1024ULL;
         constexpr size_t kAlignRetry = 64ULL * 1024ULL * 1024ULL;
         size_t try_moe = (active_moe_bytes / 2ULL) & ~(kAlignRetry - 1ULL);
@@ -2757,7 +2797,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     effective_type_v_ = static_cast<int32_t>(active_tv);
     effective_cache_type_k_str_ = ggml_type_name(active_tk);
     effective_cache_type_v_str_ = ggml_type_name(active_tv);
-    effective_moe_cache_bytes_ = active_moe_bytes;
+    effective_moe_cache_bytes_ = active_moe_bytes + active_prefill_swap_bytes;
     n_rs_seq_ = llama_n_rs_seq(ctx_);
     supports_partial_seq_rm_ =
         !llama_model_is_recurrent(model_) &&
@@ -3540,6 +3580,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     extra["moe_cpu_offload"] = moe_offload_active_;
     extra["moe_cache_mib"] = static_cast<int64_t>(effective_moe_cache_bytes_ / (1024ULL * 1024ULL));
     extra["moe_cache_aware"] = opts_.moe_cache_aware;
+    extra["moe_cache_bias"] = static_cast<double>(std::clamp(opts_.moe_cache_bias, 0.0f, 5.0f));
     extra["moe_cache_cpu_share"] = static_cast<double>(clamped_moe_cpu_share);
     extra["moe_quant"] = resolved_moe_quant;
     extra["dense_quant"] = resolved_dense_quant;
@@ -4316,6 +4357,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         live_telemetry_.disk_kv_max_bytes = opts_.kv_cache_max_mib * 1024ULL * 1024ULL;
         live_telemetry_.moe_offload_active = moe_offload_active_;
         live_telemetry_.moe_cache_bytes = effective_moe_cache_bytes_;
+        live_telemetry_.moe_cache_bias = (effective_moe_cache_bytes_ > 0 && !opts_.moe_cache_aware)
+                                             ? std::clamp(opts_.moe_cache_bias, 0.0f, 5.0f)
+                                             : 0.0f;
         live_telemetry_.moe_quant = resolved_moe_quant;
         live_telemetry_.dense_quant = resolved_dense_quant;
         live_telemetry_.mtp_enabled = (mtp_ctx_ != nullptr);

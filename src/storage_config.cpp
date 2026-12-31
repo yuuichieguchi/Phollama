@@ -393,6 +393,15 @@ AppStorageConfig load_app_storage_config(bool* found_file) {
                 cfg.n_parallel = 0;
             }
         }
+        if (j.contains("moe_cache_routing")) {
+            const std::string mr = lower_copy(j.at_or_null("moe_cache_routing").as_string());
+            if (mr == "off") cfg.moe_cache_bias = 0.0f;
+            else if (mr == "on") cfg.moe_cache_bias = 0.30f;
+        }
+        if (j.contains("moe_cache_bias")) {
+            const double mb = j.at_or_null("moe_cache_bias").as_double(0.30);
+            cfg.moe_cache_bias = static_cast<float>(std::clamp(mb, 0.0, 5.0));
+        }
     } catch (...) {
         return cfg;
     }
@@ -421,6 +430,7 @@ bool save_app_storage_config(const AppStorageConfig& cfg, std::string* err_out) 
     obj["kv_virtual_max_mib"] = static_cast<int64_t>(std::clamp<size_t>(cfg.kv_virtual_max_mib, 256u, 1048576u));
     obj["kv_virtual_dir"] = cfg.kv_virtual_dir;
     obj["n_parallel"] = static_cast<int64_t>(cfg.n_parallel <= 16u ? cfg.n_parallel : 0u);
+    obj["moe_cache_bias"] = static_cast<double>(std::clamp(cfg.moe_cache_bias, 0.0f, 5.0f));
     const std::string payload = JsonValue(std::move(obj)).dump(2) + "\n";
 
     const fs::path tmp_path(unique_temp_sibling(path));

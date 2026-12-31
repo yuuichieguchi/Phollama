@@ -21,6 +21,7 @@ struct AppStorageConfig {
     size_t kv_virtual_max_mib = 16384;       // [256, 1048576]
     std::string kv_virtual_dir;              // empty = default ~/.cache/phollama/vkv
     uint32_t n_parallel = 0;                 // 0 = auto, or [1, 16] concurrent slots
+    float moe_cache_bias = 0.30f;            // Decode-only L1-resident MoE tie-break bias (0 = exact, default 0.30)
 };
 
 struct StorageVolumeInfo {

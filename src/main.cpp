@@ -402,6 +402,16 @@ bool try_parse_engine_opt(int& i,
         if (explicit_opts) explicit_opts->moe_cache_aware = true;
         return true;
     }
+    if (arg == "--moe-cache-bias" && i + 1 < argc) {
+        lopts.moe_cache_bias = std::clamp(std::stof(argv[++i]), 0.0f, 5.0f);
+        if (explicit_opts) explicit_opts->moe_cache_bias = true;
+        return true;
+    }
+    if (arg == "--no-moe-cache-bias") {
+        lopts.moe_cache_bias = 0.0f;
+        if (explicit_opts) explicit_opts->moe_cache_bias = true;
+        return true;
+    }
     if (arg == "--moe-cache-cpu-share" && i + 1 < argc) {
         lopts.moe_cache_cpu_share = std::stof(argv[++i]);
         if (explicit_opts) explicit_opts->moe_cache_cpu_share = true;
@@ -897,7 +907,7 @@ Usage:
                  [--batch-size <n>] [--parallel <n>] [--max-loaded-models <n>]
                  [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--radix-seqs <n>]
                  [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>] [--spec-draft-max <n>]
-                 [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-cpu-share <0..1>]
+                 [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-bias <0..5>] [--no-moe-cache-bias] [--moe-cache-cpu-share <0..1>]
                  [--moe-quant <none|auto|mixed|q4_0|iq3_xxs|q2_k|q3_k|iq2_s|iq2_xs|iq2_xxs|q2_0>]
                  [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                  [--imatrix <path|auto|none>] [--no-imatrix] [--imatrix-auto-fetch] [--moe-bpw <float>] [--sensitivity-profile <id|path>]
@@ -949,7 +959,7 @@ Usage:
                [--cache-type-k <dtype>] [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>]
                [--kv-streaming] [--kv-resident <n>] [--kv-grow] [--kv-grow-init <n>] [--kv-hadamard | --no-kv-hadamard]
                [--kv-virtual <auto|on|off>] [--kv-virtual-dir <dir>] [--kv-virtual-max-mib <mib>] [--kv-virtual-hot-tokens <n>] [--kv-virtual-quant <hq4_0|q8_0|asym>] [--kv-virtual-jaccard <0..1>]
-               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-quant <mode>]
+               [--cpu-moe] [--n-cpu-moe <n>] [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-bias <0..5>] [--no-moe-cache-bias] [--moe-quant <mode>]
                [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
                [--imatrix <path|auto|none>] [--no-imatrix] [--imatrix-auto-fetch] [--moe-bpw <float>] [--sensitivity-profile <id|path>]
                [--gguf-cache-dir <dir>] [--no-gguf-cache]
@@ -971,7 +981,7 @@ Usage:
   Phollama imatrix <model> -f <text_file> -o <out.gguf> [--chunk-size <n>] [--chunks <n>] [--dense-quant <mode>] [--moe-quant <mode>]
   Phollama ppl <model> -f <text_file> [--chunk-size <n>] [--chunks <n>] [--save-logits <path>] [--ref-logits <path>] [--dense-quant <mode>] [--moe-quant <mode>]
                  [--cache-type-v <dtype>] [--spec-ngram] [--no-spec-ngram] [--no-mtp] [--draft-model <path>] [--cpu-moe] [--moe-quant <mode>]
-                 [--moe-cache-mib <mib>] [--moe-cache-aware] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
+                 [--moe-cache-mib <mib>] [--moe-cache-aware] [--moe-cache-bias <0..5>] [--no-moe-cache-bias] [--dense-quant <none|q4_0|q4_k|q8_0>] [--fast] [--hyper-fast]
   Phollama convert --in <safetensors_dir> --out <model.phuf> [--quant f32|f16|q8_0]
   Phollama init-toy --out <model.phuf> [--quant f32|f16|q8_0] [--seed <n>]
   Phollama update [--check] [--version <tag>] [--force] [--target <path>]
@@ -1879,6 +1889,7 @@ int main(int argc, char** argv) {
                 if (!explicit_opts.kv_virtual_hot_tokens) lopts.kv_virtual_hot_tokens = sc.kv_virtual_hot_tokens;
                 if (!explicit_opts.kv_virtual_max_mib) lopts.kv_virtual_max_mib = sc.kv_virtual_max_mib;
                 if (!explicit_opts.kv_virtual_dir) lopts.kv_virtual_dir = sc.kv_virtual_dir;
+                if (!explicit_opts.moe_cache_bias) lopts.moe_cache_bias = sc.moe_cache_bias;
                 if (!explicit_opts.n_parallel && sc.n_parallel > 0u) {
                     lopts.n_parallel = sc.n_parallel;
                     lopts.n_parallel_explicit = true;

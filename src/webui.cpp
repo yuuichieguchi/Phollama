@@ -1316,6 +1316,12 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
                 </select>
               </label>
             </div>
+            <label id="moeCacheRoutingWrap" style="font-size:11px;color:var(--muted);min-width:0">MoE Cache Routing
+              <select id="moeCacheRoutingSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
+                <option value="on">On (Fast)</option>
+                <option value="off">Off (Exact)</option>
+              </select>
+            </label>
             <div id="vkvDirWrap" style="display:grid;gap:6px;min-width:0">
               <label style="font-size:11px;color:var(--muted);min-width:0">Virtual KV Storage
                 <select id="kvVirtualDirSelect" style="width:100%;min-width:0;height:32px;box-sizing:border-box;margin-top:4px">
@@ -7011,7 +7017,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     }
   }
 
-  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '', n_parallel: 0 };
+  let savedEngineCfg = { context_size: 0, kv_virtual_mode: 'auto', kv_virtual_quant: 'hq4_0', kv_virtual_dir: '', n_parallel: 0, moe_cache_routing: 'on' };
 
   function syncVkvQuantVisibility() {
     const wrap = $('vkvQuantWrap');
@@ -7089,17 +7095,20 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const vkvSel = $('kvVirtualSelect');
     const qSel = $('kvVirtualQuantSelect');
     const npSel = $('nParallelSelect');
+    const mcrSel = $('moeCacheRoutingSelect');
     if (!btn || !ctxSel || !vkvSel || !qSel) return;
     const ctxVal = parseInt(ctxSel.value || '0', 10) || 0;
     const modeVal = vkvSel.value || 'auto';
     const quantVal = qSel.value || 'hq4_0';
     const dirVal = currentVkvDirValue();
     const npVal = npSel ? (parseInt(npSel.value || '0', 10) || 0) : 0;
+    const mcrVal = mcrSel ? (mcrSel.value === 'off' ? 'off' : 'on') : 'on';
     const dirty = (ctxVal !== savedEngineCfg.context_size) ||
                   (modeVal !== savedEngineCfg.kv_virtual_mode) ||
                   (modeVal !== 'off' && quantVal !== savedEngineCfg.kv_virtual_quant) ||
                   (modeVal !== 'off' && dirVal !== savedEngineCfg.kv_virtual_dir) ||
-                  (npVal !== savedEngineCfg.n_parallel);
+                  (npVal !== savedEngineCfg.n_parallel) ||
+                  (mcrVal !== savedEngineCfg.moe_cache_routing);
     btn.style.display = dirty ? 'block' : 'none';
   }
 
@@ -7124,9 +7133,11 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
     const dirSel = $('kvVirtualDirSelect');
     const dirInp = $('kvVirtualDirInput');
     const npSel = $('nParallelSelect');
+    const mcrSel = $('moeCacheRoutingSelect');
     if (!ctxSel || !vkvSel || !qSel) return;
     if (!force && (document.activeElement === ctxSel || document.activeElement === vkvSel || document.activeElement === qSel ||
-                   document.activeElement === dirSel || document.activeElement === dirInp || document.activeElement === npSel)) {
+                   document.activeElement === dirSel || document.activeElement === dirInp || document.activeElement === npSel ||
+                   document.activeElement === mcrSel)) {
       return;
     }
     try {
@@ -7138,11 +7149,13 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const quantStr = (cfg.kv_virtual_quant === 'q8_0' || cfg.kv_virtual_quant === 'asym') ? cfg.kv_virtual_quant : 'hq4_0';
       const dirStr = String(cfg.kv_virtual_dir || '').trim();
       const npNum = Number(cfg.n_parallel || 0);
-      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr, n_parallel: npNum };
+      const mcrStr = (cfg.moe_cache_routing === 'off') ? 'off' : 'on';
+      savedEngineCfg = { context_size: ctxNum, kv_virtual_mode: modeStr, kv_virtual_quant: quantStr, kv_virtual_dir: dirStr, n_parallel: npNum, moe_cache_routing: mcrStr };
       ensureCtxOption(ctxNum);
       ctxSel.value = String(ctxNum);
       vkvSel.value = modeStr;
       qSel.value = quantStr;
+      if (mcrSel) mcrSel.value = mcrStr;
       if (npSel) {
         const npStr = String(npNum);
         if (!Array.from(npSel.options).some(o => o.value === npStr) && npNum > 0) {
@@ -7175,6 +7188,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
   });
   if ($('kvVirtualDirInput')) $('kvVirtualDirInput').addEventListener('input', syncEngineCfgDirty);
   if ($('nParallelSelect')) $('nParallelSelect').addEventListener('change', syncEngineCfgDirty);
+  if ($('moeCacheRoutingSelect')) $('moeCacheRoutingSelect').addEventListener('change', syncEngineCfgDirty);
   if ($('applyEngineCfgBtn')) {
     $('applyEngineCfgBtn').onclick = async () => {
       const btn = $('applyEngineCfgBtn');
@@ -7184,6 +7198,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
       const quantVal = ($('kvVirtualQuantSelect') && $('kvVirtualQuantSelect').value) || 'hq4_0';
       const dirVal = currentVkvDirValue();
       const npVal = parseInt(($('nParallelSelect') && $('nParallelSelect').value) || '0', 10) || 0;
+      const mcrVal = ($('moeCacheRoutingSelect') && $('moeCacheRoutingSelect').value === 'off') ? 'off' : 'on';
       btn.disabled = true;
       btn.textContent = 'Applying…';
       if (st) { st.style.display = 'block'; st.style.color = 'var(--muted)'; st.textContent = modelSelect.value ? 'Reloading model…' : 'Saving…'; }
@@ -7197,6 +7212,7 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
             kv_virtual_quant: quantVal,
             kv_virtual_dir: dirVal,
             n_parallel: npVal,
+            moe_cache_routing: mcrVal,
             reload: !!modelSelect.value,
             model: modelSelect.value || ''
           })
@@ -7211,7 +7227,8 @@ details.tool-card pre{margin:8px 0 0;padding:9px 11px;border-radius:8px;backgrou
         } else {
           const appliedDir = (data && typeof data.kv_virtual_dir === 'string') ? data.kv_virtual_dir : dirVal;
           const appliedNp = (data && typeof data.n_parallel === 'number') ? data.n_parallel : npVal;
-          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir, n_parallel: appliedNp };
+          const appliedMcr = (data && data.moe_cache_routing === 'off') ? 'off' : mcrVal;
+          savedEngineCfg = { context_size: ctxVal, kv_virtual_mode: modeVal, kv_virtual_quant: quantVal, kv_virtual_dir: appliedDir, n_parallel: appliedNp, moe_cache_routing: appliedMcr };
           telemetryCtx = Number((data && data.active_n_ctx) || ctxVal || telemetryCtx || 0);
           telemetryVkvEnabled = !!(data && data.vkv_enabled);
           syncEngineCfgDirty();

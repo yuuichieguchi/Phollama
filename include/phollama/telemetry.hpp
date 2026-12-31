@@ -108,6 +108,7 @@ struct EngineTelemetry {
 
     bool moe_offload_active = false;
     size_t moe_cache_bytes = 0;
+    float moe_cache_bias = 0.0f;
     std::string moe_quant = "none";
     std::string dense_quant = "none";
 

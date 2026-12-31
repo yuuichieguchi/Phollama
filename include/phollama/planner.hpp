@@ -44,6 +44,7 @@ struct LaunchPlan {
     std::string layer_split_spec;
     bool cpu_moe = false;
     bool moe_cache_aware = false;
+    float moe_cache_bias = 0.30f;
     bool moe_adapt_mid = false;
     bool io_uring_available = false;
     bool kv_streaming = false;

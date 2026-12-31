@@ -125,6 +125,7 @@ struct ExplicitEngineOptions {
     bool n_cpu_moe = false;
     bool moe_cache_mib = false;
     bool moe_cache_aware = false;
+    bool moe_cache_bias = false;
     bool moe_cache_cpu_share = false;
     bool tensor_buft_overrides = false;
     bool kv_virtual_mode = false;

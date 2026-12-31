@@ -63,6 +63,7 @@ LaunchPlan compute_launch_plan(const std::string& model_spec,
     plan.layer_split_spec = opts.layer_split_spec;
     plan.cpu_moe = opts.cpu_moe;
     plan.moe_cache_aware = opts.moe_cache_aware;
+    plan.moe_cache_bias = std::clamp(opts.moe_cache_bias, 0.0f, 5.0f);
     plan.moe_adapt_mid = opts.moe_adapt_mid;
     plan.io_uring_available = io_uring_backend_available();
 
@@ -319,6 +320,7 @@ JsonValue launch_plan_to_json(const LaunchPlan& p) {
     o["layer_split_spec"] = p.layer_split_spec;
     o["cpu_moe"] = p.cpu_moe;
     o["moe_cache_aware"] = p.moe_cache_aware;
+    o["moe_cache_bias"] = static_cast<double>(p.moe_cache_bias);
     o["moe_adapt_mid"] = p.moe_adapt_mid;
     o["io_uring_available"] = p.io_uring_available;
     o["kv_streaming"] = p.kv_streaming;

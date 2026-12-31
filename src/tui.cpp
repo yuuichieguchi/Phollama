@@ -1123,6 +1123,13 @@ void render_memory_box(ScreenBuffer& buf, int x, int y, int w, int h,
             oss << (eng.moe_offload_active ? "CPU+GPU " : "")
                 << format_bytes_human(eng.moe_cache_bytes);
             if (has_moe_quant) oss << " (" << eng.moe_quant << ")";
+            if (eng.moe_cache_bias > 0.0f) {
+                char bb[24];
+                std::snprintf(bb, sizeof(bb), " bias %.2g", (double) eng.moe_cache_bias);
+                oss << bb;
+            } else {
+                oss << " exact";
+            }
         } else if (has_moe_quant) {
             oss << "GPU-resident (" << eng.moe_quant << ")";
         } else {
