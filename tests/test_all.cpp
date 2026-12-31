@@ -16455,6 +16455,47 @@ int main(int argc, char** argv) {
             CHECK(phollama::compute_macos_available_ram_bytes(
                       total_32g, kPg, (1ULL * kGiB) / kPg, 0, 0, (2ULL * kGiB) / kPg,
                       (1ULL * kGiB) / kPg, (20ULL * kGiB) / kPg, (20ULL * kGiB) / kPg) == 0ULL);
+
+            // Cross-platform UMA MoE safety clamp helper checks.
+            {
+                constexpr size_t kMiB = 1024ULL * 1024ULL;
+                // Tight avail RAM with layer-major reserve clamps down to 64 MiB alignment.
+                phollama::UmaMoeSafetyClampInput in;
+                in.active_moe_bytes = 15ULL * kGiB;
+                in.avail_ram_bytes = 19ULL * kGiB;
+                in.total_ram_bytes = 32ULL * kGiB;
+                in.max_gpu_used_bytes = 2ULL * kGiB;
+                in.reserve_bytes = (6ULL * kGiB) + (400ULL * kMiB); // 6544 MiB -> avail-reserve = 12912 MiB -> align64 = 12864 MiB
+                in.gpu_reserve_bytes = 4ULL * kGiB;
+                CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(in) == 12864ULL * kMiB);
+
+                // Total UMA invariant clamps even when avail_ram_bytes == 0.
+                in.avail_ram_bytes = 0;
+                in.total_ram_bytes = 24ULL * kGiB;
+                in.max_gpu_used_bytes = 6ULL * kGiB;
+                in.reserve_bytes = 6ULL * kGiB; // headroom 18G - 6G = 12G
+                CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(in) == 12ULL * kGiB);
+
+                // Simulated cap_gpu_total_bytes (PHOLLAMA_UMA_CAP_MIB) clamps against GPU budget.
+                in.cap_gpu_total_bytes = 16ULL * kGiB;
+                in.max_gpu_used_bytes = 3ULL * kGiB;
+                in.gpu_reserve_bytes = 5ULL * kGiB; // 13G - 5G = 8G
+                CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(in) == 8ULL * kGiB);
+
+                // Extreme low memory respects 256 MiB floor and never underflows.
+                in.avail_ram_bytes = 2ULL * kGiB;
+                in.reserve_bytes = 10ULL * kGiB;
+                CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(in) == 256ULL * kMiB);
+
+                // Ample RAM leaves active_moe_bytes unchanged.
+                in.cap_gpu_total_bytes = 0;
+                in.avail_ram_bytes = 64ULL * kGiB;
+                in.total_ram_bytes = 96ULL * kGiB;
+                in.max_gpu_used_bytes = 4ULL * kGiB;
+                in.reserve_bytes = 8ULL * kGiB;
+                in.active_moe_bytes = 16ULL * kGiB;
+                CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(in) == 16ULL * kGiB);
+            }
         }
 
         const phollama::ExplicitEngineOptions no_exp{};

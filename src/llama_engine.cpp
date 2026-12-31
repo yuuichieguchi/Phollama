@@ -2345,8 +2345,24 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     ggml_type active_tv = req_type_v;
     size_t active_moe_bytes = (req_gpu_layers > 0) ? req_moe_cache_bytes : 0;
 
+    bool is_uma_gpu = false;
 #if defined(__APPLE__)
-    if (active_moe_bytes > 0) {
+    is_uma_gpu = true;
+#else
+    if (!query_discrete_gpu_memory(&opts_).has_discrete_gpu) {
+        for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+            if (dev) {
+                const auto dtype = ggml_backend_dev_type(dev);
+                if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    is_uma_gpu = true;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    if (is_uma_gpu && active_moe_bytes > 0) {
         uint64_t avail_ram = 0;
         uint64_t total_ram = 0;
         query_system_ram_bytes(avail_ram, total_ram);
@@ -2410,7 +2426,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         const size_t kReserveBytes    = os_headroom + draft_reserve + kv_compute_reserve;
         const size_t kGpuReserveBytes = (1024ULL * 1024ULL * 1024ULL) + draft_reserve + kv_compute_reserve;
         constexpr size_t kMinCacheBytes = 256ULL * 1024ULL * 1024ULL;
-        constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
         size_t cap_env_avail = 0;
         size_t cap_gpu_total = 0;
         if (const char* cap_env = std::getenv("PHOLLAMA_UMA_CAP_MIB"); cap_env && cap_env[0] != '\0') {
@@ -2424,7 +2439,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         size_t min_gpu_free_target = std::numeric_limits<size_t>::max();
         for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(di);
-            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            if (!dev) continue;
+            const auto dtype = ggml_backend_dev_type(dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                 size_t free_b = 0;
                 size_t total_b = 0;
                 ggml_backend_dev_memory(dev, &free_b, &total_b);
@@ -2447,38 +2464,24 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 avail_ram = sim_avail;
             }
         }
-        size_t safe_cap = active_moe_bytes;
-        if (avail_ram > 0) {
-            // query_system_ram_bytes() already accounts for faulted/wired Metal UMA pages on macOS;
-            // do not subtract max_gpu_used again here (total_uma_cap below enforces the physical RAM bound).
-            const size_t ram_cap = (avail_ram > kReserveBytes)
-                ? std::max<size_t>(kMinCacheBytes, (size_t) ((avail_ram - kReserveBytes) & ~(kAlignBytes - 1ULL)))
-                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
-            safe_cap = std::min(safe_cap, ram_cap);
-        }
         if (cap_gpu_total > 0) {
             const size_t cap_gpu_free = (cap_gpu_total > max_gpu_used) ? (cap_gpu_total - max_gpu_used) : 0;
-            const size_t gpu_cap = (cap_gpu_free > kGpuReserveBytes)
-                ? std::max<size_t>(kMinCacheBytes, (size_t) ((cap_gpu_free - kGpuReserveBytes) & ~(kAlignBytes - 1ULL)))
-                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
-            safe_cap = std::min(safe_cap, gpu_cap);
             if (min_gpu_free_target == std::numeric_limits<size_t>::max() || cap_gpu_free < min_gpu_free_target) {
                 min_gpu_free_target = cap_gpu_free;
             }
-        } else if (total_ram > 0) {
-            // Enforce the true unified-RAM zero-swap invariant:
-            //   max_gpu_used + active_moe_bytes + kReserveBytes <= total_ram
-            // Do not clamp against recommendedMaxWorkingSetSize (66% of physical RAM), which
-            // under-allocates the MoE L1 cache on Apple Silicon unified memory.
-            const size_t uma_headroom = (total_ram > max_gpu_used) ? (total_ram - max_gpu_used) : 0;
-            const size_t total_uma_cap = (uma_headroom > kReserveBytes)
-                ? std::max<size_t>(kMinCacheBytes, (size_t) ((uma_headroom - kReserveBytes) & ~(kAlignBytes - 1ULL)))
-                : std::min<size_t>(active_moe_bytes, kMinCacheBytes);
-            safe_cap = std::min(safe_cap, total_uma_cap);
         }
+        UmaMoeSafetyClampInput clamp_in;
+        clamp_in.active_moe_bytes = active_moe_bytes;
+        clamp_in.avail_ram_bytes = avail_ram;
+        clamp_in.total_ram_bytes = total_ram;
+        clamp_in.max_gpu_used_bytes = max_gpu_used;
+        clamp_in.reserve_bytes = kReserveBytes;
+        clamp_in.gpu_reserve_bytes = kGpuReserveBytes;
+        clamp_in.cap_gpu_total_bytes = cap_gpu_total;
+        const size_t safe_cap = compute_uma_moe_cache_safe_cap_bytes(clamp_in);
         if (active_moe_bytes > safe_cap) {
             std::fprintf(stderr,
-                "[phollama] macOS UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, gpu_free %.1f GiB, reserve %.1f GiB) for zero swap\n",
+                "[phollama] UMA safety clamp: --moe-cache-mib reduced from %llu MiB to %llu MiB (avail %.1f GiB, gpu_free %.1f GiB, reserve %.1f GiB) for zero swap\n",
                 (unsigned long long) (active_moe_bytes / (1024ULL * 1024ULL)),
                 (unsigned long long) (safe_cap / (1024ULL * 1024ULL)),
                 (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
@@ -2489,7 +2492,6 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             active_moe_bytes = safe_cap;
         }
     }
-#endif
 
     static const bool user_env_moe_ca = (std::getenv("PHOLLAMA_MOE_CACHE_AWARE") != nullptr);
     if (!user_env_moe_ca) {
@@ -14716,8 +14718,13 @@ DiscreteGpuMemoryInfo query_discrete_gpu_memory(const EngineLoadOptions* opts) {
         if (cuda_uma_env && (is_cuda || is_rocm_hip)) {
             continue;
         }
-        if (linux_apu_uma && !is_cuda && (is_rocm_hip || is_vulkan) &&
-            (ddesc.find("radeon") != std::string::npos || ddesc.find("amd") != std::string::npos)) {
+        const bool is_strix_halo_desc =
+            (ddesc.find("8060s") != std::string::npos ||
+             ddesc.find("8050s") != std::string::npos ||
+             ddesc.find("strix halo") != std::string::npos);
+        if (!is_cuda && (is_rocm_hip || is_vulkan) &&
+            (is_strix_halo_desc ||
+             (linux_apu_uma && (ddesc.find("radeon") != std::string::npos || ddesc.find("amd") != std::string::npos)))) {
             continue;
         }
         discrete_gpus.push_back(dev);

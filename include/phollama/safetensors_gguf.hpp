@@ -149,6 +149,18 @@ uint64_t compute_macos_available_ram_bytes(uint64_t total_ram_bytes,
                                            uint64_t wire_count,
                                            uint64_t compressor_page_count);
 
+struct UmaMoeSafetyClampInput {
+    size_t active_moe_bytes = 0;
+    uint64_t avail_ram_bytes = 0;
+    uint64_t total_ram_bytes = 0;
+    uint64_t max_gpu_used_bytes = 0;
+    uint64_t reserve_bytes = 0;
+    uint64_t gpu_reserve_bytes = 0;
+    uint64_t cap_gpu_total_bytes = 0;
+};
+
+size_t compute_uma_moe_cache_safe_cap_bytes(const UmaMoeSafetyClampInput& in);
+
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out);
 
 bool parse_proc_meminfo_bytes(std::string_view meminfo_text,

@@ -3893,6 +3893,39 @@ uint64_t compute_macos_available_ram_bytes(uint64_t total_ram_bytes,
     return std::min(classic_avail, reclaimable);
 }
 
+size_t compute_uma_moe_cache_safe_cap_bytes(const UmaMoeSafetyClampInput& in) {
+    constexpr size_t kMinCacheBytes = 256ULL * 1024ULL * 1024ULL;
+    constexpr size_t kAlignBytes    = 64ULL * 1024ULL * 1024ULL;
+    size_t safe_cap = in.active_moe_bytes;
+    if (safe_cap == 0) {
+        return 0;
+    }
+    if (in.avail_ram_bytes > 0) {
+        const size_t ram_cap = (in.avail_ram_bytes > in.reserve_bytes)
+            ? std::max<size_t>(kMinCacheBytes, static_cast<size_t>((in.avail_ram_bytes - in.reserve_bytes) & ~(kAlignBytes - 1ULL)))
+            : std::min<size_t>(in.active_moe_bytes, kMinCacheBytes);
+        safe_cap = std::min(safe_cap, ram_cap);
+    }
+    if (in.cap_gpu_total_bytes > 0) {
+        const uint64_t cap_gpu_free = (in.cap_gpu_total_bytes > in.max_gpu_used_bytes)
+            ? (in.cap_gpu_total_bytes - in.max_gpu_used_bytes)
+            : 0ULL;
+        const size_t gpu_cap = (cap_gpu_free > in.gpu_reserve_bytes)
+            ? std::max<size_t>(kMinCacheBytes, static_cast<size_t>((cap_gpu_free - in.gpu_reserve_bytes) & ~(kAlignBytes - 1ULL)))
+            : std::min<size_t>(in.active_moe_bytes, kMinCacheBytes);
+        safe_cap = std::min(safe_cap, gpu_cap);
+    } else if (in.total_ram_bytes > 0) {
+        const uint64_t uma_headroom = (in.total_ram_bytes > in.max_gpu_used_bytes)
+            ? (in.total_ram_bytes - in.max_gpu_used_bytes)
+            : 0ULL;
+        const size_t total_uma_cap = (uma_headroom > in.reserve_bytes)
+            ? std::max<size_t>(kMinCacheBytes, static_cast<size_t>((uma_headroom - in.reserve_bytes) & ~(kAlignBytes - 1ULL)))
+            : std::min<size_t>(in.active_moe_bytes, kMinCacheBytes);
+        safe_cap = std::min(safe_cap, total_uma_cap);
+    }
+    return safe_cap;
+}
+
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     avail_ram_out = 0;
     total_ram_out = 0;
