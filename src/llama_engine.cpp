@@ -2467,6 +2467,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 kv_compute_reserve += static_cast<size_t>(
                     std::min<uint64_t>(layer_major_reserve_b, 8ULL * 1024ULL * 1024ULL * 1024ULL));
             }
+            // Reserve for moe_cache_reader::pred_buf[2] (~33 MiB) + pred_workers overhead.
+            kv_compute_reserve += 48ULL * 1024ULL * 1024ULL;
         }
         const size_t kReserveBytes    = os_headroom + draft_reserve + kv_compute_reserve;
         const size_t kGpuReserveBytes = (1024ULL * 1024ULL * 1024ULL) + draft_reserve + kv_compute_reserve;
@@ -6500,6 +6502,17 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 const double kappa = (sl.dflash_tree_pred_ema > 0.05)
                                          ? std::clamp(sl.dflash_tree_acc_ema / sl.dflash_tree_pred_ema, 0.45, 1.45)
                                          : 0.90;
+                const double prior_p = 2.0;
+                const double kappa_head = (sl.dflash_tree_head_pred_ema > 0.0)
+                                              ? std::clamp((prior_p * kappa + sl.dflash_tree_head_acc_ema) /
+                                                               (prior_p + sl.dflash_tree_head_pred_ema),
+                                                           0.45, 1.45)
+                                              : kappa;
+                const double kappa_tail = (sl.dflash_tree_tail_pred_ema > 0.0)
+                                              ? std::clamp((prior_p * kappa + sl.dflash_tree_tail_acc_ema) /
+                                                               (prior_p + sl.dflash_tree_tail_pred_ema),
+                                                           0.35, 1.35)
+                                              : kappa;
                 const double default_crel = io_heavy ? 0.18 : 0.055;
                 const double c_rel = (sl.dflash_c_rel_ema > 0.0)
                                          ? std::clamp(sl.dflash_c_rel_ema, 0.035, io_heavy ? 0.45 : 0.135)
@@ -6555,6 +6568,8 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 std::vector<int32_t> sorted_idx(static_cast<size_t>(top_k), 0);
                 std::uniform_real_distribution<double> udist(0.0, 1.0);
                 double sum_expected_gain = 0.0;
+                double sum_raw_gain_head = 0.0;
+                double sum_raw_gain_tail = 0.0;
                 static const double env_b8_min = []() {
                     const char* e = std::getenv("PHOLLAMA_B8_MIN_GAIN");
                     return (e && *e) ? std::atof(e) : -1.0;
@@ -6569,7 +6584,6 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 }();
                 const bool use_io_rate_b8 = io_heavy && max_nodes >= 7u && env_b8_min <= 0.0 && !env_b8_rel_explicit;
                 bool has_e4 = false;
-                double e4_total = 0.0;
 
                 while (sel.size() - 1u < max_nodes) {
                     int32_t best_u = -1;
@@ -6588,7 +6602,6 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                         if (use_io_rate_b8) {
                             if (sel.size() == 4u) {
                                 has_e4 = true;
-                                e4_total = 1.0 + sum_expected_gain;
                             }
                             if (sel.size() >= 4u && best_gain < 0.03f) {
                                 break;
@@ -6660,6 +6673,11 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                     child.is_eog = llama_vocab_is_eog(vocab_, tok);
 
                     sum_expected_gain += static_cast<double>(best_gain);
+                    if (sel.size() < 4u) {
+                        sum_raw_gain_head += static_cast<double>(std::max(0.0f, u.round_raw_gain));
+                    } else {
+                        sum_raw_gain_tail += static_cast<double>(std::max(0.0f, u.round_raw_gain));
+                    }
                     u.rem_reach_prob *= (1.0f - child_acc);
                     u.next_round = r + 1;
                     u.sampled_child_tids.push_back(tok);
@@ -6674,16 +6692,39 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 }
 
                 if (use_io_rate_b8 && has_e4 && sel.size() == 8u) {
-                    const double e8_total = 1.0 + sum_expected_gain;
-                    const bool have_obs_pair = (sl.dflash_obs_low_ms > 0.0 && sl.dflash_obs_high_ms > 0.0 &&
-                                                sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5);
-                    const double cost4 = have_obs_pair
-                        ? (t_d + sl.dflash_obs_low_ms)
-                        : (t_d + t_0 * (1.0 + 3.0 * c_rel));
-                    const double cost8 = have_obs_pair
-                        ? (t_d + sl.dflash_obs_high_ms)
-                        : (t_d + t_0 * (1.0 + 7.0 * c_rel));
-                    if (e8_total / std::max(1.0, cost8) < e4_total / std::max(1.0, cost4)) {
+                    const double e4_cal = 1.0 + kappa_head * sum_raw_gain_head;
+                    const double e8_cal = e4_cal + kappa_tail * sum_raw_gain_tail;
+                    bool choose_b8 = false;
+                    if (params.temperature > 0.0f && sl.dflash_tree_steps >= 2u) {
+                        if (sl.dflash_obs_high_ms <= 0.0) {
+                            // Warm probe bucket 8 first so cache warming never inverts obs_high_ms <= obs_low_ms
+                            choose_b8 = true;
+                        } else if (sl.dflash_obs_low_ms <= 0.0) {
+                            // Warm probe bucket 4 second
+                            choose_b8 = false;
+                        } else if ((sl.dflash_tree_steps - sl.dflash_b4_last_step) >= 16u) {
+                            // Periodically refresh stale bucket-4 timing EMA
+                            choose_b8 = false;
+                        } else if ((sl.dflash_tree_steps - sl.dflash_b8_last_step) >= 16u && e8_cal > e4_cal + 0.05) {
+                            // Periodically refresh stale bucket-8 timing EMA when tail has non-trivial gain
+                            choose_b8 = true;
+                        } else {
+                            const bool obs_monotonic = (sl.dflash_obs_high_ms > sl.dflash_obs_low_ms);
+                            const double cost4 = obs_monotonic
+                                                     ? (t_d + sl.dflash_obs_low_ms)
+                                                     : (t_d + t_0 * (1.0 + 3.0 * c_rel));
+                            const double cost8 = obs_monotonic
+                                                     ? (t_d + sl.dflash_obs_high_ms)
+                                                     : (t_d + t_0 * (1.0 + 7.0 * c_rel));
+                            choose_b8 = (e8_cal / std::max(1.0, cost8)) >= (e4_cal / std::max(1.0, cost4));
+                        }
+                    } else {
+                        // Cold steps 0..1 or greedy temp==0 (Invariant D1): use model prior
+                        const double cost4 = t_d + t_0 * (1.0 + 3.0 * c_rel);
+                        const double cost8 = t_d + t_0 * (1.0 + 7.0 * c_rel);
+                        choose_b8 = (e8_cal / std::max(1.0, cost8)) >= (e4_cal / std::max(1.0, cost4));
+                    }
+                    if (!choose_b8) {
                         sel.resize(4u);
                         for (auto& node : sel) {
                             node.children.erase(
@@ -6746,6 +6787,7 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                             prop.tree_depth = u.depth;
                             prop.sibling_round = u.sibling_round;
                             prop.pred_raw_gain = u.pred_raw_gain;
+                            prop.sel_rank = static_cast<uint8_t>(u_idx);
                             proposals.push_back(std::move(prop));
                         }
                         for (const int32_t ch : u.children) {
@@ -8147,6 +8189,13 @@ void LlamaEngine::scheduler_loop() const {
             sl.dflash_c_rel_ema = 0.0;
             sl.dflash_tree_pred_ema = 0.0;
             sl.dflash_tree_acc_ema = 0.0;
+            sl.dflash_tree_head_pred_ema = 0.0;
+            sl.dflash_tree_head_acc_ema = 0.0;
+            sl.dflash_tree_tail_pred_ema = 0.0;
+            sl.dflash_tree_tail_acc_ema = 0.0;
+            sl.dflash_tree_steps = 0;
+            sl.dflash_b4_last_step = 0;
+            sl.dflash_b8_last_step = 0;
             sl.dflash_tau = 0.0;
             sl.dflash_opt_depth = 0;
             sl.dflash_last_all_accepted = 0;
@@ -10068,6 +10117,13 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dflash_c_rel_ema = 0.0;
                         sl.dflash_tree_pred_ema = 0.0;
                         sl.dflash_tree_acc_ema = 0.0;
+                        sl.dflash_tree_head_pred_ema = 0.0;
+                        sl.dflash_tree_head_acc_ema = 0.0;
+                        sl.dflash_tree_tail_pred_ema = 0.0;
+                        sl.dflash_tree_tail_acc_ema = 0.0;
+                        sl.dflash_tree_steps = 0;
+                        sl.dflash_b4_last_step = 0;
+                        sl.dflash_b8_last_step = 0;
                         sl.dflash_tau = 0.0;
                         sl.dflash_opt_depth = 0;
                         sl.dflash_last_all_accepted = 0;
@@ -11016,6 +11072,13 @@ void LlamaEngine::scheduler_loop() const {
                 sl.dflash_c_rel_ema = 0.0;
                 sl.dflash_tree_pred_ema = 0.0;
                 sl.dflash_tree_acc_ema = 0.0;
+                sl.dflash_tree_head_pred_ema = 0.0;
+                sl.dflash_tree_head_acc_ema = 0.0;
+                sl.dflash_tree_tail_pred_ema = 0.0;
+                sl.dflash_tree_tail_acc_ema = 0.0;
+                sl.dflash_tree_steps = 0;
+                sl.dflash_b4_last_step = 0;
+                sl.dflash_b8_last_step = 0;
                 sl.dflash_tau = 0.0;
                 sl.dflash_opt_depth = 0;
                 sl.dflash_last_all_accepted = 0;
@@ -13469,7 +13532,8 @@ void LlamaEngine::scheduler_loop() const {
                     const double verify_total_ms =
                         (plans.size() > 0 ? (batch_target_ms / static_cast<double>(plans.size())) : batch_target_ms) +
                         inject_ms;
-                    if (verify_total_ms > 0.0) {
+                    const bool skip_cold_tree_obs = plan.is_tree_verify && (sl.dflash_tree_steps < 2u);
+                    if (verify_total_ms > 0.0 && !skip_cold_tree_obs) {
                         const bool io_heavy = moe_verify_io || ple_stream_active_;
                         const double cur_crel = (sl.dflash_c_rel_ema > 0.0)
                                                     ? sl.dflash_c_rel_ema
@@ -13478,14 +13542,22 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dflash_t0_ms_ema = (sl.dflash_t0_ms_ema <= 0.0)
                                                   ? est_t0
                                                   : (0.82 * sl.dflash_t0_ms_ema + 0.18 * est_t0);
+                        const double obs_alpha = plan.is_tree_verify ? 0.25 : 0.15;
+                        const double obs_keep = 1.0 - obs_alpha;
                         if (m <= 4u) {
                             const double md = static_cast<double>(m);
-                            sl.dflash_obs_low_m = (sl.dflash_obs_low_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_low_m + 0.15 * md);
-                            sl.dflash_obs_low_ms = (sl.dflash_obs_low_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_low_ms + 0.15 * verify_total_ms);
+                            sl.dflash_obs_low_m = (sl.dflash_obs_low_ms <= 0.0) ? md : (obs_keep * sl.dflash_obs_low_m + obs_alpha * md);
+                            sl.dflash_obs_low_ms = (sl.dflash_obs_low_ms <= 0.0) ? verify_total_ms : (obs_keep * sl.dflash_obs_low_ms + obs_alpha * verify_total_ms);
+                            if (plan.is_tree_verify) {
+                                sl.dflash_b4_last_step = sl.dflash_tree_steps;
+                            }
                         } else {
                             const double md = static_cast<double>(m);
-                            sl.dflash_obs_high_m = (sl.dflash_obs_high_ms <= 0.0) ? md : (0.85 * sl.dflash_obs_high_m + 0.15 * md);
-                            sl.dflash_obs_high_ms = (sl.dflash_obs_high_ms <= 0.0) ? verify_total_ms : (0.85 * sl.dflash_obs_high_ms + 0.15 * verify_total_ms);
+                            sl.dflash_obs_high_m = (sl.dflash_obs_high_ms <= 0.0) ? md : (obs_keep * sl.dflash_obs_high_m + obs_alpha * md);
+                            sl.dflash_obs_high_ms = (sl.dflash_obs_high_ms <= 0.0) ? verify_total_ms : (obs_keep * sl.dflash_obs_high_ms + obs_alpha * verify_total_ms);
+                            if (plan.is_tree_verify) {
+                                sl.dflash_b8_last_step = sl.dflash_tree_steps;
+                            }
                         }
                         if (sl.dflash_obs_low_ms > 0.0 && sl.dflash_obs_high_ms > 0.0 &&
                             sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5) {
@@ -13513,12 +13585,32 @@ void LlamaEngine::scheduler_loop() const {
                     }
                     sl.dflash_last_all_accepted = (accepted_in_step == m) ? 1u : 0u;
                     if (plan.is_tree_verify) {
+                        ++sl.dflash_tree_steps;
                         double step_pred = 0.0;
+                        double step_pred_head = 0.0;
+                        double step_acc_head = 0.0;
+                        double step_pred_tail = 0.0;
+                        double step_acc_tail = 0.0;
+                        std::array<bool, 16> draft_accepted{};
+                        for (size_t r = 0; r < tree_accepted_len; ++r) {
+                            const int32_t nid = tree_accepted_nodes[r];
+                            if (nid >= 1 && static_cast<size_t>(nid - 1) < m && static_cast<size_t>(nid - 1) < 16u) {
+                                draft_accepted[static_cast<size_t>(nid - 1)] = true;
+                            }
+                        }
                         bool has_raw_gain = false;
                         for (size_t d = 0; d < m && d + 1u < 16u; ++d) {
                             if (plan.drafts[d].pred_raw_gain > 0.0f) {
                                 has_raw_gain = true;
-                                step_pred += static_cast<double>(plan.drafts[d].pred_raw_gain);
+                                const double g = static_cast<double>(plan.drafts[d].pred_raw_gain);
+                                step_pred += g;
+                                if (plan.drafts[d].sel_rank >= 1u && plan.drafts[d].sel_rank <= 3u) {
+                                    step_pred_head += g;
+                                    if (draft_accepted[d]) step_acc_head += 1.0;
+                                } else if (plan.drafts[d].sel_rank >= 4u) {
+                                    step_pred_tail += g;
+                                    if (draft_accepted[d]) step_acc_tail += 1.0;
+                                }
                             }
                         }
                         if (!has_raw_gain) {
@@ -13540,6 +13632,14 @@ void LlamaEngine::scheduler_loop() const {
                         sl.dflash_tree_acc_ema = first_tree
                                                      ? step_acc
                                                      : (0.85 * sl.dflash_tree_acc_ema + 0.15 * step_acc);
+                        if (step_pred_head > 0.0) {
+                            sl.dflash_tree_head_pred_ema = 0.85 * sl.dflash_tree_head_pred_ema + step_pred_head;
+                            sl.dflash_tree_head_acc_ema  = 0.85 * sl.dflash_tree_head_acc_ema  + step_acc_head;
+                        }
+                        if (step_pred_tail > 0.0) {
+                            sl.dflash_tree_tail_pred_ema = 0.85 * sl.dflash_tree_tail_pred_ema + step_pred_tail;
+                            sl.dflash_tree_tail_acc_ema  = 0.85 * sl.dflash_tree_tail_acc_ema  + step_acc_tail;
+                        }
                     }
                 } else {
                     sl.dflash_last_all_accepted = 0u;

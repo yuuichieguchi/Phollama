@@ -181,6 +181,7 @@ private:
         int32_t tree_depth = 1;         // depth relative to root anchor (0)
         int32_t sibling_round = 0;      // sequential without-replacement sampling round among siblings at parent
         float pred_raw_gain = 0.0f;     // uncalibrated expected accepted-token gain for kappa calibration
+        uint8_t sel_rank = 0;           // greedy selection rank in StochTree (1..3 = bucket-4 head, 4..7 = bucket-8 tail)
     };
 
     struct MultimodalSegment {
@@ -346,6 +347,13 @@ private:
         double dflash_c_rel_ema = 0.0;
         double dflash_tree_pred_ema = 0.0;
         double dflash_tree_acc_ema = 0.0;
+        double dflash_tree_head_pred_ema = 0.0;
+        double dflash_tree_head_acc_ema = 0.0;
+        double dflash_tree_tail_pred_ema = 0.0;
+        double dflash_tree_tail_acc_ema = 0.0;
+        uint32_t dflash_tree_steps = 0;
+        uint32_t dflash_b4_last_step = 0;
+        uint32_t dflash_b8_last_step = 0;
         double dflash_tau = 0.0;
         uint32_t dflash_opt_depth = 0;
         uint32_t dflash_last_all_accepted = 0;
