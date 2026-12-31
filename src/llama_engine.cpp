@@ -2386,6 +2386,26 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             if (uma_budget.load_mtp && long_vkv_ctx) {
                 kv_compute_reserve += 96ULL * 1024ULL * 1024ULL;
             }
+            const uint64_t max_host_moe_layer_b = llama_model_max_host_moe_layer_bytes(model_);
+            if (max_host_moe_layer_b > 0) {
+                const uint64_t stationary_b = max_host_moe_layer_b * 2ULL;
+                const uint64_t n_embd = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd(model_)));
+                const uint64_t n_embd_out = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd_out(model_)));
+                const llama_vocab* v_est = llama_model_get_vocab(model_);
+                const uint64_t n_vocab = v_est
+                    ? static_cast<uint64_t>(std::max<int32_t>(0, llama_vocab_n_tokens(v_est)))
+                    : 0ULL;
+                const uint64_t h_host_b = static_cast<uint64_t>(logical_batch) * n_embd_out * sizeof(float);
+                const uint64_t ple_host_b = llama_model_has_ple_stream(model_)
+                    ? (static_cast<uint64_t>(logical_batch) * 256ULL * sizeof(float))
+                    : 0ULL;
+                const uint64_t prefill_logits_b = static_cast<uint64_t>(target_batch) * n_vocab * sizeof(float);
+                const uint64_t prefill_act_b = static_cast<uint64_t>(target_batch) * n_embd * 16ULL * sizeof(float);
+                const uint64_t layer_major_reserve_b =
+                    stationary_b + h_host_b + ple_host_b + prefill_logits_b + prefill_act_b;
+                kv_compute_reserve += static_cast<size_t>(
+                    std::min<uint64_t>(layer_major_reserve_b, 8ULL * 1024ULL * 1024ULL * 1024ULL));
+            }
         }
         const size_t kReserveBytes    = os_headroom + draft_reserve + kv_compute_reserve;
         const size_t kGpuReserveBytes = (1024ULL * 1024ULL * 1024ULL) + draft_reserve + kv_compute_reserve;

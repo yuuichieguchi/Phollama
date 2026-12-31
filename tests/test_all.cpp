@@ -16411,11 +16411,50 @@ int main(int argc, char** argv) {
             CHECK(total == 16777216ULL * kKiB);
             CHECK(avail == 16777216ULL * kKiB);
         }
-        // 3. Host query_system_ram_bytes sanity check
+        // 3. Host query_system_ram_bytes sanity check + macOS available RAM formula
         {
             uint64_t avail = 0, total = 0;
             phollama::query_system_ram_bytes(avail, total);
             CHECK(total > 0 && avail > 0 && avail <= total);
+
+            constexpr uint64_t kPg = 16384ULL;
+            const uint64_t total_32g = 32ULL * kGiB;
+            // High inactive anonymous pages: classic_avail overcounts them, reclaimable excludes them.
+            {
+                const uint64_t free_p = (2ULL * kGiB) / kPg;
+                const uint64_t inact_p = (16ULL * kGiB) / kPg;      // includes anonymous inactive pages
+                const uint64_t spec_p = 0;
+                const uint64_t purge_p = (1ULL * kGiB) / kPg;
+                const uint64_t internal_p = (15ULL * kGiB) / kPg;   // 14 GiB non-purgeable anon
+                const uint64_t wire_p = (4ULL * kGiB) / kPg;
+                const uint64_t comp_p = (4ULL * kGiB) / kPg;
+                // non_evict = 14 + 4 + 4 = 22 GiB -> reclaimable = 10 GiB (classic = 19 GiB)
+                CHECK(phollama::compute_macos_available_ram_bytes(
+                          total_32g, kPg, free_p, inact_p, spec_p, purge_p, internal_p, wire_p, comp_p) ==
+                      10ULL * kGiB);
+            }
+            // High active file-backed pages with small inactive: classic_avail is smaller and safer.
+            {
+                const uint64_t free_p = (2ULL * kGiB) / kPg;
+                const uint64_t inact_p = (2ULL * kGiB) / kPg;
+                const uint64_t spec_p = 0;
+                const uint64_t purge_p = (1ULL * kGiB) / kPg;
+                const uint64_t internal_p = (5ULL * kGiB) / kPg;    // 4 GiB non-purgeable anon
+                const uint64_t wire_p = (4ULL * kGiB) / kPg;
+                const uint64_t comp_p = (2ULL * kGiB) / kPg;
+                // classic = 5 GiB, reclaimable = 32 - 10 = 22 GiB -> returns 5 GiB
+                CHECK(phollama::compute_macos_available_ram_bytes(
+                          total_32g, kPg, free_p, inact_p, spec_p, purge_p, internal_p, wire_p, comp_p) ==
+                      5ULL * kGiB);
+            }
+            // Underflow and zero safety.
+            CHECK(phollama::compute_macos_available_ram_bytes(
+                      total_32g, 0, 100, 100, 0, 0, 100, 100, 100) == 0ULL);
+            CHECK(phollama::compute_macos_available_ram_bytes(
+                      0, kPg, 100, 100, 0, 0, 100, 100, 100) == 0ULL);
+            CHECK(phollama::compute_macos_available_ram_bytes(
+                      total_32g, kPg, (1ULL * kGiB) / kPg, 0, 0, (2ULL * kGiB) / kPg,
+                      (1ULL * kGiB) / kPg, (20ULL * kGiB) / kPg, (20ULL * kGiB) / kPg) == 0ULL);
         }
 
         const phollama::ExplicitEngineOptions no_exp{};

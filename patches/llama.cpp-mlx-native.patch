@@ -15621,7 +15621,7 @@ index 3fb2bb3..e3741f2 100644
  
      LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
-@@ -604,9 +803,24 @@ extern "C" {
+@@ -604,9 +803,25 @@ extern "C" {
      LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
@@ -15643,6 +15643,7 @@ index 3fb2bb3..e3741f2 100644
 +            enum ggml_type type_k,
 +            enum ggml_type type_v,
 +            uint32_t n_rs_seq);
++    LLAMA_API uint64_t llama_model_max_host_moe_layer_bytes(const struct llama_model * model);
  
      // Get the model's RoPE frequency scaling factor
      LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
@@ -25748,7 +25749,7 @@ index 0cc4421..7eed1e2 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
-@@ -3802,6 +5092,76 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
+@@ -3802,6 +5092,100 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
      return model->hparams.n_head_kv();
  }
  
@@ -25820,6 +25821,30 @@ index 0cc4421..7eed1e2 100644
 +        }
 +    }
 +    return total_bytes;
++}
++
++uint64_t llama_model_max_host_moe_layer_bytes(const llama_model * model) {
++    if (!model) {
++        return 0;
++    }
++    const size_t align = 256u;
++    uint64_t max_layer_bytes = 0;
++    for (const auto & lay : model->layers) {
++        uint64_t layer_bytes = 0;
++        for (const ggml_tensor * w : { lay.ffn_up_exps, lay.ffn_gate_exps, lay.ffn_down_exps, lay.ffn_gate_up_exps }) {
++            if (w != nullptr && w->data != nullptr && w->mlx_shards == nullptr &&
++                w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)) {
++                layer_bytes = GGML_PAD(layer_bytes, align) + GGML_PAD(ggml_nbytes(w), align);
++                if (w->mlx_scales != nullptr && w->mlx_scales->data != nullptr) {
++                    layer_bytes = GGML_PAD(layer_bytes, align) + GGML_PAD(ggml_nbytes(w->mlx_scales), align);
++                }
++            }
++        }
++        if (layer_bytes > max_layer_bytes) {
++            max_layer_bytes = layer_bytes;
++        }
++    }
++    return max_layer_bytes;
 +}
 +
  int32_t llama_model_n_swa(const llama_model * model) {

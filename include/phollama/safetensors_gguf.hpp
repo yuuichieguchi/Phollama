@@ -139,6 +139,16 @@ struct SmartLoadTuneResult {
     std::string summary;
 };
 
+uint64_t compute_macos_available_ram_bytes(uint64_t total_ram_bytes,
+                                           uint64_t page_size,
+                                           uint64_t free_count,
+                                           uint64_t inactive_count,
+                                           uint64_t speculative_count,
+                                           uint64_t purgeable_count,
+                                           uint64_t internal_page_count,
+                                           uint64_t wire_count,
+                                           uint64_t compressor_page_count);
+
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out);
 
 bool parse_proc_meminfo_bytes(std::string_view meminfo_text,

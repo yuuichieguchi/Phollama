@@ -3868,6 +3868,31 @@ bool parse_proc_meminfo_bytes(std::string_view meminfo_text,
     return (total_ram_out > 0 || avail_ram_out > 0);
 }
 
+uint64_t compute_macos_available_ram_bytes(uint64_t total_ram_bytes,
+                                           uint64_t page_size,
+                                           uint64_t free_count,
+                                           uint64_t inactive_count,
+                                           uint64_t speculative_count,
+                                           uint64_t purgeable_count,
+                                           uint64_t internal_page_count,
+                                           uint64_t wire_count,
+                                           uint64_t compressor_page_count) {
+    if (total_ram_bytes == 0 || page_size == 0) {
+        return 0;
+    }
+    const uint64_t classic_avail =
+        (free_count + inactive_count + speculative_count + purgeable_count) * page_size;
+    const uint64_t anon_pages = (internal_page_count > purgeable_count)
+                                    ? (internal_page_count - purgeable_count)
+                                    : 0ULL;
+    const uint64_t non_evict_bytes =
+        (anon_pages + wire_count + compressor_page_count) * page_size;
+    const uint64_t reclaimable = (total_ram_bytes > non_evict_bytes)
+                                     ? (total_ram_bytes - non_evict_bytes)
+                                     : 0ULL;
+    return std::min(classic_avail, reclaimable);
+}
+
 void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     avail_ram_out = 0;
     total_ram_out = 0;
@@ -3880,22 +3905,16 @@ void query_system_ram_bytes(uint64_t& avail_ram_out, uint64_t& total_ram_out) {
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
                            reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
-        const uint64_t classic_avail = (static_cast<uint64_t>(vm.free_count) +
-                                        static_cast<uint64_t>(vm.inactive_count) +
-                                        static_cast<uint64_t>(vm.speculative_count) +
-                                        static_cast<uint64_t>(vm.purgeable_count)) *
-                                       static_cast<uint64_t>(page_sz);
-        const uint64_t anon_pages = (vm.internal_page_count > vm.purgeable_count)
-                                        ? static_cast<uint64_t>(vm.internal_page_count - vm.purgeable_count)
-                                        : 0ULL;
-        const uint64_t non_evict_bytes = (anon_pages +
-                                          static_cast<uint64_t>(vm.wire_count) +
-                                          static_cast<uint64_t>(vm.compressor_page_count)) *
-                                         static_cast<uint64_t>(page_sz);
-        const uint64_t reclaimable = (total_ram_out > non_evict_bytes)
-                                         ? (total_ram_out - non_evict_bytes)
-                                         : 0ULL;
-        avail_ram_out = std::max(classic_avail, reclaimable);
+        avail_ram_out = compute_macos_available_ram_bytes(
+            total_ram_out,
+            static_cast<uint64_t>(page_sz),
+            static_cast<uint64_t>(vm.free_count),
+            static_cast<uint64_t>(vm.inactive_count),
+            static_cast<uint64_t>(vm.speculative_count),
+            static_cast<uint64_t>(vm.purgeable_count),
+            static_cast<uint64_t>(vm.internal_page_count),
+            static_cast<uint64_t>(vm.wire_count),
+            static_cast<uint64_t>(vm.compressor_page_count));
     }
 #elif defined(_WIN32)
     MEMORYSTATUSEX st{};
