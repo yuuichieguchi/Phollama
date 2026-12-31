@@ -16495,6 +16495,17 @@ int main(int argc, char** argv) {
                 in.reserve_bytes = 8ULL * kGiB;
                 in.active_moe_bytes = 16ULL * kGiB;
                 CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(in) == 16ULL * kGiB);
+
+                // 16 GiB UMA with DFlash2 reserve (accurate rs_replay estimate) keeps --moe-cache-mib 4600 unclamped.
+                phollama::UmaMoeSafetyClampInput df16;
+                df16.active_moe_bytes = 4600ULL * kMiB;
+                df16.avail_ram_bytes = (10ULL * kGiB) + (400ULL * kMiB);
+                df16.total_ram_bytes = 16ULL * kGiB;
+                df16.max_gpu_used_bytes = (2ULL * kGiB) + (400ULL * kMiB);
+                df16.reserve_bytes = (5ULL * kGiB) + (100ULL * kMiB);
+                df16.gpu_reserve_bytes = (4ULL * kGiB) + (100ULL * kMiB);
+                df16.cap_gpu_total_bytes = 12ULL * kGiB;
+                CHECK(phollama::compute_uma_moe_cache_safe_cap_bytes(df16) == 4600ULL * kMiB);
             }
         }
 

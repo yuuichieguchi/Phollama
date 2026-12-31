@@ -1703,13 +1703,16 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
     ensure_llama_backend(opts_.verbose);
 
-    auto is_dflash_draft_model_path = [](const std::string& draft_path) -> bool {
+    auto is_dflash_draft_model_path = [](const std::string& draft_path, uint32_t& out_extract_layers) -> bool {
+        out_extract_layers = 0u;
         if (draft_path.empty()) return false;
         try {
             const ModelFormat dfmt = detect_model_format(draft_path);
             std::string gguf_path;
             if (dfmt == ModelFormat::SafeTensors) {
-                return safetensors_is_dflash_draft(draft_path);
+                const bool is_df = safetensors_is_dflash_draft(draft_path);
+                if (is_df) out_extract_layers = 5u;
+                return is_df;
             }
             if (dfmt == ModelFormat::OllamaManifest) {
                 OllamaManifestInfo dmi;
@@ -1717,7 +1720,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     return false;
                 }
                 if (!dmi.is_gguf) {
-                    return safetensors_is_dflash_draft(draft_path);
+                    const bool is_df = safetensors_is_dflash_draft(draft_path);
+                    if (is_df) out_extract_layers = 5u;
+                    return is_df;
                 }
                 gguf_path = dmi.gguf_blob_path;
             } else if (dfmt == ModelFormat::Gguf) {
@@ -1730,6 +1735,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 const int64_t aid = gguf_find_key(gctx, "general.architecture");
                 const bool is_df = (aid >= 0 && gguf_get_kv_type(gctx, aid) == GGUF_TYPE_STRING &&
                                     std::string(gguf_get_val_str(gctx, aid)) == "dflash");
+                if (is_df) {
+                    const int64_t tid = gguf_find_key(gctx, "dflash.target_layers");
+                    if (tid >= 0 && gguf_get_kv_type(gctx, tid) == GGUF_TYPE_ARRAY) {
+                        out_extract_layers = static_cast<uint32_t>(gguf_get_arr_n(gctx, tid));
+                    }
+                    if (out_extract_layers == 0u) {
+                        out_extract_layers = 5u;
+                    }
+                }
                 gguf_free(gctx);
                 return is_df;
             }
@@ -1737,8 +1751,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         }
         return false;
     };
+    uint32_t dflash_extract_layers = 0u;
     const bool want_dflash_external =
-        !opts_.draft_model_path.empty() && is_dflash_draft_model_path(opts_.draft_model_path);
+        !opts_.draft_model_path.empty() && is_dflash_draft_model_path(opts_.draft_model_path, dflash_extract_layers);
 
     std::string resolved_moe_quant = "none";
     if (!normalize_moe_quant_mode(opts_.moe_quant, resolved_moe_quant)) {
@@ -2273,16 +2288,35 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
         return rs;
     };
 
+    const std::string model_arch_lower = ascii_lower(get_meta_str(model_, "general.architecture"));
+    const bool is_qwen4exp_model = (model_arch_lower == "qwen4exp");
+    const bool supports_lm_arch = (is_qwen4exp_model || model_arch_lower == "qwen3moe");
+    uint64_t avail_ram_lm = 0;
+    uint64_t total_ram_lm = 0;
+    query_system_ram_bytes(avail_ram_lm, total_ram_lm);
+    const uint32_t dflash_lm_cap =
+        (total_ram_lm > 0 && total_ram_lm <= 20ULL * 1024ULL * 1024ULL * 1024ULL) ? 2048u : 4096u;
+    auto compute_logical_batch = [&](size_t moe_b, uint32_t t_batch, uint32_t t_ctx, uint32_t rs_req) -> uint32_t {
+        if ((moe_b > 0 || opts_.cpu_moe) && !want_dspark_native) {
+            if (!want_dflash_external) {
+                return std::max<uint32_t>(t_batch, std::min<uint32_t>(t_ctx, 8192u));
+            }
+            if (supports_lm_arch) {
+                return std::max<uint32_t>(t_batch, std::min<uint32_t>(t_ctx, dflash_lm_cap));
+            }
+            return t_batch;
+        }
+        return (want_dflash_external || want_dspark_native || long_vkv_ctx ||
+                (rs_req > 0 && llama_model_n_layer_nextn(model_) > 0))
+                   ? t_batch
+                   : std::max<uint32_t>(t_batch, std::min<uint32_t>(t_ctx, 32768u));
+    };
+
     uint32_t req_rs_seq = compute_req_rs_seq(model_);
-    // Allow logical_batch up to 8192 when --cpu-moe / moe_cache is active so decode_layer_major
-    // streams each layer's experts from NVMe once per long prompt instead of once per ubatch.
-    uint32_t logical_batch =
-        ((opts_.moe_cache_mib > 0 || opts_.cpu_moe) && !want_dflash_external && !want_dspark_native)
-            ? std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 8192u))
-            : ((want_dflash_external || want_dspark_native || long_vkv_ctx ||
-                (req_rs_seq > 0 && llama_model_n_layer_nextn(model_) > 0))
-                   ? target_batch
-                   : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u)));
+    // Allow logical_batch up to 8192 (2048/4096 with DFlash2 on layer-major archs) when
+    // --cpu-moe / moe_cache is active so decode_layer_major streams each layer's experts
+    // from NVMe once per long prompt instead of once per ubatch.
+    uint32_t logical_batch = compute_logical_batch(opts_.moe_cache_mib, target_batch, total_ctx, req_rs_seq);
 
     uint32_t optimal_thr = detect_optimal_cpu_threads();
     uint32_t n_thr = (opts_.n_threads > 0) ? opts_.n_threads : optimal_thr;
@@ -2385,9 +2419,15 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 }
             }
             draft_reserve = std::clamp<size_t>(
-                static_cast<size_t>(dsz) + (384ULL * 1024ULL * 1024ULL),
+                static_cast<size_t>(dsz) + (448ULL * 1024ULL * 1024ULL),
                 512ULL * 1024ULL * 1024ULL,
                 2560ULL * 1024ULL * 1024ULL);
+            if (want_dflash_external && model_ != nullptr) {
+                const uint64_t n_embd_df = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd(model_)));
+                const uint64_t n_extract = static_cast<uint64_t>(dflash_extract_layers > 0 ? dflash_extract_layers : 5u);
+                const uint64_t layer_inp_dev_b = static_cast<uint64_t>(logical_batch) * n_extract * n_embd_df * sizeof(float);
+                draft_reserve += static_cast<size_t>(std::min<uint64_t>(layer_inp_dev_b, 512ULL * 1024ULL * 1024ULL));
+            }
         }
         size_t kv_compute_reserve = 512ULL * 1024ULL * 1024ULL;
         if (model_ != nullptr) {
@@ -2399,8 +2439,12 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             const uint64_t kv_b = llama_model_estimate_memory_bytes(
                 model_, est_kv_ctx, target_batch, n_slots_, active_tk, active_tv, req_rs_seq);
             kv_compute_reserve += static_cast<size_t>(std::min<uint64_t>(kv_b, 8ULL * 1024ULL * 1024ULL * 1024ULL));
-            if (uma_budget.load_mtp && long_vkv_ctx) {
-                kv_compute_reserve += 96ULL * 1024ULL * 1024ULL;
+            if (uma_budget.load_mtp) {
+                const uint64_t n_embd_out_mtp = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd_out(model_)));
+                const uint64_t embd_nextn_b = static_cast<uint64_t>(logical_batch) * n_embd_out_mtp * sizeof(float);
+                const uint64_t mtp_ctx_b = long_vkv_ctx ? (160ULL * 1024ULL * 1024ULL) : (96ULL * 1024ULL * 1024ULL);
+                kv_compute_reserve += static_cast<size_t>(
+                    std::min<uint64_t>(embd_nextn_b + mtp_ctx_b, 1024ULL * 1024ULL * 1024ULL));
             }
             const uint64_t max_host_moe_layer_b = llama_model_max_host_moe_layer_bytes(model_);
             if (max_host_moe_layer_b > 0) {
@@ -2412,8 +2456,9 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     ? static_cast<uint64_t>(std::max<int32_t>(0, llama_vocab_n_tokens(v_est)))
                     : 0ULL;
                 const uint64_t h_host_b = static_cast<uint64_t>(logical_batch) * n_embd_out * sizeof(float);
+                const uint64_t ple_floats_per_tok = is_qwen4exp_model ? 2048ULL : 256ULL;
                 const uint64_t ple_host_b = llama_model_has_ple_stream(model_)
-                    ? (static_cast<uint64_t>(logical_batch) * 256ULL * sizeof(float))
+                    ? (static_cast<uint64_t>(logical_batch) * ple_floats_per_tok * sizeof(float))
                     : 0ULL;
                 const uint64_t prefill_logits_b = static_cast<uint64_t>(target_batch) * n_vocab * sizeof(float);
                 const uint64_t prefill_act_b = static_cast<uint64_t>(target_batch) * n_embd * 16ULL * sizeof(float);
@@ -2575,11 +2620,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             total_ctx = per_slot_ctx * n_slots_;
             target_batch = std::min<uint32_t>(opts_.n_batch > 0 ? opts_.n_batch : 512u, total_ctx);
             if (target_batch < n_slots_) target_batch = n_slots_;
-            logical_batch = ((active_moe_bytes > 0 || opts_.cpu_moe) && !want_dflash_external && !want_dspark_native)
-                                ? std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 8192u))
-                                : ((req_rs_seq > 0 && (llama_model_n_layer_nextn(model_) > 0 || want_dspark_native))
-                                       ? target_batch
-                                       : std::max<uint32_t>(target_batch, std::min<uint32_t>(total_ctx, 32768u)));
+            logical_batch = compute_logical_batch(active_moe_bytes, target_batch, total_ctx, req_rs_seq);
         };
 
         // Stage 1: try reducing parallel slots on GPU before shedding layers or falling back to CPU
@@ -3047,7 +3088,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                     }
                     if (!draft_is_dspark_ && !opts_.spec_draft_max_explicit) {
                         if (draft_is_dflash2_) {
-                            if (metadata_.architecture == "qwen4exp") {
+                            if (is_qwen4exp_model) {
                                 opts_.spec_draft_max = 15u;
                             } else {
                                 constexpr uint32_t dflash2_cap = 7u;
@@ -3254,10 +3295,21 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
             (ctx_seq > 0) ? ctx_seq : (n_ctx_total_ / n_slots_),
             std::max<uint32_t>(32u, per_slot_ctx));
     }
+    bool dflash_all_layers_in_trunk = !dspark_target_layer_ids_.empty();
+    for (int32_t lid : dspark_target_layer_ids_) {
+        if (lid < 0 || lid >= llama_model_n_layer(model_)) {
+            dflash_all_layers_in_trunk = false;
+            break;
+        }
+    }
+    const bool allow_layer_major_dflash =
+        draft_is_dflash_family_ && !draft_is_dspark_ && dspark_use_dev_features_ &&
+        supports_lm_arch && dflash_all_layers_in_trunk &&
+        (moe_offload_active_ || effective_moe_cache_bytes_ > 0) && !partial_cpu_offload;
     const bool allow_layer_major_vkv =
         vkv_enabled_ctx && (moe_offload_active_ || effective_moe_cache_bytes_ > 0) &&
-        !draft_is_dflash_family_ && !partial_cpu_offload;
-    n_batch_ = ((draft_is_dflash_family_ || partial_cpu_offload || vkv_enabled_ctx) && !allow_layer_major_vkv)
+        (!draft_is_dflash_family_ || allow_layer_major_dflash) && !partial_cpu_offload;
+    n_batch_ = (((draft_is_dflash_family_ && !allow_layer_major_dflash) || partial_cpu_offload || vkv_enabled_ctx) && !allow_layer_major_vkv)
                    ? std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_))
                    : llama_n_batch(ctx_);
     n_layer_ = llama_model_n_layer(model_);
@@ -6448,16 +6500,16 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 const double kappa = (sl.dflash_tree_pred_ema > 0.05)
                                          ? std::clamp(sl.dflash_tree_acc_ema / sl.dflash_tree_pred_ema, 0.45, 1.45)
                                          : 0.90;
-                const double default_crel = io_heavy ? 0.075 : 0.055;
+                const double default_crel = io_heavy ? 0.18 : 0.055;
                 const double c_rel = (sl.dflash_c_rel_ema > 0.0)
-                                         ? std::clamp(sl.dflash_c_rel_ema, 0.035, 0.135)
+                                         ? std::clamp(sl.dflash_c_rel_ema, 0.035, io_heavy ? 0.45 : 0.135)
                                          : default_crel;
                 const double t_d = (sl.dflash_draft_ms_ema > 0.0)
                                        ? std::clamp(sl.dflash_draft_ms_ema, 4.0, 20.0)
                                        : 10.0;
                 const double t_0 = (sl.dflash_t0_ms_ema > 0.0)
-                                       ? std::clamp(sl.dflash_t0_ms_ema, 24.0, 62.0)
-                                       : 38.0;
+                                       ? std::clamp(sl.dflash_t0_ms_ema, 24.0, io_heavy ? 250.0 : 62.0)
+                                       : (io_heavy ? 75.0 : 38.0);
                 const double min_thr = io_heavy ? 0.085 : 0.060;
 
                 auto prepare_next_round = [&](int32_t u_idx) {
@@ -6503,6 +6555,21 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                 std::vector<int32_t> sorted_idx(static_cast<size_t>(top_k), 0);
                 std::uniform_real_distribution<double> udist(0.0, 1.0);
                 double sum_expected_gain = 0.0;
+                static const double env_b8_min = []() {
+                    const char* e = std::getenv("PHOLLAMA_B8_MIN_GAIN");
+                    return (e && *e) ? std::atof(e) : -1.0;
+                }();
+                static const bool env_b8_rel_explicit = []() {
+                    const char* e = std::getenv("PHOLLAMA_B8_REL_E4");
+                    return (e != nullptr && *e != '\0');
+                }();
+                static const double env_b8_rel = []() {
+                    const char* e = std::getenv("PHOLLAMA_B8_REL_E4");
+                    return (e && *e) ? std::atof(e) : 0.15;
+                }();
+                const bool use_io_rate_b8 = io_heavy && max_nodes >= 7u && env_b8_min <= 0.0 && !env_b8_rel_explicit;
+                bool has_e4 = false;
+                double e4_total = 0.0;
 
                 while (sel.size() - 1u < max_nodes) {
                     int32_t best_u = -1;
@@ -6518,16 +6585,16 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                     if (best_u < 0) break;
                     if (sel.size() == 1u && best_gain < 0.05f) break;
                     if (max_nodes >= 7u) {
-                        if (sel.size() == 4u) {
+                        if (use_io_rate_b8) {
+                            if (sel.size() == 4u) {
+                                has_e4 = true;
+                                e4_total = 1.0 + sum_expected_gain;
+                            }
+                            if (sel.size() >= 4u && best_gain < 0.03f) {
+                                break;
+                            }
+                        } else if (sel.size() == 4u) {
                             const double e4 = 1.0 + sum_expected_gain;
-                            static const double env_b8_min = []() {
-                                const char* e = std::getenv("PHOLLAMA_B8_MIN_GAIN");
-                                return (e && *e) ? std::atof(e) : -1.0;
-                            }();
-                            static const double env_b8_rel = []() {
-                                const char* e = std::getenv("PHOLLAMA_B8_REL_E4");
-                                return (e && *e) ? std::atof(e) : 0.15;
-                            }();
                             const double min_g = (env_b8_min > 0.0) ? env_b8_min : (io_heavy ? 0.32 : 0.22);
                             const double bucket8_thr = std::max(min_g, env_b8_rel * e4);
                             if (static_cast<double>(best_gain) < bucket8_thr) {
@@ -6606,6 +6673,27 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
                     sel[static_cast<size_t>(best_u)].children.push_back(new_idx);
                 }
 
+                if (use_io_rate_b8 && has_e4 && sel.size() == 8u) {
+                    const double e8_total = 1.0 + sum_expected_gain;
+                    const bool have_obs_pair = (sl.dflash_obs_low_ms > 0.0 && sl.dflash_obs_high_ms > 0.0 &&
+                                                sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5);
+                    const double cost4 = have_obs_pair
+                        ? (t_d + sl.dflash_obs_low_ms)
+                        : (t_d + t_0 * (1.0 + 3.0 * c_rel));
+                    const double cost8 = have_obs_pair
+                        ? (t_d + sl.dflash_obs_high_ms)
+                        : (t_d + t_0 * (1.0 + 7.0 * c_rel));
+                    if (e8_total / std::max(1.0, cost8) < e4_total / std::max(1.0, cost4)) {
+                        sel.resize(4u);
+                        for (auto& node : sel) {
+                            node.children.erase(
+                                std::remove_if(node.children.begin(), node.children.end(),
+                                               [](int32_t c) { return c >= 4; }),
+                                node.children.end());
+                        }
+                    }
+                }
+
                 // Enforce {1, 4, 8} verify bucket sizes when max_nodes >= 7 so ctx_ hits either
                 // sched_tg_short (n_tokens=4) or sched (n_tokens=8) with zero graph rebuilds.
                 if (max_nodes >= 7u) {
@@ -6674,8 +6762,9 @@ std::vector<LlamaEngine::DraftProposal> LlamaEngine::propose_dflash_tokens(
             const double kappa = (sl.dflash_tree_pred_ema > 0.05)
                                      ? std::clamp(sl.dflash_tree_acc_ema / sl.dflash_tree_pred_ema, 0.55, 1.35)
                                      : 0.85;
+            const bool io_heavy_greedy = moe_offload_active_ || llama_has_ext_moe_cache(ctx_) || ple_stream_active_;
             const double td = (sl.dflash_draft_ms_ema > 0.0) ? std::clamp(sl.dflash_draft_ms_ema, 4.0, 18.0) : 10.5;
-            const double t0 = (sl.dflash_t0_ms_ema > 0.0) ? std::clamp(sl.dflash_t0_ms_ema, 30.0, 62.0) : 44.0;
+            const double t0 = (sl.dflash_t0_ms_ema > 0.0) ? std::clamp(sl.dflash_t0_ms_ema, 30.0, io_heavy_greedy ? 250.0 : 62.0) : (io_heavy_greedy ? 75.0 : 44.0);
             std::vector<const float*> depth_rows(n_block, nullptr);
             uint32_t eff_block = 1;
             for (uint32_t i = 1; i < n_block; ++i) {
@@ -13384,7 +13473,7 @@ void LlamaEngine::scheduler_loop() const {
                         const bool io_heavy = moe_verify_io || ple_stream_active_;
                         const double cur_crel = (sl.dflash_c_rel_ema > 0.0)
                                                     ? sl.dflash_c_rel_ema
-                                                    : (io_heavy ? 0.085 : 0.055);
+                                                    : (io_heavy ? 0.18 : 0.055);
                         const double est_t0 = verify_total_ms / (1.0 + cur_crel * static_cast<double>(m));
                         sl.dflash_t0_ms_ema = (sl.dflash_t0_ms_ema <= 0.0)
                                                   ? est_t0
@@ -13402,7 +13491,8 @@ void LlamaEngine::scheduler_loop() const {
                             sl.dflash_obs_high_m > sl.dflash_obs_low_m + 0.5) {
                             const double slope = (sl.dflash_obs_high_ms - sl.dflash_obs_low_ms) /
                                                  ((sl.dflash_obs_high_m - sl.dflash_obs_low_m) * std::max(1.0, sl.dflash_t0_ms_ema));
-                            sl.dflash_c_rel_ema = std::clamp(slope, 0.035, 0.135);
+                            const double c_rel_max = io_heavy ? 0.45 : 0.135;
+                            sl.dflash_c_rel_ema = std::clamp(slope, 0.035, c_rel_max);
                         }
                     }
                 }
