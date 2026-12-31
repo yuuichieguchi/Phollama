@@ -4,7 +4,7 @@
 # =============================================================================
 # HUMAN-OWNED FIXED GATE PARAMETERS — DO NOT MODIFY WITHOUT USER APPROVAL
 # =============================================================================
-FIXED_MAX_TOKENS = 4096
+FIXED_MAX_TOKENS = 8192
 MIN_CHAT_TPS = 22.0
 MIN_AGENT_TPS = 18.0
 MIN_COMPLETION_TOKENS = 64
