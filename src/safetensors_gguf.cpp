@@ -56,13 +56,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <malloc.h>
 #elif defined(PHOLLAMA_HAS_ICU)
 #include <unicode/uchar.h>
 #include <unicode/unorm2.h>
 #include <unicode/ustring.h>
 #include <unicode/utf16.h>
 #endif
-#include <thread>
 #include <unordered_map>
 
 #if defined(PHOLLAMA_HAS_LLAMACPP)
@@ -4327,8 +4327,11 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
 
     if (!explicit_opts.kv_virtual_hot_tokens && arch == "qwen4exp" &&
         !is_vkv_explicit_off() && lopts.kv_virtual_hot_tokens <= 512u &&
+        !has_discrete_gpu &&
+        (gguf_ultra_moe || st_ultra_moe || lopts.cpu_moe || lopts.moe_cache_mib > 0) &&
         ctx_mem_ref >= 16ULL * kGiBBytes) {
-        lopts.kv_virtual_hot_tokens = (ctx_mem_ref >= 24ULL * kGiBBytes) ? 16384u : 8192u;
+        const uint32_t base_hot = (ctx_mem_ref >= 24ULL * kGiBBytes) ? 16384u : 8192u;
+        lopts.kv_virtual_hot_tokens = std::max<uint32_t>(512u, base_hot / eff_parallel_for_vram);
     }
 
     auto compute_moe_budget_bytes = [&]() -> uint64_t {

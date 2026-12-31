@@ -823,7 +823,7 @@ void apply_cli_smart_tuning(const std::string& model_path,
                     const int64_t kb = it->second.as_int(0);
                     if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
                 }
-                if (mi.is_gguf && !explicit_opts.moe_cache_aware) {
+                if (mi.is_gguf && (!explicit_opts.moe_cache_aware || !explicit_opts.moe_cache_cpu_share)) {
                     const std::string& probe_path = !mi.gguf_blob_path.empty() ? mi.gguf_blob_path : model_path;
                     hints.backing_read_mbps = phollama::probe_model_uncached_read_mbps(probe_path);
                 }
@@ -848,7 +848,7 @@ void apply_cli_smart_tuning(const std::string& model_path,
                 const int64_t kb = it->second.as_int(0);
                 if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
             }
-            if (!is_safetensors_origin && fmt == phollama::ModelFormat::Gguf && !explicit_opts.moe_cache_aware) {
+            if (!is_safetensors_origin && fmt == phollama::ModelFormat::Gguf && (!explicit_opts.moe_cache_aware || !explicit_opts.moe_cache_cpu_share)) {
                 hints.backing_read_mbps = phollama::probe_model_uncached_read_mbps(model_path);
             }
         } else {

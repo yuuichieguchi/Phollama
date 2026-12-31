@@ -2197,6 +2197,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
     }
     if (!model_ && req_gpu_layers > 0) {
         req_gpu_layers = 0;
+        mtp_experts_gpu_resident = false;
         mparams.n_gpu_layers = 0;
         mparams.devices = no_gpu_devs;
         model_ = load_model_with_params(mparams);

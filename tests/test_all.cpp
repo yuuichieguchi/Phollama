@@ -6373,6 +6373,86 @@ void test_smart_load_defaults() {
             std::filesystem::remove(probe_tmp, rm_ec);
             CHECK(measured > 0.0);
         }
+        {
+            // Discrete 24 GiB GPU (e.g. L4) running GPU-resident qwen4exp keeps kv_virtual_hot_tokens at 512.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(12.5 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.73 * kGiB);
+            hints.avail_ram_bytes = 56ULL * kGiB;
+            hints.discrete_gpu_vram_total_bytes = 23034ULL * 1024ULL * 1024ULL;
+            hints.discrete_gpu_vram_free_bytes = static_cast<uint64_t>(22.5 * kGiB);
+            hints.kv_q8_bytes_per_token = 4096ULL;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(25.78 * kGiB), 62ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(!lo.cpu_moe);
+            CHECK(lo.kv_virtual_hot_tokens == 512u);
+        }
+        {
+            // Unified-RAM qwen4exp MoE streaming scales kv_virtual_hot_tokens by RAM and n_parallel.
+            auto make_hints = [&]() {
+                phollama::SmartLoadModelHints h;
+                h.has_moe_info = true;
+                h.is_moe = true;
+                h.moe_weight_bytes = static_cast<uint64_t>(20.44 * kGiB);
+                h.ple_weight_bytes = static_cast<uint64_t>(10.77 * kGiB);
+                h.backing_read_mbps = 850.0;
+                return h;
+            };
+            {
+                phollama::EngineLoadOptions lo;
+                phollama::ExplicitEngineOptions eo;
+                auto h = make_hints();
+                h.avail_ram_bytes = 22ULL * kGiB;
+                (void) phollama::apply_smart_load_defaults(
+                    lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(34.09 * kGiB), 32ULL * kGiB, "qwen4exp", h);
+                CHECK(lo.kv_virtual_hot_tokens == 16384u);
+            }
+            {
+                phollama::EngineLoadOptions lo;
+                phollama::ExplicitEngineOptions eo;
+                eo.n_parallel = true;
+                lo.n_parallel = 4u;
+                auto h = make_hints();
+                h.avail_ram_bytes = 22ULL * kGiB;
+                (void) phollama::apply_smart_load_defaults(
+                    lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(34.09 * kGiB), 32ULL * kGiB, "qwen4exp", h);
+                CHECK(lo.kv_virtual_hot_tokens == 4096u);
+            }
+            {
+                phollama::EngineLoadOptions lo;
+                phollama::ExplicitEngineOptions eo;
+                auto h = make_hints();
+                h.avail_ram_bytes = 12ULL * kGiB;
+                (void) phollama::apply_smart_load_defaults(
+                    lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(34.09 * kGiB), 16ULL * kGiB, "qwen4exp", h);
+                CHECK(lo.kv_virtual_hot_tokens == 8192u);
+            }
+        }
+        {
+            // Explicit --no-moe-cache-aware with fast NVMe still sets moe_cache_cpu_share = 0.0f.
+            phollama::EngineLoadOptions lo;
+            phollama::ExplicitEngineOptions eo;
+            eo.moe_cache_aware = true;
+            lo.moe_cache_aware = false;
+            phollama::SmartLoadModelHints hints;
+            hints.has_moe_info = true;
+            hints.is_moe = true;
+            hints.moe_weight_bytes = static_cast<uint64_t>(22.41 * kGiB);
+            hints.ple_weight_bytes = static_cast<uint64_t>(10.73 * kGiB);
+            hints.avail_ram_bytes = 22ULL * kGiB;
+            hints.backing_read_mbps = 850.0;
+            auto tr = phollama::apply_smart_load_defaults(
+                lo, eo, phollama::ModelFormat::Gguf, false, static_cast<uint64_t>(34.09 * kGiB), 32ULL * kGiB, "qwen4exp", hints);
+            CHECK(tr.applied);
+            CHECK(!lo.moe_cache_aware);
+            CHECK(lo.moe_cache_mib >= 4096u);
+            CHECK(lo.moe_cache_cpu_share == 0.0f);
+        }
     }
 }
 

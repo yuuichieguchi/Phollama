@@ -101,7 +101,7 @@ std::unique_ptr<InferenceEngine> load_with_smart_defaults(const std::string& pat
         const int64_t kb = it->second.as_int(0);
         if (kb > 0) hints.kv_q8_bytes_per_token = static_cast<uint64_t>(kb);
     }
-    if (!is_st && (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) && !eo.moe_cache_aware) {
+    if (!is_st && (fmt == ModelFormat::Gguf || fmt == ModelFormat::OllamaManifest) && (!eo.moe_cache_aware || !eo.moe_cache_cpu_share)) {
         hints.backing_read_mbps = probe_model_uncached_read_mbps(path);
     }
     if (registered_count >= 2 && !eo.n_parallel) {
