@@ -629,3 +629,42 @@ Recorded via `./scripts/demo-video.sh --webui --no-readme-gif --version 0.19.7 -
 | **`v0.19.7` (Right, Zero Flags)** | **`19.61 tok/s`** (`1.76x`) | `45.2%` (`71/157`) | `2.36 s` | **`1,377.2` (`2,596.8`)** | `15.29 / 17.94 GiB` | `0` |
 
 These standalone NVMe streaming benchmarks are separate from the cold 3-turn external USB SSD chat release gate protocol.
+
+## 10. `v0.19.8` Adaptive MoE Cache Routing, `prefill_swap` Reclaim & Official Qwen4 Template Parity
+
+**Hardware & Storage**: **Apple M1 Pro 32GB Unified Memory + Internal NVMe SSD**.
+**Model**: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, `34.09 GiB` 2-shard GGUF), companion draft `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` where auto-paired or specified.
+**Candidate Binary**: `build/Phollama` (`sha256=8c7bcbca7c595116dbfc721489a12ef36e22e6c519ba9f37428478f595981cc0`, matching `bbdf7c4` + `549bd5a`).
+
+### Anti-Fraud 16GB/32GB Cold Interleaved Gate (`scripts/bench-16g-gate.py` vs Clean `f2bf669`)
+
+Log: `/tmp/phollama_16g_gate_20270101_231519.log` (`VERDICT: PASS`, 7/7 cases, candidate `garbage=None`):
+
+| Case | Metric | Clean `f2bf669` (`b7e66d64`) | `v0.19.8` (`8c7bcbca`) | Prefill (`f2bf669` -> `v0.19.8`) | Swap Delta |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`32g_default_chat`** | Decode `tok/s` | `25.61` | **`26.74`** | `2,701.1` -> **`2,521.1 ms`** | `-8.00 MB` |
+| **`32g_default_code`** | Decode `tok/s` | `34.94` | **`36.33`** | `2,303.6` -> `2,319.9 ms` | `0.00 MB` |
+| **`32g_default_longpf`** | Prefill `ms` | `10,793.1` | **`10,747.5`** | (`decode 24.50` -> `23.68 tok/s`) | `-8.00 MB` |
+| **`16g_n1`** | Decode `tok/s` | `15.09` | **`16.10`** | `2,326.6` -> `2,578.7 ms` | `-24.00 MB` |
+| **`16g_df2_chat`** | Decode `tok/s` | `21.39` | **`26.96`** | `2,747.1` -> **`2,469.9 ms`** | `0.00 MB` |
+| **`16g_df2_code`** | Decode `tok/s` | `24.40` | **`31.73`** | `2,388.2` -> `2,394.2 ms` | `0.00 MB` |
+| **`16g_longpf_df2`** | Prefill `ms` | `11,072.6` | **`10,755.0`** | (`decode 13.96` -> **`17.83 tok/s`**) | `0.00 MB` |
+
+### Fixed NVMe MoE Chat + Coding-Agent Gate (`scripts/bench-nvme-gate.py`)
+
+Log: `/tmp/phollama_nvme_gate_20270102_001038.json` (`SCRIPT_SHA256: 1d66140790f54a355080c38ba06f46bd99dded70846c559d9a4f0d59b647d432`, `VERDICT: PASS`):
+
+| Workload | Prompt / Gen Tokens | Prefill (`ms`) | Decode (`tok/s`) | MTP Accept | NVMe Decode Avg (Peak) MB/s | Total SSD Read (GB) | Process Mem / RSS | Swap Delta |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`chat`** | `52 / 125` (`stop`) | `2,595.6` | **`22.82`** | `73/156` (`46.8%`) | `1,459.2` (`2,511.6`) | `12.93` | `14.20 / 17.61 GiB` | `0` |
+| **`agent`** | `7,201 / 1,641` (`stop`) | `42,139.2` | **`25.42`** | `1,013/1,964` (`51.6%`) | `271.7` (`652.3`) | `40.36` | `14.75 / 18.12 GiB` | `0` |
+
+### Cold 3-Turn `serve --tui` + `chat` & Desktop Bundle (`serve --desktop` + Tools)
+
+- **Cold 3-turn `serve --tui` + `chat`** (`/tmp/phollama_v0198_cold_3turn_tui_gate.json`, `max_tokens=8192`, auto-tuned default flags with companion `DFlash2`):
+  - Turn 1: `prefill 2.17 s`, **`24.36 tok/s`**, `spec 329/1073 (30.7%)`, `559 tok` (`think 272`)
+  - Turn 2: `prefill 3.94 s`, **`23.68 tok/s`**, `spec 1939/5785 (33.5%)`, `3484 tok` (`think 2219`)
+  - Turn 3: `prefill 6.52 s`, **`32.50 tok/s`**, `spec 1389/2848 (48.8%)`, `1912 tok` (`think 1410`)
+  - 3-turn average: **`26.85 tok/s`**, `Process Mem 15.72 GiB (RSS 18.90 GiB)`, **`Swap +0`**, complete English, zero repetition loops.
+- **Desktop Bundle (`PhollamaDesktop.app` `serve --desktop` + Tools)** (`/tmp/phollama_v0198_desktop_gate.json`, `max_tokens=8192`, 1 function tool enabled):
+  - `prompt=189`, `completion=586 (think=229)`, `finish_reason=stop`, `prefill 4,168.9 ms`, **`23.90 tok/s`**, `DFlash2 339/1044 (32.5%)`, `reasoning_chars=1027`, `output_chars=1463`, `Process Mem 14.62 GiB (RSS 18.24 GiB)`, **`Swap +0`**, `loop_check=ok`.

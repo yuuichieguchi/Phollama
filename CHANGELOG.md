@@ -2,6 +2,28 @@
 
 All notable changes to Phollama are documented in this file.
 
+## [0.19.8] - 2027-01-02
+
+Phollama `v0.19.8` introduces **`prefill_swap` B3 decode-only MoE cache reclaim**, **fused adaptive L1 tie-break MoE Cache Routing** across all 4 layers (`Engine/API`, `Desktop App`, `Web UI`, `CLI/TUI`), **Metal FP32 Design C2 K-quant MoE kernels** with DFlash2 bucket calibration and draft-tree L1 miss bounding, and **byte-for-byte official Qwen4 `chat_template` parity** with unified thinking-budget rewriting across every inference path.
+
+### Fixes & Improvements
+
+- **`prefill_swap` B3 Reclaim & Fused Adaptive MoE Cache Routing (`include/phollama/{engine,planner,registry,safetensors_gguf,storage_config,telemetry}.hpp`, `src/{llama_engine,main,planner,profiles,registry,server,storage_config,telemetry,tui,webui}.cpp`, `desktop/src/server_launcher.cpp`, `patches/llama.cpp-mlx-native.patch`)**:
+  - Reclaims decode-only MoE cache banks during `decode_layer_major()` prefill and restores them for decode, freeing UMA headroom for long-prompt prefill without shrinking decode L1 residency.
+  - Added fused adaptive L1 tie-break MoE Cache Routing (`--moe-cache-bias <0..5>`, default `0.30`, disable with `--no-moe-cache-bias`), wired end-to-end across Engine/API (`GET/POST /v1/engine/config` `moe_cache_routing`), Desktop App smoke test, Web UI (`moeCacheRoutingSelect`), and CLI/TUI.
+  - Restored adaptive L1 tie-break routing and EMA updates across `n_tokens >= 1 && n_tokens <= max_verify_batch` when `!low_l1_spec_verify`, fixing disabled NextN MTP and high-L1 32GB tie-break routing.
+- **Metal FP32 Design C2 K-Quant MoE Kernels, DFlash2 Calibration & UMA Reserve Fixes (`include/phollama/llama_engine.hpp`, `src/{llama_engine,safetensors_gguf}.cpp`, `patches/llama.cpp-mlx-native.patch`, `tests/test_all.cpp`)**:
+  - Added Metal FP32 Design C2 `Q4_K`/`Q5_K`/`Q6_K` MoE kernels with `[MetalMoeKqC2Parity]` unit test coverage.
+  - Added layer-major prefill support across `qwen4exp`/`qwen3moe`/`qwen35moe`/`qwen3next`, DFlash2 bucket-4/bucket-8 calibration, draft-tree L1 miss bounding (`dspark_p_min_ = 0.30f` under offloaded MoE cache), UMA GGUF `pred_prefetch` disable, and `rs_replay` / lazy NextN MTP UMA reserve fixes.
+- **Official Qwen4 `chat_template` Parity Across All 4 Layers (`include/phollama/model_chat_profile.hpp`, `src/models/{chat_profile,qwen_chat}.cpp`, `src/{chat,engine,fusion,main,server,session_runner}.cpp`, `tests/test_all.cpp`)**:
+  - Fixed `"Hello"` with Tools returning empty final content after `<think>` by implementing `Qwen4ExpChatProfile` matching Qwen4's official Jinja `tokenizer.chat_template` (`Reasoning effort is set to high/low/off.`, tool block merge, compact `</tool_call><tool_call>` history formatting, and `<|im_start|>assistant\n<think>` prompt).
+  - Centralized `apply_thinking_budget_to_formatted_prompt` and leading-newline `<think>` stream splitting (`InThinkLeadingNl` / `ThinkStreamSplitter`) across `server.cpp`, `session_runner.cpp`, `chat.cpp`, `engine.cpp`, `fusion.cpp`, and `main.cpp`, verified by `[Qwen4OfficialChatTemplateParity]`.
+- **Regression Gate & Verified Apple M1 Pro 32GB Results (`scripts/bench-16g-gate.py`, `scripts/bench-nvme-gate.py`, `docs/BENCHMARKS.md`)**:
+  - Added anti-fraud 16GB/32GB cold interleaved gate (`scripts/bench-16g-gate.py` vs clean `f2bf669`) and raised `bench-nvme-gate.py` `max_tokens` to `8192`.
+  - `bench-16g-gate.py` (`VERDICT: PASS`, 7/7 cases): `32g_default_chat` `25.61 -> 26.74 tok/s`, `32g_default_code` `34.94 -> 36.33 tok/s`, `32g_default_longpf` `10,793.1 -> 10,747.5 ms`, `16g_n1` `15.09 -> 16.10 tok/s`, `16g_df2_chat` `21.39 -> 26.96 tok/s`, `16g_df2_code` `24.40 -> 31.73 tok/s`, `16g_longpf_df2` `11,072.6 -> 10,755.0 ms`.
+  - `bench-nvme-gate.py` (`VERDICT: PASS`, `Swap +0`): `chat` `22.82 tok/s` (`MTP 46.8%`, `14.20 / 17.61 GiB`), `agent` `25.42 tok/s` (`MTP 51.6%`, `14.75 / 18.12 GiB`).
+  - Cold 3-turn `serve --tui` + `chat` (`max_tokens=8192`, `Swap +0`): `24.36 / 23.68 / 32.50 tok/s` (avg **`26.85 tok/s`**, `spec 30.7% / 33.5% / 48.8%`, `15.72 / 18.90 GiB`); `PhollamaDesktop.app` (`serve --desktop` + Tools, `Swap +0`): `23.90 tok/s` (`DFlash2 32.5%`, `14.62 / 18.24 GiB`, `finish_reason=stop`).
+
 ## [0.19.7] - 2026-12-31
 
 Phollama `v0.19.7` accelerates standalone **4-bit MoE Direct-I/O NVMe streaming** (zero CLI flags, empty `HOME`, zero external draft models) with **Two-Pass UMA Async GPU/NVMe Overlap**, **256 KiB decode piece striping**, **NVMe-VKV layer-major prefill with L1 pre-seeding**, and **built-in NextN MTP coexistence** under `128K` `NVMe-VKV`, achieving `1.95x` to `2.67x` faster decode and up to `3.27x` faster coding-agent prefill over `v0.19.6` on Apple M1 Pro 32GB internal NVMe with `Swap +0`.
