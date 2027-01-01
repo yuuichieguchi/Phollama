@@ -20324,6 +20324,280 @@ int main(int argc, char** argv) {
         std::cout << "  [HybridRadixMultiSeqEvictionProtection] PASS\n";
     }
 
+    // [Qwen4OfficialChatTemplateParity] Verify byte-for-byte parity with Qwen4's official Jinja
+    // chat_template, unified thinking-budget effort header rewriting, and streaming/session splitting.
+    {
+        const auto& prof = phollama::get_model_chat_profile("qwen4exp");
+        CHECK(prof.name() == "qwen4exp");
+        CHECK(prof.bypass_llama_chat_template());
+        CHECK(prof.post_think_close_suffix().empty());
+        const auto caps = prof.detect_tool_capabilities("");
+        CHECK(caps.tool_call_format == phollama::ToolCallFormat::QwenXml);
+        CHECK(caps.uses_xml_tool_calls);
+        CHECK(!caps.uses_tool_response_tag);
+
+        const auto tools = phollama::JsonValue::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "calculate",
+                "description": "Evaluate math.",
+                "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}
+            }
+        }])").as_array();
+        const std::string expected_tool_json = tools[0].dump();
+        const std::string expected_tools_hdr =
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>\n" + expected_tool_json + "\n</tools>\n\n"
+            "If you choose to call a function, use exactly this format:\n"
+            "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+            "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+
+        // (a) "Hello" + tools (effort=high)
+        {
+            const std::vector<phollama::ChatMessage> msgs = {{"user", "Hello", "", {}}};
+            const auto owned = phollama::prepare_chat_messages_for_profile(prof, caps, msgs, tools);
+            const std::string got = prof.format_fallback_chat(owned, "", true, false);
+            const std::string expected =
+                "<|im_start|>system\nReasoning effort is set to high.\n\n" + expected_tools_hdr + "<|im_end|>\n"
+                "<|im_start|>user\nHello<|im_end|>\n"
+                "<|im_start|>assistant\n<think>";
+            CHECK(got == expected);
+        }
+
+        // (b) "Hello" without tools (effort=high)
+        {
+            const std::vector<phollama::ChatMessage> msgs = {{"user", "Hello", "", {}}};
+            const auto owned = phollama::prepare_chat_messages_for_profile(prof, caps, msgs, {});
+            const std::string got = prof.format_fallback_chat(owned, "", true, false);
+            const std::string expected =
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                "<|im_start|>user\nHello<|im_end|>\n"
+                "<|im_start|>assistant\n<think>";
+            CHECK(got == expected);
+        }
+
+        // (c) Custom user system prompt + tools (two separate system blocks)
+        {
+            const std::vector<phollama::ChatMessage> msgs = {
+                {"system", "Be concise.", "", {}},
+                {"user", "Hello", "", {}},
+            };
+            const auto owned = phollama::prepare_chat_messages_for_profile(prof, caps, msgs, tools);
+            const std::string got = prof.format_fallback_chat(owned, "", true, false);
+            const std::string expected =
+                "<|im_start|>system\nReasoning effort is set to high.\n\n" + expected_tools_hdr + "<|im_end|>\n"
+                "<|im_start|>system\nBe concise.<|im_end|>\n"
+                "<|im_start|>user\nHello<|im_end|>\n"
+                "<|im_start|>assistant\n<think>";
+            CHECK(got == expected);
+        }
+
+        // (d) & (e) apply_thinking_budget_to_formatted_prompt: budget=0 -> off + </think>, budget=256 -> low
+        {
+            const std::vector<phollama::ChatMessage> msgs = {{"user", "Hello", "", {}}};
+            const auto owned = phollama::prepare_chat_messages_for_profile(prof, caps, msgs, {});
+            std::string p_off = prof.format_fallback_chat(owned, "", true, false);
+            phollama::SamplingParams sp_off;
+            sp_off.reasoning_budget_tokens = 0;
+            phollama::apply_thinking_budget_to_formatted_prompt(p_off, sp_off, true, true);
+            CHECK(!sp_off.prompt_opens_think);
+            CHECK(p_off ==
+                  "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                  "<|im_start|>user\nHello<|im_end|>\n"
+                  "<|im_start|>assistant\n<think></think>");
+
+            std::string p_low = prof.format_fallback_chat(owned, "", true, false);
+            phollama::SamplingParams sp_low;
+            sp_low.reasoning_budget_tokens = 256;
+            phollama::apply_thinking_budget_to_formatted_prompt(p_low, sp_low, true, true);
+            CHECK(sp_low.prompt_opens_think);
+            CHECK(p_low ==
+                  "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+                  "<|im_start|>user\nHello<|im_end|>\n"
+                  "<|im_start|>assistant\n<think>");
+        }
+
+        // (f) Multi-turn history: assistant <think>...</think>, empty <think></think>, multiple <tool_call>s, and tool role
+        {
+            phollama::ChatMessage a1;
+            a1.role = "assistant";
+            a1.content = "<think>\nNeed calc twice.\n</think>\nRunning.";
+            phollama::JsonObject tc1, tc2;
+            tc1["id"] = "call_1";
+            tc1["type"] = "function";
+            tc1["function"] = phollama::JsonObject{{"name", "calculate"}, {"arguments", R"({"expression":"1+1"})"}};
+            tc2["id"] = "call_2";
+            tc2["type"] = "function";
+            tc2["function"] = phollama::JsonObject{{"name", "calculate"}, {"arguments", R"({"expression":"2+2"})"}};
+            a1.tool_calls.emplace_back(std::move(tc1));
+            a1.tool_calls.emplace_back(std::move(tc2));
+
+            phollama::ChatMessage a2;
+            a2.role = "assistant";
+            a2.content = "Done.";
+
+            const std::vector<phollama::ChatMessage> msgs = {
+                {"user", "Compute both", "", {}},
+                a1,
+                {"tool", "2", "call_1", {}},
+                {"tool", "4", "call_2", {}},
+                a2,
+                {"user", "Thanks", "", {}},
+            };
+            const auto owned = phollama::prepare_chat_messages_for_profile(prof, caps, msgs, tools);
+            const std::string got = prof.format_fallback_chat(owned, "", true, false);
+            const std::string expected_tcs =
+                "<tool_call>\n<function=calculate>\n<parameter=expression>\n1+1\n</parameter>\n</function>\n</tool_call>"
+                "<tool_call>\n<function=calculate>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call>";
+            const std::string expected =
+                "<|im_start|>system\nReasoning effort is set to high.\n\n" + expected_tools_hdr + "<|im_end|>\n"
+                "<|im_start|>user\nCompute both<|im_end|>\n"
+                "<|im_start|>assistant\n<think>Need calc twice.</think>Running." + expected_tcs + "<|im_end|>\n"
+                "<|im_start|>tool\n2\n<|im_end|>\n"
+                "<|im_start|>tool\n4\n<|im_end|>\n"
+                "<|im_start|>assistant\n<think></think>Done.<|im_end|>\n"
+                "<|im_start|>user\nThanks<|im_end|>\n"
+                "<|im_start|>assistant\n<think>";
+            CHECK(got == expected);
+        }
+
+        // Streaming /v1/chat/completions and detached /v1/sessions/<id>/runs splitting on prompt-opened <think>
+        {
+            struct Qwen4StreamMock final : public phollama::InferenceEngine {
+                phollama::ModelMetadata meta_;
+                std::string scripted_output;
+                mutable std::string last_prompt;
+                mutable bool last_opens_think = false;
+                Qwen4StreamMock() {
+                    meta_.model_name = "qwen4-mock";
+                    meta_.architecture = "qwen4exp";
+                    meta_.format = "safetensors";
+                    meta_.quantization = "F8_E4M3";
+                    meta_.vocab_size = 248070;
+                    meta_.max_context_tokens = 4096;
+                    meta_.chat_template_has_think = true;
+                    meta_.tool_call_format = phollama::ToolCallFormat::QwenXml;
+                    meta_.uses_xml_tool_calls = true;
+                    meta_.uses_tool_response_tag = false;
+                }
+                const phollama::ModelMetadata& metadata() const override { return meta_; }
+                std::vector<uint32_t> tokenize(std::string_view text, bool add_bos) const override {
+                    if (text == "<think></think>") return {248068u, 248069u};
+                    if (add_bos) last_prompt = std::string(text);
+                    return std::vector<uint32_t>(std::max<size_t>(1, text.size() / 4), 1u);
+                }
+                std::string detokenize(const std::vector<uint32_t>&, bool) const override { return ""; }
+                std::string format_chat(const std::vector<phollama::ChatMessage>& msgs,
+                                        const phollama::JsonArray& ts,
+                                        bool add_gen) const override {
+                    const auto& p = phollama::get_model_chat_profile("qwen4exp");
+                    const auto c = p.detect_tool_capabilities("");
+                    const auto owned = phollama::prepare_chat_messages_for_profile(p, c, msgs, ts);
+                    return p.format_fallback_chat(owned, "", add_gen, false);
+                }
+                phollama::ParsedAssistantReply parse_assistant_output(std::string_view raw) const override {
+                    return phollama::parse_assistant_output_text(raw);
+                }
+                std::vector<std::string> default_stop_sequences() const override { return {"<|im_end|>"}; }
+                std::string inspect_report() const override { return "Qwen4StreamMock\n"; }
+                phollama::GenerationResult generate(
+                    const std::vector<uint32_t>&,
+                    const phollama::SamplingParams& sp,
+                    const std::function<bool(uint32_t, std::string_view)>& on_token) const override {
+                    last_opens_think = sp.prompt_opens_think;
+                    phollama::GenerationResult r;
+                    r.text = scripted_output;
+                    r.finish_reason = "stop";
+                    r.stats.completion_tokens = 8;
+                    if (on_token) {
+                        for (size_t i = 0; i < scripted_output.size(); i += 3) {
+                            on_token(1u, std::string_view(scripted_output).substr(i, std::min<size_t>(3, scripted_output.size() - i)));
+                        }
+                    }
+                    return r;
+                }
+            };
+
+            auto qeng = std::make_shared<Qwen4StreamMock>();
+            phollama::ModelRegistry reg;
+            reg.register_external_engine(qeng, "qwen4-mock");
+            phollama::ServerConfig scfg;
+            scfg.sessions_dir = tmp_dir + "/qwen4_tmpl_sessions";
+            phollama::HttpServer srv(reg, scfg);
+
+            auto collect_sse = [](const std::string& raw, std::string& reason_out, std::string& content_out) {
+                reason_out.clear();
+                content_out.clear();
+                const std::string body = extract_http_body(raw);
+                std::istringstream iss(body);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    if (line.rfind("data:", 0) != 0) continue;
+                    std::string d = line.substr(5);
+                    while (!d.empty() && d.front() == ' ') d.erase(d.begin());
+                    if (!d.empty() && d.back() == '\r') d.pop_back();
+                    if (d.empty() || d == "[DONE]") continue;
+                    auto ev = phollama::JsonValue::parse(d);
+                    if (!ev.is_object() || !ev.at_or_null("choices").is_array()) continue;
+                    const auto& chs = ev.at_or_null("choices").as_array();
+                    if (chs.empty()) continue;
+                    const auto& delta = chs[0].at_or_null("delta");
+                    if (delta.at_or_null("reasoning_content").is_string()) {
+                        reason_out += delta.at_or_null("reasoning_content").as_string();
+                    }
+                    if (delta.at_or_null("content").is_string()) {
+                        content_out += delta.at_or_null("content").as_string();
+                    }
+                }
+            };
+
+            int sess_idx = 0;
+            for (const auto& tc : std::vector<std::pair<std::string, std::pair<std::string, std::string>>>{
+                     {"\nUser greeted me.</think>Hello! How can I help?", {"User greeted me.", "Hello! How can I help?"}},
+                     {"</think>Hello! How can I help?", {"", "Hello! How can I help?"}},
+                 }) {
+                ++sess_idx;
+                const std::string sid = "qwen4_tmpl_s" + std::to_string(sess_idx);
+                qeng->scripted_output = tc.first;
+                const std::string req_body = R"({"model":"qwen4-mock","messages":[{"role":"user","content":"Hello"}],"stream":true})";
+                const std::string req =
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " + std::to_string(req_body.size()) + "\r\n\r\n" + req_body;
+                std::string r_out, c_out;
+                collect_sse(http_request_socketpair(srv, req), r_out, c_out);
+                CHECK(qeng->last_opens_think);
+                CHECK(qeng->last_prompt.rfind("<|im_start|>assistant\n<think>") != std::string::npos);
+                CHECK(r_out == tc.second.first);
+                CHECK(c_out == tc.second.second);
+
+                // Detached session run path
+                const std::string sreq_body = R"({"model":"qwen4-mock","messages":[{"role":"user","content":"Hello"}],"max_tokens":128})";
+                const std::string sreq =
+                    "POST /v1/sessions/" + sid + "/runs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " + std::to_string(sreq_body.size()) + "\r\n\r\n" + sreq_body;
+                const auto sresp = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, sreq)));
+                const std::string run_id = sresp.at_or_null("run_id").as_string();
+                CHECK(!run_id.empty());
+                bool finished = false;
+                for (int tries = 0; tries < 200; ++tries) {
+                    const std::string greq = "GET /v1/sessions/" + sid + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                    const auto gresp = phollama::JsonValue::parse(extract_http_body(http_request_socketpair(srv, greq)));
+                    const auto& ms = gresp.at_or_null("messages").as_array();
+                    if (ms.size() >= 2 && ms[1].at_or_null("meta").as_string() != "Streaming...") {
+                        CHECK(ms[1].at_or_null("reasoning").as_string() == tc.second.first);
+                        CHECK(ms[1].at_or_null("content").as_string() == tc.second.second);
+                        finished = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                CHECK(finished);
+            }
+        }
+        std::cout << "  [Qwen4OfficialChatTemplateParity] PASS\n";
+    }
+
     std::string rm_cmd = "rm -rf \"" + tmp_dir + "\"";
     (void)std::system(rm_cmd.c_str());
 

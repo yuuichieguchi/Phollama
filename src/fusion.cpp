@@ -2032,8 +2032,11 @@ GenerationResult OrchestratedFusionEngine::run_moa(
         p_sp.prompt_opens_think = has_unclosed_think_tag(p_prompt);
         if (p_sp.prompt_opens_think) {
             if (params.reasoning_budget_tokens == 0) {
-                p_prompt += "</think>\n\n";
-                p_sp.prompt_opens_think = false;
+                apply_thinking_budget_to_formatted_prompt(
+                    p_prompt,
+                    p_sp,
+                    prop->metadata().chat_template_has_think,
+                    prop->tokenize("<think></think>", false).size() == 2);
             } else {
                 const int32_t cap = static_cast<int32_t>(std::max<uint32_t>(32u, (prop_max_toks * 2u) / 3u));
                 if (p_sp.reasoning_budget_tokens < 0 || p_sp.reasoning_budget_tokens > cap) {

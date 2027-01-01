@@ -134,6 +134,73 @@ bool chat_template_supports_thinking_prompt(std::string_view chat_template) {
            gen_tail.find("<|channel>thought") != std::string_view::npos;
 }
 
+void apply_thinking_budget_to_formatted_prompt(std::string& prompt_str,
+                                               SamplingParams& sp,
+                                               bool chat_template_has_think,
+                                               bool single_token_think_tags) {
+    const size_t last_open = prompt_str.rfind("<think>");
+    const size_t last_close = prompt_str.rfind("</think>");
+    const bool ends_in_open_think =
+        (last_open != std::string::npos) &&
+        (last_close == std::string::npos || last_open > last_close);
+
+    const bool has_strict_nonlazy_grammar = !sp.grammar.empty() && sp.grammar_trigger_patterns.empty();
+    if (!ends_in_open_think) {
+        constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
+        const bool ends_with_chatml_ass =
+            prompt_str.size() >= kChatMlAss.size() &&
+            prompt_str.compare(prompt_str.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0;
+        if ((sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) &&
+            ends_with_chatml_ass &&
+            chat_template_has_think &&
+            single_token_think_tags) {
+            prompt_str += "<think>\n\n</think>\n\n";
+        }
+        sp.prompt_opens_think = false;
+        return;
+    }
+
+    constexpr std::string_view kQwen4EffortHigh = "<|im_start|>system\nReasoning effort is set to high.";
+    const size_t qwen4_hdr_pos = (prompt_str.rfind(kQwen4EffortHigh, 0) == 0) ? 0 : std::string::npos;
+
+    if (sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) {
+        if (qwen4_hdr_pos != std::string::npos) {
+            constexpr std::string_view kQwen4EffortOff = "<|im_start|>system\nReasoning effort is set to off.";
+            prompt_str.replace(qwen4_hdr_pos, kQwen4EffortHigh.size(), kQwen4EffortOff);
+            prompt_str += "</think>";
+        } else {
+            constexpr std::string_view kDsEffortHdr =
+                "<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+            const size_t hdr_pos = prompt_str.find(kDsEffortHdr);
+            if (hdr_pos != std::string::npos) {
+                prompt_str.erase(hdr_pos + 12, kDsEffortHdr.size() - 12);
+                constexpr std::string_view kEmptySysBeforeUser = "<｜System｜><｜User｜>";
+                const size_t empty_sys = prompt_str.find(kEmptySysBeforeUser);
+                if (empty_sys != std::string::npos) {
+                    prompt_str.erase(empty_sys, 12);
+                }
+            }
+            constexpr std::string_view kDsAssThink = "<｜Assistant｜><think>";
+            if (prompt_str.size() >= kDsAssThink.size() &&
+                prompt_str.compare(prompt_str.size() - kDsAssThink.size(), kDsAssThink.size(), kDsAssThink) == 0) {
+                prompt_str.replace(prompt_str.size() - 7, 7, "</think>");
+            } else {
+                prompt_str += "</think>\n\n";
+            }
+        }
+        sp.prompt_opens_think = false;
+        return;
+    }
+
+    if (qwen4_hdr_pos != std::string::npos &&
+        sp.reasoning_budget_tokens > 0 &&
+        sp.reasoning_budget_tokens <= 512) {
+        constexpr std::string_view kQwen4EffortLow = "<|im_start|>system\nReasoning effort is set to low.";
+        prompt_str.replace(qwen4_hdr_pos, kQwen4EffortHigh.size(), kQwen4EffortLow);
+    }
+    sp.prompt_opens_think = true;
+}
+
 bool is_harmony_chat_template(std::string_view chat_template) {
     return chat_template.find("<|channel|>analysis<|message|>") != std::string_view::npos &&
            chat_template.find("<|channel|>final<|message|>") != std::string_view::npos;

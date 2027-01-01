@@ -1,6 +1,7 @@
 #include "phollama/session_runner.hpp"
 
 #include "phollama/chat.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/tools.hpp"
 #include "socket_io.hpp"
 
@@ -84,27 +85,9 @@ bool decode_data_url_bytes(std::string_view url, std::vector<uint8_t>& out_bytes
 void prepare_prompt_for_thinking_local(std::string& prompt_str,
                                        SamplingParams& sp,
                                        const InferenceEngine* engine) {
-    size_t last_open = prompt_str.rfind("<think>");
-    size_t last_close = prompt_str.rfind("</think>");
-    if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
-        if (sp.reasoning_budget_tokens == 0) {
-            prompt_str += "</think>\n\n";
-            sp.prompt_opens_think = false;
-        } else {
-            sp.prompt_opens_think = true;
-        }
-        return;
-    }
-    if (sp.reasoning_budget_tokens == 0 && engine) {
-        constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
-        if (prompt_str.size() >= kChatMlAss.size() &&
-            prompt_str.compare(prompt_str.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0 &&
-            engine->metadata().chat_template_has_think &&
-            engine->tokenize("<think></think>", false).size() == 2) {
-            prompt_str += "<think>\n\n</think>\n\n";
-        }
-    }
-    sp.prompt_opens_think = false;
+    const bool has_think = (engine != nullptr) && engine->metadata().chat_template_has_think;
+    const bool single_tok = (engine != nullptr) && (engine->tokenize("<think></think>", false).size() == 2);
+    apply_thinking_budget_to_formatted_prompt(prompt_str, sp, has_think, single_tok);
 }
 
 std::vector<ChatMessage> build_chat_messages_from_session(const SessionRecord& rec,

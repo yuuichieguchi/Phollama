@@ -1,6 +1,7 @@
 #include "phollama/engine.hpp"
 #include "phollama/json.hpp"
 #include "phollama/llama_engine.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
 #include "phollama/safetensors_gguf.hpp"
@@ -1215,16 +1216,11 @@ GenerationResult InferenceEngine::generate_chat(
             turn_sp.stop_sequences.push_back(ds);
         }
     }
-    const size_t last_open = formatted.rfind("<think>");
-    const size_t last_close = formatted.rfind("</think>");
-    if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
-        if (turn_sp.reasoning_budget_tokens == 0) {
-            formatted += "</think>\n\n";
-            turn_sp.prompt_opens_think = false;
-        } else {
-            turn_sp.prompt_opens_think = true;
-        }
-    }
+    apply_thinking_budget_to_formatted_prompt(
+        formatted,
+        turn_sp,
+        metadata().chat_template_has_think,
+        tokenize("<think></think>", false).size() == 2);
     const std::vector<uint32_t> prompt_ids = tokenize(formatted, true);
     return generate(prompt_ids, turn_sp, on_token);
 }

@@ -1411,52 +1411,9 @@ void apply_response_format_and_tools_grammar(const JsonValue& body_json,
 void prepare_prompt_for_thinking(std::string& prompt_str,
                                  SamplingParams& sp,
                                  const InferenceEngine* engine = nullptr) {
-    size_t last_open = prompt_str.rfind("<think>");
-    size_t last_close = prompt_str.rfind("</think>");
-    bool ends_in_open_think =
-        (last_open != std::string::npos) &&
-        (last_close == std::string::npos || last_open > last_close);
-
-    bool has_strict_nonlazy_grammar = !sp.grammar.empty() && sp.grammar_trigger_patterns.empty();
-    if (!ends_in_open_think) {
-        constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
-        const bool ends_with_chatml_ass =
-            prompt_str.size() >= kChatMlAss.size() &&
-            prompt_str.compare(prompt_str.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0;
-        if ((sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) &&
-            ends_with_chatml_ass &&
-            engine != nullptr &&
-            engine->metadata().chat_template_has_think &&
-            engine->tokenize("<think></think>", false).size() == 2) {
-            prompt_str += "<think>\n\n</think>\n\n";
-        }
-        sp.prompt_opens_think = false;
-        return;
-    }
-
-    if (sp.reasoning_budget_tokens == 0 || has_strict_nonlazy_grammar) {
-        constexpr std::string_view kDsEffortHdr =
-            "<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-        size_t hdr_pos = prompt_str.find(kDsEffortHdr);
-        if (hdr_pos != std::string::npos) {
-            prompt_str.erase(hdr_pos + 12, kDsEffortHdr.size() - 12); // keep "<｜System｜>" if followed by system text
-            constexpr std::string_view kEmptySysBeforeUser = "<｜System｜><｜User｜>";
-            size_t empty_sys = prompt_str.find(kEmptySysBeforeUser);
-            if (empty_sys != std::string::npos) {
-                prompt_str.erase(empty_sys, 12); // erase "<｜System｜>"
-            }
-        }
-        constexpr std::string_view kDsAssThink = "<｜Assistant｜><think>";
-        if (prompt_str.size() >= kDsAssThink.size() &&
-            prompt_str.compare(prompt_str.size() - kDsAssThink.size(), kDsAssThink.size(), kDsAssThink) == 0) {
-            prompt_str.replace(prompt_str.size() - 7, 7, "</think>");
-        } else {
-            prompt_str += "</think>\n\n";
-        }
-        sp.prompt_opens_think = false;
-    } else {
-        sp.prompt_opens_think = true;
-    }
+    const bool has_think = (engine != nullptr) && engine->metadata().chat_template_has_think;
+    const bool single_tok = (engine != nullptr) && (engine->tokenize("<think></think>", false).size() == 2);
+    apply_thinking_budget_to_formatted_prompt(prompt_str, sp, has_think, single_tok);
 }
 
 } // namespace
@@ -7329,7 +7286,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 return send_anth_sse("content_block_start", std::move(start_ev));
             };
 
-            StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+            StreamSection state = sp.prompt_opens_think ? StreamSection::InThinkLeadingNl : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
             std::string stream_buf;
@@ -7795,7 +7752,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!send_resp_sse("response.in_progress", std::move(ev2))) break;
             }
 
-            StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+            StreamSection state = sp.prompt_opens_think ? StreamSection::InThinkLeadingNl : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
             std::string stream_buf;
@@ -8554,7 +8511,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                     sp.cancel_flag = std::make_shared<std::atomic<bool>>(false);
                 }
 
-                StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+                StreamSection state = sp.prompt_opens_think ? StreamSection::InThinkLeadingNl : StreamSection::Normal;
                 bool has_tools = !tools.empty();
                 bool just_exited_think = false;
                 std::string stream_buf;
@@ -8804,7 +8761,7 @@ bool HttpServer::serve_stream(Socket in_fd, Socket out_fd, bool keep_alive) cons
                 if (!send_sse_chunk(std::move(role_delta), JsonValue(nullptr))) break;
             }
 
-            StreamSection state = sp.prompt_opens_think ? StreamSection::InThink : StreamSection::Normal;
+            StreamSection state = sp.prompt_opens_think ? StreamSection::InThinkLeadingNl : StreamSection::Normal;
             bool has_tools = !tools.empty();
             bool just_exited_think = false;
             std::string stream_buf;

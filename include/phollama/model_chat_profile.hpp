@@ -50,6 +50,10 @@ public:
 const ModelChatProfile& get_model_chat_profile(std::string_view arch);
 
 bool chat_template_supports_thinking_prompt(std::string_view chat_template);
+void apply_thinking_budget_to_formatted_prompt(std::string& prompt_str,
+                                               SamplingParams& sp,
+                                               bool chat_template_has_think = true,
+                                               bool single_token_think_tags = false);
 bool is_harmony_chat_template(std::string_view chat_template);
 std::string format_harmony_chat(const std::vector<OwnedChatMessage>& owned,
                                 std::string_view chat_template,

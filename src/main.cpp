@@ -8,6 +8,7 @@
 #include "phollama/json.hpp"
 #include "phollama/llama_engine.hpp"
 #include "phollama/mcp_server.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/nvme_kv_store.hpp"
 #include "phollama/photon.hpp"
 #include "phollama/phuf.hpp"
@@ -2190,16 +2191,11 @@ int main(int argc, char** argv) {
                         sp.stop_sequences.push_back(ds);
                     }
                 }
-                size_t last_open = formatted.rfind("<think>");
-                size_t last_close = formatted.rfind("</think>");
-                if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
-                    if (sp.reasoning_budget_tokens == 0) {
-                        formatted += "</think>\n\n";
-                        sp.prompt_opens_think = false;
-                    } else {
-                        sp.prompt_opens_think = true;
-                    }
-                }
+                apply_thinking_budget_to_formatted_prompt(
+                    formatted,
+                    sp,
+                    eng->metadata().chat_template_has_think,
+                    eng->tokenize("<think></think>", false).size() == 2);
                 ActiveRunGuard run_guard(eng.get());
                 try {
                     res = eng->generate_multimodal(formatted, media, sp, [](uint32_t, std::string_view piece) {
@@ -2250,24 +2246,11 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                size_t last_open = formatted.rfind("<think>");
-                size_t last_close = formatted.rfind("</think>");
-                if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
-                    if (sp.reasoning_budget_tokens == 0) {
-                        formatted += "</think>\n\n";
-                        sp.prompt_opens_think = false;
-                    } else {
-                        sp.prompt_opens_think = true;
-                    }
-                } else if (sp.reasoning_budget_tokens == 0) {
-                    constexpr std::string_view kChatMlAss = "<|im_start|>assistant\n";
-                    if (formatted.size() >= kChatMlAss.size() &&
-                        formatted.compare(formatted.size() - kChatMlAss.size(), kChatMlAss.size(), kChatMlAss) == 0 &&
-                        eng->metadata().chat_template_has_think &&
-                        eng->tokenize("<think></think>", false).size() == 2) {
-                        formatted += "<think>\n\n</think>\n\n";
-                    }
-                }
+                apply_thinking_budget_to_formatted_prompt(
+                    formatted,
+                    sp,
+                    eng->metadata().chat_template_has_think,
+                    eng->tokenize("<think></think>", false).size() == 2);
 
                 auto ids = eng->tokenize(formatted, true);
                 ActiveRunGuard run_guard(eng.get());

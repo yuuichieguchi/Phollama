@@ -1,5 +1,6 @@
 #include "phollama/chat.hpp"
 #include "phollama/json.hpp"
+#include "phollama/model_chat_profile.hpp"
 #include "phollama/tokenizer.hpp"
 #include "phollama/tui.hpp"
 #include "phollama/version.hpp"
@@ -433,16 +434,11 @@ public:
                 }
             }
 
-            size_t last_open = formatted.rfind("<think>");
-            size_t last_close = formatted.rfind("</think>");
-            if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
-                if (turn_sp.reasoning_budget_tokens == 0) {
-                    formatted += "</think>\n\n";
-                    turn_sp.prompt_opens_think = false;
-                } else {
-                    turn_sp.prompt_opens_think = true;
-                }
-            }
+            apply_thinking_budget_to_formatted_prompt(
+                formatted,
+                turn_sp,
+                engine_.metadata().chat_template_has_think,
+                engine_.tokenize("<think></think>", false).size() == 2);
 
             auto prompt_ids = engine_.tokenize(formatted, true);
             ThinkStreamSplitter splitter(turn_sp.prompt_opens_think);
@@ -1892,7 +1888,7 @@ std::string RemoteChatConfig::endpoint_description() const {
 }
 
 ThinkStreamSplitter::ThinkStreamSplitter(bool starts_in_think)
-    : in_think_(starts_in_think) {}
+    : in_think_(starts_in_think), just_entered_think_(starts_in_think) {}
 
 void ThinkStreamSplitter::emit_content(std::string_view text, const ChatStreamCallbacks& cb) {
     if (text.empty()) return;
