@@ -4390,7 +4390,9 @@ SmartLoadTuneResult apply_smart_load_defaults(EngineLoadOptions& lopts,
         const uint64_t moe_b = std::min<uint64_t>(hints.moe_weight_bytes, non_ple_bytes);
         const uint64_t dense_b = (non_ple_bytes > moe_b) ? (non_ple_bytes - moe_b) : (non_ple_bytes / 5ULL);
         const uint64_t ple_res_b = (hints.ple_weight_bytes >= (256ULL << 20)) ? (256ULL << 20) : hints.ple_weight_bytes;
-        const uint64_t draft_res_b = (arch == "qwen4exp" && (lopts.enable_mtp || !lopts.draft_model_path.empty())) ? (576ULL << 20) : 0ULL;
+        const uint64_t draft_res_b = (arch == "qwen4exp")
+            ? (!lopts.draft_model_path.empty() ? (128ULL << 20) : (lopts.enable_mtp ? (576ULL << 20) : 0ULL))
+            : 0ULL;
         const uint32_t eff_ctx = (explicit_opts.context_size && lopts.context_size > 0) ? lopts.context_size : default_agent_ctx();
         if (has_discrete_gpu) {
             const uint64_t fixed_vram_b = dense_b + ple_res_b + draft_res_b +

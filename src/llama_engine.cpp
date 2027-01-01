@@ -2290,7 +2290,8 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
 
     const std::string model_arch_lower = ascii_lower(get_meta_str(model_, "general.architecture"));
     const bool is_qwen4exp_model = (model_arch_lower == "qwen4exp");
-    const bool supports_lm_arch = (is_qwen4exp_model || model_arch_lower == "qwen3moe");
+    const bool supports_lm_arch = (is_qwen4exp_model || model_arch_lower == "qwen3moe" ||
+                                   model_arch_lower == "qwen35moe" || model_arch_lower == "qwen3next");
     uint64_t avail_ram_lm = 0;
     uint64_t total_ram_lm = 0;
     query_system_ram_bytes(avail_ram_lm, total_ram_lm);
@@ -2449,8 +2450,13 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                 const uint64_t n_embd_out_mtp = static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_embd_out(model_)));
                 const uint64_t embd_nextn_b = static_cast<uint64_t>(logical_batch) * n_embd_out_mtp * sizeof(float);
                 const uint64_t mtp_ctx_b = long_vkv_ctx ? (160ULL * 1024ULL * 1024ULL) : (96ULL * 1024ULL * 1024ULL);
+                const uint64_t mtp_lazy_weights_b =
+                    (mtp_experts_gpu_resident && mparams.lazy_mode != LLAMA_LAZY_MODE_OFF)
+                        ? (static_cast<uint64_t>(std::max<int32_t>(0, llama_model_n_layer_nextn(model_))) *
+                           llama_model_max_host_moe_layer_bytes(model_))
+                        : 0ULL;
                 kv_compute_reserve += static_cast<size_t>(
-                    std::min<uint64_t>(embd_nextn_b + mtp_ctx_b, 1024ULL * 1024ULL * 1024ULL));
+                    std::min<uint64_t>(embd_nextn_b + mtp_ctx_b + mtp_lazy_weights_b, 1536ULL * 1024ULL * 1024ULL));
             }
             const uint64_t max_host_moe_layer_b = llama_model_max_host_moe_layer_bytes(model_);
             if (max_host_moe_layer_b > 0) {
@@ -3196,7 +3202,7 @@ LlamaEngine::LlamaEngine(const std::string& model_path, const EngineLoadOptions&
                             dspark_p_min_explicit_ = false;
                             dspark_p_min_ = (draft_is_dflash2_ && dflash2_selector_top_k_ >= 8)
                                 ? ((opts_.hyper_fast || is_muse_glimmer_30b_target(model_path)) ? 0.45f : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 0.50f : 0.35f))
-                                : 0.0f;
+                                : ((moe_offload_active_ || llama_has_ext_moe_cache(ctx_)) ? 0.30f : 0.0f);
                         }
                     }
 
