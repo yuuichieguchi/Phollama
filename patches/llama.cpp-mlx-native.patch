@@ -34450,7 +34450,7 @@ index 2dbca03..deea378 100644
 +        mutable bool            bias_full_synced     = false;
 +        double                  tie_hit_ema          = 0.0;
 +        uint64_t                tie_hit_samples      = 0;
-+        float                   tie_miss_mult        = 0.0f;
++        float                   tie_miss_mult        = 1.0f;
 +        ggml_context_ptr        swap_ctx;
 +        ggml_backend_buffer_ptr swap_buf;
 +        size_t                  swap_buf_size        = 0;
@@ -37248,8 +37248,8 @@ index 2dbca03..deea378 100644
 +                        // and only engage tie-break bias if live decode misses exceed 0.5/tok.
 +                        eff_mult = 0.0f;
 +                    } else if (total_exp > 0) {
-+                        // Never bias router scores toward early prompt experts while empty L1 slots exist.
-+                        eff_mult = 0.0f;
++                        const float fill_ratio = std::clamp((float) g.lru.n_filled / (float) total_exp, 0.0f, 1.0f);
++                        eff_mult = low_l1_spec_verify ? 0.0f : (1.0f - fill_ratio);
 +                    }
 +                }
 +                const float b1 = whole_group ? 0.0f : (tie_break_delta * post_act_scale * eff_mult);
@@ -39694,7 +39694,7 @@ index 2dbca03..deea378 100644
 +        // (where SSD latency is already sub-dominant and perturbing router logits costs more in
 +        // speculative/MTP acceptance than it saves), while preserving full bias under heavy miss pressure (>= 1.5/tok).
 +        if (cache_aware_mode == 0 && tie_break_delta > 0.0f &&
-+            n_tokens == 1 && g.lru.is_full()) {
++            (low_l1_spec_verify ? (n_tokens == 1) : (n_tokens >= 1 && n_tokens <= max_verify_batch)) && g.lru.is_full()) {
 +            const size_t n_miss_uniq = use_gpu_scratch ? fills.size() : (fills.size() + cpu.size());
 +            const size_t total_uniq  = n_hit + n_miss_uniq;
 +            if (total_uniq > 0) {
@@ -40589,7 +40589,7 @@ index 2dbca03..deea378 100644
 +        g.bias_full_synced = false;
 +        g.tie_hit_ema      = 0.0;
 +        g.tie_hit_samples  = 0;
-+        g.tie_miss_mult    = 0.0f;
++        g.tie_miss_mult    = low_l1_spec_verify ? 0.0f : 1.0f;
          g.lru.reset_slots(g.n_slots);
          reset_layers(g, g.layers);
 +        if (g.id >= 0 && (size_t) g.id < devices.size() && device_global_fill_ratio(g.id) < 0.50f) {
